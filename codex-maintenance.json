@@ -1,0 +1,27 @@
+{
+  "feature_flags": {
+    "sp0_passive": false,
+    "sp1_deadline": false,
+    "sp2_secondary_model": false,
+    "sp3_fairness": false
+  },
+  "mode": "enforced",
+  "principals": [],
+  "repositories": [
+    {
+      "config_digest": "sha256:b80e3b41d4a5eb4cab3526a8fca5a6ea1a1f6361eb3f126d028560aaa844bbd6",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/codex-master",
+      "remote_identity": "git@github.com:H234598/codex-master.git",
+      "repo_id": "codex-master"
+    },
+    {
+      "config_digest": "sha256:93c5307bbd3e2e5c2ea6a388f8160e0358d8a29236d22b04ccdcb01e1896d3da",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/Katmed_ESP",
+      "remote_identity": "https://github.com/H234598/CatMed_ESP.git",
+      "repo_id": "katmed-esp"
+    }
+  ],
+  "schema_version": 1
+}
