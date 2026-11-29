@@ -13645,13 +13645,18 @@ def _start_agent_unlocked(
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
         producer_tmpdir = None
+        producer_root = None
         if tracked_worktree_use is not None:
             lifecycle_store, lifecycle_lease = tracked_worktree_use
             try:
-                producer_tmpdir = lifecycle_store.create_temporary_producer(
-                    lifecycle_lease, now=int(time.time())
+                project_tmp_root = _managed_worktree_temporary_root(lifecycle_lease.binding)
+                producer_root = lifecycle_store.create_temporary_producer(
+                    lifecycle_lease, now=int(time.time()), project_tmp_root=project_tmp_root
                 )
-            except (WorktreeLifecycleError, OSError):
+                producer_tmpdir = (
+                    producer_root / "disk" if project_tmp_root is not None else producer_root
+                )
+            except (AgentError, WorktreeLifecycleError, OSError):
                 with contextlib.suppress(Exception):
                     cleanup_failed_start(session, raw_log, kill_session=False)
                 close_runner_execution_fd(agent)
@@ -13673,7 +13678,7 @@ def _start_agent_unlocked(
             with contextlib.suppress(Exception):
                 cleanup_failed_start(session, raw_log, kill_session=False)
             _abort_tracked_worktree_use_before_spawn(
-                tracked_worktree_use, producer_tmpdir
+                tracked_worktree_use, producer_root
             )
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
@@ -13695,7 +13700,7 @@ def _start_agent_unlocked(
         except Exception:
             _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
             _abort_tracked_worktree_use_before_spawn(
-                tracked_worktree_use, producer_tmpdir
+                tracked_worktree_use, producer_root
             )
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
@@ -13997,6 +14002,57 @@ def _maintenance_project_paths(binding: RepositoryBinding) -> tuple[Path, Path, 
     return directories
 
 
+def _agent_worktree_location() -> tuple[Path, Path | None]:
+    root = repo_root().resolve(strict=False)
+    if not (root / ".the-hive-runtime-manifest.json").is_file():
+        return root, None
+    from the_hive.runtime_layout import LayoutError
+
+    try:
+        layout = _runtime_layout()
+        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
+        configuration = load_hive_config_bytes(
+            layout.read_attested_file("codex-hive.json"), classes
+        )
+    except (OSError, LayoutError, HiveConfigError) as exc:
+        raise AgentError("worktree_project_binding_unavailable") from exc
+    if len(configuration.repositories) != 1:
+        raise AgentError("worktree_project_binding_ambiguous")
+    project = _maintenance_project(configuration.repositories[0]["repo_id"])
+    if project.project_container is None:
+        raise AgentError("worktree_project_binding_unavailable")
+    return project.local_root, _maintenance_project_paths(project)[0]
+
+
+def _managed_worktree_temporary_root(binding: WorktreeBinding) -> Path | None:
+    registry, projects = _maintenance_repository_registry()
+    for project in projects:
+        if project.project_container is None:
+            continue
+        if not binding.canonical_source_path.is_relative_to(project.project_container):
+            continue
+        worktrees, temporary, _, _ = _maintenance_project_paths(project)
+        if binding.canonical_source_path.parent != worktrees:
+            legacy = project.local_root / ".codex-master-worktrees"
+            if not binding.canonical_source_path.is_relative_to(legacy):
+                raise AgentError("maintenance_source_outside_project")
+        validation = registry.validate(project.repo_id)
+        if not validation.allowed:
+            raise AgentError(validation.reason_code)
+        info = project.local_root.stat(follow_symlinks=False)
+        common = RepositoryRegistry._git(
+            project.local_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        if (
+            binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
+            or common is None
+            or Path(common).resolve(strict=True) != binding.git_common_directory
+        ):
+            raise AgentError("maintenance_source_unattested")
+        return temporary
+    return None
+
+
 def _worktree_maintenance_plan() -> dict[str, object]:
     """Build a read-only preview and bind its contract to canonical project state."""
     from the_hive.maintenance import (
@@ -14109,6 +14165,16 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                     }
                 finally:
                     os.close(admin_fd)
+            maintenance_policy = ProjectPolicy(
+                source_root=worktree_root,
+                allowed_source_roots=(worktree_root,),
+                archive_root=archive_root,
+                repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
+                git_common_directory=git_common_directory,
+                foreign_project_containers=_maintenance_foreign_containers(
+                    binding.repo_id, repositories
+                ),
+            )
             project_row = {
                 "repository_id": binding.repo_id,
                 "repository_config_digest": binding.config_digest,
@@ -14134,10 +14200,13 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                 "git_admin_identity": git_admin_identity,
                 "git_admin_mount_id": admin_mount_id,
                 "thresholds": {
-                    "inactive_seconds": 30 * 86400,
-                    "large_inactive_seconds": 7 * 86400,
-                    "large_bytes": 10 * 1024**3,
-                    "temporary_age_seconds": 7 * 86400,
+                    field: getattr(maintenance_policy, field)
+                    for field in (
+                        "inactive_seconds",
+                        "large_inactive_seconds",
+                        "large_bytes",
+                        "temporary_age_seconds",
+                    )
                 },
             }
             configured.append(project_row)
@@ -14172,16 +14241,7 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                         }
                     )
                     continue
-                policy = ProjectPolicy(
-                    source_root=source,
-                    allowed_source_roots=(worktree_root,),
-                    archive_root=archive_root,
-                    repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
-                    git_common_directory=git_common_directory,
-                    foreign_project_containers=_maintenance_foreign_containers(
-                        binding.repo_id, repositories
-                    ),
-                )
+                policy = dataclass_replace(maintenance_policy, source_root=source)
                 for candidate in scan_candidates(
                     (policy,), lifecycle, now=int(time.time())
                 ):
@@ -15787,7 +15847,7 @@ def _run_headless_process(
                 try:
                     verified_attestation = active_write_scope_store.revalidate(
                         write_scope_binding,
-                        repo_root(),
+                        _agent_worktree_location()[0],
                         provider_generation=gate.generation,
                     )
                 except HeadlessWriteScopeFailure as exc:
@@ -16428,7 +16488,7 @@ def _assign_headless_agent(
     ):
         raise AgentError("headless_gate_binding_changed")
     if role == "arbeitsbiene":
-        scope_result = scope_check(scope, write_paths, cwd=repo_root())
+        scope_result = scope_check(scope, write_paths, cwd=_agent_worktree_location()[0])
         if (
             not isinstance(scope_result, Mapping)
             or scope_result.get("allowed") is not True
@@ -16478,7 +16538,7 @@ def _assign_headless_agent(
                         raise AgentError("headless_assignment_generation_invalid")
                     write_scope_binding = write_scope_store.bind(
                         agent,
-                        repo_root(),
+                        _agent_worktree_location()[0],
                         write_paths,
                         assignment_id=assignment_id,
                         provider_generation=current_generation,
@@ -21499,10 +21559,10 @@ def _headless_resume_rollback_payload(
         or not directory_chain_is_real_no_symlink(target.parent)
     ):
         raise AgentError("headless_attestation_rollback_incomplete")
-    try:
-        target.relative_to(repository)
-    except ValueError as exc:
-        raise AgentError("headless_attestation_rollback_incomplete") from exc
+    if not target.is_relative_to(repository):
+        trusted_repo, managed_root = _agent_worktree_location()
+        if trusted_repo != repository or managed_root != target.parent:
+            raise AgentError("headless_attestation_rollback_incomplete")
     repository_device = payload.get("repository_device")
     repository_inode = payload.get("repository_inode")
     target_device = payload.get("target_device")
@@ -21657,17 +21717,20 @@ def worktree_create_for_agent(
         else None
     )
     base_ref = normalize_git_base_ref(base_ref)
-    repo = repo_root().resolve(strict=False)
-    target = (
-        Path(path).expanduser()
-        if path
-        else repo / ".codex-master-worktrees" / f"agent-{agent}-{now_id()}"
-    )
+    repo, managed_root = _agent_worktree_location()
+    worktrees = managed_root or repo / ".codex-master-worktrees"
+    target = Path(path).expanduser() if path else worktrees / f"agent-{agent}-{now_id()}"
     if not target.is_absolute():
-        target = repo / target
+        target = (repo.parent if managed_root is not None else repo) / target
     target = target.absolute()
     scoped_target = target.resolve(strict=False)
-    if not path_is_within(scoped_target, repo):
+
+    def within_project(candidate: Path) -> bool:
+        if managed_root is None:
+            return path_is_within(candidate, repo)
+        return candidate.parent == managed_root
+
+    if not within_project(scoped_target):
         raise AgentError("worktree path must stay inside repo")
     branch_name = normalize_git_branch_name(target.name) if base_ref is None else None
     if path_present_no_follow(target):
@@ -21684,7 +21747,7 @@ def worktree_create_for_agent(
         target.parent, "worktree parent directories must be real directories"
     )
     resolved_target = target.resolve(strict=False)
-    if not path_is_within(resolved_target, repo):
+    if not within_project(resolved_target):
         raise AgentError("worktree path must stay inside repo")
     if parent_stat is None:
         try:
@@ -21804,11 +21867,14 @@ def worktree_create_for_agent(
             dir_fd=parent_fd,
         )
         operation_cwd = Path(f"/proc/self/fd/{target_fd}")
+        git = ["git"]
+        if managed_root is not None:
+            git.append(f"--git-dir={repo / '.git'}")
         if base_ref:
             args = ["worktree", "add", ".", base_ref]
         else:
             branch_check = run_command(
-                ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                [*git, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
                 cwd=operation_cwd,
             )
             args = (
@@ -21816,7 +21882,7 @@ def worktree_create_for_agent(
                 if branch_check.returncode == 0
                 else ["worktree", "add", "-b", branch_name, "."]
             )
-        cp = run_command(["git", *args], cwd=operation_cwd)
+        cp = run_command([*git, *args], cwd=operation_cwd)
         if cp.returncode != 0:
             try:
                 registration = run_command(
@@ -21853,9 +21919,10 @@ def worktree_create_for_agent(
             target.parent, "worktree parent directories must be real directories"
         )
         resolved_target = target.resolve(strict=False)
-        if resolved_target != target or not path_is_within(resolved_target, repo):
+        if resolved_target != target or not within_project(resolved_target):
             raise AgentError("headless_attestation_invalid")
-        public_path = repo_relative_public_path(resolved_target, repo)
+        public_root = repo.parent if managed_root is not None else repo
+        public_path = repo_relative_public_path(resolved_target, public_root)
         write_scope: dict[str, Any] = {
             "state": "unavailable",
             "raw_output": "not_returned",
@@ -21882,6 +21949,7 @@ def worktree_create_for_agent(
                 repo,
                 resolved_target,
                 base_ref=base_ref,
+                **({"managed_worktree_root": managed_root} if managed_root is not None else {}),
             )
         except HeadlessWriteScopeFailure as exc:
             _raise_headless_scope_failure(exc)
@@ -21903,7 +21971,11 @@ def worktree_create_for_agent(
             "agent": agent,
             "path": public_path or PATH_NOT_RETURNED,
             "path_state": "set" if public_path else "not_returned",
-            "path_kind": "repo_relative" if public_path else "not_returned",
+            "path_kind": (
+                ("project_relative" if managed_root is not None else "repo_relative")
+                if public_path
+                else "not_returned"
+            ),
             "base_ref": PATH_NOT_RETURNED if base_ref else None,
             "base_ref_state": "set" if base_ref else "not_set",
             "status": "created",
@@ -21942,13 +22014,17 @@ def worktree_status(path: Any = None) -> dict[str, Any]:
         if path is not None
         else None
     )
-    repo = repo_root().resolve(strict=False)
+    repo, managed_root = _agent_worktree_location()
     target = Path(path).expanduser() if path else repo
     if not target.is_absolute():
-        target = repo / target
+        project_relative = (
+            managed_root is not None and target.parts[:2] == (".hive", "worktrees")
+        )
+        target = (repo.parent if project_relative else repo) / target
     target = target.absolute()
     scoped_target = target.resolve(strict=False)
-    if not path_is_within(scoped_target, repo):
+    in_managed_root = managed_root is not None and scoped_target.parent == managed_root
+    if not in_managed_root and not path_is_within(scoped_target, repo):
         raise AgentError("worktree status path must stay inside repo")
     if not directory_chain_is_real_no_symlink(target.parent):
         raise AgentError("worktree status parent directories must be real directories")

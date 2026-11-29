@@ -1,12 +1,14 @@
 # Hive-Worktree-Wartung
 
-Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine erste Freigabe bindet die geprüfte Vorschau an den aktuellen Code, die Protokollversion, die konfigurierte Projektliste, die Projekt- und Archivverzeichnisse sowie die erkannte Aufrufabdeckung. Der tägliche Benutzer-Timer startet ausschließlich den bereits freigegebenen Lauf. Die Freigabe ersetzt keine erneute Prüfung der Kandidaten, der Lifecycle-Evidenz oder der Prozessreferenzen.
+Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine erste Freigabe bindet die geprüfte Vorschau an den aktuellen Code, die Protokollversion, die konfigurierte Projektliste, die Projekt- und Archivverzeichnisse sowie die erkannte Aufrufabdeckung. Der Benutzer-Timer startet ausschließlich den bereits freigegebenen Lauf. Die Freigabe ersetzt keine erneute Prüfung der Kandidaten, der Lifecycle-Evidenz oder der Prozessreferenzen.
 
 ## Vorschau und erste Freigabe
 
 Für jedes Projekt wird in `codex-maintenance.json` unter `repositories` ein eigener Eintrag gepflegt. Die Datei verwendet das Schema der Hive-Konfiguration und hat eine leere `principals`-Liste. Der Installer übernimmt sie, wenn sie im geprüften Release enthalten ist, und bindet sie über das Manifest an die installierte Generation. Die Pilotsteuerung bezieht ihre Konfiguration weiterhin aus `codex-hive.json`.
 
 `project_container` enthält den absoluten Pfad zum bestätigten Projektordner. Hive prüft das Git-Repository in `project_container/repo` gegen die registrierte Remote-Identität und den Standardbranch. Die Arbeitskopien, temporären Läufe, Archive und Wiederherstellungen liegen in `.hive/worktrees`, `.hive/tmp`, `.hive/archives` und `.hive/restores` des Projekts.
+
+Die installierte Runtime legt neue Headless-Worktrees für das gebundene Pilotprojekt unter `.hive/worktrees` an. Für laufzeitgebundene G5-Worktrees speichert sie die Identität des temporären Laufverzeichnisses unter `.hive/tmp` und stellt dem Prozess dessen privates Unterverzeichnis `disk` als `TMPDIR` bereit. Die Pflege mehrerer Projekte in der Wartungsübersicht erweitert die Pilotberechtigungen nicht.
 
 Ältere Konfigurationen ohne `project_container` verwenden ihre bisherigen Pfade, wenn die Konfiguration aus dem verifizierten Git-Checkout geladen wird. Die Vorschau meldet fehlgeschlagene Git-Identitätsprüfungen pro Projekt.
 
@@ -28,7 +30,7 @@ Die Freigabe speichert nur den Digest und den gebundenen Vertragsdigest im Hive-
 
 ## Schwellen und Schutzregeln
 
-Normale Worktrees werden erst nach 30 Tagen ohne Nutzung vorgeschlagen. Worktrees mit mindestens 10 GiB zugewiesenen Blöcken können nach sieben Tagen vorgeschlagen werden. Verwaltete temporäre Verzeichnisse werden frühestens sieben Tage nach einem belegten Ende ihrer erzeugenden Runtime vorgeschlagen. Alter, Verzeichnisname, Prozessstatus oder fehlende Rückmeldung ersetzen keinen Ende-Nachweis.
+Normale Worktrees werden erst nach fünf Tagen ohne Nutzung vorgeschlagen. Worktrees mit mindestens 10 GiB zugewiesenen Blöcken können nach drei Tagen vorgeschlagen werden. Verwaltete temporäre Verzeichnisse werden frühestens sieben Tage nach einem belegten Ende ihrer erzeugenden Runtime vorgeschlagen. Alter, Verzeichnisname, Prozessstatus oder fehlende Rückmeldung ersetzen keinen Ende-Nachweis.
 
 Aktive oder unklare Nutzungen, fehlende oder fehlerhafte Lifecycle-Daten, Fremdeigentum, Mountgrenzen, offene Prozessreferenzen, nicht lesbare gleich-UID-Prozessdaten und veränderte Identitäten schließen eine Quelle aus. Der Lauf prüft diese Bedingungen erneut. Eine bekannte unvollständige Host-Referenzsicht wird vor einem Claim lesend erkannt und beendet den Lauf ohne Claim.
 
@@ -63,7 +65,7 @@ Ein aktiver Owner, ein belegter Writer oder ein unbekannter Lockzustand führt z
 
 ## Timer und Betrieb
 
-`the-hive-worktree-maintenance.timer` startet einmal täglich den Benutzer-Service. Der Service ist ein gewöhnlicher Benutzerprozess. Er verwendet keine `ProtectSystem`-/`ReadWritePaths`-Filesystem-Namespace-Sandbox, deren getrennte Bind-Mount-IDs mit gespeicherten Worktree-Identitäten kollidieren könnten. Er erhält keine zusätzliche Schreibberechtigung; Unix-UID/GID-Rechte und die kanonische Server-/Lifecycle-Prüfung bestimmen die zulässigen Operationen. `PrivateTmp` ist nicht gesetzt, sodass verwaltete `/tmp`-Producer sichtbar bleiben.
+`the-hive-worktree-maintenance.timer` startet den Benutzer-Service zwei Stunden nach Systemstart und zwei Stunden nach Ende des vorherigen Service-Laufs. Der Service ist ein gewöhnlicher Benutzerprozess. Er verwendet keine `ProtectSystem`-/`ReadWritePaths`-Filesystem-Namespace-Sandbox, deren getrennte Bind-Mount-IDs mit gespeicherten Worktree-Identitäten kollidieren könnten. Er erhält keine zusätzliche Schreibberechtigung; Unix-UID/GID-Rechte und die kanonische Server-/Lifecycle-Prüfung bestimmen die zulässigen Operationen. `PrivateTmp` ist nicht gesetzt, sodass verwaltete `/tmp`-Producer sichtbar bleiben.
 
 Die Units wurden durch diese Arbeit weder kopiert noch installiert oder aktiviert. Prüfe zuerst mit `plan`, dass der geladene `repo_root()` und die konfigurierte Repository-Liste den erwarteten Installationsstand zeigen. Die folgenden Schritte sind erst zulässig, wenn Native-Aufrufabdeckung, die produktive Freigabe des Temp-Apply-/Entfernungspfads, Host-Referenzsicht und Service-Startpfad geschlossen und unabhängig geprüft sind. Der Temp-Apply-/Entfernungspfad ist in kontrollierten Fixtures vorhanden, aber wegen der offenen Live-Gates nicht für produktive Quellen freigegeben. Im aktuellen Stand sind diese produktiven Gates offen.
 

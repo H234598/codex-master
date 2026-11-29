@@ -1225,7 +1225,9 @@ class WorktreeLifecycleStore:
             ),
         )
 
-    def create_temporary_producer(self, lease: UseLease, *, now: int) -> Path:
+    def create_temporary_producer(
+        self, lease: UseLease, *, now: int, project_tmp_root: Path | None = None
+    ) -> Path:
         """Create and persist a private temp root for one active G5 use lease."""
         if type(lease) is not UseLease:
             raise WorktreeLifecycleError("use_lease_invalid")
@@ -1242,7 +1244,19 @@ class WorktreeLifecycleStore:
             expected = _lease_payload(lease)
             if sum(row == expected for row in tree["active_uses"]) != 1:
                 raise WorktreeLifecycleError("use_lease_stale")
-            base = Path(tempfile.gettempdir()).resolve(strict=True)
+            if project_tmp_root is None:
+                base = Path(tempfile.gettempdir()).resolve(strict=True)
+            else:
+                base = project_tmp_root
+                root_info = base.stat(follow_symlinks=False)
+                if (
+                    base.resolve(strict=True) != base
+                    or not stat.S_ISDIR(root_info.st_mode)
+                    or root_info.st_uid != os.geteuid()
+                    or root_info.st_mode & 0o022
+                    or _mount_id(base) != lease.binding.mount_id
+                ):
+                    raise WorktreeLifecycleError("temporary_producer_root_untrusted")
             path = Path(tempfile.mkdtemp(prefix="the-hive-g5-", dir=base))
             try:
                 info = path.stat(follow_symlinks=False)
@@ -1254,6 +1268,10 @@ class WorktreeLifecycleStore:
                 ):
                     raise WorktreeLifecycleError("temporary_producer_identity_invalid")
                 mount_id = _mount_id(path)
+                if project_tmp_root is not None:
+                    if mount_id != lease.binding.mount_id:
+                        raise WorktreeLifecycleError("temporary_producer_root_untrusted")
+                    (path / "disk").mkdir(mode=0o700)
                 tree["use_history"].append(
                     {
                         "lease_id": lease.lease_id,
@@ -1390,11 +1408,19 @@ class WorktreeLifecycleStore:
                         or info.st_dev != row.get("device")
                         or info.st_ino != row.get("inode")
                         or _mount_id(producer_path) != row.get("mount_id")
-                        or os.listdir(child_fd)
                     ):
                         raise WorktreeLifecycleError(
                             "temporary_producer_identity_invalid"
                         )
+                    entries = os.listdir(child_fd)
+                    if (
+                        entries == ["disk"]
+                        and parent.name == "tmp"
+                        and parent.parent.name == ".hive"
+                    ):
+                        os.rmdir("disk", dir_fd=child_fd)
+                    elif entries:
+                        raise WorktreeLifecycleError("temporary_producer_identity_invalid")
                 finally:
                     os.close(child_fd)
                 os.rmdir(producer_path.name, dir_fd=parent_fd)

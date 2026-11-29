@@ -2759,9 +2759,9 @@ def test_preview_is_read_only_and_protects_missing_lifecycle_age(
 @pytest.mark.parametrize(
     ("age", "allocated", "expected_reason"),
     (
-        (30 * 86400, 1, "inactive_30_days"),
-        (7 * 86400, 10 * 1024**3, "large_inactive_7_days"),
-        (7 * 86400, 10 * 1024**3 - 1, "below_inactivity_threshold"),
+        (5 * 86400, 1, "inactive_5_days"),
+        (3 * 86400, 10 * 1024**3, "large_inactive_3_days"),
+        (3 * 86400, 10 * 1024**3 - 1, "below_inactivity_threshold"),
     ),
 )
 def test_preview_uses_exact_age_and_allocated_size_thresholds(

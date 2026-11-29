@@ -3463,10 +3463,11 @@ def test_headless_write_assignment_binds_attestation_before_claim_and_passes_wor
     )
 
 
+@pytest.mark.parametrize("managed_project", [False, True])
 def test_worktree_create_registers_public_attestation_without_path_leak(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, managed_project: bool
 ) -> None:
-    repository = tmp_path / "repository"
+    repository = tmp_path / ("repo" if managed_project else "repository")
     repository.mkdir()
     for args in (
         ("git", "init", "--quiet"),
@@ -3501,17 +3502,29 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
         server, "_worktree_lifecycle_store", lambda: lifecycle_store, raising=False
     )
 
-    result = server.worktree_create_for_agent(
-        "d1", path=".codex-master-worktrees/agent-d1"
-    )
+    if managed_project:
+        managed_root = tmp_path / ".hive" / "worktrees"
+        managed_root.mkdir(parents=True)
+        monkeypatch.setattr(
+            server, "_agent_worktree_location", lambda: (repository, managed_root)
+        )
+        result = server.worktree_create_for_agent("d1")
+    else:
+        result = server.worktree_create_for_agent(
+            "d1", path=".codex-master-worktrees/agent-d1"
+        )
 
     assert result["write_scope"]["state"] == "available"
     attestation_id = result["write_scope"]["attestation_id"]
-    assert result["path_kind"] == "repo_relative"
+    assert result["path_kind"] == ("project_relative" if managed_project else "repo_relative")
     assert str(repository) not in repr(result)
     attestation = scope_store.read(attestation_id)
     assert attestation.agent_id == "d1"
-    assert attestation.worktree_path.name == "agent-d1"
+    if managed_project:
+        assert attestation.worktree_path.parent == managed_root
+        assert server.worktree_status(result["path"])["path_state"] == "set"
+    else:
+        assert attestation.worktree_path.name == "agent-d1"
     binding = lifecycle_store.binding_for_source(attestation.worktree_path)
     assert binding is not None
 

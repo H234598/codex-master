@@ -38,8 +38,8 @@ class ProjectPolicy:
     source_root: Path
     allowed_source_roots: tuple[Path, ...]
     archive_root: Path
-    inactive_seconds: int = 30 * 86400
-    large_inactive_seconds: int = 7 * 86400
+    inactive_seconds: int = 5 * 86400
+    large_inactive_seconds: int = 3 * 86400
     large_bytes: int = 10 * 1024**3
     temporary_age_seconds: int = 7 * 86400
     repository_id: str | None = None
@@ -2092,18 +2092,18 @@ def scan_candidates(
                     if age < 0:
                         reasons.append("runtime_end_time_in_future")
                     elif age >= policy.inactive_seconds:
-                        reasons.append("inactive_30_days")
+                        reasons.append("inactive_5_days")
                     elif (
                         allocated >= policy.large_bytes
                         and age >= policy.large_inactive_seconds
                     ):
-                        reasons.append("large_inactive_7_days")
+                        reasons.append("large_inactive_3_days")
                     else:
                         reasons.append("below_inactivity_threshold")
         except Exception as exc:
             del exc
             reasons.append("lifecycle_or_source_unavailable")
-        threshold_reasons = {"inactive_30_days", "large_inactive_7_days"}
+        threshold_reasons = {"inactive_5_days", "large_inactive_3_days"}
         eligible = any(reason in threshold_reasons for reason in reasons) and not any(
             reason not in threshold_reasons | {"below_inactivity_threshold"}
             for reason in reasons

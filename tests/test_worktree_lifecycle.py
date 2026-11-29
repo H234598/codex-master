@@ -311,6 +311,33 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
     assert store.last_use_ended_at(binding) is None
 
 
+def test_project_temporary_producer_keeps_run_identity_and_private_disk(
+    tmp_path: Path,
+) -> None:
+    binding = _binding(tmp_path)
+    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    _register_origin(store, binding, tmp_path)
+    base = tmp_path / ".hive" / "tmp"
+    base.mkdir(mode=0o700, parents=True)
+    lease = store.begin_use(
+        binding,
+        principal_id="principal.project",
+        session_id="session.project",
+        assignment_id="assignment.project",
+        now=10,
+    )
+
+    producer = store.create_temporary_producer(lease, now=11, project_tmp_root=base)
+
+    assert producer.parent == base
+    disk = producer / "disk"
+    assert disk.is_dir()
+    assert disk.stat().st_mode & 0o777 == 0o700
+    store.abort_temporary_producer_before_spawn(lease, producer, now=12)
+    assert not producer.exists()
+    assert store.active_use_for_assignment(lease.assignment_id) is None
+
+
 def test_pre_spawn_abort_keeps_changed_or_runtime_bound_temp_protected(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

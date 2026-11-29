@@ -170,11 +170,20 @@ class HeadlessWriteScopeStore:
         worktree_path: Path,
         *,
         base_ref: str | None,
+        managed_worktree_root: Path | None = None,
     ) -> ScopeAttestation:
         agent_id = self._require_text(agent_id, "agent_id", 200)
         repository = self._real_directory(repository_root)
         worktree = self._real_directory(worktree_path)
-        if not self._is_within(worktree, repository):
+        allowed = self._is_within(worktree, repository)
+        if managed_worktree_root is not None:
+            root = self._real_directory(managed_worktree_root)
+            allowed = (
+                repository.name == "repo"
+                and root == repository.parent / ".hive" / "worktrees"
+                and worktree.parent == root
+            )
+        if not allowed:
             raise self._failure(
                 "headless_attestation_invalid",
                 "worktree is outside the attested repository",
