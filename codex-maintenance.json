@@ -21,6 +21,20 @@
       "project_container": "/home/teladi/Projekte/Katmed_ESP",
       "remote_identity": "https://github.com/H234598/CatMed_ESP.git",
       "repo_id": "katmed-esp"
+    },
+    {
+      "config_digest": "sha256:8b86f150aa55e370d03251d1f82efad66aadb45fd9bb8c9d20a1eda40ffa4c09",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/ca_gui",
+      "remote_identity": "https://github.com/H234598/CA_GUI.git",
+      "repo_id": "ca_gui"
+    },
+    {
+      "config_digest": "sha256:8178e99ab285bfe7d242c8702e3d251169899284f175fbe11512999bd62a2a0d",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/gtk",
+      "remote_identity": "https://gitlab.gnome.org/GNOME/gtk.git",
+      "repo_id": "gtk"
     }
   ],
   "schema_version": 1
