@@ -431,7 +431,9 @@ def test_installed_maintenance_plan_uses_each_configured_project(
     source = Path(server_module.__file__).resolve().parents[2]
     shutil.copy2(source / "codex-agent-classes.json", runtime / "codex-agent-classes.json")
     config = json.loads((source / "codex-hive.json").read_text())
+    shutil.copy2(source / "codex-hive.json", runtime / "codex-hive.json")
     config["repositories"] = []
+    config["principals"] = []
     expected = {}
     for repo_id in ("codex-master", "katmed-esp", "wrong-origin"):
         container = tmp_path / repo_id
@@ -451,10 +453,29 @@ def test_installed_maintenance_plan_uses_each_configured_project(
         for collection in ("worktrees", "tmp", "archives", "restores"):
             (container / ".hive" / collection).mkdir(parents=True)
         (container / ".hive" / "tmp" / "unknown-run").mkdir()
-    (runtime / "codex-hive.json").write_text(json.dumps(config))
+    (runtime / "codex-maintenance.json").write_text(json.dumps(config))
     monkeypatch.setattr(server_module, "repo_root", lambda: runtime)
     state_root = tmp_path / "state"
     lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root / "hive"))
+    foreign = expected["codex-master"] / ".hive/worktrees/foreign"
+    katmed = expected["katmed-esp"] / "repo"
+    _git(katmed, "worktree", "add", "-qb", "foreign", str(foreign))
+    katmed_stat = katmed.stat()
+    foreign_stat = foreign.stat()
+    foreign_binding = WorktreeBinding(
+        repository_id=f"repo:{katmed_stat.st_dev:x}:{katmed_stat.st_ino:x}",
+        canonical_source_path=foreign,
+        git_common_directory=katmed / ".git",
+        device=foreign_stat.st_dev,
+        inode=foreign_stat.st_ino,
+        mount_id=lifecycle_module._mount_id(foreign),
+    )
+    lookup = WorktreeLifecycleStore.binding_for_source
+    monkeypatch.setattr(
+        WorktreeLifecycleStore,
+        "binding_for_source",
+        lambda store, path: foreign_binding if path == foreign else lookup(store, path),
+    )
     before = lifecycle.snapshot()
     monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
     monkeypatch.chdir(expected["katmed-esp"] / "repo")
@@ -475,8 +496,9 @@ def test_installed_maintenance_plan_uses_each_configured_project(
     assert {(item["repository_id"], item["eligible"]) for item in plan["candidates"]} == {
         ("codex-master", False), ("katmed-esp", False),
     }
-    foreign = expected["codex-master"] / ".hive/worktrees/foreign"
-    foreign.mkdir()
+    foreign_row = next(item for item in plan["candidates"] if item["source"] == str(foreign))
+    assert not foreign_row["eligible"]
+    assert "worktree_repository_mismatch" in foreign_row["reasons"]
     with pytest.raises(server_module.AgentError, match="maintenance_source_outside_project"):
         server_module._archive_worktree_by_id("katmed-esp", foreign)
     assert lifecycle.snapshot() == before

@@ -22,6 +22,7 @@ _MAX_METADATA_BYTES = 256 * 1024
 _MAX_COMPATIBILITY_PROFILE_BYTES = 64 * 1024
 _ROOT_MODE = 0o700
 _MANIFEST_NAME = ".the-hive-runtime-manifest.json"
+MAINTENANCE_CONFIG_NAME = "codex-maintenance.json"
 _RELEASE_BINDING_NAME = "release-binding.json"
 _PLUGIN_BUNDLE_DIRECTORY = "TheHivePluginBundleV1"
 _ROOT_INSTALL_PLAN_NAME = "root-install-plan.json"

@@ -42,7 +42,9 @@ class ProjectPolicy:
     large_inactive_seconds: int = 7 * 86400
     large_bytes: int = 10 * 1024**3
     temporary_age_seconds: int = 7 * 86400
-    temporary_source_root: Path | None = None
+    repository_id: str | None = None
+    git_common_directory: Path | None = None
+    foreign_project_containers: tuple[Path, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2057,6 +2059,12 @@ def scan_candidates(
             binding = lifecycle.binding_for_source(canonical)
             if binding is None or binding.canonical_source_path != canonical:
                 reasons.append("worktree_origin_unattested")
+            elif policy.repository_id is not None and (
+                binding.repository_id != policy.repository_id
+                or binding.git_common_directory != policy.git_common_directory
+            ):
+                reasons.append("worktree_repository_mismatch")
+                binding = None
             else:
                 ended_at = lifecycle.last_use_ended_at(binding)
                 if ended_at is None:
@@ -2127,14 +2135,8 @@ def scan_candidates(
                 if not binding_busy:
                     for producer in lifecycle.temporary_producers(binding):
                         temp_path = Path(str(producer["path"]))
-                        if policy.temporary_source_root is not None:
-                            if policy.temporary_source_root not in temp_path.parents:
-                                continue
-                            try:
-                                if temp_path.resolve(strict=True) != temp_path:
-                                    continue
-                            except (OSError, RuntimeError):
-                                continue
+                        if any(temp_path.is_relative_to(root) for root in policy.foreign_project_containers):
+                            continue
                         ended_at = producer.get("ended_at")
                         if type(ended_at) is not int or now < ended_at:
                             continue

@@ -320,6 +320,7 @@ from the_hive.hive.config import (
     HiveConfigError,
     load_agent_class_catalog,
     load_hive_config,
+    load_hive_config_bytes,
 )
 from the_hive.hive.runtime import (
     HiveRuntime,
@@ -13911,14 +13912,26 @@ def _worktree_maintenance_contract_digest(
 
 
 def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
+    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, LayoutError
+
     try:
         config_root = repo_root().resolve(strict=True)
     except OSError as exc:
         raise AgentError("maintenance_repository_root_unavailable") from exc
     try:
         classes = load_agent_class_catalog(config_root / "codex-agent-classes.json")
-        config = load_hive_config(config_root / "codex-hive.json", classes)
-    except (OSError, AgentError, HiveConfigError) as exc:
+        maintenance = config_root / MAINTENANCE_CONFIG_NAME
+        if maintenance.exists() or maintenance.is_symlink():
+            if (config_root / ".the-hive-runtime-manifest.json").exists():
+                layout = _runtime_layout()
+                config = load_hive_config_bytes(
+                    layout.read_attested_file(MAINTENANCE_CONFIG_NAME), classes
+                )
+            else:
+                config = load_hive_config(maintenance, classes)
+        else:
+            config = load_hive_config(config_root / "codex-hive.json", classes)
+    except (OSError, AgentError, HiveConfigError, LayoutError) as exc:
         raise AgentError("maintenance_repository_configuration_unavailable") from exc
 
     bindings = []
@@ -13940,8 +13953,17 @@ def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[Reposi
     return RepositoryRegistry(bindings), tuple(bindings)
 
 
-def _maintenance_project(repository_id: str) -> RepositoryBinding:
-    registry, _ = _maintenance_repository_registry()
+def _maintenance_foreign_containers(
+    repository_id: str, bindings: tuple[RepositoryBinding, ...]
+) -> tuple[Path, ...]:
+    return tuple(
+        binding.project_container or binding.local_root
+        for binding in bindings if binding.repo_id != repository_id
+    )
+
+
+def _maintenance_project(repository_id: str, source: Path | None = None) -> RepositoryBinding:
+    registry, bindings = _maintenance_repository_registry()
     try:
         binding = registry.get(repository_id)
     except RepositoryError as exc:
@@ -13949,6 +13971,13 @@ def _maintenance_project(repository_id: str) -> RepositoryBinding:
     validation = registry.validate(repository_id)
     if not validation.allowed:
         raise AgentError(validation.reason_code)
+    if source is not None:
+        canonical = source.resolve(strict=False)
+        if any(
+            canonical.is_relative_to(root)
+            for root in _maintenance_foreign_containers(repository_id, bindings)
+        ):
+            raise AgentError("maintenance_source_outside_project")
     return binding
 
 
@@ -14112,72 +14141,95 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                 },
             }
             configured.append(project_row)
-            for source_collection in dict.fromkeys((worktree_root, temporary_root)):
+            try:
+                children = sorted(worktree_root.iterdir(), key=lambda path: path.name)
+            except FileNotFoundError:
+                children = []
+            except OSError as exc:
+                raise AgentError("maintenance_project_scan_unavailable") from exc
+            for source in children:
+                if source.name.startswith("."):
+                    continue
                 try:
-                    children = sorted(source_collection.iterdir(), key=lambda path: path.name)
+                    info = source.lstat()
+                except OSError:
+                    candidates.append(
+                        {
+                            "source": str(source),
+                            "eligible": False,
+                            "reasons": ["source_unavailable"],
+                        }
+                    )
+                    continue
+                if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
+                    info.st_mode
+                ):
+                    candidates.append(
+                        {
+                            "source": str(source),
+                            "eligible": False,
+                            "reasons": ["source_not_real_directory"],
+                        }
+                    )
+                    continue
+                policy = ProjectPolicy(
+                    source_root=source,
+                    allowed_source_roots=(worktree_root,),
+                    archive_root=archive_root,
+                    repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
+                    git_common_directory=git_common_directory,
+                    foreign_project_containers=_maintenance_foreign_containers(
+                        binding.repo_id, repositories
+                    ),
+                )
+                for candidate in scan_candidates(
+                    (policy,), lifecycle, now=int(time.time())
+                ):
+                    reasons = list(candidate.reasons)
+                    eligible = candidate.eligible
+                    host_gate = "not_checked"
+                    if eligible:
+                        try:
+                            _assert_no_open_tree_references((candidate.source,))
+                            host_gate = "clear_at_preview"
+                        except MaintenanceError as exc:
+                            host_gate = str(exc)
+                            eligible = False
+                            reasons.append(host_gate)
+                    candidates.append(
+                        {
+                            "repository_id": binding.repo_id,
+                            "source": str(candidate.source),
+                            "temporary": candidate.temporary,
+                            "eligible": eligible,
+                            "reasons": reasons,
+                            "last_use_ended_at": candidate.last_use_ended_at,
+                            "allocated_bytes": candidate.allocated_bytes,
+                            "source_identity": candidate.source_identity,
+                            "source_manifest_sha256": candidate.source_manifest_sha256,
+                            "host_gate": host_gate,
+                        }
+                    )
+            if temporary_root != worktree_root:
+                reported = {
+                    row["source"] for row in candidates
+                    if row.get("repository_id") == binding.repo_id and row.get("temporary")
+                }
+                try:
+                    temporary_children = sorted(temporary_root.iterdir())
                 except FileNotFoundError:
-                    children = []
+                    temporary_children = []
                 except OSError as exc:
                     raise AgentError("maintenance_project_scan_unavailable") from exc
-                for source in children:
-                    if source.name.startswith("."):
-                        continue
-                    try:
-                        info = source.lstat()
-                    except OSError:
-                        candidates.append(
-                            {
-                                "source": str(source),
-                                "eligible": False,
-                                "reasons": ["source_unavailable"],
-                            }
-                        )
-                        continue
-                    if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
-                        info.st_mode
-                    ):
-                        candidates.append(
-                            {
-                                "source": str(source),
-                                "eligible": False,
-                                "reasons": ["source_not_real_directory"],
-                            }
-                        )
-                        continue
-                    policy = ProjectPolicy(
-                        source_root=source,
-                        allowed_source_roots=(source_collection,),
-                        archive_root=archive_root,
-                        temporary_source_root=temporary_root if binding.project_container is not None else None,
-                    )
-                    for candidate in scan_candidates(
-                        (policy,), lifecycle, now=int(time.time())
-                    ):
-                        reasons = list(candidate.reasons)
-                        eligible = candidate.eligible
-                        host_gate = "not_checked"
-                        if eligible:
-                            try:
-                                _assert_no_open_tree_references((candidate.source,))
-                                host_gate = "clear_at_preview"
-                            except MaintenanceError as exc:
-                                host_gate = str(exc)
-                                eligible = False
-                                reasons.append(host_gate)
-                        candidates.append(
-                            {
-                                "repository_id": binding.repo_id,
-                                "source": str(candidate.source),
-                                "temporary": candidate.temporary,
-                                "eligible": eligible,
-                                "reasons": reasons,
-                                "last_use_ended_at": candidate.last_use_ended_at,
-                                "allocated_bytes": candidate.allocated_bytes,
-                                "source_identity": candidate.source_identity,
-                                "source_manifest_sha256": candidate.source_manifest_sha256,
-                                "host_gate": host_gate,
-                            }
-                        )
+                for source in temporary_children:
+                    if not source.name.startswith(".") and str(source) not in reported:
+                        candidates.append({
+                            "repository_id": binding.repo_id,
+                            "source": str(source),
+                            "temporary": True,
+                            "eligible": False,
+                            "reasons": ["temporary_producer_not_eligible_for_review"],
+                        })
     caller_coverage = _maintenance_caller_coverage()
     contract_digest = _worktree_maintenance_contract_digest(configured, caller_coverage)
     preview_digest = _maintenance_json_digest(
@@ -14420,7 +14472,7 @@ def _recover_worktree_maintenance_by_id(
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    project = _maintenance_project(repository_id)
+    project = _maintenance_project(repository_id, source)
     root = project.local_root
     try:
         canonical_source = source.resolve(strict=True)
@@ -14432,9 +14484,11 @@ def _recover_worktree_maintenance_by_id(
     if binding is None:
         raise AgentError("maintenance_source_unattested")
     if project.project_container is not None:
-        worktrees, temporary, _, _ = _maintenance_project_paths(project)
-        collection = temporary if temporary_binding is not None else worktrees
-        if collection not in canonical_source.parents or worktrees not in binding.canonical_source_path.parents:
+        worktrees, _, _, _ = _maintenance_project_paths(project)
+        if (
+            worktrees not in binding.canonical_source_path.parents
+            or temporary_binding is None and worktrees not in canonical_source.parents
+        ):
             raise AgentError("maintenance_source_outside_project")
     root_identity = root.stat(follow_symlinks=False)
     common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
@@ -14548,7 +14602,7 @@ def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    project = _maintenance_project(repository_id)
+    project = _maintenance_project(repository_id, source)
     root = project.local_root
     worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
     try:
@@ -14614,9 +14668,9 @@ def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
     try:
-        project = _maintenance_project(repository_id)
+        project = _maintenance_project(repository_id, source)
         root = project.local_root
-        worktree_root, temporary_root, archive_root, _ = _maintenance_project_paths(project)
+        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
         lifecycle = _worktree_lifecycle_store()
         binding = lifecycle.binding_for_temporary_source(canonical_source)
@@ -14656,7 +14710,6 @@ def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
             source_root=binding.canonical_source_path,
             allowed_source_roots=(worktree_root,),
             archive_root=archive_root,
-            temporary_source_root=temporary_root if project.project_container is not None else None,
         )
         candidate = next(
             (
@@ -14701,7 +14754,7 @@ def _apply_worktree_by_id(repository_id: str, source: Path) -> Any:
         raise AgentError("maintenance_source_unattested") from exc
     _require_worktree_maintenance_approval(repository_id, source)
     try:
-        project = _maintenance_project(repository_id)
+        project = _maintenance_project(repository_id, source)
         root = project.local_root
         worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
@@ -14780,9 +14833,9 @@ def _apply_temporary_by_id(repository_id: str, source: Path) -> Any:
         raise AgentError("maintenance_selection_invalid")
     _require_worktree_maintenance_approval(repository_id, source)
     try:
-        project = _maintenance_project(repository_id)
+        project = _maintenance_project(repository_id, source)
         root = project.local_root
-        worktree_root, temporary_root, archive_root, _ = _maintenance_project_paths(project)
+        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
         lifecycle = _worktree_lifecycle_store()
         binding = lifecycle.binding_for_temporary_source(canonical_source)
@@ -14810,7 +14863,6 @@ def _apply_temporary_by_id(repository_id: str, source: Path) -> Any:
             source_root=binding.canonical_source_path,
             allowed_source_roots=(worktree_root,),
             archive_root=archive_root,
-            temporary_source_root=temporary_root if project.project_container is not None else None,
         )
         candidate = next(
             (

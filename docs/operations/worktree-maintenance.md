@@ -4,7 +4,9 @@ Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine er
 
 ## Vorschau und erste Freigabe
 
-Für jedes Projekt wird in der Hive-Konfiguration unter `repositories` ein eigener Eintrag gepflegt. `project_container` enthält den absoluten Pfad zum bestätigten Projektordner. Hive prüft das Git-Repository in `project_container/repo` gegen die registrierte Remote-Identität und den Standardbranch. Die Arbeitskopien, temporären Läufe, Archive und Wiederherstellungen liegen darunter in `.hive/worktrees`, `.hive/tmp`, `.hive/archives` und `.hive/restores`. Der Installationsordner liefert die Konfiguration. Jeder Projekteintrag bestimmt seinen eigenen Git- und Speicherpfad.
+Für jedes Projekt wird in `codex-maintenance.json` unter `repositories` ein eigener Eintrag gepflegt. Die Datei verwendet das Schema der Hive-Konfiguration und hat eine leere `principals`-Liste. Der Installer übernimmt sie, wenn sie im geprüften Release enthalten ist, und bindet sie über das Manifest an die installierte Generation. Die Pilotsteuerung bezieht ihre Konfiguration weiterhin aus `codex-hive.json`.
+
+`project_container` enthält den absoluten Pfad zum bestätigten Projektordner. Hive prüft das Git-Repository in `project_container/repo` gegen die registrierte Remote-Identität und den Standardbranch. Die Arbeitskopien, temporären Läufe, Archive und Wiederherstellungen liegen in `.hive/worktrees`, `.hive/tmp`, `.hive/archives` und `.hive/restores` des Projekts.
 
 Ältere Konfigurationen ohne `project_container` verwenden ihre bisherigen Pfade, wenn die Konfiguration aus dem verifizierten Git-Checkout geladen wird. Die Vorschau meldet fehlgeschlagene Git-Identitätsprüfungen pro Projekt.
 
