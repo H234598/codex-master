@@ -13887,7 +13887,10 @@ def _worktree_maintenance_contract_digest(
         "repository_id",
         "repository_config_digest",
         "repository_root",
+        "status",
+        "reason",
         "worktree_root",
+        "temporary_root",
         "archive_root",
         "restore_root",
         "git_common_directory",
@@ -13907,56 +13910,98 @@ def _worktree_maintenance_contract_digest(
     return _maintenance_json_digest(contract)
 
 
+def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
+    try:
+        config_root = repo_root().resolve(strict=True)
+    except OSError as exc:
+        raise AgentError("maintenance_repository_root_unavailable") from exc
+    try:
+        classes = load_agent_class_catalog(config_root / "codex-agent-classes.json")
+        config = load_hive_config(config_root / "codex-hive.json", classes)
+    except (OSError, AgentError, HiveConfigError) as exc:
+        raise AgentError("maintenance_repository_configuration_unavailable") from exc
+
+    bindings = []
+    for item in config.repositories:
+        location = item.get("project_container")
+        container = Path(location) if isinstance(location, str) else None
+        bindings.append(RepositoryBinding(
+            repo_id=item["repo_id"],
+            remote_identity=item["remote_identity"],
+            local_root=container / "repo" if container is not None else config_root,
+            default_branch=item["default_branch"],
+            config_digest=item["config_digest"],
+            project_container=container,
+        ))
+    roots = tuple(binding.project_container or binding.local_root for binding in bindings)
+    for index, root in enumerate(roots):
+        if any(root.is_relative_to(other) or other.is_relative_to(root) for other in roots[:index]):
+            raise AgentError("maintenance_project_containers_overlap")
+    return RepositoryRegistry(bindings), tuple(bindings)
+
+
+def _maintenance_project(repository_id: str) -> RepositoryBinding:
+    registry, _ = _maintenance_repository_registry()
+    try:
+        binding = registry.get(repository_id)
+    except RepositoryError as exc:
+        raise AgentError("repository_unknown") from exc
+    validation = registry.validate(repository_id)
+    if not validation.allowed:
+        raise AgentError(validation.reason_code)
+    return binding
+
+
+def _maintenance_project_paths(binding: RepositoryBinding) -> tuple[Path, Path, Path, Path]:
+    if binding.project_container is None:
+        # Keep the existing layout for configurations loaded from a verified checkout.
+        root = binding.local_root
+        worktrees = root / ".codex-master-worktrees"
+        return worktrees, worktrees, root / ".hive-archive", root / ".hive-restores"
+    hive = binding.project_container / ".hive"
+    directories = (hive / "worktrees", hive / "tmp", hive / "archives", hive / "restores")
+    try:
+        if any(path.resolve(strict=False) != path for path in directories):
+            raise AgentError("maintenance_project_storage_untrusted")
+    except (OSError, RuntimeError) as exc:
+        raise AgentError("maintenance_project_storage_untrusted") from exc
+    return directories
+
+
 def _worktree_maintenance_plan() -> dict[str, object]:
     """Build a read-only preview and bind its contract to canonical project state."""
     from the_hive.maintenance import (
         MaintenanceError,
         ProjectPolicy,
         _open_tree,
+        _assert_no_open_tree_references,
         scan_candidates,
     )
 
-    try:
-        root = repo_root().resolve(strict=True)
-    except OSError as exc:
-        raise AgentError("maintenance_repository_root_unavailable") from exc
-    try:
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        config = load_hive_config(root / "codex-hive.json", classes)
-    except (OSError, AgentError, HiveConfigError) as exc:
-        raise AgentError("maintenance_repository_configuration_unavailable") from exc
-    repositories: list[RepositoryBinding] = []
-    for item in config.repositories:
-        if item["repo_id"] != "codex-master":
-            raise AgentError("maintenance_repository_root_unavailable")
-        repositories.append(
-            RepositoryBinding(
-                repo_id=item["repo_id"],
-                remote_identity=item["remote_identity"],
-                local_root=root,
-                default_branch=item["default_branch"],
-                config_digest=item["config_digest"],
-            )
-        )
-    registry = RepositoryRegistry(repositories)
+    registry, repositories = _maintenance_repository_registry()
     configured = []
-    policies = []
     candidates = []
     lifecycle = _worktree_lifecycle_store(read_only=True)
-    root_fd, root_info, root_mount_id = _open_tree(root)
     try:
         mount_namespace_inode = os.stat("/proc/self/ns/mnt").st_ino
     except OSError as exc:
-        os.close(root_fd)
         raise AgentError("maintenance_mount_namespace_unavailable") from exc
-    try:
+    with contextlib.ExitStack() as stack:
         for binding in repositories:
             validation = registry.validate(binding.repo_id)
             if not validation.allowed:
-                raise AgentError("repository_not_eligible")
-            worktree_root = root / ".codex-master-worktrees"
-            archive_root = root / ".hive-archive"
-            restore_root = root / ".hive-restores"
+                configured.append({
+                    "repository_id": binding.repo_id,
+                    "repository_config_digest": binding.config_digest,
+                    "repository_root": str(binding.local_root),
+                    "status": "protected",
+                    "reason": validation.reason_code,
+                })
+                continue
+            root = binding.local_root
+            worktree_root, temporary_root, archive_root, restore_root = _maintenance_project_paths(binding)
+            root_fd, root_info, root_mount_id = _open_tree(root)
+            stack.callback(os.close, root_fd)
             common_text = RepositoryRegistry._git(
                 root, "rev-parse", "--path-format=absolute", "--git-common-dir"
             )
@@ -14044,6 +14089,7 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                 "mount_namespace_inode": mount_namespace_inode,
                 "repository_mount_id": root_mount_id,
                 "worktree_root": str(worktree_root),
+                "temporary_root": str(temporary_root),
                 "worktree_root_identity": worktree_identity,
                 "worktree_root_mount_id": worktree_mount_id,
                 "archive_root": str(archive_root),
@@ -14066,84 +14112,72 @@ def _worktree_maintenance_plan() -> dict[str, object]:
                 },
             }
             configured.append(project_row)
-            try:
-                children = sorted(worktree_root.iterdir(), key=lambda path: path.name)
-            except FileNotFoundError:
-                children = []
-            except OSError as exc:
-                raise AgentError("maintenance_project_scan_unavailable") from exc
-            for source in children:
-                if source.name.startswith("."):
-                    continue
+            for source_collection in dict.fromkeys((worktree_root, temporary_root)):
                 try:
-                    info = source.lstat()
-                except OSError:
-                    candidates.append(
-                        {
-                            "source": str(source),
-                            "eligible": False,
-                            "reasons": ["source_unavailable"],
-                        }
+                    children = sorted(source_collection.iterdir(), key=lambda path: path.name)
+                except FileNotFoundError:
+                    children = []
+                except OSError as exc:
+                    raise AgentError("maintenance_project_scan_unavailable") from exc
+                for source in children:
+                    if source.name.startswith("."):
+                        continue
+                    try:
+                        info = source.lstat()
+                    except OSError:
+                        candidates.append(
+                            {
+                                "source": str(source),
+                                "eligible": False,
+                                "reasons": ["source_unavailable"],
+                            }
+                        )
+                        continue
+                    if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
+                        info.st_mode
+                    ):
+                        candidates.append(
+                            {
+                                "source": str(source),
+                                "eligible": False,
+                                "reasons": ["source_not_real_directory"],
+                            }
+                        )
+                        continue
+                    policy = ProjectPolicy(
+                        source_root=source,
+                        allowed_source_roots=(source_collection,),
+                        archive_root=archive_root,
+                        temporary_source_root=temporary_root if binding.project_container is not None else None,
                     )
-                    continue
-                if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
-                    info.st_mode
-                ):
-                    candidates.append(
-                        {
-                            "source": str(source),
-                            "eligible": False,
-                            "reasons": ["source_not_real_directory"],
-                        }
-                    )
-                    continue
-                policy = ProjectPolicy(
-                    source_root=source,
-                    allowed_source_roots=(worktree_root,),
-                    archive_root=archive_root,
-                )
-                policies.append(policy)
-                for candidate in scan_candidates(
-                    (policy,), lifecycle, now=int(time.time())
-                ):
-                    reasons = list(candidate.reasons)
-                    eligible = candidate.eligible
-                    host_gate = "not_checked"
-                    if eligible:
-                        try:
-                            if candidate.temporary:
-                                from the_hive.maintenance import (
-                                    _assert_no_open_tree_references,
-                                )
-
+                    for candidate in scan_candidates(
+                        (policy,), lifecycle, now=int(time.time())
+                    ):
+                        reasons = list(candidate.reasons)
+                        eligible = candidate.eligible
+                        host_gate = "not_checked"
+                        if eligible:
+                            try:
                                 _assert_no_open_tree_references((candidate.source,))
-                            else:
-                                from the_hive.maintenance import (
-                                    _assert_no_open_tree_references,
-                                )
-
-                                _assert_no_open_tree_references((candidate.source,))
-                            host_gate = "clear_at_preview"
-                        except MaintenanceError as exc:
-                            host_gate = str(exc)
-                            eligible = False
-                            reasons.append(host_gate)
-                    candidates.append(
-                        {
-                            "repository_id": binding.repo_id,
-                            "source": str(candidate.source),
-                            "temporary": candidate.temporary,
-                            "eligible": eligible,
-                            "reasons": reasons,
-                            "last_use_ended_at": candidate.last_use_ended_at,
-                            "allocated_bytes": candidate.allocated_bytes,
-                            "source_identity": candidate.source_identity,
-                            "source_manifest_sha256": candidate.source_manifest_sha256,
-                            "host_gate": host_gate,
-                        }
-                    )
-    finally:
-        os.close(root_fd)
+                                host_gate = "clear_at_preview"
+                            except MaintenanceError as exc:
+                                host_gate = str(exc)
+                                eligible = False
+                                reasons.append(host_gate)
+                        candidates.append(
+                            {
+                                "repository_id": binding.repo_id,
+                                "source": str(candidate.source),
+                                "temporary": candidate.temporary,
+                                "eligible": eligible,
+                                "reasons": reasons,
+                                "last_use_ended_at": candidate.last_use_ended_at,
+                                "allocated_bytes": candidate.allocated_bytes,
+                                "source_identity": candidate.source_identity,
+                                "source_manifest_sha256": candidate.source_manifest_sha256,
+                                "host_gate": host_gate,
+                            }
+                        )
     caller_coverage = _maintenance_caller_coverage()
     contract_digest = _worktree_maintenance_contract_digest(configured, caller_coverage)
     preview_digest = _maintenance_json_digest(
@@ -14281,32 +14315,8 @@ def _restore_worktree_archive_by_id(
         or destination_name in {".", ".."}
     ):
         raise AgentError("maintenance_restore_selection_invalid")
-    root = repo_root().resolve(strict=True)
-    classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-    config = load_hive_config(root / "codex-hive.json", classes)
-    bindings = []
-    for item in config.repositories:
-        if item["repo_id"] != "codex-master":
-            raise AgentError("repository_local_root_unavailable")
-        bindings.append(
-            RepositoryBinding(
-                repo_id=item["repo_id"],
-                remote_identity=item["remote_identity"],
-                local_root=root,
-                default_branch=item["default_branch"],
-                config_digest=item["config_digest"],
-            )
-        )
-    registry = RepositoryRegistry(bindings)
-    try:
-        registry.get(repository_id)
-    except RepositoryError as exc:
-        raise AgentError("repository_unknown") from exc
-    validation = registry.validate(repository_id)
-    if not validation.allowed:
-        raise AgentError("repository_not_eligible")
-
-    archive_root = root / ".hive-archive"
+    project = _maintenance_project(repository_id)
+    _, _, archive_root, restore_root = _maintenance_project_paths(project)
     archive_root_fd, archive_root_info, archive_mount = _open_tree(archive_root)
     archive_fd = -1
     try:
@@ -14386,7 +14396,6 @@ def _restore_worktree_archive_by_id(
             os.close(archive_fd)
         os.close(archive_root_fd)
 
-    restore_root = root / ".hive-restores"
     ensure_private_dir(restore_root)
     restore_fd, restore_info, restore_mount = _open_tree(restore_root)
     try:
@@ -14411,29 +14420,8 @@ def _recover_worktree_maintenance_by_id(
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    root = repo_root().resolve(strict=True)
-    classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-    config = load_hive_config(root / "codex-hive.json", classes)
-    bindings = []
-    for item in config.repositories:
-        if item["repo_id"] != "codex-master":
-            raise AgentError("repository_local_root_unavailable")
-        bindings.append(
-            RepositoryBinding(
-                repo_id=item["repo_id"],
-                remote_identity=item["remote_identity"],
-                local_root=root,
-                default_branch=item["default_branch"],
-                config_digest=item["config_digest"],
-            )
-        )
-    registry = RepositoryRegistry(bindings)
-    try:
-        registry.get(repository_id)
-    except RepositoryError as exc:
-        raise AgentError("repository_unknown") from exc
-    if not registry.validate(repository_id).allowed:
-        raise AgentError("repository_not_eligible")
+    project = _maintenance_project(repository_id)
+    root = project.local_root
     try:
         canonical_source = source.resolve(strict=True)
     except FileNotFoundError:
@@ -14443,6 +14431,11 @@ def _recover_worktree_maintenance_by_id(
     binding = temporary_binding or lifecycle.binding_for_source(canonical_source)
     if binding is None:
         raise AgentError("maintenance_source_unattested")
+    if project.project_container is not None:
+        worktrees, temporary, _, _ = _maintenance_project_paths(project)
+        collection = temporary if temporary_binding is not None else worktrees
+        if collection not in canonical_source.parents or worktrees not in binding.canonical_source_path.parents:
+            raise AgentError("maintenance_source_outside_project")
     root_identity = root.stat(follow_symlinks=False)
     common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
     if common_text is None:
@@ -14555,34 +14548,12 @@ def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    root = repo_root().resolve(strict=True)
+    project = _maintenance_project(repository_id)
+    root = project.local_root
+    worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
     try:
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        config = load_hive_config(root / "codex-hive.json", classes)
-        bindings = []
-        for item in config.repositories:
-            configured_id = item["repo_id"]
-            if configured_id != "codex-master":
-                raise AgentError("repository_local_root_unavailable")
-            bindings.append(
-                RepositoryBinding(
-                    repo_id=configured_id,
-                    remote_identity=item["remote_identity"],
-                    local_root=root,
-                    default_branch=item["default_branch"],
-                    config_digest=item["config_digest"],
-                )
-            )
-        registry = RepositoryRegistry(bindings)
-        try:
-            registry.get(repository_id)
-        except RepositoryError as exc:
-            raise AgentError("repository_unknown") from exc
-        validation = registry.validate(repository_id)
-        if not validation.allowed:
-            raise AgentError("repository_not_eligible")
         canonical_source = source.resolve(strict=True)
-        source_root = (root / ".codex-master-worktrees").resolve(strict=True)
+        source_root = worktree_root.resolve(strict=True)
         if source_root not in canonical_source.parents:
             raise AgentError("maintenance_source_outside_project")
         lifecycle = _worktree_lifecycle_store()
@@ -14602,7 +14573,6 @@ def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
             or binding.git_common_directory != common
         ):
             raise AgentError("maintenance_source_unattested")
-        archive_root = root / ".hive-archive"
         ensure_private_dir(archive_root)
         archive_fd, archive_info, archive_mount = _open_tree(archive_root)
         try:
@@ -14644,36 +14614,14 @@ def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
     try:
-        root = repo_root().resolve(strict=True)
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        config = load_hive_config(root / "codex-hive.json", classes)
-        bindings = []
-        for item in config.repositories:
-            configured_id = item["repo_id"]
-            if configured_id != "codex-master":
-                raise AgentError("repository_local_root_unavailable")
-            bindings.append(
-                RepositoryBinding(
-                    repo_id=configured_id,
-                    remote_identity=item["remote_identity"],
-                    local_root=root,
-                    default_branch=item["default_branch"],
-                    config_digest=item["config_digest"],
-                )
-            )
-        registry = RepositoryRegistry(bindings)
-        try:
-            registry.get(repository_id)
-        except RepositoryError as exc:
-            raise AgentError("repository_unknown") from exc
-        validation = registry.validate(repository_id)
-        if not validation.allowed:
-            raise AgentError("repository_not_eligible")
+        project = _maintenance_project(repository_id)
+        root = project.local_root
+        worktree_root, temporary_root, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
         lifecycle = _worktree_lifecycle_store()
         binding = lifecycle.binding_for_temporary_source(canonical_source)
         root_info = root.stat(follow_symlinks=False)
-        worktree_root = (root / ".codex-master-worktrees").resolve(strict=True)
+        worktree_root = worktree_root.resolve(strict=True)
         common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
         if common_text is None:
             raise AgentError("repository_git_unavailable")
@@ -14690,7 +14638,6 @@ def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
             or binding.git_common_directory != common
         ):
             raise AgentError("maintenance_source_unattested")
-        archive_root = root / ".hive-archive"
         ensure_private_dir(archive_root)
         from the_hive.maintenance import _open_tree
 
@@ -14709,6 +14656,7 @@ def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
             source_root=binding.canonical_source_path,
             allowed_source_roots=(worktree_root,),
             archive_root=archive_root,
+            temporary_source_root=temporary_root if project.project_container is not None else None,
         )
         candidate = next(
             (
@@ -14753,33 +14701,11 @@ def _apply_worktree_by_id(repository_id: str, source: Path) -> Any:
         raise AgentError("maintenance_source_unattested") from exc
     _require_worktree_maintenance_approval(repository_id, source)
     try:
-        root = repo_root().resolve(strict=True)
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        config = load_hive_config(root / "codex-hive.json", classes)
-        bindings = []
-        for item in config.repositories:
-            configured_id = item["repo_id"]
-            if configured_id != "codex-master":
-                raise AgentError("repository_local_root_unavailable")
-            bindings.append(
-                RepositoryBinding(
-                    repo_id=configured_id,
-                    remote_identity=item["remote_identity"],
-                    local_root=root,
-                    default_branch=item["default_branch"],
-                    config_digest=item["config_digest"],
-                )
-            )
-        registry = RepositoryRegistry(bindings)
-        try:
-            registry.get(repository_id)
-        except RepositoryError as exc:
-            raise AgentError("repository_unknown") from exc
-        validation = registry.validate(repository_id)
-        if not validation.allowed:
-            raise AgentError("repository_not_eligible")
+        project = _maintenance_project(repository_id)
+        root = project.local_root
+        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
-        source_root = (root / ".codex-master-worktrees").resolve(strict=True)
+        source_root = worktree_root.resolve(strict=True)
         if source_root not in canonical_source.parents:
             raise AgentError("maintenance_source_outside_project")
         lifecycle = _worktree_lifecycle_store()
@@ -14800,7 +14726,6 @@ def _apply_worktree_by_id(repository_id: str, source: Path) -> Any:
         )
         if binding.git_common_directory != common:
             raise AgentError("maintenance_source_unattested")
-        archive_root = root / ".hive-archive"
         policy = ProjectPolicy(
             source_root=canonical_source,
             allowed_source_roots=(source_root,),
@@ -14855,32 +14780,14 @@ def _apply_temporary_by_id(repository_id: str, source: Path) -> Any:
         raise AgentError("maintenance_selection_invalid")
     _require_worktree_maintenance_approval(repository_id, source)
     try:
-        root = repo_root().resolve(strict=True)
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        config = load_hive_config(root / "codex-hive.json", classes)
-        configured = []
-        for item in config.repositories:
-            configured_id = item["repo_id"]
-            if configured_id != "codex-master":
-                raise AgentError("repository_local_root_unavailable")
-            configured.append(
-                RepositoryBinding(
-                    repo_id=configured_id,
-                    remote_identity=item["remote_identity"],
-                    local_root=root,
-                    default_branch=item["default_branch"],
-                    config_digest=item["config_digest"],
-                )
-            )
-        registry = RepositoryRegistry(configured)
-        registry.get(repository_id)
-        if not registry.validate(repository_id).allowed:
-            raise AgentError("repository_not_eligible")
+        project = _maintenance_project(repository_id)
+        root = project.local_root
+        worktree_root, temporary_root, archive_root, _ = _maintenance_project_paths(project)
         canonical_source = source.resolve(strict=True)
         lifecycle = _worktree_lifecycle_store()
         binding = lifecycle.binding_for_temporary_source(canonical_source)
         root_info = root.stat(follow_symlinks=False)
-        worktree_root = (root / ".codex-master-worktrees").resolve(strict=True)
+        worktree_root = worktree_root.resolve(strict=True)
         common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
         if common_text is None:
             raise AgentError("repository_git_unavailable")
@@ -14899,11 +14806,11 @@ def _apply_temporary_by_id(repository_id: str, source: Path) -> Any:
             or binding.git_common_directory != common
         ):
             raise AgentError("maintenance_source_unattested")
-        archive_root = root / ".hive-archive"
         policy = ProjectPolicy(
             source_root=binding.canonical_source_path,
             allowed_source_roots=(worktree_root,),
             archive_root=archive_root,
+            temporary_source_root=temporary_root if project.project_container is not None else None,
         )
         candidate = next(
             (

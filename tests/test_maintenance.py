@@ -423,6 +423,65 @@ def _canonical_temp_owner_fixture(tmp_path: Path):
     return root, worktree, worktree_root, lifecycle, binding
 
 
+def test_installed_maintenance_plan_uses_each_configured_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    runtime = tmp_path / "runtime-image"
+    runtime.mkdir()
+    source = Path(server_module.__file__).resolve().parents[2]
+    shutil.copy2(source / "codex-agent-classes.json", runtime / "codex-agent-classes.json")
+    config = json.loads((source / "codex-hive.json").read_text())
+    config["repositories"] = []
+    expected = {}
+    for repo_id in ("codex-master", "katmed-esp", "wrong-origin"):
+        container = tmp_path / repo_id
+        checkout = container / "repo"
+        checkout.mkdir(parents=True)
+        _git(checkout, "init", "-qb", "main")
+        _git(checkout, "-c", "user.email=test@example.invalid", "-c", "user.name=Fixture",
+             "commit", "--allow-empty", "-qm", "base")
+        remote = f"https://github.com/example/{repo_id}.git"
+        _git(checkout, "remote", "add", "origin", remote if repo_id != "wrong-origin"
+             else "https://github.com/example/unrelated.git")
+        config["repositories"].append({
+            "repo_id": repo_id, "remote_identity": remote, "default_branch": "main",
+            "config_digest": "sha256:" + "a" * 64, "project_container": str(container),
+        })
+        expected[repo_id] = container
+        for collection in ("worktrees", "tmp", "archives", "restores"):
+            (container / ".hive" / collection).mkdir(parents=True)
+        (container / ".hive" / "tmp" / "unknown-run").mkdir()
+    (runtime / "codex-hive.json").write_text(json.dumps(config))
+    monkeypatch.setattr(server_module, "repo_root", lambda: runtime)
+    state_root = tmp_path / "state"
+    lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root / "hive"))
+    before = lifecycle.snapshot()
+    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
+    monkeypatch.chdir(expected["katmed-esp"] / "repo")
+
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    projects = {item["repository_id"]: item for item in plan["projects"]}
+    assert projects["wrong-origin"]["reason"] == "repository_remote_mismatch"
+    for repo_id in ("codex-master", "katmed-esp"):
+        project = projects[repo_id]
+        container = expected[repo_id]
+        assert project["repository_root"] == str(container / "repo")
+        assert project["worktree_root"] == str(container / ".hive/worktrees")
+        assert project["archive_root"] == str(container / ".hive/archives")
+        assert project["restore_root"] == str(container / ".hive/restores")
+        assert project["temporary_root"] == str(container / ".hive/tmp")
+        assert server_module._maintenance_project(repo_id).local_root == container / "repo"
+    assert {(item["repository_id"], item["eligible"]) for item in plan["candidates"]} == {
+        ("codex-master", False), ("katmed-esp", False),
+    }
+    foreign = expected["codex-master"] / ".hive/worktrees/foreign"
+    foreign.mkdir()
+    with pytest.raises(server_module.AgentError, match="maintenance_source_outside_project"):
+        server_module._archive_worktree_by_id("katmed-esp", foreign)
+    assert lifecycle.snapshot() == before
+
+
 def _control_reference_inventory(
     monkeypatch: pytest.MonkeyPatch, *, mapped_path: Path | None = None
 ) -> None:

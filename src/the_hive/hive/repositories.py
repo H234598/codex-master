@@ -44,6 +44,7 @@ class RepositoryBinding:
     local_root: Path
     default_branch: str
     config_digest: str
+    project_container: Path | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -58,6 +59,12 @@ class RepositoryBinding:
             raise RepositoryError("invalid_remote_identity")
         if not isinstance(self.local_root, Path) or not self.local_root.is_absolute():
             raise RepositoryError("invalid_repository_root")
+        if self.project_container is not None and (
+            not isinstance(self.project_container, Path)
+            or not self.project_container.is_absolute()
+            or self.local_root != self.project_container / "repo"
+        ):
+            raise RepositoryError("invalid_repository_project_container")
         if not isinstance(self.default_branch, str) or not _BRANCH_RE.fullmatch(
             self.default_branch
         ):

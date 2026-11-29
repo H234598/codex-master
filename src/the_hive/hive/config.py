@@ -339,12 +339,7 @@ def load_hive_config_payload(
         or not isinstance(payload.get("feature_flags"), Mapping)
     ):
         raise HiveConfigError("invalid_hive_config")
-    repositories = tuple(
-        _strict_mapping(
-            value, {"repo_id", "remote_identity", "default_branch", "config_digest"}
-        )
-        for value in payload["repositories"]
-    )
+    repositories = tuple(_repository_config(value) for value in payload["repositories"])
     repo_ids = [value["repo_id"] for value in repositories]
     if len(set(repo_ids)) != len(repo_ids) or any(
         not isinstance(value, str) or not value for value in repo_ids
@@ -401,6 +396,24 @@ def _strict_mapping(value: object, fields: set[str]) -> Mapping[str, object]:
     if not isinstance(value, Mapping) or set(value) != fields:
         raise HiveConfigError("invalid_hive_config_entry")
     return dict(value)
+
+
+def _repository_config(value: object) -> Mapping[str, object]:
+    fields = {"repo_id", "remote_identity", "default_branch", "config_digest"}
+    if not isinstance(value, Mapping) or "project_container" not in value:
+        return _strict_mapping(value, fields)
+    row = _strict_mapping(value, fields | {"project_container"})
+    path = row["project_container"]
+    if (
+        type(path) is not str
+        or not Path(path).is_absolute()
+        or Path(path) == Path("/")
+        or str(Path(path)) != path
+        or ".." in Path(path).parts
+        or any(ord(char) < 32 for char in path)
+    ):
+        raise HiveConfigError("invalid_repository_project_container")
+    return row
 
 
 __all__ = [

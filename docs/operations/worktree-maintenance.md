@@ -4,6 +4,10 @@ Dieses Verfahren zeigt zuerst eine unverbindliche, nur lesende Vorschau. Eine er
 
 ## Vorschau und erste Freigabe
 
+Für jedes Projekt wird in der Hive-Konfiguration unter `repositories` ein eigener Eintrag gepflegt. `project_container` enthält den absoluten Pfad zum bestätigten Projektordner. Hive prüft das Git-Repository in `project_container/repo` gegen die registrierte Remote-Identität und den Standardbranch. Die Arbeitskopien, temporären Läufe, Archive und Wiederherstellungen liegen darunter in `.hive/worktrees`, `.hive/tmp`, `.hive/archives` und `.hive/restores`. Der Installationsordner liefert die Konfiguration. Jeder Projekteintrag bestimmt seinen eigenen Git- und Speicherpfad.
+
+Ältere Konfigurationen ohne `project_container` verwenden ihre bisherigen Pfade, wenn die Konfiguration aus dem verifizierten Git-Checkout geladen wird. Die Vorschau meldet fehlgeschlagene Git-Identitätsprüfungen pro Projekt.
+
 Die Vorschau wird mit folgendem Befehl erzeugt:
 
 ```sh
@@ -36,7 +40,7 @@ the-hive-mcp worktree-maintenance run
 
 Einzelne Archive verwenden `archive` beziehungsweise `archive-temp`; beide nehmen nur Projekt-ID und Quellpfad entgegen. Ein freies Archivziel oder ein vom Aufrufer konstruiertes Kandidatenobjekt wird nicht akzeptiert. Der bestehende Owner enthält einen positiven Apply-Pfad für kontrollierte, belegte Temp-Producer: Er sichert die Quelle im Projektarchiv, übergibt die eigene Quelle an die gebundene Quarantäne und entfernt sie erst nach erneuter Identitäts- und Referenzprüfung. Dieser Pfad ist durch eigene Fixtures geprüft. Der produktive Lauf bleibt dennoch gesperrt, solange Native-Aufrufabdeckung, vollständige Host-Referenzsicht und die übrigen unabhängigen Live-Gates nicht belegt sind. Die Erstfreigabe setzt diese Sicherheitsgates nicht außer Kraft. Archivieren allein entfernt keine Quelle.
 
-Das Archiv liegt im privaten `.hive-archive`-Verzeichnis des kanonischen Projekts. Das State-Verzeichnis speichert ausschließlich Lifecycle-Journal und Freigabe. Restore ist für bereits verifizierte Archive verfügbar. Er akzeptiert eine Archiv-ID statt eines Pfades und restauriert in ein neues privates Ziel unter `.hive-restores`; ein vorhandenes Ziel wird nicht überschrieben.
+Bei Projekten mit `project_container` liegt das Archiv in `.hive/archives`. Das State-Verzeichnis speichert ausschließlich Lifecycle-Journal und Freigabe. Restore ist für bereits verifizierte Archive verfügbar. Er akzeptiert eine Archiv-ID und erstellt ein neues privates Ziel unter `.hive/restores`. Ein vorhandenes Ziel bleibt erhalten.
 
 ```sh
 the-hive-mcp worktree-maintenance restore \

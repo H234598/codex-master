@@ -42,6 +42,7 @@ class ProjectPolicy:
     large_inactive_seconds: int = 7 * 86400
     large_bytes: int = 10 * 1024**3
     temporary_age_seconds: int = 7 * 86400
+    temporary_source_root: Path | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2126,6 +2127,14 @@ def scan_candidates(
                 if not binding_busy:
                     for producer in lifecycle.temporary_producers(binding):
                         temp_path = Path(str(producer["path"]))
+                        if policy.temporary_source_root is not None:
+                            if policy.temporary_source_root not in temp_path.parents:
+                                continue
+                            try:
+                                if temp_path.resolve(strict=True) != temp_path:
+                                    continue
+                            except (OSError, RuntimeError):
+                                continue
                         ended_at = producer.get("ended_at")
                         if type(ended_at) is not int or now < ended_at:
                             continue
