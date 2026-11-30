@@ -70,6 +70,13 @@
       "project_container": "/home/teladi/Projekte/Virt-Mic-Paw",
       "remote_identity": "https://github.com/H234598/Virt-Mic-Paw.git",
       "repo_id": "Virt-Mic-Paw"
+    },
+    {
+      "config_digest": "sha256:7e9954866659639d5de8a5f76233b4799be6df9ed4199b3f51ca1ebbb15f7e73",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/justanotherstreamtorip",
+      "remote_identity": "https://github.com/H234598/justanotherstreamtorip.git",
+      "repo_id": "justanotherstreamtorip"
     }
   ],
   "schema_version": 1
