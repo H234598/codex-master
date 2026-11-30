@@ -77,6 +77,13 @@
       "project_container": "/home/teladi/Projekte/justanotherstreamtorip",
       "remote_identity": "https://github.com/H234598/justanotherstreamtorip.git",
       "repo_id": "justanotherstreamtorip"
+    },
+    {
+      "config_digest": "sha256:1fd54cac8ac36cc512d86587fb6cd6f5cee51efd1c8eeac24f80d19319b3cb68",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/turing-smart-screen-python",
+      "remote_identity": "https://github.com/mathoudebine/turing-smart-screen-python",
+      "repo_id": "turing-smart-screen-python"
     }
   ],
   "schema_version": 1
