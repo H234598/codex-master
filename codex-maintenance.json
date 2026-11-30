@@ -49,6 +49,13 @@
       "project_container": "/home/teladi/Projekte/corosync-qnetd-openwrt-mips",
       "remote_identity": "https://github.com/H234598/corosync-qnetd-openwrt-mips.git",
       "repo_id": "corosync-qnetd-openwrt-mips"
+    },
+    {
+      "config_digest": "sha256:cd606aab64c65f58f8aebde29c2cd4fe968ebf9c98a0a99d490137b3b73d8ac9",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/CatMed",
+      "remote_identity": "https://github.com/Telacore/CatMed.git",
+      "repo_id": "CatMed"
     }
   ],
   "schema_version": 1
