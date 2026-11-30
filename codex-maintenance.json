@@ -56,6 +56,13 @@
       "project_container": "/home/teladi/Projekte/CatMed",
       "remote_identity": "https://github.com/Telacore/CatMed.git",
       "repo_id": "CatMed"
+    },
+    {
+      "config_digest": "sha256:ed6d4a9bd3f6bda3f0378e284c1ec4f0957397ebc7f4624c591719a291bd317e",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/ATPlayer",
+      "remote_identity": "https://github.com/H234598/ATPlayer.git",
+      "repo_id": "ATPlayer"
     }
   ],
   "schema_version": 1
