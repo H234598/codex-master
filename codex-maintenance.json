@@ -42,6 +42,13 @@
       "project_container": "/home/teladi/Projekte/speed-of-cinnamon",
       "remote_identity": "https://github.com/H234598/speed-of-cinnamon.git",
       "repo_id": "speed-of-cinnamon"
+    },
+    {
+      "config_digest": "sha256:2f58ba6cb40263f94008830a78879e9624ed8806f4e96286956cca28a3dfdbda",
+      "default_branch": "master",
+      "project_container": "/home/teladi/Projekte/corosync-qnetd-openwrt-mips",
+      "remote_identity": "https://github.com/H234598/corosync-qnetd-openwrt-mips.git",
+      "repo_id": "corosync-qnetd-openwrt-mips"
     }
   ],
   "schema_version": 1
