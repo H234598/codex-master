@@ -63,6 +63,13 @@
       "project_container": "/home/teladi/Projekte/ATPlayer",
       "remote_identity": "https://github.com/H234598/ATPlayer.git",
       "repo_id": "ATPlayer"
+    },
+    {
+      "config_digest": "sha256:7bbccc10872791702b5c4bf9fcded01f9e2fad337dc71dab0a9a039b0973cbb1",
+      "default_branch": "main",
+      "project_container": "/home/teladi/Projekte/Virt-Mic-Paw",
+      "remote_identity": "https://github.com/H234598/Virt-Mic-Paw.git",
+      "repo_id": "Virt-Mic-Paw"
     }
   ],
   "schema_version": 1
