@@ -25,7 +25,10 @@ Setze Astra nur in begründeten Ausnahmefällen ein, wenn Luna und Sol für den
 konkreten Auftrag nachweisbar nicht ausreichen. Wähle Astra ausdrücklich,
 halte die Begründung im Auftrag fest und begrenze den Einsatz auf den
 betroffenen Prüfschritt. Automatische Defaults und Fallbacks dürfen Astra
-nicht wählen. Diese Ausnahmebedingungen gelten auch für Reviews.
+nicht wählen. Die verwaltete Modellauswahl lässt Astra nur für komplexe
+Aufgaben zu, für die keine aktuell qualifizierte Luna- oder Sol-Kombination
+die Anforderungen erfüllt. Sie hält diesen Grund im Entscheidungsprotokoll
+fest. Diese Ausnahmebedingungen gelten auch für Reviews.
 
 ## Hive-wide replacement and cutover policy
 

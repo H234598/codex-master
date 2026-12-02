@@ -20754,6 +20754,7 @@ def redact_list(items: list[str], max_items: int = 50) -> list[str]:
 
 _RESOLUTION_SELECTION_REASON_CODES = frozenset(
     {
+        "astra_no_qualified_alternative",
         "class_auto_selected",
         "default_model_unavailable",
         "lifecycle_alias_normalized",
@@ -20806,39 +20807,19 @@ def _sanitize_assignment_selection(value: Any) -> dict[str, Any] | None:
     model_policy = models_by_id.get(effective_values["model"])
     if class_policy is None or model_policy is None:
         return None
-    scope_kind = "write" if "write" in class_policy.supported_scopes else "read"
+    # Audit records describe a past decision. Validate the tuple without
+    # substituting present-day model availability for its admission evidence.
     try:
-        decision = resolve_agent_selection(
-            ResolutionRequest(
-                scope_kind=scope_kind,
-                complexity="simple" if model_policy.family == "spark" else "complex",
-                requested_class=effective_values["class"],
-                requested_lifecycle=effective_values["lifecycle"],
-                requested_model=effective_values["model"],
-                requested_reasoning=effective_values["reasoning"],
-                spark_eligible=model_policy.family == "spark",
-            ),
-            classes=classes,
-            models=models,
-            available_models={item.model_id for item in models},
+        validate_canonical_agent_tuple(
+            class_policy,
+            model_policy,
+            effective_values["lifecycle"],
+            effective_values["reasoning"],
         )
-    except Exception:
-        return None
-    if (
-        decision.class_id != effective_values["class"]
-        or decision.lifecycle != effective_values["lifecycle"]
-        or decision.model != effective_values["model"]
-        or decision.reasoning != effective_values["reasoning"]
-    ):
+    except ValueError:
         return None
 
-    sanitized: dict[str, Any] = {
-        "schema_version": 1,
-        "class": decision.class_id,
-        "lifecycle": decision.lifecycle,
-        "model": decision.model,
-        "reasoning": decision.reasoning,
-    }
+    sanitized: dict[str, Any] = {"schema_version": 1, **effective_values}
 
     requested = value.get("requested")
     if isinstance(requested, dict):

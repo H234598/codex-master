@@ -597,6 +597,20 @@ def resolve_agent_selection(
 
     validate_canonical_agent_tuple(class_policy, model, lifecycle, reasoning)
 
+    if gpt_model_family(model.model_id) == "astra":
+        if any(
+            gpt_model_family(alternative.model_id) in {"luna", "sol"}
+            and any(
+                REASONING_RANK[level] >= REASONING_RANK[reasoning]
+                for level in _allowed_reasoning_levels(
+                    alternative, class_policy, lifecycle
+                )
+            )
+            for alternative in candidates
+        ):
+            raise ValueError("astra_qualified_alternative_available")
+        reasons.append("astra_no_qualified_alternative")
+
     fallback_codes = {
         "requested_class_unavailable",
         "requested_lifecycle_outside_class",

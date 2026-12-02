@@ -24,6 +24,7 @@ from the_hive.usage_snapshot import (
 from the_hive.server import (
     AgentError,
     _main_cli_impl,
+    _sanitize_assignment_selection,
     agent_base_args,
     agent_selection_options,
     public_resolution_decision,
@@ -1420,6 +1421,11 @@ def test_astra_requires_explicit_selection_and_cannot_be_a_fallback() -> None:
             ResolutionRequest("read", "simple", requested_model=astra.model_id),
             **inputs,
         )
+    with pytest.raises(ValueError, match="astra_qualified_alternative_available"):
+        resolve_agent_selection(
+            ResolutionRequest("read", "complex", requested_model=astra.model_id),
+            **(inputs | {"available_models": {"gpt-5.6-luna", astra.model_id}}),
+        )
     decision = resolve_agent_selection(
         ResolutionRequest(
             "read",
@@ -1430,3 +1436,19 @@ def test_astra_requires_explicit_selection_and_cannot_be_a_fallback() -> None:
         **inputs,
     )
     assert (decision.model, decision.reasoning) == (astra.model_id, "high")
+    assert "astra_no_qualified_alternative" in decision.reason_codes
+    low_luna = ModelPolicy("gpt-6-luna", "luna", 10, ("low",), ("read",))
+    decision_with_low_luna = resolve_agent_selection(
+        ResolutionRequest("read", "complex", requested_model=astra.model_id),
+        classes=(worker,),
+        models=(low_luna, astra),
+        available_models={low_luna.model_id, astra.model_id},
+    )
+    assert (decision_with_low_luna.model, decision_with_low_luna.reasoning) == (
+        astra.model_id,
+        "high",
+    )
+    saved = _sanitize_assignment_selection(public_resolution_decision(decision))
+    assert saved is not None
+    assert saved["model"] == astra.model_id
+    assert "astra_no_qualified_alternative" in saved["reason_codes"]
