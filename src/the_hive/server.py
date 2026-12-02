@@ -1467,16 +1467,52 @@ def _resource_gate_runtime_scope(runtime: ResourceGateRuntime) -> Iterator[None]
             collect_native_originals_on_owner_thread()
 
 
+def _resource_gate_inputs(
+    state: HiveStateStore,
+    *,
+    hive_runtime: HiveRuntime | None = None,
+    monitor_self_cgroup: bool = False,
+) -> ResourceGateRuntime:
+    expected_boot_id = read_current_resource_boot_id()
+    try:
+        snapshot = (
+            build_approved_cgroup_runtime(monitor_self_cgroup=True)
+            if monitor_self_cgroup
+            else build_approved_cgroup_runtime()
+        )
+    except Exception:
+        snapshot = None
+    ready = (
+        type(snapshot) is ApprovedCgroupRuntimeV1
+        and type(snapshot.profile) is CgroupProfileV1
+        and type(snapshot.adapter) is SystemdUserCgroupAdapter
+        and type(snapshot.preflight) is CgroupPreflightV1
+        and snapshot.profile.cpuset_cpus == APPROVED_CPUSET
+        and snapshot.preflight.unified_v2 is True
+        and REQUIRED_CONTROLLERS.issubset(snapshot.preflight.controllers)
+        and REQUIRED_CONTROLLERS.issubset(snapshot.preflight.subtree_controllers)
+        and set(snapshot.profile.cpuset_cpus).issubset(snapshot.preflight.parent_effective_cpuset)
+        and snapshot.preflight.io_physical_isolation_proven is False
+    )
+    return ResourceGateRuntime(
+        state=state,
+        expected_boot_id=expected_boot_id,
+        now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
+        monotonic_ns=time.monotonic_ns,
+        cgroup_profile=snapshot.profile if ready else None,
+        cgroup_adapter=snapshot.adapter if ready else None,
+        h2_ready=ready,
+        hive_runtime=hive_runtime,
+    )
+
+
 def _compose_resource_gate_runtime(
     *,
-    monitor_self_cgroup: bool = False,
     repository_roots: Mapping[str, Path] | None = None,
     lifecycle_source: Any = None,
 ) -> ResourceGateRuntime | None:
     """Bind one authorized Hive state to the G5 callflow; no fallback store exists."""
 
-    if type(monitor_self_cgroup) is not bool:
-        return None
     try:
         options: dict[str, object] = {
             "repository_roots": repository_roots,
@@ -1492,55 +1528,7 @@ def _compose_resource_gate_runtime(
             state = hive_runtime.state
             if not isinstance(state, HiveStateStore):
                 return None
-            expected_boot_id = read_current_resource_boot_id()
-
-            cgroup_profile = None
-            cgroup_adapter = None
-            h2_ready = False
-            try:
-                snapshot = (
-                    build_approved_cgroup_runtime(monitor_self_cgroup=True)
-                    if monitor_self_cgroup
-                    else build_approved_cgroup_runtime()
-                )
-            except Exception:
-                pass
-            else:
-                if type(snapshot) is ApprovedCgroupRuntimeV1:
-                    profile = snapshot.profile
-                    adapter = snapshot.adapter
-                    preflight = snapshot.preflight
-                else:
-                    profile = None
-                    adapter = None
-                    preflight = None
-                if (
-                    type(profile) is CgroupProfileV1
-                    and type(adapter) is SystemdUserCgroupAdapter
-                    and type(preflight) is CgroupPreflightV1
-                    and profile.cpuset_cpus == APPROVED_CPUSET
-                    and preflight.unified_v2 is True
-                    and REQUIRED_CONTROLLERS.issubset(preflight.controllers)
-                    and REQUIRED_CONTROLLERS.issubset(preflight.subtree_controllers)
-                    and set(APPROVED_CPUSET).issubset(preflight.parent_effective_cpuset)
-                    and set(profile.cpuset_cpus).issubset(
-                        preflight.parent_effective_cpuset
-                    )
-                    and preflight.io_physical_isolation_proven is False
-                ):
-                    cgroup_profile = profile
-                    cgroup_adapter = adapter
-                    h2_ready = True
-            result = ResourceGateRuntime(
-                state=state,
-                expected_boot_id=expected_boot_id,
-                now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
-                monotonic_ns=time.monotonic_ns,
-                cgroup_profile=cgroup_profile,
-                cgroup_adapter=cgroup_adapter,
-                h2_ready=h2_ready,
-                hive_runtime=hive_runtime,
-            )
+            result = _resource_gate_inputs(state, hive_runtime=hive_runtime)
             owner.pop_all()
             return result
 
@@ -1716,12 +1704,25 @@ def _resource_operator_document(
     return document
 
 
-def run_resource_monitor() -> None:
-    """Run the monitor with only the central composer's authorized Hive state."""
-
-    runtime = _compose_resource_gate_runtime(monitor_self_cgroup=True)
-    if runtime is None:
+def _open_resource_monitor_state() -> HiveStateStore:
+    """Open the installed monitor's existing, private resource state."""
+    _runtime_layout().read_attested_file("bin/the-hive-resource-monitor")
+    root = Path.home() / ".local/state/codex-master-mcp"
+    if STATE_ROOT != root:
         raise AgentError("resource_monitor_unavailable")
+    state = HiveStateStore(root / "hive", create=False)
+    with state.read_existing_locked():
+        return state
+
+
+def run_resource_monitor() -> None:
+    """Publish host measurements from the monitor's restricted service environment."""
+
+    try:
+        state = _open_resource_monitor_state()
+        runtime = _resource_gate_inputs(state, monitor_self_cgroup=True)
+    except (AgentError, OSError, ValueError) as error:
+        raise AgentError("resource_monitor_unavailable") from error
     with runtime:
         run_resource_monitor_loop(
             runtime.state,

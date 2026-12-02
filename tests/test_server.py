@@ -35,7 +35,7 @@ import the_hive.server as server_module
 import the_hive.resource_cgroup as resource_cgroup
 from the_hive import __version__
 from the_hive.hive.types import TaskComplexity
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.worktree_lifecycle import WorktreeLifecycleError, WorktreeLifecycleStore
 from the_hive.masterjet_runtime import MasterjetRuntime
@@ -2901,11 +2901,13 @@ class ServerHelpersTest(unittest.TestCase):
                 self.assertFalse(cgroup_preflight())
 
             with (
+                patch.object(server_module, "_open_resource_monitor_state", return_value=state) as open_state,
                 patch.object(
                     server_module,
-                    "_compose_resource_gate_runtime",
+                    "_resource_gate_inputs",
                     return_value=runtime,
                 ) as compose,
+                patch.object(server_module, "build_current_hive_runtime", side_effect=AssertionError),
                 patch.object(
                     server_module,
                     "run_resource_monitor_loop",
@@ -2914,14 +2916,15 @@ class ServerHelpersTest(unittest.TestCase):
             ):
                 self.assertIsNone(server_module.run_resource_monitor())
 
-            compose.assert_called_once_with(monitor_self_cgroup=True)
+            open_state.assert_called_once_with()
+            compose.assert_called_once_with(state, monitor_self_cgroup=True)
             monitor.assert_called_once()
 
             with (
                 patch.object(
                     server_module,
-                    "_compose_resource_gate_runtime",
-                    return_value=None,
+                    "_open_resource_monitor_state",
+                    side_effect=HiveStateError("state_directory_unavailable"),
                 ),
                 patch.object(
                     server_module, "run_resource_monitor_loop"
@@ -2932,6 +2935,28 @@ class ServerHelpersTest(unittest.TestCase):
                 ):
                     server_module.run_resource_monitor()
             unavailable_monitor.assert_not_called()
+
+    def test_resource_monitor_state_requires_the_installed_canonical_store(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / ".local/state/codex-master-mcp"
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.object(server_module, "STATE_ROOT", root),
+                patch.object(server_module, "_runtime_layout") as installed_layout,
+            ):
+                with self.assertRaises(HiveStateError):
+                    server_module._open_resource_monitor_state()
+                self.assertFalse(root.exists())
+                state = HiveStateStore(root / "hive")
+                with state.locked():
+                    pass
+                self.assertEqual(server_module._open_resource_monitor_state().physical_identity, state.physical_identity)
+                installed_layout.return_value.read_attested_file.assert_called_with("bin/the-hive-resource-monitor")
+                with patch.object(server_module, "STATE_ROOT", home / "other"):
+                    with self.assertRaisesRegex(AgentError, "^resource_monitor_unavailable$"):
+                        server_module._open_resource_monitor_state()
+                self.assertFalse((home / "other").exists())
 
     def test_resource_monitor_cgroup_preflight_uses_pinned_control_group_and_fails_closed(
         self,
