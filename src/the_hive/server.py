@@ -28694,8 +28694,11 @@ def _fleet_pinned_executable(
     if supplied is None:
         found = shutil.which("codex" if runner is RunnerKind.CODEX_CLI else "gemini")
         if found is None:
-            raise AgentError("fleet_executable_unavailable")
-        path = Path(found)
+            if runner is not RunnerKind.CODEX_CLI:
+                raise AgentError("fleet_executable_unavailable")
+            path = _canonical_codex_wrapper_path()
+        else:
+            path = Path(found)
     elif isinstance(supplied, Path):
         path = supplied
     else:

@@ -344,10 +344,12 @@ def _default_model_family(request: ResolutionRequest, lifecycle: str) -> str:
     return "luna"
 
 
-def _default_reasoning(model: ModelPolicy, lifecycle: str) -> str:
+def _default_reasoning(complexity: str, lifecycle: str) -> str:
     if lifecycle == "persistent":
         return "xhigh"
-    if lifecycle == "binding":
+    if complexity == "simple":
+        return "low"
+    if lifecycle == "binding" or complexity == "complex":
         return "high"
     return "medium"
 
@@ -371,6 +373,7 @@ def _clamp_reasoning(
     model: ModelPolicy,
     class_policy: AgentClassPolicy,
     lifecycle: str,
+    default_reasoning: str,
     reasons: list[str],
 ) -> str:
     allowed = _allowed_reasoning_levels(model, class_policy, lifecycle)
@@ -378,7 +381,7 @@ def _clamp_reasoning(
         raise ValueError("no_compatible_reasoning_level")
     if requested not in REASONING_RANK:
         reasons.append("requested_reasoning_unsupported")
-        requested = _default_reasoning(model, lifecycle)
+        requested = default_reasoning
     target_rank = REASONING_RANK[requested]
     selected = min(
         allowed,
@@ -438,6 +441,12 @@ def resolve_agent_selection(
         for item in source_models
     ):
         raise ValueError("retired_model_unavailable")
+    if (
+        request.requested_model is not None
+        and gpt_model_family(request.requested_model) == "astra"
+        and request.complexity != "complex"
+    ):
+        raise ValueError("astra_requires_complex_task")
     model_values = tuple(
         item
         for item in source_models
@@ -573,14 +582,16 @@ def resolve_agent_selection(
         if requested_reasoning is not None and requested_reasoning != reasoning:
             reasons.append("requested_reasoning_outside_limits")
     else:
+        default_reasoning = _default_reasoning(request.complexity, lifecycle)
         if requested_reasoning is None:
-            requested_reasoning = _default_reasoning(model, lifecycle)
+            requested_reasoning = default_reasoning
             reasons.append("reasoning_defaulted")
         reasoning = _clamp_reasoning(
             requested_reasoning,
             model=model,
             class_policy=class_policy,
             lifecycle=lifecycle,
+            default_reasoning=default_reasoning,
             reasons=reasons,
         )
 

@@ -30,7 +30,8 @@ def is_disallowed_model(selector: str | None) -> bool:
     normalized = selector.casefold().strip().rsplit("/", 1)[-1]
     return (
         normalized in RETIRED_MODEL_SELECTORS
-        or "terra" in normalized.split("-")
+        or normalized == "terra"
+        or (normalized.startswith("gpt-") and "terra" in normalized.split("-"))
         or (normalized.startswith("gpt-") and gpt_model_family(normalized) is None)
     )
 

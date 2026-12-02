@@ -10094,6 +10094,23 @@ class ServerHelpersTest(unittest.TestCase):
                     & set(marker)
                 )
 
+    def test_fleet_codex_pins_canonical_wrapper_when_path_is_restricted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "codex.js"
+            executable.write_text("#!/usr/bin/node\n", encoding="utf-8")
+            executable.chmod(0o700)
+            with (
+                patch.object(server_module.shutil, "which", return_value=None),
+                patch.object(server_module, "_canonical_codex_wrapper_path", return_value=executable) as canonical,
+                server_module._fleet_pinned_executable(
+                    server_module.RunnerKind.CODEX_CLI,
+                    codex_executable=None,
+                    gemini_executable=None,
+                ) as (pinned, _pinned_stat),
+            ):
+                self.assertEqual(pinned, executable)
+                canonical.assert_called_once_with()
+
     def test_fleet_gemini_symlink_launcher_is_resolved_before_pinning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

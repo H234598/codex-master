@@ -255,10 +255,10 @@ def test_invocation_is_accepted_but_ephemeral_is_returned() -> None:
     assert "lifecycle_alias_normalized" in decision.reason_codes
 
 
-def test_simple_write_without_model_defaults_to_luna_medium() -> None:
+def test_simple_write_without_model_defaults_to_luna_low() -> None:
     decision = resolve(scope_kind="write", complexity="simple")
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "medium")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "low")
 
 
 def test_explicit_spark_for_medium_write_is_refused_without_fallback() -> None:
@@ -344,22 +344,26 @@ def test_unavailable_explicit_model_for_simple_write_falls_back_to_luna() -> Non
     assert decision.reason_codes == ("requested_model_unavailable",)
 
 
-def test_non_simple_write_without_model_uses_luna() -> None:
-    for complexity in ("medium", "complex", "unknown"):
+def test_non_simple_write_without_model_uses_task_appropriate_luna_effort() -> None:
+    for complexity, effort in (
+        ("medium", "medium"),
+        ("complex", "high"),
+        ("unknown", "medium"),
+    ):
         decision = resolve(scope_kind="write", complexity=complexity)
-        assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "medium")
+        assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", effort)
 
 
-def test_read_only_ephemeral_defaults_to_luna_medium() -> None:
+def test_read_only_ephemeral_defaults_to_luna_low() -> None:
     decision = resolve(scope_kind="read", requested_lifecycle="ephemeral")
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "medium")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "low")
 
 
-def test_binding_defaults_to_luna_high() -> None:
+def test_binding_defaults_to_luna_low() -> None:
     decision = resolve(requested_lifecycle="binding")
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "high")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "low")
 
 
 def test_persistent_worker_defaults_to_luna_xhigh() -> None:
@@ -1168,7 +1172,7 @@ def test_runtime_resolver_does_not_materialize_attested_spark_id_from_usage_rout
     assert (simple.class_id, simple.model, simple.reasoning) == (
         "arbeitsbiene",
         "gpt-6-luna",
-        "medium",
+        "low",
     )
     assert (complex_job.class_id, complex_job.model, complex_job.reasoning) == (
         "spezialistin",
@@ -1178,7 +1182,7 @@ def test_runtime_resolver_does_not_materialize_attested_spark_id_from_usage_rout
     assert (no_spark.class_id, no_spark.model, no_spark.reasoning) == (
         "arbeitsbiene",
         "gpt-6-luna",
-        "medium",
+        "low",
     )
     assert "default_model_unavailable" not in simple.reason_codes
     assert "default_model_unavailable" not in no_spark.reason_codes
@@ -1411,6 +1415,11 @@ def test_astra_requires_explicit_selection_and_cannot_be_a_fallback() -> None:
             resolve_agent_selection(
                 ResolutionRequest("read", "simple", requested_model=model), **inputs
             )
+    with pytest.raises(ValueError, match="astra_requires_complex_task"):
+        resolve_agent_selection(
+            ResolutionRequest("read", "simple", requested_model=astra.model_id),
+            **inputs,
+        )
     decision = resolve_agent_selection(
         ResolutionRequest(
             "read",
