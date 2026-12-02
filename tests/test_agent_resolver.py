@@ -54,8 +54,8 @@ MODELS = (
         ("read", "write", "complex_task_eligible"),
     ),
     ModelPolicy(
-        "gpt-5.6-terra",
-        "terra",
+        "gpt-5.6-sol-standard",
+        "sol",
         30,
         ("high", "xhigh"),
         ("read", "write", "complex_task_eligible"),
@@ -74,7 +74,7 @@ CLASSES = (
         "arbeitsbiene",
         default_lifecycle="ephemeral",
         allowed_lifecycles=("ephemeral", "binding", "persistent"),
-        allowed_families=("spark", "luna", "terra", "sol"),
+        allowed_families=("spark", "luna", "sol"),
         min_reasoning="low",
         max_reasoning="xhigh",
         supported_scopes=("read", "write"),
@@ -110,11 +110,11 @@ CLASSES = (
         "teamleiterin",
         "persistent",
         ("persistent",),
-        ("terra",),
+        ("sol",),
         "xhigh",
         "xhigh",
         ("read", "write"),
-        ("gpt-5.6-terra",),
+        ("gpt-5.6-sol-standard",),
     ),
 )
 
@@ -123,7 +123,7 @@ WORKER_CLASSES = (
         "spezialistin",
         default_lifecycle="binding",
         allowed_lifecycles=("binding",),
-        allowed_families=("spark", "luna", "terra", "sol"),
+        allowed_families=("spark", "luna", "sol"),
         min_reasoning="high",
         max_reasoning="xhigh",
         supported_scopes=("read", "write"),
@@ -132,7 +132,7 @@ WORKER_CLASSES = (
         "arbeitsbiene",
         default_lifecycle="ephemeral",
         allowed_lifecycles=("ephemeral", "binding", "persistent"),
-        allowed_families=("spark", "luna", "terra", "sol"),
+        allowed_families=("spark", "luna", "sol"),
         min_reasoning="low",
         max_reasoning="xhigh",
         supported_scopes=("read",),
@@ -313,12 +313,12 @@ def test_unknown_explicit_model_for_simple_write_falls_back_to_luna() -> None:
         scope_kind="write",
         complexity="simple",
         requested_lifecycle="ephemeral",
-        requested_model="gpt-5.4-mini",
+        requested_model="gpt-99-luna",
         requested_reasoning="low",
     )
 
     assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "low")
-    assert decision.requested_model == "gpt-5.4-mini"
+    assert decision.requested_model == "gpt-99-luna"
     assert decision.fallback is True
     assert decision.reason_codes == ("requested_model_unknown",)
 
@@ -330,7 +330,7 @@ def test_unavailable_explicit_model_for_simple_write_falls_back_to_luna() -> Non
             complexity="simple",
             requested_class="arbeitsbiene",
             requested_lifecycle="ephemeral",
-            requested_model="gpt-5.6-terra",
+            requested_model="gpt-5.6-sol-standard",
             requested_reasoning="high",
         ),
         classes=CLASSES,
@@ -339,7 +339,7 @@ def test_unavailable_explicit_model_for_simple_write_falls_back_to_luna() -> Non
     )
 
     assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "high")
-    assert decision.requested_model == "gpt-5.6-terra"
+    assert decision.requested_model == "gpt-5.6-sol-standard"
     assert decision.fallback is True
     assert decision.reason_codes == ("requested_model_unavailable",)
 
@@ -477,7 +477,7 @@ def test_sol_root_fixture_rejects_noncanonical_explicit_profile_red_then_green(
         )
 
 
-def test_teamleiterin_defaults_to_the_exact_terra_xhigh_tuple() -> None:
+def test_teamleiterin_defaults_to_the_exact_standard_sol_xhigh_tuple() -> None:
     decision = resolve(requested_class="teamleiterin")
     assert (
         decision.class_id,
@@ -487,7 +487,7 @@ def test_teamleiterin_defaults_to_the_exact_terra_xhigh_tuple() -> None:
     ) == (
         "teamleiterin",
         "persistent",
-        "gpt-5.6-terra",
+        "gpt-5.6-sol-standard",
         "xhigh",
     )
 
@@ -516,7 +516,7 @@ def test_teamleiterin_rejects_every_non_xhigh_explicit_effort(reasoning: str) ->
     with pytest.raises(ValueError, match=r"^leadership_explicit_tuple_required$"):
         resolve(
             requested_class="teamleiterin",
-            requested_model="gpt-5.6-terra",
+            requested_model="gpt-5.6-sol-standard",
             requested_reasoning=reasoning,
         )
 
@@ -529,8 +529,10 @@ def test_teamleiterin_rejects_every_non_persistent_explicit_lifecycle(
         resolve(requested_class="teamleiterin", requested_lifecycle=lifecycle)
 
 
-def test_teamleiterin_refuses_missing_required_terra_without_fallback() -> None:
-    with pytest.raises(ValueError, match="required_model_unavailable:gpt-5.6-terra"):
+def test_teamleiterin_refuses_missing_required_standard_sol_without_fallback() -> None:
+    with pytest.raises(
+        ValueError, match="required_model_unavailable:gpt-5.6-sol-standard"
+    ):
         resolve_agent_selection(
             ResolutionRequest("write", "simple", requested_class="teamleiterin"),
             classes=CLASSES,
@@ -539,27 +541,34 @@ def test_teamleiterin_refuses_missing_required_terra_without_fallback() -> None:
         )
 
 
-def test_teamleiterin_never_selects_a_second_terra_family_model() -> None:
-    second_terra = ModelPolicy("gpt-5.6-terra-next", "terra", 31, ("high", "xhigh"))
+def test_teamleiterin_never_selects_a_second_standard_sol_family_model() -> None:
+    second_standard_sol = ModelPolicy(
+        "gpt-5.6-sol-standard-next", "sol", 31, ("high", "xhigh")
+    )
     decision = resolve_agent_selection(
         ResolutionRequest("write", "simple", requested_class="teamleiterin"),
         classes=CLASSES,
-        models=MODELS + (second_terra,),
-        available_models={item.model_id for item in MODELS} | {second_terra.model_id},
+        models=MODELS + (second_standard_sol,),
+        available_models={item.model_id for item in MODELS}
+        | {second_standard_sol.model_id},
     )
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-terra", "xhigh")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-sol-standard", "xhigh")
 
 
-def test_teamleiterin_refuses_required_terra_without_xhigh() -> None:
-    terra_without_xhigh = ModelPolicy("gpt-5.6-terra", "terra", 30, ("high",))
+def test_teamleiterin_refuses_required_standard_sol_without_xhigh() -> None:
+    standard_sol_without_xhigh = ModelPolicy(
+        "gpt-5.6-sol-standard", "sol", 30, ("high",)
+    )
     with pytest.raises(
-        ValueError, match="required_model_effort_unavailable:gpt-5.6-terra:xhigh"
+        ValueError, match="required_model_effort_unavailable:gpt-5.6-sol-standard:xhigh"
     ):
         resolve_agent_selection(
             ResolutionRequest("write", "simple", requested_class="teamleiterin"),
             classes=CLASSES,
-            models=tuple(item for item in MODELS if item.model_id != "gpt-5.6-terra")
-            + (terra_without_xhigh,),
+            models=tuple(
+                item for item in MODELS if item.model_id != "gpt-5.6-sol-standard"
+            )
+            + (standard_sol_without_xhigh,),
             available_models={item.model_id for item in MODELS},
         )
 
@@ -643,7 +652,7 @@ def test_goettin_is_never_auto_selected_from_a_goddess_only_pool() -> None:
         ("gottbiene", "gpt-5.6-sol-alt", "max"),
         ("koenigin", "gpt-5.6-sol", "max"),
         ("koenigin", "gpt-5.6-sol-alt", "max"),
-        ("teamleiterin", "gpt-5.6-terra", "xhigh"),
+        ("teamleiterin", "gpt-5.6-sol-standard", "xhigh"),
     ),
 )
 def test_validate_canonical_agent_tuple_accepts_governance_matrix_red_then_green(
@@ -701,9 +710,11 @@ def test_ultra_is_never_selected() -> None:
 
 
 def test_valid_explicit_upgrade_is_preserved() -> None:
-    decision = resolve(requested_model="gpt-5.6-terra", requested_reasoning="high")
+    decision = resolve(
+        requested_model="gpt-5.6-sol-standard", requested_reasoning="high"
+    )
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-terra", "high")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-sol-standard", "high")
     assert decision.fallback is False
 
 
@@ -713,7 +724,7 @@ def test_unavailable_explicit_model_falls_back_with_reason() -> None:
             scope_kind="read",
             complexity="simple",
             requested_class="arbeitsbiene",
-            requested_model="gpt-5.6-terra",
+            requested_model="gpt-5.6-sol-standard",
             requested_reasoning="high",
         ),
         classes=CLASSES,
@@ -733,7 +744,7 @@ def test_unavailable_explicit_model_falls_back_with_reason() -> None:
         "requested": {
             "class": "arbeitsbiene",
             "lifecycle": None,
-            "model": "gpt-5.6-terra",
+            "model": "gpt-5.6-sol-standard",
             "reasoning": "high",
         },
         "fallback": True,
@@ -1012,9 +1023,9 @@ def test_agent_base_args_accepts_catalog_models_and_enforces_max_exception() -> 
         ("gpt-5.6-sol", "xhigh", "gottbiene"),
         ("gpt-5.6-sol", "xhigh", "koenigin"),
         ("gpt-5.6-luna", "max", "goettin"),
-        ("gpt-5.6-terra", "max", "gottbiene"),
+        ("gpt-5.6-sol-standard", "max", "gottbiene"),
         ("gpt-5.3-codex-spark", "xhigh", "koenigin"),
-        ("gpt-5.6-terra", "high", "teamleiterin"),
+        ("gpt-5.6-sol-standard", "high", "teamleiterin"),
         ("gpt-6-sol", "max", "arbeitsbiene"),
         ("gpt-5.6-sol", "ultra", "gottbiene"),
     ),
@@ -1325,7 +1336,9 @@ def test_runtime_missing_class_auto_selects_specialist_for_complex_teamlead_work
     assert "class_auto_selected" in decision.reason_codes
 
 
-def test_bound_teamlead_selection_keeps_persistent_terra_xhigh_defaults() -> None:
+def test_bound_teamlead_selection_keeps_persistent_standard_sol_xhigh_defaults() -> (
+    None
+):
     with (
         patch(
             "the_hive.server.current_agent_inventory",
@@ -1355,3 +1368,56 @@ def test_bound_teamlead_selection_keeps_persistent_terra_xhigh_defaults() -> Non
         "gpt-6-sol",
         "xhigh",
     )
+
+
+@pytest.mark.parametrize("model", ["terra", "gpt-5.6-terra", "gpt-6.2-terra", "gpt-4o"])
+def test_disallowed_gpt_models_cannot_be_requested(model: str) -> None:
+    with pytest.raises(ValueError, match="retired_model_unavailable"):
+        resolve(requested_model=model)
+
+
+def test_native_spawn_and_cli_reject_terra_before_launch() -> None:
+    from the_hive.server import reserve_native_agent_spawn
+
+    with pytest.raises(AgentError, match="retired_model_unavailable"):
+        agent_base_args("gpt-6.2-terra", "low")
+    result = reserve_native_agent_spawn(
+        {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "spawn_agent",
+            "tool_input": {"model": "gpt-6.2-terra"},
+        }
+    )
+    assert result["allowed"] is False
+    assert result["error_code"] == "retired_model_unavailable"
+
+
+def test_astra_requires_explicit_selection_and_cannot_be_a_fallback() -> None:
+    astra = ModelPolicy("gpt-6-astra", "astra", 50, ("low", "high"), ("read",))
+    worker = AgentClassPolicy(
+        "arbeitsbiene",
+        "ephemeral",
+        ("ephemeral",),
+        ("luna", "astra"),
+        "low",
+        "high",
+        ("read",),
+    )
+    inputs = dict(
+        classes=(worker,), models=(*MODELS, astra), available_models={astra.model_id}
+    )
+    for model in (None, "gpt-5.6-luna"):
+        with pytest.raises(ValueError, match="no_compatible_model"):
+            resolve_agent_selection(
+                ResolutionRequest("read", "simple", requested_model=model), **inputs
+            )
+    decision = resolve_agent_selection(
+        ResolutionRequest(
+            "read",
+            "complex",
+            requested_model=astra.model_id,
+            requested_reasoning="high",
+        ),
+        **inputs,
+    )
+    assert (decision.model, decision.reasoning) == (astra.model_id, "high")

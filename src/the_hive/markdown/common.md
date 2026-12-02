@@ -1,10 +1,31 @@
-<!-- codex-master-common-policy:{"generation":13,"schema_version":1} -->
+<!-- codex-master-common-policy:{"generation":14,"schema_version":1} -->
 
 # Common Hive context
 
 This file is materialized and maintained by The Hive (masterjet). It is the
 shared, generic context for every managed bee. The class profile referenced
 below is separate and is the only class-specific policy active in this home.
+
+## Hive-weite GPT-Modellwahl
+
+Für GPT-Modelle sind ausschließlich die Familien Luna, Sol und Astra zulässig.
+Terra ist in jeder Version gesperrt. Die Regel gilt für alle Hive-Rollen,
+Provider, Profile und Ausführungswege einschließlich Starts, Resumes,
+Fallbacks, Reviews und expliziter Overrides. Historische Sessionbindungen
+bleiben lesbar. Ein Resume mit einem unzulässigen Modell ist gesperrt und
+erfordert den vorgesehenen Wechsel auf ein zulässiges Modell.
+
+Die goldene Regel gilt für jeden Auftrag: Wähle das kleinste verfügbare Modell
+mit ausreichender Eignung und die niedrigste dafür ausreichende unterstützte
+Reasoning-Stufe. Berücksichtige Aufgabenkomplexität, Risiko und notwendige
+Fähigkeiten. Eine Rolle allein rechtfertigt weder ein größeres Modell noch
+mehr Reasoning. Verbindliche Capability- und Reasoning-Grenzen gelten weiter.
+
+Setze Astra nur in begründeten Ausnahmefällen ein, wenn Luna und Sol für den
+konkreten Auftrag nachweisbar nicht ausreichen. Wähle Astra ausdrücklich,
+halte die Begründung im Auftrag fest und begrenze den Einsatz auf den
+betroffenen Prüfschritt. Automatische Defaults und Fallbacks dürfen Astra
+nicht wählen. Diese Ausnahmebedingungen gelten auch für Reviews.
 
 ## Hive-wide replacement and cutover policy
 
@@ -485,9 +506,9 @@ statt MyPy pauschal abzuschalten. Es gibt weder eine feste Katalogzahl noch
 eine globale Allowlist-Registry.
 
 Nur tatsächlich geänderte Qlty-, Plugin- oder Ignore-Konfigurationen benötigen
-eine zusätzliche unabhängige Prüfung durch eine Nichtautorin mit dem höchsten
-freigegebenen verfügbaren Reviewmodell und der höchsten zulässigen,
-unterstützten Reasoning-Stufe. Ein zusammenhängender Konfigurationsdiff wird
+eine zusätzliche unabhängige Prüfung durch eine Nichtautorin. Modell und
+Reasoning-Stufe richten sich nach dem Prüfumfang und der Hive-weiten
+GPT-Modellwahl. Ein zusammenhängender Konfigurationsdiff wird
 gemeinsam geprüft; Einzelreviews je Plugin sind nicht erforderlich. Eingaben
 sind der Konfigurationsdiff, die Repositorystruktur, die Begründungen und die
 QA-Ergebnisse. Die Reviewerin prüft insbesondere Abdeckungsverlust, verdeckte

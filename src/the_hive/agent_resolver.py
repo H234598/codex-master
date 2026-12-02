@@ -8,7 +8,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, Iterable
 
-from the_hive.selection.model_policy import RETIRED_MODEL_SELECTORS
+from the_hive.selection.model_policy import gpt_model_family, is_disallowed_model
 
 
 REASONING_RANK = {"low": 10, "medium": 20, "high": 30, "xhigh": 40, "max": 50}
@@ -433,15 +433,16 @@ def resolve_agent_selection(
 
     class_values = tuple(classes)
     source_models = tuple(models)
-    if request.requested_model in RETIRED_MODEL_SELECTORS or any(
-        item.model_id == request.requested_model and item.family == "spark"
+    if is_disallowed_model(request.requested_model) or any(
+        item.model_id == request.requested_model and item.family in {"spark", "terra"}
         for item in source_models
     ):
         raise ValueError("retired_model_unavailable")
     model_values = tuple(
         item
         for item in source_models
-        if item.model_id not in RETIRED_MODEL_SELECTORS and item.family != "spark"
+        if not is_disallowed_model(item.model_id)
+        and item.family not in {"spark", "terra"}
     )
     reasons: list[str] = []
     class_policy = _select_class(request, class_values, reasons)
@@ -528,6 +529,7 @@ def resolve_agent_selection(
             if _model_allowed_for_class(item, class_policy)
             and item.model_id in available_models
             and item.rank >= minimum_rank
+            and gpt_model_family(item.model_id) != "astra"
             and _model_supports_task(item, request)
         ),
         key=lambda item: item.rank,
@@ -624,8 +626,8 @@ def build_selection_offer(
             model
             for model in sorted(models, key=lambda item: item.rank)
             if model.model_id in available_models
-            and model.model_id not in RETIRED_MODEL_SELECTORS
-            and model.family != "spark"
+            and not is_disallowed_model(model.model_id)
+            and model.family not in {"spark", "terra"}
             and _model_allowed_for_class(model, class_policy)
         ]
         if class_policy.allowed_model_ids and not compatible_models:
@@ -705,8 +707,8 @@ def policies_from_catalogs(
         for item in model_registry.public()
         if item["enabled"]
         and item["spawn_behavior"] == "manual"
-        and item["model_id"] not in RETIRED_MODEL_SELECTORS
-        and item["family"] != "spark"
+        and not is_disallowed_model(item["model_id"])
+        and item["family"] not in {"spark", "terra"}
     )
     return classes, models
 

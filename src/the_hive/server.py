@@ -332,7 +332,8 @@ from the_hive.runtime_status import (
 )
 from the_hive.selection.model_policy import (
     ModelPolicyError,
-    RETIRED_MODEL_SELECTORS,
+    gpt_model_family,
+    is_disallowed_model,
     load_model_policy,
 )
 from the_hive.limit_tracker import (
@@ -442,7 +443,7 @@ def agent_base_args(
     agent_class: str | None = None,
     service_tier: str = "default",
 ) -> list[str]:
-    if model in RETIRED_MODEL_SELECTORS:
+    if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
     if service_tier == "auto" or not service_tier:
         service_tier = "default"
@@ -4025,7 +4026,10 @@ def fleet_selection_preview(
         descriptor = inventory.agents[agent_id]
         if descriptor.series_prefix not in selected_series:
             continue
-        if descriptor.model in RETIRED_MODEL_SELECTORS:
+        if (
+            is_disallowed_model(descriptor.model)
+            or gpt_model_family(descriptor.model) == "astra"
+        ):
             continue
         if published:
             gate = fleet_service.account_gate(
@@ -6247,7 +6251,7 @@ def activate_native_agent_resume(
         )
         if isinstance(managed_session, str) and any(
             descriptor.session == managed_session
-            and descriptor.model in RETIRED_MODEL_SELECTORS
+            and is_disallowed_model(descriptor.model)
             for descriptor in current_agent_inventory().agents.values()
         ):
             return {
@@ -7010,6 +7014,14 @@ def reserve_native_agent_spawn(payload: Any) -> dict[str, Any]:
         return {"allowed": False, "reason_codes": ["invalid_input"]}
     if payload.get("tool_name") not in {"spawn_agent", "multi_agent_v1__spawn_agent"}:
         return {"allowed": False, "reason_codes": ["invalid_input"]}
+    tool_input = payload.get("tool_input")
+    model = tool_input.get("model") if isinstance(tool_input, dict) else None
+    if isinstance(model, str) and is_disallowed_model(model):
+        return {
+            "allowed": False,
+            "error_code": "retired_model_unavailable",
+            "reason_codes": ["retired_model_unavailable"],
+        }
     parent_session_id = payload.get("session_id")
     if not _validate_native_agent_identifier(parent_session_id, NATIVE_AGENT_ID_RE):
         return {"allowed": False, "reason_codes": ["invalid_input"]}
@@ -11362,7 +11374,7 @@ def resolve_runtime_agent_selection(
     this shared resolver path.
     """
 
-    if requested_model in RETIRED_MODEL_SELECTORS:
+    if is_disallowed_model(requested_model):
         raise AgentError("retired_model_unavailable")
 
     scope_kind = (
@@ -13302,7 +13314,7 @@ def start_agent(
     replacement_reservation_id: str | None = None,
     confirm_home_refresh: bool = False,
 ) -> dict[str, Any]:
-    if model in RETIRED_MODEL_SELECTORS:
+    if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
     require_resource_capacity_preflight(operation="agent_start")
     require_fleet_recovery_ready("agent_start")
@@ -13389,7 +13401,7 @@ def _start_agent_unlocked(
     replacement_reservation_id: str | None = None,
     confirm_home_refresh: bool = False,
 ) -> dict[str, Any]:
-    if model in RETIRED_MODEL_SELECTORS:
+    if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
     require_fleet_recovery_ready("agent_start")
     if type(confirm_home_refresh) is not bool:
@@ -19940,7 +19952,7 @@ def ensure_assignment_session_model(
     name: str | None = None,
     lease_acquisition: list[bool] | None = None,
 ) -> dict[str, Any]:
-    if model in RETIRED_MODEL_SELECTORS:
+    if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
     agent = canonical_agent_id(agent)
     cfg = agent_config(agent)
@@ -41880,6 +41892,8 @@ def _server_runtime_model_gate(admission: Any) -> RuntimeGateDecision:
     _inventory, descriptor = selected
     if not descriptor.enabled:
         return _runtime_decision(False, "model_agent_disabled")
+    if is_disallowed_model(descriptor.model):
+        return _runtime_decision(False, "model_removed_or_disabled")
     if descriptor.model != admission.resource.model_id:
         return _runtime_decision(False, "model_binding_mismatch")
     if (
