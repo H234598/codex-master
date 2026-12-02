@@ -47002,6 +47002,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
+                patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
                 patch(
                     "the_hive.server._worktree_lifecycle_store",
                     return_value=WorktreeLifecycleStore(

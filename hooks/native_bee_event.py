@@ -515,7 +515,11 @@ def main() -> int:
             )
 
             with native_hook_source_context():
-                result = activate_native_agent_resume(payload)
+                result = (
+                    activate_native_agent_resume(payload, copilot=True)
+                    if sys.argv[1:] == ["--copilot"]
+                    else activate_native_agent_resume(payload)
+                )
         except Exception:
             result = {
                 "allowed": False,

@@ -886,6 +886,7 @@ MAX_NATIVE_SESSION_RECORDS = 1024
 MAX_NATIVE_AGENT_REGISTRY_BYTES = 1024 * 1024
 MAX_NATIVE_TOOL_RESPONSE_BYTES = 64 * 1024
 MAX_NATIVE_TRANSCRIPT_HEADER_BYTES = 64 * 1024
+MAX_NATIVE_TRANSCRIPT_MODEL_LOOKBACK_BYTES = 8 * 1024 * 1024
 MAX_NATIVE_APPLET_AGENTS = 6
 NATIVE_AGENT_ACTIVE_SECONDS = 2 * 60 * 60
 NATIVE_AGENT_RETENTION_SECONDS = 24 * 60 * 60
@@ -6104,81 +6105,256 @@ def _trusted_managed_tmux_session_for_home() -> str | None:
         return None
 
 
+@contextlib.contextmanager
+def _open_native_transcript_directory(path: Path):
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    directory_fd = os.open(path.anchor, flags)
+    try:
+        for part in path.parts[1:]:
+            child_fd = os.open(part, flags, dir_fd=directory_fd)
+            os.close(directory_fd)
+            directory_fd = child_fd
+        yield directory_fd
+    finally:
+        os.close(directory_fd)
+
+
+@contextlib.contextmanager
+def _open_native_transcript(path: Path, *, sessions_root: Path | None = None):
+    if sessions_root is None:
+        sessions_root = active_codex_home_path() / "sessions"
+    relative_parts = path.relative_to(sessions_root).parts
+    if not relative_parts or ".." in relative_parts:
+        raise ValueError("invalid native transcript path")
+    with _open_native_transcript_directory(path.parent) as directory_fd:
+        file_fd = os.open(
+            path.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+        with os.fdopen(file_fd, "rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (
+                not stat_module.S_ISREG(opened.st_mode)
+                or opened.st_uid != os.geteuid()
+                or opened.st_nlink != 1
+            ):
+                raise ValueError("invalid native transcript source")
+            yield stream
+
+
+def _native_transcript_metadata(stream, session_id: str) -> dict[str, Any]:
+    header = stream.readline(MAX_NATIVE_TRANSCRIPT_HEADER_BYTES + 1)
+    if (
+        not header
+        or len(header) > MAX_NATIVE_TRANSCRIPT_HEADER_BYTES
+        or not header.endswith(b"\n")
+    ):
+        raise ValueError("invalid native transcript header")
+    record = json.loads(header)
+    metadata = record.get("payload") if isinstance(record, dict) else None
+    if (
+        not isinstance(metadata, dict)
+        or record.get("type") != "session_meta"
+        or metadata.get("id") != session_id
+    ):
+        raise ValueError("invalid native transcript identity")
+    return metadata
+
+
+def _native_transcript_parent(metadata: Mapping[str, Any]) -> str | None:
+    source = metadata.get("source")
+    subagent = source.get("subagent") if isinstance(source, dict) else None
+    spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
+    parent = spawn.get("parent_thread_id") if isinstance(spawn, dict) else None
+    return (
+        parent
+        if _validate_native_agent_identifier(parent, NATIVE_AGENT_ID_RE)
+        else None
+    )
+
+
 def _native_subagent_parent_from_transcript(
     payload: Mapping[str, Any], session_id: str
 ) -> str | None:
     raw_path = payload.get("transcript_path")
     if not isinstance(raw_path, str) or not raw_path or len(raw_path) > MAX_PATH_TEXT:
         return None
-    path = Path(raw_path)
-    sessions_root = active_codex_home_path() / "sessions"
-    if (
-        not path.is_absolute()
-        or path.parts[: len(sessions_root.parts)] != sessions_root.parts
-    ):
-        return None
-    relative_parts = path.parts[len(sessions_root.parts) :]
-    if not relative_parts or any(part in {"", ".", ".."} for part in relative_parts):
-        return None
-
-    directory_flags = (
-        os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
-    )
-    file_flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-    directory_fd = file_fd = -1
     try:
-        directory_fd = os.open(sessions_root.anchor, directory_flags)
-        for part in (*sessions_root.parts[1:], *relative_parts[:-1]):
-            child_fd = os.open(part, directory_flags, dir_fd=directory_fd)
-            os.close(directory_fd)
-            directory_fd = child_fd
-        file_fd = os.open(relative_parts[-1], file_flags, dir_fd=directory_fd)
-        opened = os.fstat(file_fd)
-        if (
-            not stat_module.S_ISREG(opened.st_mode)
-            or opened.st_uid != os.geteuid()
-            or getattr(opened, "st_nlink", 1) != 1
-        ):
-            return None
-        chunks: list[bytes] = []
-        remaining = MAX_NATIVE_TRANSCRIPT_HEADER_BYTES + 1
-        while remaining:
-            chunk = os.read(file_fd, min(4096, remaining))
-            if not chunk:
-                break
-            newline = chunk.find(b"\n")
-            chunks.append(chunk if newline < 0 else chunk[:newline])
-            if newline >= 0:
-                break
-            remaining -= len(chunk)
-        header = b"".join(chunks)
+        with _open_native_transcript(Path(raw_path)) as stream:
+            return _native_transcript_parent(
+                _native_transcript_metadata(stream, session_id)
+            )
     except (OSError, RuntimeError, ValueError):
         return None
-    finally:
-        if file_fd >= 0:
-            os.close(file_fd)
-        if directory_fd >= 0:
-            os.close(directory_fd)
-    if not header or len(header) > MAX_NATIVE_TRANSCRIPT_HEADER_BYTES:
+
+
+def _native_transcript_tail(stream, before: os.stat_result) -> bytes | None:
+    start = stream.tell()
+    limit = MAX_NATIVE_TRANSCRIPT_MODEL_LOOKBACK_BYTES
+    offset = max(start, before.st_size - limit)
+    if offset != start:
+        stream.seek(offset - 1)
+        if stream.read(1) != b"\n":
+            stream.readline(limit)
+    tail = stream.read(limit + 1)
+    after = os.fstat(stream.fileno())
+    if before.st_size != after.st_size or before.st_mtime_ns != after.st_mtime_ns:
         return None
+    return tail if len(tail) <= limit and tail.endswith(b"\n") else None
+
+
+def _native_copilot_child_model(parent_session_id: str, child_id: str) -> str | None:
+    """Bind Copilot's per-agent event to the session owning the resume."""
     try:
-        record = json.loads(header.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+        if str(uuid.UUID(parent_session_id)) != parent_session_id:
+            return None
+        if str(uuid.UUID(child_id)) != child_id:
+            return None
+        root = Path.home() / ".copilot" / "session-state"
+        with _open_native_transcript(
+            root / parent_session_id / "events.jsonl", sessions_root=root
+        ) as stream:
+            before = os.fstat(stream.fileno())
+            header = stream.readline(MAX_NATIVE_TRANSCRIPT_HEADER_BYTES + 1)
+            if len(header) > MAX_NATIVE_TRANSCRIPT_HEADER_BYTES or not header.endswith(
+                b"\n"
+            ):
+                return None
+            event = json.loads(header)
+            data = event.get("data") if isinstance(event, dict) else None
+            if (
+                not isinstance(data, dict)
+                or event.get("type") != "session.start"
+                or data.get("sessionId") != parent_session_id
+            ):
+                return None
+            # Copilot stores all agents in the parent log, including large tool
+            # output. Scan bounded chunks without allocating or decoding those rows.
+            if before.st_size > 128 * 1024 * 1024:
+                return None
+            event_types = {
+                "subagent.configured",
+                "subagent.started",
+                "subagent.completed",
+                "model.turn_started",
+                "model.model_call_started",
+            }
+            event_names = tuple(
+                json.dumps(name).encode("ascii") for name in event_types
+            )
+            target = child_id.encode("ascii")
+            model = None
+            while stream.tell() < before.st_size:
+                line = stream.readline(
+                    min(
+                        MAX_NATIVE_TRANSCRIPT_HEADER_BYTES + 1,
+                        before.st_size - stream.tell(),
+                    )
+                )
+                if not line:
+                    return None
+                if not line.endswith(b"\n"):
+                    if any(name in line for name in event_names):
+                        return None
+                    while (
+                        line
+                        and not line.endswith(b"\n")
+                        and stream.tell() < before.st_size
+                    ):
+                        line = stream.readline(
+                            min(
+                                MAX_NATIVE_TRANSCRIPT_HEADER_BYTES + 1,
+                                before.st_size - stream.tell(),
+                            )
+                        )
+                    if not line.endswith(b"\n"):
+                        return None
+                    continue
+                if target not in line or not any(name in line for name in event_names):
+                    continue
+                event = json.loads(line)
+                if (
+                    not isinstance(event, dict)
+                    or event.get("agentId") != child_id
+                    or not isinstance(event.get("type"), str)
+                    or event["type"] not in event_types
+                ):
+                    continue
+                data = event.get("data")
+                candidate = data.get("model") if isinstance(data, dict) else None
+                model = (
+                    candidate
+                    if isinstance(candidate, str)
+                    and 1 <= len(candidate) <= 128
+                    and candidate == candidate.strip()
+                    else None
+                )
+            after = os.fstat(stream.fileno())
+            if (
+                before.st_size == after.st_size
+                and before.st_mtime_ns == after.st_mtime_ns
+            ):
+                return model
+    except (OSError, RuntimeError, ValueError):
         return None
-    if not isinstance(record, dict) or record.get("type") != "session_meta":
+    return None
+
+
+def _native_child_model(parent_session_id: str, child_id: str) -> str | None:
+    """Read model evidence from the target thread's own Codex transcript."""
+    try:
+        identity = uuid.UUID(child_id)
+        if identity.version != 7 or str(identity) != child_id:
+            return None
+        day = _dt.datetime.fromtimestamp((identity.int >> 80) / 1000, _dt.UTC).date()
+        root = active_codex_home_path() / "sessions"
+        # Session directory dates use the host's local date at creation.
+        paths = []
+        suffix = f"-{child_id}.jsonl"
+        for offset in (-1, 0, 1):
+            directory = root / (day + _dt.timedelta(days=offset)).strftime("%Y/%m/%d")
+            try:
+                with _open_native_transcript_directory(directory) as directory_fd:
+                    with os.scandir(directory_fd) as entries:
+                        for index, entry in enumerate(entries):
+                            if index >= 4096:
+                                return None
+                            if entry.name.startswith(
+                                "rollout-"
+                            ) and entry.name.endswith(suffix):
+                                paths.append(directory / entry.name)
+                                if len(paths) > 1:
+                                    return None
+            except FileNotFoundError:
+                continue
+        if len(paths) != 1:
+            return None
+        with _open_native_transcript(paths[0]) as stream:
+            before = os.fstat(stream.fileno())
+            metadata = _native_transcript_metadata(stream, child_id)
+            if _native_transcript_parent(metadata) != parent_session_id:
+                return None
+            tail = _native_transcript_tail(stream, before)
+            if tail is None:
+                return None
+            for line in reversed(tail.split(b"\n")):
+                if b'"turn_context"' not in line:
+                    continue
+                record = json.loads(line)
+                if isinstance(record, dict) and record.get("type") == "turn_context":
+                    context = record.get("payload")
+                    model = context.get("model") if isinstance(context, dict) else None
+                    if (
+                        isinstance(model, str)
+                        and 1 <= len(model) <= 128
+                        and model == model.strip()
+                    ):
+                        return model
+                    return None
+    except (OSError, RuntimeError, ValueError):
         return None
-    metadata = record.get("payload")
-    if not isinstance(metadata, dict) or metadata.get("id") != session_id:
-        return None
-    source = metadata.get("source")
-    subagent = source.get("subagent") if isinstance(source, dict) else None
-    thread_spawn = subagent.get("thread_spawn") if isinstance(subagent, dict) else None
-    parent_session_id = (
-        thread_spawn.get("parent_thread_id") if isinstance(thread_spawn, dict) else None
-    )
-    if not _validate_native_agent_identifier(parent_session_id, NATIVE_AGENT_ID_RE):
-        return None
-    return parent_session_id
+    return None
 
 
 def _native_tool_name_matches(value: Any, name: str) -> bool:
@@ -6186,7 +6362,7 @@ def _native_tool_name_matches(value: Any, name: str) -> bool:
 
 
 def activate_native_agent_resume(
-    payload: Any, *, now: float | None = None
+    payload: Any, *, now: float | None = None, copilot: bool = False
 ) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return {
@@ -6241,19 +6417,15 @@ def activate_native_agent_resume(
                 "reason_codes": ["session_metrics_unavailable"],
             }
         record = matches[0]
-        managed_session = next(
-            (
-                session.get("managed_session")
-                for session in registry["sessions"]
-                if session["session_id"] == session_id
-            ),
-            None,
-        )
-        if isinstance(managed_session, str) and any(
-            descriptor.session == managed_session
-            and is_disallowed_model(descriptor.model)
-            for descriptor in current_agent_inventory().agents.values()
-        ):
+        model_source = _native_copilot_child_model if copilot else _native_child_model
+        model = model_source(session_id, target)
+        if model is None:
+            return {
+                "allowed": False,
+                "error_code": "native_resume_model_unattested",
+                "reason_codes": ["native_resume_model_unattested"],
+            }
+        if is_disallowed_model(model):
             return {
                 "allowed": False,
                 "error_code": "retired_model_unavailable",

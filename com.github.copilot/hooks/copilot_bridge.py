@@ -87,7 +87,8 @@ def main() -> int:
         forwarded["tool_name"] = tool_name
     try:
         proc = subprocess.run(  # nosec B603 - fixed argv to our own hook script, no shell
-            [sys.executable, str(HOOKS_DIR / script)],
+            [sys.executable, str(HOOKS_DIR / script)]
+            + (["--copilot"] if tool_name == "send_input" else []),
             input=json.dumps(forwarded).encode("utf-8"),
             capture_output=True,
             timeout=5,
