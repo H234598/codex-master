@@ -12,7 +12,7 @@
         ]
       },
       {
-        "matcher": "send_input|multi_agent_v1__send_input",
+        "matcher": "send_input|multi_agent_v1__send_input|resume_agent|multi_agent_v1__resume_agent|send_message|followup_task",
         "hooks": [
           {
             "type": "command",
