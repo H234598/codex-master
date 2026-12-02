@@ -2901,13 +2901,17 @@ class ServerHelpersTest(unittest.TestCase):
                 self.assertFalse(cgroup_preflight())
 
             with (
-                patch.object(server_module, "_open_resource_monitor_state", return_value=state) as open_state,
+                patch.object(
+                    server_module, "_open_resource_monitor_state", return_value=state
+                ) as open_state,
                 patch.object(
                     server_module,
                     "_resource_gate_inputs",
                     return_value=runtime,
                 ) as compose,
-                patch.object(server_module, "build_current_hive_runtime", side_effect=AssertionError),
+                patch.object(
+                    server_module, "build_current_hive_runtime", side_effect=AssertionError
+                ),
                 patch.object(
                     server_module,
                     "run_resource_monitor_loop",
@@ -2936,7 +2940,7 @@ class ServerHelpersTest(unittest.TestCase):
                     server_module.run_resource_monitor()
             unavailable_monitor.assert_not_called()
 
-    def test_resource_monitor_state_requires_the_installed_canonical_store(self) -> None:
+    def test_resource_monitor_state_requires_installed_canonical_store(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
             home = Path(directory)
             root = home / ".local/state/codex-master-mcp"
@@ -2951,10 +2955,17 @@ class ServerHelpersTest(unittest.TestCase):
                 state = HiveStateStore(root / "hive")
                 with state.locked():
                     pass
-                self.assertEqual(server_module._open_resource_monitor_state().physical_identity, state.physical_identity)
-                installed_layout.return_value.read_attested_file.assert_called_with("bin/the-hive-resource-monitor")
+                self.assertEqual(
+                    server_module._open_resource_monitor_state().physical_identity,
+                    state.physical_identity,
+                )
+                installed_layout.return_value.read_attested_file.assert_called_with(
+                    "bin/the-hive-resource-monitor"
+                )
                 with patch.object(server_module, "STATE_ROOT", home / "other"):
-                    with self.assertRaisesRegex(AgentError, "^resource_monitor_unavailable$"):
+                    with self.assertRaisesRegex(
+                        AgentError, "^resource_monitor_unavailable$"
+                    ):
                         server_module._open_resource_monitor_state()
                 self.assertFalse((home / "other").exists())
 

@@ -1482,7 +1482,7 @@ def _resource_gate_inputs(
         )
     except Exception:
         snapshot = None
-    ready = (
+    if not (
         type(snapshot) is ApprovedCgroupRuntimeV1
         and type(snapshot.profile) is CgroupProfileV1
         and type(snapshot.adapter) is SystemdUserCgroupAdapter
@@ -1491,17 +1491,20 @@ def _resource_gate_inputs(
         and snapshot.preflight.unified_v2 is True
         and REQUIRED_CONTROLLERS.issubset(snapshot.preflight.controllers)
         and REQUIRED_CONTROLLERS.issubset(snapshot.preflight.subtree_controllers)
-        and set(snapshot.profile.cpuset_cpus).issubset(snapshot.preflight.parent_effective_cpuset)
+        and set(snapshot.profile.cpuset_cpus).issubset(
+            snapshot.preflight.parent_effective_cpuset
+        )
         and snapshot.preflight.io_physical_isolation_proven is False
-    )
+    ):
+        snapshot = None
     return ResourceGateRuntime(
         state=state,
         expected_boot_id=expected_boot_id,
         now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
         monotonic_ns=time.monotonic_ns,
-        cgroup_profile=snapshot.profile if ready else None,
-        cgroup_adapter=snapshot.adapter if ready else None,
-        h2_ready=ready,
+        cgroup_profile=snapshot.profile if snapshot is not None else None,
+        cgroup_adapter=snapshot.adapter if snapshot is not None else None,
+        h2_ready=snapshot is not None,
         hive_runtime=hive_runtime,
     )
 
