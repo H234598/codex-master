@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import traceback
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,7 +29,8 @@ from the_hive.hive.runtime import (
     global_pilot_readiness_from_evidence,
     _read_global_pilot_readiness_for_config,
 )
-from the_hive.hive.repositories import RepositoryRegistry
+from the_hive.hive.repositories import RepositoryError, RepositoryRegistry
+from the_hive.hive import runtime as runtime_module
 from the_hive.server import AgentError, build_server_admission_runtime
 from the_hive.usage_snapshot import (
     AccountUsageEvidenceV2,
@@ -460,6 +462,28 @@ def test_runtime_evidence_does_not_treat_unlocked_state_directory_as_ready(
     assert evidence.state == "unavailable"
     assert evidence.authority == "fail_closed"
     assert evidence.mutation_performed is False
+
+
+def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = SimpleNamespace(root=ROOT, read_attested_file=lambda name: (ROOT / name).read_bytes())
+    monkeypatch.setattr(runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout)
+    monkeypatch.setattr(
+        runtime_module, "select_protected_runtime_config",
+        lambda config, _classes, **_options: (config, ("/confirmed/config", config.digest)),
+    )
+
+    def reject_stale(_config):
+        raise RepositoryError("metadata_directory_changed")
+
+    monkeypatch.setattr(runtime_module, "_open_runtime_protection", reject_stale)
+    state_root = tmp_path / "state"
+    evidence = read_hive_runtime_evidence(state_root=state_root)
+    assert evidence.reason_codes == ("hive_config_unavailable",)
+    assert evidence.authority == "fail_closed"
+    assert evidence.mutation_performed is False
+    assert not state_root.exists()
 
 
 def _attested_usage_evidence(

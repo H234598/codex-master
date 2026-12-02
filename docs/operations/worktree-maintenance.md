@@ -20,6 +20,8 @@ the-hive-mcp worktree-maintenance plan
 
 Ohne Unterbefehl wird dieselbe lesende Vorschau angezeigt. Für jeden Kandidaten nennt sie den Pfad, den Lifecycle-Nachweis, die belegte Größe, die Ausschlussgründe und das Ergebnis der verfügbaren Host-Referenzprüfung. Ein ausgeschlossener oder nicht prüfbarer Kandidat bleibt geschützt.
 
+Wenn der zuständige Laufzeit-Owner fehlt, zeigt die Vorschau die registrierten Projekte als geschützt an. In diesem Zustand bleiben die Kandidatenliste leer und die beiden Digests auf `null`. Eine Freigabe erfordert wieder eine Vorschau mit qualifiziertem Owner.
+
 Eine Freigabe muss den Digest aus genau der geprüften Vorschau verwenden:
 
 ```sh
@@ -35,6 +37,12 @@ Normale Worktrees werden erst nach fünf Tagen ohne Nutzung vorgeschlagen. Workt
 Aktive oder unklare Nutzungen, fehlende oder fehlerhafte Lifecycle-Daten, Fremdeigentum, Mountgrenzen, offene Prozessreferenzen, nicht lesbare gleich-UID-Prozessdaten und veränderte Identitäten schließen eine Quelle aus. Der Lauf prüft diese Bedingungen erneut. Eine bekannte unvollständige Host-Referenzsicht wird vor einem Claim lesend erkannt und beendet den Lauf ohne Claim.
 
 ## Lauf, Archive und Wiederherstellung
+
+Nach einem erneuten Einhängen eines geschützten historischen Datenträgers kann der Operator die akzeptierte Folgerevision mit dem bestehenden Lifecycle-Nachweis verbinden. Dafür prüft Hive erneut die Vorgängerrevision, die beobachteten Verzeichnisidentitäten und die aktiven Projektbindungen. Die Registrierung und der ausstehende Lifecycle-Übergang werden gemeinsam fortgeschrieben. Ein erneuter Aufruf kann einen unterbrochenen Übergang weiterführen.
+
+```sh
+the-hive-mcp worktree-maintenance continue-protected-registration
+```
 
 Der automatische Lauf verwendet denselben serverseitigen Owner wie die manuellen Aktionen:
 
@@ -64,6 +72,12 @@ the-hive-mcp worktree-maintenance recover \
 Ein aktiver Owner, ein belegter Writer oder ein unbekannter Lockzustand führt zu einer Verweigerung. Ein erfolgreiches Ergebnis mit `recovery_hold` braucht eine gesonderte Prüfung; es ist kein Abschluss- oder Löschbeleg. Ein wiederhergestellter Temp-Vorgang kann stattdessen `source_restored` melden; dies bestätigt ausschließlich den gebundenen Rückweg und keine Archivierung oder Entfernung.
 
 ## Timer und Betrieb
+
+Auf Hosts mit eingeschränkter Procfs-Sicht kann der Wartungseinstieg den systemd-Dienst `the-hive-worktree-reference-observer` für die Prüfung verwenden. Der Dienst läuft unter Root und akzeptiert über Unix-Socket ausschließlich die in `/etc/the-hive/worktree-reference-observer.conf` als `THE_HIVE_WORKTREE_REFERENCE_UID` hinterlegte numerische UID. Ein lokales Socket-Drop-in setzt `SocketGroup` auf die passende Projektgruppe und `SocketMode=0660`. Der Wartungsprozess authentifiziert den Root-Peer und sendet nur numerische Geräte- und Inode-Identitäten. Der Prüfer liefert lediglich das Ergebnis der Referenzprüfung. Bei inkompatiblen Installationsständen oder unvollständiger Sicht bleibt der Kandidat geschützt.
+
+Der administrative Prüfer benötigt die passende, anhand des Releases geprüfte Datei `/usr/local/libexec/the-hive/maintenance_reference_scan.py`. Konfiguration, ausführbare Datei und systemd-Units werden durch die Administration unter Root-Eigentum bereitgestellt. Bei Speicherabbildungen liest der Dienst über `/proc/<PID>/map_files` die tatsächliche Geräte- und Inode-Kennung. Dafür braucht er die begrenzte Kernelberechtigung `CAP_CHECKPOINT_RESTORE`. Die Unit schützt Kernelparameter vor Schreibzugriffen und sperrt den Systemaufruf `clone3`. Ist ein Treffer nicht eindeutig auflösbar, bleibt die Freigabe gesperrt. Der Prüfdienst erteilt weder eine Löschfreigabe noch stellt er Native-Aufrufabdeckung her. Projektoperationen verbleiben beim bestehenden Wartungsowner.
+
+Die zusätzliche Prozessabfrage verwendet denselben Socket. Sie bindet die Anfrage an den authentifizierten lokalen Client und den noch lebenden direkten Keeper. Für RAM muss der Keeper ein privates Tmpfs unter `/tmp` nachweisen. Die Nachlaufabfrage verwendet dieselbe Verbindung und den zuvor gepinnten PID-Dateideskriptor. Ein positives Ergebnis wird zusammen mit der Mount-Identität und dem bestätigten Prozessende im Abschlussbeleg gebunden. Bei fehlender Ansicht eines Mount-Namespaces verwendet der Prüfer eine lesende Kernelabfrage. Fehlt auch diese Sicht oder endet die gebundene Verbindung vor dem Nachweis, verbleibt der Lauf im geschützten Zustand. Eine neue Verbindung kann die alte Keeper-Bindung derzeit nicht übernehmen.
 
 `the-hive-worktree-maintenance.timer` startet den Benutzer-Service zwei Stunden nach Systemstart und zwei Stunden nach Ende des vorherigen Service-Laufs. Der Service ist ein gewöhnlicher Benutzerprozess. Er verwendet keine `ProtectSystem`-/`ReadWritePaths`-Filesystem-Namespace-Sandbox, deren getrennte Bind-Mount-IDs mit gespeicherten Worktree-Identitäten kollidieren könnten. Er erhält keine zusätzliche Schreibberechtigung; Unix-UID/GID-Rechte und die kanonische Server-/Lifecycle-Prüfung bestimmen die zulässigen Operationen. `PrivateTmp` ist nicht gesetzt, sodass verwaltete `/tmp`-Producer sichtbar bleiben.
 

@@ -13,7 +13,7 @@ import contextlib
 import contextvars
 import ctypes
 import datetime as _dt
-from dataclasses import dataclass, replace as dataclass_replace
+from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
 import errno
 import fcntl
 import hashlib
@@ -21,6 +21,7 @@ import hmac
 import json
 import math
 import os
+import secrets
 import pwd
 import re
 import selectors
@@ -34,7 +35,7 @@ import threading
 import time
 import tomllib
 import uuid
-from collections.abc import Collection
+from collections.abc import Collection, Sequence
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
 from typing import (
@@ -65,11 +66,12 @@ from the_hive.admin_contracts import (
     ADMIN_OPERATION_METADATA,
 )
 from the_hive.native_registry import (
+    NATIVE_AGENT_LOAD_TARGET_FIELDS,
     RegistryByteBudgetError,
-    encode_registry_for_write,
+    held_registry_encoding,
+    hold_retained_pin_bindings,
     normalize_registry,
     reservation_is_live,
-    retained_pin_session_ids,
 )
 from the_hive.fleet_registry import (
     AgentDescriptor,
@@ -132,6 +134,7 @@ from the_hive.hive.state import HiveStateStore
 from the_hive.worktree_lifecycle import (
     G5ScopeBindingEvidence,
     RuntimeEndEvidence,
+    UseLease,
     WorktreeBinding,
     WorktreeLifecycleError,
     WorktreeLifecycleStore,
@@ -321,6 +324,9 @@ from the_hive.hive.config import (
     load_agent_class_catalog,
     load_hive_config,
     load_hive_config_bytes,
+    load_maintenance_declarations,
+    runtime_repository_remote_identity as _runtime_repository_remote_identity,
+    select_protected_runtime_config,
 )
 from the_hive.hive.runtime import (
     HiveRuntime,
@@ -465,7 +471,7 @@ def agent_base_args(
         if agent_class in LEADERSHIP_CLASS_IDS:
             raise AgentError("unsupported routed agent tuple")
         raise AgentError("unsupported routed agent model")
-    if agent_class in LEADERSHIP_CLASS_IDS:
+    if agent_class is not None:
         class_catalog = load_agent_class_catalog(
             repo_root() / "codex-agent-classes.json"
         )
@@ -477,21 +483,28 @@ def agent_base_args(
         if (
             class_policy is None
             or model_policy is None
-            or len(class_policy.allowed_lifecycles) != 1
-            or class_policy.default_lifecycle != "persistent"
+            or (
+                agent_class in LEADERSHIP_CLASS_IDS
+                and (
+                    len(class_policy.allowed_lifecycles) != 1
+                    or class_policy.default_lifecycle != "persistent"
+                )
+            )
         ):
             raise AgentError("unsupported routed agent tuple")
-        try:
-            validate_canonical_agent_tuple(
-                class_policy,
-                model_policy,
-                class_policy.default_lifecycle,
-                reasoning_effort,
-            )
-        except ValueError as exc:
-            raise AgentError("unsupported routed agent tuple") from exc
+        for lifecycle in class_policy.allowed_lifecycles:
+            try:
+                validate_canonical_agent_tuple(
+                    class_policy, model_policy, lifecycle, reasoning_effort
+                )
+                break
+            except ValueError:
+                continue
+        else:
+            raise AgentError("unsupported routed agent tuple")
     elif (
-        reasoning_effort not in definition.reasoning_levels or reasoning_effort == "max"
+        reasoning_effort not in REASONING_RANK
+        or reasoning_effort not in definition.reasoning_levels
     ):
         raise AgentError("unsupported routed agent tuple")
     return [
@@ -1199,6 +1212,130 @@ class ResourceGateRuntime:
     cgroup_profile: CgroupProfileV1 | None
     cgroup_adapter: SystemdUserCgroupAdapter | None
     h2_ready: bool = False
+    hive_runtime: HiveRuntime | None = None
+    _native_lock: object = dataclass_field(default_factory=threading.RLock, repr=False, compare=False)
+    _native_holds: list[int] = dataclass_field(default_factory=lambda: [0], repr=False, compare=False)
+    _native_close_pending: list[bool] = dataclass_field(default_factory=lambda: [False], repr=False, compare=False)
+    _native_loans: list[object] = dataclass_field(default_factory=list, repr=False, compare=False)
+    _native_originals: dict[int, object] = dataclass_field(default_factory=dict, repr=False, compare=False)
+    _native_collection_failed: list[object] = dataclass_field(default_factory=list, repr=False, compare=False)
+
+    def _native_launch_access(self, repo_id: str):
+        lifecycle = _worktree_lifecycle_store()
+        # Re-enter the existing lifecycle owner before another managed native
+        # start. Only rows with durable exact scope/process end evidence can
+        # advance; unresolved references remain globally protective.
+        reconcile_native_ends = getattr(
+            lifecycle, "reconcile_native_runtime_ends", None
+        )
+        if callable(reconcile_native_ends):
+            reconcile_native_ends(
+                now=int(_dt.datetime.now(_dt.timezone.utc).timestamp())
+            )
+        coordinator = lifecycle._coordinator()
+        prefix = coordinator._prefix.get()
+        if prefix is None or coordinator.runtime is not self.hive_runtime:
+            raise AgentError("native_original_owner_prefix_unavailable")
+        prepared = _NATIVE_LAUNCH_INPUTS.get()
+        if prepared is None or prepared[0] is not self:
+            raise AgentError("native_original_inputs_not_prepared")
+        loan = prepared[1]
+        if (loan.coordinator is not coordinator or loan.prefix is not prefix
+                or loan.collected or loan.started or loan.worker_thread is not None):
+            raise AgentError("native_original_inputs_already_bound")
+        accesses = [access for access in loan.accesses
+                    if access._registry is self.hive_runtime.repositories
+                    and access._binding.repo_id == repo_id]
+        if len(accesses) != 1:
+            raise AgentError("native_original_project_access_unavailable")
+        return lifecycle, loan, accesses[0]
+
+    @staticmethod
+    def _require_native_worktree_repository(access, binding: WorktreeBinding) -> None:
+        common_git = access._binding.common_git_identity
+        if common_git is None or type(binding) is not WorktreeBinding:
+            raise AgentError("native_original_worktree_repository_mismatch")
+        repo = os.fstat(access.location("repo").dir_fd)
+        collection = access.collection("worktrees").canonical_path
+        if (
+            binding.repository_id != f"repo:{repo.st_dev:x}:{repo.st_ino:x}"
+            or binding.git_common_directory != common_git.path
+            or binding.canonical_source_path.parent != collection
+        ):
+            raise AgentError("native_original_worktree_repository_mismatch")
+
+    def native_start_binding(self, repo_id: str, source: Path) -> WorktreeBinding:
+        """Check the admitted project's worktree before preparing the new process."""
+        lifecycle, _loan, access = self._native_launch_access(repo_id)
+        binding = lifecycle.binding_for_source(source)
+        if binding is None or binding.canonical_source_path != source:
+            raise AgentError("native_original_worktree_repository_mismatch")
+        self._require_native_worktree_repository(access, binding)
+        return binding
+
+    def native_execution_borrow(self, repo_id: str, original, binding: WorktreeBinding):
+        """Bind inputs retained before agent locks to this actual original."""
+        _lifecycle, loan, access = self._native_launch_access(repo_id)
+        self._require_native_worktree_repository(access, binding)
+        with self._native_lock:
+            if id(loan) in self._native_originals:
+                raise AgentError("native_original_inputs_already_bound")
+            self._native_loans.append(loan)
+            self._native_originals[id(loan)] = original
+        return loan
+
+    def collect_native_finished(self) -> None:
+        """Must be called on the original owner thread; never relax that guard."""
+        with self._native_lock:
+            if self._native_collection_failed:
+                raise AgentError("native_original_collection_held")
+            for loan in tuple(self._native_loans):
+                original = self._native_originals.get(id(loan))
+                if original is not None and original._closed and (loan.finished or not loan.started):
+                    try:
+                        loan.collect()
+                    except BaseException:
+                        self._native_collection_failed.append(loan)
+                        raise
+                    self._native_loans.remove(loan)
+                    self._native_originals.pop(id(loan), None)
+                    self.release_native()
+
+    def retain_native(self) -> None:
+        with self._native_lock:
+            if self.hive_runtime is None:
+                raise AgentError("native_owner_runtime_unavailable")
+            self._native_holds[0] += 1
+
+    def release_native(self) -> None:
+        with self._native_lock:
+            if self._native_holds[0] <= 0:
+                raise AgentError("native_owner_lifetime_unbalanced")
+            self._native_holds[0] -= 1
+            if not self._native_holds[0] and self._native_close_pending[0]:
+                self.hive_runtime.close()
+
+    def close(self) -> None:
+        self.collect_native_finished()
+        with self._native_lock:
+            if self._native_holds[0]:
+                self._native_close_pending[0] = True
+            elif self.hive_runtime is not None:
+                self.hive_runtime.close()
+
+    def __enter__(self) -> ResourceGateRuntime:
+        if self.hive_runtime is not None:
+            self.hive_runtime.__enter__()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        if self.hive_runtime is not None:
+            try:
+                if self.hive_runtime.repositories._release_owner_context(close=False):
+                    self.close()
+            except BaseException:
+                if exc_type is None:
+                    raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -1209,6 +1346,40 @@ class ResourceEvidenceOperatorViewV2:
     observed_at_utc: _dt.datetime
     reason_codes: tuple[str, ...]
     measurements: ResourceMeasurementsV2 | None
+
+
+def _adopt_original_native_source(original, native_owner, admission, *, lease, resources,
+                                 lifecycle, reference_id, producer=None):
+    """Return a rejected handoff on its caller; adopted inputs use the dispatcher."""
+    try:
+        native_owner.adopt_native_original(
+            original, admission, lease=lease, resources=resources,
+            lifecycle=lifecycle, reference_id=reference_id, producer=producer,
+        )
+    except BaseException:
+        with native_owner._lock:
+            entry = native_owner._native_sources.get(original.pid)
+            adopted = entry is not None and entry[0] is original
+        if not adopted and not original._closed:
+            # Validation failed before a worker borrowed inputs. Closing the
+            # held gate's connection aborts exec; kernel proof still gates close.
+            try:
+                original.connection.close()
+            except Exception:
+                pass
+            try:
+                family_ended = getattr(original, "family_ended", None)
+                close_after_end = getattr(original, "close_after_end", None)
+                if callable(family_ended) and family_ended() and callable(close_after_end):
+                    close_after_end()
+            except Exception:
+                pass
+            try:
+                from the_hive.admission_runtime import collect_native_originals_on_owner_thread
+                collect_native_originals_on_owner_thread()
+            except Exception:
+                pass
+        raise
 
 
 @dataclass(frozen=True, slots=True)
@@ -1235,6 +1406,47 @@ _RESOURCE_GATE_RUNTIME: contextvars.ContextVar[ResourceGateRuntime | None] = (
 _RESOURCE_GATE_RUNTIME_TYPED_G5: contextvars.ContextVar[
     tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None
 ] = contextvars.ContextVar("codex_master_resource_gate_typed_g5", default=None)
+_NATIVE_LAUNCH_INPUTS = contextvars.ContextVar("native-launch-inputs", default=None)
+
+
+@contextlib.contextmanager
+def _native_launch_input_scope():
+    """Retain the existing input bundle before the outer agent mutation lock.
+
+    No original or admission is invented here. Only the executing admission
+    owner can bind this unused loan to a newly received original later.
+    """
+    if _NATIVE_LAUNCH_INPUTS.get() is not None:
+        yield
+        return
+    runtime = _RESOURCE_GATE_RUNTIME.get()
+    if not isinstance(runtime, ResourceGateRuntime) or runtime.hive_runtime is None:
+        yield
+        return
+    coordinator = _worktree_lifecycle_store()._coordinator()
+    prefix = coordinator._prefix.get()
+    if (prefix is None or coordinator.runtime is not runtime.hive_runtime
+            or coordinator._active.get() is not None):
+        yield
+        return
+    accesses = [access for group in prefix[4].values() for access in group.values()
+                if access._registry is runtime.hive_runtime.repositories]
+    if not accesses:
+        yield
+        return
+    from the_hive.hive.lifecycle_owner import _ExecutionInputBorrow
+    loan = _ExecutionInputBorrow(coordinator, accesses[0])
+    token = _NATIVE_LAUNCH_INPUTS.set((runtime, loan))
+    try:
+        yield
+    finally:
+        _NATIVE_LAUNCH_INPUTS.reset(token)
+        with runtime._native_lock:
+            adopted = id(loan) in runtime._native_originals
+        # The producer handle returns a worker-bound loan on this same
+        # thread, after family end, outside the agent mutation lock.
+        if not adopted and not loan.collected and loan.worker_thread is None:
+            loan.collect()
 
 
 @contextlib.contextmanager
@@ -1243,106 +1455,137 @@ def _resource_gate_runtime_scope(runtime: ResourceGateRuntime) -> Iterator[None]
 
     if not isinstance(runtime, ResourceGateRuntime):
         raise AgentError("resource_snapshot_invalid")
-    token = _RESOURCE_GATE_RUNTIME.set(runtime)
-    try:
-        yield
-    finally:
-        _RESOURCE_GATE_RUNTIME.reset(token)
+    from the_hive.admission_runtime import collect_native_originals_on_owner_thread
+    collect_native_originals_on_owner_thread()
+    from the_hive.native_owner_dispatch import native_owner_scope
+    with native_owner_scope():
+        token = _RESOURCE_GATE_RUNTIME.set(runtime)
+        try:
+            yield
+        finally:
+            _RESOURCE_GATE_RUNTIME.reset(token)
+            collect_native_originals_on_owner_thread()
 
 
 def _compose_resource_gate_runtime(
-    *, monitor_self_cgroup: bool = False
+    *,
+    monitor_self_cgroup: bool = False,
+    repository_roots: Mapping[str, Path] | None = None,
+    lifecycle_source: Any = None,
 ) -> ResourceGateRuntime | None:
     """Bind one authorized Hive state to the G5 callflow; no fallback store exists."""
 
     if type(monitor_self_cgroup) is not bool:
         return None
     try:
-        hive_runtime = build_current_hive_runtime(
-            repository_roots={}, materialize_principals=False
-        )
-        state = hive_runtime.state
-        if not isinstance(state, HiveStateStore):
-            return None
-        expected_boot_id = read_current_resource_boot_id()
+        options: dict[str, object] = {
+            "repository_roots": repository_roots,
+            "materialize_principals": False,
+        }
+        if lifecycle_source is not None:
+            options["lifecycle_source"] = lifecycle_source
+        hive_runtime = build_current_hive_runtime(**options)
+        with contextlib.ExitStack() as owner:
+            # Register failure cleanup without borrowing a context that would
+            # otherwise survive pop_all and prevent the returned gate closing.
+            owner.push(hive_runtime)
+            state = hive_runtime.state
+            if not isinstance(state, HiveStateStore):
+                return None
+            expected_boot_id = read_current_resource_boot_id()
+
+            cgroup_profile = None
+            cgroup_adapter = None
+            h2_ready = False
+            try:
+                snapshot = (
+                    build_approved_cgroup_runtime(monitor_self_cgroup=True)
+                    if monitor_self_cgroup
+                    else build_approved_cgroup_runtime()
+                )
+            except Exception:
+                pass
+            else:
+                if type(snapshot) is ApprovedCgroupRuntimeV1:
+                    profile = snapshot.profile
+                    adapter = snapshot.adapter
+                    preflight = snapshot.preflight
+                else:
+                    profile = None
+                    adapter = None
+                    preflight = None
+                if (
+                    type(profile) is CgroupProfileV1
+                    and type(adapter) is SystemdUserCgroupAdapter
+                    and type(preflight) is CgroupPreflightV1
+                    and profile.cpuset_cpus == APPROVED_CPUSET
+                    and preflight.unified_v2 is True
+                    and REQUIRED_CONTROLLERS.issubset(preflight.controllers)
+                    and REQUIRED_CONTROLLERS.issubset(preflight.subtree_controllers)
+                    and set(APPROVED_CPUSET).issubset(preflight.parent_effective_cpuset)
+                    and set(profile.cpuset_cpus).issubset(
+                        preflight.parent_effective_cpuset
+                    )
+                    and preflight.io_physical_isolation_proven is False
+                ):
+                    cgroup_profile = profile
+                    cgroup_adapter = adapter
+                    h2_ready = True
+            result = ResourceGateRuntime(
+                state=state,
+                expected_boot_id=expected_boot_id,
+                now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
+                monotonic_ns=time.monotonic_ns,
+                cgroup_profile=cgroup_profile,
+                cgroup_adapter=cgroup_adapter,
+                h2_ready=h2_ready,
+                hive_runtime=hive_runtime,
+            )
+            owner.pop_all()
+            return result
+
     except Exception:
         return None
 
-    cgroup_profile = None
-    cgroup_adapter = None
-    h2_ready = False
-    try:
-        snapshot = (
-            build_approved_cgroup_runtime(monitor_self_cgroup=True)
-            if monitor_self_cgroup
-            else build_approved_cgroup_runtime()
-        )
-    except Exception:
-        pass
-    else:
-        if type(snapshot) is ApprovedCgroupRuntimeV1:
-            profile = snapshot.profile
-            adapter = snapshot.adapter
-            preflight = snapshot.preflight
-        else:
-            profile = None
-            adapter = None
-            preflight = None
-        if (
-            type(profile) is CgroupProfileV1
-            and type(adapter) is SystemdUserCgroupAdapter
-            and type(preflight) is CgroupPreflightV1
-            and profile.cpuset_cpus == APPROVED_CPUSET
-            and preflight.unified_v2 is True
-            and REQUIRED_CONTROLLERS.issubset(preflight.controllers)
-            and REQUIRED_CONTROLLERS.issubset(preflight.subtree_controllers)
-            and set(APPROVED_CPUSET).issubset(preflight.parent_effective_cpuset)
-            and set(profile.cpuset_cpus).issubset(preflight.parent_effective_cpuset)
-            and preflight.io_physical_isolation_proven is False
-        ):
-            cgroup_profile = profile
-            cgroup_adapter = adapter
-            h2_ready = True
-    return ResourceGateRuntime(
-        state=state,
-        expected_boot_id=expected_boot_id,
-        now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
-        monotonic_ns=time.monotonic_ns,
-        cgroup_profile=cgroup_profile,
-        cgroup_adapter=cgroup_adapter,
-        h2_ready=h2_ready,
-    )
-
 
 @contextlib.contextmanager
-def _resource_gate_composer_scope() -> Iterator[None]:
+def _resource_gate_composer_scope(
+    *, repository_roots: Mapping[str, Path] | None = None
+) -> Iterator[None]:
     """Keep one product or explicitly injected runtime through one callflow."""
 
     if _RESOURCE_GATE_RUNTIME.get() is not None:
         yield
         return
-    runtime = _compose_resource_gate_runtime()
+    runtime = (
+        _compose_resource_gate_runtime()
+        if repository_roots is None
+        else _compose_resource_gate_runtime(repository_roots=repository_roots)
+    )
     if runtime is None:
         yield
         return
-    flow_runtime: tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None = None
-    if (
-        runtime.h2_ready is True
-        and type(runtime.cgroup_profile) is CgroupProfileV1
-        and type(runtime.cgroup_adapter) is SystemdUserCgroupAdapter
-    ):
+    with runtime:
+        flow_runtime: tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None = (
+            None
+        )
+        if (
+            runtime.h2_ready is True
+            and type(runtime.cgroup_profile) is CgroupProfileV1
+            and type(runtime.cgroup_adapter) is SystemdUserCgroupAdapter
+        ):
+            try:
+                runtime.cgroup_adapter.bind_target_slice_control_group()
+                require_cgroup_preflight(runtime.cgroup_adapter, runtime.cgroup_profile)
+                flow_runtime = (runtime.cgroup_profile, runtime.cgroup_adapter)
+            except Exception:
+                flow_runtime = False
+        flow_token = _RESOURCE_GATE_RUNTIME_TYPED_G5.set(flow_runtime)
         try:
-            runtime.cgroup_adapter.bind_target_slice_control_group()
-            require_cgroup_preflight(runtime.cgroup_adapter, runtime.cgroup_profile)
-            flow_runtime = (runtime.cgroup_profile, runtime.cgroup_adapter)
-        except Exception:
-            flow_runtime = False
-    flow_token = _RESOURCE_GATE_RUNTIME_TYPED_G5.set(flow_runtime)
-    try:
-        with _resource_gate_runtime_scope(runtime):
-            yield
-    finally:
-        _RESOURCE_GATE_RUNTIME_TYPED_G5.reset(flow_token)
+            with _resource_gate_runtime_scope(runtime):
+                yield
+        finally:
+            _RESOURCE_GATE_RUNTIME_TYPED_G5.reset(flow_token)
 
 
 def _call_with_resource_gate_composer(callback: Any) -> Any:
@@ -1479,10 +1722,11 @@ def run_resource_monitor() -> None:
     runtime = _compose_resource_gate_runtime(monitor_self_cgroup=True)
     if runtime is None:
         raise AgentError("resource_monitor_unavailable")
-    run_resource_monitor_loop(
-        runtime.state,
-        cgroup_preflight=lambda: _resource_monitor_cgroup_preflight(runtime),
-    )
+    with runtime:
+        run_resource_monitor_loop(
+            runtime.state,
+            cgroup_preflight=lambda: _resource_monitor_cgroup_preflight(runtime),
+        )
 
 
 def _resource_monitor_cgroup_preflight(runtime: ResourceGateRuntime) -> bool:
@@ -4407,12 +4651,21 @@ def run_tmux(
     snapshot: InventorySnapshot | None = None,
 ) -> subprocess.CompletedProcess[str]:
     command = ["tmux", *_route_tmux_args(args, snapshot=snapshot)]
+    command_cwd = None
+    if command[1:2] == ["-S"]:
+        # Keep the actual socket on the producer's filesystem while passing a
+        # short relative sun_path, including for very long project/run paths.
+        socket_path = Path(command[2])
+        if not socket_path.is_absolute() or ".." in socket_path.parts:
+            raise AgentError("private tmux routing metadata is invalid")
+        command_cwd = str(socket_path.parent)
+        command[2] = "./" + socket_path.name
     try:
         completed = _run_bounded_command(
             command,
             timeout=timeout,
             input_text=input_text,
-            cwd=None,
+            cwd=command_cwd,
             env=None,
             pass_fds=(),
         )
@@ -5048,13 +5301,32 @@ def _tmux_args_for_session(
     snapshot: InventorySnapshot | None = None,
 ) -> list[str]:
     socket_name = _private_tmux_socket_for_session(session, snapshot=snapshot)
+    if socket_name is not None:
+        if snapshot is None:
+            snapshot, _registry_backed = effective_observation_inventory()
+        agent = next(agent for agent in snapshot.agent_ids
+                     if snapshot.agents[agent].session == session)
+        meta = read_meta(agent, snapshot=snapshot)
+        if G5_NATIVE_RUNNER_META_KEY in meta:
+            return [*_native_tmux_prefix(socket_name, meta.get("tmux_directory")), *args]
     return ["-L", socket_name, *args] if socket_name is not None else args
+
+
+def _native_tmux_prefix(socket_name: str, temporary_directory: object) -> list[str]:
+    """Route presentation to the exact TMPDIR already assigned by the owner."""
+    if (not isinstance(temporary_directory, str) or not temporary_directory
+            or "\0" in temporary_directory
+            or not Path(temporary_directory).is_absolute()
+            or ".." in Path(temporary_directory).parts
+            or G5_TMUX_SOCKET_RE.fullmatch(socket_name) is None):
+        raise AgentError("private tmux routing metadata is invalid")
+    return ["-S", str(Path(temporary_directory) / socket_name)]
 
 
 def _route_tmux_args(
     args: list[str], *, snapshot: InventorySnapshot | None = None
 ) -> list[str]:
-    if args[:1] == ["-L"]:
+    if args[:1] in (["-L"], ["-S"]):
         return args
     try:
         session_index = args.index("-t") + 1
@@ -5801,9 +6073,11 @@ def _agent_lifecycle_file_lock(
     ensure_private_dir(STATE_ROOT)
     ensure_private_dir(LOCK_DIR)
     lock_path = LOCK_DIR / f"agent-{agent}.lock"
-    with open_private_regular_update(lock_path) as fh:
-        token = None
-        lock_acquired = False
+    fh = open_private_regular_update(lock_path)
+    token = None
+    lock_acquired = False
+    failed = False
+    try:
         try:
             if deadline is None:
                 fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
@@ -5817,28 +6091,52 @@ def _agent_lifecycle_file_lock(
                         if remaining <= 0:
                             raise AgentLifecycleLockBusyError(agent) from None
                         time.sleep(min(0.01, remaining))
-            lock_acquired = True
-            token = _LIFECYCLE_LOCK_STACK.set((*held_locks, agent))
-            try:
-                yield
-            except OSError as exc:
-                raise AgentError("could not acquire agent lifecycle lock") from exc
         except AgentLifecycleLockBusyError:
             raise
         except OSError as exc:
             raise AgentError("could not acquire agent lifecycle lock") from exc
-        finally:
-            if token is not None:
-                _LIFECYCLE_LOCK_STACK.reset(token)
-            if lock_acquired:
-                try:
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
-                except OSError:
-                    pass
+        lock_acquired = True
+        token = _LIFECYCLE_LOCK_STACK.set((*held_locks, agent))
+        yield
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        if token is not None:
+            _LIFECYCLE_LOCK_STACK.reset(token)
+        failure = None
+        if lock_acquired:
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError as error:
+                failure = error
+        try:
+            fh.close()
+        except BaseException as error:
+            if failure is None:
+                failure = error
+        if failure is not None and not failed:
+            raise failure
 
 
 @contextlib.contextmanager
 def agent_lifecycle_lock(
+    agent: str,
+    *,
+    timeout_seconds: float | None = None,
+    snapshot: InventorySnapshot | None = None,
+) -> Any:
+    # All direct and nested callers borrow the same prefix before either lock.
+    with _optional_agent_owner_prefix(tolerate_unavailable=True):
+        with _native_launch_input_scope():
+            with _agent_lifecycle_lock_unprefixed(
+                agent, timeout_seconds=timeout_seconds, snapshot=snapshot
+            ):
+                yield
+
+
+@contextlib.contextmanager
+def _agent_lifecycle_lock_unprefixed(
     agent: str,
     *,
     timeout_seconds: float | None = None,
@@ -5870,7 +6168,14 @@ def agent_lifecycle_lock(
         with _agent_lifecycle_file_lock(
             agent, timeout_seconds=remaining, snapshot=snapshot
         ):
-            yield
+            from the_hive.hive.state import _LIFECYCLE_AGENT_LOCK_HELD
+
+            previous_depth = getattr(_LIFECYCLE_AGENT_LOCK_HELD, "depth", 0)
+            _LIFECYCLE_AGENT_LOCK_HELD.depth = previous_depth + 1
+            try:
+                yield
+            finally:
+                _LIFECYCLE_AGENT_LOCK_HELD.depth = previous_depth
     finally:
         thread_lock.release()
 
@@ -6002,6 +6307,49 @@ def _native_agent_normalize_registry(payload: dict[str, Any]) -> dict[str, Any]:
     return normalize_registry(payload) or _native_agent_registry_payload()
 
 
+@contextlib.contextmanager
+def _hold_server_lifecycle_inputs() -> Iterator[WorktreeLifecycleStore]:
+    """Acquire owner inputs before native/spawn guards, or borrow existing ones."""
+    lifecycle = _worktree_lifecycle_store()
+    coordinator = lifecycle._coordinator()
+    if (
+        (
+            _LIFECYCLE_LOCK_STACK.get()
+            or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
+            or _SPAWN_ADMISSION_LOCK_STACK.get()
+        )
+        and coordinator._prefix.get() is None
+    ):
+        raise WorktreeLifecycleError("lifecycle_input_order_violation")
+    with lifecycle.hold_owner_inputs():
+        yield lifecycle
+
+
+@contextlib.contextmanager
+def _optional_agent_owner_prefix(*, tolerate_unavailable: bool = False) -> Iterator[bool]:
+    """Borrow an already-bound owner before agent locks when one exists."""
+    from the_hive.hive.repositories import RepositoryError
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    gate = _RESOURCE_GATE_RUNTIME.get()
+    state = gate.state if isinstance(gate, ResourceGateRuntime) else None
+    if not isinstance(state, HiveStateStore) or getattr(
+        state, "_lifecycle_coordinator", None
+    ) is None:
+        yield False
+        return
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(_hold_server_lifecycle_inputs())
+        except (HiveStateError, WorktreeLifecycleError, HiveRuntimeError, RepositoryError, OSError):
+            if not tolerate_unavailable:
+                raise
+            yield False
+            return
+        yield True
+
+
 def _read_native_agent_registry() -> tuple[dict[str, Any], str]:
     payload: dict[str, Any] = _native_agent_registry_payload()
     degraded = False
@@ -6036,24 +6384,64 @@ def _write_native_agent_registry(
     stopped_managed_sessions: frozenset[str] = frozenset(),
 ) -> None:
     timestamp = time.time() if now is None else now
-    with native_agent_registry_lock():
-        if any(payload.get(key) for key in ("agents", "sessions", "reservations")):
-            try:
-                _worktree_lifecycle_store().reserve_native_reference(
-                    reference_id="native-registry-cleanup", now=int(timestamp)
-                )
-            except Exception as exc:
-                raise AgentError("native lifecycle protection unavailable") from exc
-        try:
-            encoded = encode_registry_for_write(
-                payload,
-                now=timestamp,
-                stopped_managed_sessions=stopped_managed_sessions,
-                max_bytes=MAX_NATIVE_AGENT_REGISTRY_BYTES,
+    if any(payload.get(key) for key in ("agents", "sessions", "reservations")):
+        lifecycle = _worktree_lifecycle_store()
+        coordinator = lifecycle._coordinator()
+        if (
+            (
+                _LIFECYCLE_LOCK_STACK.get()
+                or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
+                or _SPAWN_ADMISSION_LOCK_STACK.get()
             )
-        except (RegistryByteBudgetError, ValueError) as exc:
-            raise AgentError(str(exc)) from exc
-        replace_private_text(NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8"))
+            and coordinator._prefix.get() is None
+        ):
+            raise WorktreeLifecycleError("lifecycle_input_order_violation")
+        with lifecycle.hold_owner_inputs():
+            return _write_native_agent_registry_guarded(
+                payload, timestamp, stopped_managed_sessions, lifecycle
+            )
+    return _write_native_agent_registry_guarded(
+        payload, timestamp, stopped_managed_sessions, None
+    )
+
+
+def _write_native_agent_registry_guarded(
+    payload: dict[str, Any],
+    timestamp: float,
+    stopped_managed_sessions: frozenset[str],
+    lifecycle: WorktreeLifecycleStore | None,
+) -> None:
+    with contextlib.ExitStack() as inputs:
+        if lifecycle is not None:
+            inputs.enter_context(lifecycle.hold_owner_inputs())
+        with native_agent_registry_lock():
+            try:
+                with held_registry_encoding(
+                    payload,
+                    now=timestamp,
+                    stopped_managed_sessions=stopped_managed_sessions,
+                    max_bytes=MAX_NATIVE_AGENT_REGISTRY_BYTES,
+                ) as encoded:
+                    transaction = lifecycle.native_writer_transaction() if lifecycle is not None else contextlib.nullcontext()
+                    with transaction:
+                        if lifecycle is not None:
+                            try:
+                                lifecycle.reserve_native_reference(
+                                    reference_id="native-registry-cleanup", now=int(timestamp)
+                                )
+                            except Exception as exc:
+                                raise AgentError("native lifecycle protection unavailable") from exc
+                        replace_private_text(
+                            NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8")
+                        )
+                        if lifecycle is not None:
+                            from the_hive.hive.lifecycle_owner import HostLifecycleSource, LifecycleSourceLifetime
+
+                            source = lifecycle._coordinator().source
+                            if type(source) is LifecycleSourceLifetime and type(source.source) is HostLifecycleSource:
+                                source.source.refresh_native_after_owner_write()
+            except (RegistryByteBudgetError, ValueError) as exc:
+                raise AgentError(str(exc)) from exc
 
 
 def _native_registry_after_confirmed_managed_stop(managed_session: str) -> None:
@@ -6064,7 +6452,7 @@ def _native_registry_after_confirmed_managed_stop(managed_session: str) -> None:
     process/home binding: this proof deliberately cannot retire uncertain child
     rows. Pins, active/reopened parents, and all remaining child references win.
     """
-    with native_agent_registry_lock():
+    with _hold_server_lifecycle_inputs(), native_agent_registry_lock():
         registry, state = _read_native_agent_registry()
         if state != "ready" or not any(
             row.get("managed_session") == managed_session
@@ -6182,6 +6570,193 @@ def _native_tool_name_matches(value: Any, name: str) -> bool:
     return isinstance(value, str) and value in {name, f"multi_agent_v1__{name}"}
 
 
+def reserve_native_agent_load(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Fence control calls that may load an agent before its target is provable."""
+    tool = payload.get("tool_name")
+    field = NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) if isinstance(tool, str) else None
+    args = payload.get("tool_input")
+    target = args.get(field) if field and isinstance(args, dict) else None
+    if (
+        payload.get("hook_event_name") != "PreToolUse"
+        or not _validate_native_agent_identifier(
+            payload.get("session_id"), NATIVE_AGENT_ID_RE
+        )
+        or not isinstance(target, str)
+        or not target.strip()
+        or not target.isprintable()
+        or (
+            field == "id"
+            and not _validate_native_agent_identifier(target, NATIVE_AGENT_ID_RE)
+        )
+    ):
+        return {
+            "allowed": False,
+            "error_code": "invalid_pretooluse_input",
+            "reason_codes": ["invalid_input"],
+        }
+    # Codex can resolve aliases or apply hook input updates after admission.
+    # Keep the existing broad reference until the runtime proves the effect.
+    with spawn_admission_lock():
+        denial = _native_worktree_lifecycle_denial(
+            reference_id=f"native-load:{uuid.uuid4().hex}"
+        )
+    return denial if denial is not None else {"allowed": True}
+
+
+def _verify_original_native_project(original, effect: dict) -> None:
+    try:
+        project = os.fstat(original.project)
+        for path in (effect["project"], *effect["routes"].values()):
+            actual = os.stat(path, follow_symlinks=False)
+            if (actual.st_dev, actual.st_ino) != (project.st_dev, project.st_ino):
+                raise AgentError("native_effect_project_changed")
+    except OSError as exc:
+        raise AgentError("native_effect_project_changed") from exc
+
+
+def _reserve_original_native_effect(original, lease: UseLease, target: dict,
+                                    view: dict, instance: str,
+                                    revalidate_resume: Callable[[], None] | None = None) -> str:
+    """Capacity reservation by the existing owner after original-source checks.
+
+    This is not an alternate hook ABI. It is called only by the executing
+    admission runtime holding the original G5 handles; wire fields alone never
+    reach it. Legacy hook reservations and unknown references stay protected.
+    """
+    from the_hive.native_original import NativeOriginal
+    import hashlib
+
+    if type(original) is not NativeOriginal or type(lease) is not UseLease:
+        raise AgentError("native_original_unavailable")
+    original.verify_running()
+    effect = target["effective_environment"]
+    if (type(effect) is not dict
+            or set(effect) != {"model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url"}
+            or effect["executor"] != "local" or effect["model"] != view["model"]
+            or effect["provider_id"] != "openai"
+            or effect["provider_base_url"] not in {None, "https://api.openai.com/v1"}
+            or effect["provider_base_url"] != view["provider_base_url"]
+            or type(effect["reasoning_effort"]) is not str
+            or type(effect["routes"]) is not dict):
+        raise AgentError("native_effect_environment_unresolved")
+    # Reuse the actual model/effort policy, rather than trusting a hook's model
+    # string or inventing an exception to its reasoning guard.
+    agent_base_args(effect["model"], effect["reasoning_effort"])
+    executors = target.get("executor_view")
+    if (type(executors) is not dict or not executors
+            or set(executors) != set(effect["routes"])
+            or any(type(item) is not dict or item.get("cwd") != effect["routes"][key]
+                   or type(item.get("shell")) is not dict
+                   for key, item in executors.items())):
+        raise AgentError("native_effect_executor_view_unresolved")
+    target_binding = hashlib.sha256(json.dumps(
+        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    _verify_original_native_project(original, effect)
+    require_resource_capacity_preflight(operation="native_spawn")
+    with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
+        if lease not in lifecycle.snapshot().active_uses:
+            raise AgentError("native_original_lease_fenced")
+        if target["operation"] in {"resume", "reload"}:
+            if revalidate_resume is None:
+                raise AgentError("native_resume_temporary_producer_unavailable")
+            revalidate_resume()
+        decision = spawn_admission_decision()
+        if decision.get("allowed") is not True:
+            raise AgentError("native_original_capacity_denied")
+        with native_agent_registry_lock(), hive_capacity_probe_guard("native_spawn"):
+            registry, state = _read_native_agent_registry()
+            if state != "ready":
+                raise AgentError("native_original_registry_unavailable")
+            for row in registry["reservations"]:
+                if (row.get("kind") == "native_original"
+                        and row.get("thread_id") == target["thread_id"]):
+                    if (row.get("instance") != instance or row.get("phase") != "committed"
+                            or target["operation"] == "spawn"
+                            or row.get("target_binding") != target_binding):
+                        raise AgentError("native_original_target_reserved")
+                    row.update(reservation_id=secrets.token_hex(32), phase="reserved",
+                               operation=target["operation"])
+                    _write_native_agent_registry(registry)
+                    return row["reservation_id"]
+            if target["operation"] in {"resume", "reload"}:
+                # Only a target already committed by this live original has
+                # the same run and temporary producer. A stored thread may
+                # originate from a different, ended execution.
+                raise AgentError("native_resume_target_unbound")
+            reservation = secrets.token_hex(32)
+            registry["reservations"].append({
+                "kind": "native_original", "reservation_id": reservation,
+                "created_at": time.time(), "parent_session_id": lease.session_id,
+                "instance": instance, "thread_id": target["thread_id"],
+                "operation": target["operation"],
+                "phase": "reserved",
+                "target_binding": target_binding,
+            })
+            _write_native_agent_registry(registry)
+            return reservation
+
+
+def _commit_original_native_effect(original, lease: UseLease, target: dict,
+                                   instance: str, reservation: str) -> None:
+    original.verify_running()
+    with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
+        if lease not in lifecycle.snapshot().active_uses:
+            raise AgentError("native_original_lease_fenced")
+        with native_agent_registry_lock():
+            registry, state = _read_native_agent_registry()
+            if state != "ready":
+                raise AgentError("native_original_registry_unavailable")
+            for row in registry["reservations"]:
+                if (row.get("kind") == "native_original" and row.get("instance") == instance
+                        and row.get("reservation_id") == reservation
+                        and row.get("thread_id") == target["thread_id"]
+                        and row.get("operation") == target["operation"]
+                        and row.get("phase") == "reserved"):
+                    _verify_original_native_project(original, target["effective_environment"])
+                    row["phase"] = "committed"
+                    _write_native_agent_registry(registry)
+                    return
+            raise AgentError("native_original_commit_replay")
+
+
+def _end_original_native_family(original, lease: UseLease, instance: str) -> None:
+    """Release only this newly owned family after both kernel end checks."""
+    from the_hive.worktree_lifecycle import RuntimeEndEvidence
+
+    if not original.family_ended():
+        raise AgentError("native_original_family_end_unproven")
+    with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
+        snapshot = lifecycle.snapshot()
+        if any(row.lease_id == lease.lease_id and row != lease for row in snapshot.active_uses):
+            raise AgentError("native_original_end_lease_fenced")
+        evidence = RuntimeEndEvidence.observe(lease, now=int(time.time()))
+        resources = _RESOURCE_GATE_RUNTIME.get()
+        if (type(resources) is not ResourceGateRuntime
+                or type(resources.cgroup_adapter) is not SystemdUserCgroupAdapter):
+            raise AgentError("native_original_scope_owner_unavailable")
+        try:
+            resources.cgroup_adapter.retire_native_original(original)
+        except Exception as exc:
+            raise AgentError("native_original_scope_retirement_unproven") from exc
+        if lease in snapshot.active_uses:
+            lifecycle.end_use(lease, evidence, now=int(time.time()))
+        with native_agent_registry_lock():
+            registry, state = _read_native_agent_registry()
+            if state != "ready":
+                raise AgentError("native_original_registry_unavailable")
+            registry["reservations"] = [row for row in registry["reservations"]
+                if not (row.get("kind") == "native_original"
+                        and row.get("instance") == instance
+                        and row.get("parent_session_id") == lease.session_id)]
+            _write_native_agent_registry(registry)
+
+
+def _native_reasoning_evidence_available() -> bool:
+    """The native hook ABI does not attest the child's effective effort."""
+    return False
+
+
 def activate_native_agent_resume(
     payload: Any, *, now: float | None = None
 ) -> dict[str, Any]:
@@ -6208,6 +6783,12 @@ def activate_native_agent_resume(
             "error_code": "invalid_pretooluse_input",
             "reason_codes": ["invalid_input"],
         }
+    if not _native_reasoning_evidence_available():
+        return {
+            "allowed": False,
+            "error_code": "native_reasoning_unattested",
+            "reason_codes": ["native_reasoning_unattested"],
+        }
     timestamp = _normalize_native_agent_timestamp(now)
     if now is not None and timestamp is None:
         return {
@@ -6218,7 +6799,7 @@ def activate_native_agent_resume(
     if timestamp is None:
         timestamp = time.time()
 
-    with spawn_admission_lock(), native_agent_registry_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock(), native_agent_registry_lock():
         registry, state = _read_native_agent_registry()
         if state != "ready":
             return {
@@ -6452,6 +7033,7 @@ def record_native_agent_event(payload: Any, *, now: float | None = None) -> None
         return
 
     with contextlib.ExitStack() as lock_stack:
+        lock_stack.enter_context(_hold_server_lifecycle_inputs())
         if event_name in {"UserPromptSubmit", "SubagentStart"}:
             lock_stack.enter_context(spawn_admission_lock())
         lock_stack.enter_context(native_agent_registry_lock())
@@ -6989,7 +7571,7 @@ def _fresh_native_reservation_count(
                 if isinstance(row, dict)
                 and isinstance(row.get("created_at"), (int, float))
                 and (
-                    row.get("kind") == "headless_inflight"
+                    row.get("kind") in {"headless_inflight", "native_original"}
                     or (
                         row.get("kind") in {"native_spawn", "managed_replacement"}
                         and (
@@ -7015,7 +7597,13 @@ def reserve_native_agent_spawn(payload: Any) -> dict[str, Any]:
     if not _validate_native_agent_identifier(parent_session_id, NATIVE_AGENT_ID_RE):
         return {"allowed": False, "reason_codes": ["invalid_input"]}
     require_resource_capacity_preflight(operation="native_spawn")
-    with spawn_admission_lock():
+    if not _native_reasoning_evidence_available():
+        return {
+            "allowed": False,
+            "error_code": "native_reasoning_unattested",
+            "reason_codes": ["native_reasoning_unattested"],
+        }
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         admission = spawn_admission_decision()
         if admission.get("allowed") is not True:
             return {
@@ -7049,12 +7637,12 @@ def reserve_native_agent_spawn(payload: Any) -> dict[str, Any]:
                     "reason_codes": ["session_metrics_unavailable"],
                 }
             reservation_id = uuid.uuid4().hex
-            lifecycle_denial = _native_worktree_lifecycle_denial(
-                reference_id=f"native-spawn:{reservation_id}",
-            )
-            if lifecycle_denial is not None:
-                return lifecycle_denial
             with hive_capacity_probe_guard("native_spawn"):
+                lifecycle_denial = _native_worktree_lifecycle_denial(
+                    reference_id=f"native-spawn:{reservation_id}",
+                )
+                if lifecycle_denial is not None:
+                    return lifecycle_denial
                 reservations = registry.setdefault("reservations", [])
                 reservations.append(
                     {
@@ -7080,7 +7668,7 @@ def reserve_managed_replacement(managed_session: Any) -> dict[str, Any]:
             "reason_codes": ["session_metrics_unavailable"],
         }
     require_resource_capacity_preflight(operation="managed_replacement")
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         managed_ids = _managed_tmux_session_ids()
         if managed_ids is None or managed_session not in managed_ids:
             return {
@@ -7131,7 +7719,7 @@ def reserve_headless_inflight(agent: Any, assignment_id: Any) -> dict[str, Any] 
         return None
     require_resource_capacity_preflight(operation="headless_assignment")
     timestamp = time.time()
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         with native_agent_registry_lock():
             registry, state = _read_native_agent_registry()
             if state != "ready":
@@ -7174,7 +7762,7 @@ def release_headless_inflight(
         or not _validate_native_agent_identifier(assignment_id, NATIVE_AGENT_ID_RE)
     ):
         return None
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         with native_agent_registry_lock():
             registry, state = _read_native_agent_registry()
             if state != "ready":
@@ -7242,7 +7830,7 @@ def require_managed_replacement_reservation(
 def complete_managed_replacement(
     reservation_id: str, managed_session: str
 ) -> dict[str, Any]:
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         with native_agent_registry_lock():
             registry, state = _read_native_agent_registry()
             if state != "ready":
@@ -9911,6 +10499,18 @@ def _home_refresh_config(
     current_model = _home_refresh_text(model, field="model", maximum=128)
     if reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
         raise AgentError("agent_class_materialization_invalid")
+    registry = load_model_policy(repo_root() / "codex-model-policy.json")
+    definition = registry.get_exact(current_model) or registry.resolve_alias(
+        current_model
+    )
+    if (
+        definition is None
+        or not definition.enabled
+        or definition.spawn_behavior != "manual"
+        or reasoning_effort not in definition.reasoning_levels
+    ):
+        raise AgentError("agent_class_materialization_invalid")
+    current_model = definition.model_id
     preserved_projects.discard(str(home))
     lines = []
     if catalog is not None:
@@ -10007,6 +10607,7 @@ def _materialize_managed_codex_runtime_class(
     refresh_codegraph: bool = False,
     codegraph_section: str | None = None,
     existing_runtime_profile: str | None = None,
+    model: str | None = None,
 ) -> bool:
     """Project resolver-selected class context into one stopped, pinned Fleet home."""
 
@@ -10017,6 +10618,13 @@ def _materialize_managed_codex_runtime_class(
         or type(refresh_codegraph) is not bool
     ):
         raise AgentError("agent_class_materialization_invalid")
+    materialized_model = model if model is not None else descriptor.model
+    if descriptor.provider is not Provider.OLLAMA_LOCAL:
+        agent_base_args(
+            materialized_model,
+            model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+            agent_class=agent_class,
+        )
     runtime_profile = (
         _runtime_class_skill_profile(agent_class)
         if agent_class is not None
@@ -10511,7 +11119,7 @@ def _materialize_managed_codex_runtime_class(
                     refreshed_config = _home_refresh_config(
                         descriptor.home,
                         managed_projection["config.toml"][0],
-                        model=descriptor.model,
+                        model=materialized_model,
                         reasoning_effort=model_reasoning_effort,
                     )
                     if not confirm_home_refresh:
@@ -10540,7 +11148,7 @@ def _materialize_managed_codex_runtime_class(
                     refreshed_config = _home_refresh_config(
                         descriptor.home,
                         existing_config,
-                        model=descriptor.model,
+                        model=materialized_model,
                         reasoning_effort=(
                             model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
                         ),
@@ -11374,10 +11982,19 @@ def resolve_runtime_agent_selection(
         else "unknown"
     )
     class_catalog = load_agent_class_catalog(repo_root() / "codex-agent-classes.json")
-    classes, models = policies_from_catalogs(
-        class_catalog,
-        load_model_policy(repo_root() / "codex-model-policy.json"),
-    )
+    model_registry = load_model_policy(repo_root() / "codex-model-policy.json")
+    if requested_model is not None:
+        definition = model_registry.get_exact(
+            requested_model
+        ) or model_registry.resolve_alias(requested_model)
+        if (
+            definition is None
+            or not definition.enabled
+            or definition.spawn_behavior != "manual"
+        ):
+            raise AgentError("unsupported routed agent model")
+        requested_model = definition.model_id
+    classes, models = policies_from_catalogs(class_catalog, model_registry)
     if authority_class is not None:
         allowed_class_ids = set(
             delegable_nonleadership_class_ids(
@@ -11607,9 +12224,7 @@ def agent_selection_options(
         and "teamleiterin" in allowed_class_ids
         and not offer.options
     ):
-        if "gpt-6-sol" not in available_models:
-            raise AgentError("required_model_unavailable:gpt-6-sol")
-        raise AgentError("required_model_effort_unavailable:gpt-6-sol:xhigh")
+        raise AgentError("required_teamlead_tuple_unavailable")
     return {
         "schema_version": 1,
         "generation": offer.generation,
@@ -13126,7 +13741,7 @@ class _G5StartNotStarted(AgentCapacityError):
 
 
 def _g5_start_scope(
-    session: str, runner_target: RunnerExecutionTargetV1
+    session: str, runner_target: RunnerExecutionTargetV1, *, held_native: bool = False
 ) -> tuple[ResourceGateRuntime, PreparedAgentScope]:
     """Create only a newly verified injected scope; missing evidence remains a denial."""
 
@@ -13154,15 +13769,23 @@ def _g5_start_scope(
                 "errors": spawn_error_details(["cgroup_preflight_failed"]),
             },
         )
+    scope = None
     try:
-        scope = start_released_scope(
-            cgroup_runtime[1],
-            profile=cgroup_runtime[0],
-            socket_name=f"g5-{uuid.uuid4().hex[:20]}",
-            session_name=session,
-            runner_target=runner_target,
-        )
+        if held_native:
+            require_cgroup_preflight(cgroup_runtime[1], cgroup_runtime[0])
+            scope = cgroup_runtime[1].start_held_scope(
+                profile=cgroup_runtime[0], socket_name=f"g5-{uuid.uuid4().hex[:20]}",
+                session_name=session, runner_target=runner_target)
+            cgroup_runtime[1].verify_scope(scope, cgroup_runtime[0])
+        else:
+            scope = start_released_scope(
+                cgroup_runtime[1], profile=cgroup_runtime[0],
+                socket_name=f"g5-{uuid.uuid4().hex[:20]}", session_name=session,
+                runner_target=runner_target)
     except CgroupPreflightError as exc:
+        if held_native and scope is not None:
+            with contextlib.suppress(Exception):
+                cgroup_runtime[1].cleanup_new_scope(scope)
         raise AgentCapacityError(
             "capacity unavailable",
             {
@@ -13219,13 +13842,15 @@ def _g5_confirm_scope(runtime: ResourceGateRuntime, scope: PreparedAgentScope) -
 
 
 def _cleanup_g5_scope(
-    runtime: ResourceGateRuntime | None, scope: PreparedAgentScope | None
+    runtime: ResourceGateRuntime | None, scope: PreparedAgentScope | None,
+    *, tmux_prefix: list[str] | None = None,
 ) -> None:
     if runtime is None or scope is None:
         return
     with contextlib.suppress(Exception):
         run_tmux(
-            ["-L", scope.socket_name, "kill-session", "-t", scope.session_name],
+            [*(tmux_prefix if tmux_prefix is not None else ["-L", scope.socket_name]),
+             "kill-session", "-t", scope.session_name],
             check=False,
         )
     with contextlib.suppress(Exception):
@@ -13238,10 +13863,11 @@ def _cleanup_failed_g5_start(
     runtime: ResourceGateRuntime | None,
     scope: PreparedAgentScope | None,
     raw_log: Path,
+    *, tmux_prefix: list[str] | None = None,
 ) -> None:
     """Best-effort cleanup bound to one newly created private G5 session."""
 
-    _cleanup_g5_scope(runtime, scope)
+    _cleanup_g5_scope(runtime, scope, tmux_prefix=tmux_prefix)
     if scope is not None:
         with contextlib.suppress(Exception):
             cleanup_failed_start(scope.session_name, raw_log, kill_session=False)
@@ -13311,9 +13937,9 @@ def start_agent(
         raise AgentError("confirm_home_refresh must be a boolean")
     agent = canonical_agent_id(agent)
     _reject_legacy_teamlead_start_target(agent_class)
-    with agent_lifecycle_lock(agent):
-        with hive_capacity_probe_guard("agent_start"):
-            with _resource_gate_composer_scope():
+    with _resource_gate_composer_scope():
+        with _optional_agent_owner_prefix():
+            with agent_lifecycle_lock(agent), hive_capacity_probe_guard("agent_start"):
                 name_args = {"name": name} if name is not None else {}
                 replacement_args = (
                     {"replacement_reservation_id": replacement_reservation_id}
@@ -13398,6 +14024,12 @@ def _start_agent_unlocked(
     agent = canonical_agent_id(agent)
     _reject_legacy_teamlead_start_target(agent_class)
     ollama_descriptor = _ollama_descriptor(agent)
+    if ollama_descriptor is None:
+        agent_base_args(
+            model,
+            model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+            agent_class=agent_class,
+        )
     g5_runtime: ResourceGateRuntime | None = None
     g5_scope: PreparedAgentScope | None = None
     ensure_state()
@@ -13470,11 +14102,48 @@ def _start_agent_unlocked(
             replacement_reservation_id=replacement_reservation_id,
         )
 
+    expected_worktree_binding: WorktreeBinding | None = None
+    if managed_codex:
+        from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+
+        try:
+            native_owner, native_admission = current_native_execution()
+        except AdmissionRuntimeError as exc:
+            raise AgentError("native_original_execution_unavailable") from exc
+        if (
+            native_admission.resource.agent_id != agent
+            or native_admission.resource.model_id != model
+        ):
+            raise AgentError("native_start_admission_mismatch")
+
+    cwd = (
+        bounded_text(cwd, field="cwd", max_chars=MAX_PATH_TEXT)
+        if cwd is not None
+        else None
+    )
+    start_cwd = Path(cwd or os.getcwd()).expanduser().resolve()
+    if not start_cwd.is_dir():
+        raise AgentError("cwd is not a directory")
+    if managed_codex:
+        resources = _RESOURCE_GATE_RUNTIME.get()
+        if not isinstance(resources, ResourceGateRuntime):
+            raise AgentError("native_start_project_owner_unavailable")
+        expected_worktree_binding = resources.native_start_binding(
+            native_admission.repo_id, start_cwd
+        )
+        if (
+            not isinstance(lease, Mapping)
+            or native_admission.lease_context.expected_state != "claimed"
+            or lease.get("lease_id") != native_admission.lease_context.lease_id
+        ):
+            raise AgentError("native_start_admission_lease_mismatch")
+        _require_agent_lease_binding(agent, lease)
+
     service_tier = _service_tier_for_agent(agent)
     if ollama_descriptor is None:
         require_agent_service_tier_transport(agent, service_tier)
 
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         if replacement_reservation_id is not None:
             validation = require_managed_replacement_reservation(
                 replacement_reservation_id, session
@@ -13505,21 +14174,14 @@ def _start_agent_unlocked(
                 "through codex-master-mcp"
             )
 
-        expected_codegraph_binding: WorktreeBinding | None = None
         codegraph_section: str | None = None
         if managed_fleet_home and descriptor is not None:
             codegraph_state, _ = _project_codegraph_stdio(codex_config_path(), None)
             if codegraph_state == "root_pending":
-                if cwd is None:
-                    raise AgentError("codegraph_binding_invalid")
-                source = Path(cwd).expanduser().resolve()
-                expected_codegraph_binding = (
-                    _worktree_lifecycle_store().binding_for_source(source)
-                )
-                if expected_codegraph_binding is None:
+                if cwd is None or expected_worktree_binding is None:
                     raise AgentError("codegraph_binding_invalid")
                 codegraph_state, codegraph_section = _project_codegraph_stdio(
-                    codex_config_path(), expected_codegraph_binding
+                    codex_config_path(), expected_worktree_binding
                 )
                 if codegraph_state != "configured":
                     raise AgentError("codegraph_config_invalid")
@@ -13540,16 +14202,12 @@ def _start_agent_unlocked(
                 refresh_codegraph=True,
                 codegraph_section=codegraph_section,
                 existing_runtime_profile=existing_runtime_profile,
+                model=model,
             )
             if refreshed:
                 managed_wrapper_snapshot = _managed_codex_wrapper_snapshot(runner)
 
         close_runner_execution_fd(agent)
-        cwd = (
-            bounded_text(cwd, field="cwd", max_chars=MAX_PATH_TEXT)
-            if cwd is not None
-            else None
-        )
         name = (
             bounded_text(name, field="name", max_chars=MAX_AGENTIN_NAME)
             if name is not None
@@ -13568,10 +14226,7 @@ def _start_agent_unlocked(
             if prompt is not None
             else None
         )
-        start_cwd = Path(cwd or os.getcwd()).expanduser().resolve()
-        if not start_cwd.exists() or not start_cwd.is_dir():
-            raise AgentError("cwd is not a directory")
-        run_id = f"{now_id()}-{agent}"
+        run_id = f"run-{uuid.uuid4().hex}"
         tracked_worktree_use = None
         effective_model = (
             ollama_descriptor.model if ollama_descriptor is not None else model
@@ -13629,12 +14284,12 @@ def _start_agent_unlocked(
         try:
             tracked_worktree_use = _begin_tracked_worktree_use(
                 start_cwd,
-                principal_id=agent,
+                principal_id=native_admission.principal_id if managed_codex else agent,
                 session_id=session,
                 assignment_id=run_id,
                 **(
-                    {"expected_binding": expected_codegraph_binding}
-                    if expected_codegraph_binding is not None
+                    {"expected_binding": expected_worktree_binding}
+                    if expected_worktree_binding is not None
                     else {}
                 ),
             )
@@ -13644,111 +14299,139 @@ def _start_agent_unlocked(
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
-        producer_tmpdir = None
-        producer_root = None
-        if tracked_worktree_use is not None:
-            lifecycle_store, lifecycle_lease = tracked_worktree_use
+        with contextlib.ExitStack() as producer_stack:
+            producer_tmpdir = None
+            producer_revalidate = None
+            if tracked_worktree_use is not None:
+                lifecycle_store, lifecycle_lease = tracked_worktree_use
+                try:
+                    producer_tmpdir, producer_revalidate = producer_stack.enter_context(
+                        _tracked_temporary_producer(
+                            lifecycle_store, lifecycle_lease, run_id=run_id
+                        )
+                    )
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        cleanup_failed_start(session, raw_log, kill_session=False)
+                    close_runner_execution_fd(agent)
+                    release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                    raise
+            command = (
+                _g5_runner_env_prefix(
+                    managed_codex=managed_codex,
+                    managed_home=managed_home if managed_codex else None,
+                    producer_tmpdir=producer_tmpdir,
+                )
+                + ' "${THE_HIVE_RUNNER_EXEC_PATH:?}"'
+            )
+            if argv:
+                command += " " + shlex.join(argv)
             try:
-                project_tmp_root = _managed_worktree_temporary_root(lifecycle_lease.binding)
-                producer_root = lifecycle_store.create_temporary_producer(
-                    lifecycle_lease, now=int(time.time()), project_tmp_root=project_tmp_root
+                if managed_codex and (tracked_worktree_use is None or producer_tmpdir is None):
+                    raise AgentError("native_original_project_lease_unavailable")
+                g5_runtime, g5_scope = _g5_start_scope(
+                    session, runner_target, held_native=managed_codex)
+            except _G5StartNotStarted:
+                with contextlib.suppress(Exception):
+                    cleanup_failed_start(session, raw_log, kill_session=False)
+                _abort_tracked_worktree_use_before_spawn(
+                    tracked_worktree_use, producer_tmpdir
                 )
-                producer_tmpdir = (
-                    producer_root / "disk" if project_tmp_root is not None else producer_root
-                )
-            except (AgentError, WorktreeLifecycleError, OSError):
+                close_runner_execution_fd(agent)
+                release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                raise
+            except Exception:
                 with contextlib.suppress(Exception):
                     cleanup_failed_start(session, raw_log, kill_session=False)
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
-        command = (
-            _g5_runner_env_prefix(
-                managed_codex=managed_codex,
-                managed_home=managed_home if managed_codex else None,
-                producer_tmpdir=producer_tmpdir,
-            )
-            + ' "${THE_HIVE_RUNNER_EXEC_PATH:?}"'
-        )
-        if argv:
-            command += " " + shlex.join(argv)
-        try:
-            g5_runtime, g5_scope = _g5_start_scope(session, runner_target)
-        except _G5StartNotStarted:
-            with contextlib.suppress(Exception):
-                cleanup_failed_start(session, raw_log, kill_session=False)
-            _abort_tracked_worktree_use_before_spawn(
-                tracked_worktree_use, producer_root
-            )
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise
-        except Exception:
-            with contextlib.suppress(Exception):
-                cleanup_failed_start(session, raw_log, kill_session=False)
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise
-        close_runner_execution_fd(agent)
-        tmux_prefix = ["-L", g5_scope.socket_name]
-        try:
-            _require_model_runner_admission(
-                agent,
-                effective_model,
-                descriptor=descriptor,
-            )
-        except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
-            _abort_tracked_worktree_use_before_spawn(
-                tracked_worktree_use, producer_root
-            )
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise
-        try:
-            cp = run_tmux(
-                [
-                    *tmux_prefix,
-                    "send-keys",
-                    "-t",
-                    session,
-                    f"cd {shlex.quote(str(start_cwd))} && exec {command}",
-                    "Enter",
-                ],
-                check=False,
-            )
-        except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise
-        if cp.returncode != 0:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise AgentError(f"tmux start failed for agent {agent}")
-
-        try:
-            _g5_confirm_scope(g5_runtime, g5_scope)
-        except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
-            close_runner_execution_fd(agent)
-            release_start_lease_if_safe(agent, lease, release_lease_on_failure)
-            raise
-        if tracked_worktree_use is not None:
-            lifecycle_store, lifecycle_lease = tracked_worktree_use
+            if not managed_codex:
+                close_runner_execution_fd(agent)
+            tmux_prefix = (_native_tmux_prefix(g5_scope.socket_name, str(producer_tmpdir))
+                           if managed_codex else ["-L", g5_scope.socket_name])
             try:
-                runtime_evidence = G5ScopeBindingEvidence.capture(
-                    lifecycle_lease, g5_scope, now=int(time.time())
+                _require_model_runner_admission(
+                    agent,
+                    effective_model,
+                    descriptor=descriptor,
                 )
-                lifecycle_store.bind_g5_runtime(
-                    lifecycle_lease, runtime_evidence, now=int(time.time())
-                )
+                if managed_codex:
+                    _require_agent_lease_binding(agent, lease)
             except Exception:
-                # Keep pending use protected; inability to attest cgroup binding
-                # must not turn a live process into a claimable worktree.
-                pass
+                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                _abort_tracked_worktree_use_before_spawn(
+                    tracked_worktree_use, producer_tmpdir
+                )
+                close_runner_execution_fd(agent)
+                release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                raise
+            try:
+                if producer_revalidate is not None:
+                    producer_revalidate()
+                tracked_worktree_use = _bind_tracked_g5_start(
+                    tracked_worktree_use, g5_scope,
+                )
+                if managed_codex:
+                    project_fd = os.open(start_cwd, os.O_RDONLY | os.O_DIRECTORY
+                                         | os.O_CLOEXEC | os.O_NOFOLLOW)
+                    try:
+                        project = os.fstat(project_fd)
+                        if (project.st_dev, project.st_ino) != (
+                            expected_worktree_binding.device,
+                            expected_worktree_binding.inode,
+                        ):
+                            raise AgentError("native_start_worktree_changed")
+                        import pwd
+                        identity = pwd.getpwuid(os.getuid())
+                        # Preserve the existing G5's minimal launch environment.
+                        # In particular no caller routing/proxy/API override is
+                        # silently inherited from the server environment.
+                        environment = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin",
+                                       "HOME": identity.pw_dir, "USER": identity.pw_name}
+                        environment.update(CODEX_HOME=str(managed_home),
+                                           THE_HIVE_MCP="1", CODEX_AGENT_MCP="1",
+                                           TERM=environment.get("TERM", "xterm-256color"))
+                        if producer_tmpdir is not None:
+                            directory = str(producer_tmpdir)
+                            environment.update(TMPDIR=directory, TMP=directory, TEMP=directory)
+                        original = g5_runtime.cgroup_adapter.release_native_scope(
+                            g5_scope, executable=runner_target.fd, project=project_fd,
+                            argv=(str(execution_path), *argv), environment=environment)
+                        _adopt_original_native_source(
+                            original, native_owner, native_admission,
+                            lease=tracked_worktree_use[1], resources=g5_runtime,
+                            lifecycle=tracked_worktree_use[0],
+                            producer=(run_id, producer_tmpdir),
+                            reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}")
+                    finally:
+                        os.close(project_fd)
+                        close_runner_execution_fd(agent)
+                    cp = subprocess.CompletedProcess(args=(), returncode=0)
+                else:
+                    cp = run_tmux(
+                        [*tmux_prefix, "send-keys", "-t", session,
+                         f"cd {shlex.quote(str(start_cwd))} && exec {command}", "Enter"],
+                        check=False)
+            except Exception:
+                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                close_runner_execution_fd(agent)
+                release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                raise
+            if cp.returncode != 0:
+                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                close_runner_execution_fd(agent)
+                release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                raise AgentError(f"tmux start failed for agent {agent}")
 
+            try:
+                if not managed_codex:
+                    _g5_confirm_scope(g5_runtime, g5_scope)
+            except Exception:
+                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                close_runner_execution_fd(agent)
+                release_start_lease_if_safe(agent, lease, release_lease_on_failure)
+                raise
         try:
             pipe_command = raw_log_writer_command(raw_log)
             pipe = run_tmux(
@@ -13756,12 +14439,12 @@ def _start_agent_unlocked(
                 check=False,
             )
         except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
+            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
         if pipe.returncode != 0:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
+            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise AgentError(f"tmux pipe-pane failed for agent {agent}")
@@ -13786,7 +14469,12 @@ def _start_agent_unlocked(
             G5_TMUX_SOCKET_META_KEY: g5_scope.socket_name,
             "g5_scope_unit": g5_scope.unit_name,
         }
+        if tracked_worktree_use is not None:
+            worktree_lease = tracked_worktree_use[1]
+            data["worktree_use_lease_id"] = worktree_lease.lease_id
+            data["worktree_use_principal_id"] = worktree_lease.principal_id
         if managed_codex:
+            data["tmux_directory"] = str(producer_tmpdir)
             data[G5_NATIVE_RUNNER_META_KEY] = {
                 "device": runner_target.device,
                 "inode": runner_target.inode,
@@ -13796,7 +14484,7 @@ def _start_agent_unlocked(
             write_meta(agent, data)
             _start_g5_warmup(g5_runtime)
         except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log)
+            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
@@ -13820,6 +14508,7 @@ def _start_agent_unlocked(
         return result
 
 
+
 def _headless_descriptor(
     agent: str, snapshot: InventorySnapshot | None = None
 ) -> AgentDescriptor | None:
@@ -13834,10 +14523,20 @@ def _headless_write_scope_store() -> HeadlessWriteScopeStore:
     """Return the durable write-boundary store for this server state root."""
 
     ensure_state()
+    gate = _RESOURCE_GATE_RUNTIME.get()
+    runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
     return HeadlessWriteScopeStore(
         STATE_ROOT / "headless-write-scope",
         git_runner=run_command,
+        storage_registry=runtime.repositories if isinstance(runtime, HiveRuntime) else None,
     )
+
+
+def _headless_attested_repository(root: Path) -> Path:
+    registered, _ = _agent_worktree_location(str(root))
+    if registered != root:
+        raise AgentError("headless_worktree_repository_mismatch")
+    return registered
 
 
 def _worktree_lifecycle_store(*, read_only: bool = False) -> WorktreeLifecycleStore:
@@ -13856,6 +14555,12 @@ _WORKTREE_MAINTENANCE_PROTOCOL = 1
 _WORKTREE_MAINTENANCE_APPROVAL_PATH = PurePosixPath(
     "worktree-maintenance/approval.json"
 )
+_WORKTREE_MAINTENANCE_CADENCE_PATH = PurePosixPath(
+    "worktree-maintenance/cadence.json"
+)
+_WORKTREE_MAINTENANCE_RUN_SCOPE = contextvars.ContextVar(
+    "worktree-maintenance-run-scope", default=None
+)
 
 
 def _maintenance_json_digest(value: object) -> str:
@@ -13870,6 +14575,7 @@ def _maintenance_code_digest() -> str:
     for path in (
         Path(__file__).resolve(),
         Path(__file__).with_name("maintenance.py").resolve(),
+        Path(__file__).with_name("maintenance_reference_scan.py").resolve(),
         Path(__file__).with_name("worktree_lifecycle.py").resolve(),
     ):
         digest.update(path.name.encode("utf-8"))
@@ -13892,6 +14598,7 @@ def _worktree_maintenance_contract_digest(
     stable_project_keys = (
         "repository_id",
         "repository_config_digest",
+        "maintenance_declaration_digest",
         "repository_root",
         "status",
         "reason",
@@ -13916,8 +14623,20 @@ def _worktree_maintenance_contract_digest(
     return _maintenance_json_digest(contract)
 
 
+def _load_runtime_maintenance_declarations(root, classes):
+    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME
+
+    manifest = root / ".the-hive-runtime-manifest.json"
+    declarations = root / MAINTENANCE_CONFIG_NAME
+    if manifest.exists() or manifest.is_symlink():
+        return load_maintenance_declarations(
+            declarations, classes, read=lambda path: _runtime_layout().read_attested_file(path.name)
+        )
+    return load_maintenance_declarations(declarations, classes)
+
+
 def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
-    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, LayoutError
+    from the_hive.runtime_layout import LayoutError
 
     try:
         config_root = repo_root().resolve(strict=True)
@@ -13925,16 +14644,8 @@ def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[Reposi
         raise AgentError("maintenance_repository_root_unavailable") from exc
     try:
         classes = load_agent_class_catalog(config_root / "codex-agent-classes.json")
-        maintenance = config_root / MAINTENANCE_CONFIG_NAME
-        if maintenance.exists() or maintenance.is_symlink():
-            if (config_root / ".the-hive-runtime-manifest.json").exists():
-                layout = _runtime_layout()
-                config = load_hive_config_bytes(
-                    layout.read_attested_file(MAINTENANCE_CONFIG_NAME), classes
-                )
-            else:
-                config = load_hive_config(maintenance, classes)
-        else:
+        config = _load_runtime_maintenance_declarations(config_root, classes)
+        if config is None:
             config = load_hive_config(config_root / "codex-hive.json", classes)
     except (OSError, AgentError, HiveConfigError, LayoutError) as exc:
         raise AgentError("maintenance_repository_configuration_unavailable") from exc
@@ -13955,7 +14666,12 @@ def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[Reposi
     for index, root in enumerate(roots):
         if any(root.is_relative_to(other) or other.is_relative_to(root) for other in roots[:index]):
             raise AgentError("maintenance_project_containers_overlap")
-    return RepositoryRegistry(bindings), tuple(bindings)
+    # These declarations supply Git identity checks and path hints only.
+    # Storage owners obtain their registry from the protected Hive runtime.
+    identity_bindings = tuple(
+        dataclass_replace(binding, project_container=None) for binding in bindings
+    )
+    return RepositoryRegistry(identity_bindings), tuple(bindings)
 
 
 def _maintenance_foreign_containers(
@@ -13967,12 +14683,55 @@ def _maintenance_foreign_containers(
     )
 
 
-def _maintenance_project(repository_id: str, source: Path | None = None) -> RepositoryBinding:
-    registry, bindings = _maintenance_repository_registry()
-    try:
-        binding = registry.get(repository_id)
-    except RepositoryError as exc:
-        raise AgentError("repository_unknown") from exc
+def _maintenance_project_scope(
+    runtime: HiveRuntime | None,
+) -> tuple[tuple[RepositoryBinding, RepositoryBinding | None, str | None], ...]:
+    """Select maintenance declarations without treating them as storage authority."""
+    from the_hive.hive.repositories import _normalize_remote
+
+    identity_registry, declarations = _maintenance_repository_registry()
+    scope = []
+    with identity_registry:
+        for declaration in declarations:
+            if runtime is None:
+                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+                continue
+            try:
+                owned = runtime.repositories.get(declaration.repo_id)
+            except RepositoryError as exc:
+                if str(exc) != "unknown_repository":
+                    raise
+                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+                continue
+            if (
+                owned.local_root != declaration.local_root
+                or owned.project_container != declaration.project_container
+                or owned.default_branch != declaration.default_branch
+                or _normalize_remote(_runtime_repository_remote_identity(owned.remote_identity))
+                != _normalize_remote(_runtime_repository_remote_identity(declaration.remote_identity))
+            ):
+                scope.append((declaration, None, "maintenance_project_binding_mismatch"))
+            elif owned.common_git_identity is None:
+                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+            else:
+                validation = runtime.repositories.validate(owned.repo_id)
+                if validation.allowed:
+                    scope.append((declaration, owned, None))
+                else:
+                    scope.append((declaration, None, validation.reason_code))
+    return tuple(scope)
+
+
+def _maintenance_project(
+    repository_id: str,
+    source: Path | None = None,
+    *,
+    configured: tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]] | None = None,
+) -> RepositoryBinding:
+    registry, bindings = configured if configured is not None else _maintenance_repository_registry()
+    binding = next((item for item in bindings if item.repo_id == repository_id), None)
+    if binding is None:
+        raise AgentError("repository_unknown")
     validation = registry.validate(repository_id)
     if not validation.allowed:
         raise AgentError(validation.reason_code)
@@ -14002,23 +14761,34 @@ def _maintenance_project_paths(binding: RepositoryBinding) -> tuple[Path, Path, 
     return directories
 
 
-def _agent_worktree_location() -> tuple[Path, Path | None]:
+def _agent_worktree_location(
+    path: Any = None, *, repository_id: str | None = None,
+) -> tuple[Path, Path | None]:
     root = repo_root().resolve(strict=False)
-    if not (root / ".the-hive-runtime-manifest.json").is_file():
+    if repository_id is None and not (root / ".the-hive-runtime-manifest.json").is_file():
         return root, None
-    from the_hive.runtime_layout import LayoutError
 
-    try:
-        layout = _runtime_layout()
-        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-        configuration = load_hive_config_bytes(
-            layout.read_attested_file("codex-hive.json"), classes
-        )
-    except (OSError, LayoutError, HiveConfigError) as exc:
-        raise AgentError("worktree_project_binding_unavailable") from exc
-    if len(configuration.repositories) != 1:
-        raise AgentError("worktree_project_binding_ambiguous")
-    project = _maintenance_project(configuration.repositories[0]["repo_id"])
+    configured = _maintenance_repository_registry()
+    project_id = repository_id
+    if project_id is None:
+        try:
+            project_id = _worktree_repository_for_path(configured[1], path)
+        except AgentError as exc:
+            if str(exc) != "worktree_repository_required":
+                raise
+            from the_hive.runtime_layout import LayoutError
+
+            try:
+                classes = load_agent_class_catalog(root / "codex-agent-classes.json")
+                primary = load_hive_config_bytes(
+                    _runtime_layout().read_attested_file("codex-hive.json"), classes
+                )
+            except (OSError, LayoutError, HiveConfigError) as error:
+                raise AgentError("worktree_project_binding_unavailable") from error
+            if len(primary.repositories) != 1:
+                raise
+            project_id = primary.repositories[0]["repo_id"]
+    project = _maintenance_project(project_id, configured=configured)
     if project.project_container is None:
         raise AgentError("worktree_project_binding_unavailable")
     return project.local_root, _maintenance_project_paths(project)[0]
@@ -14053,8 +14823,439 @@ def _managed_worktree_temporary_root(binding: WorktreeBinding) -> Path | None:
     return None
 
 
+def _maintenance_cache_observation(
+    repository_id: str,
+    repository_root: Path,
+    config_digest: str,
+    common_identity: tuple[int, int],
+) -> dict[str, object]:
+    """Measure only the matching registry's held cache, without mutation."""
+    from the_hive.hive.repositories import RepositoryError
+    from the_hive.hive.state import HiveStateError
+    from the_hive.maintenance import bounded_directory_usage
+
+    gate = _RESOURCE_GATE_RUNTIME.get()
+    runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+    if not isinstance(runtime, HiveRuntime):
+        return {"status": "runtime_unavailable", "allocated_bytes": None}
+    try:
+        runtime.config.revalidate_digest()
+        binding = runtime.repositories.get(repository_id)
+        common = binding.common_git_identity
+        if (
+            binding.local_root != repository_root
+            or binding.config_digest != config_digest
+            or common is None
+            or (common.device, common.inode) != common_identity
+        ):
+            return {"status": "binding_unavailable", "allocated_bytes": None}
+        with runtime.repositories.storage_access(
+            repository_id,
+            common_git_identity=common.key,
+            expected_generation=runtime.repositories.storage_generation,
+        ) as access:
+            location = access.location("cache")
+            if location.relative_parts:
+                return {"status": "directory_absent", "allocated_bytes": None}
+            location.revalidate()
+            observation = bounded_directory_usage(location.dir_fd)
+            location.revalidate()
+            runtime.config.revalidate_digest()
+            return {"status": "observed", **observation}
+    except (RepositoryError, HiveConfigError, HiveStateError, OSError):
+        return {"status": "storage_unavailable", "allocated_bytes": None}
+
+
+@dataclass(frozen=True, slots=True)
+class _MaintenanceStatusObservation:
+    value: object
+    source: str
+    checked_at_utc: str
+    reason: str | None = None
+
+    def document(self) -> dict[str, object]:
+        return {
+            "state": "unknown" if self.reason else "known",
+            "value": self.value,
+            "source": self.source,
+            "checked_at_utc": self.checked_at_utc,
+            "reason": self.reason,
+        }
+
+
+def _maintenance_status_time(gate: ResourceGateRuntime) -> str:
+    moment = gate.now_utc()
+    if (not isinstance(moment, _dt.datetime) or moment.tzinfo is None
+            or moment.utcoffset() != _dt.timedelta(0)):
+        raise AgentError("maintenance_status_clock_unavailable")
+    return moment.isoformat().replace("+00:00", "Z")
+
+
+def _maintenance_status_project(
+    runtime: HiveRuntime, repository_id: str, gate: ResourceGateRuntime,
+) -> tuple[dict[str, object], list[Path]]:
+    from the_hive.maintenance import bounded_directory_usage, _mount_id
+
+    def observation(value, reason=None):
+        return _MaintenanceStatusObservation(
+            value, "held_storage_access_metadata", _maintenance_status_time(gate), reason,
+        ).document()
+
+    binding = runtime.repositories.get(repository_id)
+    names = ("cache", "worktrees", "archives", "restores")
+    row = {"repository_id": repository_id, "registry_generation": runtime.repositories.storage_generation}
+    paths = []
+    failure_reason = "storage_access_or_release_failed"
+    try:
+        validation = runtime.repositories.validate(repository_id)
+        if not validation.allowed:
+            failure_reason = validation.reason_code
+            raise RepositoryError(failure_reason)
+        with runtime.repositories.storage_access(
+            repository_id, common_git_identity=binding.common_git_identity.key,
+            expected_generation=runtime.repositories.storage_generation,
+        ) as access:
+            repo = access.location("repo")
+            try:
+                info = os.fstatvfs(repo.dir_fd)
+                if min(info.f_frsize, info.f_blocks) <= 0 or not 0 <= info.f_bavail <= info.f_blocks:
+                    raise ValueError("filesystem_observation_invalid")
+                fixed_valid = info.f_files > 0 and 0 <= info.f_favail <= info.f_files
+                row["filesystem"] = observation({
+                    "scope": "shared_held_filesystem", "mount_id": _mount_id(repo.dir_fd),
+                    "available_bytes": info.f_bavail * info.f_frsize,
+                    "total_bytes": info.f_blocks * info.f_frsize,
+                    "fixed_inode_available": info.f_favail if fixed_valid else None,
+                    "fixed_inode_reason": None if fixed_valid else "fixed_inode_supply_not_reported" if info.f_files == info.f_favail == 0 else "fixed_inode_observation_invalid",
+                })
+                repo.revalidate()
+            except (OSError, ValueError):
+                row["filesystem"] = observation(None, "held_filesystem_observation_unavailable")
+            occupancy = {}
+            inventory_reason = None
+            for name in names:
+                try:
+                    location = access.location("cache") if name == "cache" else access.collection(name)
+                    if location.relative_parts:
+                        occupancy[name] = observation(None, "directory_absent")
+                        if name == "worktrees":
+                            inventory_reason = "worktree_directory_absent"
+                        continue
+                    location.revalidate()
+                    measured = bounded_directory_usage(location.dir_fd)
+                    occupancy[name] = observation(
+                        measured, None if measured["complete_at_observation"] else "incomplete_metadata_observation",
+                    )
+                    if name == "worktrees":
+                        # Reuse the existing observer's bound; inspect metadata only.
+                        limit = measured["entry_limit"]
+                        with os.scandir(location.dir_fd) as children:
+                            for index, child in enumerate(children):
+                                if index >= limit:
+                                    inventory_reason = "entry_budget_exhausted"
+                                    break
+                                if not child.name.startswith("."):
+                                    paths.append(location.canonical_path / child.name)
+                    location.revalidate()
+                except (OSError, ValueError):
+                    occupancy[name] = observation(None, "storage_observation_unavailable")
+                    if name == "worktrees":
+                        inventory_reason = "worktree_inventory_unavailable"
+            row["occupancy"] = occupancy
+            row["candidate_inventory"] = observation(
+                [str(path) for path in sorted(paths)], inventory_reason,
+            )
+            access.revalidate()
+            runtime.config.revalidate_digest()
+    except (OSError, ValueError):
+        row["filesystem"] = observation(None, failure_reason)
+        row["occupancy"] = {name: observation(None, failure_reason) for name in names}
+        row["candidate_inventory"] = observation(None, failure_reason)
+        paths = []
+    return row, paths
+
+
+def _maintenance_status_lifecycle(
+    runtime: HiveRuntime, projects: list[dict[str, object]],
+    paths: Mapping[str, list[Path]], gate: ResourceGateRuntime,
+) -> None:
+    from the_hive.worktree_lifecycle import WorktreeLifecycleError
+
+    def observation(value, reason=None):
+        return _MaintenanceStatusObservation(
+            value, "held_r20_lifecycle_projection", _maintenance_status_time(gate), reason,
+        ).document()
+
+    def unavailable():
+        for row in projects:
+            row["global_protection"] = observation(None, "lifecycle_owner_unavailable")
+            row["claims"] = observation(None, "lifecycle_owner_unavailable")
+            row["reservations"] = observation(None, "lifecycle_owner_unavailable")
+            row["protected_candidates"] = observation(
+                [{"source": str(path), "reasons": ["lifecycle_evidence_unavailable"]}
+                 for path in paths[row["repository_id"]]], "lifecycle_owner_unavailable",
+            )
+            row["causes"] = {"lifecycle_evidence_unavailable": {"count": len(paths[row["repository_id"]])}}
+    try:
+        lifecycle = _worktree_lifecycle_store(read_only=True)
+        # Existing transaction guards provide a coherent read, never a new claim.
+        with lifecycle.hold_owner_inputs(), lifecycle._owner_entry(read_only=True):
+            snapshot = lifecycle.snapshot()
+            global_reasons = lifecycle.maintenance_global_reference_reasons()
+            producers = [(run, lifecycle.producer_state(run)) for run in lifecycle.producer_runs()]
+            ram = lifecycle.ram_runs()
+            staged = []
+            for row in projects:
+                project = row["repository_id"]
+                registered = runtime.repositories.get(project)
+                root_info = registered.local_root.stat(follow_symlinks=False)
+                repository_identity = f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
+
+                def belongs(binding):
+                    return (binding.repository_id == repository_identity
+                            and binding.git_common_directory == registered.common_git_identity.path)
+
+                claims = [claim for claim in snapshot.maintenance_claims if belongs(claim.candidate)]
+                bindings = {
+                    item.binding.canonical_source_path: item.binding
+                    for item in snapshot.active_uses if belongs(item.binding)
+                }
+                bindings.update({item.candidate.canonical_source_path: item.candidate for item in claims})
+                bindings.update({run.binding.canonical_source_path: run.binding for run, state in producers if run.project_id == project})
+                candidates = []
+                causes = {}
+                for path in sorted(set(paths[project]) | set(bindings)):
+                    reasons = []
+                    ended = None
+                    try:
+                        binding = bindings.get(path) or lifecycle.binding_for_source(path)
+                        if binding is None:
+                            reasons.append("worktree_origin_unattested")
+                        elif not belongs(binding):
+                            reasons.append("project_binding_mismatch")
+                        else:
+                            if any(use.binding == binding for use in snapshot.active_uses):
+                                reasons.append("worktree_in_use")
+                            if any(claim.candidate == binding for claim in claims):
+                                reasons.append("maintenance_claim_active")
+                            if any(run.binding == binding and state.phase != "ended" for run, state in producers):
+                                reasons.append("producer_reference_active")
+                            try:
+                                lifecycle.assert_maintenance_references_clear(binding)
+                            except WorktreeLifecycleError as error:
+                                reason = str(error)
+                                reasons.append(reason if reason in {
+                                    "native_reference_active", "ram_reference_active",
+                                    "producer_reference_active", "quality_reference_active",
+                                } else "lifecycle_reference_unavailable")
+                            ended = lifecycle.last_use_ended_at(binding)
+                            if ended is None:
+                                reasons.append("runtime_end_evidence_unavailable")
+                    except (OSError, ValueError):
+                        reasons.append("lifecycle_or_source_unavailable")
+                    # Status is not the complete preview, admission or cleanup gate.
+                    reasons = sorted(set(reasons))
+                    for reason in reasons:
+                        causes.setdefault(reason, {"count": 0, "sources": []})
+                        causes[reason]["count"] += 1
+                        causes[reason]["sources"].append(str(path))
+                    candidates.append({"source": str(path), "reasons": reasons, "last_use_ended_at": ended,
+                                       "cleanup_eligibility": "not_evaluated"})
+                for reason in global_reasons:
+                    causes[reason] = {"scope": "global", "count": 1, "sources": []}
+                staged.append((
+                    observation({"revision": snapshot.revision, "claims": [
+                        {"source": str(claim.candidate.canonical_source_path), "claimed_at": claim.claimed_at}
+                        for claim in claims]}),
+                    observation({"local_ram_intents": sum(run.project_id == project for run in ram),
+                                 "promised_bytes": None}, "host_ram_totals_require_writable_owner"),
+                    observation({"revision": snapshot.revision, "candidates": candidates},
+                                None if row["candidate_inventory"]["state"] == "known" else "candidate_inventory_incomplete"),
+                    causes,
+                ))
+        # Publish only after the original freshness and owner contexts exit.
+        for row, (claims, reservations, candidates, causes) in zip(projects, staged, strict=True):
+            row.update(claims=claims, reservations=reservations, protected_candidates=candidates, causes=causes)
+            row["global_protection"] = observation(
+                {"scope": "all_projects", "reasons": list(global_reasons)}
+            )
+    except (OSError, ValueError):
+        unavailable()
+
+
+def _maintenance_status_resources(gate: ResourceGateRuntime) -> dict[str, object]:
+    try:
+        # This is a read view of the SAME bound root, not a new authority.
+        state = HiveStateStore(gate.state._root, read_only=True, shared_gid=gate.state._shared_gid)
+        if state.physical_identity != gate.state.physical_identity:
+            raise AgentError("resource_status_unavailable")
+        with _resource_gate_runtime_scope(dataclass_replace(gate, state=state)):
+            value = _resource_operator_document(_read_resource_operator_status())
+        return _MaintenanceStatusObservation(
+            value, "resource_evidence_v2_operator", _maintenance_status_time(gate),
+        ).document()
+    except (OSError, ValueError, AgentError):
+        return _MaintenanceStatusObservation(
+            None, "resource_evidence_v2_operator", _maintenance_status_time(gate),
+            "resource_evidence_missing_invalid_or_stale",
+        ).document()
+
+
+def _worktree_maintenance_status() -> dict[str, object]:
+    """One read-only view; preview scans and writable maintenance guards excluded."""
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    def current(runtime: HiveRuntime | None, gate: ResourceGateRuntime | None):
+        if runtime is not None:
+            runtime.config.revalidate_digest()
+        checked_at = (
+            _maintenance_status_time(gate)
+            if gate is not None
+            else _dt.datetime.now(_dt.timezone.utc).isoformat().replace("+00:00", "Z")
+        )
+        projects, owned_projects, sources = [], [], {}
+        for declaration, owned, reason in _maintenance_project_scope(runtime):
+            if owned is None:
+                unavailable = _MaintenanceStatusObservation(
+                    None, "maintenance_registry", checked_at, reason,
+                ).document()
+                row = {
+                    "repository_id": declaration.repo_id,
+                    "registry_generation": None,
+                    "filesystem": unavailable,
+                    "occupancy": {name: unavailable for name in ("cache", "worktrees", "archives", "restores")},
+                    "candidate_inventory": unavailable,
+                    "global_protection": unavailable,
+                    "claims": unavailable,
+                    "reservations": unavailable,
+                    "protected_candidates": unavailable,
+                    "causes": {reason: {"scope": "project", "count": 1, "sources": []}},
+                }
+            else:
+                assert runtime is not None and gate is not None
+                row, paths = _maintenance_status_project(runtime, owned.repo_id, gate)
+                owned_projects.append(row)
+                sources[owned.repo_id] = paths
+            row["maintenance_declaration_digest"] = declaration.config_digest
+            row["maintenance_activity"] = _MaintenanceStatusObservation(
+                None, "maintenance_run_owner", checked_at,
+                "no_qualified_read_only_run_evidence",
+            ).document()
+            projects.append(row)
+        if gate is not None and runtime is not None:
+            if owned_projects:
+                _maintenance_status_lifecycle(runtime, owned_projects, sources, gate)
+            resources = _maintenance_status_resources(gate)
+            runtime.config.revalidate_digest()
+        else:
+            resources = _MaintenanceStatusObservation(
+                None, "resource_evidence_v2_operator", checked_at,
+                "maintenance_owner_unavailable",
+            ).document()
+        return {"operation": "status", "schema_version": 1, "read_only": True,
+                "projects": projects, "resources": resources,
+                "caller_coverage": _maintenance_caller_coverage()}
+
+    gate = _RESOURCE_GATE_RUNTIME.get()
+    if isinstance(gate, ResourceGateRuntime):
+        if not isinstance(gate.hive_runtime, HiveRuntime):
+            return current(None, None)
+        registry = gate.hive_runtime.repositories
+        registry._borrow_owner_context()
+        failed = False
+        try:
+            return current(gate.hive_runtime, gate)
+        except BaseException:
+            failed = True
+            raise
+        finally:
+            try:
+                if registry._release_owner_context(close=False) and registry._close_requested:
+                    gate.hive_runtime.close()
+            except BaseException:
+                if not failed:
+                    raise
+    # Build only the existing read-only Hive owner; no G5 startup or adapter bind.
+    try:
+        read_owner = build_current_hive_runtime(
+            repository_roots=None, materialize_principals=False, read_only=True,
+        )
+    except (AgentError, HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError):
+        return current(None, None)
+    with read_owner as runtime:
+        gate = ResourceGateRuntime(
+            state=runtime.state, expected_boot_id=read_current_resource_boot_id(),
+            now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
+            monotonic_ns=time.monotonic_ns, cgroup_profile=None, cgroup_adapter=None,
+            hive_runtime=runtime,
+        )
+        with _resource_gate_runtime_scope(gate):
+            return current(runtime, gate)
+
+
 def _worktree_maintenance_plan() -> dict[str, object]:
+    """Read-only current Registry preview; no issuer or cleanup grant inferred."""
+    from the_hive.hive.runtime import HiveRuntimeError
+    from the_hive.hive.state import HiveStateError
+
+    result = None
+    try:
+        with _resource_gate_composer_scope():
+            gate = _RESOURCE_GATE_RUNTIME.get()
+            runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+            if not isinstance(runtime, HiveRuntime):
+                raise AgentError("maintenance_owner_unavailable")
+            context = (_worktree_lifecycle_store(read_only=True).hold_owner_inputs()
+                       if getattr(runtime.state, "_lifecycle_coordinator", None) is not None
+                       else contextlib.nullcontext())
+            with context:
+                result = _worktree_maintenance_plan_current(runtime)
+    except (HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError):
+        if result is None:
+            raise
+        # Actual owner teardown failed after observation; report no valid cache.
+        for project in result["projects"]:
+            project["cache_observation"] = {"status": "storage_unavailable", "allocated_bytes": None}
+    return result
+
+
+def _protected_maintenance_project(
+    declaration: RepositoryBinding, reason: str | None,
+) -> dict[str, object]:
+    return {
+        "repository_id": declaration.repo_id,
+        "maintenance_declaration_digest": declaration.config_digest,
+        "repository_root": str(declaration.local_root),
+        "status": "protected",
+        "reason": reason,
+    }
+
+
+def _worktree_maintenance_cli_preview() -> dict[str, object]:
+    try:
+        return _worktree_maintenance_plan()
+    except AgentError as exc:
+        if str(exc) != "maintenance_owner_unavailable":
+            raise
+    return {
+        "operation": "plan",
+        "protocol_version": _WORKTREE_MAINTENANCE_PROTOCOL,
+        "contract_digest": None,
+        "preview_digest": None,
+        "caller_coverage": _maintenance_caller_coverage(),
+        "projects": [
+            _protected_maintenance_project(declaration, reason)
+            for declaration, _binding, reason in _maintenance_project_scope(None)
+        ],
+        "candidates": [],
+        "read_only": True,
+    }
+
+
+def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object]:
     """Build a read-only preview and bind its contract to canonical project state."""
+    from the_hive.hive.state import HiveStateError
     from the_hive.maintenance import (
         MaintenanceError,
         ProjectPolicy,
@@ -14063,233 +15264,260 @@ def _worktree_maintenance_plan() -> dict[str, object]:
         scan_candidates,
     )
 
-    registry, repositories = _maintenance_repository_registry()
+    from the_hive.storage_policy import STORAGE_POLICY
+
+    config = runtime.config
+    config.revalidate_digest()
+    registry = runtime.repositories
+    scope = _maintenance_project_scope(runtime)
+    declarations = tuple(declaration for declaration, _owned, _reason in scope)
+    owned = tuple(binding for _declaration, binding, _reason in scope if binding is not None)
     configured = []
     candidates = []
-    lifecycle = _worktree_lifecycle_store(read_only=True)
+    lifecycle = None
+    source_origins = None
+    if owned:
+        try:
+            lifecycle = _worktree_lifecycle_store(read_only=True)
+            source_origins = lifecycle.source_origin_snapshot()
+        except (AgentError, HiveStateError, WorktreeLifecycleError, RepositoryError, OSError):
+            # An unavailable proof must remain distinguishable from a verified miss.
+            lifecycle = None
+    root_fd = _open_tree(owned[0].local_root)[0] if owned else None
     try:
         mount_namespace_inode = os.stat("/proc/self/ns/mnt").st_ino
     except OSError as exc:
+        if root_fd is not None:
+            os.close(root_fd)
         raise AgentError("maintenance_mount_namespace_unavailable") from exc
-    with contextlib.ExitStack() as stack:
-        for binding in repositories:
+    try:
+        for declaration, binding, reason in scope:
+            if binding is None:
+                configured.append(_protected_maintenance_project(declaration, reason))
+                continue
             validation = registry.validate(binding.repo_id)
-            if not validation.allowed:
-                configured.append({
+            if not validation.allowed or binding.common_git_identity is None:
+                raise AgentError("repository_not_eligible")
+            root = binding.local_root
+            with registry.storage_access(
+                binding.repo_id, common_git_identity=binding.common_git_identity.key,
+                expected_generation=registry.storage_generation,
+            ) as access:
+                location = access.location("repo")
+                repository_fd = location.dir_fd
+                root_info = os.fstat(repository_fd)
+                from the_hive.maintenance import _mount_id
+                root_mount_id = _mount_id(repository_fd)
+                worktree_root = access.collection("worktrees").canonical_path
+                temporary_location = access.collection("tmp")
+                temporary_root = temporary_location.canonical_path
+                archive_root = access.collection("archives").canonical_path
+                restore_root = access.collection("restores").canonical_path
+                git_common_directory = binding.common_git_identity.path
+                archive_identity = None
+                archive_mount_id = None
+                try:
+                    archive_fd, archive_info, archive_mount_id = _open_tree(archive_root)
+                except MaintenanceError as exc:
+                    if str(exc) not in {"source_unavailable", "foreign_source_owner"}:
+                        raise
+                else:
+                    try:
+                        archive_identity = {
+                            "device": archive_info.st_dev,
+                            "inode": archive_info.st_ino,
+                        }
+                    finally:
+                        os.close(archive_fd)
+                worktree_mount_id = None
+                try:
+                    worktree_fd, worktree_info, _worktree_mount = _open_tree(worktree_root)
+                except MaintenanceError:
+                    worktree_identity = None
+                else:
+                    try:
+                        worktree_mount_id = _worktree_mount
+                        worktree_identity = {
+                            "device": worktree_info.st_dev,
+                            "inode": worktree_info.st_ino,
+                        }
+                    finally:
+                        os.close(worktree_fd)
+                restore_mount_id = None
+                try:
+                    restore_fd, restore_info, _restore_mount = _open_tree(restore_root)
+                except MaintenanceError:
+                    restore_identity = None
+                else:
+                    try:
+                        restore_mount_id = _restore_mount
+                        restore_identity = {
+                            "device": restore_info.st_dev,
+                            "inode": restore_info.st_ino,
+                        }
+                    finally:
+                        os.close(restore_fd)
+                try:
+                    common_fd, common_info, common_mount_id = _open_tree(
+                        git_common_directory
+                    )
+                except MaintenanceError as exc:
+                    raise AgentError("repository_git_unavailable") from exc
+                else:
+                    try:
+                        git_common_identity = {
+                            "device": common_info.st_dev,
+                            "inode": common_info.st_ino,
+                        }
+                    finally:
+                        os.close(common_fd)
+                try:
+                    admin_fd, admin_info, admin_mount_id = _open_tree(
+                        git_common_directory / "worktrees"
+                    )
+                except MaintenanceError:
+                    git_admin_identity = None
+                    admin_mount_id = None
+                else:
+                    try:
+                        git_admin_identity = {
+                            "device": admin_info.st_dev,
+                            "inode": admin_info.st_ino,
+                        }
+                    finally:
+                        os.close(admin_fd)
+                project_row = {
                     "repository_id": binding.repo_id,
                     "repository_config_digest": binding.config_digest,
-                    "repository_root": str(binding.local_root),
-                    "status": "protected",
-                    "reason": validation.reason_code,
-                })
-                continue
-            root = binding.local_root
-            worktree_root, temporary_root, archive_root, restore_root = _maintenance_project_paths(binding)
-            root_fd, root_info, root_mount_id = _open_tree(root)
-            stack.callback(os.close, root_fd)
-            common_text = RepositoryRegistry._git(
-                root, "rev-parse", "--path-format=absolute", "--git-common-dir"
-            )
-            if common_text is None:
-                raise AgentError("repository_git_unavailable")
-            git_common_directory = Path(common_text).resolve(strict=True)
-            archive_identity = None
-            archive_mount_id = None
-            try:
-                archive_fd, archive_info, archive_mount_id = _open_tree(archive_root)
-            except MaintenanceError as exc:
-                if str(exc) not in {"source_unavailable", "foreign_source_owner"}:
-                    raise
-            else:
-                try:
-                    archive_identity = {
-                        "device": archive_info.st_dev,
-                        "inode": archive_info.st_ino,
-                    }
-                finally:
-                    os.close(archive_fd)
-            worktree_mount_id = None
-            try:
-                worktree_fd, worktree_info, _worktree_mount = _open_tree(worktree_root)
-            except MaintenanceError:
-                worktree_identity = None
-            else:
-                try:
-                    worktree_mount_id = _worktree_mount
-                    worktree_identity = {
-                        "device": worktree_info.st_dev,
-                        "inode": worktree_info.st_ino,
-                    }
-                finally:
-                    os.close(worktree_fd)
-            restore_mount_id = None
-            try:
-                restore_fd, restore_info, _restore_mount = _open_tree(restore_root)
-            except MaintenanceError:
-                restore_identity = None
-            else:
-                try:
-                    restore_mount_id = _restore_mount
-                    restore_identity = {
-                        "device": restore_info.st_dev,
-                        "inode": restore_info.st_ino,
-                    }
-                finally:
-                    os.close(restore_fd)
-            try:
-                common_fd, common_info, common_mount_id = _open_tree(
-                    git_common_directory
-                )
-            except MaintenanceError as exc:
-                raise AgentError("repository_git_unavailable") from exc
-            else:
-                try:
-                    git_common_identity = {
-                        "device": common_info.st_dev,
-                        "inode": common_info.st_ino,
-                    }
-                finally:
-                    os.close(common_fd)
-            try:
-                admin_fd, admin_info, admin_mount_id = _open_tree(
-                    git_common_directory / "worktrees"
-                )
-            except MaintenanceError:
-                git_admin_identity = None
-                admin_mount_id = None
-            else:
-                try:
-                    git_admin_identity = {
-                        "device": admin_info.st_dev,
-                        "inode": admin_info.st_ino,
-                    }
-                finally:
-                    os.close(admin_fd)
-            maintenance_policy = ProjectPolicy(
-                source_root=worktree_root,
-                allowed_source_roots=(worktree_root,),
-                archive_root=archive_root,
-                repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
-                git_common_directory=git_common_directory,
-                foreign_project_containers=_maintenance_foreign_containers(
-                    binding.repo_id, repositories
-                ),
-            )
-            project_row = {
-                "repository_id": binding.repo_id,
-                "repository_config_digest": binding.config_digest,
-                "repository_root": str(root),
-                "repository_device": root_info.st_dev,
-                "repository_inode": root_info.st_ino,
-                "mount_namespace_inode": mount_namespace_inode,
-                "repository_mount_id": root_mount_id,
-                "worktree_root": str(worktree_root),
-                "temporary_root": str(temporary_root),
-                "worktree_root_identity": worktree_identity,
-                "worktree_root_mount_id": worktree_mount_id,
-                "archive_root": str(archive_root),
-                "archive_identity": archive_identity,
-                "archive_mount_id": archive_mount_id,
-                "restore_root": str(restore_root),
-                "restore_identity": restore_identity,
-                "restore_mount_id": restore_mount_id,
-                "git_common_directory": str(git_common_directory),
-                "git_common_identity": git_common_identity,
-                "git_common_mount_id": common_mount_id,
-                "git_admin_directory": str(git_common_directory / "worktrees"),
-                "git_admin_identity": git_admin_identity,
-                "git_admin_mount_id": admin_mount_id,
-                "thresholds": {
-                    field: getattr(maintenance_policy, field)
-                    for field in (
-                        "inactive_seconds",
-                        "large_inactive_seconds",
-                        "large_bytes",
-                        "temporary_age_seconds",
-                    )
-                },
-            }
-            configured.append(project_row)
-            try:
-                children = sorted(worktree_root.iterdir(), key=lambda path: path.name)
-            except FileNotFoundError:
-                children = []
-            except OSError as exc:
-                raise AgentError("maintenance_project_scan_unavailable") from exc
-            for source in children:
-                if source.name.startswith("."):
-                    continue
-                try:
-                    info = source.lstat()
-                except OSError:
-                    candidates.append(
-                        {
-                            "source": str(source),
-                            "eligible": False,
-                            "reasons": ["source_unavailable"],
-                        }
-                    )
-                    continue
-                if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
-                    info.st_mode
-                ):
-                    candidates.append(
-                        {
-                            "source": str(source),
-                            "eligible": False,
-                            "reasons": ["source_not_real_directory"],
-                        }
-                    )
-                    continue
-                policy = dataclass_replace(maintenance_policy, source_root=source)
-                for candidate in scan_candidates(
-                    (policy,), lifecycle, now=int(time.time())
-                ):
-                    reasons = list(candidate.reasons)
-                    eligible = candidate.eligible
-                    host_gate = "not_checked"
-                    if eligible:
-                        try:
-                            _assert_no_open_tree_references((candidate.source,))
-                            host_gate = "clear_at_preview"
-                        except MaintenanceError as exc:
-                            host_gate = str(exc)
-                            eligible = False
-                            reasons.append(host_gate)
-                    candidates.append(
-                        {
-                            "repository_id": binding.repo_id,
-                            "source": str(candidate.source),
-                            "temporary": candidate.temporary,
-                            "eligible": eligible,
-                            "reasons": reasons,
-                            "last_use_ended_at": candidate.last_use_ended_at,
-                            "allocated_bytes": candidate.allocated_bytes,
-                            "source_identity": candidate.source_identity,
-                            "source_manifest_sha256": candidate.source_manifest_sha256,
-                            "host_gate": host_gate,
-                        }
-                    )
-            if temporary_root != worktree_root:
-                reported = {
-                    row["source"] for row in candidates
-                    if row.get("repository_id") == binding.repo_id and row.get("temporary")
+                    "maintenance_declaration_digest": declaration.config_digest,
+                    "repository_root": str(root),
+                    "repository_device": root_info.st_dev,
+                    "repository_inode": root_info.st_ino,
+                    "mount_namespace_inode": mount_namespace_inode,
+                    "repository_mount_id": root_mount_id,
+                    "worktree_root": str(worktree_root),
+                    "temporary_root": str(temporary_root),
+                    "worktree_root_identity": worktree_identity,
+                    "worktree_root_mount_id": worktree_mount_id,
+                    "archive_root": str(archive_root),
+                    "archive_identity": archive_identity,
+                    "archive_mount_id": archive_mount_id,
+                    "restore_root": str(restore_root),
+                    "restore_identity": restore_identity,
+                    "restore_mount_id": restore_mount_id,
+                    "git_common_directory": str(git_common_directory),
+                    "git_common_identity": git_common_identity,
+                    "git_common_mount_id": common_mount_id,
+                    "git_admin_directory": str(git_common_directory / "worktrees"),
+                    "git_admin_identity": git_admin_identity,
+                    "git_admin_mount_id": admin_mount_id,
+                    "thresholds": {
+                        "inactive_seconds": STORAGE_POLICY.worktree_inactive_seconds,
+                        "large_inactive_seconds": STORAGE_POLICY.large_worktree_inactive_seconds,
+                        "large_bytes": STORAGE_POLICY.large_worktree_bytes,
+                        "temporary_age_seconds": 7 * 86400,
+                    },
                 }
+                project_row["cache_observation"] = _maintenance_cache_observation(
+                    binding.repo_id, root, binding.config_digest,
+                    (common_info.st_dev, common_info.st_ino),
+                )
+                configured.append(project_row)
                 try:
-                    temporary_children = sorted(temporary_root.iterdir())
+                    children = sorted(worktree_root.iterdir(), key=lambda path: path.name)
                 except FileNotFoundError:
-                    temporary_children = []
+                    children = []
                 except OSError as exc:
                     raise AgentError("maintenance_project_scan_unavailable") from exc
-                for source in temporary_children:
-                    if not source.name.startswith(".") and str(source) not in reported:
-                        candidates.append({
-                            "repository_id": binding.repo_id,
-                            "source": str(source),
-                            "temporary": True,
-                            "eligible": False,
-                            "reasons": ["temporary_producer_not_eligible_for_review"],
-                        })
+                for source in children:
+                    if source.name.startswith("."):
+                        continue
+                    try:
+                        info = source.lstat()
+                    except OSError:
+                        candidates.append(
+                            {
+                                "source": str(source),
+                                "eligible": False,
+                                "reasons": ["source_unavailable"],
+                            }
+                        )
+                        continue
+                    if not stat_module.S_ISDIR(info.st_mode) or stat_module.S_ISLNK(
+                        info.st_mode
+                    ):
+                        candidates.append(
+                            {
+                                "source": str(source),
+                                "eligible": False,
+                                "reasons": ["source_not_real_directory"],
+                            }
+                        )
+                        continue
+                    policy = ProjectPolicy(
+                        source_root=source,
+                        allowed_source_roots=(worktree_root,),
+                        archive_root=archive_root,
+                        repository_id=f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}",
+                        git_common_directory=git_common_directory,
+                        foreign_project_containers=_maintenance_foreign_containers(
+                            binding.repo_id, declarations
+                        ),
+                    )
+                    for candidate in scan_candidates(
+                        (policy,), lifecycle, now=int(time.time()),
+                        source_origins=source_origins,
+                    ):
+                        reasons = list(candidate.reasons)
+                        eligible = candidate.eligible
+                        host_gate = "not_checked"
+                        if eligible:
+                            try:
+                                _assert_no_open_tree_references((candidate.source,))
+                                host_gate = "clear_at_preview"
+                            except MaintenanceError as exc:
+                                host_gate = str(exc)
+                                eligible = False
+                                reasons.append(host_gate)
+                        candidates.append(
+                            {
+                                "repository_id": binding.repo_id,
+                                "source": str(candidate.source),
+                                "temporary": candidate.temporary,
+                                "eligible": eligible,
+                                "reasons": reasons,
+                                "last_use_ended_at": candidate.last_use_ended_at,
+                                "allocated_bytes": candidate.allocated_bytes,
+                                "source_identity": candidate.source_identity,
+                                "source_manifest_sha256": candidate.source_manifest_sha256,
+                                "host_gate": host_gate,
+                            }
+                        )
+                if temporary_root != worktree_root:
+                    reported = {
+                        row["source"] for row in candidates
+                        if row.get("repository_id") == binding.repo_id and row.get("temporary")
+                    }
+                    try:
+                        temporary_location.revalidate()
+                        temporary_children = sorted(temporary_root.iterdir())
+                    except FileNotFoundError:
+                        temporary_children = []
+                    except OSError as exc:
+                        raise AgentError("maintenance_project_scan_unavailable") from exc
+                    for source in temporary_children:
+                        if not source.name.startswith(".") and str(source) not in reported:
+                            candidates.append({
+                                "repository_id": binding.repo_id,
+                                "source": str(source),
+                                "temporary": True,
+                                "eligible": False,
+                                "reasons": ["temporary_producer_not_eligible_for_review"],
+                            })
+    finally:
+        if root_fd is not None:
+            os.close(root_fd)
+    config.revalidate_digest()
     caller_coverage = _maintenance_caller_coverage()
     contract_digest = _worktree_maintenance_contract_digest(configured, caller_coverage)
     preview_digest = _maintenance_json_digest(
@@ -14305,6 +15533,7 @@ def _worktree_maintenance_plan() -> dict[str, object]:
         "candidates": candidates,
         "read_only": True,
     }
+
 
 
 def _read_worktree_maintenance_approval() -> dict[str, object] | None:
@@ -14337,8 +15566,33 @@ def _worktree_maintenance_approval_allows(
     )
 
 
-def _require_worktree_maintenance_approval(repository_id: str, source: Path) -> None:
-    preview = _worktree_maintenance_plan()
+def _require_worktree_maintenance_approval(
+    repository_id: str, source: Path, *, _run_preview=None
+) -> None:
+    if _run_preview is None:
+        preview = _worktree_maintenance_plan()
+    else:
+        preview, inputs = _run_preview
+        state = _maintenance_cadence_run_owner()
+        record = _maintenance_cadence_read(state)
+        clock = _maintenance_cadence_clock()
+        if (
+            record is None
+            or record["phase"] != "inventory_observed"
+            or record["inputs"] != inputs
+        ):
+            raise AgentError("maintenance_inventory_not_observed")
+        seen = record["seen"]
+        if (
+            clock["boot"] != seen["boot"]
+            or clock["wall"] < seen["wall"]
+            or clock["mono"] < seen["mono"]
+        ):
+            raise AgentError("maintenance_cadence_clock_uncertain")
+        if _maintenance_cadence_inputs(_worktree_maintenance_status()) != inputs:
+            raise AgentError("maintenance_inputs_changed")
+        if preview.get("caller_coverage") != _maintenance_caller_coverage():
+            raise AgentError("caller_coverage_unavailable")
     approval = _read_worktree_maintenance_approval()
     if approval is None:
         raise AgentError("maintenance_approval_required")
@@ -14377,8 +15631,8 @@ def _approve_worktree_maintenance(preview_digest: str) -> dict[str, object]:
 
 
 @contextlib.contextmanager
-def _worktree_maintenance_run_guard() -> Iterator[None]:
-    HiveStateStore(STATE_ROOT / "hive")
+def _worktree_maintenance_run_guard() -> Iterator[HiveStateStore]:
+    state = HiveStateStore(STATE_ROOT / "hive")
     lock_path = STATE_ROOT / "hive" / ".worktree-maintenance-run.lock"
     flags = (
         os.O_CREAT
@@ -14399,7 +15653,13 @@ def _worktree_maintenance_run_guard() -> Iterator[None]:
             fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError as exc:
             raise AgentError("maintenance_run_overlapping") from exc
-        yield
+        token = _WORKTREE_MAINTENANCE_RUN_SCOPE.set(
+            (state, descriptor, os.getpid(), threading.current_thread())
+        )
+        try:
+            yield state
+        finally:
+            _WORKTREE_MAINTENANCE_RUN_SCOPE.reset(token)
     finally:
         os.close(descriptor)
 
@@ -14408,13 +15668,6 @@ def _restore_worktree_archive_by_id(
     repository_id: str, archive_id: str, destination_name: str
 ) -> Path:
     """Restore one verified archive from the configured project's private store."""
-    from the_hive.maintenance import (
-        ArchiveReceipt,
-        MaintenanceError,
-        _open_tree,
-        restore_archive,
-    )
-
     if (
         type(repository_id) is not str
         or type(archive_id) is not str
@@ -14427,15 +15680,34 @@ def _restore_worktree_archive_by_id(
         or destination_name in {".", ".."}
     ):
         raise AgentError("maintenance_restore_selection_invalid")
-    project = _maintenance_project(repository_id)
-    _, _, archive_root, restore_root = _maintenance_project_paths(project)
-    archive_root_fd, archive_root_info, archive_mount = _open_tree(archive_root)
-    archive_fd = -1
+    with _maintenance_project_owner(repository_id) as (_lifecycle, _registered, access):
+        return _restore_worktree_archive_held(access, archive_id, destination_name)
+
+
+def _restore_worktree_archive_held(access, archive_id: str, destination_name: str) -> Path:
+    """Keep the original project capability alive through verified restore."""
+    from the_hive.maintenance import ArchiveReceipt, MaintenanceError, _mount_id, _open_tree, restore_archive
+    from the_hive.runtime_process import _close_scratch_fds
+
+    archives = access.collection("archives")
+    archives.revalidate()
+    if archives.relative_parts:
+        raise MaintenanceError("archive_root_unavailable")
+    archive_root = archives.canonical_path
+    archive_root_fd = archive_fd = restore_fd = -1
+    failed = False
     try:
-        archive_fd, archive_info, _ = _open_tree(archive_root / archive_id)
+        archive_root_fd, archive_root_info, archive_mount = _open_tree(archive_root)
+        held = os.fstat(archives.dir_fd)
+        if (held.st_dev, held.st_ino) != (
+            archive_root_info.st_dev, archive_root_info.st_ino
+        ):
+            raise MaintenanceError("archive_identity_invalid")
+        archive_fd, archive_info, entry_mount = _open_tree(archive_root / archive_id)
         if (
             archive_info.st_uid != os.geteuid()
             or stat_module.S_IMODE(archive_info.st_mode) != 0o700
+            or entry_mount != archive_mount
         ):
             raise MaintenanceError("archive_identity_invalid")
         archive_stat = os.stat(
@@ -14447,12 +15719,29 @@ def _restore_worktree_archive_by_id(
         ):
             raise MaintenanceError("archive_identity_invalid")
 
+        def revalidate_archive() -> None:
+            access.revalidate()
+            archives.revalidate()
+            held = os.fstat(archives.dir_fd)
+            named = os.stat(archive_id, dir_fd=archive_root_fd, follow_symlinks=False)
+            opened = os.fstat(archive_fd)
+            if (
+                (held.st_dev, held.st_ino) != (archive_root_info.st_dev, archive_root_info.st_ino)
+                or (named.st_dev, named.st_ino) != (archive_info.st_dev, archive_info.st_ino)
+                or (opened.st_dev, opened.st_ino) != (archive_info.st_dev, archive_info.st_ino)
+                or any(_mount_id(fd) != archive_mount for fd in (archives.dir_fd, archive_root_fd, archive_fd))
+            ):
+                raise MaintenanceError("archive_identity_invalid")
+
         def read_private_file(name: str, limit: int) -> bytes:
+            revalidate_archive()
             flags = (
                 os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
             )
-            descriptor = os.open(name, flags, dir_fd=archive_fd)
+            descriptor = -1
+            read_failed = False
             try:
+                descriptor = os.open(name, flags, dir_fd=archive_fd)
                 info = os.fstat(descriptor)
                 if (
                     not stat_module.S_ISREG(info.st_mode)
@@ -14472,9 +15761,19 @@ def _restore_worktree_archive_by_id(
                 data = b"".join(chunks)
                 if len(data) > limit:
                     raise MaintenanceError("archive_receipt_invalid")
+                after = os.fstat(descriptor)
+                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
+                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                ):
+                    raise MaintenanceError("archive_receipt_invalid")
+                revalidate_archive()
                 return data
+            except BaseException:
+                read_failed = True
+                raise
             finally:
-                os.close(descriptor)
+                owned, descriptor = descriptor, -1
+                _close_scratch_fds(owned, suppress_errors=read_failed)
 
         receipt_data = json.loads(read_private_file("receipt.json", 64 * 1024))
         manifest_data = read_private_file("manifest.json", 16 * 1024 * 1024)
@@ -14503,488 +15802,746 @@ def _restore_worktree_archive_by_id(
             archive_device=archive_info.st_dev,
             archive_inode=archive_info.st_ino,
         )
-    finally:
-        if archive_fd >= 0:
-            os.close(archive_fd)
-        os.close(archive_root_fd)
-
-    ensure_private_dir(restore_root)
-    restore_fd, restore_info, restore_mount = _open_tree(restore_root)
-    try:
+        restore_root = access.collection("restores").canonical_path
+        ensure_private_dir(restore_root)
+        restores = access.collection("restores")
+        restores.revalidate()
+        restore_fd, restore_info, restore_mount = _open_tree(restore_root)
+        held = os.fstat(restores.dir_fd)
         if (
-            restore_info.st_dev != archive_root_info.st_dev
+            restores.relative_parts
+            or (held.st_dev, held.st_ino) != (restore_info.st_dev, restore_info.st_ino)
+            or restore_info.st_dev != archive_root_info.st_dev
             or restore_mount != archive_mount
         ):
             raise MaintenanceError("restore_filesystem_mismatch")
+        revalidate_archive()
+        restores.revalidate()
+        result = restore_archive(receipt, restore_root / destination_name)
+        revalidate_archive()
+        restores.revalidate()
+        if _mount_id(restore_fd) != restore_mount:
+            raise MaintenanceError("restore_filesystem_mismatch")
+        return result
+    except BaseException:
+        failed = True
+        raise
     finally:
-        os.close(restore_fd)
-    return restore_archive(receipt, restore_root / destination_name)
+        owned = (restore_fd, archive_fd, archive_root_fd)
+        restore_fd = archive_fd = archive_root_fd = -1
+        _close_scratch_fds(*owned, suppress_errors=failed)
 
 
-def _recover_worktree_maintenance_by_id(
-    repository_id: str, source: Path
-) -> dict[str, object]:
-    """Fence an abandoned claim into recovery_hold; never replay its mutations."""
-    from the_hive.maintenance import (
-        _recover_maintenance_claim_under_archive_lock,
-        recover_temporary_source_after_hold,
-    )
+def _recover_worktree_maintenance_by_id(repository_id: str, source: Path) -> dict[str, object]:
+    """Fence only an existing recorded claim under its original project owner."""
+    from the_hive.maintenance import _recover_maintenance_claim_under_archive_lock, recover_temporary_source_after_hold
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    project = _maintenance_project(repository_id, source)
-    root = project.local_root
-    try:
-        canonical_source = source.resolve(strict=True)
-    except FileNotFoundError:
-        canonical_source = source.resolve(strict=False)
-    lifecycle = _worktree_lifecycle_store()
-    temporary_binding = lifecycle.binding_for_temporary_source(canonical_source)
-    binding = temporary_binding or lifecycle.binding_for_source(canonical_source)
-    if binding is None:
-        raise AgentError("maintenance_source_unattested")
-    if project.project_container is not None:
-        worktrees, _, _, _ = _maintenance_project_paths(project)
-        if (
-            worktrees not in binding.canonical_source_path.parents
-            or temporary_binding is None and worktrees not in canonical_source.parents
-        ):
-            raise AgentError("maintenance_source_outside_project")
-    root_identity = root.stat(follow_symlinks=False)
-    common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
-    if common_text is None:
-        raise AgentError("repository_git_unavailable")
-    common = Path(common_text)
-    common = (common if common.is_absolute() else root / common).resolve(strict=True)
-    if (
-        binding.repository_id
-        != f"repo:{root_identity.st_dev:x}:{root_identity.st_ino:x}"
-        or binding.git_common_directory != common
-        or (
-            temporary_binding is None
-            and binding.canonical_source_path != canonical_source
-        )
-    ):
-        raise AgentError("maintenance_source_unattested")
-    claim = _recover_maintenance_claim_under_archive_lock(
-        lifecycle, binding, now=int(time.time())
+    with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
+        canonical = source.resolve(strict=False)
+        temporary = lifecycle.binding_for_temporary_source(canonical)
+        binding = temporary or lifecycle.binding_for_source(canonical)
+        if binding is None:
+            matches = [claim.candidate for claim in lifecycle.snapshot().maintenance_claims
+                       if claim.candidate.canonical_source_path == canonical]
+            if len(matches) == 1:
+                binding = matches[0]
+        source_root = access.collection("worktrees").canonical_path
+        info = os.fstat(access.location("repo").dir_fd)
+        if (binding is None or binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
+            or binding.git_common_directory != registered.common_git_identity.path
+            or binding.canonical_source_path == source_root
+            or not binding.canonical_source_path.is_relative_to(source_root)):
+            raise AgentError("maintenance_source_unattested")
+        claim = _recover_maintenance_claim_under_archive_lock(lifecycle, binding, now=int(time.time()))
+        if temporary is not None:
+            restored = recover_temporary_source_after_hold(lifecycle, claim)
+            return {"operation": "recover", "recovered": True, "phase": "source_restored",
+                    "claim_id": claim.claim_id, "source": str(restored)}
+        return {"operation": "recover", "recovered": True, "phase": "recovery_hold",
+                "claim_id": claim.claim_id, "source": str(canonical)}
+
+
+
+def _maintenance_cadence_run_owner():
+    entry = _WORKTREE_MAINTENANCE_RUN_SCOPE.get()
+    if entry is None:
+        raise AgentError("maintenance_run_owner_unavailable")
+    state, descriptor, pid, thread = entry
+    if pid != os.getpid() or thread is not threading.current_thread():
+        raise AgentError("maintenance_run_owner_changed")
+    state._verify_bound_root_path()
+    opened = os.fstat(descriptor)
+    named = os.stat(
+        state._root / ".worktree-maintenance-run.lock", follow_symlinks=False
     )
-    if temporary_binding is not None:
-        restored = recover_temporary_source_after_hold(lifecycle, claim)
-        return {
-            "operation": "recover",
-            "recovered": True,
-            "phase": "source_restored",
-            "claim_id": claim.claim_id,
-            "source": str(restored),
-        }
-    return {
-        "operation": "recover",
-        "recovered": True,
-        "phase": "recovery_hold",
-        "claim_id": claim.claim_id,
-        "source": str(canonical_source),
+    if (
+        not stat_module.S_ISREG(opened.st_mode)
+        or opened.st_nlink != 1
+        or opened.st_uid != os.geteuid()
+        or stat_module.S_IMODE(opened.st_mode) != 0o600
+        or (opened.st_dev, opened.st_ino) != (named.st_dev, named.st_ino)
+    ):
+        raise AgentError("maintenance_run_lock_changed")
+    return state
+
+
+def _maintenance_cadence_clock():
+    clock = {
+        "boot": read_current_resource_boot_id(),
+        "wall": time.time_ns() // 1_000_000_000,
+        "mono": time.monotonic_ns(),
     }
+    if not _maintenance_cadence_valid_clock(clock):
+        raise AgentError("maintenance_cadence_clock_unknown")
+    return clock
+
+
+def _maintenance_cadence_valid_clock(value):
+    return (
+        type(value) is dict
+        and set(value) == {"boot", "wall", "mono"}
+        and type(value["boot"]) is str
+        and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", value["boot"])
+        is not None
+        and type(value["wall"]) is int
+        and value["wall"] > 0
+        and type(value["mono"]) is int
+        and value["mono"] >= 0
+    )
+
+
+def _maintenance_cadence_inputs(observation):
+    from the_hive.storage_policy import STORAGE_POLICY
+
+    if not isinstance(observation, Mapping):
+        raise AgentError("maintenance_light_observation_unqualified")
+    projects = observation.get("projects")
+    if (
+        observation.get("operation") != "status"
+        or type(projects) is not list
+        or not projects
+    ):
+        raise AgentError("maintenance_light_observation_unqualified")
+    rows = []
+    for row in projects:
+        if not isinstance(row, Mapping):
+            raise AgentError("maintenance_light_observation_unqualified")
+        project, generation = row.get("repository_id"), row.get("registry_generation")
+        declaration = row.get("maintenance_declaration_digest")
+        if (
+            type(project) is not str
+            or not project
+            or type(generation) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", generation) is None
+            or type(declaration) is not str
+            or re.fullmatch(r"sha256:[0-9a-f]{64}", declaration) is None
+            or any(
+                not isinstance(row.get(field), Mapping)
+                or row[field].get("state") != "known"
+                or row[field].get("value") is None
+                for field in ("global_protection", "claims", "filesystem")
+            )
+        ):
+            raise AgentError("maintenance_light_observation_unqualified")
+        rows.append((project, generation, declaration))
+    if len({project for project, _generation, _declaration in rows}) != len(rows):
+        raise AgentError("maintenance_light_observation_unqualified")
+    return _maintenance_json_digest(
+        {
+            "projects": sorted(rows),
+            "code": _maintenance_code_digest(),
+            "package_version": __version__,
+            "protocol": _WORKTREE_MAINTENANCE_PROTOCOL,
+            "policy": STORAGE_POLICY.digest,
+            "coverage": _maintenance_caller_coverage(),
+        }
+    )
+
+
+def _maintenance_cadence_read(state):
+    from the_hive.hive.state import HiveStateError
+
+    with state.locked():
+        try:
+            record = state.read_private_json_locked(
+                _WORKTREE_MAINTENANCE_CADENCE_PATH, max_bytes=16384
+            )
+        except HiveStateError as error:
+            if str(error) == "state_not_found":
+                return None
+            raise AgentError("maintenance_cadence_unknown") from error
+    phases = {
+        "bootstrap",
+        "clock_wait",
+        "inventory_pending",
+        "inventory_observed",
+        "inventory_failed",
+    }
+    if (
+        set(record)
+        != {"schema_version", "phase", "inputs", "cooldown", "seen", "attempt"}
+        or type(record["schema_version"]) is not int
+        or record["schema_version"] != 1
+        or type(record["phase"]) is not str
+        or record["phase"] not in phases
+        or type(record["inputs"]) is not str
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", record["inputs"]) is None
+        or not _maintenance_cadence_valid_clock(record["cooldown"])
+        or not _maintenance_cadence_valid_clock(record["seen"])
+        or record["cooldown"]["boot"] != record["seen"]["boot"]
+        or record["seen"]["wall"] < record["cooldown"]["wall"]
+        or record["seen"]["mono"] < record["cooldown"]["mono"]
+    ):
+        raise AgentError("maintenance_cadence_unknown")
+    attempt = record["attempt"]
+    if attempt is None:
+        if record["phase"] not in {"bootstrap", "clock_wait"}:
+            raise AgentError("maintenance_cadence_unknown")
+    elif (
+        type(attempt) is not dict
+        or set(attempt) != {"clock", "inputs", "trigger", "outcome"}
+        or not _maintenance_cadence_valid_clock(attempt["clock"])
+        or attempt["inputs"] != record["inputs"]
+        or type(attempt["trigger"]) is not str
+        or attempt["trigger"] not in {"daily", "qualified_change"}
+        or type(attempt["outcome"]) is not str
+        or attempt["outcome"] not in phases - {"bootstrap", "clock_wait"}
+        or record["phase"] not in {"clock_wait", attempt["outcome"]}
+        or (record["phase"] != "clock_wait" and attempt["clock"] != record["cooldown"])
+    ):
+        raise AgentError("maintenance_cadence_unknown")
+    return record
+
+
+def _maintenance_cadence_replace(state, expected, proposed):
+    from the_hive.hive.state import HiveStateError
+
+    # Existing run lock serializes runs; State CAS also rejects outside edits.
+    if _maintenance_cadence_run_owner() is not state:
+        raise AgentError("maintenance_run_owner_changed")
+    with state.locked():
+        try:
+            actual = state.read_private_json_locked(
+                _WORKTREE_MAINTENANCE_CADENCE_PATH, max_bytes=16384
+            )
+        except HiveStateError as error:
+            if str(error) != "state_not_found":
+                raise AgentError("maintenance_cadence_unknown") from error
+            actual = None
+        if actual != expected:
+            raise AgentError("maintenance_cadence_changed")
+        state.replace_json_locked(_WORKTREE_MAINTENANCE_CADENCE_PATH, proposed)
+
+
+def _maintenance_run_preview(preview, inputs):
+    from the_hive.maintenance import MaintenanceNetSavingsUnproven
+
+    approval = _read_worktree_maintenance_approval()
+    if approval is None:
+        return {
+            "operation": "run",
+            "started": False,
+            "reason": "maintenance_approval_required",
+        }
+    if approval.get("contract_digest") != preview.get("contract_digest"):
+        return {
+            "operation": "run",
+            "started": False,
+            "reason": "maintenance_contract_changed",
+        }
+    coverage = preview.get("caller_coverage")
+    if (
+        not isinstance(coverage, Mapping)
+        or coverage.get("complete") is not True
+        or coverage != _maintenance_caller_coverage()
+    ):
+        return {
+            "operation": "run",
+            "started": False,
+            "reason": "caller_coverage_unavailable",
+        }
+    candidates = preview.get("candidates")
+    if not isinstance(candidates, list) or any(
+        not isinstance(row, Mapping) for row in candidates
+    ):
+        raise AgentError("maintenance_preview_invalid")
+    processed = []
+    retained = []
+    for candidate in candidates:
+        if candidate.get("eligible") is not True:
+            continue
+        try:
+            receipt = _apply_worktree_by_id(
+                str(candidate["repository_id"]),
+                Path(str(candidate["source"])),
+                _run_preview=(preview, inputs),
+            )
+        except MaintenanceNetSavingsUnproven as exc:
+            retained.append({"source": candidate["source"], "reason": str(exc)})
+            continue
+        processed.append(
+            {
+                "source": candidate["source"],
+                "archive": str(receipt.archive),
+                "manifest_sha256": receipt.manifest_sha256,
+            }
+        )
+    result = {"operation": "run", "started": True, "processed": processed}
+    if retained:
+        result["retained"] = retained
+    elif not processed:
+        result["reason"] = "no_eligible_candidates"
+    return result
 
 
 def _run_worktree_maintenance() -> dict[str, object]:
+    from the_hive.hive.state import HiveStateError
+    from the_hive.storage_policy import STORAGE_POLICY
+
     try:
-        with _worktree_maintenance_run_guard():
-            preview = _worktree_maintenance_plan()
-            approval = _read_worktree_maintenance_approval()
-            if approval is None:
-                return {
-                    "operation": "run",
-                    "started": False,
-                    "reason": "maintenance_approval_required",
-                }
-            if approval.get("contract_digest") != preview.get("contract_digest"):
-                return {
-                    "operation": "run",
-                    "started": False,
-                    "reason": "maintenance_contract_changed",
-                }
-            coverage = preview.get("caller_coverage")
+        with _worktree_maintenance_run_guard() as state:
+            gate = _RESOURCE_GATE_RUNTIME.get()
             if (
-                not isinstance(coverage, Mapping)
-                or coverage.get("complete") is not True
+                isinstance(gate, ResourceGateRuntime)
+                and gate.state.physical_identity != state.physical_identity
             ):
-                return {
-                    "operation": "run",
-                    "started": False,
-                    "reason": "caller_coverage_unavailable",
+                raise AgentError("maintenance_state_owner_mismatch")
+            observation = _worktree_maintenance_status()
+            inputs = _maintenance_cadence_inputs(observation)
+            now = _maintenance_cadence_clock()
+            record = _maintenance_cadence_read(state)
+            light = {
+                "operation": "run",
+                "mode": "light",
+                "started": False,
+                "observation": observation,
+                "light_interval_seconds": STORAGE_POLICY.light_check_interval_seconds,
+            }
+            if record is None:
+                initial = {
+                    "schema_version": 1,
+                    "phase": "bootstrap",
+                    "inputs": inputs,
+                    "cooldown": now,
+                    "seen": now,
+                    "attempt": None,
                 }
-            candidates = preview.get("candidates")
-            if not isinstance(candidates, list):
-                raise AgentError("maintenance_preview_invalid")
-            eligible = [
-                candidate
-                for candidate in candidates
-                if candidate.get("eligible") is True
-            ]
-            if not eligible:
-                return {
-                    "operation": "run",
-                    "started": True,
-                    "processed": [],
-                    "reason": "no_eligible_candidates",
+                _maintenance_cadence_replace(state, None, initial)
+                return {**light, "reason": "maintenance_cadence_bootstrap"}
+            seen = record["seen"]
+            if now["boot"] != seen["boot"]:
+                rebased = {
+                    **record,
+                    "phase": "clock_wait",
+                    "cooldown": now,
+                    "seen": now,
                 }
-            processed = []
-            for candidate in eligible:
-                receipt = _apply_worktree_by_id(
-                    str(candidate["repository_id"]), Path(str(candidate["source"]))
-                )
-                processed.append(
-                    {
-                        "source": candidate["source"],
-                        "archive": str(receipt.archive),
-                        "manifest_sha256": receipt.manifest_sha256,
+                _maintenance_cadence_replace(state, record, rebased)
+                return {**light, "reason": "maintenance_cadence_boot_changed"}
+            if now["wall"] < seen["wall"] or now["mono"] < seen["mono"]:
+                return {**light, "reason": "maintenance_cadence_clock_uncertain"}
+            anchor = record["cooldown"]
+            interval = STORAGE_POLICY.full_check_interval_seconds
+            due = (
+                now["wall"] - anchor["wall"] >= interval
+                and now["mono"] - anchor["mono"] >= interval * 1_000_000_000
+            )
+            changed = (
+                record["phase"] == "inventory_observed" and inputs != record["inputs"]
+            )
+            if not due and not changed:
+                _maintenance_cadence_replace(state, record, {**record, "seen": now})
+                return {**light, "reason": "maintenance_full_inventory_not_due"}
+            attempt = {
+                "clock": now,
+                "inputs": inputs,
+                "trigger": "qualified_change" if changed and not due else "daily",
+                "outcome": "inventory_pending",
+            }
+            pending = {
+                **record,
+                "inputs": inputs,
+                "phase": "inventory_pending",
+                "cooldown": now,
+                "seen": now,
+                "attempt": attempt,
+            }
+            # Durable attempt precedes candidate recursion, including failure/crash.
+            _maintenance_cadence_replace(state, record, pending)
+            try:
+                preview = _worktree_maintenance_plan()
+                if not isinstance(preview, Mapping) or not isinstance(
+                    preview.get("candidates"), list
+                ):
+                    raise AgentError("maintenance_preview_invalid")
+                if (
+                    any(not isinstance(row, Mapping) for row in preview["candidates"])
+                    or not isinstance(preview.get("caller_coverage"), Mapping)
+                    or type(preview.get("contract_digest")) is not str
+                    or not preview["contract_digest"]
+                ):
+                    raise AgentError("maintenance_preview_invalid")
+                if (
+                    _maintenance_cadence_inputs(_worktree_maintenance_status())
+                    != inputs
+                ):
+                    raise AgentError("maintenance_inputs_changed")
+                after = _maintenance_cadence_clock()
+                if (
+                    after["boot"] != now["boot"]
+                    or after["wall"] < now["wall"]
+                    or after["mono"] < now["mono"]
+                ):
+                    raise AgentError("maintenance_cadence_clock_uncertain")
+            except BaseException as primary:
+                if isinstance(primary, Exception):
+                    failed = {
+                        **pending,
+                        "phase": "inventory_failed",
+                        "attempt": {**attempt, "outcome": "inventory_failed"},
                     }
+                    try:
+                        _maintenance_cadence_replace(state, pending, failed)
+                    except BaseException as cleanup:
+                        primary.add_note(
+                            "maintenance_cadence_write_failed: "
+                            + type(cleanup).__name__
+                        )
+                raise
+            observed = {
+                **pending,
+                "phase": "inventory_observed",
+                "seen": after,
+                "attempt": {**attempt, "outcome": "inventory_observed"},
+            }
+            _maintenance_cadence_replace(state, pending, observed)
+            result = _maintenance_run_preview(preview, inputs)
+            return {
+                **result,
+                "mode": "full",
+                "inventory_observed": True,
+                "inventory_trigger": attempt["trigger"],
+            }
+    except (AgentError, HiveStateError, OSError, ValueError) as error:
+        return {"operation": "run", "started": False, "reason": str(error)}
+
+
+def _worktree_repository_for_path(
+    bindings: tuple[RepositoryBinding, ...], path: Any,
+) -> str:
+    worktree_path = bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
+    requested = Path(worktree_path or ".").expanduser()
+    origin = requested if requested.is_absolute() else Path.cwd()
+    matches = tuple(
+        binding.repo_id for binding in bindings
+        if origin.is_relative_to(binding.project_container or binding.local_root)
+    )
+    if len(matches) == 1:
+        return matches[0]
+    if not matches and len(bindings) == 1:
+        return bindings[0].repo_id
+    raise AgentError("worktree_repository_required")
+
+
+@contextlib.contextmanager
+def _maintenance_project_owner(repository_id: str | None, *, worktree_path: Any = None):
+    """Borrow the existing R20 runtime and project access before archive locks."""
+    with _resource_gate_composer_scope():
+        gate = _RESOURCE_GATE_RUNTIME.get()
+        runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+        if not isinstance(runtime, HiveRuntime):
+            if repository_id is not None:
+                registry, declarations = _maintenance_repository_registry()
+                with registry:
+                    if all(item.repo_id != repository_id for item in declarations):
+                        raise AgentError("repository_unknown")
+            raise AgentError("maintenance_owner_unavailable")
+        lifecycle = _worktree_lifecycle_store()
+        if lifecycle._state is not runtime.state:
+            raise AgentError("maintenance_state_owner_mismatch")
+        with lifecycle.hold_owner_inputs():
+            runtime.config.revalidate_digest()
+            registry = runtime.repositories
+            if repository_id is None:
+                bindings = tuple(
+                    registry.get(item["repo_id"]) for item in runtime.config.repositories
                 )
-            return {"operation": "run", "started": True, "processed": processed}
-    except AgentError as exc:
-        return {"operation": "run", "started": False, "reason": str(exc)}
+                repository_id = _worktree_repository_for_path(bindings, worktree_path)
+            try:
+                registered = registry.get(repository_id)
+            except RepositoryError as error:
+                raise AgentError("repository_unknown") from error
+            if registered.common_git_identity is None or not registry.validate(repository_id).allowed:
+                raise AgentError("repository_not_eligible")
+            with registry.storage_access(
+                repository_id, common_git_identity=registered.common_git_identity.key,
+                expected_generation=registry.storage_generation,
+            ) as access:
+                yield lifecycle, registered, access
+                access.revalidate()
+                runtime.config.revalidate_digest()
+
+
+def _maintenance_selection_policy(lifecycle, registered, access, source: Path, *, temporary: bool = False):
+    from the_hive.maintenance import ProjectPolicy
+
+    canonical = source.resolve(strict=True)
+    source_root = access.collection("worktrees").canonical_path
+    if not temporary and not canonical.is_relative_to(source_root):
+        raise AgentError("maintenance_source_outside_project")
+    binding = (lifecycle.binding_for_temporary_source(canonical) if temporary
+               else lifecycle.binding_for_source(canonical))
+    info = os.fstat(access.location("repo").dir_fd)
+    common = registered.common_git_identity
+    if (binding is None or common is None
+        or binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
+        or binding.git_common_directory != common.path
+        or binding.canonical_source_path == source_root
+        or not binding.canonical_source_path.is_relative_to(source_root)
+        or not temporary and binding.canonical_source_path != canonical):
+        raise AgentError("maintenance_source_unattested")
+    return binding, ProjectPolicy(
+        source_root=binding.canonical_source_path, allowed_source_roots=(source_root,),
+        archive_root=access.collection("archives").canonical_path,
+    )
+
+
+def _maintenance_archive_volume(access, registered) -> None:
+    from the_hive.maintenance import _mount_id
+
+    archive_root = access.collection("archives").canonical_path
+    access.revalidate()
+    archive_root.parent.mkdir(mode=0o700, exist_ok=True)
+    archive_root.mkdir(mode=0o700, exist_ok=True)
+    # Reopen through the same owner after creation, never chmod a foreign root.
+    archive_fd = access.collection("archives").dir_fd
+    common_fd = access._registry._root_pins[registered.repo_id][2].fd
+    archive, common = os.fstat(archive_fd), os.fstat(common_fd)
+    if (archive.st_uid != os.geteuid() or archive.st_gid != os.getegid()
+        or stat_module.S_IMODE(archive.st_mode) != 0o700
+        or archive.st_dev != common.st_dev or _mount_id(archive_fd) != _mount_id(common_fd)):
+        raise AgentError("maintenance_archive_filesystem_mismatch")
+    access.revalidate()
 
 
 def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
-    """Compose archive authority from checked-in Hive config and fresh state.
-
-    Callers select a configured repository and source path only. Candidate,
-    policy, and lifecycle objects are always derived here.
-    """
-    from the_hive.maintenance import (
-        MaintenanceError,
-        ProjectPolicy,
-        _archive_candidate,
-        _open_tree,
-        scan_candidates,
-    )
+    """Archive only a fresh owner-derived candidate in its project collection."""
+    from the_hive.maintenance import MaintenanceError, _archive_candidate, scan_candidates
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    project = _maintenance_project(repository_id, source)
-    root = project.local_root
-    worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
-    try:
-        canonical_source = source.resolve(strict=True)
-        source_root = worktree_root.resolve(strict=True)
-        if source_root not in canonical_source.parents:
-            raise AgentError("maintenance_source_outside_project")
-        lifecycle = _worktree_lifecycle_store()
-        binding = lifecycle.binding_for_source(canonical_source)
-        root_info = root.stat(follow_symlinks=False)
-        expected_repository_id = f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
-        common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
-        if common_text is None:
-            raise AgentError("repository_git_unavailable")
-        common = Path(common_text)
-        common = (common if common.is_absolute() else root / common).resolve(
-            strict=True
-        )
-        if (
-            binding is None
-            or binding.repository_id != expected_repository_id
-            or binding.git_common_directory != common
-        ):
-            raise AgentError("maintenance_source_unattested")
-        ensure_private_dir(archive_root)
-        archive_fd, archive_info, archive_mount = _open_tree(archive_root)
-        try:
-            common_fd, common_info, common_mount = _open_tree(common)
-            try:
-                if (
-                    archive_info.st_dev != common_info.st_dev
-                    or archive_mount != common_mount
-                ):
-                    raise AgentError("maintenance_archive_filesystem_mismatch")
-            finally:
-                os.close(common_fd)
-        finally:
-            os.close(archive_fd)
-        policy = ProjectPolicy(
-            source_root=canonical_source,
-            allowed_source_roots=(source_root,),
-            archive_root=archive_root,
-        )
+    with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
+        _binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source)
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         if not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
+        _maintenance_archive_volume(access, registered)
         return _archive_candidate(candidate, policy=policy, lifecycle=lifecycle)
-    except (KeyError, OSError, ValueError) as exc:
-        if isinstance(exc, AgentError | MaintenanceError):
-            raise
-        raise AgentError("maintenance_owner_unavailable") from exc
+
 
 
 def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
-    """Archive one exact, lifecycle-recorded G5 temp producer for a configured repo."""
-    from the_hive.maintenance import (
-        MaintenanceError,
-        ProjectPolicy,
-        archive_temporary_candidate,
-        scan_candidates,
-    )
+    """Archive an exact ended producer while retaining its original owners."""
+    from the_hive.maintenance import MaintenanceError, archive_temporary_candidate, scan_candidates
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    try:
-        project = _maintenance_project(repository_id, source)
-        root = project.local_root
-        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
-        canonical_source = source.resolve(strict=True)
-        lifecycle = _worktree_lifecycle_store()
-        binding = lifecycle.binding_for_temporary_source(canonical_source)
-        root_info = root.stat(follow_symlinks=False)
-        worktree_root = worktree_root.resolve(strict=True)
-        common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
-        if common_text is None:
-            raise AgentError("repository_git_unavailable")
-        common = Path(common_text)
-        common = (common if common.is_absolute() else root / common).resolve(
-            strict=True
-        )
-        if (
-            binding is None
-            or binding.repository_id
-            != f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
-            or binding.canonical_source_path != worktree_root
-            and worktree_root not in binding.canonical_source_path.parents
-            or binding.git_common_directory != common
-        ):
-            raise AgentError("maintenance_source_unattested")
-        ensure_private_dir(archive_root)
-        from the_hive.maintenance import _open_tree
-
-        archive_fd, archive_info, archive_mount = _open_tree(archive_root)
-        root_fd, root_share_info, root_mount = _open_tree(root)
-        try:
-            if (
-                archive_info.st_dev != root_share_info.st_dev
-                or archive_mount != root_mount
-            ):
-                raise AgentError("maintenance_archive_filesystem_mismatch")
-        finally:
-            os.close(root_fd)
-            os.close(archive_fd)
-        policy = ProjectPolicy(
-            source_root=binding.canonical_source_path,
-            allowed_source_roots=(worktree_root,),
-            archive_root=archive_root,
-        )
-        candidate = next(
-            (
-                item
-                for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-                if item.temporary and item.source == canonical_source
-            ),
-            None,
-        )
+    with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
+        _binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source, temporary=True)
+        canonical = source.resolve(strict=True)
+        candidate = next((item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+                          if item.temporary and item.source == canonical), None)
         if candidate is None or not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
-        return archive_temporary_candidate(
-            candidate, policy=policy, lifecycle=lifecycle
-        )
-    except (KeyError, OSError, ValueError) as exc:
-        if isinstance(exc, AgentError | MaintenanceError):
-            raise
-        raise AgentError("maintenance_owner_unavailable") from exc
+        _maintenance_archive_volume(access, registered)
+        return archive_temporary_candidate(candidate, policy=policy, lifecycle=lifecycle)
 
 
-def _apply_worktree_by_id(repository_id: str, source: Path) -> Any:
-    """Apply one fresh candidate using canonical project and lifecycle owners."""
-    from the_hive.maintenance import (
-        MaintenanceError,
-        ProjectPolicy,
-        _open_tree,
-        apply_candidate,
-        scan_candidates,
-    )
+
+def _apply_worktree_by_id(
+    repository_id: str, source: Path, *, _run_preview=None
+) -> Any:
+    """Apply through the current Registry, approval and strict Native claim owner."""
+    from the_hive.maintenance import MaintenanceError, apply_candidate, scan_candidates, _assert_no_open_tree_references
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    try:
-        if (
-            _worktree_lifecycle_store().binding_for_temporary_source(
-                source.resolve(strict=True)
+    with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
+        if lifecycle.binding_for_temporary_source(source.resolve(strict=True)) is not None:
+            return _apply_temporary_by_id(
+                repository_id, source, _run_preview=_run_preview
             )
-            is not None
-        ):
-            return _apply_temporary_by_id(repository_id, source)
-    except WorktreeLifecycleError as exc:
-        raise AgentError("maintenance_source_unattested") from exc
-    _require_worktree_maintenance_approval(repository_id, source)
-    try:
-        project = _maintenance_project(repository_id, source)
-        root = project.local_root
-        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
-        canonical_source = source.resolve(strict=True)
-        source_root = worktree_root.resolve(strict=True)
-        if source_root not in canonical_source.parents:
-            raise AgentError("maintenance_source_outside_project")
-        lifecycle = _worktree_lifecycle_store()
-        binding = lifecycle.binding_for_source(canonical_source)
-        root_info = root.stat(follow_symlinks=False)
-        if (
-            binding is None
-            or binding.repository_id
-            != f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
-        ):
-            raise AgentError("maintenance_source_unattested")
-        common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
-        if common_text is None:
-            raise AgentError("repository_git_unavailable")
-        common = Path(common_text)
-        common = (common if common.is_absolute() else root / common).resolve(
-            strict=True
+        _require_worktree_maintenance_approval(
+            repository_id, source, _run_preview=_run_preview
         )
-        if binding.git_common_directory != common:
-            raise AgentError("maintenance_source_unattested")
-        policy = ProjectPolicy(
-            source_root=canonical_source,
-            allowed_source_roots=(source_root,),
-            archive_root=archive_root,
-        )
+        binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source)
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         if not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
-        from the_hive.maintenance import _assert_no_open_tree_references
-
-        _assert_no_open_tree_references((canonical_source,))
-        ensure_private_dir(archive_root)
-        archive_fd, archive_info, archive_mount = _open_tree(archive_root)
-        try:
-            common_fd, common_info, common_mount = _open_tree(common)
-            try:
-                if (
-                    archive_info.st_dev != common_info.st_dev
-                    or archive_mount != common_mount
-                ):
-                    raise AgentError("maintenance_archive_filesystem_mismatch")
-            finally:
-                os.close(common_fd)
-        finally:
-            os.close(archive_fd)
+        _assert_no_open_tree_references((candidate.source,))
+        _maintenance_archive_volume(access, registered)
         claim = _claim_worktree_maintenance(binding, now=int(time.time()))
-        return apply_candidate(
-            candidate,
-            lifecycle,
-            policy=policy,
-            claim=claim,
-            now=int(time.time()),
-        )
-    except (KeyError, OSError, ValueError) as exc:
-        if isinstance(exc, AgentError | MaintenanceError):
-            raise
-        raise AgentError("maintenance_owner_unavailable") from exc
+        return apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
 
 
-def _apply_temporary_by_id(repository_id: str, source: Path) -> Any:
-    """Apply one ended, canonically bound G5 producer through the shared claim owner."""
-    from the_hive.maintenance import (
-        MaintenanceError,
-        ProjectPolicy,
-        _assert_no_open_tree_references,
-        _open_tree,
-        apply_candidate,
-        scan_candidates,
-    )
+
+def _apply_temporary_by_id(
+    repository_id: str, source: Path, *, _run_preview=None
+) -> Any:
+    """Apply an ended registered temp source without a free caller root."""
+    from the_hive.maintenance import MaintenanceError, apply_candidate, scan_candidates, _assert_no_open_tree_references
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
-    _require_worktree_maintenance_approval(repository_id, source)
-    try:
-        project = _maintenance_project(repository_id, source)
-        root = project.local_root
-        worktree_root, _, archive_root, _ = _maintenance_project_paths(project)
-        canonical_source = source.resolve(strict=True)
-        lifecycle = _worktree_lifecycle_store()
-        binding = lifecycle.binding_for_temporary_source(canonical_source)
-        root_info = root.stat(follow_symlinks=False)
-        worktree_root = worktree_root.resolve(strict=True)
-        common_text = RepositoryRegistry._git(root, "rev-parse", "--git-common-dir")
-        if common_text is None:
-            raise AgentError("repository_git_unavailable")
-        common = Path(common_text)
-        common = (common if common.is_absolute() else root / common).resolve(
-            strict=True
+    with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
+        _require_worktree_maintenance_approval(
+            repository_id, source, _run_preview=_run_preview
         )
-        if (
-            binding is None
-            or binding.repository_id
-            != f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
-            or (
-                binding.canonical_source_path != worktree_root
-                and worktree_root not in binding.canonical_source_path.parents
-            )
-            or binding.git_common_directory != common
-        ):
-            raise AgentError("maintenance_source_unattested")
-        policy = ProjectPolicy(
-            source_root=binding.canonical_source_path,
-            allowed_source_roots=(worktree_root,),
-            archive_root=archive_root,
-        )
-        candidate = next(
-            (
-                item
-                for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-                if item.temporary and item.source == canonical_source
-            ),
-            None,
-        )
+        binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source, temporary=True)
+        canonical = source.resolve(strict=True)
+        candidate = next((item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+                          if item.temporary and item.source == canonical), None)
         if candidate is None or not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
-        # This read-only preflight must finish before creating a claim.
-        _assert_no_open_tree_references((canonical_source,))
-        ensure_private_dir(archive_root)
-        archive_fd, archive_info, archive_mount = _open_tree(archive_root)
-        root_fd, root_info, root_mount = _open_tree(root)
-        try:
-            if archive_info.st_dev != root_info.st_dev or archive_mount != root_mount:
-                raise AgentError("maintenance_archive_filesystem_mismatch")
-        finally:
-            os.close(root_fd)
-            os.close(archive_fd)
+        _assert_no_open_tree_references((canonical,))
+        _maintenance_archive_volume(access, registered)
         claim = _claim_worktree_maintenance(binding, now=int(time.time()))
-        return apply_candidate(
-            candidate,
-            lifecycle,
-            policy=policy,
-            claim=claim,
-            now=int(time.time()),
-        )
-    except (KeyError, OSError, ValueError) as exc:
-        if isinstance(exc, AgentError | MaintenanceError):
-            raise
-        raise AgentError("maintenance_owner_unavailable") from exc
+        return apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
+
 
 
 def _claim_worktree_maintenance(binding: WorktreeBinding, *, now: int) -> Any:
-    """Claim only after a strict Native and pin snapshot under admission locks.
+    """Claim with the strict Native and original Pin read held through the write.
 
     Native identifiers are opaque references. Their status and timestamps never
     establish process termination, so any retained row keeps the broad lifecycle
     reference pending. Missing, malformed, or unreadable inventory blocks claims.
     """
-    with spawn_admission_lock():
-        with native_agent_registry_lock():
-            try:
-                registry, state = _read_native_agent_registry_read_only()
-                pins = retained_pin_session_ids(now)
-            except Exception as exc:
-                raise WorktreeLifecycleError("native_inventory_unavailable") from exc
-            if state != "ready" or pins is None:
-                raise WorktreeLifecycleError("native_inventory_unavailable")
-            if (
-                any(registry.get(key) for key in ("agents", "sessions", "reservations"))
-                or pins
-            ):
-                lifecycle = _worktree_lifecycle_store()
-                lifecycle.reserve_native_reference(
-                    reference_id="native-inventory-legacy", now=now
+    claim = None
+    failure = None
+    recovery_attempted = False
+
+    @contextlib.contextmanager
+    def protect_claim():
+        nonlocal failure, recovery_attempted
+        try:
+            yield
+        except BaseException as error:
+            if failure is None:
+                failure = error
+            elif error is not failure:
+                failure.add_note(
+                    "maintenance_outer_cleanup_failed: " + type(error).__name__
                 )
-                raise WorktreeLifecycleError("native_reference_active")
-            return _worktree_lifecycle_store().claim_maintenance(binding, now=now)
+            if claim is not None and not recovery_attempted:
+                recovery_attempted = True
+                try:
+                    # Reuse only this exact owner. Its existing R20 entry rejects
+                    # expired source/project lifetimes; no factory or issuer retry.
+                    lifecycle.hold_maintenance_claim(claim)
+                except BaseException as recovery_error:
+                    failure.add_note(
+                        "maintenance_claim_recovery_hold_failed: "
+                        + type(recovery_error).__name__
+                    )
+            if error is failure:
+                raise
+            raise failure from None
+
+    with protect_claim(), _hold_server_lifecycle_inputs() as lifecycle:
+        with protect_claim(), spawn_admission_lock():
+            with protect_claim(), native_agent_registry_lock():
+                try:
+                    registry, state = _read_native_agent_registry_read_only()
+                except Exception as exc:
+                    raise WorktreeLifecycleError(
+                        "native_inventory_unavailable"
+                    ) from exc
+                if state != "ready":
+                    raise WorktreeLifecycleError("native_inventory_unavailable")
+                with protect_claim(), hold_retained_pin_bindings() as guard:
+                    if guard is None:
+                        raise WorktreeLifecycleError("native_inventory_unavailable")
+                    try:
+                        pins = guard.session_ids()
+                    except Exception as exc:
+                        raise WorktreeLifecycleError(
+                            "native_inventory_unavailable"
+                        ) from exc
+                    if (
+                        any(
+                            registry.get(key)
+                            for key in ("agents", "sessions", "reservations")
+                        )
+                        or pins
+                    ):
+                        lifecycle.reserve_native_reference(
+                            reference_id="native-inventory-legacy", now=now
+                        )
+                        raise WorktreeLifecycleError("native_reference_active")
+                    claim = lifecycle.claim_maintenance(binding, now=now)
+    return claim
+
+
+@contextlib.contextmanager
+def _tracked_temporary_producer(
+    lifecycle: WorktreeLifecycleStore, lease: UseLease, *, run_id: str
+) -> Iterator[tuple[Path, Callable[[], None]]]:
+    """Keep the actual fixed-owner Registry/Access through confirmed exec.
+
+    Closing these resources is not lifecycle end evidence. Any failed spawn
+    without an independently verified abort leaves its persisted use protected.
+    """
+    if type(lease) is not UseLease:
+        raise WorktreeLifecycleError("use_lease_invalid")
+    gate = _RESOURCE_GATE_RUNTIME.get()
+    runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+    if not isinstance(runtime, HiveRuntime) or runtime.state is not lifecycle._state:
+        raise WorktreeLifecycleError("temporary_producer_owner_unavailable")
+    with lifecycle.hold_owner_inputs():
+        runtime.config.revalidate_digest()
+        registry = runtime.repositories
+        config = runtime.config
+        candidates = []
+        for row in config.repositories:
+            project = str(row["repo_id"])
+            common = registry.get(project).common_git_identity
+            if common is not None and common.path == lease.binding.git_common_directory:
+                candidates.append(project)
+        if len(candidates) != 1:
+            raise WorktreeLifecycleError("temporary_producer_project_mismatch")
+        project_id = candidates[0]
+        common = registry.get(project_id).common_git_identity
+        if common is None:
+            raise WorktreeLifecycleError("temporary_producer_project_mismatch")
+        with registry.storage_access(
+            project_id,
+            common_git_identity=common.key,
+            expected_generation=registry.storage_generation,
+        ) as access:
+            producer = lifecycle.create_temporary_producer(
+                lease,
+                registry,
+                access=access,
+                project_id=project_id,
+                run_id=run_id,
+                now=int(time.time()),
+            )
+
+            def revalidate() -> None:
+                lifecycle.revalidate_temporary_producer(
+                    lease,
+                    registry,
+                    access=access,
+                    project_id=project_id,
+                    run_id=run_id,
+                    producer_path=producer,
+                )
+
+            yield producer, revalidate
+
 
 
 def _begin_tracked_worktree_use(
@@ -14994,12 +16551,26 @@ def _begin_tracked_worktree_use(
     session_id: str,
     assignment_id: str,
     expected_binding: WorktreeBinding | None = None,
-) -> tuple[WorktreeLifecycleStore, object] | None:
+) -> tuple[WorktreeLifecycleStore, UseLease] | None:
     lifecycle = _worktree_lifecycle_store()
     binding = lifecycle.binding_for_source(source)
     if expected_binding is not None and binding != expected_binding:
         raise AgentError("codegraph_binding_changed")
     if binding is None:
+        gate = _RESOURCE_GATE_RUNTIME.get()
+        runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+        if isinstance(runtime, HiveRuntime):
+            canonical = source.resolve(strict=True)
+            for registered in runtime.repositories._bindings.values():
+                if registered.common_git_identity is None:
+                    continue
+                with runtime.repositories.storage_access(
+                    registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                    expected_generation=runtime.repositories.storage_generation,
+                ) as access:
+                    collection = access.collection("worktrees").canonical_path
+                    if canonical.is_relative_to(collection):
+                        raise AgentError("worktree_origin_unattested")
         return None
     lease = lifecycle.begin_use(
         binding,
@@ -15010,14 +16581,27 @@ def _begin_tracked_worktree_use(
     )
     if expected_binding is not None and lease.binding != expected_binding:
         try:
-            producer = lifecycle.create_temporary_producer(lease, now=int(time.time()))
-            lifecycle.abort_temporary_producer_before_spawn(
-                lease, producer, now=int(time.time())
-            )
-        except (WorktreeLifecycleError, OSError, TypeError, ValueError) as exc:
+            with _tracked_temporary_producer(
+                lifecycle, lease, run_id=assignment_id
+            ) as (producer, _revalidate):
+                lifecycle.abort_temporary_producer_before_spawn(
+                    lease, producer, now=int(time.time())
+                )
+        except (AgentError, WorktreeLifecycleError, OSError, TypeError, ValueError) as exc:
             raise AgentError("codegraph_binding_cleanup_unverified") from exc
         raise AgentError("codegraph_binding_changed")
     return lifecycle, lease
+
+
+def _bind_tracked_g5_start(tracked: tuple[WorktreeLifecycleStore, UseLease] | None,
+                           scope: PreparedAgentScope):
+    """Bind the actual G5 scope before Exec; native identity needs held handles."""
+    if tracked is None:
+        return None
+    lifecycle, lease = tracked
+    evidence = G5ScopeBindingEvidence.capture(lease, scope, now=int(time.time()))
+    bound = lifecycle.bind_g5_runtime(lease, evidence, now=int(time.time()))
+    return lifecycle, bound
 
 
 def _g5_runner_env_prefix(
@@ -15040,13 +16624,13 @@ def _g5_runner_env_prefix(
             ]
         )
     if producer_tmpdir is not None:
-        arguments.append(f"TMPDIR={producer_tmpdir}")
+        arguments.extend(f"{name}={producer_tmpdir}" for name in ("TMPDIR", "TMP", "TEMP"))
     arguments.extend(["THE_HIVE_MCP=1", "CODEX_AGENT_MCP=1"])
     return "env " + shlex.join(arguments)
 
 
 def _abort_tracked_worktree_use_before_spawn(
-    tracked_worktree_use: tuple[WorktreeLifecycleStore, object] | None,
+    tracked_worktree_use: tuple[WorktreeLifecycleStore, UseLease] | None,
     producer_tmpdir: Path | None,
 ) -> None:
     if tracked_worktree_use is None or producer_tmpdir is None:
@@ -15847,7 +17431,7 @@ def _run_headless_process(
                 try:
                     verified_attestation = active_write_scope_store.revalidate(
                         write_scope_binding,
-                        _agent_worktree_location()[0],
+                        _headless_attested_repository(write_scope_binding.repository_root),
                         provider_generation=gate.generation,
                     )
                 except HeadlessWriteScopeFailure as exc:
@@ -15888,7 +17472,7 @@ def _run_headless_process(
                     assignment_id or write_scope_binding.assignment_id
                 )
                 if lifecycle_use is None:
-                    _begin_tracked_worktree_use(
+                    lifecycle_use = _begin_tracked_worktree_use(
                         verified_worktree,
                         principal_id=agent,
                         session_id=lifecycle_assignment,
@@ -15948,6 +17532,8 @@ def _run_headless_process(
             HEADLESS_JOBS,
             timeout_seconds=timeout_seconds,
         )
+        if write_scope_binding is not None and result.readers_alive:
+            raise AgentError("headless_process_family_end_unverified")
         try:
             parsed = parse_gemini_jsonl(result.stdout.decode("utf-8").splitlines())
         except (FleetRunnerError, UnicodeDecodeError) as exc:
@@ -16164,15 +17750,23 @@ def _run_headless_process(
         if popen_env is not None:
             popen_env.clear()
         secret = ""
-        if reservation is not None:
+        retain_scope = write_scope_binding is not None and process is not None and (
+            result.readers_alive if result is not None else lifecycle_use is not None
+        )
+        if retain_scope:
+            # A leader exit is insufficient while the bound write scope might
+            # still be used by descendants. Leave both reservations in place.
+            with contextlib.suppress(Exception):
+                HEADLESS_JOBS.request_cancel(agent, force=True)
+        if reservation is not None and not retain_scope:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(
                     reservation,
                     outcome=rate_outcome,
                     reset_at_utc=rate_reset_at_utc,
                 )
-        finished_result = result
-        if job is not None and result is None:
+        finished_result = None if retain_scope else result
+        if job is not None and result is None and not retain_scope:
             process_returncode: int | None = None
             with contextlib.suppress(Exception):
                 HEADLESS_JOBS.request_cancel(agent, force=True)
@@ -16229,7 +17823,7 @@ def _run_headless_process(
                     ),
                 },
             )
-        if write_scope_binding is not None and scope_result is None:
+        if write_scope_binding is not None and scope_result is None and not retain_scope:
             try:
                 scope_result = consume_write_scope()
             except Exception:
@@ -16274,7 +17868,7 @@ def _run_headless_process(
         if job is not None and finished_result is not None:
             HEADLESS_JOBS.finish(job, finished_result)
             release_bound_headless_inflight()
-        if release_lease_on_completion:
+        if release_lease_on_completion and not retain_scope:
             with contextlib.suppress(Exception):
                 current_lease = agent_lease_status(agent)
                 if current_lease.get("held_by_this_server") and (
@@ -16488,7 +18082,15 @@ def _assign_headless_agent(
     ):
         raise AgentError("headless_gate_binding_changed")
     if role == "arbeitsbiene":
-        scope_result = scope_check(scope, write_paths, cwd=_agent_worktree_location()[0])
+        assert write_scope_store is not None
+        try:
+            available_attestation = write_scope_store.available_worktree(agent)
+        except HeadlessWriteScopeFailure as exc:
+            _raise_headless_scope_failure(exc)
+        if available_attestation is None:
+            raise HeadlessWriteScopeError()
+        write_repository = _headless_attested_repository(available_attestation.repository_root)
+        scope_result = scope_check(scope, write_paths, cwd=write_repository)
         if (
             not isinstance(scope_result, Mapping)
             or scope_result.get("allowed") is not True
@@ -16510,42 +18112,37 @@ def _assign_headless_agent(
     assignment_id = f"{now_id()}-{agent}"
     headless_inflight_reservation: dict[str, Any] | None = None
     lifecycle_use: tuple[WorktreeLifecycleStore, object] | None = None
+    scope_journal = (
+        write_scope_store._locked() if write_scope_store is not None
+        else contextlib.nullcontext()
+    )
     try:
-        with spawn_admission_lock():
+        with scope_journal, spawn_admission_lock():
             require_spawn_capacity(1, agent=agent, task=task, role=role)
             if role == "arbeitsbiene":
                 assert write_scope_store is not None
                 try:
-                    if agent != requested_agent and not write_scope_store.has_available(
-                        agent
-                    ):
-                        raise HeadlessWriteScopeFailure(
-                            "headless_write_scope_unenforced",
-                            "headless writes lack isolated worktree and diff attribution",
-                            "use an isolated worktree or submit a read-only headless assignment",
-                        )
-                    available_attestation = write_scope_store.available_worktree(agent)
-                    if available_attestation is not None:
-                        lifecycle_use = _begin_tracked_worktree_use(
-                            Path(available_attestation.worktree_path),
-                            principal_id=agent,
-                            session_id=assignment_id,
-                            assignment_id=assignment_id,
-                        )
+                    if write_scope_store.available_worktree(agent) != available_attestation:
+                        raise AgentError("headless_lifecycle_binding_changed")
+                    lifecycle_use = _begin_tracked_worktree_use(
+                        available_attestation.worktree_path,
+                        principal_id=agent,
+                        session_id=assignment_id,
+                        assignment_id=assignment_id,
+                    )
                     snapshot = current_fleet_service().load()
                     current_generation = getattr(snapshot, "generation", None)
                     if current_generation is None:
                         raise AgentError("headless_assignment_generation_invalid")
                     write_scope_binding = write_scope_store.bind(
                         agent,
-                        _agent_worktree_location()[0],
+                        write_repository,
                         write_paths,
                         assignment_id=assignment_id,
                         provider_generation=current_generation,
                     )
                     if (
                         lifecycle_use is not None
-                        and available_attestation is not None
                         and (
                             write_scope_binding.attestation_id
                             != available_attestation.attestation_id
@@ -16590,10 +18187,12 @@ def _assign_headless_agent(
                         "errors": spawn_error_details(["session_metrics_unavailable"]),
                     },
                 )
-    except Exception:
+    except Exception as error:
         if write_scope_binding is not None and write_scope_store is not None:
             with contextlib.suppress(Exception):
                 write_scope_store.finalize(write_scope_binding)
+        if isinstance(error, HeadlessWriteScopeFailure):
+            _raise_headless_scope_failure(error)
         raise
     headless_inflight_reservation_id = (
         headless_inflight_reservation.get("reservation_id")
@@ -16746,9 +18345,9 @@ def start_agent_with_lease(
     if type(confirm_home_refresh) is not bool:
         raise AgentError("confirm_home_refresh must be a boolean")
     agent = canonical_agent_id(agent)
-    with agent_lifecycle_lock(agent):
-        with hive_capacity_probe_guard("agent_start"):
-            with _resource_gate_composer_scope():
+    with _resource_gate_composer_scope():
+        with _optional_agent_owner_prefix():
+            with agent_lifecycle_lock(agent), hive_capacity_probe_guard("agent_start"):
                 name_args = {"name": name} if name is not None else {}
                 home_refresh_args = (
                     {"confirm_home_refresh": True} if confirm_home_refresh else {}
@@ -16972,9 +18571,14 @@ def stop_agent(
     *,
     timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
-    with agent_lifecycle_lock(agent, timeout_seconds=timeout_seconds):
-        result = _stop_agent_unlocked(agent, force=force)
-        if result.get("status") in {"stopped", "not_running"}:
+    with (
+        _optional_agent_owner_prefix(tolerate_unavailable=True) as owner_held,
+        agent_lifecycle_lock(agent, timeout_seconds=timeout_seconds),
+    ):
+        result = _stop_agent_unlocked(
+            agent, force=force, preserve_lifecycle_references=not owner_held
+        )
+        if owner_held and result.get("status") in {"stopped", "not_running"}:
             _end_tracked_worktree_use_for_agent(agent)
         return result
 
@@ -16983,11 +18587,27 @@ def _end_tracked_worktree_use_for_agent(agent: str) -> None:
     try:
         metadata = read_meta(agent)
         assignment_id = metadata.get("run_id")
-        if not isinstance(assignment_id, str):
+        session_id = metadata.get("session")
+        lease_id = metadata.get("worktree_use_lease_id")
+        principal_id = metadata.get("worktree_use_principal_id", agent)
+        unit = metadata.get("g5_scope_unit")
+        if metadata.get("agent") != agent or any(
+            not isinstance(value, str) or not value
+            for value in (assignment_id, session_id, lease_id, principal_id, unit)
+        ):
             return
         lifecycle = _worktree_lifecycle_store()
-        lease = lifecycle.active_use_for_assignment(assignment_id)
-        if lease is None:
+        lease = lifecycle.active_use_for_assignment(
+            assignment_id,
+            principal_id=principal_id,
+            session_id=session_id,
+            lease_id=lease_id,
+        )
+        if (
+            lease is None
+            or lease.runtime_scope is None
+            or lease.runtime_scope.unit_name != unit
+        ):
             return
         evidence = RuntimeEndEvidence.observe(lease, now=int(time.time()))
         lifecycle.end_use(lease, evidence, now=int(time.time()))
@@ -16995,7 +18615,9 @@ def _end_tracked_worktree_use_for_agent(agent: str) -> None:
         return
 
 
-def _stop_agent_unlocked(agent: str, force: bool = False) -> dict[str, Any]:
+def _stop_agent_unlocked(
+    agent: str, force: bool = False, *, preserve_lifecycle_references: bool = False
+) -> dict[str, Any]:
     agent = canonical_agent_id(agent)
     if _headless_descriptor(agent) is not None:
         current = HEADLESS_JOBS.status(agent)
@@ -17111,7 +18733,7 @@ def _stop_agent_unlocked(agent: str, force: bool = False) -> dict[str, Any]:
                 "lease": current_lease,
                 "raw_output": "not_returned",
             }
-    if home_confirmed_empty and release.get("lease", {}).get("state") in {
+    if not preserve_lifecycle_references and home_confirmed_empty and release.get("lease", {}).get("state") in {
         "unclaimed",
         "expired",
     }:
@@ -17210,7 +18832,13 @@ def limit_model_pool(model: Any) -> str:
     if (
         any(
             model_id in text
-            for model_id in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra")
+            for model_id in (
+                "gpt-6-luna",
+                "gpt-6.1-terra",
+                "gpt-6-sol",
+                "gpt-6.1-sol",
+                "gpt-6-astra",
+            )
         )
         or "5.4" in text
     ):
@@ -17244,7 +18872,13 @@ def model_from_status_text(text: str) -> str | None:
         r"\b(?:gpt[- ]?5\.3[- ]?codex[- ]?spark|codex[- ]?spark|spark)\b", lowered
     ):
         return WRITE_AGENT_MODEL
-    for model_id in ("gpt-6.1-sol", "gpt-6-astra", "gpt-6-sol", "gpt-6-luna"):
+    for model_id in (
+        "gpt-6.1-terra",
+        "gpt-6.1-sol",
+        "gpt-6-astra",
+        "gpt-6-sol",
+        "gpt-6-luna",
+    ):
         if re.search(r"\b" + re.escape(model_id) + r"\b", lowered):
             return model_id
     if re.search(
@@ -19967,6 +21601,12 @@ def ensure_assignment_session_model(
         raise AgentError(f"agent {agent} is not running")
     require_managed_tmux_session(agent)
     ollama_descriptor = _ollama_descriptor(agent)
+    if ollama_descriptor is None:
+        agent_base_args(
+            model,
+            reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+            agent_class=agent_class,
+        )
     meta = read_meta(agent)
     current_model = meta.get("model") or (
         ollama_descriptor.model
@@ -20106,7 +21746,7 @@ def _restart_assignment_session_with_lease_unlocked(
             "routed model or class differs from active session; controlled restart requires "
             f"an inactive Agentin; current_state={response_state}"
         )
-    with spawn_admission_lock():
+    with _hold_server_lifecycle_inputs(), spawn_admission_lock():
         replacement = reserve_managed_replacement(cfg["session"])
         if replacement.get("allowed") is not True:
             _raise_replacement_capacity_denied(replacement)
@@ -20143,16 +21783,23 @@ def _restart_assignment_session_with_lease_unlocked(
     }
 
 
+def _assign_headless_with_owner(agent: str, **kwargs: Any) -> dict[str, Any]:
+    with _resource_gate_composer_scope(), _optional_agent_owner_prefix():
+        return _assign_headless_agent(agent, **kwargs)
+
+
 def assign_agent(agent: str, **kwargs: Any) -> dict[str, Any]:
     agent = canonical_agent_id(agent)
     if _headless_descriptor(agent) is not None:
         require_resource_capacity_preflight(operation="agent_assign")
         require_fleet_recovery_ready("agent_assign")
-        return _assign_headless_agent(agent, **kwargs)
-    with agent_lifecycle_lock(agent):
-        return _call_with_resource_gate_composer(
-            lambda: _assign_agent_unlocked(agent, **kwargs)
-        )
+        return _assign_headless_with_owner(agent, **kwargs)
+    with (
+        _resource_gate_composer_scope(),
+        _optional_agent_owner_prefix(),
+        agent_lifecycle_lock(agent),
+    ):
+        return _assign_agent_unlocked(agent, **kwargs)
 
 
 def _assign_agent_unlocked(
@@ -21560,7 +23207,7 @@ def _headless_resume_rollback_payload(
     ):
         raise AgentError("headless_attestation_rollback_incomplete")
     if not target.is_relative_to(repository):
-        trusted_repo, managed_root = _agent_worktree_location()
+        trusted_repo, managed_root = _agent_worktree_location(str(target))
         if trusted_repo != repository or managed_root != target.parent:
             raise AgentError("headless_attestation_rollback_incomplete")
     repository_device = payload.get("repository_device")
@@ -21706,7 +23353,25 @@ def _resume_headless_rollback_records() -> list[str]:
 
 
 def worktree_create_for_agent(
-    agent: str, path: Any = None, base_ref: Any = None
+    agent: str,
+    path: Any = None,
+    base_ref: Any = None,
+    *,
+    repository_id: str | None = None,
+) -> dict[str, Any]:
+    """Create through the registered project owner and held original Common-Git."""
+    with _maintenance_project_owner(repository_id, worktree_path=path) as (
+        lifecycle,
+        registered,
+        access,
+    ):
+        return _worktree_create_for_agent_owned(
+            agent, path, base_ref, registered=registered, access=access, lifecycle=lifecycle,
+        )
+
+
+def _worktree_create_for_agent_owned(
+    agent: str, path: Any, base_ref: Any, *, registered: RepositoryBinding, access: Any, lifecycle: WorktreeLifecycleStore
 ) -> dict[str, Any]:
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
@@ -21717,21 +23382,23 @@ def worktree_create_for_agent(
         else None
     )
     base_ref = normalize_git_base_ref(base_ref)
-    repo, managed_root = _agent_worktree_location()
-    worktrees = managed_root or repo / ".codex-master-worktrees"
-    target = Path(path).expanduser() if path else worktrees / f"agent-{agent}-{now_id()}"
+    repo = registered.local_root.resolve(strict=True)
+    collection = access.collection("worktrees").canonical_path
+    source_fd = access.location("repo").dir_fd
+    target = (
+        Path(path).expanduser()
+        if path
+        else collection / f"agent-{agent}-{now_id()}"
+    )
     if not target.is_absolute():
-        target = (repo.parent if managed_root is not None else repo) / target
+        project_prefix = Path(".hive/worktrees")
+        if target.is_relative_to(project_prefix):
+            target = target.relative_to(project_prefix)
+        target = collection / target
     target = target.absolute()
     scoped_target = target.resolve(strict=False)
-
-    def within_project(candidate: Path) -> bool:
-        if managed_root is None:
-            return path_is_within(candidate, repo)
-        return candidate.parent == managed_root
-
-    if not within_project(scoped_target):
-        raise AgentError("worktree path must stay inside repo")
+    if scoped_target.parent != collection:
+        raise AgentError("worktree path must stay inside the registered collection")
     branch_name = normalize_git_branch_name(target.name) if base_ref is None else None
     if path_present_no_follow(target):
         raise AgentError("worktree path already exists")
@@ -21747,8 +23414,8 @@ def worktree_create_for_agent(
         target.parent, "worktree parent directories must be real directories"
     )
     resolved_target = target.resolve(strict=False)
-    if not within_project(resolved_target):
-        raise AgentError("worktree path must stay inside repo")
+    if resolved_target.parent != collection:
+        raise AgentError("worktree path must stay inside the registered collection")
     if parent_stat is None:
         try:
             parent_stat = target.parent.lstat()
@@ -21767,6 +23434,7 @@ def worktree_create_for_agent(
     created_target = False
     cp: subprocess.CompletedProcess[str] | None = None
     worktree_registered = False
+    lifecycle_handoff_started = False
 
     def raise_rollback_incomplete(
         reason: str, cause: BaseException | None = None
@@ -21866,23 +23534,22 @@ def worktree_create_for_agent(
             changed_text="worktree path changed unexpectedly",
             dir_fd=parent_fd,
         )
-        operation_cwd = Path(f"/proc/self/fd/{target_fd}")
-        git = ["git"]
-        if managed_root is not None:
-            git.append(f"--git-dir={repo / '.git'}")
+        operation_cwd = Path(f"/proc/self/fd/{source_fd}")
         if base_ref:
-            args = ["worktree", "add", ".", base_ref]
+            args = ["worktree", "add", str(target), base_ref]
         else:
             branch_check = run_command(
-                [*git, "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-                cwd=operation_cwd,
+                ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
+                cwd=operation_cwd, pass_fds=(source_fd,),
             )
             args = (
-                ["worktree", "add", ".", branch_name]
+                ["worktree", "add", str(target), branch_name]
                 if branch_check.returncode == 0
-                else ["worktree", "add", "-b", branch_name, "."]
+                else ["worktree", "add", "-b", branch_name, str(target)]
             )
-        cp = run_command([*git, *args], cwd=operation_cwd)
+        access.revalidate()
+        cp = run_command(["git", *args], cwd=operation_cwd, pass_fds=(source_fd,))
+        access.revalidate()
         if cp.returncode != 0:
             try:
                 registration = run_command(
@@ -21919,10 +23586,9 @@ def worktree_create_for_agent(
             target.parent, "worktree parent directories must be real directories"
         )
         resolved_target = target.resolve(strict=False)
-        if resolved_target != target or not within_project(resolved_target):
+        if resolved_target != target or resolved_target.parent != collection:
             raise AgentError("headless_attestation_invalid")
-        public_root = repo.parent if managed_root is not None else repo
-        public_path = repo_relative_public_path(resolved_target, public_root)
+        public_path = repo_relative_public_path(resolved_target, registered.project_container)
         write_scope: dict[str, Any] = {
             "state": "unavailable",
             "raw_output": "not_returned",
@@ -21943,25 +23609,28 @@ def worktree_create_for_agent(
             )
         ):
             raise AgentError("headless_attestation_invalid")
-        try:
-            attestation = _headless_write_scope_store().create(
-                agent,
-                repo,
-                resolved_target,
-                base_ref=base_ref,
-                **({"managed_worktree_root": managed_root} if managed_root is not None else {}),
-            )
-        except HeadlessWriteScopeFailure as exc:
-            _raise_headless_scope_failure(exc)
-        try:
+        scope_store = _headless_write_scope_store()
+        with scope_store._locked():
+            try:
+                attestation = scope_store.create(
+                    agent,
+                    repo,
+                    resolved_target,
+                    base_ref=base_ref,
+                )
+            except HeadlessWriteScopeFailure as exc:
+                _raise_headless_scope_failure(exc)
             lifecycle_binding = WorktreeBinding.from_creation_attestation(attestation)
-            _worktree_lifecycle_store()._record_created_worktree(
-                lifecycle_binding, attestation
-            )
-        except WorktreeLifecycleError:
-            # Creation remains valid; missing lifecycle provenance leaves the
-            # worktree unattested and therefore ineligible for maintenance claims.
-            pass
+            lifecycle_handoff_started = True
+            try:
+                lifecycle._record_created_worktree(lifecycle_binding, attestation)
+            except BaseException as error:
+                error.add_note(
+                    "worktree_creation_lifecycle_commit_uncertain: retain the actual worktree "
+                    "and H4 attestation for the existing R20 recovery owner; no creation/end "
+                    "receipt or rollback is asserted"
+                )
+                raise
         write_scope = {
             "state": "available",
             "attestation_id": attestation.attestation_id,
@@ -21971,11 +23640,7 @@ def worktree_create_for_agent(
             "agent": agent,
             "path": public_path or PATH_NOT_RETURNED,
             "path_state": "set" if public_path else "not_returned",
-            "path_kind": (
-                ("project_relative" if managed_root is not None else "repo_relative")
-                if public_path
-                else "not_returned"
-            ),
+            "path_kind": "project_relative" if public_path else "not_returned",
             "base_ref": PATH_NOT_RETURNED if base_ref else None,
             "base_ref_state": "set" if base_ref else "not_set",
             "status": "created",
@@ -21983,6 +23648,8 @@ def worktree_create_for_agent(
             "raw_output": "not_returned",
         }
     except Exception:
+        if lifecycle_handoff_started:
+            raise
         if worktree_registered:
             rollback_registered_worktree()
         elif created_target:
@@ -22003,18 +23670,27 @@ def worktree_create_for_agent(
                 raise_rollback_incomplete("rollback_directory_remove_failed", exc)
         raise
     finally:
-        if target_fd >= 0:
-            os.close(target_fd)
-        os.close(parent_fd)
+        from the_hive.runtime_process import _close_scratch_fds
+
+        failed = sys.exc_info()[0] is not None
+        try:
+            _close_scratch_fds(target_fd, parent_fd)
+        except BaseException:
+            if not failed:
+                raise
 
 
-def worktree_status(path: Any = None) -> dict[str, Any]:
+
+
+def worktree_status(
+    path: Any = None, *, repository_id: str | None = None,
+) -> dict[str, Any]:
     path = (
         bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
         if path is not None
         else None
     )
-    repo, managed_root = _agent_worktree_location()
+    repo, managed_root = _agent_worktree_location(path, repository_id=repository_id)
     target = Path(path).expanduser() if path else repo
     if not target.is_absolute():
         project_relative = (
@@ -24628,16 +26304,14 @@ def native_hook_coverage_status(
 
 
 def _resource_monitor_unit_status(
-    source: Path,
+    source: Mapping[str, object] | None,
     target: Path,
 ) -> dict[str, Any]:
-    source_state = repo_file_status(source)
     target_state = repo_file_status(target)
     result: dict[str, Any] = {
         "state": "missing",
         "materialized": False,
-        "source_regular": bool(source_state.get("regular_file"))
-        and not bool(source_state.get("symlink")),
+        "source_regular": source is not None,
         "target_regular": bool(target_state.get("regular_file"))
         and not bool(target_state.get("symlink")),
     }
@@ -24646,20 +26320,18 @@ def _resource_monitor_unit_status(
         return result
     if not target_state.get("exists"):
         return result
-    if not result["source_regular"]:
+    if source is None:
         result["state"] = "source_invalid"
         return result
     try:
-        source_bytes, source_stat = _resource_monitor_read_source(source)
         target_bytes, target_stat = _resource_monitor_read_source(target)
     except AgentError:
         result["state"] = "unreadable"
         return result
     result["state"] = (
         "materialized"
-        if source_bytes == target_bytes
-        and stat_module.S_IMODE(source_stat.st_mode)
-        == stat_module.S_IMODE(target_stat.st_mode)
+        if source["bytes"] == target_bytes
+        and source["mode"] == stat_module.S_IMODE(target_stat.st_mode)
         else "stale"
     )
     result["materialized"] = result["state"] == "materialized"
@@ -24682,14 +26354,17 @@ def resource_monitor_status(
 ) -> dict[str, Any]:
     root = root or repo_root()
     target_dir = systemd_user_dir or (Path.home() / ".config" / "systemd" / "user")
+    try:
+        sources = _resource_monitor_read_release_sources()
+    except AgentError:
+        sources = {}
     checks: dict[str, Any] = {}
     for name in RESOURCE_MONITOR_UNIT_NAMES:
-        source = _resource_monitor_unit_path(root, name)
         target = target_dir / name
         checks[
             "monitor_unit" if name == RESOURCE_MONITOR_SERVICE_NAME else "slice_unit"
         ] = _resource_monitor_unit_status(
-            source,
+            sources.get(name),
             target,
         )
     service = _resource_monitor_systemctl_show(RESOURCE_MONITOR_SERVICE_NAME)
@@ -25375,16 +27050,20 @@ def doctor() -> dict[str, Any]:
     for agent in inventory.agent_ids:
         cfg = agent_config(agent, inventory)
         process_summary = agent_home_process_summary(agent)
-        running = tmux_alive(cfg["session"])
+        observed_running = _observational_tmux_alive(cfg["session"])
+        pane_process_id = None
+        if observed_running is True and "managed_process_ids" in process_summary:
+            try:
+                pane_process_id = pane_pid(cfg["session"])
+            except AgentError:
+                observed_running = None
         identity_guard = agent_identity_guard(
-            running,
+            observed_running is True,
             process_summary,
-            pane_process_id=(
-                pane_pid(cfg["session"])
-                if running and "managed_process_ids" in process_summary
-                else None
-            ),
+            pane_process_id=pane_process_id,
         )
+        if observed_running is None:
+            identity_guard.update(ok=False, state="tmux_routing_unavailable")
         checks.extend(
             [
                 {
@@ -25403,8 +27082,8 @@ def doctor() -> dict[str, Any]:
                 },
                 {
                     "name": f"agent_{agent}_tmux_session_state",
-                    "ok": True,
-                    "running": running,
+                    "ok": observed_running is not None,
+                    "running": observed_running,
                     "session": cfg["session"],
                     "severity": "info",
                 },
@@ -27181,10 +28860,11 @@ def call_agent_lifecycle(
     *,
     timeout_seconds: float | None = None,
 ) -> dict[str, Any]:
-    if timeout_seconds is None:
-        with agent_lifecycle_lock(agent):
-            return fn()
-    with agent_lifecycle_lock(agent, timeout_seconds=timeout_seconds):
+    with (
+        _resource_gate_composer_scope(),
+        _optional_agent_owner_prefix(tolerate_unavailable=True),
+        agent_lifecycle_lock(agent, timeout_seconds=timeout_seconds),
+    ):
         return fn()
 
 
@@ -27480,7 +29160,7 @@ def call_tool(
                 if name in {"agent_assign_readonly", "agent_assign_live_data"}
                 else "arbeitsbiene"
             )
-            return _assign_headless_agent(
+            return _assign_headless_with_owner(
                 selected_agent,
                 role=role,
                 task=args.get("task"),
@@ -27741,9 +29421,10 @@ def call_tool(
             selected_agent,
             args.get("path"),
             args.get("base_ref"),
+            repository_id=args.get("repository_id"),
         )
     if name == "worktree_status":
-        return worktree_status(args.get("path"))
+        return worktree_status(args.get("path"), repository_id=args.get("repository_id"))
     if name == "integration_status":
         return integration_status()
     if name == "commit_ready_check":
@@ -28381,6 +30062,12 @@ def fleet_minimal_config(agent: AgentDescriptor) -> tuple[str, str]:
         'approval_policy = "never"',
         'sandbox_mode = "danger-full-access"',
     ]
+    registry = load_model_policy(repo_root() / "codex-model-policy.json")
+    definition = registry.get_exact(agent.model) or registry.resolve_alias(agent.model)
+    if definition is not None:
+        lines.append(
+            f"model_reasoning_effort = {json.dumps(definition.default_reasoning)}"
+        )
     if agent.provider is Provider.OLLAMA_LOCAL:
         lines.extend(
             [
@@ -36787,7 +38474,11 @@ def applet_action(action: Any, agent: Any, context_token: Any) -> dict[str, Any]
         raise AgentError("applet context token is invalid")
     if action == "start":
         require_fleet_recovery_ready("agent_start")
-    with agent_lifecycle_lock(agent, timeout_seconds=APPLET_TMUX_TIMEOUT_SECONDS):
+    with (
+        _resource_gate_composer_scope() if action == "start" else contextlib.nullcontext(),
+        _optional_agent_owner_prefix(tolerate_unavailable=action == "stop") as owner_held,
+        agent_lifecycle_lock(agent, timeout_seconds=APPLET_TMUX_TIMEOUT_SECONDS),
+    ):
         key = read_applet_action_key()
         claims = validate_applet_action_token(context_token, key)
         if claims["a"] != action or claims["g"] != agent:
@@ -36829,13 +38520,17 @@ def applet_action(action: Any, agent: Any, context_token: Any) -> dict[str, Any]
                 enforce_recovery_gate=False,
             )
             try:
-                result = _stop_agent_unlocked(agent)
+                result = _stop_agent_unlocked(
+                    agent, preserve_lifecycle_references=not owner_held
+                )
             except Exception:
                 with contextlib.suppress(AgentError):
                     current_lease = agent_lease_status(agent)
                     if current_lease.get("held_by_this_server"):
                         _release_agent_unlocked(agent, force=True)
                 raise
+            if owner_held and result.get("status") in {"stopped", "not_running"}:
+                _end_tracked_worktree_use_for_agent(agent)
             final_state = (
                 "sleeping"
                 if result.get("status") in {"stopped", "not_running"}
@@ -38184,7 +39879,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "worktree_create_for_agent",
-        "description": "Create an isolated git worktree for one Agentin. Does not return command output.",
+        "description": "Create an isolated Git worktree in a registered project. Specify repository_id when the project cannot be inferred from the path.",
         "inputSchema": {
             "type": "object",
             "required": ["agent"],
@@ -38192,6 +39887,7 @@ TOOLS: list[dict[str, Any]] = [
                 "agent": agent_selector_schema(single=True),
                 "path": text_schema(MAX_PATH_TEXT),
                 "base_ref": text_schema(MAX_GIT_REF_TEXT),
+                "repository_id": text_schema(128),
             },
             "additionalProperties": False,
         },
@@ -38201,7 +39897,10 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Return capped git status and worktree metadata.",
         "inputSchema": {
             "type": "object",
-            "properties": {"path": text_schema(MAX_PATH_TEXT)},
+            "properties": {
+                "path": text_schema(MAX_PATH_TEXT),
+                "repository_id": text_schema(128),
+            },
             "additionalProperties": False,
         },
     },
@@ -39039,8 +40738,10 @@ def mcp_header_name(line: str | bytes) -> str:
 
 
 def read_message() -> dict[str, Any] | None:
+    from the_hive.native_owner_dispatch import owner_input
+    stream = owner_input(sys.stdin.buffer)
     while True:
-        first = sys.stdin.buffer.readline(MAX_RPC_MESSAGE_BYTES + 1)
+        first = stream.readline(MAX_RPC_MESSAGE_BYTES + 1)
         if len(first) > MAX_RPC_MESSAGE_BYTES:
             raise AgentError(f"RPC message line exceeds {MAX_RPC_MESSAGE_BYTES} bytes")
         if not first:
@@ -39051,7 +40752,7 @@ def read_message() -> dict[str, Any] | None:
         header_lines = [first]
         header_bytes = len(first)
         while True:
-            line = sys.stdin.buffer.readline(MAX_RPC_MESSAGE_BYTES + 1)
+            line = stream.readline(MAX_RPC_MESSAGE_BYTES + 1)
             if len(line) > MAX_RPC_MESSAGE_BYTES:
                 raise AgentError(
                     f"RPC header line exceeds {MAX_RPC_MESSAGE_BYTES} bytes"
@@ -39075,7 +40776,7 @@ def read_message() -> dict[str, Any] | None:
         if content_length_line is None:
             raise AgentError("missing Content-Length header")
         length = parse_content_length(content_length_line)
-        body = sys.stdin.buffer.read(length)
+        body = stream.read(length)
         if len(body) != length:
             raise AgentError("incomplete RPC message body")
         message = json.loads(body.decode("utf-8"))
@@ -39464,7 +41165,9 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
                 admin_socket_created = _connect_masterjet_admin_socket()
             except AgentError:
                 pass
-        return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
+        from the_hive.native_owner_dispatch import native_owner_scope
+        with native_owner_scope():
+            return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
     finally:
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
@@ -39871,16 +41574,16 @@ def _goddess_vault_root() -> Path:
 
 def _goddess_binding_status(now: _dt.datetime) -> tuple[bool | None, str | None]:
     try:
-        runtime = build_current_hive_runtime(
+        with build_current_hive_runtime(
             repository_roots={}, materialize_principals=False, now=lambda: now
-        )
-        principals = runtime.principals.list(limit=256)
-        principal_rows = tuple(item.public() for item in principals)
-        binding_rows = runtime.principals.public_bindings()
-        return (
-            active_reporter_required(principal_rows, binding_rows, now=now),
-            None,
-        )
+        ) as runtime:
+            principals = runtime.principals.list(limit=256)
+            principal_rows = tuple(item.public() for item in principals)
+            binding_rows = runtime.principals.public_bindings()
+            return (
+                active_reporter_required(principal_rows, binding_rows, now=now),
+                None,
+            )
     except Exception:
         return None, "hive_binding_state_unavailable"
 
@@ -40692,9 +42395,11 @@ def _main_cli_impl(argv: list[str]) -> int:
     p_worktree_create.add_argument("agent")
     p_worktree_create.add_argument("--path")
     p_worktree_create.add_argument("--base-ref")
+    p_worktree_create.add_argument("--repository-id")
 
     p_worktree_status = sub.add_parser("worktree-status")
     p_worktree_status.add_argument("--path")
+    p_worktree_status.add_argument("--repository-id")
 
     sub.add_parser("integration-status")
     sub.add_parser("fleet-recovery-status")
@@ -40927,6 +42632,7 @@ def _main_cli_impl(argv: list[str]) -> int:
         dest="worktree_maintenance_command", required=False
     )
     worktree_maintenance_sub.add_parser("plan")
+    worktree_maintenance_sub.add_parser("status", help="Read qualified storage and lifecycle observations")
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
     worktree_maintenance_sub.add_parser("run")
@@ -40946,6 +42652,10 @@ def _main_cli_impl(argv: list[str]) -> int:
     p_recover_worktree = worktree_maintenance_sub.add_parser("recover")
     p_recover_worktree.add_argument("--repository-id", required=True)
     p_recover_worktree.add_argument("--source", required=True)
+    worktree_maintenance_sub.add_parser(
+        "continue-protected-registration",
+        help="Continue the canonical lifecycle after an accepted protected remount",
+    )
     p_worktree_maintenance.set_defaults(worktree_maintenance_command="plan")
 
     add_hive_cli_parsers(sub, fleet_subparsers=fleet_sub)
@@ -40955,13 +42665,31 @@ def _main_cli_impl(argv: list[str]) -> int:
         if args.command == "raw-log-writer":
             return write_bounded_raw_log(Path(args.path), args.max_bytes)
         if args.command == "worktree-maintenance":
+            if args.worktree_maintenance_command == "status":
+                return print_json(_worktree_maintenance_status())
             if args.worktree_maintenance_command == "plan":
-                return print_json(_worktree_maintenance_plan())
+                return print_json(_worktree_maintenance_cli_preview())
             if args.worktree_maintenance_command == "approve":
                 return print_json(_approve_worktree_maintenance(args.preview_digest))
             if args.worktree_maintenance_command == "run":
                 result = _run_worktree_maintenance()
                 return print_json(result)
+            if args.worktree_maintenance_command == "continue-protected-registration":
+                from the_hive.hive.lifecycle_owner import HostLifecycleSource
+                from the_hive.hive.state import HiveStateError
+
+                root = repo_root()
+                source = HostLifecycleSource(
+                    config_path=root / "codex-hive.json",
+                    classes_path=root / "codex-agent-classes.json",
+                    state_root=STATE_ROOT / "hive",
+                    native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
+                )
+                try:
+                    receipt = source.continue_protected_registration()
+                except HiveStateError as exc:
+                    raise AgentError(str(exc)) from exc
+                return print_json({"operation": "continue-protected-registration", "receipt": receipt})
             if args.worktree_maintenance_command == "restore":
                 restored = _restore_worktree_archive_by_id(
                     args.repository_id, args.archive_id, args.destination_name
@@ -41560,12 +43288,20 @@ def _main_cli_impl(argv: list[str]) -> int:
             return print_json(
                 call_validated_tool(
                     "worktree_create_for_agent",
-                    {"agent": args.agent, "path": args.path, "base_ref": args.base_ref},
+                    {
+                        "agent": args.agent,
+                        "path": args.path,
+                        "base_ref": args.base_ref,
+                        "repository_id": args.repository_id,
+                    },
                 )
             )
         if args.command == "worktree-status":
             return print_json(
-                call_validated_tool("worktree_status", {"path": args.path})
+                call_validated_tool(
+                    "worktree_status",
+                    {"path": args.path, "repository_id": args.repository_id},
+                )
             )
         if args.command == "integration-status":
             return print_json(call_validated_tool("integration_status", {}))
@@ -41744,22 +43480,55 @@ def current_admission_store() -> FileAdmissionStore:
 
 def build_current_hive_runtime(
     *,
-    repository_roots: Mapping[str, Path],
+    repository_roots: Mapping[str, Path] | None,
     materialize_principals: bool = False,
     read_only: bool = False,
     now: Any = None,
+    lifecycle_source: Any = None,
 ) -> HiveRuntime:
     """Load the checked-in Hive contract into one explicit runtime bundle.
 
-    Repository roots are supplied by the caller because the public config
-    intentionally contains no local filesystem paths. No principal is
-    materialized unless the caller opts in; an empty or stale authoritative
-    state therefore remains fail-closed.
+    An explicit root mapping takes precedence. With None, the local maintenance
+    registry supplies paths for the same repository identities and branches.
+    The configured principal set is still validated before exposing the runtime.
     """
 
-    classes = load_agent_class_catalog(repo_root() / "codex-agent-classes.json")
-    config = load_hive_config(repo_root() / "codex-hive.json", classes)
+    root = repo_root()
+    classes = load_agent_class_catalog(root / "codex-agent-classes.json")
+    baseline = load_hive_config(root / "codex-hive.json", classes)
+    maintenance = _load_runtime_maintenance_declarations(root, classes)
+    config, _registration = select_protected_runtime_config(
+        baseline, classes, maintenance=maintenance
+    )
+    if repository_roots is None and config.vault_metadata is not None:
+        repository_roots = {
+            item["repo_id"]: Path(item["project_container"]) / "repo"
+            for item in config.repositories
+        }
+    elif repository_roots is None:
+        registry, _ = _maintenance_repository_registry()
+        local_roots = {}
+        for repository in config.repositories:
+            binding = registry.get(repository["repo_id"])
+            if (
+                _runtime_repository_remote_identity(binding.remote_identity)
+                != _runtime_repository_remote_identity(repository["remote_identity"])
+                or binding.default_branch != repository["default_branch"]
+            ):
+                raise AgentError("runtime_repository_binding_mismatch")
+            local_roots[binding.repo_id] = binding.local_root
+        repository_roots = local_roots
+    if lifecycle_source is None and not read_only:
+        from the_hive.hive.lifecycle_owner import HostLifecycleSource
+
+        lifecycle_source = HostLifecycleSource(
+            config_path=repo_root() / "codex-hive.json",
+            classes_path=repo_root() / "codex-agent-classes.json",
+            state_root=STATE_ROOT / "hive",
+            native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
+        )
     clock = now if callable(now) else None
+    options = {"lifecycle_source": lifecycle_source} if lifecycle_source is not None else {}
     return build_hive_runtime(
         config,
         classes,
@@ -41768,6 +43537,7 @@ def build_current_hive_runtime(
         materialize_principals=materialize_principals,
         read_only=read_only,
         now=clock,
+        **options,
     )
 
 
@@ -41984,11 +43754,74 @@ def _server_lease_binding_matches(
     return lease.get("state") == expected
 
 
+_POOL_PRODUCER_START = contextvars.ContextVar("pool-producer-admitted-start", default=None)
+
+
+def _start_admitted_pool_project_run(
+    admission: AdmissionRecord,
+    fresh_lease: Mapping[str, object],
+    *,
+    use_lease: UseLease,
+    write_scope_store: HeadlessWriteScopeStore,
+    write_scope: ScopeBinding,
+    argv: Sequence[str],
+    environment: Mapping[str, str],
+    prompt: bytes,
+    timeout_seconds: float | None,
+    summarize: Callable[..., Mapping[str, object]],
+):
+    """Start the original ProjectProducer inside the typed assignment gate."""
+    from the_hive.admission_runtime import current_native_execution
+    from the_hive.hive.work_dispatcher import StartedPoolProducer
+    from the_hive.runtime_process import ProducerHold, ProjectProducer
+
+    start = _POOL_PRODUCER_START.get()
+    if start is None or start[0] is not admission or start[1] is not fresh_lease:
+        raise AgentError("pool_producer_start_not_admitted")
+    admission_owner, executing = current_native_execution()
+    if (executing is not admission or admission.scope.mode != "write"
+        or admission.lease_context.expected_state != "claimed"
+        or admission.lease_context.lease_id is None
+        or not _server_lease_binding_matches(admission, fresh_lease)):
+        raise AgentError("pool_producer_start_not_admitted")
+    assignment = admission.assignment_intent_id
+    if (type(use_lease) is not UseLease or type(write_scope) is not ScopeBinding
+        or use_lease.principal_id != admission.principal_id
+        or use_lease.assignment_id != assignment or write_scope.assignment_id != assignment
+        or write_scope.agent_id != admission.resource.agent_id
+        or write_scope.worktree_path != use_lease.binding.canonical_source_path
+        or tuple(sorted(path for path, _ in write_scope.declared_write_paths))
+        != tuple(sorted(admission.scope.paths))):
+        raise AgentError("pool_producer_worktree_binding_invalid")
+    gate, owner = _g5_direct_child_scope_owner()
+    lifecycle, loan, access = gate._native_launch_access(admission.repo_id)
+    gate._require_native_worktree_repository(access, use_lease.binding)
+    runtime = gate.hive_runtime
+    assert runtime is not None  # _native_launch_access checks the actual runtime.
+    admission_owner.bind_native_principal_owner(runtime)
+    producer = ProjectProducer.prepare(
+        lifecycle, runtime.repositories, access, runtime.principals,
+        scope_owner=owner, runtime_layout=_runtime_layout(), project_id=admission.repo_id,
+        principal_id=admission.principal_id, assignment_id=assignment,
+        session_id=use_lease.session_id, run_id=secrets.token_hex(24), use_lease=use_lease,
+        write_scope_store=write_scope_store, write_scope=write_scope,
+    )
+    try:
+        handle = producer.start(
+            argv, environment, stdin=prompt, timeout_seconds=timeout_seconds,
+            _execution_borrow=loan,
+        )
+        handle.close_stdin()
+        return StartedPoolProducer(admission, handle, summarize)
+    except ProducerHold:
+        raise
+    except Exception as exc:
+        raise ProducerHold("pool_producer_start_held", producer) from exc
+
+
 def build_server_lease_executor(
     *,
-    operations: Mapping[
-        str, Callable[[AdmissionRecord, Mapping[str, Any]], Mapping[str, object]]
-    ],
+    operations: Mapping[str, Callable[[AdmissionRecord, Mapping[str, Any]], object]],
     lease_reader: Callable[[str], Mapping[str, Any]] | None = None,
 ) -> Callable[[AdmissionRecord, str], Mapping[str, object]]:
     """Build an explicit lease-bound operation adapter.
@@ -42004,9 +43837,9 @@ def build_server_lease_executor(
 
     if not isinstance(operations, Mapping) or not operations or len(operations) > 32:
         raise AgentError("invalid_lease_operations")
-    normalized: dict[
-        str, Callable[[AdmissionRecord, Mapping[str, Any]], Mapping[str, object]]
-    ] = {}
+    from the_hive.hive.work_dispatcher import StartedPoolProducer
+
+    normalized: dict[str, Callable[[AdmissionRecord, Mapping[str, Any]], object]] = {}
     for operation, callback in operations.items():
         if (
             not isinstance(operation, str)
@@ -42054,7 +43887,18 @@ def build_server_lease_executor(
             ) or not _server_lease_binding_matches(admission, fresh_lease):
                 raise AgentError("lease_executor_conflict")
             with hive_capacity_probe_guard(operation):
-                result = callback(admission, MappingProxyType(dict(fresh_lease)))
+                snapshot = MappingProxyType(dict(fresh_lease))
+                token = _POOL_PRODUCER_START.set(
+                    (admission, snapshot) if operation == "hive_assignment_callback" else None
+                )
+                try:
+                    result = callback(admission, snapshot)
+                finally:
+                    _POOL_PRODUCER_START.reset(token)
+        if type(result) is StartedPoolProducer:
+            if operation != "hive_assignment_callback":
+                raise AgentError("lease_operation_result_invalid")
+            result = result.complete(admission)
         if not isinstance(result, Mapping):
             raise AgentError("lease_operation_result_invalid")
         return dict(result)
@@ -42201,6 +44045,7 @@ def build_server_admission_runtime(
 
     if not callable(pool_authority_reader):
         raise AgentError("invalid_pool_authority_reader")
+    principal_registry = None
     if hive_runtime is not None:
         if not isinstance(hive_runtime, HiveRuntime):
             raise AgentError("invalid_hive_runtime")
@@ -42216,6 +44061,7 @@ def build_server_admission_runtime(
             raise AgentError("conflicting_repository_runtime")
         authority_engine = hive_runtime.authority
         repository_registry = hive_runtime.repositories
+        principal_registry = hive_runtime.principals
     if authority_engine is not None:
         if not isinstance(authority_engine, AuthorityEngine):
             raise AgentError("invalid_authority_engine")
@@ -42260,6 +44106,10 @@ def build_server_admission_runtime(
         execute=execute,
         execution_completed=execution_completed,
         completion_journal=completion_journal,
+        principal_registry=principal_registry,
+        native_hive_runtime=hive_runtime,
+        native_authority_owner=authority_engine,
+        native_repository_owner=repository_registry,
         pool_authority_reader=pool_authority_reader,
         now=now,
     )
@@ -42351,7 +44201,7 @@ class _ServerHiveAssignmentExecutionBridge:
         plan: QueenAssignmentPlan,
         pool_authority_reader: Callable[[], UsageEvidenceV2],
         hive_assignment_callback: Callable[
-            [AdmissionRecord, Mapping[str, object]], Mapping[str, object]
+            [AdmissionRecord, Mapping[str, object]], object
         ],
     ) -> Mapping[str, object]:
         """Forward one already-bound plan without resolving or selecting."""
@@ -42462,6 +44312,90 @@ def _build_server_hive_assignment_execution_bridge(
     )
 
 
+def dispatch_server_hive_assignment(
+    *,
+    control_plane: Any,
+    queen_id: str,
+    workpackage: WorkPackage,
+    intent: AssignmentIntent,
+    grant: DelegationGrant,
+    selection: Any,
+    dynamic_inventory: Any,
+    planner_input: Mapping[str, object],
+    authority_engine: AuthorityEngine,
+    repository_registry: RepositoryRegistry,
+    admission_id: str,
+    lease_context: LeaseBinding,
+    budget_key: str,
+    expected_usage_micro: int,
+    priority: AdmissionPriority,
+    pool_authority_reader: Callable[[], UsageEvidenceV2],
+    now: _dt.datetime,
+    state_path: Path | None = None,
+    lock_path: Path | None = None,
+    completion_journal: CompletionJournal | None = None,
+    authority_capability: str = "hive.specialist.assign",
+    ttl_seconds: int = 30,
+    admission_clock: Callable[[], _dt.datetime] | None = None,
+    sleeper: Callable[[float], None] | None = None,
+) -> Mapping[str, object]:
+    """Compose the persisted Hive dispatcher with the server admission owner.
+
+    This is the explicit server-owned composition entry for the dynamic-pool
+    dispatcher: it binds the real repository scope digest and retry admission
+    ID, then crosses the existing server admission bridge. No public tool
+    invokes it implicitly. The native provider
+    execution owner is not yet available to this composition, so the
+    dispatcher is deliberately constructed without an effect port.  An
+    admitted callback therefore remains closed with
+    ``pool_execution_unavailable`` and cannot borrow the Headless/Gemini
+    ProjectProducer route.
+
+    The control-plane store must be supplied by its existing owner; this
+    function never initializes production state or chooses a provider/account.
+    """
+
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+
+    if not isinstance(control_plane, HiveControlPlaneStore):
+        raise AgentError("invalid_hive_work_control_plane")
+    if not callable(pool_authority_reader):
+        raise AgentError("invalid_pool_authority_reader")
+    bridge = _build_server_hive_assignment_execution_bridge(
+        workpackage=workpackage,
+        intent=intent,
+        grant=grant,
+        authority_engine=authority_engine,
+        repository_registry=repository_registry,
+        admission_id=admission_id,
+        lease_context=lease_context,
+        budget_key=budget_key,
+        expected_usage_micro=expected_usage_micro,
+        priority=priority,
+        state_path=state_path,
+        lock_path=lock_path,
+        completion_journal=completion_journal,
+        authority_capability=authority_capability,
+        ttl_seconds=ttl_seconds,
+        now=admission_clock,
+        sleeper=sleeper,
+    )
+    dispatcher = HiveWorkDispatcher(control_plane)
+    return dispatcher.dispatch(
+        queen_id=queen_id,
+        workpackage=workpackage,
+        intent=intent,
+        grant=grant,
+        selection=selection,
+        dynamic_inventory=dynamic_inventory,
+        planner_input=planner_input,
+        execution_bridge=bridge,
+        pool_authority_reader=pool_authority_reader,
+        now=now,
+    )
+
+
 def execute_server_hive_assignment(
     *,
     plan: QueenAssignmentPlan,
@@ -42475,9 +44409,7 @@ def execute_server_hive_assignment(
     budget_key: str,
     expected_usage_micro: int,
     priority: AdmissionPriority,
-    operations: Mapping[
-        str, Callable[[AdmissionRecord, Mapping[str, Any]], Mapping[str, object]]
-    ],
+    operations: Mapping[str, Callable[[AdmissionRecord, Mapping[str, Any]], object]],
     pool_authority_reader: Callable[[], UsageEvidenceV2],
     operation: str = "hive_assignment_callback",
     state_path: Path | None = None,
@@ -42508,18 +44440,6 @@ def execute_server_hive_assignment(
         raise AgentError("invalid_admission_id")
     clock = now or (lambda: _dt.datetime.now(_dt.timezone.utc))
     runtime_executor = build_server_lease_executor(operations=operations)
-    service = build_server_selection_service(
-        state_path=state_path,
-        lock_path=lock_path,
-        authority_engine=authority_engine,
-        repository_registry=repository_registry,
-        authority_capability=authority_capability,
-        execute=runtime_executor,
-        completion_journal=completion_journal,
-        pool_authority_reader=pool_authority_reader,
-        now=clock,
-        sleeper=sleeper,
-    )
     attempt = 0
 
     def plan_factory() -> AdmissionRecord:
@@ -42548,7 +44468,29 @@ def execute_server_hive_assignment(
             ttl_seconds=ttl_seconds,
         )
 
-    return service.execute_with_retry(plan_factory, operation)
+    # The typed assignment owns the runtime. The lease executor only checks
+    # the lease and capacity while holding their existing locks.
+    with _resource_gate_composer_scope():
+        resource_runtime = _RESOURCE_GATE_RUNTIME.get()
+        hive_runtime = (
+            resource_runtime.hive_runtime
+            if isinstance(resource_runtime, ResourceGateRuntime)
+            else None
+        )
+        service = build_server_selection_service(
+            state_path=state_path,
+            lock_path=lock_path,
+            authority_engine=authority_engine,
+            repository_registry=repository_registry,
+            authority_capability=authority_capability,
+            execute=runtime_executor,
+            completion_journal=completion_journal,
+            pool_authority_reader=pool_authority_reader,
+            hive_runtime=hive_runtime,
+            now=clock,
+            sleeper=sleeper,
+        )
+        return service.execute_with_retry(plan_factory, operation)
 
 
 def build_server_queen_assignment_context(
@@ -42608,7 +44550,7 @@ def _execute_server_queen_assignment_capacity_sink(
     operation = f"queen_assignment_{step}"
     if operation not in QUEEN_ASSIGNMENT_CAPACITY_SINKS or not callable(callback):
         raise AgentError("invalid_queen_assignment_capacity_sink")
-    with agent_lifecycle_lock(plan.agent_id):
+    with _resource_gate_composer_scope(), agent_lifecycle_lock(plan.agent_id):
         with hive_capacity_probe_guard(operation):
             return callback(plan)
 

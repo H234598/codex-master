@@ -19,6 +19,11 @@ from the_hive.hive_policy import (
 
 _MARKDOWN_ROOT = Path(fleet_markdown.__file__).with_name("markdown")
 _COMMON_BYTES = (_MARKDOWN_ROOT / "common.md").read_bytes()
+_WEBARCHIVE_TRAILER = (
+    "\n\n## Webarchive reference\n\n"
+    f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{_MARKDOWN_ROOT / 'Webarchive-Recherche-Fallbacks.md'}` "
+    "lesen. Die Diensteliste nur bei Bedarf laden.\n"
+).encode("utf-8")
 _VISUAL_COMPANION_RULE = """## Visual Companion
 
 Entscheide pro Frage oder Arbeitsschritt, nicht pauschal pro Session. Bei
@@ -188,6 +193,7 @@ def test_codex_projection_preserves_artifact_api_and_profile_path() -> None:
             f"Read `./{class_name}` before acting. "
             "Only that class profile is active in this home.\n"
         ).encode()
+        + _WEBARCHIVE_TRAILER
     )
     expected_artifacts = {
         "AGENTS.md": expected_primary,
@@ -206,7 +212,9 @@ def test_gemini_projection_preserves_provider_paths() -> None:
     agent = _agent(RunnerKind.GEMINI_CLI)
     class_name = "AGENTS.class-worker.md"
     expected_primary = (
-        _COMMON_BYTES + (f"\n\n## Active class profile\n\n@./{class_name}\n").encode()
+        _COMMON_BYTES
+        + (f"\n\n## Active class profile\n\n@./{class_name}\n").encode()
+        + _WEBARCHIVE_TRAILER
     )
     expected_artifacts = {
         ".gemini/GEMINI.md": expected_primary,
@@ -404,7 +412,7 @@ def test_projection_metadata_exposes_bounded_contract_and_full_digest() -> None:
     primary = projection.artifacts[metadata.provider_artifact_name]
 
     assert metadata.schema_version == 1
-    assert metadata.generation == 13
+    assert metadata.generation == 14
     assert metadata.common_digest == hashlib.sha256(_COMMON_BYTES).hexdigest()
     assert metadata.common_size == len(_COMMON_BYTES) <= MAX_COMMON_POLICY_BYTES
     assert metadata.provider_artifact_name == "AGENTS.md"
@@ -430,7 +438,7 @@ def test_provider_projection_digests_are_deterministic_and_distinct() -> None:
 
 def test_canonical_header_remains_first_in_both_provider_artifacts() -> None:
     expected_header = (
-        b'<!-- codex-master-common-policy:{"generation":13,"schema_version":1} -->'
+        b'<!-- codex-master-common-policy:{"generation":14,"schema_version":1} -->'
     )
 
     for runner in (RunnerKind.CODEX_CLI, RunnerKind.GEMINI_CLI):
@@ -458,7 +466,7 @@ def test_both_provider_projections_carry_same_annotation_response_policy() -> No
         assert required_inline_link in primary
         assert obsolete_line not in primary
         assert projection.metadata.common_digest == contract.common_digest
-        assert projection.metadata.generation == contract.generation == 13
+        assert projection.metadata.generation == contract.generation == 14
 
 
 def test_both_provider_projections_keep_annotation_marker_sidecars_read_only() -> None:
@@ -479,7 +487,7 @@ def test_both_provider_projections_keep_annotation_marker_sidecars_read_only() -
         assert primary.startswith(contract.common_bytes)
         for fragment in required_fragments:
             assert fragment in normalized_primary
-        assert projection.metadata.generation == contract.generation == 13
+        assert projection.metadata.generation == contract.generation == 14
 
 
 def test_both_provider_projections_carry_corrected_annotation_heading_and_guards() -> (
@@ -562,14 +570,20 @@ def test_both_provider_projections_carry_identical_inline_and_multi_source_guard
         assert projection.metadata.common_digest == contract.common_digest
 
 
-def test_provider_projections_carry_generation_thirteen_policy_bytes() -> None:
+def test_storage_maintenance_policy_projects_to_core_profiles() -> None:
     contract = load_common_policy()
+    heading = b"## Hive-weite Speicherordnung und automatische Bereinigung\n"
+    start = contract.common_bytes.index(heading)
+    end = contract.common_bytes.index(b"## Public documentation OPSEC", start)
+    policy = contract.common_bytes[start:end]
 
     for runner in (RunnerKind.CODEX_CLI, RunnerKind.GEMINI_CLI):
-        projection = fleet_markdown.fleet_markdown_projection(_agent(runner))
-        primary = projection.artifacts[projection.metadata.provider_artifact_name]
-        assert primary[: len(contract.common_bytes)] == contract.common_bytes
-        assert projection.metadata.generation == contract.generation == 13
+        for profile in ("admin", "koenigin", "teamleiterin", "worker"):
+            projection = fleet_markdown.fleet_markdown_projection(_agent(runner, profile))
+            primary = projection.artifacts[projection.metadata.provider_artifact_name]
+            assert primary.startswith(contract.common_bytes)
+            assert policy in primary
+            assert projection.metadata.generation == contract.generation == 14
 
 
 def test_review_reporting_policy_projects_to_core_profiles_for_both_providers() -> None:
@@ -659,7 +673,7 @@ def test_both_provider_projections_carry_openai_stickiness_and_reset_gate() -> N
         assert primary.startswith(contract.common_bytes)
         for fragment in required_fragments:
             assert fragment in primary
-        assert projection.metadata.generation == contract.generation == 13
+        assert projection.metadata.generation == contract.generation == 14
 
 
 def test_both_provider_projections_carry_side_effect_free_external_plan_handoff():
@@ -687,7 +701,7 @@ def test_both_provider_projections_carry_side_effect_free_external_plan_handoff(
             assert fragment in normalized_primary
         for backend in (b"wl-copy", b"xclip", b"xsel"):
             assert backend not in primary
-        assert projection.metadata.generation == contract.generation == 13
+        assert projection.metadata.generation == contract.generation == 14
 
 
 def test_both_provider_projections_carry_unencoded_local_file_link_contract() -> None:
@@ -861,7 +875,7 @@ def test_document_policies_materialize_all_profiles_without_changing_question_hi
         marker = json.loads((home / server_module.FLEET_AGENT_MARKER_FILE).read_bytes())
         assert marker["common_policy"] == {
             "schema_version": 1,
-            "generation": 13,
+            "generation": 14,
             "digest": hashlib.sha256(contract.common_bytes).hexdigest(),
         }
         assert (

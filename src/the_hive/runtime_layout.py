@@ -34,6 +34,10 @@ _HOOK_ABI_V1_CORE = "/usr/local/libexec/the-hive/hook-abi/v1/hook_abi_v1_core.py
 _RELEASE_POINTERS_NAME = ".the-hive-release-pointers.json"
 _RELEASE_GENERATIONS_NAME = "generations"
 _RUNTIME_SPAWN_HELPER = "src/the_hive/_runtime_spawn_helper.so"
+# Additive symbol ABI in the manifest-hashed helper, never inferred from an
+# installed systemd/compiler version. Old images remain readable; the producer
+# entry point requires this ABI before acquiring a scope or creating a run.
+RUNTIME_PRODUCER_ABI = 5
 _STATE_DIRECTORY_ENV = "STATE_DIRECTORY"
 _STATE_DIRECTORY_BASENAME = "the-hive-ga-i2d-quiescence"
 _STATE_DIRECTORY_MODE = 0o700

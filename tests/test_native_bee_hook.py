@@ -91,7 +91,10 @@ class NativeBeeHookTest(unittest.TestCase):
                     ],
                 },
                 {
-                    "matcher": "send_input|multi_agent_v1__send_input",
+                    "matcher": (
+                        "send_input|multi_agent_v1__send_input|resume_agent|"
+                        "multi_agent_v1__resume_agent|send_message|followup_task"
+                    ),
                     "hooks": [
                         {
                             "type": "command",
@@ -736,6 +739,37 @@ class NativeBeeHookTest(unittest.TestCase):
                         "completed",
                     )
                     self.assertNotIn("SECRET", state_text)
+
+    def test_additional_agent_loads_reserve_the_durable_worktree_fence(self) -> None:
+        cases = (
+            ("resume_agent", {"id": "agent_1"}),
+            ("multi_agent_v1__resume_agent", {"id": "agent_1"}),
+            ("followup_task", {"target": "/root/child", "message": "PRIVATE"}),
+            ("send_message", {"target": "child", "message": "PRIVATE"}),
+        )
+        for tool, args in cases:
+            with self.subTest(tool=tool), tempfile.TemporaryDirectory() as tmpdir:
+                state_root = Path(tmpdir) / "state"
+                payload = {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "test_parent",
+                    "tool_name": tool,
+                    "tool_input": args,
+                }
+                rejected = self.run_hook(
+                    json.dumps({**payload, "tool_input": {}}), state_root=state_root
+                )
+                decision = json.loads(rejected.stdout)["hookSpecificOutput"]
+                self.assertEqual(decision["permissionDecision"], "deny")
+                ledger = state_root / "hive" / "worktree-lifecycle-v1.json"
+                self.assertFalse(ledger.exists())
+
+                accepted = self.run_hook(json.dumps(payload), state_root=state_root)
+                self.assertEqual(accepted.returncode, 0, accepted.stderr)
+                self.assertEqual(accepted.stdout, "")
+                journal = ledger.read_text(encoding="utf-8")
+                self.assertNotIn("PRIVATE", journal)
+                self.assertTrue(json.loads(journal)["native_references"])
 
     def test_resume_hook_rejects_oversized_valid_json_before_state_mutation(
         self,

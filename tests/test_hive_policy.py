@@ -33,7 +33,7 @@ def test_loads_canonical_policy_with_complete_file_digest() -> None:
     contract = policy_api.load_common_policy(path)
 
     assert contract.schema_version == 1
-    assert contract.generation == 13
+    assert contract.generation == 14
     assert contract.common_bytes == expected_bytes
     assert contract.common_digest == hashlib.sha256(expected_bytes).hexdigest()
 
@@ -99,13 +99,19 @@ def test_projects_same_common_bytes_into_distinct_complete_provider_artifacts() 
     projection = contract.project("worker")
 
     class_file = "AGENTS.class-worker.md"
+    archive_reference = Path(policy_api.__file__).resolve().with_name("markdown")
+    webarchive_trailer = (
+        "\n\n## Webarchive reference\n\n"
+        f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{archive_reference / 'Webarchive-Recherche-Fallbacks.md'}` "
+        "lesen. Die Diensteliste nur bei Bedarf laden.\n"
+    ).encode("utf-8")
     expected_codex = contract.common_bytes + (
         "\n\n## Active class profile\n\n"
         f"Read `./{class_file}` before acting. Only that class profile is active in this home.\n"
-    ).encode("utf-8")
+    ).encode("utf-8") + webarchive_trailer
     expected_gemini = contract.common_bytes + (
         f"\n\n## Active class profile\n\n@./{class_file}\n"
-    ).encode("utf-8")
+    ).encode("utf-8") + webarchive_trailer
 
     assert projection.class_file_name == class_file
     assert projection.codex.common_bytes == contract.common_bytes

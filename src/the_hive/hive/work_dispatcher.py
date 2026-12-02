@@ -34,6 +34,9 @@ from the_hive.hive.dispatch import (
     plan_queen_assignment_from_selection,
 )
 from the_hive.hive.types import DispatchPriority, TaskComplexity
+from the_hive.headless_write_scope import ScopeResult
+from the_hive.producer_handle import ProducerHandle
+from the_hive.runtime_process import BoundedProcessResult, ProducerHold
 from the_hive.selection import SelectionBand, SelectionResult
 from the_hive.selection_service import MAX_EXECUTION_ATTEMPTS
 from the_hive.usage_snapshot import UsageEvidenceV2
@@ -75,12 +78,41 @@ class HiveWorkDispatcherError(ValueError):
     """Raised when the complete private dispatcher unit cannot be trusted."""
 
 
+@dataclass(frozen=True, slots=True)
+class StartedPoolProducer:
+    """One producer started for the currently executing pool admission."""
+
+    admission: AdmissionRecord
+    process: ProducerHandle
+    summarize: Callable[[BoundedProcessResult, ScopeResult | None], Mapping[str, object]]
+
+    def __post_init__(self) -> None:
+        if type(self.process) is not ProducerHandle:
+            raise HiveWorkDispatcherError("pool_producer_handle_invalid")
+        owner = self.process.owner
+        if (owner.process_handle is not self.process or not self.process._started
+            or self.admission.state is not AdmissionState.EXECUTING
+            or owner.run.project_id != self.admission.repo_id
+            or owner.run.principal_id != self.admission.principal_id
+            or owner.run.assignment_id != self.admission.assignment_intent_id
+            or not callable(self.summarize)):
+            raise ProducerHold("pool_producer_binding_invalid", owner)
+
+    def complete(self, admission: AdmissionRecord) -> Mapping[str, object]:
+        if admission is not self.admission:
+            raise ProducerHold("pool_producer_admission_changed", self.process.owner)
+        result = self.process.wait()
+        if result is None:
+            raise ProducerHold("pool_producer_end_unverified", self.process.owner)
+        return self.summarize(result, self.process.write_scope_result())
+
+
 class PoolExecutionPort(Protocol):
     """Resolver-free private effect port reached only after admission."""
 
     def execute(
         self, admission: AdmissionRecord, fresh_lease: Mapping[str, object]
-    ) -> Mapping[str, object]:
+    ) -> Mapping[str, object] | StartedPoolProducer:
         """Perform the already-admitted product action."""
 
 
@@ -99,7 +131,7 @@ class HiveAssignmentExecutionBridge(Protocol):
         plan: QueenAssignmentPlan,
         pool_authority_reader: Callable[[], UsageEvidenceV2],
         hive_assignment_callback: Callable[
-            [AdmissionRecord, Mapping[str, object]], Mapping[str, object]
+            [AdmissionRecord, Mapping[str, object]], Mapping[str, object] | StartedPoolProducer
         ],
     ) -> Mapping[str, object]:
         """Invoke the existing admission gate with the bound callback."""
@@ -409,7 +441,7 @@ class HiveWorkDispatcher:
 
     def _hive_assignment_callback(
         self, admission: AdmissionRecord, fresh_lease: Mapping[str, object]
-    ) -> Mapping[str, object]:
+    ) -> Mapping[str, object] | StartedPoolProducer:
         """Call only the explicitly bound resolver-free product effect port."""
 
         if not isinstance(admission, AdmissionRecord) or not isinstance(
@@ -426,8 +458,12 @@ class HiveWorkDispatcher:
             return {"allowed": False, "reason_code": "pool_execution_unavailable"}
         try:
             result = self._execution_port.execute(admission, fresh_lease)
+        except ProducerHold:
+            raise
         except Exception:
             return {"allowed": False, "reason_code": "pool_execution_unavailable"}
+        if type(result) is StartedPoolProducer:
+            return result
         if not isinstance(result, Mapping):
             return {"allowed": False, "reason_code": "pool_execution_unavailable"}
         return dict(result)

@@ -14,6 +14,9 @@ from pathlib import Path
 import pwd
 import re
 
+from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
+
 from the_hive.hook_session_pin_store import (
     HookSessionPinStoreV1,
     HookSessionPinStoreError,
@@ -24,6 +27,29 @@ TYPE_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 HISTORY_LIMIT = 1024
 BYTE_LIMIT = 1024 * 1024
 RESERVATION_TTL_SECONDS = 30
+
+# These Codex control tools can reload a thread as part of handling the call.
+# spawn_agent and send_input already have dedicated admission handlers.
+NATIVE_AGENT_LOAD_TARGET_FIELDS = {
+    "resume_agent": "id",
+    "multi_agent_v1__resume_agent": "id",
+    "send_message": "target",
+    "followup_task": "target",
+}
+
+
+_ENCODING_PIN_GUARD = ContextVar("native_registry_encoding_pin_guard", default=None)
+
+
+def current_encoding_pin_guard():
+    """Return only the actual Pin owner's currently held writer-scope lease."""
+    from the_hive.hook_session_pin_store import HookSessionPinReadGuardV1
+
+    guard = _ENCODING_PIN_GUARD.get()
+    if type(guard) is not HookSessionPinReadGuardV1:
+        raise ValueError("native_pin_writer_context_required")
+    guard.revalidate()
+    return guard
 
 
 class RegistryByteBudgetError(ValueError):
@@ -126,6 +152,7 @@ def normalize_registry(value):
                 continue
             fields = {
                 "native_spawn": ("parent_session_id",),
+                "native_original": ("parent_session_id", "instance", "thread_id", "operation", "phase", "target_binding"),
                 "managed_replacement": ("managed_session",),
                 "headless_inflight": ("agent", "assignment_id"),
             }.get(row.get("kind"))
@@ -172,9 +199,55 @@ def retained_pin_session_ids(now):
         return None
 
 
+@contextmanager
+def hold_retained_pin_bindings():
+    """Borrow the canonical Pin owner after Native and before local state.
+
+    Missing or unreadable authority is unknown. Exceptions in the caller body
+    propagate; they must never turn into a second yield with missing evidence.
+    """
+    with ExitStack() as stack:
+        guard = None
+        try:
+            account_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+            if not account_home.is_absolute():
+                raise ValueError("invalid account home")
+            store = HookSessionPinStoreV1.open_at(
+                account_home / ".local" / "state" / "the-hive" / "hook-session-pins-v1"
+            )
+            guard = stack.enter_context(store.hold_bindings())
+            guard.session_ids()
+        except (HookSessionPinStoreError, OSError, ValueError, OverflowError, KeyError):
+            guard = None
+        yield guard
+
+
+@contextmanager
+def held_registry_encoding(
+    document, *, now, stopped_managed_sessions=frozenset(), max_bytes=BYTE_LIMIT
+):
+    """Keep Pin references locked until the existing Native writer returns."""
+    with hold_retained_pin_bindings() as guard:
+        retained_ids = guard.session_ids() if guard is not None else None
+        encoded = _encode_registry_for_write(
+            document,
+            now=now,
+            stopped_managed_sessions=stopped_managed_sessions,
+            max_bytes=max_bytes,
+            retained_ids=retained_ids,
+        )
+        if guard is not None:
+            guard.revalidate()
+        token = _ENCODING_PIN_GUARD.set(guard)
+        try:
+            yield encoded
+        finally:
+            _ENCODING_PIN_GUARD.reset(token)
+
+
 def reservation_is_live(row, now):
     return (
-        row["kind"] == "headless_inflight"
+        row["kind"] in {"headless_inflight", "native_original"}
         or now - row["created_at"] <= RESERVATION_TTL_SECONDS
     )
 
@@ -193,7 +266,7 @@ def _eligible_history(document, retained_session_ids, stopped_managed_sessions):
     for row in result["reservations"]:
         roots.update(
             row[key]
-            for key in ("parent_session_id", "agent", "assignment_id")
+            for key in ("parent_session_id", "agent", "assignment_id", "thread_id")
             if key in row
         )
     for row in result["sessions"]:
@@ -271,7 +344,18 @@ def cleanup_registry(
 def encode_registry_for_write(
     document, *, now, stopped_managed_sessions=frozenset(), max_bytes=BYTE_LIMIT
 ):
-    retained_ids = retained_pin_session_ids(now)
+    return _encode_registry_for_write(
+        document,
+        now=now,
+        stopped_managed_sessions=stopped_managed_sessions,
+        max_bytes=max_bytes,
+        retained_ids=retained_pin_session_ids(now),
+    )
+
+
+def _encode_registry_for_write(
+    document, *, now, stopped_managed_sessions, max_bytes, retained_ids
+):
     cleaned = cleanup_registry(
         document,
         now=now,

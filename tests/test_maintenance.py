@@ -1,6 +1,9 @@
 from __future__ import annotations
 
 import subprocess
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+from datetime import datetime, timezone
 import os
 import multiprocessing
 import fcntl
@@ -19,10 +22,12 @@ import tempfile
 import tarfile
 import time
 from types import SimpleNamespace
+from typing import Callable
 from unittest.mock import patch
 
 import pytest
 
+from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
 from the_hive.maintenance import (
     ArchiveReceipt,
     MaintenanceCandidate,
@@ -37,7 +42,9 @@ from the_hive.maintenance import (
     scan_candidates,
 )
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
+from the_hive.hive.repositories import CommonGitIdentity, RepositoryBinding, RepositoryRegistry
 from the_hive.hive.state import HiveStateStore
+from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive import runtime_process
 from the_hive import server as server_module
 from the_hive import maintenance as maintenance_module
@@ -46,8 +53,10 @@ from the_hive.resource_cgroup import PreparedAgentScope
 from the_hive.worktree_lifecycle import (
     G5ScopeBindingEvidence,
     RuntimeEndEvidence,
+    UseLease,
     WorktreeBinding,
     WorktreeLifecycleStore,
+    WorktreeSourceOriginSnapshot,
 )
 from the_hive.worktree_lifecycle import WorktreeLifecycleError
 
@@ -264,19 +273,24 @@ def _finish_fixture_use(
 def _create_ended_temp_producer(
     lifecycle: WorktreeLifecycleStore,
     binding: WorktreeBinding,
-    temp_root: Path,
+    temp_root: Path | None = None,
     *,
     now: int,
+    create_producer: Callable[[UseLease, int], Path] | None = None,
 ) -> Path:
+    started_at = now - 8 * 86400
     lease = lifecycle.begin_use(
         binding,
         principal_id="principal.temp-owner-fixture",
         session_id="session.temp-owner-fixture",
         assignment_id=f"assignment.temp-owner-{secrets.token_hex(5)}",
-        now=now - 8 * 86400,
+        now=started_at,
     )
-    with patch.object(tempfile, "gettempdir", lambda: str(temp_root)):
-        producer = lifecycle.create_temporary_producer(lease, now=now - 8 * 86400)
+    if create_producer is None:
+        with patch.object(tempfile, "gettempdir", lambda: str(temp_root)):
+            producer = lifecycle.create_temporary_producer(lease, now=started_at)
+    else:
+        producer = create_producer(lease, started_at)
     unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
     group = f"/the-hive.slice/{unit}"
     cgroup_root = (
@@ -423,8 +437,161 @@ def _canonical_temp_owner_fixture(tmp_path: Path):
     return root, worktree, worktree_root, lifecycle, binding
 
 
+@pytest.mark.parametrize(
+    ("owner_has_project", "owner_available", "reason"),
+    (
+        (False, True, "maintenance_project_owner_unavailable"),
+        (True, True, "maintenance_project_binding_mismatch"),
+        (False, False, "maintenance_project_owner_unavailable"),
+    ),
+)
+def test_maintenance_lists_declared_project_without_authorizing_its_storage(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    owner_has_project: bool,
+    owner_available: bool,
+    reason: str,
+) -> None:
+    declaration = RepositoryBinding(
+        repo_id="registered-project",
+        remote_identity="https://github.com/example/registered-project.git",
+        local_root=tmp_path / "registered" / "repo",
+        default_branch="main",
+        config_digest="sha256:" + "a" * 64,
+        project_container=tmp_path / "registered",
+    )
+    other_binding = replace(
+        declaration, default_branch="other", project_container=None
+    )
+    bindings = (other_binding,) if owner_has_project else ()
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(
+            revalidate_digest=lambda: None,
+        ),
+        repositories=RepositoryRegistry(bindings),
+        state=None,
+    )
+    monkeypatch.setattr(
+        server_module, "_maintenance_repository_registry",
+        lambda: (RepositoryRegistry(()), (declaration,)),
+    )
+    def open_test_owner(**_args):
+        if not owner_available:
+            raise server_module.AgentError("maintenance_owner_unavailable")
+        return nullcontext(runtime)
+
+    monkeypatch.setattr(server_module, "build_current_hive_runtime", open_test_owner)
+    monkeypatch.setattr(server_module, "_maintenance_status_resources", lambda _gate: {})
+
+    plan = server_module._worktree_maintenance_plan_current(runtime)
+    status = server_module._worktree_maintenance_status()
+    assert plan["candidates"] == []
+    assert [row["repository_id"] for row in plan["projects"]] == [declaration.repo_id]
+    assert plan["projects"][0]["reason"] == reason
+    assert [row["repository_id"] for row in status["projects"]] == [declaration.repo_id]
+    assert status["projects"][0]["claims"]["state"] == "unknown"
+    assert status["projects"][0]["claims"]["reason"] == reason
+    with pytest.raises(server_module.AgentError, match="maintenance_light_observation_unqualified"):
+        server_module._maintenance_cadence_inputs(status)
+
+
+def test_maintenance_project_scope_matches_github_transport_aliases(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    declaration = RepositoryBinding(
+        repo_id="registered-project",
+        remote_identity="https://github.com/example/registered-project.git",
+        local_root=tmp_path / "registered" / "repo",
+        default_branch="main",
+        config_digest="sha256:" + "a" * 64,
+        project_container=tmp_path / "registered",
+    )
+    owner = SimpleNamespace(
+        repo_id=declaration.repo_id,
+        local_root=declaration.local_root,
+        project_container=declaration.project_container,
+        default_branch=declaration.default_branch,
+        remote_identity="git@github.com:example/registered-project.git",
+        common_git_identity=object(),
+    )
+    runtime = SimpleNamespace(repositories=SimpleNamespace(
+        get=lambda _key: owner, validate=lambda _key: SimpleNamespace(allowed=True),
+    ))
+    monkeypatch.setattr(
+        server_module, "_maintenance_repository_registry",
+        lambda: (RepositoryRegistry(()), (declaration,)),
+    )
+    assert server_module._maintenance_project_scope(runtime) == ((declaration, owner, None),)
+
+
+def test_plan_keeps_missing_and_wrong_branch_checkouts_protected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    missing = RepositoryBinding(
+        repo_id="missing-project",
+        remote_identity="https://github.com/example/missing-project.git",
+        local_root=tmp_path / "missing" / "repo",
+        default_branch="main",
+        config_digest="sha256:" + "a" * 64,
+        project_container=tmp_path / "missing",
+    )
+    wrong = replace(
+        missing, repo_id="wrong-branch-project",
+        remote_identity="https://github.com/example/wrong-branch-project.git",
+        local_root=tmp_path / "wrong" / "repo",
+        project_container=tmp_path / "wrong",
+    )
+    wrong.local_root.mkdir(parents=True)
+    _git(wrong.local_root, "init", "-qb", "work")
+    _git(wrong.local_root, "remote", "add", "origin", wrong.remote_identity)
+    declarations = (missing, wrong)
+    identity_registry = RepositoryRegistry(
+        replace(binding, project_container=None) for binding in declarations
+    )
+    owned = {
+        item.repo_id: replace(
+            item, documentation_root=tmp_path / "doc" / item.repo_id,
+            common_git_identity=CommonGitIdentity(item.local_root / ".git", 1, 1),
+        )
+        for item in declarations
+    }
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(revalidate_digest=lambda: None),
+        repositories=SimpleNamespace(get=owned.__getitem__, validate=identity_registry.validate),
+    )
+    monkeypatch.setattr(
+        server_module, "_maintenance_repository_registry",
+        lambda: (RepositoryRegistry(()), declarations),
+    )
+    result = server_module._worktree_maintenance_plan_current(runtime)
+    assert result["candidates"] == []
+    assert [
+        (row["repository_id"], row["status"], row["reason"]) for row in result["projects"]
+    ] == [
+        (missing.repo_id, "protected", "repository_root_unavailable"),
+        (wrong.repo_id, "protected", "repository_branch_mismatch"),
+    ]
+
+
+@pytest.fixture
+def archive_owner(tmp_path: Path):
+    with ExitStack() as stack:
+        def open_owner(*, repositories: list[dict] | None = None, protected: bool = False) -> OwnerFixture:
+            owner = create_owner_fixture(
+                tmp_path / "owner", repositories=repositories, protected=protected, open_initial=False,
+            )
+            stack.callback(owner.close)
+            stack.enter_context(owner.bindings())
+            owner.open(first=True, protected=protected)
+            return owner
+
+        yield open_owner
+
+
 def test_installed_maintenance_plan_uses_each_configured_project(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    archive_owner,
 ) -> None:
     runtime = tmp_path / "runtime-image"
     runtime.mkdir()
@@ -455,32 +622,37 @@ def test_installed_maintenance_plan_uses_each_configured_project(
         (container / ".hive" / "tmp" / "unknown-run").mkdir()
     (runtime / "codex-maintenance.json").write_text(json.dumps(config))
     monkeypatch.setattr(server_module, "repo_root", lambda: runtime)
-    state_root = tmp_path / "state"
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root / "hive"))
+    owner = archive_owner(repositories=config["repositories"])
+    lifecycle = owner.store
     foreign = expected["codex-master"] / ".hive/worktrees/foreign"
     katmed = expected["katmed-esp"] / "repo"
-    _git(katmed, "worktree", "add", "-qb", "foreign", str(foreign))
-    katmed_stat = katmed.stat()
-    foreign_stat = foreign.stat()
-    foreign_binding = WorktreeBinding(
-        repository_id=f"repo:{katmed_stat.st_dev:x}:{katmed_stat.st_ino:x}",
-        canonical_source_path=foreign,
-        git_common_directory=katmed / ".git",
-        device=foreign_stat.st_dev,
-        inode=foreign_stat.st_ino,
-        mount_id=lifecycle_module._mount_id(foreign),
+    managed = expected["katmed-esp"] / ".hive/worktrees"
+    original = managed / foreign.name
+    _git(katmed, "worktree", "add", "-qb", "foreign", str(original))
+    attestation = HeadlessWriteScopeStore(tmp_path / "foreign-evidence").create(
+        "foreign", katmed, original, base_ref=None, managed_worktree_root=managed,
     )
-    lookup = WorktreeLifecycleStore.binding_for_source
-    monkeypatch.setattr(
-        WorktreeLifecycleStore,
-        "binding_for_source",
-        lambda store, path: foreign_binding if path == foreign else lookup(store, path),
+    # Model a misplaced lifecycle record while retaining Git's physical identity.
+    _git(katmed, "worktree", "move", str(original), str(foreign))
+    attestation = replace(attestation, worktree_path=foreign)
+    lifecycle._record_created_worktree(
+        WorktreeBinding.from_creation_attestation(attestation), attestation
     )
     before = lifecycle.snapshot()
-    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
+    monkeypatch.setattr(server_module, "STATE_ROOT", owner.root)
     monkeypatch.chdir(expected["katmed-esp"] / "repo")
+    gate = server_module.ResourceGateRuntime(
+        state=owner.runtime.state,
+        expected_boot_id=server_module.read_current_resource_boot_id(),
+        now_utc=lambda: datetime.now(timezone.utc),
+        monotonic_ns=time.monotonic_ns,
+        cgroup_profile=None,
+        cgroup_adapter=None,
+        hive_runtime=owner.runtime,
+    )
 
-    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    with server_module._resource_gate_runtime_scope(gate):
+        assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
     plan = json.loads(capsys.readouterr().out)
     projects = {item["repository_id"]: item for item in plan["projects"]}
     assert projects["wrong-origin"]["reason"] == "repository_remote_mismatch"
@@ -499,9 +671,100 @@ def test_installed_maintenance_plan_uses_each_configured_project(
     foreign_row = next(item for item in plan["candidates"] if item["source"] == str(foreign))
     assert not foreign_row["eligible"]
     assert "worktree_repository_mismatch" in foreign_row["reasons"]
-    with pytest.raises(server_module.AgentError, match="maintenance_source_outside_project"):
-        server_module._archive_worktree_by_id("katmed-esp", foreign)
+    with server_module._resource_gate_runtime_scope(gate):
+        with pytest.raises(server_module.AgentError, match="maintenance_source_outside_project"):
+            server_module._archive_worktree_by_id("katmed-esp", foreign)
     assert lifecycle.snapshot() == before
+
+
+@pytest.mark.parametrize(
+    ("owner_error", "reason"),
+    [
+        (None, "worktree_origin_unattested"),
+        ("lifecycle_global_head_mismatch", "lifecycle_or_source_unavailable"),
+    ],
+)
+def test_maintenance_plan_reads_source_origin_proof_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, owner_error: str | None, reason: str,
+) -> None:
+    root = tmp_path / "repo"
+    common = root / ".git"
+    common.mkdir(parents=True)
+    worktrees = tmp_path / ".hive" / "worktrees"
+    worktrees.mkdir(parents=True)
+    sources = [worktrees / f"unregistered-{index}" for index in range(4)]
+    for source in sources:
+        source.mkdir()
+
+    common_stat = common.stat()
+    project = SimpleNamespace(
+        repo_id="registered-project", config_digest="sha256:" + "a" * 64,
+        local_root=root, common_git_identity=CommonGitIdentity(
+            common, common_stat.st_dev, common_stat.st_ino
+        ),
+    )
+    storage_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    access = SimpleNamespace(
+        location=lambda name: SimpleNamespace(dir_fd=storage_fd),
+        collection=lambda name: SimpleNamespace(
+            canonical_path=worktrees.parent / name, revalidate=lambda: None,
+        ),
+    )
+    runtime = SimpleNamespace(
+        config=SimpleNamespace(revalidate_digest=lambda: None),
+        repositories=SimpleNamespace(
+            validate=lambda repo_id: SimpleNamespace(allowed=True),
+            storage_access=lambda *args, **kwargs: nullcontext(access),
+            storage_generation="test-generation",
+        ),
+    )
+    monkeypatch.setattr(
+        server_module, "_maintenance_project_scope",
+        lambda runtime: ((project, project, None),),
+    )
+
+    state_root = tmp_path / "state"
+    state_root.mkdir(mode=0o700)
+    lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root, read_only=True))
+    owner_entries = []
+    reads = []
+
+    @contextmanager
+    def owner_entry(*, read_only: bool):
+        assert read_only
+        owner_entries.append(read_only)
+        yield
+
+    def read_locked():
+        reads.append(True)
+        if owner_error is not None:
+            raise WorktreeLifecycleError(owner_error)
+        return {
+            **lifecycle_module._empty_document(),
+            "native_references": [{"reference_id": "opaque-old", "created_at": 1}],
+        }
+
+    def open_lifecycle(*, read_only: bool):
+        assert read_only
+        return lifecycle
+
+    monkeypatch.setattr(lifecycle, "_owner_entry", owner_entry)
+    monkeypatch.setattr(lifecycle, "_read_locked", read_locked)
+    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", open_lifecycle)
+
+    try:
+        preview = server_module._worktree_maintenance_plan_current(runtime)
+    finally:
+        os.close(storage_fd)
+
+    assert owner_entries == reads == [True]
+    assert [row["source"] for row in preview["candidates"]] == list(map(str, sources))
+    for row in preview["candidates"]:
+        assert row["reasons"] == [reason]
+        assert row["eligible"] is False
+        assert row["source_identity"] is row["source_manifest_sha256"] is None
+        assert row["host_gate"] == "not_checked"
+    assert list(state_root.iterdir()) == []
 
 
 def _control_reference_inventory(
@@ -621,6 +884,78 @@ def test_worktree_maintenance_without_subcommand_defaults_to_read_only_plan(
     assert json.loads(capsys.readouterr().out) == preview
 
 
+@pytest.mark.parametrize("error", [None, "lifecycle_registration_continuation_scope_changed"])
+def test_maintenance_cli_reaches_canonical_protected_registration_owner(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], error: str | None,
+) -> None:
+    from the_hive.hive.lifecycle_owner import HostLifecycleSource
+    from the_hive.hive.state import HiveStateError
+
+    root = server_module.repo_root()
+    receipt = {"issuer_revision": 3, "issuer_fencing_token": 2}
+    calls = []
+
+    def continue_registration(source):
+        calls.append(source)
+        assert source.config_path == root / "codex-hive.json"
+        assert source.classes_path == root / "codex-agent-classes.json"
+        assert source.state_root == server_module.STATE_ROOT / "hive"
+        assert source.native_registry_path == server_module.NATIVE_AGENT_REGISTRY_FILE
+        if error is not None:
+            raise HiveStateError(error)
+        return receipt
+
+    monkeypatch.setattr(HostLifecycleSource, "continue_protected_registration", continue_registration)
+    command = "continue-protected-registration"
+    result = server_module.main_cli(["worktree-maintenance", command])
+
+    assert len(calls) == 1
+    if error is None:
+        assert result == 0
+        assert json.loads(capsys.readouterr().out) == {"operation": command, "receipt": receipt}
+    else:
+        assert result == 1
+        assert json.loads(capsys.readouterr().out) == {"error": error}
+
+
+def test_maintenance_cli_protects_projects_when_the_owner_is_unavailable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    declarations = tuple(
+        RepositoryBinding(
+            repo_id=project, remote_identity=f"https://github.com/example/{project}.git",
+            local_root=tmp_path / project / "repo", default_branch="main",
+            config_digest="sha256:" + "a" * 64, project_container=tmp_path / project,
+        )
+        for project in ("project-a", "project-b")
+    )
+    monkeypatch.setattr(
+        server_module, "_maintenance_repository_registry",
+        lambda: (RepositoryRegistry(()), declarations),
+    )
+    def unavailable():
+        raise server_module.AgentError("maintenance_owner_unavailable")
+
+    monkeypatch.setattr(server_module, "_worktree_maintenance_plan", unavailable)
+    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
+    assert server_module.main_cli(["worktree-maintenance", "plan"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["read_only"] is True
+    assert result["candidates"] == []
+    assert result["preview_digest"] is None and result["contract_digest"] is None
+    assert [
+        (row["repository_id"], row["status"], row["reason"]) for row in result["projects"]
+    ] == [
+        (row.repo_id, "protected", "maintenance_project_owner_unavailable")
+        for row in declarations
+    ]
+    assert server_module.main_cli(
+        ["worktree-maintenance", "approve", "--preview-digest", "sha256:" + "a" * 64]
+    ) == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "maintenance_owner_unavailable"
+    assert not (tmp_path / "state").exists()
+
+
 def test_maintenance_service_uses_no_filesystem_namespace_bind_mounts() -> None:
     unit = (
         Path(__file__).parents[1] / "systemd/user/the-hive-worktree-maintenance.service"
@@ -737,6 +1072,27 @@ def test_worktree_lifecycle_read_only_fallback_does_not_create_state(
     assert not state_root.exists()
 
 
+def _make_full_maintenance_due(monkeypatch: pytest.MonkeyPatch) -> None:
+    from the_hive.storage_policy import STORAGE_POLICY
+
+    project = {
+        "repository_id": "codex-master",
+        "registry_generation": "sha256:" + "c" * 64,
+        "maintenance_declaration_digest": "sha256:" + "d" * 64,
+    }
+    for field in ("global_protection", "claims", "filesystem"):
+        project[field] = {"state": "known", "value": {}}
+    monkeypatch.setattr(
+        server_module, "_worktree_maintenance_status",
+        lambda: {"operation": "status", "projects": [project]},
+    )
+    clock = {"boot": "11111111-1111-1111-1111-111111111111", "wall": 1, "mono": 0}
+    monkeypatch.setattr(server_module, "_maintenance_cadence_clock", lambda: dict(clock))
+    assert server_module._run_worktree_maintenance()["reason"] == "maintenance_cadence_bootstrap"
+    clock["wall"] += STORAGE_POLICY.full_check_interval_seconds
+    clock["mono"] += STORAGE_POLICY.full_check_interval_seconds * 1_000_000_000
+
+
 def test_worktree_maintenance_run_without_approval_never_applies(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -762,6 +1118,7 @@ def test_worktree_maintenance_run_without_approval_never_applies(
         server_module, "_apply_worktree_by_id", lambda *args: applied.append(args)
     )
 
+    _make_full_maintenance_due(monkeypatch)
     result = server_module._run_worktree_maintenance()
 
     assert result["reason"] == "maintenance_approval_required"
@@ -799,6 +1156,7 @@ def test_worktree_maintenance_run_with_incomplete_caller_coverage_never_applies(
         server_module, "_apply_worktree_by_id", lambda *args: applied.append(args)
     )
 
+    _make_full_maintenance_due(monkeypatch)
     result = server_module._run_worktree_maintenance()
 
     assert result["reason"] == "caller_coverage_unavailable"
@@ -1484,8 +1842,10 @@ def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_day
     backup_source = producer_path.with_name(f"{producer_path.name}.saved")
     original_tar_create = maintenance_module._run_tar_create
 
-    def tar_then_swap_source(root_fd, output, *, exclude_git, lock_fd=None):
-        original_tar_create(root_fd, output, exclude_git=exclude_git, lock_fd=lock_fd)
+    def tar_then_swap_source(root_fd, output, *, exclude_git, lock_fd=None, compress=False):
+        original_tar_create(
+            root_fd, output, exclude_git=exclude_git, lock_fd=lock_fd, compress=compress
+        )
         producer_path.rename(backup_source)
         shutil.copytree(backup_source, producer_path, copy_function=shutil.copy2)
         shutil.copystat(backup_source, producer_path)
@@ -1544,19 +1904,139 @@ def test_g5_temporary_producer_requires_verified_end_and_expires_after_seven_day
     )
 
 
-def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("protected", [False, True], ids=["fresh", "adopted-legacy"])
+def test_g5_resume_revalidates_the_original_producer_and_native_association(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_owner, protected: bool,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    before = _file_snapshot(producer)
+    owner = archive_owner(protected=protected)
+    lifecycle = owner.store
+    lifecycle._record_created_worktree(owner.binding, owner.attestation)
+    lease = lifecycle.begin_use(
+        owner.binding, principal_id="principal.fixture", session_id="session.fixture",
+        assignment_id="assignment.fixture", now=10,
+    )
+    registry = owner.runtime.repositories
+    project = registry.get("repo-one")
+
+    def disk_access():
+        return registry.storage_access(
+            project.repo_id, common_git_identity=project.common_git_identity.key,
+            expected_generation=registry.storage_generation,
+        )
+
+    with lifecycle.hold_owner_inputs(), disk_access() as access:
+        producer_path = lifecycle.create_temporary_producer(
+            lease, registry, access=access, project_id=project.repo_id, run_id="run-fixture", now=10,
+        )
+
+    unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
+    group = f"/the-hive.slice/{unit}"
+    cgroup_root = tmp_path / "cgroups"
+    cgroup = cgroup_root / group.lstrip("/")
+    cgroup.mkdir(parents=True)
+    (cgroup / "cgroup.events").write_text("populated 1\nfrozen 0\n", encoding="ascii")
+    (cgroup / "cgroup.procs").write_text(f"{os.getpid()}\n", encoding="ascii")
+    invocation = secrets.token_hex(16)
+    monkeypatch.setattr(runtime_process, "_CGROUP_ROOT", cgroup_root)
+    monkeypatch.setattr(
+        runtime_process, "_systemctl",
+        lambda *_args, **_kwargs: f"ControlGroup={group}\nInvocationID={invocation}\nLoadState=loaded\n".encode(),
+    )
+    scope = PreparedAgentScope(
+        unit_name=unit, socket_name="g5-fixture", session_name="session-fixture",
+        control_group=group, gate_pid=os.getpid(), challenge=secrets.token_hex(32),
+    )
+    evidence = G5ScopeBindingEvidence.capture(lease, scope, now=11)
+    lease = lifecycle.bind_g5_runtime(lease, evidence, now=11)
+    association = lifecycle.associate_native_tracked_use(lease, reference_id="native-fixture", now=11)
+
+    def revalidate(token):
+        with lifecycle.hold_owner_inputs(), disk_access() as access:
+            lifecycle.revalidate_temporary_producer(
+                lease, registry, access=access, project_id=project.repo_id, run_id="run-fixture",
+                producer_path=producer_path, native_association=token,
+            )
+
+    with pytest.raises(WorktreeLifecycleError, match="native_association_stale"):
+        revalidate(association)
+    lifecycle.bind_native_admission(
+        lease, reference_id=association.reference_id, admission_id="admission-fixture",
+        admission_revision=1, agent_lease_id="agent-lease-fixture", execution_binding_id="binding-fixture",
+        expected_revision=association.revision, now=11,
+    )
+    revalidate(association)
+    with pytest.raises(WorktreeLifecycleError, match="native_association_stale"):
+        revalidate(replace(association, generation="wrong-generation"))
+    renamed = producer_path.with_name("original-name")
+    producer_path.rename(renamed)
+    producer_path.mkdir(mode=0o700)
+    with pytest.raises(WorktreeLifecycleError, match="temporary_producer_identity_invalid"):
+        revalidate(association)
+    producer_path.rmdir()
+    renamed.rename(producer_path)
+    lifecycle.reserve_native_reference(reference_id="unrelated-native-use", now=12)
+    with pytest.raises(WorktreeLifecycleError, match="temporary_producer_reference_conflict"):
+        revalidate(association)
+    assert lifecycle.snapshot().active_uses == (lease,)
+
+
+@pytest.fixture
+def registered_archive_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_owner):
+    owner = archive_owner()
+    lifecycle = owner.store
+    lifecycle._record_created_worktree(owner.binding, owner.attestation)
+    registry = owner.runtime.repositories
+    project = registry.get("repo-one")
+
+    def create_producer(lease: UseLease, started_at: int) -> Path:
+        with lifecycle.hold_owner_inputs(), registry.storage_access(
+            project.repo_id, common_git_identity=project.common_git_identity.key,
+            expected_generation=registry.storage_generation,
+        ) as access:
+            return lifecycle.create_temporary_producer(
+                lease, registry, access=access, project_id=project.repo_id,
+                run_id="archive-fixture", now=started_at,
+            )
+
+    producer = _create_ended_temp_producer(
+        lifecycle, owner.binding, now=int(time.time()), create_producer=create_producer,
+    )
+    (producer / "payload.txt").write_text("attested producer output\n", encoding="utf-8")
+    # Separate files keep their own extents while compressing together in the tar.
+    block = os.urandom(16 * 1024)
+    for index in range(16):
+        (producer / f"output-{index:02}.bin").write_bytes(block)
+    source = owner.binding.canonical_source_path
+    policy = ProjectPolicy(
+        source, (source.parent,), project.project_container / ".hive" / "archives",
+    )
+    candidate = next(
+        item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+        if item.temporary and item.source == producer
+    )
     monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
     monkeypatch.setattr(
         server_module,
         "_read_native_agent_registry_read_only",
         lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
     )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
+    locks = tmp_path / "locks"
+    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path)
+    monkeypatch.setattr(server_module, "LOCK_DIR", locks)
+    monkeypatch.setattr(server_module, "NATIVE_AGENT_REGISTRY_LOCK_FILE", locks / "native-agents.lock")
+    with patch.object(HiveStateStore, "canonical_host", side_effect=FileNotFoundError):
+        pins = HookSessionPinStoreV1.create_at(tmp_path / "hook-pins")
+    monkeypatch.setattr(server_module, "hold_retained_pin_bindings", pins.hold_bindings)
+    monkeypatch.setattr(maintenance_module, "_REFERENCE_OBSERVER_SOCKET", tmp_path / "observer.sock")
     _control_reference_inventory(monkeypatch)
+    return producer, candidate, policy, lifecycle
+
+
+def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
+    tmp_path: Path, registered_archive_producer,
+) -> None:
+    producer, candidate, policy, lifecycle = registered_archive_producer
+    before = _file_snapshot(producer)
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -1576,6 +2056,206 @@ def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
     assert lifecycle.temporary_producers(candidate.binding) == ()
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_inactive"):
         lifecycle.assert_claim(claim)
+
+
+def test_net_reclaim_rejects_shared_extents(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    payload = source / "payload"
+    original = os.urandom(256 * 1024)
+    payload.write_bytes(original)
+    retained = tmp_path / "retained"
+    clone = subprocess.run(
+        ["cp", "--reflink=always", "--", payload, retained], capture_output=True
+    )
+    if clone.returncode:
+        pytest.skip("filesystem does not support reflinks")
+    source_fd, _, _ = maintenance_module._open_tree(source)
+    stage_fd, _, _ = maintenance_module._open_tree(stage)
+    try:
+        with pytest.raises(maintenance_module.MaintenanceNetSavingsUnproven):
+            maintenance_module._require_net_reclaim(stage_fd, source_fd)
+    finally:
+        os.close(stage_fd)
+        os.close(source_fd)
+    assert payload.read_bytes() == retained.read_bytes() == original
+    assert not list(stage.iterdir())
+
+
+def test_net_reclaim_rejects_stacked_filesystem(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    monkeypatch.setattr(
+        maintenance_module,
+        "_mount_identity",
+        lambda _: SimpleNamespace(filesystem="overlay"),
+    )
+    source_fd, _, _ = maintenance_module._open_tree(source)
+    stage_fd, _, _ = maintenance_module._open_tree(stage)
+    try:
+        with pytest.raises(maintenance_module.MaintenanceNetSavingsUnproven):
+            maintenance_module._require_net_reclaim(stage_fd, source_fd)
+    finally:
+        os.close(stage_fd)
+        os.close(source_fd)
+
+
+def test_net_reclaim_charges_the_entire_staged_archive(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    (stage / "worktree.tar").write_bytes(os.urandom(32 * 1024))
+    (stage / "git-common.tar").write_bytes(os.urandom(32 * 1024))
+    monkeypatch.setattr(
+        maintenance_module,
+        "_mount_identity",
+        lambda fd: SimpleNamespace(
+            filesystem="ext4", mount_id=maintenance_module._mount_id(fd)
+        ),
+    )
+    monkeypatch.setattr(
+        maintenance_module, "_exclusive_tree_bytes", lambda *_: 48 * 1024
+    )
+    source_fd, _, _ = maintenance_module._open_tree(source)
+    stage_fd, _, _ = maintenance_module._open_tree(stage)
+    try:
+        with pytest.raises(maintenance_module.MaintenanceNetSavingsUnproven):
+            maintenance_module._require_net_reclaim(stage_fd, source_fd)
+    finally:
+        os.close(stage_fd)
+        os.close(source_fd)
+
+
+def test_positive_net_reclaim_supports_compressed_archive_restore(tmp_path: Path) -> None:
+    source = tmp_path / "source"
+    source.mkdir()
+    stage = tmp_path / "stage"
+    stage.mkdir()
+    restored = tmp_path / "restored"
+    restored.mkdir()
+    payload = source / "payload"
+    payload.touch()
+    if shutil.which("chattr") is not None:
+        subprocess.run(["chattr", "+m", payload], capture_output=True)
+    data = b"local archived fixture\n" * 65536
+    payload.write_bytes(data)
+    with payload.open("rb") as stream:
+        fd = stream.fileno()
+        exclusive = maintenance_module._exclusive_file_bytes(fd, os.fstat(fd))
+    if exclusive < len(data) // 2:
+        pytest.skip("filesystem does not expose plain exclusive extents for the fixture")
+    archive_path = stage / "temporary.tar"
+    source_fd, _, _ = maintenance_module._open_tree(source)
+    stage_fd, _, _ = maintenance_module._open_tree(stage)
+    restored_fd, _, _ = maintenance_module._open_tree(restored)
+    try:
+        maintenance_module._run_tar_create(
+            source_fd, archive_path, exclude_git=False, compress=True
+        )
+        maintenance_module._require_net_reclaim(stage_fd, source_fd)
+        entries = maintenance_module._tree_manifest(source)
+        receipt = ArchiveReceipt(stage, "", len(entries))
+        with maintenance_module._snapshot_archive_tar(
+            receipt,
+            archive_path.name,
+            hashlib.sha256(archive_path.read_bytes()).hexdigest(),
+            entries,
+        ) as snapshot:
+            maintenance_module._run_tar_extract(
+                archive_path, restored_fd, archive_fd=snapshot.fileno()
+            )
+    finally:
+        os.close(restored_fd)
+        os.close(stage_fd)
+        os.close(source_fd)
+    with archive_path.open("rb") as stream:
+        assert stream.read(2) == b"\x1f\x8b"
+    assert (restored / payload.name).read_bytes() == data
+
+
+def test_apply_finishes_claim_without_recording_an_archive_if_net_is_unproven(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    class TestClaimOwner:
+        def __init__(self):
+            self.calls = []
+
+        def assert_claim(self, claim):
+            self.calls.append(("assert", claim))
+
+        def advance_maintenance_phase(self, claim, *, phase):
+            self.calls.append((phase, claim))
+
+        def finish_maintenance(self, claim, *, outcome):
+            self.calls.append((outcome, claim))
+
+    candidate = MaintenanceCandidate(tmp_path, (), True, temporary=True)
+    policy = ProjectPolicy(tmp_path, (tmp_path,), tmp_path / "archive")
+    claim = SimpleNamespace(candidate=candidate.binding)
+    lifecycle = TestClaimOwner()
+
+    def archive(candidate, *, policy, lifecycle, claim, require_net_reclaim):
+        assert require_net_reclaim
+        raise maintenance_module.MaintenanceNetSavingsUnproven(
+            "maintenance_net_savings_unproven"
+        )
+
+    monkeypatch.setattr(maintenance_module, "archive_temporary_candidate", archive)
+    with pytest.raises(maintenance_module.MaintenanceNetSavingsUnproven):
+        apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=0)
+    assert lifecycle.calls == [
+        ("assert", claim),
+        ("archiving", claim),
+        ("source_retained_no_proven_net_savings", claim),
+    ]
+
+
+def test_scheduled_maintenance_continues_after_a_retained_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    coverage = {"complete": True}
+    preview = {
+        "contract_digest": "contract",
+        "caller_coverage": coverage,
+        "candidates": [
+            {"repository_id": "source", "source": name, "eligible": True}
+            for name in ("/kept", "/reclaimed")
+        ],
+    }
+    monkeypatch.setattr(
+        server_module,
+        "_read_worktree_maintenance_approval",
+        lambda: {"contract_digest": "contract"},
+    )
+    monkeypatch.setattr(server_module, "_maintenance_caller_coverage", lambda: coverage)
+
+    def apply(repo_id, source, *, _run_preview):
+        assert repo_id == "source"
+        if source == Path("/kept"):
+            raise maintenance_module.MaintenanceNetSavingsUnproven(
+                "maintenance_net_savings_unproven"
+            )
+        return ArchiveReceipt(Path("/archive"), "digest", 2)
+
+    monkeypatch.setattr(server_module, "_apply_worktree_by_id", apply)
+    result = server_module._maintenance_run_preview(preview, {})
+    assert result == {
+        "operation": "run",
+        "started": True,
+        "processed": [
+            {"source": "/reclaimed", "archive": "/archive", "manifest_sha256": "digest"}
+        ],
+        "retained": [{"source": "/kept", "reason": "maintenance_net_savings_unproven"}],
+    }
 
 
 def test_archive_lock_fd_is_included_in_writer_child_inheritance(
@@ -2164,17 +2844,9 @@ def test_temp_cli_unreadable_reference_inventory_is_no_mutation_before_claim(
 
 
 def test_temp_apply_rejects_identity_swap_after_archive_without_deleting_either_tree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    registered_archive_producer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -2756,6 +3428,103 @@ def test_preview_is_read_only_and_protects_missing_lifecycle_age(
     assert "lifecycle_or_source_unavailable" in preview[0].reasons
 
 
+def test_preview_source_origin_snapshot_defers_possible_moves_and_new_registrations(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    previous = tmp_path / "previous"
+    move_target = tmp_path / "moved"
+    alias = tmp_path / "alias"
+    new_source = tmp_path / "new"
+    previous.mkdir()
+    new_source.mkdir()
+    old_info = previous.stat()
+    binding = WorktreeBinding(
+        repository_id="repo:1:1",
+        canonical_source_path=previous,
+        git_common_directory=tmp_path / "common",
+        device=old_info.st_dev,
+        inode=old_info.st_ino,
+        mount_id=1,
+    )
+    document = lifecycle_module._empty_document()
+    worktrees = document["worktrees"]
+    worktrees[lifecycle_module._binding_key(binding)] = lifecycle_module._empty_tree(binding)
+    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path, read_only=True))
+    monkeypatch.setattr(lifecycle, "_owner_entry", lambda *, read_only: nullcontext())
+    monkeypatch.setattr(lifecycle, "_read_locked", lambda: document)
+    monkeypatch.setattr(lifecycle, "temporary_producers", lambda binding: ())
+    source_origins = lifecycle.source_origin_snapshot()
+
+    previous.rename(move_target)
+    alias.symlink_to(move_target, target_is_directory=True)
+    previous.mkdir()
+    (previous / ".git").mkdir()
+    replacement = replace(binding, inode=previous.stat().st_ino)
+    worktrees[lifecycle_module._binding_key(replacement)] = lifecycle_module._empty_tree(
+        replacement
+    )
+    new_info = new_source.stat()
+    new_common = new_source / ".git"
+    new_common.mkdir()
+    new_common_info = new_common.stat()
+    new_binding = replace(
+        binding,
+        canonical_source_path=new_source,
+        git_common_directory=new_common,
+        device=new_info.st_dev,
+        inode=new_info.st_ino,
+        mount_id=lifecycle_module._mount_id(new_source),
+    )
+    worktrees[lifecycle_module._binding_key(new_binding)] = lifecycle_module._empty_tree(
+        new_binding,
+        {
+            "attestation_id": "test-attestation",
+            "agent_id": "test-agent",
+            "repository_device": 1,
+            "repository_inode": 1,
+            "worktree_device": new_info.st_dev,
+            "worktree_inode": new_info.st_ino,
+            "common_git_device": new_common_info.st_dev,
+            "common_git_inode": new_common_info.st_ino,
+            "creation_generation": "test-generation",
+            "created_at_utc": "fixture",
+        },
+    )
+    fresh_lookups = []
+    lookup = lifecycle.binding_for_source
+
+    def fresh_binding(path):
+        fresh_lookups.append(path)
+        return lookup(path)
+
+    monkeypatch.setattr(lifecycle, "binding_for_source", fresh_binding)
+    policies = tuple(
+        ProjectPolicy(source, (tmp_path,), tmp_path / "archive")
+        for source in (move_target, previous, alias, new_source)
+    )
+    candidates = scan_candidates(
+        policies, lifecycle, now=100, source_origins=source_origins,
+    )
+    assert fresh_lookups == [move_target, previous]
+    assert [candidate.reasons for candidate in candidates] == [
+        ("worktree_origin_unattested",),
+        ("lifecycle_or_source_unavailable",),
+        ("lifecycle_or_source_unavailable",),
+        ("worktree_origin_unattested",),
+    ]
+    assert all(
+        not candidate.eligible and candidate.binding is None for candidate in candidates
+    )
+
+    (fresh,) = scan_candidates(policies[-1:], lifecycle, now=100)
+    (next_preview,) = scan_candidates(
+        policies[-1:], lifecycle, now=100, source_origins=lifecycle.source_origin_snapshot(),
+    )
+    assert fresh_lookups == [move_target, previous, new_source, new_source]
+    assert fresh.binding == next_preview.binding == new_binding
+
+
+@pytest.mark.parametrize("with_snapshot", (False, True))
 @pytest.mark.parametrize(
     ("age", "allocated", "expected_reason"),
     (
@@ -2770,6 +3539,7 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
     age: int,
     allocated: int,
     expected_reason: str,
+    with_snapshot: bool,
 ) -> None:
     import the_hive.maintenance as maintenance
 
@@ -2791,10 +3561,15 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
     )
     monkeypatch.setattr(maintenance, "_tree_manifest", lambda path, **kwargs: [])
     monkeypatch.setattr(maintenance, "_allocated_bytes", lambda path: allocated)
+    source_origins = (
+        WorktreeSourceOriginSnapshot(frozenset({source}), frozenset())
+        if with_snapshot else None
+    )
     preview = scan_candidates(
         (ProjectPolicy(source, (tmp_path,), tmp_path / "archive"),),
         lifecycle,
         now=100 + age,
+        source_origins=source_origins,
     )[0]
 
     assert preview.eligible is (expected_reason != "below_inactivity_threshold")
@@ -3242,16 +4017,18 @@ def test_apply_holds_when_proc_reference_inventory_is_incomplete(
 
 
 def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_removed(
-    tmp_path: Path,
+    tmp_path: Path, archive_owner,
 ) -> None:
     project = tmp_path / "project"
     project.mkdir()
     archive_root = project / ".hive-archive"
     with _other_filesystem_tempdir(project, prefix="hive-maintenance-source-") as raw:
         source_parent = Path(raw)
-        origin = project / "origin"
+        origin = project / "repo"
         origin.mkdir()
-        _git(origin, "init", "-q")
+        _git(origin, "init", "-qb", "main")
+        remote = "https://github.com/example/cross-fs-fixture.git"
+        _git(origin, "remote", "add", "origin", remote)
         _git(origin, "config", "user.email", "test@example.invalid")
         _git(origin, "config", "user.name", "Fixture")
         (origin / ".gitignore").write_text("ignored.dat\n")
@@ -3328,7 +4105,11 @@ def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_rem
         assert os.stat(source).st_dev != os.stat(project).st_dev
 
         binding = WorktreeBinding.from_creation_attestation(attestation)
-        lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle-state"))
+        owner = archive_owner(repositories=[{
+            "repo_id": "cross-fs-fixture", "remote_identity": remote, "default_branch": "main",
+            "config_digest": "sha256:" + "a" * 64, "project_container": str(project),
+        }])
+        lifecycle = owner.store
         lifecycle._record_created_worktree(binding, attestation)
         ended_at = int(time.time()) - 31 * 86400
         _finish_fixture_use(lifecycle, binding, now=ended_at)
@@ -3407,6 +4188,7 @@ def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_rem
                 restore_archive(receipt, denied_restore)
         assert not denied_restore.exists()
 
+        owner.close()
         _git(origin, "worktree", "remove", "--force", str(other_worktree))
         shutil.rmtree(origin)
         restored_bundle = project / "restored-bundle"

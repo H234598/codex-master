@@ -5,6 +5,7 @@ import os
 from datetime import datetime, timedelta, timezone
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -576,6 +577,13 @@ def test_native_reservation_rechecks_the_probe_at_the_registry_write_sink(
     monkeypatch.setattr(server, "spawn_admission_lock", flip_probe_after_precheck)
     monkeypatch.setattr(server, "native_agent_registry_lock", contextlib.nullcontext)
     monkeypatch.setattr(server, "probe_capacity_lock", contextlib.nullcontext)
+    monkeypatch.setattr(server, "_native_reasoning_evidence_available", lambda: True)
+    monkeypatch.setattr(server, "_hold_server_lifecycle_inputs", contextlib.nullcontext)
+
+    def unexpected_lifecycle_reservation(**_kwargs: object) -> None:
+        pytest.fail("red probe must precede the native lifecycle reservation")
+
+    monkeypatch.setattr(server, "_native_worktree_lifecycle_denial", unexpected_lifecycle_reservation)
     monkeypatch.setattr(server, "spawn_admission_decision", lambda: {"allowed": True})
     monkeypatch.setattr(
         server,
@@ -1408,7 +1416,7 @@ def test_red_probe_blocks_assignment_model_switch_before_stop(
     with pytest.raises(server.AgentError, match="hive_spawn_probe_blocked"):
         server.ensure_assignment_session_model(
             "a1",
-            model="new-model",
+            model=server.DEFAULT_AGENT_MODEL,
             reasoning_effort="low",
             lease={"state": "unclaimed", "held_by_this_server": False},
         )
@@ -1746,6 +1754,11 @@ def test_red_probe_allows_recovery_then_worktree_management(
     monkeypatch.setattr(server, "hive_capacity_probe_guard", capacity_gate_used)
     monkeypatch.setattr(
         server,
+        "_maintenance_project_owner",
+        lambda *_args, **_kwargs: contextlib.nullcontext((None, None, None)),
+    )
+    monkeypatch.setattr(
+        server,
         "fleet_recovery_status",
         lambda: {"state": "ready", "blocking": False},
     )
@@ -2006,6 +2019,190 @@ def test_server_runtime_factory_can_forward_read_only_assembly() -> None:
         read_only=True,
         now=None,
     )
+
+
+def test_worktree_project_is_selected_from_current_worktree_or_absolute_target(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_ids = ("codex-master", "katmed-esp")
+    bindings = [
+        server.RepositoryBinding(
+            repo_id,
+            f"https://example.invalid/{repo_id}.git",
+            tmp_path / repo_id / "repo",
+            "main",
+            "sha256:" + "a" * 64,
+            project_container=tmp_path / repo_id,
+        )
+        for repo_id in project_ids
+    ]
+    katmed_worktree = tmp_path / "katmed-esp" / ".hive" / "worktrees" / "current"
+    katmed_worktree.mkdir(parents=True)
+    monkeypatch.chdir(katmed_worktree)
+    assert server._worktree_repository_for_path(tuple(bindings), "new") == "katmed-esp"
+    target = tmp_path / "codex-master" / ".hive" / "worktrees" / "new"
+    assert server._worktree_repository_for_path(tuple(bindings), str(target)) == "codex-master"
+    monkeypatch.chdir(tmp_path)
+    with pytest.raises(server.AgentError, match="worktree_repository_required"):
+        server._worktree_repository_for_path(tuple(bindings), None)
+
+
+def test_worktree_creation_tool_passes_the_explicit_registered_project() -> None:
+    with patch.object(
+        server, "worktree_create_for_agent", return_value={"status": "created"},
+    ) as create:
+        result = server.call_validated_tool(
+            "worktree_create_for_agent",
+            {"agent": "a1", "path": "new", "repository_id": "katmed-esp"},
+        )
+    assert result == {"status": "created"}
+    create.assert_called_once_with("a1", "new", None, repository_id="katmed-esp")
+
+
+def test_worktree_status_uses_the_explicit_project_for_a_relative_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project = tmp_path / "katmed-esp"
+    repo = project / "repo"
+    worktree = project / ".hive" / "worktrees" / "registered"
+    repo.mkdir(parents=True)
+    worktree.mkdir(parents=True)
+    binding = server.RepositoryBinding(
+        "katmed-esp", "https://example.invalid/katmed.git", repo, "main",
+        "sha256:" + "a" * 64, project_container=project,
+    )
+    validation = SimpleNamespace(allowed=True)
+    registry = SimpleNamespace(validate=lambda repo_id: validation)
+    monkeypatch.setattr(
+        server, "_maintenance_repository_registry", lambda: (registry, (binding,)),
+    )
+    visited = []
+
+    def capture(_command, *, cwd):
+        visited.append(Path(cwd).resolve(strict=True))
+        return ""
+
+    monkeypatch.setattr(server, "git_excerpt", capture)
+    result = server.call_validated_tool("worktree_status", {
+        "path": ".hive/worktrees/registered", "repository_id": binding.repo_id,
+    })
+    assert result["path_state"] == "set"
+    assert visited == [worktree, repo]
+
+
+def test_new_managed_start_stops_before_mutation_without_a_bound_admission(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from the_hive import admission_runtime
+
+    inventory = SimpleNamespace(agents={
+        "a1": SimpleNamespace(home=tmp_path, runner=server.RunnerKind.CODEX_CLI),
+    })
+    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
+    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
+    monkeypatch.setattr(server, "_ollama_descriptor", lambda _agent: None)
+    monkeypatch.setattr(server, "ensure_state", lambda: None)
+    monkeypatch.setattr(server, "agent_config", lambda _agent: {
+        "home": tmp_path, "runner": tmp_path / "runner", "session": "fixture",
+    })
+    monkeypatch.setattr(server, "current_agent_inventory", lambda: inventory)
+    monkeypatch.setattr(server, "_managed_codex_runner_candidate", lambda _path: True)
+    monkeypatch.setattr(server, "_managed_codex_home", lambda home: home)
+    monkeypatch.setattr(server, "_require_managed_codex_daemon_free", lambda _home: None)
+    monkeypatch.setattr(server, "_managed_codex_wrapper_snapshot", lambda _runner: object())
+    monkeypatch.setattr(server, "_managed_codex_configured_binary", lambda *_args: None)
+    monkeypatch.setattr(server, "tmux_alive", lambda _session: False)
+    monkeypatch.setattr(
+        server, "_service_tier_for_agent",
+        lambda _agent: pytest.fail("start preparation requires bound admission"),
+    )
+    with pytest.raises(server.AgentError, match="native_original_execution_unavailable"):
+        server._start_agent_unlocked("a1")
+
+    mismatched = SimpleNamespace(
+        resource=SimpleNamespace(agent_id="a2", model_id=server.DEFAULT_AGENT_MODEL),
+    )
+    monkeypatch.setattr(
+        admission_runtime, "current_native_execution", lambda: (object(), mismatched),
+    )
+    with pytest.raises(server.AgentError, match="native_start_admission_mismatch"):
+        server._start_agent_unlocked("a1")
+
+    matched = SimpleNamespace(
+        repo_id="fixture",
+        resource=SimpleNamespace(agent_id="a1", model_id=server.DEFAULT_AGENT_MODEL),
+    )
+    monkeypatch.setattr(
+        admission_runtime, "current_native_execution", lambda: (object(), matched),
+    )
+    with pytest.raises(server.AgentError, match="native_start_project_owner_unavailable"):
+        server._start_agent_unlocked("a1", cwd=str(tmp_path))
+
+    resources = server.ResourceGateRuntime(
+        state=None, expected_boot_id="fixture", now_utc=lambda: None,
+        monotonic_ns=lambda: 0, cgroup_profile=None, cgroup_adapter=None,
+    )
+    monkeypatch.setattr(server.ResourceGateRuntime, "native_start_binding", lambda *_args: object())
+    token = server._RESOURCE_GATE_RUNTIME.set(resources)
+    try:
+        matched.lease_context = server.LeaseBinding("available")
+        held = {"state": "held", "held_by_this_server": True, "lease_id": "owned-id"}
+        with pytest.raises(server.AgentError, match="native_start_admission_lease_mismatch"):
+            server._start_agent_unlocked("a1", cwd=str(tmp_path), lease=held)
+        matched.lease_context = server.LeaseBinding("claimed", "other-id")
+        with pytest.raises(server.AgentError, match="native_start_admission_lease_mismatch"):
+            server._start_agent_unlocked("a1", cwd=str(tmp_path), lease=held)
+        matched.lease_context = server.LeaseBinding("claimed", "owned-id")
+        monkeypatch.setattr(server, "agent_lease_status", lambda *_args: {**held, "lease_id": "renewed-id"})
+        with pytest.raises(server.AgentError, match="agent_lease_binding_unverified"):
+            server._start_agent_unlocked("a1", cwd=str(tmp_path), lease=held)
+    finally:
+        server._RESOURCE_GATE_RUNTIME.reset(token)
+
+
+@pytest.mark.parametrize("remote_form", ("same", "ssh", "foreign"))
+def test_server_resource_runtime_resolves_configured_roots_from_registry(
+    tmp_path: Path, remote_form: str
+) -> None:
+    source = Path(__file__).resolve().parents[1]
+    classes = load_agent_class_catalog(source / "codex-agent-classes.json")
+    config = load_hive_config(source / "codex-hive.json", classes)
+    roots = {}
+    bindings = []
+    for repository in config.repositories:
+        name = repository["repo_id"]
+        root = tmp_path / name / "repo"
+        roots[name] = root
+        remotes = {
+            "same": repository["remote_identity"],
+            "ssh": repository["remote_identity"].replace("https://github.com/", "git@github.com:"),
+            "foreign": "https://example.invalid/foreign.git",
+        }
+        bindings.append(server.RepositoryBinding(
+            name,
+            remotes[remote_form],
+            root,
+            repository["default_branch"],
+            repository["config_digest"],
+        ))
+    bindings.append(server.RepositoryBinding(
+        "extra-maintenance-only", "https://example.invalid/maintenance.git",
+        tmp_path / "extra-maintenance-only" / "repo", "main", "sha256:" + "a" * 64,
+    ))
+    registry = server.RepositoryRegistry(bindings)
+    with (
+        patch.object(server, "repo_root", return_value=source),
+        patch.object(server, "_maintenance_repository_registry", return_value=(registry, bindings)),
+        patch.object(server, "build_hive_runtime", return_value=object()) as builder,
+    ):
+        if remote_form == "foreign":
+            with pytest.raises(server.AgentError, match="runtime_repository_binding_mismatch"):
+                server.build_current_hive_runtime(repository_roots=None, read_only=True)
+            builder.assert_not_called()
+        else:
+            server.build_current_hive_runtime(repository_roots=None, read_only=True)
+            assert builder.call_args.kwargs["repository_roots"] == roots
+            assert builder.call_args.kwargs["materialize_principals"] is False
 
 
 def test_server_denies_test_mutations_without_queen_or_teamlead_principal() -> None:

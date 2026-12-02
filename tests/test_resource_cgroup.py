@@ -3,6 +3,7 @@ from __future__ import annotations
 import inspect
 import os
 import runpy
+import select
 import shutil
 import socket
 import stat
@@ -281,6 +282,7 @@ def test_resource_cgroup_is_the_only_sys_cpu_topology_cpuset_and_cgroup_parser_o
         "release_scope",
         "verify_tmux_membership_and_inheritance",
         "cleanup_new_scope",
+        "retire_native_original",
     ),
 )
 def test_systemd_user_cgroup_adapter_disallows_instance_method_shadowing(
@@ -295,6 +297,134 @@ def test_systemd_user_cgroup_adapter_disallows_instance_method_shadowing(
         setattr(adapter, method_name, lambda *args, **kwargs: None)
     assert getattr(resource_cgroup.SystemdUserCgroupAdapter, method_name) is descriptor
     assert getattr(adapter, method_name).__func__ is descriptor
+
+
+@pytest.mark.parametrize("naturally_collected", [False, True])
+def test_native_original_retirement_stops_and_reads_back_the_owned_scope(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, naturally_collected: bool
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    unit = "the-hive-native-test.scope"
+    parent = "user.slice/the-hive.slice"
+    control_group = f"{parent}/{unit}"
+    cgroup = tmp_path / control_group
+    cgroup.mkdir(parents=True)
+    scope_fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        scope = PreparedAgentScope(unit, "g5-native-test", "native-test",
+                                  control_group, 4241, "a" * 64)
+        original = SimpleNamespace(control_group=control_group, scope=scope_fd,
+                                   family_ended=Mock(return_value=True),
+                                   _mark_systemd_retired=Mock())
+        control = Mock()
+        owned = resource_cgroup._OwnedScope(
+            scope=scope, gate=Mock(), control=control, slice_control_group=parent,
+            native_original=original,
+        )
+        adapter = object.__new__(resource_cgroup.SystemdUserCgroupAdapter)
+        object.__setattr__(adapter, "_owned", {unit: owned})
+        object.__setattr__(adapter, "_cgroup_root", SimpleNamespace(path=tmp_path))
+        object.__setattr__(adapter, "_runner", None)
+        object.__setattr__(adapter, "_target_slice_control_group_path", None)
+        events: list[str] = []
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_show_scope",
+                            lambda *_args, **_kwargs: events.append("identity") or control_group)
+        def stop(_self, name, *, require_ack=False):
+            assert require_ack
+            events.append(f"stop:{name}")
+            cgroup.rmdir()
+
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_stop_new_unit", stop)
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_verify_stopped_unit",
+                            lambda *_args, **_kwargs: events.append("readback"))
+        if naturally_collected:
+            cgroup.rmdir()
+
+        adapter.retire_native_original(original)
+
+        assert events == (["readback"] if naturally_collected
+                          else ["identity", f"stop:{unit}", "readback"])
+        original._mark_systemd_retired.assert_called_once_with()
+        assert original.family_ended.call_count == (1 if naturally_collected else 2)
+        assert adapter._owned == {}
+        control.close.assert_called_once_with()
+    finally:
+        os.close(scope_fd)
+
+
+def test_native_original_retirement_keeps_owned_scope_when_stop_ack_is_unclear(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    unit = "the-hive-native-test.scope"
+    parent = "user.slice/the-hive.slice"
+    control_group = f"{parent}/{unit}"
+    cgroup = tmp_path / control_group
+    cgroup.mkdir(parents=True)
+    scope_fd = os.open(cgroup, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        scope = PreparedAgentScope(unit, "g5-native-test", "native-test",
+                                  control_group, 4241, "a" * 64)
+        original = SimpleNamespace(control_group=control_group, scope=scope_fd,
+                                   family_ended=Mock(return_value=True),
+                                   _systemd_retired=False,
+                                   _mark_systemd_retired=Mock())
+        control = Mock()
+        owned = resource_cgroup._OwnedScope(
+            scope=scope, gate=Mock(), control=control, slice_control_group=parent,
+            native_original=original,
+        )
+        adapter = object.__new__(resource_cgroup.SystemdUserCgroupAdapter)
+        object.__setattr__(adapter, "_owned", {unit: owned})
+        object.__setattr__(adapter, "_cgroup_root", SimpleNamespace(path=tmp_path))
+        object.__setattr__(adapter, "_runner", None)
+        object.__setattr__(adapter, "_target_slice_control_group_path", None)
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_show_scope",
+                            lambda *_args, **_kwargs: control_group)
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_stop_new_unit",
+                            lambda *_args, **_kwargs: None)
+        monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_verify_stopped_unit",
+                            lambda *_args, **_kwargs: (_ for _ in ()).throw(
+                                CgroupPreflightError("cgroup_preflight_failed")))
+
+        with pytest.raises(CgroupPreflightError):
+            adapter.retire_native_original(original)
+
+        assert adapter._owned == {unit: owned}
+        control.close.assert_not_called()
+    finally:
+        os.close(scope_fd)
+
+
+def test_native_original_retirement_readback_requires_unit_and_cgroup_removal(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    unit = "the-hive-native-test.scope"
+    parent = "user.slice/the-hive.slice"
+    scope = PreparedAgentScope(unit, "g5-native-test", "native-test",
+                              f"{parent}/{unit}", 4241, "a" * 64)
+    adapter = object.__new__(resource_cgroup.SystemdUserCgroupAdapter)
+    object.__setattr__(adapter, "_cgroup_root", type("Root", (), {"path": tmp_path})())
+    object.__setattr__(adapter, "_owned", {})
+    object.__setattr__(adapter, "_runner", None)
+    object.__setattr__(adapter, "_target_slice_control_group_path", None)
+    retired = (
+        b"LoadState=not-found\nActiveState=inactive\nSubState=dead\n"
+        b"ControlGroup=\nDelegateControllers=\n"
+    )
+    monkeypatch.setattr(resource_cgroup.SystemdUserCgroupAdapter, "_run",
+                        lambda *_args, **_kwargs: resource_cgroup.CommandResultV1(
+                            0, retired, b""))
+
+    adapter._verify_stopped_unit(scope, expected_slice_control_group=parent)
+
+    (tmp_path / scope.control_group).mkdir(parents=True)
+    with pytest.raises(CgroupPreflightError):
+        adapter._verify_stopped_unit(scope, expected_slice_control_group=parent)
 
 
 def test_systemd_user_cgroup_adapter_binds_runner_and_root_once(
@@ -990,11 +1120,11 @@ class _GateControlSocket:
     def sendall(self, payload: bytes) -> None:
         self.sent.extend(payload)
 
-    def recv(self, max_bytes: int) -> bytes:
-        if not self.release:
-            return b""
+    def recv(self, max_bytes: int, flags: int = 0) -> bytes:
+        assert flags in (0, socket.MSG_PEEK)
         chunk = bytes(self.release[:max_bytes])
-        del self.release[:max_bytes]
+        if flags == 0:
+            del self.release[:max_bytes]
         return chunk
 
     def close(self) -> None:
@@ -2133,6 +2263,67 @@ def test_systemd_user_scope_without_main_pid_uses_authenticated_gate_peer_pid(
     )
 
 
+def test_systemd_scope_keeps_the_same_pane_process_across_exec(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    runner = _FakeSystemdRunner()
+    adapter = _systemd_adapter(monkeypatch, tmp_path, runner)
+    python = Path(sys.executable).resolve()
+    descriptor = os.open(python, os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        executable = os.fstat(descriptor)
+        scope = adapter.start_held_scope(
+            profile=_profile(),
+            socket_name="scope_socket-1",
+            session_name="scope-session.1",
+            runner_target=resource_cgroup.RunnerExecutionTargetV1(
+                os.getpid(), descriptor, executable.st_dev, executable.st_ino,
+            ),
+        )
+    finally:
+        os.close(descriptor)
+
+    with subprocess.Popen(
+        ["/bin/sh", "-c", 'read -r command; exec "$1" -c "$2"', "fixture",
+         str(python), "import time; print('ready', flush=True); time.sleep(30)"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+    ) as process:
+        try:
+            pane = {"pid": process.pid}
+            monkeypatch.setattr(
+                type(adapter), "_tmux_scope_pid",
+                lambda _adapter, _scope, fmt: 4242 if fmt == "#{pid}" else pane["pid"],
+            )
+            monkeypatch.setattr(
+                type(adapter), "_read_tmux_children",
+                lambda _adapter, _pid: (process.pid,),
+            )
+            procs = tmp_path / "cgroup" / scope.control_group.lstrip("/") / "cgroup.procs"
+            procs.write_text(f"{scope.gate_pid}\n4242\n{process.pid}\n", encoding="ascii")
+            adapter.release_scope(scope)
+            with pytest.raises(CgroupPreflightError):
+                adapter.verified_runner_pid(scope)
+            process.stdin.write(b"go\n")
+            process.stdin.flush()
+            assert select.select([process.stdout], [], [], 5)[0] == [process.stdout]
+            assert process.stdout.readline() == b"ready\n"
+            assert adapter.confirm_scope(scope) == 4242
+            assert adapter.verified_runner_pid(scope) == process.pid
+            pane["pid"] = process.pid + 1
+            with pytest.raises(CgroupPreflightError):
+                adapter.verified_runner_pid(scope)
+            pane["pid"] = process.pid
+            process.terminate()
+            process.wait(timeout=5)
+            with pytest.raises(CgroupPreflightError):
+                adapter.verified_runner_pid(scope)
+        finally:
+            if process.poll() is None:
+                process.kill()
+            adapter.cleanup_new_scope(scope)
+
+
 def test_systemd_v259_scope_accepts_cgroup_v2_default_io_weight_format(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
@@ -2528,15 +2719,33 @@ def test_systemd_user_cgroup_integration_contract_requires_double_opt_in() -> No
     if not set(profile.cpuset_cpus).issubset(preflight.parent_effective_cpuset):
         pytest.skip("requires_approved_cpuset")
 
+    # The installed Gate accepts a pinned executable. Use an inert program
+    # so the live test exercises the real launcher and process identity.
+    name = f"g5-it-{os.getpid()}"
+    descriptor = os.open("/usr/bin/sleep", os.O_RDONLY | os.O_CLOEXEC)
     scope: PreparedAgentScope | None = None
     try:
+        binary = os.fstat(descriptor)
+        target = resource_cgroup.RunnerExecutionTargetV1(
+            os.getpid(), descriptor, binary.st_dev, binary.st_ino
+        )
+        def send_exec(ready_scope: PreparedAgentScope) -> None:
+            subprocess.run(
+                [resource_cgroup.TMUX_PATH, "-L", ready_scope.socket_name,
+                 "send-keys", "-t", ready_scope.session_name,
+                 'exec "${THE_HIVE_RUNNER_EXEC_PATH:?}" 15', "Enter"],
+                check=True, capture_output=True,
+            )
         scope = start_verified_scope(
             adapter,
             profile=profile,
-            socket_name=f"g4-it-{os.getpid()}",
-            session_name=f"g4-it-{os.getpid()}",
+            socket_name=name,
+            session_name=name,
+            runner_target=target,
+            after_release=send_exec,
         )
-        assert scope.gate_pid > 0
+        assert adapter.verified_runner_pid(scope) > 0
     finally:
+        os.close(descriptor)
         if scope is not None:
             adapter.cleanup_new_scope(scope)

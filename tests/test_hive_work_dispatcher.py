@@ -724,6 +724,173 @@ class RecordingServerBridge:
         )
 
 
+def test_dispatcher_waits_for_original_producer_after_releasing_start_locks(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    import os
+    from the_hive import server
+    from the_hive import admission_runtime
+    from the_hive.headless_write_scope import ScopeBinding as WriteScope
+    from the_hive.producer_handle import ProducerHandle
+    from the_hive.runtime_process import BoundedProcessResult, ProjectProducer
+    from the_hive.worktree_lifecycle import ProcessIdentity, UseLease, WorktreeBinding
+
+    locks = []
+    events = []
+
+    @contextmanager
+    def locked(name):
+        locks.append(name)
+        try:
+            yield
+        finally:
+            assert locks.pop() == name
+
+    monkeypatch.setattr(server, "agent_lifecycle_lock", lambda _agent: locked("agent"))
+    monkeypatch.setattr(server, "hive_capacity_probe_guard", lambda _operation: locked("capacity"))
+    admission = _admission()
+    root, tree, common = tmp_path / "repo", tmp_path / "worktree", tmp_path / "repo/.git"
+    binding = WorktreeBinding("fixture", tree, common, 1, 2, 3)
+    use = UseLease("use", binding, admission.principal_id, "session", admission.assignment_intent_id,
+                   1, 1, ProcessIdentity(101, 42, "boot"), None, None, 0)
+    scope = WriteScope(
+        attestation_id="scope", agent_id=admission.resource.agent_id,
+        assignment_id=admission.assignment_intent_id, repository_root=root,
+        repository_device=1, repository_inode=1, worktree_path=tree, baseline_commit="base",
+        provider_generation=1, declared_write_paths=tuple((path, False) for path in admission.scope.paths),
+        worktree_device=1, worktree_inode=2, common_git_dir=common, common_git_device=1,
+        common_git_inode=3, branch="work", detached=False, requested_base_ref=None,
+        creation_generation="fixture", created_at_utc="fixture", history_reflog_count=1,
+        history_reflog_digest="fixture", history_reflog_anchor="fixture", index_flags=(),
+        git_metadata_digest="fixture",
+    )
+    producer = ProjectProducer()
+    producer.run = SimpleNamespace(
+        producer_id="fixture", project_id=admission.repo_id, principal_id=admission.principal_id,
+        assignment_id=admission.assignment_intent_id,
+    )
+    handle = ProducerHandle(producer, transport="pipes", rows=24, columns=80)
+    producer.process_handle = handle
+    lifecycle, loan, access, scope_owner, layout, journal = (object() for _ in range(6))
+    runtime = SimpleNamespace(repositories=object(), principals=object())
+
+    def require_binding(current_access, current_binding):
+        assert current_access is access and current_binding is binding
+
+    gate = SimpleNamespace(
+        hive_runtime=runtime, _native_launch_access=lambda _repo: (lifecycle, loan, access),
+        _require_native_worktree_repository=require_binding,
+    )
+    monkeypatch.setattr(server, "_g5_direct_child_scope_owner", lambda: (gate, scope_owner))
+    monkeypatch.setattr(server, "_runtime_layout", lambda: layout)
+
+    def prepare(*sources, **arguments):
+        assert sources == (lifecycle, runtime.repositories, access, runtime.principals)
+        assert arguments["use_lease"] is use and arguments["write_scope"] is scope
+        assert arguments["scope_owner"] is scope_owner and arguments["runtime_layout"] is layout
+        assert arguments["write_scope_store"] is journal
+        assert locks == ["agent", "capacity"]
+        return producer
+
+    def start(argv, environment, *, stdin, timeout_seconds, _execution_borrow):
+        assert argv == ("/usr/bin/true",) and environment == {} and stdin == b"fixture"
+        assert timeout_seconds == 10 and _execution_borrow is loan
+        events.append("process-start")
+        handle._release_exec(lambda: setattr(producer, "phase", "running"))
+        return handle
+
+    monkeypatch.setattr(ProjectProducer, "prepare", prepare)
+    monkeypatch.setattr(producer, "start", start)
+
+    def wait():
+        assert not locks
+        events.append("process-end")
+        producer.phase = "ended"
+        return BoundedProcessResult(0, "", "")
+
+    def summarize(result, write_result):
+        assert events == ["process-start", "process-end"] and result.returncode == 0 and write_result is None
+        return {"status": "complete"}
+
+    class Port:
+        def execute(self, record, fresh_lease):
+            assert record is admission and locks == ["agent", "capacity"]
+            options = dict(use_lease=use, write_scope_store=journal, write_scope=scope,
+                           argv=("/usr/bin/true",), environment={}, prompt=b"fixture",
+                           timeout_seconds=10, summarize=summarize)
+            with pytest.raises(server.AgentError, match="start_not_admitted"):
+                server._start_admitted_pool_project_run(record, dict(fresh_lease), **options)
+            assert not events
+            return server._start_admitted_pool_project_run(record, fresh_lease, **options)
+
+    class Bridge(RecordingServerBridge):
+        def execute(self, *, plan, pool_authority_reader, hive_assignment_callback):
+            def lease(_agent):
+                return {"state": "held", "held_by_this_server": True, "lease_id": "lease-one"}
+
+            executor = server.build_server_lease_executor(
+                operations={"hive_assignment_callback": hive_assignment_callback},
+                lease_reader=lease,
+            )
+            token = admission_runtime._EXECUTION.set((object(), admission))
+            try:
+                return executor(admission, "hive_assignment_callback")
+            finally:
+                admission_runtime._EXECUTION.reset(token)
+
+    monkeypatch.setattr(handle, "wait", wait)
+    monkeypatch.setattr(handle, "write_scope_result", lambda: None)
+    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
+    control.initialize_task9(now=NOW)
+    dispatcher = HiveWorkDispatcher(control, execution_port=Port())
+    try:
+        result = dispatcher.dispatch(
+            queen_id="queen-codex-master", workpackage=_workpackage(), intent=_intent(),
+            grant=_grant(), selection=_selection(), dynamic_inventory=_inventory(),
+            planner_input=_planner_input(), execution_bridge=Bridge(admission),
+            pool_authority_reader=lambda: object(), now=NOW,
+        )
+        assert result == {"status": "complete"}
+        assert dispatcher.rehydrate("dispatch-one").state == "bridge_returned"
+    finally:
+        os.close(handle._wake_read)
+        os.close(handle._wake_write)
+
+
+def test_dispatcher_keeps_bound_state_when_producer_end_is_unverified(tmp_path):
+    from the_hive.runtime_process import ProducerHold, ProjectProducer
+
+    hold = ProducerHold("producer_family_end_unverified", ProjectProducer())
+
+    class HeldPort(RecordingPoolExecutionPort):
+        def execute(self, admission, fresh_lease):
+            super().execute(admission, fresh_lease)
+            raise hold
+
+    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
+    control.initialize_task9(now=NOW)
+    port = HeldPort()
+    dispatcher = HiveWorkDispatcher(control, execution_port=port)
+
+    with pytest.raises(ProducerHold) as raised:
+        dispatcher.dispatch(
+            queen_id="queen-codex-master",
+            workpackage=_workpackage(),
+            intent=_intent(),
+            grant=_grant(),
+            selection=_selection(),
+            dynamic_inventory=_inventory(),
+            planner_input=_planner_input(),
+            execution_bridge=RecordingServerBridge(_admission()),
+            pool_authority_reader=lambda: object(),
+            now=NOW,
+        )
+
+    assert raised.value is hold
+    assert len(port.calls) == 1
+    assert dispatcher.rehydrate("dispatch-one").state == "bound"
+
+
 def test_dispatcher_persists_rehydrates_full_unit_binds_once_and_calls_one_bound_port(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

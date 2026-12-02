@@ -1,8 +1,11 @@
+import base64
+from contextlib import nullcontext
 from dataclasses import FrozenInstanceError, replace
 import hashlib
 import json
 from pathlib import Path
 import traceback
+from types import SimpleNamespace
 
 import pytest
 
@@ -14,10 +17,123 @@ from the_hive.hive.config import (
     load_agent_class_catalog_snapshot_bytes,
     load_hive_config,
     load_hive_config_bytes,
+    select_protected_runtime_config,
 )
+from the_hive.hive import config as config_module
+from the_hive.hive.state import HiveStateStore, VaultProtectionError
 
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+@pytest.mark.parametrize("attested_read", (False, True))
+def test_maintenance_declarations_reject_invalid_repository_id(
+    tmp_path: Path,
+    attested_read: bool,
+) -> None:
+    classes = load_agent_class_catalog(ROOT / "codex-agent-classes.json")
+    path = tmp_path / "codex-maintenance.json"
+    payload = json.loads((ROOT / "codex-maintenance.json").read_bytes())
+    payload["repositories"][0]["repo_id"] = "Example"
+    path.write_text(json.dumps(payload))
+    read = Path.read_bytes if attested_read else None
+
+    with pytest.raises(HiveConfigError, match="invalid_maintenance_repository_id"):
+        config_module.load_maintenance_declarations(path, classes, read=read)
+
+
+@pytest.mark.parametrize(
+    "change",
+    (
+        "none", "branch", "remote", "principal", "repository", "mode", "flags", "digest", "seed",
+        "declared_only", "declared_and_accepted", "different_container",
+        "different_registration", "missing_baseline_repository",
+    ),
+)
+def test_runtime_config_uses_only_an_accepted_compatible_checkpoint(
+    monkeypatch: pytest.MonkeyPatch, change: str,
+) -> None:
+    classes = load_agent_class_catalog(ROOT / "codex-agent-classes.json")
+    baseline = load_hive_config(ROOT / "codex-hive.json", classes)
+    repositories = [
+        {**entry, "remote_identity": "git@github.com:H234598/codex-master.git",
+         "config_digest": "sha256:" + "b" * 64, "project_container": "/projects/codex-master"}
+        for entry in baseline.repositories
+    ]
+    principals = [dict(entry) for entry in baseline.principals]
+    accepted = SimpleNamespace(
+        schema_version=3, digest="sha256:" + "c" * 64, mode=baseline.mode,
+        feature_flags=dict(baseline.feature_flags), repositories=repositories, principals=principals,
+    )
+    declared_project = {
+        "repo_id": "katmed-esp", "default_branch": "main",
+        "remote_identity": "https://github.com/H234598/CatMed_ESP.git",
+        "config_digest": "sha256:" + "e" * 64, "project_container": "/projects/Katmed_ESP",
+    }
+    maintenance = config_module.load_hive_config_payload(
+        {**baseline.canonical_payload(), "principals": [], "repositories": [declared_project]},
+        classes,
+    )
+    if change == "branch":
+        repositories[0]["default_branch"] = "other"
+    elif change == "remote":
+        repositories[0]["remote_identity"] = "https://github.com/example/other"
+    elif change == "principal":
+        principals[0]["class_id"] = "arbeitsbiene"
+    elif change == "repository":
+        repositories.append({**repositories[0], "repo_id": "another-project"})
+    elif change == "mode":
+        accepted.mode = "shadow"
+    elif change == "flags":
+        accepted.feature_flags["sp0_passive"] = True
+    elif change in ("declared_and_accepted", "different_container", "different_registration"):
+        extra = dict(declared_project)
+        if change == "different_container":
+            extra["project_container"] = "/projects/other"
+        if change == "different_registration":
+            extra["config_digest"] = "sha256:" + "f" * 64
+        repositories.append(extra)
+    elif change == "missing_baseline_repository":
+        repositories[:] = [declared_project]
+
+    raw = b"content decoded by the production config parser"
+    seen = []
+
+    def parse(data, profiles):
+        assert data == raw and profiles is classes
+        return accepted
+
+    def require_accepted():
+        if change == "seed":
+            raise VaultProtectionError("vault_protection_seed_only")
+        seen.append("accepted")
+
+    record = {
+        "config_bytes_base64": base64.b64encode(raw).decode(),
+        "source_config_path": "/projects/codex-master/repo/codex-hive.json",
+        "config_generation": "sha256:" + "d" * 64 if change == "digest" else accepted.digest,
+        "source_raw_digest": hashlib.sha256(raw).hexdigest(),
+    }
+    lease = SimpleNamespace(require_accepted=require_accepted, record=record,
+                            revalidate=lambda: seen.append("revalidated"))
+    monkeypatch.setattr(config_module, "load_hive_config_bytes", parse)
+    monkeypatch.setattr(HiveStateStore, "open_vault_protection_checkpoint", lambda: nullcontext(lease))
+    if change in ("none", "declared_only", "declared_and_accepted"):
+        assert select_protected_runtime_config(
+            baseline, classes, maintenance=maintenance if change != "none" else None,
+        ) == (
+            accepted, (record["source_config_path"], "sha256:" + record["source_raw_digest"]),
+        )
+        assert seen == ["accepted", "revalidated"]
+    elif change == "seed":
+        with pytest.raises(VaultProtectionError, match="vault_protection_seed_only"):
+            select_protected_runtime_config(baseline, classes, maintenance=maintenance)
+        assert seen == []
+    else:
+        reason = "vault_protection_checkpoint_invalid" if change == "digest" else "runtime_protected_policy_mismatch"
+        with pytest.raises(HiveConfigError, match=reason):
+            select_protected_runtime_config(baseline, classes, maintenance=maintenance)
+        assert seen == ["accepted"]
 
 
 def test_public_class_and_hive_examples_load_with_stable_digest() -> None:

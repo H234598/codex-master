@@ -9,7 +9,19 @@ provider, start a process, or mutate a repository.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+import json
+import pwd
+import subprocess
+import sys
+from the_hive.hive.principals import ExecutionBinding
+from the_hive.hive.repositories import RepositoryError, StorageAccess, StorageLocation, _OpenedDirectory, _fd_identity, _check_storage_chain, _metadata_digest, _open_data_child, _open_data_directory, _normalize_remote, _validate_storage_root
+from the_hive.storage_policy import StorageClass
+from the_hive.hive.types import validate_identifier
+
 from collections.abc import Callable, Mapping
+import contextlib
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 import hmac
@@ -18,6 +30,7 @@ from pathlib import Path
 import re
 import stat
 from typing import Literal
+from types import MappingProxyType
 
 from the_hive.hive.authority import AuthorityContext, AuthorityEngine
 from the_hive.hive.config import (
@@ -26,16 +39,26 @@ from the_hive.hive.config import (
     HiveConfig,
     HiveConfigError,
     _is_catalog_digest,
+    _validate_protection_current,
     load_agent_class_catalog_snapshot,
     load_agent_class_catalog_snapshot_bytes,
     load_hive_config,
     load_hive_config_bytes,
+    load_maintenance_declarations,
+    select_protected_runtime_config,
 )
 from the_hive.hive.events import HiveEventError, HiveEventStore
 from the_hive.hive.principals import Principal, PrincipalRegistry
-from the_hive.hive.repositories import RepositoryBinding, RepositoryRegistry
+from the_hive.hive.repositories import (
+    CommonGitIdentity,
+    RepositoryBinding,
+    RepositoryRegistry,
+    _check_vault_protection_metadata,
+)
+from the_hive.hive_policy import CommonPolicyError, _host_instructions_binding
 from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.runtime_layout import (
+    MAINTENANCE_CONFIG_NAME,
     LayoutError,
     RuntimeLayout,
     validate_runtime_metadata,
@@ -69,6 +92,11 @@ _RUNTIME_STATES = frozenset({"ready", "not_configured", "invalid", "unavailable"
 _PILOT_REPOSITORY = "codex-master"
 _PILOT_QUEEN = "queen-codex-master"
 _PILOT_REMOTE = "https://github.com/H234598/codex-master.git"
+_PILOT_CONFIRMED_REMOTES = (
+    _PILOT_REMOTE,
+    "git@github.com:H234598/codex-master.git",
+    "ssh://git@github.com/H234598/codex-master.git",
+)
 _PILOT_FEATURE_FLAGS = frozenset(
     {"sp0_passive", "sp1_deadline", "sp2_secondary_model", "sp3_fairness"}
 )
@@ -694,7 +722,7 @@ def enforced_pilot_gate(
         config.mode == "enforced"
         and len(repositories) == 1
         and repositories[0].get("repo_id") == _PILOT_REPOSITORY
-        and repositories[0].get("remote_identity") == _PILOT_REMOTE
+        and repositories[0].get("remote_identity") in _PILOT_CONFIRMED_REMOTES
         and repositories[0].get("default_branch") == "main"
         and isinstance(repositories[0].get("config_digest"), str)
         and _DIGEST_RE.fullmatch(repositories[0]["config_digest"]) is not None
@@ -718,9 +746,9 @@ def enforced_pilot_gate(
     queen = classes.get("koenigin")
     queen_ok = (
         isinstance(queen, AgentClassProfile)
-        and queen.allowed_model_families == ("sol",)
-        and queen.min_reasoning == "max"
-        and queen.max_reasoning == "max"
+        and queen.allowed_model_families == ("terra", "sol")
+        and queen.min_reasoning == "medium"
+        and queen.max_reasoning == "xhigh"
         and queen.public_lifecycle == "persistent"
         and queen.allowed_lifecycles == ("persistent",)
     )
@@ -784,9 +812,8 @@ def _validate_runtime_image_repository_evidence(
 ) -> None:
     """Prove that configured logical repositories belong to one image generation.
 
-    This intentionally offers no root capability: all configuration bytes were
-    read through ``layout.read_attested_file()``, and the final revalidation
-    pins them to that same immutable image generation.
+    The image generation attests the baseline. Host storage bindings from
+    the accepted checkpoint are independently checked against live protection.
     """
 
     if not isinstance(layout, RuntimeLayout) or not isinstance(config, HiveConfig):
@@ -877,6 +904,17 @@ def read_hive_runtime_evidence(
             config = load_hive_config_bytes(
                 layout.read_attested_file("codex-hive.json"), snapshot.classes
             )
+            maintenance = load_maintenance_declarations(
+                layout.root / MAINTENANCE_CONFIG_NAME,
+                snapshot.classes,
+                read=lambda path: layout.read_attested_file(path.name),
+            )
+            config, registration = select_protected_runtime_config(
+                config, snapshot.classes, maintenance=maintenance
+            )
+            if registration is not None:
+                with _open_runtime_protection(config):
+                    pass
             _validate_runtime_image_repository_evidence(layout, config)
             model_registry = load_model_policy_bytes(
                 layout.read_attested_file("codex-model-policy.json")
@@ -929,10 +967,11 @@ def read_hive_runtime_evidence(
     elif config.repositories and repository_roots is not None:
         try:
             repositories = _build_repositories(config, dict(repository_roots))
-            for binding in config.repositories:
-                validation = repositories.validate(binding["repo_id"])
-                if not validation.allowed:
-                    raise HiveRuntimeError("hive_repository_invalid")
+            with repositories:
+                for binding in config.repositories:
+                    validation = repositories.validate(binding["repo_id"])
+                    if not validation.allowed:
+                        raise HiveRuntimeError("hive_repository_invalid")
             repository_kind = "ready"
         except (HiveRuntimeError, OSError, TypeError, ValueError):
             repository_kind = "invalid"
@@ -946,7 +985,7 @@ def read_hive_runtime_evidence(
                     config, snapshot.classes, state_root
                 )
             else:
-                build_hive_runtime(
+                with build_hive_runtime(
                     config,
                     snapshot.classes,
                     repository_roots=dict(repository_roots or {}),
@@ -954,7 +993,8 @@ def read_hive_runtime_evidence(
                     materialize_principals=False,
                     now=now,
                     read_only=True,
-                )
+                ):
+                    pass
             diagnostics_ready = True
         except (
             HiveRuntimeError,
@@ -1052,8 +1092,154 @@ class HiveRuntime:
             "raw_output": "not_returned",
         }
 
+    @contextlib.contextmanager
+    def hold_lifecycle_project_accesses(self):
+        """Hold the configured project's existing StorageAccess owners together.
+
+        This is not a freshness lease or lifecycle admission capability.
+        """
+        registry = self.repositories
+        self.config.revalidate_digest()
+        expected = tuple(sorted(row["repo_id"] for row in self.config.repositories))
+        if (
+            not expected
+            or len(expected) != len(set(expected))
+            or set(expected) != set(registry._bindings)
+            or registry._config_generation != self.config.digest
+        ):
+            raise HiveRuntimeError("lifecycle_project_set_unavailable")
+        generation = registry.storage_generation
+        with contextlib.ExitStack() as stack:
+            accesses = {}
+            locations = {}
+            bindings = {}
+            for repo_id in expected:
+                binding = registry.get(repo_id)
+                if binding.common_git_identity is None:
+                    raise HiveRuntimeError("lifecycle_project_binding_unavailable")
+                access = stack.enter_context(
+                    registry.storage_access(
+                        repo_id,
+                        common_git_identity=binding.common_git_identity.key,
+                        expected_generation=generation,
+                    )
+                )
+                location = access.location("repo")
+                if location.relative_parts:
+                    raise HiveRuntimeError("lifecycle_project_binding_unavailable")
+                location.dir_fd
+                accesses[repo_id] = access
+                locations[repo_id] = location
+                bindings[repo_id] = binding
+            self.config.revalidate_digest()
+            if registry.storage_generation != generation:
+                raise HiveRuntimeError("lifecycle_project_generation_changed")
+
+            yield MappingProxyType(accesses)
+            if set(expected) != set(registry._bindings) or any(
+                registry._bindings[repo_id] != bindings[repo_id] for repo_id in expected
+            ):
+                raise HiveRuntimeError("lifecycle_project_set_changed")
+            for repo_id in expected:
+                locations[repo_id].revalidate()
+                accesses[repo_id].revalidate()
+            self.config.revalidate_digest()
+            if registry.storage_generation != generation:
+                raise HiveRuntimeError("lifecycle_project_generation_changed")
+
+    def bind_lifecycle_source(self, source):
+        """Bind an explicit held owner adapter; no product adapter is supplied."""
+        from the_hive.hive.lifecycle_owner import (
+            HostLifecycleSource, LifecycleCoordinator, LifecycleSourceLifetime,
+        )
+
+        if getattr(self.state, "_lifecycle_coordinator", None) is not None:
+            raise HiveRuntimeError("lifecycle_source_already_bound")
+        if not isinstance(source, LifecycleSourceLifetime) or self.repositories._lifecycle_source_lifetime is not source:
+            raise HiveRuntimeError("lifecycle_source_requires_initialization")
+        if type(source.source) is HostLifecycleSource and (
+            source.source.config.digest != self.config.digest
+            or source.source.state_root != self.state._root
+            or source.source.local_state.physical_identity != self.state.physical_identity
+        ):
+            raise HiveRuntimeError("lifecycle_source_binding_changed")
+        source.revalidate()
+        coordinator = LifecycleCoordinator(self, source)
+        self.state._lifecycle_coordinator = coordinator
+        return coordinator
+
+    def close(self) -> None:
+        """Release this bundle's Registry and fixed protection leases."""
+        self.repositories.close()
+
+    def __enter__(self) -> HiveRuntime:
+        self.repositories._borrow_owner_context()
+        return self
+
+    def __exit__(self, exc_type, exc, traceback) -> None:
+        try:
+            if self.repositories._release_owner_context(close=False):
+                self.close()
+        except BaseException:
+            if exc_type is None:
+                raise
+
 
 def build_hive_runtime(
+    config: HiveConfig,
+    classes: Mapping[str, AgentClassProfile],
+    *,
+    repository_roots: Mapping[str, Path],
+    state_root: Path,
+    materialize_principals: bool = False,
+    read_only: bool = False,
+    now: Callable[[], datetime] | None = None,
+    lifecycle_source=None,
+) -> HiveRuntime:
+    """Build source-first when explicitly given a qualified owner adapter."""
+    from the_hive.hive.state import lifecycle_source_scope
+
+    if type(read_only) is not bool:
+        raise HiveRuntimeError("invalid_hive_runtime_mode")
+    if read_only and materialize_principals:
+        raise HiveRuntimeError("read_only_runtime_materialization_forbidden")
+    lifetime = None
+    runtime = None
+    if not read_only and lifecycle_source is not None:
+        from the_hive.hive.lifecycle_owner import LifecycleSourceLifetime
+
+        lifetime = LifecycleSourceLifetime(lifecycle_source).open()
+    try:
+        # Read-only construction explicitly borrows no Source writer, including
+        # when another productive Runtime holds the shared Vault checkpoint.
+        with lifecycle_source_scope(lifetime):
+            runtime = _build_hive_runtime_unbound(
+                config, classes, repository_roots=repository_roots,
+                state_root=state_root, materialize_principals=materialize_principals,
+                read_only=read_only, now=now,
+            )
+        if lifetime is not None:
+            runtime.repositories._lifecycle_source_lifetime = lifetime
+            runtime.repositories._owns_lifecycle_source = True
+            runtime.bind_lifecycle_source(lifetime)
+        elif not read_only and runtime.repositories._lifecycle_source_lifetime is not None:
+            runtime.bind_lifecycle_source(runtime.repositories._lifecycle_source_lifetime)
+        return runtime
+    except BaseException:
+        if runtime is not None:
+            try:
+                runtime.close()
+            except BaseException:
+                pass
+        if lifetime is not None:
+            try:
+                lifetime.close()
+            except BaseException:
+                pass
+        raise
+
+
+def _build_hive_runtime_unbound(
     config: HiveConfig,
     classes: Mapping[str, AgentClassProfile],
     *,
@@ -1090,36 +1276,43 @@ def build_hive_runtime(
         raise HiveRuntimeError("read_only_runtime_materialization_forbidden")
     repositories = _build_repositories(config, repository_roots)
     try:
-        state = HiveStateStore(state_root, read_only=read_only)
-    except HiveStateError as exc:
-        raise HiveRuntimeError(str(exc)) from exc
-    principals = PrincipalRegistry(state)
-    expected = _expected_principals(config, classes)
-    if materialize_principals:
-        _materialize_principals(principals, expected)
-    _verify_principal_parity(principals, expected)
+        try:
+            state = HiveStateStore(state_root, read_only=read_only)
+        except HiveStateError as exc:
+            raise HiveRuntimeError(str(exc)) from exc
+        principals = PrincipalRegistry(state)
+        expected = _expected_principals(config, classes)
+        if materialize_principals:
+            _materialize_principals(principals, expected)
+        _verify_principal_parity(principals, expected)
 
-    capabilities: dict[str, frozenset[str]] = {}
-    for profile in classes.values():
-        current = frozenset(profile.capabilities)
-        previous = capabilities.get(profile.authority_profile)
-        if previous is not None and previous != current:
-            raise HiveRuntimeError("authority_profile_capability_conflict")
-        capabilities[profile.authority_profile] = current
-    authority = AuthorityEngine(
-        AuthorityContext(principals, repositories, capabilities),
-        state=state,
-        now=now,
-    )
-    return HiveRuntime(
-        config,
-        dict(classes),
-        state,
-        principals,
-        repositories,
-        authority,
-        HiveEventStore(state),
-    )
+        capabilities: dict[str, frozenset[str]] = {}
+        for profile in classes.values():
+            current = frozenset(profile.capabilities)
+            previous = capabilities.get(profile.authority_profile)
+            if previous is not None and previous != current:
+                raise HiveRuntimeError("authority_profile_capability_conflict")
+            capabilities[profile.authority_profile] = current
+        authority = AuthorityEngine(
+            AuthorityContext(principals, repositories, capabilities),
+            state=state,
+            now=now,
+        )
+        return HiveRuntime(
+            config,
+            dict(classes),
+            state,
+            principals,
+            repositories,
+            authority,
+            HiveEventStore(state),
+        )
+    except BaseException:
+        try:
+            repositories.close()
+        except BaseException:
+            pass
+        raise
 
 
 def _compose_hive_runtime_from_catalog_snapshot(
@@ -1153,32 +1346,99 @@ def _compose_hive_runtime_from_catalog_snapshot(
     return replace(runtime, classes=snapshot.classes, catalog_digest=snapshot.digest)
 
 
+def _open_runtime_protection(config: HiveConfig):
+    """Mandatory fixed-owner entry, before productive state or usable handles."""
+    if config.schema_version != 3:
+        # Legacy payloads remain readable for explicit migration. No bound
+        # owner contract authorizes turning them into a protected runtime.
+        raise HiveRuntimeError("runtime_protection_migration_required")
+    lease = HiveStateStore.open_vault_protection_checkpoint()
+    try:
+        config.revalidate_digest()
+        _check_vault_protection_metadata(config.vault_metadata, lease)
+        _validate_protection_current(config)
+        lease.revalidate()
+        return lease
+    except BaseException:
+        try:
+            lease.close()
+        except BaseException:
+            pass
+        raise
+
+
 def _build_repositories(
     config: HiveConfig, roots: Mapping[str, Path]
 ) -> RepositoryRegistry:
-    expected_ids = {str(raw.get("repo_id")) for raw in config.repositories}
-    if set(roots) != expected_ids:
-        raise HiveRuntimeError("repository_root_set_mismatch")
-    bindings: list[RepositoryBinding] = []
-    for raw in config.repositories:
-        try:
-            repo_id = raw["repo_id"]
-            root = roots[repo_id]
-            bindings.append(
-                RepositoryBinding(
-                    repo_id,
-                    raw["remote_identity"],
-                    root,
-                    raw["default_branch"],
-                    raw["config_digest"],
+    # Validate explicit host policy before any state can be materialized. The
+    # provider builder rechecks this same configured digest at use/publication.
+    with _open_runtime_protection(config):
+        config.revalidate_digest()
+        if config.host_instructions is not None:
+            try:
+                path, digest = _host_instructions_binding(config.host_instructions)
+            except CommonPolicyError as exc:
+                raise HiveRuntimeError("runtime_host_instructions_unavailable") from exc
+            if path != str(config.host_instructions) or not hmac.compare_digest(
+                digest, config.host_instructions_digest or ""
+            ):
+                raise HiveRuntimeError("runtime_host_instructions_changed")
+        expected_ids = {str(raw.get("repo_id")) for raw in config.repositories}
+        if set(roots) != expected_ids:
+            raise HiveRuntimeError("repository_root_set_mismatch")
+        bindings: list[RepositoryBinding] = []
+        for raw in config.repositories:
+            try:
+                repo_id = raw["repo_id"]
+                root = roots[repo_id]
+                common_value = raw.get("common_git_identity")
+                common_identity = (
+                    common_value if type(common_value) is CommonGitIdentity else None
                 )
+                bindings.append(
+                    RepositoryBinding(
+                        repo_id,
+                        raw["remote_identity"],
+                        root,
+                        raw["default_branch"],
+                        raw["config_digest"],
+                        project_container=(
+                            Path(str(raw["project_container"]))
+                            if "project_container" in raw
+                            else None
+                        ),
+                        documentation_root=(
+                            Path(str(raw["documentation_root"]))
+                            if "documentation_root" in raw
+                            else None
+                        ),
+                        common_git_identity=common_identity,
+                    )
+                )
+            except (KeyError, TypeError, ValueError) as exc:
+                raise HiveRuntimeError("invalid_repository_binding") from exc
+        registry = None
+        try:
+            config.revalidate_digest()
+            registry = RepositoryRegistry(
+                bindings,
+                vault_roots=config.vault_roots,
+                vault_metadata=config.vault_metadata,
+                config_generation=config.digest,
             )
-        except (KeyError, TypeError, ValueError) as exc:
-            raise HiveRuntimeError("invalid_repository_binding") from exc
-    try:
-        return RepositoryRegistry(bindings)
-    except (TypeError, ValueError) as exc:
-        raise HiveRuntimeError("invalid_repository_registry") from exc
+            for binding in bindings:
+                if binding.project_container is not None:
+                    # Check the full mapping before Hive state is materialized.
+                    # Subsequent resolutions repeat the same fresh path checks.
+                    registry.resolve_storage_path(binding.repo_id, "repo")
+            return registry
+        except (OSError, TypeError, ValueError) as exc:
+            if registry is not None:
+                try:
+                    registry.close()
+                except BaseException:
+                    pass
+            raise HiveRuntimeError("invalid_repository_registry") from exc
 
 
 def _expected_principals(
@@ -1227,7 +1487,7 @@ def _materialize_principals(
             except ValueError:
                 registry.create(item)
             else:
-                if current != item:
+                if current != replace(item, version=current.version):
                     raise HiveRuntimeError("hive_principal_state_mismatch")
             del remaining[principal_id]
             progress = True
@@ -1241,9 +1501,987 @@ def _verify_principal_parity(
     actual = {item.principal_id: item for item in registry.list(limit=256)}
     if set(actual) != set(expected):
         raise HiveRuntimeError("hive_principal_set_mismatch")
-    if any(actual[principal_id] != item for principal_id, item in expected.items()):
+    if any(
+        actual[principal_id] != replace(item, version=actual[principal_id].version)
+        for principal_id, item in expected.items()
+    ):
         raise HiveRuntimeError("hive_principal_state_mismatch")
 
+
+_CONFIRMED_USAGE_MAIN = Path("/home/teladi/Projekte/codex-usage/repo")
+
+_CONFIRMED_USAGE_CONTAINER = Path("/home/teladi/Projekte/codex-usage")
+
+def _source_git_path(source: Path, *arguments: str) -> Path:
+    value = RepositoryRegistry._git(source, *arguments)
+    if value is None:
+        raise HiveRuntimeError("source_git_binding_unavailable")
+    path = Path(value)
+    _validate_storage_root(path)
+    if str(path) != value:
+        raise HiveRuntimeError("source_git_path_noncanonical")
+    return path
+
+def _source_worktrees(common: Path) -> tuple[Path, ...]:
+    # Git supplies the main worktree first. Never derive it from common.parent,
+    # the current directory, a remote, or a configured project container.
+    value = RepositoryRegistry._git(common, "worktree", "list", "--porcelain", "-z")
+    if not value:
+        raise HiveRuntimeError("source_worktree_binding_unavailable")
+    roots = []
+    for record in value.split("\0\0"):
+        if not record:
+            continue
+        fields = record.split("\0")
+        if not fields[0].startswith("worktree ") or "bare" in fields:
+            raise HiveRuntimeError("source_worktree_binding_invalid")
+        text = fields[0][9:]
+        path = Path(text)
+        _validate_storage_root(path)
+        if str(path) != text or path in roots:
+            raise HiveRuntimeError("source_worktree_binding_invalid")
+        roots.append(path)
+    if not roots:
+        raise HiveRuntimeError("source_worktree_binding_unavailable")
+    return tuple(roots)
+
+class _SourceQualityExitStack(ExitStack):
+    """Close every owned context without replacing the operation's failure."""
+    def __exit__(self, exc_type, exc, traceback):
+        try:
+            result = super().__exit__(exc_type, exc, traceback)
+        except BaseException:
+            if exc is not None:
+                raise exc.with_traceback(traceback)
+            raise
+        return False if exc is not None else result
+
+
+class _SourceInput:
+    """One exact source/config/helper file, read relative to a pinned directory."""
+
+    def __init__(self, parent: _OpenedDirectory, name: str) -> None:
+        self.parent = parent
+        self.name = name
+        self.fd: int | None = None
+        parent.revalidate()
+        if parent.fd is None:
+            raise HiveRuntimeError("source_context_closed")
+        self.fd = os.open(
+            name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=parent.fd,
+        )
+        try:
+            self.identity = _fd_identity(self.fd)
+            if (
+                not stat.S_ISREG(self.identity.mode)
+                or self.identity.uid not in {0, os.getuid()}
+                or self.identity.mode & 0o022
+            ):
+                raise HiveRuntimeError("source_input_untrusted")
+            self.content = self._read(self.fd)
+            self.revalidate()
+        except BaseException:
+            self.close()
+            raise
+
+    @staticmethod
+    def _read(fd: int) -> bytes:
+        os.lseek(fd, 0, os.SEEK_SET)
+        raw = bytearray()
+        while part := os.read(fd, 65536):
+            raw.extend(part)
+            if len(raw) > 2 * 1024 * 1024:
+                raise HiveRuntimeError("source_input_too_large")
+        return bytes(raw)
+
+    def revalidate(self) -> None:
+        self.parent.revalidate()
+        if self.fd is None or self.parent.fd is None:
+            raise HiveRuntimeError("source_context_closed")
+        if (
+            _fd_identity(self.fd) != self.identity
+            or self._read(self.fd) != self.content
+        ):
+            raise HiveRuntimeError("source_input_changed")
+        fd = os.open(
+            self.name,
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            dir_fd=self.parent.fd,
+        )
+        try:
+            if _fd_identity(fd) != self.identity or self._read(fd) != self.content:
+                raise HiveRuntimeError("source_input_changed")
+        finally:
+            os.close(fd)
+
+    def close(self) -> None:
+        if self.fd is not None:
+            descriptor, self.fd = self.fd, None
+            os.close(descriptor)
+
+class _SourceGuard:
+    def __init__(
+        self,
+        helper: _SourceInput,
+        source: _OpenedDirectory,
+        common: CommonGitIdentity,
+        owner: str,
+        guard_id: str,
+    ) -> None:
+        if (
+            type(owner) is not str
+            or not owner
+            or type(guard_id) is not str
+            or re.fullmatch(r"[0-9a-f]{32}", guard_id) is None
+        ):
+            raise HiveRuntimeError("source_guard_invalid")
+        self.helper, self.source, self.common = helper, source, common
+        self.owner, self.guard_id = owner, guard_id
+        self.observed = self._read()
+
+    def _read(self) -> dict[str, object]:
+        self.helper.revalidate()
+        self.source.revalidate()
+        # Use the existing central owner and its OS-user default state. There is
+        # no state-root override, caller JSON, callback or alternate guard store.
+        command = [
+            sys.executable,
+            str(self.helper.parent.path / self.helper.name),
+            "status",
+            "--repo",
+            str(self.source.path),
+        ]
+        result = subprocess.run(
+            command,
+            cwd=self.source.path,
+            env=dict(os.environ, HOME=pwd.getpwuid(os.getuid()).pw_dir),
+            capture_output=True,
+            timeout=10,
+            check=False,
+        )
+        self.helper.revalidate()
+        self.source.revalidate()
+        if result.returncode or len(result.stdout) > 2 * 1024 * 1024:
+            raise HiveRuntimeError("source_guard_unavailable")
+        try:
+            document = json.loads(result.stdout)
+            guards = document["guards"]
+            if (
+                document["schema_version"] != 1
+                or document.get("format_guard") is not None
+                or not isinstance(guards, list)
+                or any(
+                    not isinstance(row, dict)
+                    or row.get("phase") not in {"work", "test", "freeze", "precommit"}
+                    for row in guards
+                )
+            ):
+                raise ValueError
+            matches = [
+                row
+                for row in guards
+                if row.get("guard_id") == self.guard_id
+                and row.get("owner") == self.owner
+            ]
+            if (
+                len(matches) != 1
+                or matches[0].get("phase") not in {"test", "precommit"}
+                or any(row.get("phase") == "work" for row in guards)
+            ):
+                raise ValueError
+            expected = {
+                "repository": str(self.source.path),
+                "identity": self.common.key,
+                "device": self.source.identity.device,
+                "inode": self.source.identity.inode,
+            }
+            if matches[0].get("binding") != expected or (
+                matches[0]["phase"] == "precommit" and len(guards) != 1
+            ):
+                raise ValueError
+            return matches[0]
+        except (ValueError, KeyError, TypeError):
+            raise HiveRuntimeError("source_guard_scope_invalid") from None
+
+    def revalidate(self) -> None:
+        if self._read() != self.observed:
+            raise HiveRuntimeError("source_guard_changed")
+
+def _validate_quality_project_mount(container: _OpenedDirectory, path: Path) -> None:
+    """Reopen every existing target component on the original project mount."""
+    try:
+        parts = path.relative_to(container.path).parts
+    except ValueError:
+        raise HiveRuntimeError("source_storage_scope_denied") from None
+    opened = []
+    try:
+        container.revalidate()
+        current = _open_data_directory(container.path)
+        opened.append(current)
+        if current.identity != container.identity or current.mount != container.mount:
+            raise HiveRuntimeError("source_quality_container_changed")
+        expected_mount = container.mount
+        for part in parts:
+            try:
+                child = _open_data_child(current, part)
+            except RepositoryError as error:
+                if str(error) == "storage_root_unavailable":
+                    break
+                raise
+            opened.append(child)
+            if child.mount != expected_mount:
+                raise HiveRuntimeError("source_quality_mount_mismatch")
+            current = child
+    finally:
+        for directory in reversed(opened):
+            directory.close()
+
+@dataclass(frozen=True, slots=True)
+class SourceQualityLocation:
+    """Borrowed location; source, guard and storage fences are checked together."""
+
+    _context: SourceQualityContext
+    _location: StorageLocation
+
+    @property
+    def canonical_path(self) -> Path:
+        self.revalidate()
+        return self._location.canonical_path
+
+    @property
+    def relative_parts(self) -> tuple[str, ...]:
+        self.revalidate()
+        return self._location.relative_parts
+
+    @property
+    def generation(self) -> str:
+        self.revalidate()
+        return self._context.generation
+
+    def revalidate(self) -> None:
+        self._context.revalidate()
+        self._location.revalidate()
+        _validate_quality_project_mount(
+            self._context._container, self._location.canonical_path
+        )
+
+    @property
+    def dir_fd(self) -> int:
+        self.revalidate()
+        return self._location.dir_fd
+
+@dataclass(frozen=True, slots=True)
+class ConfirmedUsageQualityLocation:
+    """A borrowed no-follow project directory and fixed remaining components."""
+
+    _context: ConfirmedUsageQualityContext
+    _directory: _OpenedDirectory
+    _path: Path
+    _remaining: tuple[str, ...]
+
+    def revalidate(self) -> None:
+        self._context.revalidate()
+        self._directory.revalidate()
+        _check_storage_chain(self._path, must_exist=False)
+        _validate_quality_project_mount(self._context._container, self._path)
+
+    @property
+    def canonical_path(self) -> Path:
+        self.revalidate()
+        return self._path
+
+    @property
+    def relative_parts(self) -> tuple[str, ...]:
+        self.revalidate()
+        return self._remaining
+
+    @property
+    def generation(self) -> str:
+        self.revalidate()
+        return self._context.generation
+
+    @property
+    def dir_fd(self) -> int:
+        self.revalidate()
+        if self._directory.fd is None:
+            raise HiveRuntimeError("source_context_closed")
+        return self._directory.fd
+
+class ConfirmedUsageQualityContext:
+    """Quality-only capability for the explicitly confirmed codex-usage root.
+
+    No Hive project ID, principal, admission, vault registration or second
+    registry is inferred. A separate lifecycle owner controls mkdir and exec.
+    """
+
+    def __init__(
+        self,
+        source: _OpenedDirectory,
+        container: _OpenedDirectory,
+        common: CommonGitIdentity,
+        git_directory: Path,
+        guard: _SourceGuard,
+        pins: list[_OpenedDirectory],
+        inputs: list[_SourceInput],
+        stack: ExitStack,
+        run_id: str,
+    ) -> None:
+        self._source, self._container, self._common = source, container, common
+        self._git_directory, self._guard = git_directory, guard
+        self._pins, self._inputs, self._stack = pins, inputs, stack
+        self._run_id = run_id
+        self._generation = _metadata_digest(
+            (common, tuple((p.path, p.identity, p.mount) for p in pins), run_id)
+        )
+        self._closed = False
+
+    @property
+    def source(self) -> Path:
+        return self._source.path
+
+    @property
+    def main_source(self) -> Path:
+        return _CONFIRMED_USAGE_MAIN
+
+    @property
+    def project_container(self) -> Path:
+        return self._container.path
+
+    @property
+    def common_git_identity(self) -> CommonGitIdentity:
+        return self._common
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def generation(self) -> str:
+        return self._generation
+
+    def revalidate(self) -> None:
+        if self._closed:
+            raise HiveRuntimeError("source_context_closed")
+        for pin in self._pins:
+            pin.revalidate()
+        for item in self._inputs:
+            item.revalidate()
+        self._guard.revalidate()
+        roots = _source_worktrees(self._common.path)
+        if roots[0] != self.main_source or self.source not in roots:
+            raise HiveRuntimeError("source_root_binding_changed")
+        if (
+            _source_git_path(self.source, "rev-parse", "--show-toplevel") != self.source
+            or _source_git_path(
+                self.source, "rev-parse", "--path-format=absolute", "--git-common-dir"
+            )
+            != self._common.path
+            or _source_git_path(self.source, "rev-parse", "--absolute-git-dir")
+            != self._git_directory
+        ):
+            raise HiveRuntimeError("source_git_binding_changed")
+
+    @property
+    def source_dir_fd(self) -> int:
+        self.revalidate()
+        if self._source.fd is None:
+            raise HiveRuntimeError("source_context_closed")
+        return self._source.fd
+
+    def location(
+        self, storage_class: StorageClass | str
+    ) -> ConfirmedUsageQualityLocation:
+        allowed = {
+            StorageClass.ARTIFACTS: (".hive", "artifacts", self.run_id),
+            StorageClass.TMP_DISK: (".hive", "tmp", self.run_id, "disk"),
+            StorageClass.CACHE: (".hive", "cache"),
+        }
+        try:
+            parts = allowed[StorageClass(storage_class)]
+        except (KeyError, TypeError, ValueError):
+            raise HiveRuntimeError("source_storage_scope_denied") from None
+        self.revalidate()
+        path = self.project_container.joinpath(*parts)
+        _check_storage_chain(path, must_exist=False)
+        current = self._container
+        remaining: tuple[str, ...] = ()
+        for index, part in enumerate(parts):
+            try:
+                child = _open_data_child(current, part)
+            except RepositoryError as error:
+                if str(error) != "storage_root_unavailable":
+                    raise
+                remaining = parts[index:]
+                break
+            self._stack.callback(child.close)
+            self._pins.append(child)
+            if child.mount != self._container.mount:
+                raise HiveRuntimeError("source_quality_mount_mismatch")
+            current = child
+        self.revalidate()
+        return ConfirmedUsageQualityLocation(self, current, path, remaining)
+
+    def prepare_quality_run(
+        self, *, lifecycle: object, scope_owner: object, runtime_layout: RuntimeLayout
+    ) -> object:
+        from the_hive.resource_cgroup import SystemdDirectChildScopeOwner
+        from the_hive.runtime_process import ProjectProducer
+        from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+        if (
+            type(lifecycle) is not WorktreeLifecycleStore
+            or type(scope_owner) is not SystemdDirectChildScopeOwner
+            or type(runtime_layout) is not RuntimeLayout
+        ):
+            raise HiveRuntimeError("source_quality_owner_invalid")
+        self.revalidate()
+        prepare = getattr(ProjectProducer, "prepare_source_quality", None)
+        if not callable(prepare):
+            raise HiveRuntimeError("source_quality_runner_interface_unavailable")
+        return prepare(
+            context=self,
+            store=lifecycle,
+            scope_owner=scope_owner,
+            runtime_layout=runtime_layout,
+        )
+
+@contextmanager
+def confirmed_usage_source_quality_context(
+    source: Path, *, run_id: str, guard_owner: str, guard_id: str
+) -> Iterator[ConfirmedUsageQualityContext]:
+    """Open the explicitly confirmed second project's guarded source binding."""
+    validate_identifier(run_id, field="quality_run")
+    _validate_storage_root(source)
+    with _SourceQualityExitStack() as stack:
+        pins: list[_OpenedDirectory] = []
+        inputs: list[_SourceInput] = []
+
+        def pin(path: Path) -> _OpenedDirectory:
+            value = _open_data_directory(path)
+            pins.append(value)
+            stack.callback(value.close)
+            return value
+
+        container = pin(_CONFIRMED_USAGE_CONTAINER)
+        main = pin(_CONFIRMED_USAGE_MAIN)
+        source_pin = pin(source)
+        if main.mount != container.mount or source_pin.mount != container.mount:
+            raise HiveRuntimeError("source_quality_mount_mismatch")
+        if _source_git_path(source, "rev-parse", "--show-toplevel") != source:
+            raise HiveRuntimeError("source_root_mismatch")
+        common_path = _source_git_path(
+            source, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        if common_path != _CONFIRMED_USAGE_MAIN / ".git":
+            raise HiveRuntimeError("source_repository_unregistered")
+        common_pin = pin(common_path)
+        common = CommonGitIdentity(
+            common_path, common_pin.identity.device, common_pin.identity.inode
+        )
+        if (
+            _source_worktrees(common_path)[0] != main.path
+            or _source_git_path(main.path, "rev-parse", "--absolute-git-dir")
+            != common_path
+        ):
+            raise HiveRuntimeError("source_main_binding_invalid")
+        if source != main.path:
+            collection = container.path / ".hive/worktrees"
+            if source == collection or not source.is_relative_to(collection):
+                raise HiveRuntimeError("source_worktree_outside_collection")
+            marker = _SourceInput(source_pin, ".git")
+            inputs.append(marker)
+            stack.callback(marker.close)
+        git_directory = _source_git_path(source, "rev-parse", "--absolute-git-dir")
+        pin(git_directory)
+        helper = _SourceInput(
+            pin(_default_repository_root() / "scripts"), "the-hive-qlty-maintenance"
+        )
+        inputs.append(helper)
+        stack.callback(helper.close)
+        guard = _SourceGuard(helper, source_pin, common, guard_owner, guard_id)
+        context = ConfirmedUsageQualityContext(
+            source_pin,
+            container,
+            common,
+            git_directory,
+            guard,
+            pins,
+            inputs,
+            stack,
+            run_id,
+        )
+        try:
+            context.revalidate()
+            yield context
+        finally:
+            context._closed = True
+
+class SourceQualityContext:
+    """Source-quality scope only; no runtime, principals, producer or admission.
+
+    Created by source_quality_context, which owns all handles. The qualified
+    registry and StorageAccess remain private so this export exposes only this
+    run's artifacts and disk locations. The lifecycle owner must independently
+    register the producer before mkdir/exec and attest its actual end.
+    """
+
+    def __init__(
+        self,
+        config: HiveConfig,
+        registry: RepositoryRegistry,
+        binding: RepositoryBinding,
+        source: _OpenedDirectory,
+        common: CommonGitIdentity,
+        git_directory: Path,
+        guard: _SourceGuard,
+        pins: list[_OpenedDirectory],
+        inputs: list[_SourceInput],
+        access: StorageAccess,
+        run_id: str,
+    ) -> None:
+        self._common, self._run_id = common, run_id
+        self._config, self._registry, self._binding = config, registry, binding
+        self._container = registry._root_pins[binding.repo_id][0]
+        self._source, self._git_directory, self._guard = source, git_directory, guard
+        self._pins, self._inputs, self._access = pins, inputs, access
+        self._closed = False
+
+    @property
+    def config_generation(self) -> str:
+        return self._config.digest
+
+    @property
+    def repo_id(self) -> str:
+        return self._binding.repo_id
+
+    @property
+    def main_source(self) -> Path:
+        return self._binding.local_root
+
+    @property
+    def project_container(self) -> Path:
+        if self._binding.project_container is None:
+            raise HiveRuntimeError("source_storage_binding_missing")
+        return self._binding.project_container
+
+    @property
+    def source(self) -> Path:
+        return self._source.path
+
+    @property
+    def common_git_identity(self) -> CommonGitIdentity:
+        return self._common
+
+    @property
+    def run_id(self) -> str:
+        return self._run_id
+
+    @property
+    def generation(self) -> str:
+        return self._access.generation
+
+    def revalidate(self) -> None:
+        if self._closed:
+            raise HiveRuntimeError("source_context_closed")
+        self._config.revalidate_digest()
+        if self._config.host_instructions is not None:
+            path, digest = _host_instructions_binding(self._config.host_instructions)
+            if path != str(self._config.host_instructions) or not hmac.compare_digest(
+                digest, self._config.host_instructions_digest or ""
+            ):
+                raise HiveRuntimeError("runtime_host_instructions_changed")
+        for pin in self._pins:
+            pin.revalidate()
+        for source in self._inputs:
+            source.revalidate()
+        self._guard.revalidate()
+        roots = _source_worktrees(self.common_git_identity.path)
+        if roots[0] != self.main_source or self.source not in roots:
+            raise HiveRuntimeError("source_root_binding_changed")
+        if (
+            _source_git_path(self.source, "rev-parse", "--show-toplevel") != self.source
+            or _source_git_path(
+                self.source, "rev-parse", "--path-format=absolute", "--git-common-dir"
+            )
+            != self.common_git_identity.path
+            or _source_git_path(self.source, "rev-parse", "--absolute-git-dir")
+            != self._git_directory
+        ):
+            raise HiveRuntimeError("source_git_binding_changed")
+        for root in {self.source, self.main_source}:
+            remote = RepositoryRegistry._git(
+                root, "config", "--get", "remote.origin.url"
+            )
+            if remote is None or _normalize_remote(remote) != _normalize_remote(
+                self._binding.remote_identity
+            ):
+                raise HiveRuntimeError("source_remote_mismatch")
+        self._access.revalidate()
+
+    @property
+    def source_dir_fd(self) -> int:
+        self.revalidate()
+        if self._source.fd is None:
+            raise HiveRuntimeError("source_context_closed")
+        return self._source.fd
+
+    def location(self, storage_class: StorageClass | str) -> SourceQualityLocation:
+        if not isinstance(storage_class, str) or storage_class not in {
+            StorageClass.ARTIFACTS,
+            StorageClass.TMP_DISK,
+            StorageClass.CACHE,
+        }:
+            raise HiveRuntimeError("source_storage_scope_denied")
+        self.revalidate()
+        object_id = None if storage_class == StorageClass.CACHE else self.run_id
+        location = SourceQualityLocation(
+            self, self._access.location(storage_class, object_id=object_id)
+        )
+        location.revalidate()
+        return location
+
+    def prepare_quality_run(
+        self, *, lifecycle: object, scope_owner: object, runtime_layout: RuntimeLayout
+    ) -> object:
+        """Hand the original quality binding to the existing hardened owner.
+
+        The producer must retain and revalidate this very context, including
+        its real guard, until the process family has ended and evidence is
+        durable. No productive principal or repository admission is implied.
+        """
+        from the_hive.resource_cgroup import SystemdDirectChildScopeOwner
+        from the_hive.runtime_process import ProjectProducer
+        from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+        if (
+            type(lifecycle) is not WorktreeLifecycleStore
+            or type(scope_owner) is not SystemdDirectChildScopeOwner
+            or type(runtime_layout) is not RuntimeLayout
+        ):
+            raise HiveRuntimeError("source_quality_owner_invalid")
+        self.revalidate()
+        prepare = getattr(ProjectProducer, "prepare_source_quality", None)
+        if not callable(prepare):
+            raise HiveRuntimeError("source_quality_runner_interface_unavailable")
+        return prepare(
+            context=self,
+            registry=self._registry,
+            access=self._access,
+            store=lifecycle,
+            scope_owner=scope_owner,
+            runtime_layout=runtime_layout,
+        )
+
+    def bind_persistent_authority(
+        self, runtime: HiveRuntime, *, principal_id: str, binding_id: str
+    ) -> QualityProducerAuthority:
+        """Bind a live persisted principal execution without creating one.
+
+        This does not start a producer or attest an assignment/session. The
+        lifecycle owner must establish those separately and retain this object.
+        """
+        self.revalidate()
+        if (
+            type(runtime) is not HiveRuntime
+            or runtime.repositories is not self._registry
+        ):
+            raise HiveRuntimeError("quality_runtime_registry_mismatch")
+        if (
+            runtime.config != self._config
+            or runtime.principals._state is not runtime.state
+        ):
+            raise HiveRuntimeError("quality_runtime_authority_mismatch")
+        principal = runtime.principals.get(principal_id)
+        binding = runtime.principals.get_active_execution_binding(
+            binding_id, principal_id, self.repo_id, now=datetime.now(UTC)
+        )
+        if principal.state != "active" or principal.repo_id != self.repo_id:
+            raise HiveRuntimeError("quality_principal_mismatch")
+        from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+        lifecycle = WorktreeLifecycleStore(runtime.state)
+        authority = QualityProducerAuthority(
+            self, runtime, lifecycle, principal, binding
+        )
+        authority.revalidate()
+        return authority
+
+class QualityProducerAuthority:
+    """Opaque, live source/guard and persisted-principal owner handoff.
+
+    It does not expose the underlying registry/access to callers. Producer
+    execution requires a lifecycle-owned integration that revalidates this
+    same object throughout process execution and checks assignment/session.
+    """
+
+    def __init__(
+        self,
+        context: SourceQualityContext,
+        runtime: HiveRuntime,
+        lifecycle: object,
+        principal: Principal,
+        binding: ExecutionBinding,
+    ) -> None:
+        self._context = context
+        self._runtime = runtime
+        self._lifecycle = lifecycle
+        self._principal = principal
+        self._binding = binding
+        self._state_identity = runtime.state.physical_identity
+
+    def revalidate(self) -> None:
+        from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
+        self._context.revalidate()
+        runtime = self._runtime
+        if (
+            type(self._lifecycle) is not WorktreeLifecycleStore
+            or self._lifecycle._state is not runtime.state
+            or runtime.repositories is not self._context._registry
+            or runtime.principals._state is not runtime.state
+            or runtime.state.physical_identity != self._state_identity
+            or runtime.config != self._context._config
+        ):
+            raise HiveRuntimeError("quality_runtime_authority_changed")
+        principal = runtime.principals.get(self.principal_id)
+        binding = runtime.principals.get_active_execution_binding(
+            self.binding_id,
+            self.principal_id,
+            self._context.repo_id,
+            now=datetime.now(UTC),
+        )
+        if principal != self._principal or binding != self._binding:
+            raise HiveRuntimeError("quality_persistent_authority_changed")
+
+    @property
+    def principal_id(self) -> str:
+        return self._principal.principal_id
+
+    @property
+    def binding_id(self) -> str:
+        return self._binding.binding_id
+
+    @property
+    def dispatch_id(self) -> str | None:
+        return self._binding.dispatch_id
+
+    @property
+    def source_context(self) -> SourceQualityContext:
+        self.revalidate()
+        return self._context
+
+@contextmanager
+def source_quality_context(
+    source: Path,
+    *,
+    run_id: str,
+    guard_owner: str,
+    guard_id: str,
+    runtime: HiveRuntime | None = None,
+    project_config: HiveConfig | None = None,
+    project_registry: RepositoryRegistry | None = None,
+) -> Iterator[SourceQualityContext]:
+    """Open the existing source config/registry under a real quality guard.
+
+    The module's existing root owner locates configuration; Git independently
+    locates its physical main source and the target's main/worktree identity.
+    An external project supplies its existing typed owner config and registry
+    as a pair; a path, JSON, repo ID or guessed root map is not sufficient.
+    No alternate state or admission bypass is accepted. The integration branch
+    is permitted only in this quality scope.
+    """
+    validate_identifier(run_id, field="quality_run")
+    _validate_storage_root(source)
+    context = None
+    with _SourceQualityExitStack() as stack:
+        protection = stack.enter_context(
+            HiveStateStore.open_vault_protection_checkpoint()
+        )
+        protection.require_accepted()
+        pins: list[_OpenedDirectory] = []
+        inputs: list[_SourceInput] = []
+
+        def pin(path: Path) -> _OpenedDirectory:
+            value = _open_data_directory(path)
+            stack.callback(value.close)
+            pins.append(value)
+            return value
+
+        def read(parent: _OpenedDirectory, name: str) -> _SourceInput:
+            value = _SourceInput(parent, name)
+            stack.callback(value.close)
+            inputs.append(value)
+            return value
+
+        source_pin = pin(source)
+        if _source_git_path(source, "rev-parse", "--show-toplevel") != source:
+            raise HiveRuntimeError("source_root_mismatch")
+        common_path = _source_git_path(
+            source, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        common_pin = pin(common_path)
+        common = CommonGitIdentity(
+            common_path, common_pin.identity.device, common_pin.identity.inode
+        )
+        owner_root = _default_repository_root()
+        owner_common = _source_git_path(
+            owner_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        owner_main = pin(_source_worktrees(owner_common)[0])
+        helper = read(pin(owner_root / "scripts"), "the-hive-qlty-maintenance")
+        guard = _SourceGuard(helper, source_pin, common, guard_owner, guard_id)
+        config_file = read(owner_main, "codex-hive.json")
+        classes_file = read(owner_main, "codex-agent-classes.json")
+        classes = load_agent_class_catalog_snapshot_bytes(classes_file.content)
+        canonical_config = load_hive_config_bytes(config_file.content, classes.classes)
+        _check_vault_protection_metadata(canonical_config.vault_metadata, protection)
+        if canonical_config.digest != protection.record["config_generation"]:
+            raise HiveRuntimeError("vault_protection_generation_mismatch")
+        _validate_protection_current(canonical_config)
+        if (
+            canonical_config.schema_version != 3
+            or canonical_config.vault_metadata is None
+        ):
+            raise HiveRuntimeError("source_storage_binding_missing")
+        if runtime is not None and type(runtime) is not HiveRuntime:
+            raise HiveRuntimeError("quality_runtime_config_mismatch")
+        if (project_config is None) != (project_registry is None) or (
+            runtime is not None and project_config is not None
+        ):
+            raise HiveRuntimeError("quality_project_owner_mismatch")
+        if project_config is not None and (
+            type(project_config) is not HiveConfig
+            or type(project_registry) is not RepositoryRegistry
+        ):
+            raise HiveRuntimeError("quality_project_owner_mismatch")
+        config = (
+            project_config
+            if project_config is not None
+            else canonical_config
+            if runtime is None
+            else runtime.config
+        )
+        if (
+            type(config) is not HiveConfig
+            or config.schema_version != 3
+            or config.vault_metadata is None
+        ):
+            raise HiveRuntimeError("source_storage_binding_missing")
+        config.revalidate_digest()
+        _check_vault_protection_metadata(config.vault_metadata, protection)
+        # Another project may use its existing owner-issued runtime/registry;
+        # never infer its project ID or container from the source path. Its
+        # protected vault projection must still match the canonical owner.
+        if (
+            config.vault_metadata.registry_source
+            != canonical_config.vault_metadata.registry_source
+            or config.vault_metadata.registry_identity
+            != canonical_config.vault_metadata.registry_identity
+            or config.vault_metadata.projection_digest
+            != canonical_config.vault_metadata.projection_digest
+            or config.vault_metadata.vaults != canonical_config.vault_metadata.vaults
+        ):
+            raise HiveRuntimeError("source_registered_vaults_mismatch")
+        matches = [
+            row
+            for row in config.repositories
+            if row.get("common_git_identity") == common
+        ]
+        if len(matches) != 1:
+            raise HiveRuntimeError(
+                "source_repository_ambiguous"
+                if matches
+                else "source_repository_unregistered"
+            )
+        roots = {}
+        for row in config.repositories:
+            registered = row.get("common_git_identity")
+            if type(registered) is not CommonGitIdentity:
+                raise HiveRuntimeError("source_repository_root_unbound")
+            observed = pin(registered.path)
+            if (observed.identity.device, observed.identity.inode) != (
+                registered.device,
+                registered.inode,
+            ):
+                raise HiveRuntimeError("source_common_changed")
+            main = _source_worktrees(registered.path)[0]
+            main_pin = pin(main)
+            if (
+                _source_git_path(main, "rev-parse", "--show-toplevel") != main
+                or _source_git_path(main, "rev-parse", "--absolute-git-dir")
+                != registered.path
+                or main / ".git" != registered.path
+            ):
+                raise HiveRuntimeError("source_main_binding_invalid")
+            main_pin.revalidate()
+            roots[str(row["repo_id"])] = main
+        if runtime is None and project_registry is None:
+            registry = _build_repositories(config, roots)
+            stack.callback(registry.close)
+        else:
+            if project_registry is not None:
+                registry = project_registry
+            elif runtime is not None:
+                registry = runtime.repositories
+            else:
+                raise HiveRuntimeError("quality_project_owner_mismatch")
+            if (
+                registry._closed
+                or registry._config_generation != config.digest
+                or registry._vault_metadata != config.vault_metadata
+                or set(registry._bindings) != set(roots)
+            ):
+                raise HiveRuntimeError("quality_runtime_registry_mismatch")
+            for row in config.repositories:
+                registered = registry.get(str(row["repo_id"]))
+                if (
+                    registered.local_root != roots[registered.repo_id]
+                    or registered.remote_identity != row["remote_identity"]
+                    or registered.default_branch != row["default_branch"]
+                    or registered.config_digest != row["config_digest"]
+                    or registered.common_git_identity != row["common_git_identity"]
+                    or registered.project_container
+                    != Path(str(row["project_container"]))
+                    or registered.documentation_root
+                    != Path(str(row["documentation_root"]))
+                ):
+                    raise HiveRuntimeError("quality_runtime_registry_mismatch")
+                registry.resolve_storage_path(registered.repo_id, "repo")
+        binding = registry.get(str(matches[0]["repo_id"]))
+        git_directory = _source_git_path(source, "rev-parse", "--absolute-git-dir")
+        pin(git_directory)
+        if source != binding.local_root:
+            read(source_pin, ".git")
+        access = stack.enter_context(
+            registry.storage_access(binding.repo_id, common_git_identity=common.key)
+        )
+        if source != binding.local_root:
+            collection = access.collection("worktrees")
+            collection.revalidate()
+            if source == collection.canonical_path or not source.is_relative_to(
+                collection.canonical_path
+            ):
+                raise HiveRuntimeError("source_worktree_outside_collection")
+        context = SourceQualityContext(
+            config,
+            registry,
+            binding,
+            source_pin,
+            common,
+            git_directory,
+            guard,
+            pins,
+            inputs,
+            access,
+            run_id,
+        )
+        try:
+            context.revalidate()
+            yield context
+        finally:
+            context._closed = True
 
 __all__ = [
     "GlobalPilotReadinessV1",
@@ -1256,3 +2494,5 @@ __all__ = [
     "read_global_pilot_readiness",
     "read_hive_runtime_evidence",
 ]
+
+__all__ += ["SourceQualityContext", "ConfirmedUsageQualityContext", "source_quality_context", "confirmed_usage_source_quality_context"]

@@ -24,6 +24,7 @@ if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
 from the_hive.native_registry import (  # noqa: E402
+    NATIVE_AGENT_LOAD_TARGET_FIELDS,
     RegistryByteBudgetError,
     encode_registry_for_write,
     normalize_registry,
@@ -500,7 +501,9 @@ def main() -> int:
 
     event_name = payload.get("hook_event_name")
     if event_name == "PreToolUse":
-        if not _resume_association_is_known(payload):
+        tool = payload.get("tool_name")
+        may_load = isinstance(tool, str) and tool in NATIVE_AGENT_LOAD_TARGET_FIELDS
+        if not may_load and not _resume_association_is_known(payload):
             _deny_pretool(
                 {
                     "error_code": "spawn_capacity_unavailable",
@@ -512,10 +515,14 @@ def main() -> int:
             from the_hive.server import (
                 activate_native_agent_resume,
                 native_hook_source_context,
+                reserve_native_agent_load,
             )
 
             with native_hook_source_context():
-                result = activate_native_agent_resume(payload)
+                if may_load:
+                    result = reserve_native_agent_load(payload)
+                else:
+                    result = activate_native_agent_resume(payload)
         except Exception:
             result = {
                 "allowed": False,

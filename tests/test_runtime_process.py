@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import contextlib
+import array
 import errno
 import json
 import os
@@ -8,7 +9,9 @@ from pathlib import Path
 import secrets
 import selectors
 import signal
+import socket
 import stat
+import struct
 import subprocess
 import threading
 import time
@@ -24,6 +27,245 @@ requires_user_systemd = pytest.mark.skipif(
     os.environ.get("THE_HIVE_SYSTEMD_USER_IT") != "1",
     reason="systemd_user_it_disabled",
 )
+
+
+@pytest.mark.parametrize("failure", [None, "missing", "duplicate", "wrong_phase"])
+def test_producer_mount_packet_binds_only_exact_keeper_descriptors(failure):
+    from the_hive.runtime_layout import RUNTIME_PRODUCER_ABI
+    from the_hive.runtime_process import ProducerHold, ProjectProducer
+
+    owner = ProjectProducer()
+    owner._fds = {}
+    control, keeper = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    owner._control = control
+    with control, keeper, contextlib.ExitStack() as resources:
+        names = ("mnt", "user", "pid", "net", "ipc", "uts")
+        paths = ("/", "/proc/self/mountinfo", *(f"/proc/self/ns/{n}" for n in names))
+        original = []
+        for path in paths:
+            fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+            original.append(fd)
+            resources.callback(os.close, fd)
+        descriptors = original[:]
+        if failure == "missing":
+            descriptors.pop()
+        elif failure == "duplicate":
+            descriptors[-1] = descriptors[-2]
+        before = set(os.listdir("/proc/self/fd"))
+        phase = 1 if failure == "wrong_phase" else 2
+        keeper.sendmsg(
+            [struct.pack("=IIii", RUNTIME_PRODUCER_ABI, phase, 0, 0)],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors))],
+        )
+        deadline = time.monotonic_ns() + 1_000_000_000
+        if failure is not None:
+            with pytest.raises(ProducerHold):
+                owner._packet(phase, deadline)
+            assert owner._fds == {}
+            assert set(os.listdir("/proc/self/fd")) == before
+            return
+        try:
+            assert owner._packet(phase, deadline) == 0
+            root, mountinfo = owner._mounted_descriptors()
+            assert os.fstat(root).st_ino == os.fstat(original[0]).st_ino
+            assert not os.get_inheritable(root) and not os.get_inheritable(mountinfo)
+            assert len(set(os.listdir("/proc/self/fd")) - before) == 2
+            assert owner._mounted_rows() == owner._mounted_rows()
+            for name, fd in zip(names, original[2:], strict=True):
+                info = os.fstat(fd)
+                assert owner._mounted_namespaces[name] == (info.st_dev, info.st_ino)
+        finally:
+            owner._close_mount_observation()
+        assert set(os.listdir("/proc/self/fd")) == before
+
+
+@pytest.mark.parametrize("verdict", [b"A", b"U", b"", b"C"])
+def test_producer_releases_ram_only_after_bound_post_exit_reference_proof(monkeypatch, verdict):
+    from dataclasses import dataclass
+    from the_hive import runtime_process as runtime
+
+    @dataclass(frozen=True)
+    class Claim:
+        claim_id: str
+        fence: int
+
+    class ReadyAfterTeardown:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def register(self, _fd, _event):
+            pass
+
+        def select(self, _timeout):
+            assert commands == [b"T"]
+            return [object()]
+
+    root, connected = socket.socketpair()
+    owner = runtime.ProjectProducer()
+    owner.run = SimpleNamespace(medium="ram")
+    owner.pid, owner.pidfd, owner.ticket = 101, -1, object()
+    owner.phase, owner._deadline = "results_durable", time.monotonic_ns() + 5_000_000_000
+    owner._ram_token = reservation = object()
+    owner._runtime = {"holder_pid": 101}
+    owner._mount = {"root_device": 219, "mount_id": 42}
+    owner._results, owner._end = {"manifest_digest": "result", "persistence_receipt": "fsync"}, "end"
+    owner._teardown = None
+    owner.artifacts = SimpleNamespace(canonical_path=Path("/"))
+    claim = Claim("test", 7)
+    commands, observed, finished = [], [], []
+
+    def post_exit(connection):
+        assert connection is root and commands == [b"T"] and observed == ["wait", "scope"]
+        observed.append("post-exit")
+        return verdict
+
+    def waitid(*_args):
+        observed.append("wait")
+        return SimpleNamespace(si_pid=101, si_code=os.CLD_EXITED, si_status=0)
+
+    def scope_empty(_ticket):
+        observed.append("scope")
+        return True
+
+    def finish_ram(token, current_claim, evidence, **_kwargs):
+        assert token is reservation and current_claim is claim and evidence.claim_fence == claim.fence
+        evidence._revalidate()
+        finished.append("ram")
+        return "released"
+
+    def finish_producer(_run, current_claim, issuer):
+        assert current_claim is claim
+        assert issuer.revalidate_teardown(owner._runtime, owner._results) == owner._teardown
+        finished.append("producer")
+
+    owner.scope_owner = SimpleNamespace(observe_empty=scope_empty, close_empty=lambda _ticket: None)
+    owner.store = SimpleNamespace(
+        claim_producer_end=lambda *_args, **_kwargs: claim,
+        record_ram_runtime_end=lambda token, *_args, **_kwargs: token,
+        claim_ram_teardown=lambda token, *_args, **_kwargs: (token, claim),
+        finish_ram_teardown=finish_ram,
+        finish_producer=finish_producer,
+    )
+    monkeypatch.setattr(runtime, "begin_producer_teardown", lambda *_args, **_kwargs: root)
+    monkeypatch.setattr(runtime, "inspect_after_producer_exit", post_exit)
+    monkeypatch.setattr(runtime.os, "waitid", waitid)
+    monkeypatch.setattr(runtime.selectors, "DefaultSelector", ReadyAfterTeardown)
+    monkeypatch.setattr(owner, "_command", commands.append)
+    monkeypatch.setattr(owner, "_packet", lambda phase, _deadline: 0 if phase == 4 else pytest.fail("unexpected phase"))
+    monkeypatch.setattr(owner, "_ram_identity", lambda: SimpleNamespace())
+    monkeypatch.setattr(owner, "_ram_mounted", lambda: SimpleNamespace())
+    monkeypatch.setattr(owner, "_producer_reference_target", lambda: ((7, 81), 219, 42))
+    monkeypatch.setattr(owner, "revalidate_completed", lambda _identity: None)
+    monkeypatch.setattr(owner, "_verify_results", lambda: None)
+    monkeypatch.setattr(owner, "_close_mount_observation", lambda: None)
+    monkeypatch.setattr(owner, "_close_handles", lambda: None)
+
+    with root, connected, contextlib.ExitStack() as resources:
+        if verdict == b"C":
+            owner._finish(resources)
+            assert owner._teardown and finished == ["ram", "producer"]
+            assert owner._ram_token == "released" and owner.phase == "ended"
+        else:
+            with pytest.raises(runtime.ProducerHold, match="producer_foreign_holder"):
+                owner._finish(resources)
+            assert owner._teardown is None and finished == []
+            assert owner._ram_token is reservation and owner.phase == "teardown_claimed"
+        assert observed.count("post-exit") == 1
+
+
+@pytest.mark.parametrize("outcome", ["timeout", "interrupt", "cancel", "released"])
+def test_project_producer_orders_exec_against_start_abandonment(
+    monkeypatch: pytest.MonkeyPatch, outcome: str
+) -> None:
+    from the_hive.producer_handle import ProducerHandle
+    from the_hive.runtime_process import BoundedProcessResult, ProducerHold, ProjectProducer
+
+    owner = ProjectProducer()
+    owner.phase = "bound"
+    owner.pid = -1
+    owner.run = SimpleNamespace(producer_id="held-start")
+    owner.artifacts = SimpleNamespace(canonical_path=Path("/"))
+    handle = ProducerHandle(owner, transport="pipes", rows=24, columns=80)
+    owner.process_handle = handle
+    allow_exec_check = threading.Event()
+    allow_family_end = threading.Event()
+    commands: list[bytes] = []
+    lifecycle: list[str] = []
+
+    def run(*_args, **_kwargs):
+        allow_exec_check.wait()
+        owner._release_user_exec_locked()
+        assert allow_family_end.wait(5)
+        owner.phase = "family_ended"
+        lifecycle.append("family_ended")
+        return BoundedProcessResult(0, "", "")
+
+    def persist():
+        lifecycle.append("results_durable")
+
+    def finish():
+        lifecycle.append("ended")
+        owner.phase = "ended"
+
+    monkeypatch.setattr(owner, "run_process", run)
+    monkeypatch.setattr(owner, "_check_ram_mount", lambda: None)
+    monkeypatch.setattr(owner, "_verify_executable", lambda: None)
+    monkeypatch.setattr(owner, "_command", commands.append)
+    monkeypatch.setattr(owner, "persist_results", persist)
+    monkeypatch.setattr(owner, "finish", finish)
+    owner._output_complete = True
+    if outcome == "interrupt":
+        def interrupt(*_args, **_kwargs):
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(handle._condition, "wait_for", interrupt)
+    elif outcome == "cancel":
+        def cancel(predicate, **_kwargs):
+            handle.cancel()
+            return predicate()
+
+        monkeypatch.setattr(handle._condition, "wait_for", cancel)
+    elif outcome == "released":
+        allow_exec_check.set()
+
+    def start():
+        return handle._start(
+            ("/usr/bin/true",), {}, stdin=b"", timeout_seconds=10,
+            stdout_limit=1024, stderr_limit=1024,
+            startup_timeout_seconds=5 if outcome == "released" else 0,
+        )
+
+    try:
+        if outcome == "released":
+            assert start() is handle
+            handle.cancel()
+            handle.cancel(force=True)
+            assert handle._take()[2] == (b"G", b"C")
+            assert handle.wait(0) is None
+            assert not handle.status().complete
+        else:
+            error = KeyboardInterrupt if outcome == "interrupt" else ProducerHold
+            with pytest.raises(error):
+                start()
+    finally:
+        allow_exec_check.set()
+        allow_family_end.set()
+        assert handle._thread is not None
+        handle._thread.join(timeout=5)
+        assert not handle._thread.is_alive()
+    if outcome == "released":
+        assert commands == [b"X"]
+        assert handle.wait(0).returncode == 0
+        assert handle.status().complete
+        assert lifecycle == ["family_ended", "results_durable", "ended"]
+        return
+    assert commands == []
+    assert lifecycle == []
+    assert owner.phase == "bound"
+    assert isinstance(handle._error, ProducerHold)
 
 
 def _owned_test_child():
@@ -502,6 +744,19 @@ def test_g5_scope_reference_requires_same_invocation_and_empty_bound_cgroup(
     (cgroup / "cgroup.events").unlink()
     (cgroup / "cgroup.procs").unlink()
     cgroup.rmdir()
+    snapshots = 0
+
+    def unloading(args, *, environment, deadline):
+        nonlocal snapshots
+        snapshots += 1
+        response = fake_systemctl(args, environment=environment, deadline=deadline)
+        snapshot.update({"ControlGroup": "", "InvocationID": "", "LoadState": "not-found"})
+        return response
+
+    monkeypatch.setattr(runtime_process, "_systemctl", unloading)
+    assert runtime_process.g5_scope_is_empty(identity)
+    assert snapshots == 2
+    monkeypatch.setattr(runtime_process, "_systemctl", fake_systemctl)
     snapshot.update({"ControlGroup": "", "InvocationID": "", "LoadState": "not-found"})
     assert runtime_process.g5_scope_is_empty(identity)
 
@@ -1226,6 +1481,8 @@ def test_bounded_runner_terminates_its_bound_cgroup_without_a_manager_stop(
 
 
 def test_runtime_spawn_helper_has_a_compiled_glibc_header_contract() -> None:
+    from inspect import getsource
+
     import the_hive.runtime_process as runtime_process
 
     helper = Path(runtime_process.__file__).with_name("runtime_spawn_helper.c")
@@ -1236,8 +1493,15 @@ def test_runtime_spawn_helper_has_a_compiled_glibc_header_contract() -> None:
     assert "__GLIBC_PREREQ(2, 39)" in helper_source
     assert "POSIX_SPAWN_SETSID" in helper_source
     assert "pidfd_spawnp" in helper_source
-    assert "create_string_buffer" not in runner_source
     assert "_SPAWN_BUFFER_BYTES" not in runner_source
+    for spawn_path in (
+        runtime_process._NativeSpawnHelper,
+        runtime_process._load_runtime_spawn_helper,
+        runtime_process._spawn_with_pidfd,
+        runtime_process._owned_native_entry,
+        runtime_process._producer_native_entry,
+    ):
+        assert "create_string_buffer" not in getsource(spawn_path)
 
 
 def test_default_runtime_image_loads_its_manifest_bound_native_helper(

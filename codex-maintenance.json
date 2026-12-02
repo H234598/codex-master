@@ -51,25 +51,25 @@
       "repo_id": "corosync-qnetd-openwrt-mips"
     },
     {
-      "config_digest": "sha256:cd606aab64c65f58f8aebde29c2cd4fe968ebf9c98a0a99d490137b3b73d8ac9",
+      "config_digest": "sha256:70f5d1b51919383b0a7e482140878724eaf8edb4a383bfc135aaf7487b851906",
       "default_branch": "main",
       "project_container": "/home/teladi/Projekte/CatMed",
       "remote_identity": "https://github.com/Telacore/CatMed.git",
-      "repo_id": "CatMed"
+      "repo_id": "catmed"
     },
     {
-      "config_digest": "sha256:ed6d4a9bd3f6bda3f0378e284c1ec4f0957397ebc7f4624c591719a291bd317e",
+      "config_digest": "sha256:dfbbc8a0864a485007dad93b359724d8e11f0f8baedac771a45c9b2cc814486d",
       "default_branch": "main",
       "project_container": "/home/teladi/Projekte/ATPlayer",
       "remote_identity": "https://github.com/H234598/ATPlayer.git",
-      "repo_id": "ATPlayer"
+      "repo_id": "atplayer"
     },
     {
-      "config_digest": "sha256:7bbccc10872791702b5c4bf9fcded01f9e2fad337dc71dab0a9a039b0973cbb1",
+      "config_digest": "sha256:1e1f38e790d3a8ce20e27aabc808ade432a5add062ace107455f1faf5dd8d0b6",
       "default_branch": "main",
       "project_container": "/home/teladi/Projekte/Virt-Mic-Paw",
       "remote_identity": "https://github.com/H234598/Virt-Mic-Paw.git",
-      "repo_id": "Virt-Mic-Paw"
+      "repo_id": "virt-mic-paw"
     },
     {
       "config_digest": "sha256:7e9954866659639d5de8a5f76233b4799be6df9ed4199b3f51ca1ebbb15f7e73",
@@ -84,6 +84,20 @@
       "project_container": "/home/teladi/Projekte/turing-smart-screen-python",
       "remote_identity": "https://github.com/mathoudebine/turing-smart-screen-python",
       "repo_id": "turing-smart-screen-python"
+    },
+    {
+      "config_digest": "sha256:7e3c26f54276c0d473e95a933b0d88140a7d3391ea9a1b136a3ef45ffdec911b",
+      "default_branch": "master",
+      "project_container": "/home/teladi/Projekte/cinnamon-spices-applets",
+      "remote_identity": "https://github.com/H234598/cinnamon-spices-applets.git",
+      "repo_id": "cinnamon-spices-applets"
+    },
+    {
+      "config_digest": "sha256:66a6f7140f03032950f150a497453b83e30c7d43a1d13086f99f0bb7ea44742e",
+      "default_branch": "neo",
+      "project_container": "/home/teladi/Projekte/sd-webui-forge-neo",
+      "remote_identity": "https://github.com/Haoming02/sd-webui-forge-classic",
+      "repo_id": "sd-webui-forge-neo"
     }
   ],
   "schema_version": 1

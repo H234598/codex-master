@@ -1887,10 +1887,15 @@ class CodegraphProjectionTest(unittest.TestCase):
         lifecycle.binding_for_source.return_value = expected
         lease = SimpleNamespace(binding=dataclass_replace(expected, inode=9))
         lifecycle.begin_use.return_value = lease
-        producer = Path("/tmp/private-producer")
+        project_tmp_root = root / ".hive" / "tmp"
+        producer = project_tmp_root / "private-producer"
         lifecycle.create_temporary_producer.return_value = producer
-        with patch.object(
-            server_module, "_worktree_lifecycle_store", return_value=lifecycle
+        with (
+            patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
+            patch.object(
+                server_module, "_managed_worktree_temporary_root",
+                return_value=project_tmp_root,
+            ) as project_root,
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_changed"
@@ -1902,14 +1907,23 @@ class CodegraphProjectionTest(unittest.TestCase):
                     assignment_id="assignment",
                     expected_binding=expected,
                 )
+        project_root.assert_called_once_with(lease.binding)
+        self.assertEqual(
+            lifecycle.create_temporary_producer.call_args.kwargs["project_tmp_root"],
+            project_tmp_root,
+        )
         lifecycle.abort_temporary_producer_before_spawn.assert_called_once()
         self.assertEqual(
             lifecycle.abort_temporary_producer_before_spawn.call_args.args,
             (lease, producer),
         )
         lifecycle.abort_temporary_producer_before_spawn.side_effect = OSError("failed")
-        with patch.object(
-            server_module, "_worktree_lifecycle_store", return_value=lifecycle
+        with (
+            patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
+            patch.object(
+                server_module, "_managed_worktree_temporary_root",
+                return_value=project_tmp_root,
+            ),
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_cleanup_unverified"
@@ -23341,7 +23355,8 @@ google_accounts:
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 output = set(completed.stdout.splitlines())
-                self.assertIn(f"TMPDIR={temp_dir}", output)
+                for name in ("TMPDIR", "TMP", "TEMP"):
+                    self.assertIn(f"{name}={temp_dir}", output)
                 self.assertIn("THE_HIVE_MCP=1", output)
                 self.assertIn("CODEX_AGENT_MCP=1", output)
                 if managed:
@@ -49632,7 +49647,13 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         (home / ".local" / "lib").mkdir(mode=0o700, parents=True, exist_ok=True)
         pin_store = home / ".local" / "state" / "the-hive" / "hook-session-pins-v1"
         if not pin_store.exists():
-            installer["HookSessionPinStoreV1"].create_at(pin_store)
+            host_parent = root / "fixture-host"
+            host_parent.mkdir(mode=0o700)
+            host_store = HiveStateStore(host_parent / "state")
+            with patch.object(
+                HiveStateStore, "canonical_host", return_value=host_store
+            ):
+                installer["HookSessionPinStoreV1"].create_at(pin_store)
         release_root = home / ".local" / "lib" / "the-hive-runtime"
         installer["_build_runtime_image"](
             repository=self._release_source_root,
@@ -50710,10 +50731,9 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
             target = Path(tmpdir) / "systemd-user"
             target.mkdir()
             for name in (self.service_name, self.slice_name):
-                source = source_root / "systemd" / "user" / name
                 destination = target / name
-                destination.write_bytes(source.read_bytes())
-                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+                destination.write_bytes(self._release_unit_bytes(name))
+                destination.chmod(0o644)
             states = self._states(service_state="active", service_enabled="enabled")
             states[self.service_name].update(
                 {
@@ -50757,8 +50777,27 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
                 result = server_module.resource_monitor_status(
                     root=source_root, systemd_user_dir=target
                 )
+                monitor_unit = target / self.service_name
+                template = source_root / "systemd" / "user" / self.service_name
+                monitor_unit.write_bytes(template.read_bytes())
+                stale = server_module.resource_monitor_status(
+                    root=source_root, systemd_user_dir=target
+                )
+                with patch.object(
+                    server_module,
+                    "_resource_monitor_read_release_sources",
+                    side_effect=AgentError("resource_monitor_release_binding_invalid"),
+                ):
+                    untrusted = server_module.resource_monitor_status(
+                        root=source_root, systemd_user_dir=target
+                    )
 
         self.assertTrue(result["ok"])
+        self.assertTrue(result["checks"]["monitor_unit"]["materialized"])
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["checks"]["monitor_unit"]["state"], "stale")
+        self.assertFalse(untrusted["ok"])
+        self.assertEqual(untrusted["checks"]["monitor_unit"]["state"], "source_invalid")
         self.assertTrue(result["checks"]["slice_runtime"]["real_fragment"])
         self.assertTrue(result["checks"]["slice_runtime"]["monitor_child"])
         self.assertTrue(result["checks"]["snapshot"]["fresh"])
@@ -50771,17 +50810,24 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
     def test_doctor_requires_manual_hook_trust_or_new_session_without_fresh_native_coverage(
         self,
     ) -> None:
-        with patch.object(
-            server_module,
-            "native_hook_coverage_status",
-            return_value={
-                "manifest_installed": True,
-                "fresh_native_coverage": False,
-                "coverage_state": "stale",
-                "action": "manual_hook_trust_or_new_session_required",
-                "ok": False,
-            },
-            create=True,
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=()),
+            ),
+            patch.object(
+                server_module,
+                "native_hook_coverage_status",
+                return_value={
+                    "manifest_installed": True,
+                    "fresh_native_coverage": False,
+                    "coverage_state": "stale",
+                    "action": "manual_hook_trust_or_new_session_required",
+                    "ok": False,
+                },
+            ),
         ):
             result = server_module.doctor()
 
@@ -50793,16 +50839,23 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         self.assertEqual(check["action"], "manual_hook_trust_or_new_session_required")
 
     def test_doctor_accepts_fresh_v2_native_session_coverage(self) -> None:
-        with patch.object(
-            server_module,
-            "native_hook_coverage_status",
-            return_value={
-                "manifest_installed": True,
-                "fresh_native_coverage": True,
-                "coverage_state": "fresh_v2",
-                "ok": True,
-            },
-            create=True,
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=()),
+            ),
+            patch.object(
+                server_module,
+                "native_hook_coverage_status",
+                return_value={
+                    "manifest_installed": True,
+                    "fresh_native_coverage": True,
+                    "coverage_state": "fresh_v2",
+                    "ok": True,
+                },
+            ),
         ):
             result = server_module.doctor()
 
@@ -50812,6 +50865,58 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         self.assertTrue(check["manifest_installed"])
         self.assertTrue(check["fresh_native_coverage"])
         self.assertNotIn("action", check)
+
+    @staticmethod
+    def _unavailable_mcp_health():
+        return SimpleNamespace(
+            canonical_cli_available=True,
+            client_binding_available=False,
+            registration={"reason": "fixture", "ok": False},
+            client_config={"name": "mcp_client_configuration", "ok": False},
+        )
+
+    def test_doctor_reports_unavailable_tmux_route_and_keeps_other_checks(self) -> None:
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=("a",)),
+            ),
+            patch.object(
+                server_module, "agent_config",
+                return_value={"session": "fixture-a", "home": self._lease_layout_root, "runner": Path("/bin/sh")},
+            ),
+            patch.object(
+                server_module, "agent_home_process_summary",
+                return_value={
+                    "home": "not_returned",
+                    "process_count": 0,
+                    "external_process_count": 0,
+                    "managed_process_count": 0,
+                    "external_processes": [],
+                    "external_processes_truncated": False,
+                },
+            ),
+            patch.object(
+                server_module, "tmux_alive",
+                side_effect=AgentError("private tmux routing metadata is invalid"),
+            ),
+            patch.object(
+                server_module, "pane_pid", side_effect=AssertionError("route unavailable")
+            ),
+            patch.object(server_module, "native_hook_coverage_status", return_value={"ok": True}),
+        ):
+            result = server_module.doctor()
+
+        checks = {check["name"]: check for check in result["checks"]}
+        self.assertIsNone(checks["agent_a_tmux_session_state"]["running"])
+        self.assertFalse(checks["agent_a_tmux_session_state"]["ok"])
+        self.assertEqual(
+            checks["agent_a_single_identity_guard"]["state"], "tmux_routing_unavailable"
+        )
+        self.assertFalse(checks["agent_a_single_identity_guard"]["ok"])
+        self.assertTrue(checks["native_hook_coverage"]["ok"])
 
     def test_install_resource_monitor_rolls_back_when_parent_rebound_before_daemon_reload(
         self,

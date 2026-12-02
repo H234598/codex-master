@@ -7,7 +7,7 @@ access is injected so the boundary can be tested without a live MCP.
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import contextvars
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -20,6 +20,7 @@ import re
 import secrets
 import stat
 import subprocess
+import threading
 from typing import Any, Callable, Iterator, Mapping
 
 
@@ -151,17 +152,69 @@ class HeadlessWriteScopeStore:
         state_root: Path,
         *,
         git_runner: GitRunner | None = None,
+        storage_registry: object | None = None,
     ) -> None:
         self.state_root = Path(state_root).expanduser()
         if not self.state_root.is_absolute():
             self.state_root = Path.cwd() / self.state_root
         self.state_root = Path(os.path.abspath(self.state_root))
+        from the_hive.hive.repositories import RepositoryRegistry
+
+        if (
+            storage_registry is not None
+            and type(storage_registry) is not RepositoryRegistry
+        ):
+            raise ValueError("headless_storage_registry_invalid")
+        self.storage_registry = (
+            storage_registry  # Borrowed; never closed by this owner.
+        )
         self.git_runner = git_runner or _default_git_runner
+        self._journal_owner = contextvars.ContextVar(
+            "headless_scope_journal_owner", default=None
+        )
         self._journal_state_fd: contextvars.ContextVar[int | None] = (
             contextvars.ContextVar(
                 "headless_write_scope_journal_state_fd", default=None
             )
         )
+
+    @contextmanager
+    def _hold_registered_worktree(self, repository_root: Path, worktree_path: Path):
+        repository = self._real_directory(repository_root)
+        worktree = self._real_directory(worktree_path)
+        registry = self.storage_registry
+        if registry is None:
+            yield
+            return
+        matches = [
+            binding
+            for binding in registry._bindings.values()
+            if binding.local_root == repository
+        ]
+        if len(matches) != 1 or matches[0].common_git_identity is None:
+            raise self._failure(
+                "headless_attestation_invalid",
+                "repository is not uniquely registered",
+                "retain the original project registry and its source binding",
+            )
+        binding = matches[0]
+        with registry.storage_access(
+            binding.repo_id,
+            common_git_identity=binding.common_git_identity.key,
+            expected_generation=registry.storage_generation,
+        ) as access:
+            collection = access.collection("worktrees")
+            if worktree.parent != collection.canonical_path:
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "worktree is outside the registered collection",
+                    "create a worktree in the original project's worktree collection",
+                )
+            access.revalidate()
+            collection.revalidate()
+            yield
+            collection.revalidate()
+            access.revalidate()
 
     def create(
         self,
@@ -172,23 +225,42 @@ class HeadlessWriteScopeStore:
         base_ref: str | None,
         managed_worktree_root: Path | None = None,
     ) -> ScopeAttestation:
+        with self._hold_registered_worktree(repository_root, worktree_path):
+            return self._create_registered(
+                agent_id,
+                repository_root,
+                worktree_path,
+                base_ref=base_ref,
+                managed_worktree_root=managed_worktree_root,
+            )
+
+    def _create_registered(
+        self,
+        agent_id: str,
+        repository_root: Path,
+        worktree_path: Path,
+        *,
+        base_ref: str | None,
+        managed_worktree_root: Path | None,
+    ) -> ScopeAttestation:
         agent_id = self._require_text(agent_id, "agent_id", 200)
         repository = self._real_directory(repository_root)
         worktree = self._real_directory(worktree_path)
-        allowed = self._is_within(worktree, repository)
-        if managed_worktree_root is not None:
-            root = self._real_directory(managed_worktree_root)
-            allowed = (
-                repository.name == "repo"
-                and root == repository.parent / ".hive" / "worktrees"
-                and worktree.parent == root
-            )
-        if not allowed:
-            raise self._failure(
-                "headless_attestation_invalid",
-                "worktree is outside the attested repository",
-                "create a Masterjet-managed worktree inside the repository",
-            )
+        if self.storage_registry is None:
+            allowed = self._is_within(worktree, repository)
+            if managed_worktree_root is not None:
+                root = self._real_directory(managed_worktree_root)
+                allowed = (
+                    repository.name == "repo"
+                    and root == repository.parent / ".hive" / "worktrees"
+                    and worktree.parent == root
+                )
+            if not allowed:
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "worktree is outside the attested repository",
+                    "create a Masterjet-managed worktree inside the repository",
+                )
         repo_identity = self._git_identity(repository)
         worktree_identity = self._git_identity(worktree)
         if repo_identity["top"] != repository or worktree_identity["top"] != worktree:
@@ -422,6 +494,74 @@ class HeadlessWriteScopeStore:
                 )
             return attestation
 
+    def revalidate_running(
+        self,
+        binding: ScopeBinding,
+        repository_root: Path,
+        *,
+        provider_generation: int | str,
+    ) -> ScopeAttestation:
+        """Keep the original fence while allowing the assigned writes/commits.
+
+        This is not finalize and does not authorize new paths. The caller keeps
+        its original StorageAccess and the real Lifecycle UseLease alive.
+        """
+        self._require_generation(provider_generation)
+        if provider_generation != binding.provider_generation:
+            raise self._failure(
+                "headless_assignment_generation_changed",
+                "provider generation changed",
+                "retain the active run and resolve its binding",
+            )
+        with self._locked():
+            attestation = self._read_unlocked(binding.attestation_id)
+            if (
+                attestation.lifecycle != "bound"
+                or attestation.assignment_id != binding.assignment_id
+            ):
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "active scope is no longer bound",
+                    "retain the active run and resolve its binding",
+                )
+            self._verify_binding_identity(
+                attestation,
+                binding,
+                repository=self._real_directory(repository_root),
+                allow_descendant=True,
+            )
+            if (
+                self._verify_declared_paths(
+                    attestation.worktree_path, binding.declared_write_paths
+                )
+                != binding.declared_write_paths
+            ):
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "declared paths changed type",
+                    "retain the active run and resolve its binding",
+                )
+            return attestation
+
+    @contextmanager
+    def producer_guard(self, binding: ScopeBinding) -> Iterator[None]:
+        """Hold the original scope journal before producer host/local locks."""
+        with self._locked():
+            attestation = self._read_unlocked(binding.attestation_id)
+            if attestation.lifecycle != "bound":
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "scope is not bound",
+                    "retain the producer and resolve its original scope",
+                )
+            self._verify_binding_identity(
+                attestation,
+                binding,
+                repository=self._real_directory(binding.repository_root),
+                allow_descendant=True,
+            )
+            yield
+
     def finalize(self, binding: ScopeBinding) -> ScopeResult:
         result: ScopeResult | None = None
         with self._locked():
@@ -511,6 +651,47 @@ class HeadlessWriteScopeStore:
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
+        held = self._journal_state_fd.get()
+        if held is not None:
+            if self._journal_owner.get() != (os.getpid(), threading.get_ident()):
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "journal owner was inherited or transferred",
+                    "retain the original owner and acquire a fresh journal context",
+                )
+            self._verify_journal_directory_fd(held)
+            yield
+            return
+        from the_hive.hive.state import _PROCESS_LOCK_HELD, _WITNESS_LOCK_HELD
+
+        if getattr(_PROCESS_LOCK_HELD, "values", None) or getattr(
+            _WITNESS_LOCK_HELD, "values", None
+        ):
+            raise self._failure(
+                "headless_lock_order_violation",
+                "journal must precede lifecycle Witness/State locks",
+                "acquire the original journal before entering the lifecycle transaction",
+            )
+        with ExitStack() as stack:
+            registry = self.storage_registry
+            if registry is not None:
+                for key in sorted(registry._bindings):
+                    binding = registry.get(key)
+                    if binding.common_git_identity is None:
+                        raise ValueError("headless_storage_binding_unavailable")
+                    access = stack.enter_context(
+                        registry.storage_access(
+                            key,
+                            common_git_identity=binding.common_git_identity.key,
+                            expected_generation=registry.storage_generation,
+                        )
+                    )
+                    access.revalidate()
+            with self._locked_journal():
+                yield
+
+    @contextmanager
+    def _locked_journal(self) -> Iterator[None]:
         self._ensure_state_dir()
         directory_flags = (
             os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_NOFOLLOW", 0)
@@ -536,17 +717,20 @@ class HeadlessWriteScopeStore:
                 "repair the Masterjet attestation store before retrying",
             ) from exc
         journal_token = self._journal_state_fd.set(directory_fd)
+        owner_token = self._journal_owner.set((os.getpid(), threading.get_ident()))
         try:
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+            except OSError as exc:
+                raise self._failure(
+                    "headless_attestation_invalid",
+                    "attestation journal lock operation failed",
+                    "repair the Masterjet attestation store before retrying",
+                ) from exc
             yield
-        except OSError as exc:
-            raise self._failure(
-                "headless_attestation_invalid",
-                "attestation journal lock operation failed",
-                "repair the Masterjet attestation store before retrying",
-            ) from exc
         finally:
             with_context_close(fd)
+            self._journal_owner.reset(owner_token)
             self._journal_state_fd.reset(journal_token)
             with_context_close(directory_fd)
 

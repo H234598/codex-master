@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,7 @@ from the_hive.runtime_migration_policy import (
 
 COMMON_POLICY_PATH = Path(__file__).with_name("markdown") / "common.md"
 MAX_COMMON_POLICY_BYTES = 64 * 1024
+MAX_HOST_INSTRUCTIONS_BYTES = 256 * 1024
 
 _HEADER_PREFIX = b"<!-- codex-master-common-policy:"
 _HEADER_SUFFIX = b" -->"
@@ -59,14 +62,24 @@ class CommonPolicyContract:
         ):
             raise CommonPolicyError("common_policy_class_profile_invalid")
         class_file_name = f"AGENTS.class-{class_profile}.md"
+        webarchive_path = (
+            Path(__file__).resolve().parent
+            / "markdown"
+            / "Webarchive-Recherche-Fallbacks.md"
+        )
+        webarchive_reference = (
+            "\n\n## Webarchive reference\n\n"
+            f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{webarchive_path}` "
+            "lesen. Die Diensteliste nur bei Bedarf laden.\n"
+        ).encode("utf-8")
         codex_bytes = self.common_bytes + (
             "\n\n## Active class profile\n\n"
             f"Read `./{class_file_name}` before acting. "
             "Only that class profile is active in this home.\n"
-        ).encode("utf-8")
+        ).encode("utf-8") + webarchive_reference
         gemini_bytes = self.common_bytes + (
             f"\n\n## Active class profile\n\n@./{class_file_name}\n"
-        ).encode("utf-8")
+        ).encode("utf-8") + webarchive_reference
         return CommonPolicyProjections(
             class_file_name=class_file_name,
             codex=_provider_projection(self, codex_bytes),
@@ -239,3 +252,56 @@ def load_common_policy(path: str | Path = COMMON_POLICY_PATH) -> CommonPolicyCon
         common_digest=hashlib.sha256(content).hexdigest(),
         common_bytes=content,
     )
+
+
+def _host_instructions_binding(path: Path) -> tuple[str, str]:
+    """Bind the runtime owner's explicit source without copying its policy.
+
+    Never infer this path from a worker HOME, CWD, account, or local-host default.
+    The provider digest includes both the configured path and its current bytes,
+    so a source edit invalidates the existing managed-artifact staleness check.
+    """
+
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or any(ord(character) < 32 or ord(character) == 127 for character in str(path))
+        or any(character in str(path) for character in "<>")
+    ):
+        raise CommonPolicyError("host_instructions_path_invalid")
+    try:
+        if path.resolve(strict=True) != path:
+            raise CommonPolicyError("host_instructions_path_invalid")
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise CommonPolicyError("host_instructions_unavailable")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            opened = os.fstat(source.fileno())
+            content = source.read(MAX_HOST_INSTRUCTIONS_BYTES + 1)
+            after = os.fstat(source.fileno())
+        current = path.lstat()
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, CommonPolicyError):
+            raise
+        raise CommonPolicyError("host_instructions_unavailable") from None
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    if any(identity(info) != identity(before) for info in (opened, after, current)):
+        raise CommonPolicyError("host_instructions_changed")
+    if not content or len(content) > MAX_HOST_INSTRUCTIONS_BYTES:
+        raise CommonPolicyError("host_instructions_size_invalid")
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CommonPolicyError("host_instructions_encoding_invalid") from None
+    return str(path), hashlib.sha256(content).hexdigest()

@@ -1,4 +1,4 @@
-<!-- codex-master-common-policy:{"generation":13,"schema_version":1} -->
+<!-- codex-master-common-policy:{"generation":14,"schema_version":1} -->
 
 # Common Hive context
 
@@ -153,6 +153,40 @@ Diese Regel gilt auch beim Fortsetzen oder Resumen.
 - Ein selbst gesetztes Prüf-, Review-, Warte- oder Berichtszeitfenster und sein Ablauf belegen für sich keinen Produktfehler. Fehlende oder verspätete Rückmeldungen sind als offene Evidenz zu behandeln, nicht als bestätigter Defekt oder grüner Abschluss.
 - Vorliegende gültige Ergebnisse und laufende Arbeit bleiben erhalten. Setze am belegten Stand fort; verlängere ein frei gewähltes Zeitfenster bei Bedarf, statt allein wegen seines Ablaufs Arbeit neu zu starten, Quellen zu ändern oder zusätzliche Reparaturrunden zu eröffnen. Eine neue Reparatur braucht einen konkret belegten Fehler oder eine begründete Fehlerannahme.
 - Tatsächliche Sicherheits-, Plattform-, Ressourcen-, Eigentums- und verbindliche Produktgrenzen bleiben wirksam. Ein harter Abbruch wird als solcher berichtet und erteilt weder Reparatur- noch Umgehungsautorität. Die festgelegten Antwortprüfintervalle bleiben unverändert; notwendige Prüfnachweise dürfen weder entfallen noch als bestanden erfunden werden.
+
+## Hive-weite Speicherordnung und automatische Bereinigung
+
+„Hive-weit“ umfasst alle Projekte, Hosts, Rollen, Anbieter und unterstützten
+Ausführungswege. Verwende die registrierte Projektablage, die zuständige
+Wartung und die Aufbewahrungsfristen der kanonischen Hostanweisungen und des
+Speicherordnungsplans.
+
+- Reguläre Starts und Wiederaufnahmen binden Projekt, zuständige Instanz,
+  Datenträger, Worktree und Ausgaben an dieselbe dauerhafte Laufkennung. Sichere
+  benötigte Ergebnisse und belege das tatsächliche Ende des Prozessverbunds.
+  Bei unklarem Status bleibt der Lauf geschützt.
+- Builds und Tests verwenden gemeinsame, passend versionierte SDKs und Caches
+  innerhalb der vorgesehenen Vertrauensgrenze. Ihre veränderlichen Ausgaben
+  bleiben pro Lauf getrennt. Eigene Toolkopien werden begründet, registriert und
+  nach Laufende freigegeben.
+- Die zuständige Wartung prüft Zuordnung, Aufbewahrung, Nutzungsende und
+  aktuelle Prozess-, Mount-, Git- und Toolreferenzen für die konkrete Auswahl.
+  Aktive, fremde, referenzierte und ungeklärte Bestände bleiben geschützt.
+  Prüfe bei gemischten Beständen einzelne entbehrliche Dateien.
+- Erhaltenswerte Daten werden vor der Löschung unabhängig aus dem vorgesehenen
+  Archiv oder Ziel wiederhergestellt und geprüft. Der Claim schützt den
+  Vorgang. Vor der endgültigen Löschung werden Identität und Referenzen erneut
+  geprüft. Vorübergehend verschobene Originale bleiben bis dahin rückholbar.
+- Unbenutzte Downloads dürfen nach vollständiger Verifikation ihrer
+  unabhängigen Bezugsquelle entfernt werden. Benötigte Offline-Kopien und
+  einmalige Belege bleiben erhalten. Deduplizierung erhält benötigte Pfade,
+  Inhalte und Metadaten. Belege physische Entlastung mit Vorher- und
+  Nachhermessungen desselben Bereichs.
+- Nutze den vorhandenen Wartungsdienst mit seiner Taktung und dem
+  Projektregister. Vor der Aktivierung automatischer Löschung ist ein regulärer
+  Lauf bis zum bestätigten Abschluss, zur Archivierung und zur geprüften
+  Wiederherstellung nachzuweisen. Prüfe den ersten planmäßigen Durchlauf. Nach
+  Boot-, Mount- oder Release-Wechsel wird die betroffene Bindung erneut belegt.
 
 ## Public documentation OPSEC
 

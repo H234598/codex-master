@@ -15,6 +15,7 @@ from pathlib import PurePosixPath
 import secrets
 import shutil
 import stat
+import struct
 import subprocess
 import tarfile
 import tempfile
@@ -22,15 +23,25 @@ import time
 from typing import Any
 
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+from the_hive.hive.repositories import RepositoryError, _mount_identity
+from the_hive.maintenance_reference_scan import ACTIVE, CLEAR, inspect_remotely
 from the_hive.worktree_lifecycle import (
     WorktreeBinding,
     WorktreeLifecycleError,
     WorktreeLifecycleStore,
+    WorktreeSourceOriginSnapshot,
 )
+
+
+_REFERENCE_OBSERVER_SOCKET = Path("/run/the-hive/worktree-references.sock")
 
 
 class MaintenanceError(ValueError):
     """Raised when maintenance evidence or an operation is unavailable."""
+
+
+class MaintenanceNetSavingsUnproven(MaintenanceError):
+    """The candidate stays in place because its net reclaim is unproven."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -620,6 +631,7 @@ def _tar_create(
     *,
     exclude_git: bool,
     lock_fd: int | None = None,
+    compress: bool = False,
 ) -> None:
     command = [
         "tar",
@@ -634,6 +646,8 @@ def _tar_create(
         "--numeric-owner",
         "--one-file-system",
     ]
+    if compress:
+        command.append("--gzip")
     if exclude_git:
         command.append("--exclude=./.git")
     command.extend(("--directory", f"/proc/self/fd/{root_fd}", "."))
@@ -810,10 +824,183 @@ def _allocated_bytes(root: Path) -> int:
     return total
 
 
-def _run_tar_create(
-    root_fd: int, output: Path, *, exclude_git: bool, lock_fd: int | None = None
+def bounded_directory_usage(
+    directory_fd: int, *, max_entries: int = 2048,
+) -> dict[str, Any]:
+    """Measure allocated inode blocks with bounded, read-only traversal."""
+    root = os.fstat(directory_fd)
+    mount = _mount_id(directory_fd)
+    seen: set[tuple[int, int]] = set()
+    measured = count = 0
+    reasons: set[str] = set()
+
+    def walk(fd: int, depth: int = 0) -> None:
+        nonlocal count, measured
+        if depth >= 64:
+            reasons.add("depth_budget_exhausted")
+            return
+        before = os.fstat(fd)
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if count >= max_entries:
+                    reasons.add("entry_budget_exhausted")
+                    return
+                count += 1
+                info = os.stat(entry.name, dir_fd=fd, follow_symlinks=False)
+                identity = (info.st_dev, info.st_ino)
+                if info.st_dev != root.st_dev:
+                    reasons.add("different_filesystem_protected")
+                    continue
+                if identity not in seen:
+                    measured += info.st_blocks * 512
+                    seen.add(identity)
+                if stat.S_ISDIR(info.st_mode):
+                    if info.st_uid != os.geteuid():
+                        reasons.add("foreign_owner_protected")
+                        continue
+                    child = os.open(entry.name, _TREE_FLAGS, dir_fd=fd)
+                    try:
+                        current = os.fstat(child)
+                        if (current.st_dev, current.st_ino) != identity or _mount_id(child) != mount:
+                            reasons.add("directory_or_mount_changed")
+                            continue
+                        walk(child, depth + 1)
+                    finally:
+                        os.close(child)
+        after = os.fstat(fd)
+        if (before.st_mtime_ns, before.st_ctime_ns) != (after.st_mtime_ns, after.st_ctime_ns):
+            reasons.add("directory_changed_during_observation")
+
+    try:
+        walk(directory_fd)
+    except (OSError, MaintenanceError):
+        reasons.add("measurement_unavailable_or_changed")
+    return {
+        "allocated_bytes": measured if not reasons else None,
+        "observed_allocated_bytes": measured,
+        "entries_observed": count,
+        "entry_limit": max_entries,
+        "complete_at_observation": not reasons,
+        "method": "bounded_unique_inode_st_blocks_excluding_root_not_physical_reclaim",
+        "limitations": sorted(reasons),
+        "writer_freedom": "not_inferred",
+    }
+
+
+# Linux FIEMAP reports ownership and encoding of mapped file data.
+_FIEMAP_IOCTL = 0xC020660B
+_FIEMAP_HEADER = struct.Struct("=QQIIII")
+_FIEMAP_EXTENT = struct.Struct("=QQQQQIIII")
+_FIEMAP_FLAG_SYNC = 1
+_FIEMAP_EXTENT_LAST = 1
+
+
+def _exclusive_file_bytes(fd: int, info: os.stat_result) -> int:
+    """Bound reclaimable data by the plain, unshared extents we can prove."""
+    if info.st_nlink != 1 or not info.st_blocks:
+        return 0
+    limit = 128
+    request = bytearray(_FIEMAP_HEADER.size + limit * _FIEMAP_EXTENT.size)
+    _FIEMAP_HEADER.pack_into(
+        request, 0, 0, (1 << 64) - 1, _FIEMAP_FLAG_SYNC, 0, limit, 0
+    )
+    try:
+        fcntl.ioctl(fd, _FIEMAP_IOCTL, request)
+    except OSError as exc:
+        if exc.errno in {errno.ENOTTY, errno.ENOSYS, errno.EOPNOTSUPP}:
+            return 0
+        raise
+    _, _, _, mapped, _, _ = _FIEMAP_HEADER.unpack_from(request)
+    if mapped > limit:
+        raise MaintenanceError("maintenance_fiemap_invalid")
+    result = 0
+    last_end = 0
+    for index in range(mapped):
+        offset = _FIEMAP_HEADER.size + index * _FIEMAP_EXTENT.size
+        logical, physical, length, _, _, flags, *_ = _FIEMAP_EXTENT.unpack_from(
+            request, offset
+        )
+        if not length or logical < last_end:
+            raise MaintenanceError("maintenance_fiemap_invalid")
+        last_end = logical + length
+        if physical and not flags & ~_FIEMAP_EXTENT_LAST:
+            result += length
+    current = os.fstat(fd)
+    if (current.st_nlink, current.st_ctime_ns) != (info.st_nlink, info.st_ctime_ns):
+        raise MaintenanceError("source_changed_during_reclaim_measurement")
+    return min(result, current.st_blocks * 512)
+
+
+def _exclusive_tree_bytes(root_fd: int, mount: int) -> int:
+    total = 0
+    with os.scandir(root_fd) as entries:
+        for entry in entries:
+            before = entry.stat(follow_symlinks=False)
+            if stat.S_ISLNK(before.st_mode):
+                continue
+            directory = stat.S_ISDIR(before.st_mode)
+            if not directory and not stat.S_ISREG(before.st_mode):
+                raise MaintenanceError("unsupported_source_file_type")
+            flags = _TREE_FLAGS if directory else _FILE_FLAGS | os.O_NONBLOCK
+            fd = os.open(entry.name, flags, dir_fd=root_fd)
+            try:
+                info = os.fstat(fd)
+                if (
+                    (info.st_dev, info.st_ino, info.st_mode)
+                    != (before.st_dev, before.st_ino, before.st_mode)
+                    or _mount_id(fd) != mount
+                ):
+                    raise MaintenanceError("source_changed_during_reclaim_measurement")
+                if directory:
+                    total += _exclusive_tree_bytes(fd, mount)
+                else:
+                    total += _exclusive_file_bytes(fd, info)
+            finally:
+                os.close(fd)
+    return total
+
+
+def _require_net_reclaim(
+    stage_fd: int, source_fd: int, *, gitdir_fd: int | None = None
 ) -> None:
-    _tar_create(root_fd, output, exclude_git=exclude_git, lock_fd=lock_fd)
+    """Compare a lower bound for removed trees to the entire staged archive."""
+    try:
+        mount = _mount_identity(stage_fd)
+    except RepositoryError as exc:
+        raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven") from exc
+    sources = (source_fd,) if gitdir_fd is None else (source_fd, gitdir_fd)
+    # A stacked filesystem can report its lower layer's extents. Unlinking
+    # there may mask the object while leaving the physical allocation alive.
+    if mount.filesystem not in {"btrfs", "ext4", "xfs"} or any(
+        _mount_id(fd) != mount.mount_id for fd in sources
+    ):
+        raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven")
+    archive_bytes = os.fstat(stage_fd).st_blocks * 512
+    for name in os.listdir(stage_fd):
+        fd = os.open(name, _FILE_FLAGS | os.O_NONBLOCK, dir_fd=stage_fd)
+        try:
+            info = os.fstat(fd)
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise MaintenanceError("archive_data_invalid")
+            os.fsync(fd)
+            archive_bytes += os.fstat(fd).st_blocks * 512
+        finally:
+            os.close(fd)
+    if sum(_exclusive_tree_bytes(fd, mount.mount_id) for fd in sources) <= archive_bytes:
+        raise MaintenanceNetSavingsUnproven("maintenance_net_savings_unproven")
+
+
+def _run_tar_create(
+    root_fd: int,
+    output: Path,
+    *,
+    exclude_git: bool,
+    lock_fd: int | None = None,
+    compress: bool = False,
+) -> None:
+    _tar_create(
+        root_fd, output, exclude_git=exclude_git, lock_fd=lock_fd, compress=compress
+    )
 
 
 def _run_tar_extract(
@@ -1000,6 +1187,7 @@ def _archive_candidate(
     policy: ProjectPolicy,
     lifecycle: WorktreeLifecycleStore,
     claim: object | None = None,
+    require_net_reclaim: bool = False,
 ) -> ArchiveReceipt:
     if candidate.temporary:
         raise MaintenanceError("temporary_candidate_archive_unsupported")
@@ -1121,7 +1309,7 @@ def _archive_candidate(
         except OSError as exc:
             raise MaintenanceError("archive_root_unavailable") from exc
         root_fd = os.open(archive_root, _TREE_FLAGS)
-        stage_fd = -1
+        stage_fd = source_gitdir_fd = -1
         stage_name = ""
         stage_published = False
         try:
@@ -1148,14 +1336,15 @@ def _archive_candidate(
             try:
                 source_entries = current_entries
                 source_gitdir_fd = _open_directory_beneath(common_fd, gitdir_relative)
-                try:
-                    _validate_git_config_at(common_fd, "config", lock_fd=root_fd)
-                    _validate_git_config_at(source_gitdir_fd, "config", lock_fd=root_fd)
-                    _validate_git_config_at(
-                        source_gitdir_fd, "config.worktree", lock_fd=root_fd
+                if require_net_reclaim:
+                    _require_net_reclaim(
+                        stage_fd, source_fd, gitdir_fd=source_gitdir_fd
                     )
-                finally:
-                    os.close(source_gitdir_fd)
+                _validate_git_config_at(common_fd, "config", lock_fd=root_fd)
+                _validate_git_config_at(source_gitdir_fd, "config", lock_fd=root_fd)
+                _validate_git_config_at(
+                    source_gitdir_fd, "config.worktree", lock_fd=root_fd
+                )
                 git_status, git_head, git_index_sha256 = _git_status(
                     source, lock_fd=root_fd
                 )
@@ -1165,12 +1354,14 @@ def _archive_candidate(
                     stage_path / "worktree.tar",
                     exclude_git=True,
                     lock_fd=root_fd,
+                    compress=require_net_reclaim,
                 )
                 _run_tar_create(
                     common_fd,
                     stage_path / "git-common.tar",
                     exclude_git=False,
                     lock_fd=root_fd,
+                    compress=require_net_reclaim,
                 )
                 if _tree_manifest(source, skip_git=True) != source_entries:
                     raise MaintenanceError("source_changed_during_archive")
@@ -1233,13 +1424,12 @@ def _archive_candidate(
             )
             verify_name = f".verify-{secrets.token_hex(12)}"
             verify_path = archive_root / verify_name
-            try:
-                _restore_archive_unlocked(
-                    temporary_receipt, verify_path, lock_fd=root_fd
-                )
-                _remove_private_tree(root_fd, verify_name)
-            except Exception:
-                raise
+            if require_net_reclaim:
+                _require_net_reclaim(stage_fd, source_fd, gitdir_fd=source_gitdir_fd)
+            _restore_archive_unlocked(temporary_receipt, verify_path, lock_fd=root_fd)
+            _remove_private_tree(root_fd, verify_name)
+            if require_net_reclaim:
+                _require_net_reclaim(stage_fd, source_fd, gitdir_fd=source_gitdir_fd)
             final_name = f"archive-{source_info.st_dev:x}-{source_info.st_ino:x}-{secrets.token_hex(8)}"
             LocalFleetHomeV2Filesystem().rename_noreplace_at(
                 root_fd, stage_name, final_name
@@ -1255,6 +1445,8 @@ def _archive_candidate(
                 archive_inode=final_info.st_ino,
             )
         finally:
+            if source_gitdir_fd >= 0:
+                os.close(source_gitdir_fd)
             if stage_fd >= 0:
                 if not stage_published:
                     _remove_private_tree(root_fd, stage_name, stage_fd)
@@ -1272,6 +1464,7 @@ def archive_temporary_candidate(
     policy: ProjectPolicy,
     lifecycle: WorktreeLifecycleStore,
     claim: object | None = None,
+    require_net_reclaim: bool = False,
 ) -> ArchiveReceipt:
     """Archive one ended G5 temp producer without interpreting it as a worktree."""
     if (
@@ -1397,11 +1590,14 @@ def archive_temporary_candidate(
                 os.mkdir(stage_name, 0o700, dir_fd=root_fd)
                 stage_fd = os.open(stage_name, _TREE_FLAGS, dir_fd=root_fd)
                 stage_path = archive_root / stage_name
+                if require_net_reclaim:
+                    _require_net_reclaim(stage_fd, source_fd)
                 _run_tar_create(
                     source_fd,
                     stage_path / "temporary.tar",
                     exclude_git=False,
                     lock_fd=root_fd,
+                    compress=require_net_reclaim,
                 )
                 if _tree_manifest(source) != current_entries:
                     raise MaintenanceError("source_changed_during_archive")
@@ -1450,6 +1646,8 @@ def archive_temporary_candidate(
                     stage_info.st_ino,
                 )
                 verify_path = archive_root / f".verify-{secrets.token_hex(12)}"
+                if require_net_reclaim:
+                    _require_net_reclaim(stage_fd, source_fd)
                 _restore_archive_unlocked(
                     temporary_receipt, verify_path, lock_fd=root_fd
                 )
@@ -1498,6 +1696,8 @@ def archive_temporary_candidate(
                     )
                 ):
                     raise MaintenanceError("temporary_source_changed_before_publish")
+                if require_net_reclaim:
+                    _require_net_reclaim(stage_fd, source_fd)
                 final_name = f"temporary-{source_info.st_dev:x}-{source_info.st_ino:x}-{secrets.token_hex(8)}"
                 LocalFleetHomeV2Filesystem().rename_noreplace_at(
                     root_fd, stage_name, final_name
@@ -2025,7 +2225,11 @@ def _restore_temporary_archive_unlocked(
 
 
 def scan_candidates(
-    projects: tuple[ProjectPolicy, ...], lifecycle: object, *, now: int
+    projects: tuple[ProjectPolicy, ...],
+    lifecycle: object,
+    *,
+    now: int,
+    source_origins: WorktreeSourceOriginSnapshot | None = None,
 ) -> tuple[MaintenanceCandidate, ...]:
     """Preview only attested, inactive worktrees with measured age and size."""
     result = []
@@ -2056,7 +2260,19 @@ def scan_candidates(
         if canonical == archive_root or archive_root in canonical.parents:
             reasons.append("archive_path_excluded")
         try:
-            binding = lifecycle.binding_for_source(canonical)
+            if lifecycle is None:
+                raise WorktreeLifecycleError("lifecycle_source_unavailable")
+            if source_origins is not None and canonical != source:
+                # The preview enumerated a real directory at the exact source path.
+                raise WorktreeLifecycleError("worktree_binding_changed")
+            # A registration after snapshot capture can leave a protected miss
+            # in this preview. Any potentially bound source uses the fresh path.
+            if not (
+                source_origins is not None
+                and not reasons
+                and source_origins.excludes(canonical, info)
+            ):
+                binding = lifecycle.binding_for_source(canonical)
             if binding is None or binding.canonical_source_path != canonical:
                 reasons.append("worktree_origin_unattested")
             elif policy.repository_id is not None and (
@@ -2198,11 +2414,19 @@ def apply_candidate(
     try:
         if candidate.temporary:
             receipt = archive_temporary_candidate(
-                candidate, policy=policy, lifecycle=lifecycle, claim=claim
+                candidate,
+                policy=policy,
+                lifecycle=lifecycle,
+                claim=claim,
+                require_net_reclaim=True,
             )
         else:
             receipt = _archive_candidate(
-                candidate, policy=policy, lifecycle=lifecycle, claim=claim
+                candidate,
+                policy=policy,
+                lifecycle=lifecycle,
+                claim=claim,
+                require_net_reclaim=True,
             )
         lifecycle.record_maintenance_archive(claim, receipt)
         manifest = _read_archive_manifest(receipt)
@@ -2215,6 +2439,15 @@ def apply_candidate(
                 candidate, claim, receipt, manifest, lifecycle
             )
         return receipt
+    except MaintenanceNetSavingsUnproven:
+        try:
+            lifecycle.finish_maintenance(
+                claim, outcome="source_retained_no_proven_net_savings"
+            )
+        except Exception:
+            lifecycle.hold_maintenance_claim(claim)
+            raise
+        raise
     except Exception:
         try:
             lifecycle.hold_maintenance_claim(claim)
@@ -2580,6 +2813,19 @@ def _assert_no_open_tree_references(roots: tuple[Path, ...]) -> None:
     try:
         for root in roots:
             identities.update(_tree_inode_identities(root))
+        try:
+            observer = _REFERENCE_OBSERVER_SOCKET.lstat()
+        except FileNotFoundError:
+            observer = None
+        if observer is not None:
+            if not stat.S_ISSOCK(observer.st_mode) or observer.st_uid != 0:
+                raise MaintenanceError("maintenance_reference_inventory_unavailable")
+            verdict = inspect_remotely(_REFERENCE_OBSERVER_SOCKET, identities)
+            if verdict == CLEAR:
+                return
+            if verdict == ACTIVE:
+                raise MaintenanceError("maintenance_open_reference_active")
+            raise MaintenanceError("maintenance_reference_inventory_unavailable")
         pids = [name for name in os.listdir("/proc") if name.isdecimal()]
     except OSError as exc:
         raise MaintenanceError("maintenance_reference_inventory_unavailable") from exc
