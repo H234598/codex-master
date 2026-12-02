@@ -160,6 +160,75 @@ def test_native_resume_uses_latest_model_of_the_bound_child(
         write.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("parent_model", "default_model", "expected_error"),
+    [
+        ("gpt-6-luna", None, None),
+        ("gpt-6.2-terra", None, "retired_model_unavailable"),
+        ("gpt-6-luna", "gpt-5.6-terra", "retired_model_unavailable"),
+        ("gpt-6-astra", None, "astra_exception_unattested"),
+        (None, None, "native_spawn_model_unattested"),
+    ],
+)
+def test_native_codex_spawn_checks_inherited_model_before_reserving(
+    tmp_path: Path,
+    parent_model: str | None,
+    default_model: str | None,
+    expected_error: str | None,
+) -> None:
+    parent = "parent"
+    transcript = tmp_path / "sessions" / "parent.jsonl"
+    transcript.parent.mkdir()
+    transcript.write_text(
+        json.dumps({"type": "session_meta", "payload": {"id": parent}})
+        + "\n"
+        + json.dumps({"type": "turn_context", "payload": {"model": parent_model}})
+        + "\n",
+        encoding="utf-8",
+    )
+    if default_model is not None:
+        (tmp_path / "config.toml").write_text(
+            f"[agents]\ndefault_subagent_model = {json.dumps(default_model)}\n",
+            encoding="utf-8",
+        )
+    registry = {
+        "sessions": [
+            {"session_id": parent, "activity_state": "active", "updated_at": 1.0}
+        ]
+    }
+    with (
+        patch.object(server, "active_codex_home_path", return_value=tmp_path),
+        patch.object(server, "require_resource_capacity_preflight"),
+        patch.object(server, "spawn_admission_lock", return_value=nullcontext()),
+        patch.object(server, "native_agent_registry_lock", return_value=nullcontext()),
+        patch.object(
+            server, "spawn_admission_decision", return_value={"allowed": True}
+        ),
+        patch.object(
+            server, "_read_native_agent_registry", return_value=(registry, "ready")
+        ),
+        patch.object(server, "_native_worktree_lifecycle_denial", return_value=None),
+        patch.object(server, "hive_capacity_probe_guard", return_value=nullcontext()),
+        patch.object(server, "_write_native_agent_registry") as write,
+        patch.object(server.time, "time", return_value=1.0),
+    ):
+        result = server.reserve_native_agent_spawn(
+            {
+                "hook_event_name": "PreToolUse",
+                "tool_name": "spawn_agent",
+                "session_id": parent,
+                "transcript_path": str(transcript),
+                "tool_input": {"task": "read"},
+            }
+        )
+    assert result.get("error_code") == expected_error
+    assert result["allowed"] is (expected_error is None)
+    if expected_error is None:
+        write.assert_called_once()
+    else:
+        write.assert_not_called()
+
+
 def test_old_descriptor_is_denied_before_invocability_and_at_runtime_gate() -> None:
     descriptor = SimpleNamespace(
         account_id="account",

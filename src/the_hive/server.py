@@ -6301,6 +6301,56 @@ def _native_copilot_child_model(parent_session_id: str, child_id: str) -> str | 
     return None
 
 
+def _native_codex_turn_model(stream, before: os.stat_result) -> str | None:
+    tail = _native_transcript_tail(stream, before)
+    if tail is None:
+        return None
+    for line in reversed(tail.split(b"\n")):
+        if b'"turn_context"' not in line:
+            continue
+        record = json.loads(line)
+        if isinstance(record, dict) and record.get("type") == "turn_context":
+            context = record.get("payload")
+            model = context.get("model") if isinstance(context, dict) else None
+            if (
+                isinstance(model, str)
+                and 1 <= len(model) <= 128
+                and model == model.strip()
+            ):
+                return model
+            return None
+    return None
+
+
+def _native_inherited_codex_spawn_model(
+    payload: Mapping[str, Any], session_id: str
+) -> str | None:
+    raw_path = payload.get("transcript_path")
+    if not isinstance(raw_path, str) or not raw_path or len(raw_path) > MAX_PATH_TEXT:
+        return None
+    try:
+        with _open_native_transcript(Path(raw_path)) as stream:
+            before = os.fstat(stream.fileno())
+            _native_transcript_metadata(stream, session_id)
+            config = active_codex_home_path() / "config.toml"
+            if path_present_no_follow(config):
+                agents = tomllib.loads(
+                    read_private_regular_text(
+                        config,
+                        MAX_CODEX_CONFIG_BYTES,
+                        "native_spawn_config_unavailable",
+                    )
+                ).get("agents", {})
+                if not isinstance(agents, dict):
+                    return None
+                if "default_subagent_model" in agents:
+                    model = agents["default_subagent_model"]
+                    return model if isinstance(model, str) and model.strip() else None
+            return _native_codex_turn_model(stream, before)
+    except (AgentError, OSError, RuntimeError, ValueError):
+        return None
+
+
 def _native_child_model(parent_session_id: str, child_id: str) -> str | None:
     """Read model evidence from the target thread's own Codex transcript."""
     try:
@@ -6335,23 +6385,7 @@ def _native_child_model(parent_session_id: str, child_id: str) -> str | None:
             metadata = _native_transcript_metadata(stream, child_id)
             if _native_transcript_parent(metadata) != parent_session_id:
                 return None
-            tail = _native_transcript_tail(stream, before)
-            if tail is None:
-                return None
-            for line in reversed(tail.split(b"\n")):
-                if b'"turn_context"' not in line:
-                    continue
-                record = json.loads(line)
-                if isinstance(record, dict) and record.get("type") == "turn_context":
-                    context = record.get("payload")
-                    model = context.get("model") if isinstance(context, dict) else None
-                    if (
-                        isinstance(model, str)
-                        and 1 <= len(model) <= 128
-                        and model == model.strip()
-                    ):
-                        return model
-                    return None
+            return _native_codex_turn_model(stream, before)
     except (OSError, RuntimeError, ValueError):
         return None
     return None
@@ -7181,7 +7215,7 @@ def _fresh_native_reservation_count(
         return None
 
 
-def reserve_native_agent_spawn(payload: Any) -> dict[str, Any]:
+def reserve_native_agent_spawn(payload: Any, *, copilot: bool = False) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return {"allowed": False, "reason_codes": ["invalid_input"]}
     if payload.get("tool_name") not in {"spawn_agent", "multi_agent_v1__spawn_agent"}:
@@ -7231,6 +7265,32 @@ def reserve_native_agent_spawn(payload: Any) -> dict[str, Any]:
                     "error_code": "spawn_capacity_unavailable",
                     "reason_codes": ["session_metrics_unavailable"],
                 }
+            selected_model = model
+            if selected_model is None and not copilot:
+                selected_model = _native_inherited_codex_spawn_model(
+                    payload, parent_session_id
+                )
+            if (not copilot or selected_model is not None) and (
+                not isinstance(selected_model, str) or not selected_model.strip()
+            ):
+                return {
+                    "allowed": False,
+                    "error_code": "native_spawn_model_unattested",
+                    "reason_codes": ["native_spawn_model_unattested"],
+                }
+            if isinstance(selected_model, str):
+                if is_disallowed_model(selected_model):
+                    return {
+                        "allowed": False,
+                        "error_code": "retired_model_unavailable",
+                        "reason_codes": ["retired_model_unavailable"],
+                    }
+                if gpt_model_family(selected_model) == "astra":
+                    return {
+                        "allowed": False,
+                        "error_code": "astra_exception_unattested",
+                        "reason_codes": ["astra_exception_unattested"],
+                    }
             reservation_id = uuid.uuid4().hex
             lifecycle_denial = _native_worktree_lifecycle_denial(
                 reference_id=f"native-spawn:{reservation_id}",

@@ -4644,7 +4644,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
                     "tool_name": "spawn_agent",
                     "session_id": "parent-native",
                     "cwd": str(repository),
-                    "tool_input": {"task": "must not trust payload cwd"},
+                    "tool_input": {"task": "must not trust payload cwd", "model": "gpt-6-luna"},
                 }
             )
         server.record_native_agent_event(

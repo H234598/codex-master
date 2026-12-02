@@ -38829,7 +38829,7 @@ google_accounts:
                             {
                                 "hook_event_name": "PreToolUse",
                                 "tool_name": "spawn_agent",
-                                "tool_input": {"task": "parallel"},
+                                "tool_input": {"task": "parallel", "model": "gpt-6-luna"},
                                 "session_id": parent_session,
                                 "cwd": "/tmp",
                             }
