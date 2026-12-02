@@ -21,7 +21,10 @@ from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive import native_registry, server, worktree_lifecycle
 
 
-def _prepared_source(tmp_path, monkeypatch, *, replace_vault_root=False, add_project=False):
+def _prepared_source(
+    tmp_path, monkeypatch, *, replace_vault_root=False, add_project=False,
+    change_instructions=False,
+):
     # Real _hold, file observations, Native certificate matching, project
     # grants, local state, Host CAS, witness, anchor, and payload. The accepted
     # host checkpoint and canonical host owner are the external ingress seams.
@@ -77,16 +80,18 @@ def _prepared_source(tmp_path, monkeypatch, *, replace_vault_root=False, add_pro
     current_payload["vault_metadata"]["protection_owner"]["revision"] = 2
     policy_path = tmp_path / "AGENTS.md"
     policy_raw = b"controlled continuation fixture policy\n"
-    policy_path.write_bytes(policy_raw)
+    prior_policy_raw = b"previous fixture policy\n" if change_instructions else policy_raw
+    policy_path.write_bytes(prior_policy_raw)
     current_payload["host_instructions"] = str(policy_path)
     current_payload["host_instructions_digest"] = hashlib.sha256(policy_raw).hexdigest()
     current_raw = json.dumps(current_payload, sort_keys=True, separators=(",", ":")).encode()
     fixture.config = config_owner.load_hive_config_bytes(current_raw, fixture.classes)
     previous_payload = deepcopy(current_payload)
     previous_payload["vault_metadata"]["protection_owner"]["revision"] = 1
+    previous_payload["host_instructions_digest"] = hashlib.sha256(prior_policy_raw).hexdigest()
     previous_history = previous_payload["vault_metadata"]["historical_protections"][0]
     previous_mount = previous_history["physical_boundary"]["terminal_directory"]["mount"]
-    if not add_project:
+    if not (add_project or change_instructions):
         previous_mount["mount_id"] -= 1
         previous_mount["unique_id"] -= 1
     previous_raw = json.dumps(previous_payload, sort_keys=True, separators=(",", ":")).encode()
@@ -126,7 +131,7 @@ def _prepared_source(tmp_path, monkeypatch, *, replace_vault_root=False, add_pro
         current_raw = json.dumps(current_payload, sort_keys=True, separators=(",", ":")).encode()
         fixture.config = config_owner.load_hive_config_bytes(current_raw, fixture.classes)
         assert lifecycle_owner._protected_project_additions(previous_config, fixture.config) == ("repo-two",)
-    else:
+    elif not change_instructions:
         assert lifecycle_owner._only_protected_root_observations_changed(previous_config, fixture.config)
     source = lifecycle_owner.HostLifecycleSource(
         config_path=config_path,
@@ -212,6 +217,8 @@ def _prepared_source(tmp_path, monkeypatch, *, replace_vault_root=False, add_pro
         fixture.config = config_owner.load_hive_config_bytes(current_raw, fixture.classes)
         assert lifecycle_owner._only_protected_root_observations_changed(previous_config, fixture.config)
 
+    if change_instructions:
+        policy_path.write_bytes(policy_raw)
     versions = {item.principal_id: item.version for item in PrincipalRegistry(local).list(limit=256)}
     accepted_record = checkpoint_record(2, current_raw, fixture.config)
     PrincipalRegistry(local).transition_config_generation(
@@ -234,12 +241,17 @@ def _prepared_source(tmp_path, monkeypatch, *, replace_vault_root=False, add_pro
     return fixture, source, host, previous_config.digest
 
 
-@pytest.mark.parametrize("replace_vault_root,add_project", [(False, False), (True, False), (False, True)])
+@pytest.mark.parametrize(
+    "replace_vault_root,add_project,change_instructions",
+    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)],
+    ids=["False-False", "True-False", "False-True", "host-instructions"],
+)
 def test_committed_continuation_retains_opaque_reference_and_reopens(
-    tmp_path, monkeypatch, replace_vault_root, add_project,
+    tmp_path, monkeypatch, replace_vault_root, add_project, change_instructions,
 ):
     fixture, source, host, old_registration = _prepared_source(
         tmp_path, monkeypatch, replace_vault_root=replace_vault_root, add_project=add_project,
+        change_instructions=change_instructions,
     )
     with pytest.raises(HiveStateError, match="^lifecycle_source_binding_changed$"):
         with source.hold():
@@ -257,6 +269,20 @@ def test_committed_continuation_retains_opaque_reference_and_reopens(
     with source.hold():
         source.revalidate()  # The ordinary current-registration lease now opens.
         assert source.project_ids() == (("repo-one", "repo-two") if add_project else ("repo-one",))
+
+
+def test_committed_continuation_rejects_rewritten_host_instructions(tmp_path, monkeypatch):
+    fixture, source, host, old_registration = _prepared_source(
+        tmp_path, monkeypatch, change_instructions=True,
+    )
+    fixture.config.host_instructions.write_text("unexpected third policy\n")
+    with pytest.raises(config_owner.HiveConfigError, match="^runtime_host_instructions_changed$"):
+        source.continue_protected_registration()
+    with host.locked():
+        ledger = host.read_host_authority_locked(worktree_lifecycle._HOST_RAM_PATH)
+        row = ledger["lifecycle_sources"][source.key]
+        assert row["registration"] == old_registration
+        assert row["pending"] is None
 
 
 def test_committed_continuation_rejects_changed_native_registry(tmp_path, monkeypatch):

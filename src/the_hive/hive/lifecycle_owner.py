@@ -95,6 +95,20 @@ def _only_protection_observations_changed(previous, current):
     return prior_boundaries == current_boundaries
 
 
+def _only_host_instruction_digest_changed(previous, current):
+    """Permit a committed rebind of the same observed host policy file."""
+    old_meta, new_meta = previous.vault_metadata, current.vault_metadata
+    return (
+        previous.host_instructions_digest is not None
+        and current.host_instructions_digest is not None
+        and previous.host_instructions_digest != current.host_instructions_digest
+        and old_meta is not None
+        and new_meta is not None
+        and replace(old_meta, protection_owner=new_meta.protection_owner) == new_meta
+        and _only_protection_observations_changed(previous, current)
+    )
+
+
 def _only_protected_root_observations_changed(previous, current):
     """Qualify an owner-observed vault-root replacement or historical remount."""
     before, after = previous.canonical_payload(), current.canonical_payload()
@@ -991,7 +1005,11 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         if (
             accepted["config_generation"] != self.config.digest
             or accepted["revision"] != prior["revision"] + 1
-            or not (added or _only_protected_root_observations_changed(previous, self.config))
+            or not (
+                added
+                or _only_protected_root_observations_changed(previous, self.config)
+                or _only_host_instruction_digest_changed(previous, self.config)
+            )
         ):
             raise HiveStateError("lifecycle_registration_continuation_scope_changed")
         if (
