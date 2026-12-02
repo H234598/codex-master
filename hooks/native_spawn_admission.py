@@ -58,7 +58,11 @@ def main() -> int:
         )
 
         with native_hook_source_context():
-            result = reserve_native_agent_spawn(payload)
+            result = (
+                reserve_native_agent_spawn(payload, copilot=True)
+                if sys.argv[1:] == ["--copilot"]
+                else reserve_native_agent_spawn(payload)
+            )
         if not isinstance(result, dict) or result.get("allowed") is not True:
             code = (
                 result.get("error_code", "spawn_capacity_unavailable")

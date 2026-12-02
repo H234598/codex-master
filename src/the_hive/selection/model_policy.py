@@ -6,6 +6,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 import json
 from pathlib import Path
+import re
 
 
 class ModelPolicyError(ValueError):
@@ -13,6 +14,26 @@ class ModelPolicyError(ValueError):
 
 
 RETIRED_MODEL_SELECTORS = frozenset({"gpt-5.3-codex-spark", "spark"})
+
+
+_GPT_MODEL_ID = re.compile(r"gpt-\d+(?:\.\d+)*-(luna|sol|astra)(?:-[a-z0-9]+)*")
+
+
+def gpt_model_family(model_id: str) -> str | None:
+    match = _GPT_MODEL_ID.fullmatch(model_id.casefold().strip().rsplit("/", 1)[-1])
+    return match[1] if match else None
+
+
+def is_disallowed_model(selector: str | None) -> bool:
+    if selector is None:
+        return False
+    normalized = selector.casefold().strip().rsplit("/", 1)[-1]
+    return (
+        normalized in RETIRED_MODEL_SELECTORS
+        or normalized == "terra"
+        or (normalized.startswith("gpt-") and "terra" in normalized.split("-"))
+        or (normalized.startswith("gpt-") and gpt_model_family(normalized) is None)
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,22 +123,26 @@ class ModelPolicyRegistry:
         self._aliases = {alias: item for item in values for alias in item.aliases}
 
     def get_exact(self, model_id: str) -> ModelDefinition | None:
-        if model_id in RETIRED_MODEL_SELECTORS:
+        if is_disallowed_model(model_id):
             return None
         definition = self._definitions.get(model_id)
         return (
             definition
-            if definition is not None and definition.family != "spark"
+            if definition is not None
+            and not is_disallowed_model(definition.model_id)
+            and definition.family not in {"spark", "terra"}
             else None
         )
 
     def resolve_alias(self, alias: str) -> ModelDefinition | None:
-        if alias in RETIRED_MODEL_SELECTORS:
+        if is_disallowed_model(alias):
             return None
         definition = self._aliases.get(alias)
         return (
             definition
-            if definition is not None and definition.family != "spark"
+            if definition is not None
+            and not is_disallowed_model(definition.model_id)
+            and definition.family not in {"spark", "terra"}
             else None
         )
 
@@ -125,7 +150,9 @@ class ModelPolicyRegistry:
         return tuple(
             {
                 "model_id": item.model_id,
-                "aliases": list(item.aliases),
+                "aliases": [
+                    alias for alias in item.aliases if not is_disallowed_model(alias)
+                ],
                 "role": item.role,
                 "provider": item.provider,
                 "capabilities": list(item.capabilities),
@@ -139,7 +166,8 @@ class ModelPolicyRegistry:
                 "spawn_behavior": item.spawn_behavior,
             }
             for item in self._definitions.values()
-            if item.model_id not in RETIRED_MODEL_SELECTORS and item.family != "spark"
+            if not is_disallowed_model(item.model_id)
+            and item.family not in {"spark", "terra"}
         )
 
 

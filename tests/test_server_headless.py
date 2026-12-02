@@ -4520,6 +4520,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
             patch("the_hive.server.LOCK_DIR", native_state / "locks"),
             patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", native_registry),
             patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", native_lock),
+            patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
             patch(
                 "the_hive.server._worktree_lifecycle_store",
                 return_value=lifecycle_store,
@@ -4702,7 +4703,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
                     "tool_name": "spawn_agent",
                     "session_id": "parent-native",
                     "cwd": str(repository),
-                    "tool_input": {"task": "must not trust payload cwd"},
+                    "tool_input": {"task": "must not trust payload cwd", "model": "gpt-6-luna"},
                 }
             )
         server.record_native_agent_event(

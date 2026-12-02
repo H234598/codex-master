@@ -30,6 +30,8 @@ from unittest.mock import Mock, patch
 from the_hive.admission import (AdmissionPriority, AdmissionRecord, AdmissionState,
     LeaseBinding, ResourceBinding, ScopeBinding, create_admission)
 
+from the_hive.selection.model_policy import gpt_model_family
+
 ROOT = Path(__file__).parents[1]
 spec = importlib.util.spec_from_file_location("native_original_transition_fixture",
                                             ROOT / "src/the_hive/native_original.py")
@@ -98,7 +100,7 @@ class OwnerTransitions(unittest.TestCase):
             "SystemdUserCgroupAdapter": FixtureCgroupAdapter,
             "os": os, "time": __import__("time"), "uuid": uuid, "secrets": secrets,
             "json": __import__("json"),
-            "agent_base_args": self.policy, "require_resource_capacity_preflight": Mock(),
+            "agent_base_args": self.policy, "gpt_model_family": gpt_model_family, "require_resource_capacity_preflight": Mock(),
             "_hold_server_lifecycle_inputs": lifecycle_inputs,
             "spawn_admission_lock": contextlib.nullcontext,
             "native_agent_registry_lock": contextlib.nullcontext,
@@ -437,6 +439,16 @@ class OwnerTransitions(unittest.TestCase):
                 self.run_owner(lambda: next(iterator))
                 self.assertEqual(len(self.replies), 1)
                 self.assertFalse(any(write["reservations"] for write in self.writes))
+
+    def test_native_target_with_astra_requires_a_task_exception(self):
+        target = copy.deepcopy(self.target)
+        target["effective_environment"]["model"] = "gpt-6-astra"
+        view = self.view | {"model": "gpt-6-astra"}
+        with self.assertRaisesRegex(RuntimeError, "astra_exception_unattested"):
+            self.server._reserve_original_native_effect(
+                self.original, self.lease, target, view, "c" * 64
+            )
+        self.assertEqual(self.writes, [])
 
     def test_confirmed_target_can_reload_but_cannot_be_redirected(self):
         reserve = self.server._reserve_original_native_effect

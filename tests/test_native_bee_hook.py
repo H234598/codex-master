@@ -579,17 +579,45 @@ class NativeBeeHookTest(unittest.TestCase):
     def test_parent_tool_hooks_count_a_resumed_subagent_turn(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_root = Path(tmpdir) / "state"
+            codex_home = Path(tmpdir) / "codex-home"
+            child = "01994352-5800-7000-8000-000000000001"
+            transcript = (
+                codex_home / "sessions/2025/09/12" / f"rollout-test-{child}.jsonl"
+            )
+            transcript.parent.mkdir(parents=True)
+            records = [
+                {
+                    "type": "session_meta",
+                    "payload": {
+                        "id": child,
+                        "source": {
+                            "subagent": {
+                                "thread_spawn": {"parent_thread_id": "thr_parent"}
+                            }
+                        },
+                    },
+                },
+                {"type": "turn_context", "payload": {"model": "gpt-6-sol"}},
+                {
+                    "type": "response_item",
+                    "payload": {"output": "x" * (2 * 1024 * 1024)},
+                },
+            ]
+            transcript.write_text(
+                "".join(json.dumps(record) + "\n" for record in records),
+                encoding="utf-8",
+            )
             for payload in (
                 {
                     "hook_event_name": "SubagentStart",
                     "session_id": "thr_parent",
-                    "agent_id": "agent_1",
+                    "agent_id": child,
                     "agent_type": "explorer",
                 },
                 {
                     "hook_event_name": "SubagentStop",
                     "session_id": "thr_parent",
-                    "agent_id": "agent_1",
+                    "agent_id": child,
                 },
             ):
                 self.assertEqual(
@@ -606,12 +634,13 @@ class NativeBeeHookTest(unittest.TestCase):
                         "session_id": "thr_parent",
                         "tool_name": "multi_agent_v1__send_input",
                         "tool_input": {
-                            "target": "agent_1",
+                            "target": child,
                             "message": "SECRET_RESUME_PROMPT",
                         },
                     }
                 ),
                 state_root=state_root,
+                codex_home=codex_home,
             )
             state_path = state_root / "native-agents.json"
             state_text = state_path.read_text(encoding="utf-8")
@@ -628,14 +657,15 @@ class NativeBeeHookTest(unittest.TestCase):
                         "hook_event_name": "PostToolUse",
                         "session_id": "thr_parent",
                         "tool_name": "multi_agent_v1__wait_agent",
-                        "tool_input": {"ids": ["agent_1"]},
+                        "tool_input": {"ids": [child]},
                         "tool_response": {
-                            "status": {"agent_1": {"completed": "SECRET_AGENT_OUTPUT"}},
+                            "status": {child: {"completed": "SECRET_AGENT_OUTPUT"}},
                             "timed_out": False,
                         },
                     }
                 ),
                 state_root=state_root,
+                codex_home=codex_home,
             )
             state_text = state_path.read_text(encoding="utf-8")
             self.assertEqual(completed.returncode, 0)
@@ -1715,11 +1745,15 @@ class CopilotBridgeTest(unittest.TestCase):
             ("native_spawn_admission.py", "spawn_agent"),
         )
         self.assertEqual(
-            bridge.route_for({"hook_event_name": "PreToolUse", "tool_name": "write_agent"}),
+            bridge.route_for(
+                {"hook_event_name": "PreToolUse", "tool_name": "write_agent"}
+            ),
             ("native_bee_event.py", "send_input"),
         )
         self.assertEqual(
-            bridge.route_for({"hook_event_name": "PostToolUse", "tool_name": "read_agent"}),
+            bridge.route_for(
+                {"hook_event_name": "PostToolUse", "tool_name": "read_agent"}
+            ),
             ("native_bee_event.py", "wait_agent"),
         )
 
@@ -1728,6 +1762,94 @@ class CopilotBridgeTest(unittest.TestCase):
         self.assertIsNone(
             bridge.route_for({"hook_event_name": "PreToolUse", "tool_name": "bash"})
         )
+
+    def test_copilot_model_evidence_does_not_bypass_native_reasoning_gate(self) -> None:
+        from the_hive import server
+
+        parent = "46d1a26d-79ca-48b4-9a65-e4125eec4366"
+        child = "448b742e-457e-4684-adca-6e86a2faa36b"
+        foreign = "2eb84dc8-a16d-4846-b2e1-805f22e81966"
+        for model in ("claude-sonnet-4", "gpt-6.2-terra", None):
+            with self.subTest(model=model), tempfile.TemporaryDirectory() as tmpdir:
+                home = Path(tmpdir)
+                state = home / "state"
+                state.mkdir()
+                (state / "native-agents.json").write_text(
+                    json.dumps(
+                        {
+                            "schema_version": 2,
+                            "agents": [
+                                {
+                                    "session_id": parent,
+                                    "agent_id": child,
+                                    "agent_type": "worker",
+                                    "activity_state": "active",
+                                    "updated_at": 1.0,
+                                }
+                            ],
+                            "sessions": [],
+                            "reservations": [],
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                events = home / ".copilot/session-state" / parent / "events.jsonl"
+                events.parent.mkdir(parents=True)
+                records = [
+                    {"type": "session.start", "data": {"sessionId": parent}},
+                    {
+                        "type": "subagent.configured",
+                        "agentId": child,
+                        "data": {"model": model},
+                    },
+                    {
+                        "type": "subagent.configured",
+                        "agentId": foreign,
+                        "data": {"model": "gpt-6-sol"},
+                    },
+                ]
+                if model == "claude-sonnet-4":
+                    records.append(
+                        {
+                            "type": "tool.execution_complete",
+                            "data": {"output": "x" * (9 * 1024 * 1024)},
+                        }
+                    )
+                events.write_text(
+                    "".join(json.dumps(record) + "\n" for record in records),
+                    encoding="utf-8",
+                )
+                with patch.object(server.Path, "home", return_value=home):
+                    self.assertEqual(
+                        server._native_copilot_child_model(parent, child), model
+                    )
+                env = os.environ | {
+                    "HOME": str(home),
+                    "PLUGIN_ROOT": str(REPO_ROOT),
+                    "CODEX_MASTER_MCP_STATE": str(state),
+                }
+                result = subprocess.run(
+                    [sys.executable, str(BRIDGE)],
+                    input=json.dumps(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "write_agent",
+                            "session_id": parent,
+                            "tool_input": {"target": child},
+                        }
+                    ),
+                    text=True,
+                    capture_output=True,
+                    timeout=10,
+                    check=False,
+                    env=env,
+                )
+                self.assertEqual(result.returncode, 0)
+                specific = json.loads(result.stdout)["hookSpecificOutput"]
+                self.assertEqual(specific["permissionDecision"], "deny")
+                self.assertIn(
+                    "native_reasoning_unattested", specific["permissionDecisionReason"]
+                )
 
     def test_denies_spawn_when_admission_cannot_run(self) -> None:
         bridge = _load_bridge()

@@ -614,6 +614,7 @@ def test_native_reservation_rechecks_the_probe_at_the_registry_write_sink(
                 "hook_event_name": "PreToolUse",
                 "tool_name": "spawn_agent",
                 "session_id": "a1",
+                "tool_input": {"model": "gpt-6-luna"},
             }
         )
     assert writes == []

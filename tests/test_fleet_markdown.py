@@ -412,7 +412,7 @@ def test_projection_metadata_exposes_bounded_contract_and_full_digest() -> None:
     primary = projection.artifacts[metadata.provider_artifact_name]
 
     assert metadata.schema_version == 1
-    assert metadata.generation == 14
+    assert metadata.generation == 15
     assert metadata.common_digest == hashlib.sha256(_COMMON_BYTES).hexdigest()
     assert metadata.common_size == len(_COMMON_BYTES) <= MAX_COMMON_POLICY_BYTES
     assert metadata.provider_artifact_name == "AGENTS.md"
@@ -438,7 +438,7 @@ def test_provider_projection_digests_are_deterministic_and_distinct() -> None:
 
 def test_canonical_header_remains_first_in_both_provider_artifacts() -> None:
     expected_header = (
-        b'<!-- codex-master-common-policy:{"generation":14,"schema_version":1} -->'
+        b'<!-- codex-master-common-policy:{"generation":15,"schema_version":1} -->'
     )
 
     for runner in (RunnerKind.CODEX_CLI, RunnerKind.GEMINI_CLI):
@@ -466,7 +466,7 @@ def test_both_provider_projections_carry_same_annotation_response_policy() -> No
         assert required_inline_link in primary
         assert obsolete_line not in primary
         assert projection.metadata.common_digest == contract.common_digest
-        assert projection.metadata.generation == contract.generation == 14
+        assert projection.metadata.generation == contract.generation == 15
 
 
 def test_both_provider_projections_keep_annotation_marker_sidecars_read_only() -> None:
@@ -487,7 +487,7 @@ def test_both_provider_projections_keep_annotation_marker_sidecars_read_only() -
         assert primary.startswith(contract.common_bytes)
         for fragment in required_fragments:
             assert fragment in normalized_primary
-        assert projection.metadata.generation == contract.generation == 14
+        assert projection.metadata.generation == contract.generation == 15
 
 
 def test_both_provider_projections_carry_corrected_annotation_heading_and_guards() -> (
@@ -570,12 +570,16 @@ def test_both_provider_projections_carry_identical_inline_and_multi_source_guard
         assert projection.metadata.common_digest == contract.common_digest
 
 
-def test_storage_maintenance_policy_projects_to_core_profiles() -> None:
+def test_storage_and_model_policies_project_to_core_profiles() -> None:
     contract = load_common_policy()
     heading = b"## Hive-weite Speicherordnung und automatische Bereinigung\n"
     start = contract.common_bytes.index(heading)
     end = contract.common_bytes.index(b"## Public documentation OPSEC", start)
     policy = contract.common_bytes[start:end]
+
+    model_start = contract.common_bytes.index(b"## Hive-weite GPT-Modellwahl\n")
+    model_end = contract.common_bytes.index(b"## Hive-wide replacement", model_start)
+    model_policy = contract.common_bytes[model_start:model_end]
 
     for runner in (RunnerKind.CODEX_CLI, RunnerKind.GEMINI_CLI):
         for profile in ("admin", "koenigin", "teamleiterin", "worker"):
@@ -583,7 +587,8 @@ def test_storage_maintenance_policy_projects_to_core_profiles() -> None:
             primary = projection.artifacts[projection.metadata.provider_artifact_name]
             assert primary.startswith(contract.common_bytes)
             assert policy in primary
-            assert projection.metadata.generation == contract.generation == 14
+            assert model_policy in primary
+            assert projection.metadata.generation == contract.generation == 15
 
 
 def test_review_reporting_policy_projects_to_core_profiles_for_both_providers() -> None:
@@ -673,7 +678,7 @@ def test_both_provider_projections_carry_openai_stickiness_and_reset_gate() -> N
         assert primary.startswith(contract.common_bytes)
         for fragment in required_fragments:
             assert fragment in primary
-        assert projection.metadata.generation == contract.generation == 14
+        assert projection.metadata.generation == contract.generation == 15
 
 
 def test_both_provider_projections_carry_side_effect_free_external_plan_handoff():
@@ -701,7 +706,7 @@ def test_both_provider_projections_carry_side_effect_free_external_plan_handoff(
             assert fragment in normalized_primary
         for backend in (b"wl-copy", b"xclip", b"xsel"):
             assert backend not in primary
-        assert projection.metadata.generation == contract.generation == 14
+        assert projection.metadata.generation == contract.generation == 15
 
 
 def test_both_provider_projections_carry_unencoded_local_file_link_contract() -> None:
@@ -875,7 +880,7 @@ def test_document_policies_materialize_all_profiles_without_changing_question_hi
         marker = json.loads((home / server_module.FLEET_AGENT_MARKER_FILE).read_bytes())
         assert marker["common_policy"] == {
             "schema_version": 1,
-            "generation": 14,
+            "generation": 15,
             "digest": hashlib.sha256(contract.common_bytes).hexdigest(),
         }
         assert (

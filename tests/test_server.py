@@ -10144,6 +10144,23 @@ class ServerHelpersTest(unittest.TestCase):
                     & set(marker)
                 )
 
+    def test_fleet_codex_pins_canonical_wrapper_when_path_is_restricted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "codex.js"
+            executable.write_text("#!/usr/bin/node\n", encoding="utf-8")
+            executable.chmod(0o700)
+            with (
+                patch.object(server_module.shutil, "which", return_value=None),
+                patch.object(server_module, "_canonical_codex_wrapper_path", return_value=executable) as canonical,
+                server_module._fleet_pinned_executable(
+                    server_module.RunnerKind.CODEX_CLI,
+                    codex_executable=None,
+                    gemini_executable=None,
+                ) as (pinned, _pinned_stat),
+            ):
+                self.assertEqual(pinned, executable)
+                canonical.assert_called_once_with()
+
     def test_fleet_gemini_symlink_launcher_is_resolved_before_pinning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -22345,7 +22362,7 @@ google_accounts:
 
         self.assertEqual(
             (decision.class_id, decision.lifecycle, decision.model, decision.reasoning),
-            ("gottbiene", "persistent", "gpt-6.1-sol", "max"),
+            ("gottbiene", "persistent", "gpt-6-sol", "max"),
         )
 
     def test_verified_rpc_binds_teamleader_principal_to_tool_call(self) -> None:
@@ -38863,7 +38880,7 @@ google_accounts:
                             {
                                 "hook_event_name": "PreToolUse",
                                 "tool_name": "spawn_agent",
-                                "tool_input": {"task": "parallel"},
+                                "tool_input": {"task": "parallel", "model": "gpt-6-luna"},
                                 "session_id": parent_session,
                                 "cwd": "/tmp",
                             }
@@ -47036,6 +47053,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
+                patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
                 patch(
                     "the_hive.server._worktree_lifecycle_store",
                     return_value=WorktreeLifecycleStore(

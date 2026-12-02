@@ -8,7 +8,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, Iterable
 
-from the_hive.selection.model_policy import RETIRED_MODEL_SELECTORS
+from the_hive.selection.model_policy import gpt_model_family, is_disallowed_model
 
 
 REASONING_RANK = {"low": 10, "medium": 20, "high": 30, "xhigh": 40, "max": 50}
@@ -344,10 +344,12 @@ def _default_model_family(request: ResolutionRequest, lifecycle: str) -> str:
     return "luna"
 
 
-def _default_reasoning(model: ModelPolicy, lifecycle: str) -> str:
+def _default_reasoning(complexity: str, lifecycle: str) -> str:
     if lifecycle == "persistent":
         return "xhigh"
-    if lifecycle == "binding":
+    if complexity == "simple":
+        return "low"
+    if lifecycle == "binding" or complexity == "complex":
         return "high"
     return "medium"
 
@@ -371,6 +373,7 @@ def _clamp_reasoning(
     model: ModelPolicy,
     class_policy: AgentClassPolicy,
     lifecycle: str,
+    default_reasoning: str,
     reasons: list[str],
 ) -> str:
     allowed = _allowed_reasoning_levels(model, class_policy, lifecycle)
@@ -378,7 +381,7 @@ def _clamp_reasoning(
         raise ValueError("no_compatible_reasoning_level")
     if requested not in REASONING_RANK:
         reasons.append("requested_reasoning_unsupported")
-        requested = _default_reasoning(model, lifecycle)
+        requested = default_reasoning
     target_rank = REASONING_RANK[requested]
     selected = min(
         allowed,
@@ -433,15 +436,22 @@ def resolve_agent_selection(
 
     class_values = tuple(classes)
     source_models = tuple(models)
-    if request.requested_model in RETIRED_MODEL_SELECTORS or any(
-        item.model_id == request.requested_model and item.family == "spark"
+    if is_disallowed_model(request.requested_model) or any(
+        item.model_id == request.requested_model and item.family in {"spark", "terra"}
         for item in source_models
     ):
         raise ValueError("retired_model_unavailable")
+    if (
+        request.requested_model is not None
+        and gpt_model_family(request.requested_model) == "astra"
+        and request.complexity != "complex"
+    ):
+        raise ValueError("astra_requires_complex_task")
     model_values = tuple(
         item
         for item in source_models
-        if item.model_id not in RETIRED_MODEL_SELECTORS and item.family != "spark"
+        if not is_disallowed_model(item.model_id)
+        and item.family not in {"spark", "terra"}
     )
     reasons: list[str] = []
     class_policy = _select_class(request, class_values, reasons)
@@ -510,10 +520,11 @@ def resolve_agent_selection(
     minimum_family = (
         "luna" if explicit_model_rejected else _default_model_family(request, lifecycle)
     )
-    family_rank = {item.family: item.rank for item in model_values}
     if len(class_policy.allowed_families) == 1:
         minimum_family = class_policy.allowed_families[0]
-    minimum_rank = family_rank.get(minimum_family, 0)
+    minimum_rank = min(
+        (item.rank for item in model_values if item.family == minimum_family), default=0
+    )
     if class_policy.allowed_model_ids:
         allowed_ranks = [
             item.rank
@@ -528,6 +539,7 @@ def resolve_agent_selection(
             if _model_allowed_for_class(item, class_policy)
             and item.model_id in available_models
             and item.rank >= minimum_rank
+            and gpt_model_family(item.model_id) != "astra"
             and _model_supports_task(item, request)
         ),
         key=lambda item: item.rank,
@@ -544,7 +556,14 @@ def resolve_agent_selection(
                     + ",".join(class_policy.allowed_model_ids)
                 )
             raise ValueError("no_compatible_model")
-        model = candidates[0]
+        model = next(
+            (
+                candidate
+                for candidate in candidates
+                if _allowed_reasoning_levels(candidate, class_policy, lifecycle)
+            ),
+            candidates[0],
+        )
         if request.requested_model is None:
             reasons.append("model_defaulted")
             if model.family != minimum_family:
@@ -571,18 +590,34 @@ def resolve_agent_selection(
         if requested_reasoning is not None and requested_reasoning != reasoning:
             reasons.append("requested_reasoning_outside_limits")
     else:
+        default_reasoning = _default_reasoning(request.complexity, lifecycle)
         if requested_reasoning is None:
-            requested_reasoning = _default_reasoning(model, lifecycle)
+            requested_reasoning = default_reasoning
             reasons.append("reasoning_defaulted")
         reasoning = _clamp_reasoning(
             requested_reasoning,
             model=model,
             class_policy=class_policy,
             lifecycle=lifecycle,
+            default_reasoning=default_reasoning,
             reasons=reasons,
         )
 
     validate_canonical_agent_tuple(class_policy, model, lifecycle, reasoning)
+
+    if gpt_model_family(model.model_id) == "astra":
+        if any(
+            gpt_model_family(alternative.model_id) in {"luna", "sol"}
+            and any(
+                REASONING_RANK[level] >= REASONING_RANK[reasoning]
+                for level in _allowed_reasoning_levels(
+                    alternative, class_policy, lifecycle
+                )
+            )
+            for alternative in candidates
+        ):
+            raise ValueError("astra_qualified_alternative_available")
+        reasons.append("astra_no_qualified_alternative")
 
     fallback_codes = {
         "requested_class_unavailable",
@@ -624,8 +659,8 @@ def build_selection_offer(
             model
             for model in sorted(models, key=lambda item: item.rank)
             if model.model_id in available_models
-            and model.model_id not in RETIRED_MODEL_SELECTORS
-            and model.family != "spark"
+            and not is_disallowed_model(model.model_id)
+            and model.family not in {"spark", "terra"}
             and _model_allowed_for_class(model, class_policy)
         ]
         if class_policy.allowed_model_ids and not compatible_models:
@@ -705,8 +740,8 @@ def policies_from_catalogs(
         for item in model_registry.public()
         if item["enabled"]
         and item["spawn_behavior"] == "manual"
-        and item["model_id"] not in RETIRED_MODEL_SELECTORS
-        and item["family"] != "spark"
+        and not is_disallowed_model(item["model_id"])
+        and item["family"] not in {"spark", "terra"}
     )
     return classes, models
 
