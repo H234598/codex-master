@@ -57,7 +57,7 @@ jobs:
 
       - name: Fetch pinned Codex Usage producer source
         env:
-          CODEX_USAGE_COMMIT: 1c3d11208db0babbe4cc72d8601dd14506cb18e4
+          CODEX_USAGE_COMMIT: c4d536f1deaf47ed960bd1139c9ebc4803879090
         run: |
           producer_root="${RUNNER_TEMP}/codex-usage-test-source"
           git init "${producer_root}"

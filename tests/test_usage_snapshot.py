@@ -20,7 +20,7 @@ PRODUCER_NOW = datetime(2026, 8, 31, 12, 1, tzinfo=UTC)
 PRODUCER_ROOT = Path(
     os.environ.get("THE_HIVE_TEST_CODEX_USAGE_ROOT", "/home/teladi/Projekte/codex-usage/repo")
 )
-PRODUCER_COMMIT = "1c3d11208db0babbe4cc72d8601dd14506cb18e4"
+PRODUCER_COMMIT = "c4d536f1deaf47ed960bd1139c9ebc4803879090"
 PRODUCER_SOURCE_FILES = (
     "pyproject.toml",
     "src/codex_usage/__init__.py",
@@ -232,16 +232,16 @@ def test_d300_pinned_producer_06542_golden_generation_is_complete(
 
     assert result.generation_id == pointer["current_generation_id"]
     assert active["version"] == "0.6.542"
-    assert active["release_id"] == "0.6.542-b644fb3d99e98225"
+    assert active["release_id"] == "0.6.542-c9404c9a6cb87e48"
     assert (
         active["source_manifest_sha256"]
-        == "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"
+        == "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
     )
     assert binding["usage_binding"]["producer_version"] == "0.6.542"
-    assert binding["usage_binding"]["release_id"] == "0.6.542-b644fb3d99e98225"
+    assert binding["usage_binding"]["release_id"] == "0.6.542-c9404c9a6cb87e48"
     assert (
         binding["usage_binding"]["source_manifest_sha256"]
-        == "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"
+        == "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
     )
 
 

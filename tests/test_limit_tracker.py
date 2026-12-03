@@ -26,7 +26,7 @@ from the_hive.usage_snapshot import (
 
 NOW = datetime(2026, 8, 26, 18, 0, tzinfo=UTC)
 GENERATION = "1" * 32
-SOURCE_DIGEST = "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"
+SOURCE_DIGEST = "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
 RESET = "2026-08-27T00:00:00Z"
 
 
