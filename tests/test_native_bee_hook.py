@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -83,7 +84,10 @@ class NativeBeeHookTest(unittest.TestCase):
         expected_by_event = {
             "PreToolUse": [
                 {
-                    "matcher": "spawn_agent|multi_agent_v1__spawn_agent",
+                    "matcher": (
+                        "spawn_agent|multi_agent_v1__spawn_agent|"
+                        "collaborationspawn_agent|collaboration__spawn_agent"
+                    ),
                     "hooks": [
                         {
                             "type": "command",
@@ -95,7 +99,9 @@ class NativeBeeHookTest(unittest.TestCase):
                 {
                     "matcher": (
                         "send_input|multi_agent_v1__send_input|resume_agent|"
-                        "multi_agent_v1__resume_agent|send_message|followup_task"
+                        "multi_agent_v1__resume_agent|send_message|followup_task|"
+                        "collaborationsend_message|collaboration__send_message|"
+                        "collaborationfollowup_task|collaboration__followup_task"
                     ),
                     "hooks": [
                         {
@@ -192,21 +198,62 @@ class NativeBeeHookTest(unittest.TestCase):
         hook = runpy.run_path(str(SPAWN_HOOK))
         payload = {
             "hook_event_name": "PreToolUse",
-            "tool_name": "spawn_agent",
             "tool_input": {"model": "gpt-6.2-terra"},
             "session_id": "019fc541-a1e2-7a63-a4bf-b307fcb78457",
             "cwd": str(REPO_ROOT),
         }
-        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode("utf-8")))
-        with (
-            patch.dict(sys.modules, {"the_hive.server": None}),
-            patch.object(sys, "stdin", stdin),
-            patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+        for tool in (
+            "spawn_agent",
+            "collaborationspawn_agent",
+            "collaboration__spawn_agent",
         ):
-            self.assertEqual(hook["main"](), 0)
-        specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
-        self.assertEqual(specific["permissionDecision"], "deny")
-        self.assertIn("error_code=retired_model_unavailable", specific["permissionDecisionReason"])
+            request = json.dumps({**payload, "tool_name": tool}).encode()
+            stdin = SimpleNamespace(buffer=io.BytesIO(request))
+            with (
+                self.subTest(tool=tool),
+                patch.dict(sys.modules, {"the_hive.server": None}),
+                patch.object(sys, "stdin", stdin),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+            ):
+                self.assertEqual(hook["main"](), 0)
+                specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
+                self.assertEqual(specific["permissionDecision"], "deny")
+                self.assertIn(
+                    "error_code=retired_model_unavailable",
+                    specific["permissionDecisionReason"],
+                )
+
+    def test_v2_agent_load_hooks_reject_unbound_effective_targets(self) -> None:
+        hook = runpy.run_path(str(HOOK))
+        for tool in (
+            "collaborationsend_message",
+            "collaboration__send_message",
+            "collaborationfollowup_task",
+            "collaboration__followup_task",
+        ):
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "session_id": "test_parent",
+                "tool_input": {"target": "/root/child"},
+            }
+            stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))
+            with (
+                self.subTest(tool=tool),
+                patch.object(sys, "stdin", stdin),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+                patch("the_hive.server.spawn_admission_lock", nullcontext),
+                patch("the_hive.server._native_worktree_lifecycle_denial", return_value=None)
+                as broad_reservation,
+            ):
+                self.assertEqual(hook["main"](), 0)
+                specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
+                self.assertEqual(specific["permissionDecision"], "deny")
+                self.assertIn(
+                    "native_resume_target_unbound",
+                    specific["permissionDecisionReason"],
+                )
+                broad_reservation.assert_not_called()
 
     def test_spawn_hook_allows_valid_payload_without_output(self) -> None:
         spec = importlib.util.spec_from_file_location(
@@ -293,7 +340,8 @@ class NativeBeeHookTest(unittest.TestCase):
         payload = json.loads(HOOKS_MANIFEST.read_text(encoding="utf-8"))
         self.assertEqual(
             payload["hooks"]["PreToolUse"][0]["matcher"],
-            "spawn_agent|multi_agent_v1__spawn_agent",
+            "spawn_agent|multi_agent_v1__spawn_agent|"
+            "collaborationspawn_agent|collaboration__spawn_agent",
         )
 
     def test_session_start_initializes_empty_registry(self) -> None:
@@ -793,7 +841,7 @@ class NativeBeeHookTest(unittest.TestCase):
                     )
                     self.assertNotIn("SECRET", state_text)
 
-    def test_additional_agent_loads_reserve_the_durable_worktree_fence(self) -> None:
+    def test_legacy_agent_loads_reject_unbound_effective_targets(self) -> None:
         cases = (
             ("resume_agent", {"id": "agent_1"}),
             ("multi_agent_v1__resume_agent", {"id": "agent_1"}),
@@ -817,12 +865,13 @@ class NativeBeeHookTest(unittest.TestCase):
                 ledger = state_root / "hive" / "worktree-lifecycle-v1.json"
                 self.assertFalse(ledger.exists())
 
-                accepted = self.run_hook(json.dumps(payload), state_root=state_root)
-                self.assertEqual(accepted.returncode, 0, accepted.stderr)
-                self.assertEqual(accepted.stdout, "")
-                journal = ledger.read_text(encoding="utf-8")
-                self.assertNotIn("PRIVATE", journal)
-                self.assertTrue(json.loads(journal)["native_references"])
+                unbound = self.run_hook(json.dumps(payload), state_root=state_root)
+                self.assertEqual(unbound.returncode, 0, unbound.stderr)
+                decision = json.loads(unbound.stdout)["hookSpecificOutput"]
+                self.assertEqual(decision["permissionDecision"], "deny")
+                self.assertIn("native_resume_target_unbound", decision["permissionDecisionReason"])
+                self.assertNotIn("PRIVATE", unbound.stdout)
+                self.assertFalse(ledger.exists())
 
     def test_resume_hook_rejects_oversized_valid_json_before_state_mutation(
         self,

@@ -28,6 +28,17 @@ HISTORY_LIMIT = 1024
 BYTE_LIMIT = 1024 * 1024
 RESERVATION_TTL_SECONDS = 30
 
+# Codex reports the default V2 namespace as a flat hook name. Also accept
+# the delimited spelling used at its function-call boundary.
+NATIVE_SPAWN_TOOL_NAMES = frozenset(
+    {
+        "spawn_agent",
+        "multi_agent_v1__spawn_agent",
+        "collaborationspawn_agent",
+        "collaboration__spawn_agent",
+    }
+)
+
 # These Codex control tools can reload a thread as part of handling the call.
 # spawn_agent and send_input already have dedicated admission handlers.
 NATIVE_AGENT_LOAD_TARGET_FIELDS = {
@@ -35,6 +46,10 @@ NATIVE_AGENT_LOAD_TARGET_FIELDS = {
     "multi_agent_v1__resume_agent": "id",
     "send_message": "target",
     "followup_task": "target",
+    "collaborationsend_message": "target",
+    "collaboration__send_message": "target",
+    "collaborationfollowup_task": "target",
+    "collaboration__followup_task": "target",
 }
 
 

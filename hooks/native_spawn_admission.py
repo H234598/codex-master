@@ -8,11 +8,12 @@ import sys
 from pathlib import Path
 
 MAX_STDIN_BYTES = 65537
-SPAWN_TOOL_NAMES = {"spawn_agent", "multi_agent_v1__spawn_agent"}
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parents[1])
 SRC_ROOT = PLUGIN_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
+
+from the_hive.native_registry import NATIVE_SPAWN_TOOL_NAMES  # noqa: E402
 
 
 def _deny(error_code: str, reason_codes: list[str]) -> int:
@@ -43,7 +44,7 @@ def main() -> int:
             return _deny("invalid_pretooluse_input", ["invalid_input"])
         if (
             payload.get("hook_event_name") != "PreToolUse"
-            or payload.get("tool_name") not in SPAWN_TOOL_NAMES
+            or payload.get("tool_name") not in NATIVE_SPAWN_TOOL_NAMES
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
         if not isinstance(payload.get("session_id"), str) or not payload["session_id"]:

@@ -67,6 +67,7 @@ from the_hive.admin_contracts import (
 )
 from the_hive.native_registry import (
     NATIVE_AGENT_LOAD_TARGET_FIELDS,
+    NATIVE_SPAWN_TOOL_NAMES,
     RegistryByteBudgetError,
     held_registry_encoding,
     hold_retained_pin_bindings,
@@ -6794,7 +6795,7 @@ def _native_tool_name_matches(value: Any, name: str) -> bool:
 
 
 def reserve_native_agent_load(payload: Mapping[str, Any]) -> dict[str, Any]:
-    """Fence control calls that may load an agent before its target is provable."""
+    """Reject hook-only loads whose effective target has not been attested."""
     tool = payload.get("tool_name")
     field = NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) if isinstance(tool, str) else None
     args = payload.get("tool_input")
@@ -6817,13 +6818,13 @@ def reserve_native_agent_load(payload: Mapping[str, Any]) -> dict[str, Any]:
             "error_code": "invalid_pretooluse_input",
             "reason_codes": ["invalid_input"],
         }
-    # Codex can resolve aliases or apply hook input updates after admission.
-    # Keep the existing broad reference until the runtime proves the effect.
-    with spawn_admission_lock():
-        denial = _native_worktree_lifecycle_denial(
-            reference_id=f"native-load:{uuid.uuid4().hex}"
-        )
-    return denial if denial is not None else {"allowed": True}
+    # Codex can resolve aliases or update hook input after this point.
+    # Actual native loads need the effective binding in the original-runtime gate.
+    return {
+        "allowed": False,
+        "error_code": "native_resume_target_unbound",
+        "reason_codes": ["native_resume_target_unbound"],
+    }
 
 
 def _verify_original_native_project(original, effect: dict) -> None:
@@ -7052,6 +7053,12 @@ def activate_native_agent_resume(
                 "allowed": False,
                 "error_code": "retired_model_unavailable",
                 "reason_codes": ["retired_model_unavailable"],
+            }
+        if gpt_model_family(model) == "astra":
+            return {
+                "allowed": False,
+                "error_code": "astra_exception_unattested",
+                "reason_codes": ["astra_exception_unattested"],
             }
         if record["activity_state"] == "completed":
             # Resuming completed subagent turn does not spawn another process.
@@ -7807,7 +7814,7 @@ def _fresh_native_reservation_count(
 def reserve_native_agent_spawn(payload: Any, *, copilot: bool = False) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return {"allowed": False, "reason_codes": ["invalid_input"]}
-    if payload.get("tool_name") not in {"spawn_agent", "multi_agent_v1__spawn_agent"}:
+    if payload.get("tool_name") not in NATIVE_SPAWN_TOOL_NAMES:
         return {"allowed": False, "reason_codes": ["invalid_input"]}
     tool_input = payload.get("tool_input")
     model = tool_input.get("model") if isinstance(tool_input, dict) else None

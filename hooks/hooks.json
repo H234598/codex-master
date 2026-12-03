@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "spawn_agent|multi_agent_v1__spawn_agent",
+        "matcher": "spawn_agent|multi_agent_v1__spawn_agent|collaborationspawn_agent|collaboration__spawn_agent",
         "hooks": [
           {
             "type": "command",
@@ -12,7 +12,7 @@
         ]
       },
       {
-        "matcher": "send_input|multi_agent_v1__send_input|resume_agent|multi_agent_v1__resume_agent|send_message|followup_task",
+        "matcher": "send_input|multi_agent_v1__send_input|resume_agent|multi_agent_v1__resume_agent|send_message|followup_task|collaborationsend_message|collaboration__send_message|collaborationfollowup_task|collaboration__followup_task",
         "hooks": [
           {
             "type": "command",

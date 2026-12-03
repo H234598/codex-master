@@ -89,6 +89,7 @@ def test_explicit_retired_model_is_denied_before_start_or_resume_effects() -> No
     [
         (SPARK, "thr_parent", False, "retired_model_unavailable"),
         ("gpt-6.2-terra", "thr_parent", False, "retired_model_unavailable"),
+        ("gpt-6.2-astra", "thr_parent", False, "astra_exception_unattested"),
         ("gpt-6-sol", "foreign", False, "native_resume_model_unattested"),
         ("gpt-6-sol", "thr_parent", False, None),
         ("gpt-6-sol", "thr_parent", True, "native_resume_model_unattested"),

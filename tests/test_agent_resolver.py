@@ -1388,7 +1388,10 @@ def test_disallowed_gpt_models_cannot_be_requested(model: str) -> None:
         resolve(requested_model=model)
 
 
-def test_native_spawn_and_cli_reject_terra_before_launch() -> None:
+@pytest.mark.parametrize(
+    "tool_name", ["spawn_agent", "collaborationspawn_agent", "collaboration__spawn_agent"]
+)
+def test_native_spawn_and_cli_reject_terra_before_launch(tool_name: str) -> None:
     from the_hive.server import reserve_native_agent_spawn
 
     with pytest.raises(AgentError, match="retired_model_unavailable"):
@@ -1396,7 +1399,7 @@ def test_native_spawn_and_cli_reject_terra_before_launch() -> None:
     result = reserve_native_agent_spawn(
         {
             "hook_event_name": "PreToolUse",
-            "tool_name": "spawn_agent",
+            "tool_name": tool_name,
             "tool_input": {"model": "gpt-6.2-terra"},
         }
     )
