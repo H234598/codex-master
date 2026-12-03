@@ -4536,20 +4536,20 @@ def test_d300_consumer_producer_contract_accepts_only_named_06542_identity() -> 
 
     valid = (
         b'_PRODUCER_VERSION = "0.6.542"\n'
-        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"\n'
-        b'_PRODUCER_RELEASE_ID = "0.6.542-c9404c9a6cb87e48"\n'
+        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"\n'
+        b'_PRODUCER_RELEASE_ID = "0.6.542-3ebbb14623bb3b6c"\n'
         b'if python_directory[2] != "python3.15":\n    raise ValueError()\n'
     )
     retired = valid.replace(b'"0.6.542"', b'"0.6.541"')
     other_version = valid.replace(b'"0.6.542"', b'"0.6.543"')
     other_manifest = valid.replace(
-        b"c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b",
+        b"3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
         b"0" * 64,
     )
     retired_release = valid.replace(
-        b"c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b",
+        b"3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
         b"d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
-    ).replace(b"0.6.542-c9404c9a6cb87e48", b"0.6.542-d08706fbbc4e7b99")
+    ).replace(b"0.6.542-3ebbb14623bb3b6c", b"0.6.542-d08706fbbc4e7b99")
     previous_python = valid.replace(b"python3.15", b"python3.14")
     heuristic_only = b"# " + valid
 

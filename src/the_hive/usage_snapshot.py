@@ -47,9 +47,9 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
+    "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-c9404c9a6cb87e48"
+_PRODUCER_RELEASE_ID = "0.6.542-3ebbb14623bb3b6c"
 _RETIRED_SPARK_SOURCE_POOL = "gpt-5.3-codex-spark"
 _AUTHORITY_POOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")

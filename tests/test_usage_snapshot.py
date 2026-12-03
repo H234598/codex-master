@@ -232,16 +232,16 @@ def test_d300_pinned_producer_06542_golden_generation_is_complete(
 
     assert result.generation_id == pointer["current_generation_id"]
     assert active["version"] == "0.6.542"
-    assert active["release_id"] == "0.6.542-c9404c9a6cb87e48"
+    assert active["release_id"] == "0.6.542-3ebbb14623bb3b6c"
     assert (
         active["source_manifest_sha256"]
-        == "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
+        == "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
     )
     assert binding["usage_binding"]["producer_version"] == "0.6.542"
-    assert binding["usage_binding"]["release_id"] == "0.6.542-c9404c9a6cb87e48"
+    assert binding["usage_binding"]["release_id"] == "0.6.542-3ebbb14623bb3b6c"
     assert (
         binding["usage_binding"]["source_manifest_sha256"]
-        == "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b"
+        == "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
     )
 
 
