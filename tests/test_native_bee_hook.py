@@ -163,7 +163,9 @@ def test_hook_configuration_drift_is_rejected_before_native_owner(tmp_path, monk
 
 
 @contextmanager
-def _bound_native_registry(state_root: Path, *, codex_home: Path | None = None):
+def _bound_native_registry(
+    state_root: Path, *, codex_home: Path | None = None, lock_dir: Path | None = None
+):
     """Provide an enrolled private owner for native registry integration tests."""
     from lifecycle_owner_fixture import create_owner_fixture
     from the_hive import server
@@ -172,6 +174,7 @@ def _bound_native_registry(state_root: Path, *, codex_home: Path | None = None):
 
     with tempfile.TemporaryDirectory(prefix="native-owner-", dir=state_root.parent) as tmp:
         work = Path(tmp)
+        lock_dir = lock_dir or work / "registry-locks"
         host = HiveStateStore(work / "pin-host")
         with patch.object(HiveStateStore, "canonical_host", classmethod(lambda cls: host)):
             fixture = create_owner_fixture(work)
@@ -202,9 +205,9 @@ def _bound_native_registry(state_root: Path, *, codex_home: Path | None = None):
                     patch.multiple(
                         server,
                         STATE_ROOT=state_root,
-                        LOCK_DIR=work / "registry-locks",
+                        LOCK_DIR=lock_dir,
                         NATIVE_AGENT_REGISTRY_FILE=state_root / "native-agents.json",
-                        NATIVE_AGENT_REGISTRY_LOCK_FILE=work / "registry-locks/native-agents.lock",
+                        NATIVE_AGENT_REGISTRY_LOCK_FILE=lock_dir / "native-agents.lock",
                     ),
                     patch.object(
                         HookSessionPinStoreV1, "open_at", classmethod(lambda cls, root: pins)
@@ -214,6 +217,37 @@ def _bound_native_registry(state_root: Path, *, codex_home: Path | None = None):
                     yield pins
             finally:
                 fixture.close()
+
+
+def _run_registry_lock_contender(state_root: Path, lock_dir: Path, ready: Path) -> int:
+    import fcntl
+
+    from the_hive import server
+
+    with _bound_native_registry(state_root, lock_dir=lock_dir):
+        real_lock = server.native_agent_registry_lock
+        first = True
+
+        @contextmanager
+        def observed_lock():
+            nonlocal first
+            if first:
+                first = False
+                # Demonstrate contention on the exact file before waiting.
+                with server.NATIVE_AGENT_REGISTRY_LOCK_FILE.open("r+") as lock_file:
+                    try:
+                        fcntl.flock(lock_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    except BlockingIOError:
+                        ready.touch(exist_ok=False)
+                    else:
+                        raise AssertionError("server did not hold the native registry lock")
+            # Exercise the real blocking lock without the runtime's short
+            # operational timeout affecting this test's scheduling.
+            with real_lock(timeout_seconds=0):
+                yield
+
+        with patch.object(server, "native_agent_registry_lock", observed_lock):
+            return runpy.run_path(str(HOOK))["main"]()
 
 
 class NativeBeeHookTest(unittest.TestCase):
@@ -1713,65 +1747,80 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             self.assertEqual(path.read_bytes(), before)
 
     def test_server_and_hook_share_lock_and_do_not_lose_updates(self):
+        import signal
+
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            path = root / "native-agents.json"
-            path.write_text(json.dumps(self.registry()))
+            state_root, lock_dir = root / "state", root / "locks"
+            state_root.mkdir(mode=0o700)
+            path = state_root / "native-agents.json"
+            path.write_text(json.dumps(self.registry()), encoding="utf-8")
             path.chmod(0o600)
-            env = os.environ.copy() | {
-                "PLUGIN_ROOT": str(REPO_ROOT),
-                "CODEX_MASTER_MCP_STATE": str(root),
-            }
-            with (
-                patch.object(self.server, "STATE_ROOT", root),
-                patch.object(self.server, "LOCK_DIR", root / "locks"),
-                patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
-                patch.object(
-                    self.server,
-                    "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                    root / "locks" / "native-agents.lock",
-                ),
-            ):
-                with self.server.native_agent_registry_lock():
+            ready = root / "contender-ready"
+            payload_path = root / "hook-input.json"
+            payload_path.write_text(
+                json.dumps({"hook_event_name": "SessionStart", "session_id": "hook-parent"}),
+                encoding="utf-8",
+            )
+            child_code = (
+                "from pathlib import Path\n"
+                "import sys\n"
+                "repo, state, lock, ready = map(Path, sys.argv[1:])\n"
+                "sys.path[:0] = [str(repo / 'tests'), str(repo / 'src')]\n"
+                "from test_native_bee_hook import _run_registry_lock_contender\n"
+                "raise SystemExit(_run_registry_lock_contender(state, lock, ready))\n"
+            )
+            child = None
+            try:
+                with (
+                    _bound_native_registry(state_root, lock_dir=lock_dir),
+                    self.server._hold_server_lifecycle_inputs(),
+                    self.server.native_agent_registry_lock(),
+                    payload_path.open(encoding="utf-8") as hook_input,
+                ):
                     child = subprocess.Popen(
-                        [sys.executable, str(HOOK)],
-                        stdin=subprocess.PIPE,
+                        [
+                            sys.executable, "-I", "-B", "-c", child_code,
+                            str(REPO_ROOT), str(state_root), str(lock_dir), str(ready),
+                        ],
+                        stdin=hook_input,
                         stdout=subprocess.PIPE,
                         stderr=subprocess.PIPE,
                         text=True,
-                        env=env,
+                        start_new_session=True,
                     )
-                    try:
-                        child.communicate(
-                            json.dumps(
-                                {
-                                    "hook_event_name": "SessionStart",
-                                    "session_id": "hook-parent",
-                                }
-                            ),
-                            timeout=0.5,
-                        )
-                    except subprocess.TimeoutExpired:
-                        pass
-                    else:
-                        self.fail("hook did not wait for the server registry lock")
+                    deadline = time.monotonic() + 180
+                    while not ready.exists() and child.poll() is None and time.monotonic() < deadline:
+                        time.sleep(0.01)
+                    if child.poll() is not None:
+                        _, error = child.communicate()
+                        self.fail(f"hook exited before waiting for the registry lock: {error}")
+                    self.assertTrue(ready.is_file(), "hook did not reach the contended registry lock")
+                    self.assertEqual(json.loads(path.read_bytes()), self.registry())
                     self.server.record_native_agent_event(
-                        {
-                            "hook_event_name": "SessionStart",
-                            "session_id": "server-parent",
-                        },
+                        {"hook_event_name": "SessionStart", "session_id": "server-parent"},
                         now=2000,
                     )
-                output, error = child.communicate(timeout=10)
+                    self.assertEqual(
+                        [row["session_id"] for row in json.loads(path.read_bytes())["sessions"]],
+                        ["server-parent"],
+                    )
+
+                output, error = child.communicate(timeout=180)
                 self.assertEqual(child.returncode, 0, error)
                 self.assertEqual(output, "")
+                self.assertEqual(error, "")
                 self.assertEqual(
-                    {
-                        row["session_id"]
-                        for row in json.loads(path.read_text())["sessions"]
-                    },
+                    {row["session_id"] for row in json.loads(path.read_bytes())["sessions"]},
                     {"hook-parent", "server-parent"},
                 )
+            finally:
+                if child is not None and child.poll() is None:
+                    try:
+                        os.killpg(child.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+                    child.communicate()
 
     @pytest.mark.usefixtures("private_pin_host")
     def test_canonical_pin_collection_retains_ended_grace_and_resume_and_fails_closed(
