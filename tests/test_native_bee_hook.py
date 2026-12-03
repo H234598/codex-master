@@ -163,7 +163,7 @@ def test_hook_configuration_drift_is_rejected_before_native_owner(tmp_path, monk
 
 
 @contextmanager
-def _bound_native_registry(state_root: Path):
+def _bound_native_registry(state_root: Path, *, codex_home: Path | None = None):
     """Provide an enrolled private owner for native registry integration tests."""
     from lifecycle_owner_fixture import create_owner_fixture
     from the_hive import server
@@ -192,7 +192,7 @@ def _bound_native_registry(state_root: Path):
                         {
                             "PLUGIN_ROOT": str(REPO_ROOT),
                             "CODEX_MASTER_MCP_STATE": str(state_root),
-                            "CODEX_HOME": str(work / "codex-home"),
+                            "CODEX_HOME": str(codex_home or work / "codex-home"),
                         },
                     ),
                     patch.object(sys, "path", list(sys.path)),
@@ -241,8 +241,8 @@ class NativeBeeHookTest(unittest.TestCase):
         )
 
     @contextmanager
-    def bound_event_hook(self, state_root: Path):
-        with _bound_native_registry(state_root):
+    def bound_event_hook(self, state_root: Path, *, codex_home: Path | None = None):
+        with _bound_native_registry(state_root, codex_home=codex_home):
             hook = runpy.run_path(str(HOOK))["main"]
 
             def run(payload: str) -> subprocess.CompletedProcess[str]:
@@ -658,11 +658,9 @@ class NativeBeeHookTest(unittest.TestCase):
                     ],
                     "reservations": [],
                 }
-                with patch.object(
-                    server_module, "NATIVE_AGENT_REGISTRY_FILE", registry_path
-                ):
+                with self.bound_event_hook(state_root) as run_hook:
                     server_module._write_native_agent_registry(seed)
-                    completed = self.run_hook(
+                    completed = run_hook(
                         json.dumps(
                             {
                                 "hook_event_name": "SubagentStart",
@@ -671,7 +669,6 @@ class NativeBeeHookTest(unittest.TestCase):
                                 "agent_type": "worker",
                             }
                         ),
-                        state_root=state_root,
                     )
                     self.assertEqual(completed.returncode, 0)
                     self.assertEqual(completed.stderr, "")
@@ -901,7 +898,12 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertEqual(state["agents"][0]["activity_state"], "completed")
 
     def test_parent_tool_hooks_count_a_resumed_subagent_turn(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(
+                Path(tmpdir) / "state", codex_home=Path(tmpdir) / "codex-home"
+            ) as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
             codex_home = Path(tmpdir) / "codex-home"
             child = "01994352-5800-7000-8000-000000000001"
@@ -945,28 +947,45 @@ class NativeBeeHookTest(unittest.TestCase):
                 },
             ):
                 self.assertEqual(
-                    self.run_hook(
-                        json.dumps(payload), state_root=state_root
+                    run_hook(
+                        json.dumps(payload)
                     ).returncode,
                     0,
                 )
 
-            resumed = self.run_hook(
-                json.dumps(
-                    {
-                        "hook_event_name": "PreToolUse",
-                        "session_id": "thr_parent",
-                        "tool_name": "multi_agent_v1__send_input",
-                        "tool_input": {
-                            "target": child,
-                            "message": "SECRET_RESUME_PROMPT",
-                        },
-                    }
-                ),
-                state_root=state_root,
-                codex_home=codex_home,
+            resume = json.dumps(
+                {
+                    "hook_event_name": "PreToolUse",
+                    "session_id": "thr_parent",
+                    "tool_name": "multi_agent_v1__send_input",
+                    "tool_input": {
+                        "target": child,
+                        "message": "SECRET_RESUME_PROMPT",
+                    },
+                }
             )
             state_path = state_root / "native-agents.json"
+            before = state_path.read_bytes()
+            unqualified = run_hook(resume)
+            self.assertEqual(unqualified.returncode, 0)
+            self.assertEqual(unqualified.stderr, "")
+            decision = json.loads(unqualified.stdout)["hookSpecificOutput"]
+            self.assertEqual(decision["permissionDecision"], "deny")
+            self.assertIn("error_code=native_reasoning_unattested", decision["permissionDecisionReason"])
+            self.assertEqual(state_path.read_bytes(), before)
+
+            with (
+                patch(
+                    "the_hive.selection.model_policy.native_reasoning_evidence_available",
+                    return_value=True,
+                ),
+                patch("the_hive.server._native_reasoning_evidence_available", return_value=True),
+                patch(
+                    "the_hive.server.spawn_admission_decision", return_value={"allowed": True}
+                ) as capacity,
+            ):
+                resumed = run_hook(resume)
+            capacity.assert_called_once_with(enforce_pressure=False)
             state_text = state_path.read_text(encoding="utf-8")
             self.assertEqual(resumed.returncode, 0)
             self.assertEqual(resumed.stdout, "")
@@ -975,7 +994,7 @@ class NativeBeeHookTest(unittest.TestCase):
             )
             self.assertNotIn("SECRET", state_text)
 
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "PostToolUse",
@@ -988,8 +1007,6 @@ class NativeBeeHookTest(unittest.TestCase):
                         },
                     }
                 ),
-                state_root=state_root,
-                codex_home=codex_home,
             )
             state_text = state_path.read_text(encoding="utf-8")
             self.assertEqual(completed.returncode, 0)
@@ -1002,7 +1019,10 @@ class NativeBeeHookTest(unittest.TestCase):
     def test_parent_session_lifecycle_keeps_completed_subagent_noncounting(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
             for payload in (
                 {
@@ -1019,16 +1039,17 @@ class NativeBeeHookTest(unittest.TestCase):
                 {"hook_event_name": "SessionEnd", "session_id": "thr_parent"},
                 {"hook_event_name": "SessionStart", "session_id": "thr_parent"},
             ):
-                self.assertEqual(
-                    self.run_hook(
-                        json.dumps(payload), state_root=state_root
-                    ).returncode,
-                    0,
+                completed = run_hook(json.dumps(payload))
+                self.assertEqual(completed.returncode, 0)
+                self.assertEqual(completed.stderr, "")
+                state = json.loads(
+                    (state_root / "native-agents.json").read_text(encoding="utf-8")
                 )
+                if payload["hook_event_name"] == "SessionEnd":
+                    self.assertEqual(state["sessions"][0]["activity_state"], "ended")
+                if payload["hook_event_name"] == "SessionStart":
+                    self.assertEqual(state["sessions"][0]["activity_state"], "active")
 
-            state = json.loads(
-                (state_root / "native-agents.json").read_text(encoding="utf-8")
-            )
             self.assertEqual(state["agents"][0]["activity_state"], "completed")
 
     @staticmethod
@@ -1167,11 +1188,14 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertNotIn("SECRET", state_text)
 
     def test_post_tool_close_completes_only_the_calling_parents_agent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
             for parent in ("parent_a", "parent_b"):
                 self.assertEqual(
-                    self.run_hook(
+                    run_hook(
                         json.dumps(
                             {
                                 "hook_event_name": "SubagentStart",
@@ -1180,12 +1204,11 @@ class NativeBeeHookTest(unittest.TestCase):
                                 "agent_type": "explorer",
                             }
                         ),
-                        state_root=state_root,
                     ).returncode,
                     0,
                 )
 
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "PostToolUse",
@@ -1197,7 +1220,6 @@ class NativeBeeHookTest(unittest.TestCase):
                         },
                     }
                 ),
-                state_root=state_root,
             )
 
             state_text = (state_root / "native-agents.json").read_text(encoding="utf-8")
@@ -1213,7 +1235,10 @@ class NativeBeeHookTest(unittest.TestCase):
     def test_resumed_legacy_subagent_recovers_parent_from_its_bounded_transcript_header(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state", codex_home=Path(tmpdir) / "codex-home") as run_hook,
+        ):
             root = Path(tmpdir)
             state_root = root / "state"
             codex_home = root / "codex-home"
@@ -1240,7 +1265,7 @@ class NativeBeeHookTest(unittest.TestCase):
                 encoding="utf-8",
             )
 
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "UserPromptSubmit",
@@ -1249,8 +1274,6 @@ class NativeBeeHookTest(unittest.TestCase):
                         "prompt": "SECRET_PROMPT_MUST_NOT_BE_STORED",
                     }
                 ),
-                state_root=state_root,
-                codex_home=codex_home,
             )
 
             self.assertEqual(completed.returncode, 0)
@@ -1334,20 +1357,25 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertEqual(completed.stdout, "")
             self.assertEqual(completed.stderr, "")
 
-    def test_state_errors_are_silent(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+    def test_invalid_state_is_preserved_and_reports_only_bounded_reason(self) -> None:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "blocked-state") as run_hook,
+        ):
             blocked_state = Path(tmpdir) / "blocked-state"
             blocked_state.write_text("not a directory", encoding="utf-8")
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {"hook_event_name": "SessionStart", "session_id": "thr_parent"}
                 ),
-                state_root=blocked_state,
             )
 
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(completed.stdout, "")
-            self.assertEqual(completed.stderr, "")
+            self.assertEqual(
+                completed.stderr, "error_code=native_lifecycle_protection_unavailable\n"
+            )
+            self.assertEqual(blocked_state.read_bytes(), b"not a directory")
 
 
 class NativeRegistryCleanupTest(unittest.TestCase):
