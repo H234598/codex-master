@@ -344,12 +344,10 @@ def _default_model_family(request: ResolutionRequest, lifecycle: str) -> str:
     return "luna"
 
 
-def _default_reasoning(complexity: str, lifecycle: str) -> str:
-    if lifecycle == "persistent":
-        return "xhigh"
+def _default_reasoning(complexity: str) -> str:
     if complexity == "simple":
         return "low"
-    if lifecycle == "binding" or complexity == "complex":
+    if complexity == "complex":
         return "high"
     return "medium"
 
@@ -372,11 +370,10 @@ def _clamp_reasoning(
     *,
     model: ModelPolicy,
     class_policy: AgentClassPolicy,
-    lifecycle: str,
     default_reasoning: str,
     reasons: list[str],
 ) -> str:
-    allowed = _allowed_reasoning_levels(model, class_policy, lifecycle)
+    allowed = _allowed_reasoning_levels(model, class_policy)
     if not allowed:
         raise ValueError("no_compatible_reasoning_level")
     if requested not in REASONING_RANK:
@@ -398,11 +395,8 @@ def _clamp_reasoning(
 def _allowed_reasoning_levels(
     model: ModelPolicy,
     class_policy: AgentClassPolicy,
-    lifecycle: str,
 ) -> tuple[str, ...]:
     minimum_rank = REASONING_RANK[class_policy.min_reasoning]
-    if lifecycle == "persistent":
-        minimum_rank = max(minimum_rank, REASONING_RANK["xhigh"])
     maximum_rank = REASONING_RANK[class_policy.max_reasoning]
     return tuple(
         level
@@ -420,7 +414,7 @@ def validate_canonical_agent_tuple(
     if (
         lifecycle not in class_policy.allowed_lifecycles
         or not _model_allowed_for_class(model, class_policy)
-        or reasoning not in _allowed_reasoning_levels(model, class_policy, lifecycle)
+        or reasoning not in _allowed_reasoning_levels(model, class_policy)
     ):
         raise ValueError("invalid_canonical_agent_tuple")
 
@@ -560,7 +554,7 @@ def resolve_agent_selection(
             (
                 candidate
                 for candidate in candidates
-                if _allowed_reasoning_levels(candidate, class_policy, lifecycle)
+                if _allowed_reasoning_levels(candidate, class_policy)
             ),
             candidates[0],
         )
@@ -570,7 +564,7 @@ def resolve_agent_selection(
                 reasons.append("default_model_unavailable")
 
     requested_reasoning = request.requested_reasoning
-    default_reasoning = _default_reasoning(request.complexity, lifecycle)
+    default_reasoning = _default_reasoning(request.complexity)
     if is_explicit_leadership and requested_reasoning is not None:
         try:
             validate_canonical_agent_tuple(
@@ -579,9 +573,7 @@ def resolve_agent_selection(
         except ValueError as exc:
             raise ValueError("leadership_explicit_tuple_required") from exc
     if class_policy.min_reasoning == class_policy.max_reasoning:
-        if class_policy.min_reasoning not in _allowed_reasoning_levels(
-            model, class_policy, lifecycle
-        ):
+        if class_policy.min_reasoning not in _allowed_reasoning_levels(model, class_policy):
             if class_policy.allowed_model_ids:
                 raise ValueError(
                     f"required_model_effort_unavailable:{model.model_id}:{class_policy.min_reasoning}"
@@ -598,7 +590,6 @@ def resolve_agent_selection(
             requested_reasoning,
             model=model,
             class_policy=class_policy,
-            lifecycle=lifecycle,
             default_reasoning=default_reasoning,
             reasons=reasons,
         )
@@ -614,9 +605,7 @@ def resolve_agent_selection(
             gpt_model_family(alternative.model_id) in {"luna", "sol"}
             and any(
                 REASONING_RANK[level] >= alternative_reasoning_rank
-                for level in _allowed_reasoning_levels(
-                    alternative, class_policy, lifecycle
-                )
+                for level in _allowed_reasoning_levels(alternative, class_policy)
             )
             for alternative in candidates
         ):
@@ -673,9 +662,7 @@ def build_selection_offer(
             )
         for lifecycle in class_policy.allowed_lifecycles:
             for model in compatible_models:
-                allowed_reasoning = _allowed_reasoning_levels(
-                    model, class_policy, lifecycle
-                )
+                allowed_reasoning = _allowed_reasoning_levels(model, class_policy)
                 if (
                     class_policy.min_reasoning == class_policy.max_reasoning
                     and not allowed_reasoning

@@ -12414,6 +12414,35 @@ def public_resolution_decision(
     }
 
 
+def _reuse_bound_agent_reasoning(
+    selection: ResolutionDecision,
+    active_model: object,
+    active_class: object,
+    active_effort: object,
+) -> ResolutionDecision:
+    # Preserve a sufficient live binding for an implicit request only.
+    if (
+        selection.requested_reasoning is not None
+        or active_model != selection.model
+        or active_class != selection.class_id
+        or not isinstance(active_effort, str)
+        or REASONING_RANK.get(active_effort, -1) <= REASONING_RANK[selection.reasoning]
+        or gpt_model_family(selection.model) not in {"luna", "sol"}
+    ):
+        return selection
+    try:
+        agent_base_args(selection.model, active_effort, agent_class=selection.class_id)
+    except AgentError:
+        return selection
+    return dataclass_replace(
+        selection,
+        reasoning=active_effort,
+        reason_codes=tuple(
+            reason for reason in selection.reason_codes if reason != "reasoning_defaulted"
+        ) + ("existing_session_reasoning_reused",),
+    )
+
+
 def _resolver_target_selection_inputs(
     agent: str,
     requested_class: str | None,
@@ -18743,6 +18772,7 @@ def _start_agent_with_lease_unlocked(
         selected_effort = selection.reasoning
 
     def validate_existing_session(result: dict[str, Any]) -> None:
+        nonlocal selection, selected_effort
         if result.get("status") != "already_running":
             return
         active_meta = result.get("meta") if isinstance(result.get("meta"), dict) else {}
@@ -18757,6 +18787,11 @@ def _start_agent_with_lease_unlocked(
             else active_meta.get("model_reasoning_effort")
         )
         active_class = read_meta(agent).get("agent_class")
+        if selection is not None:
+            selection = _reuse_bound_agent_reasoning(
+                selection, active_model, active_class, active_effort
+            )
+            selected_effort = selection.reasoning
         if (
             active_model != selected_model
             or active_effort != selected_effort
@@ -22267,6 +22302,14 @@ def _assign_agent_unlocked(
             requested_reasoning=requested_reasoning,
             authority_class=resolver_authority,
         )
+        if requested_reasoning is None:
+            active_meta = read_meta(agent)
+            selection = _reuse_bound_agent_reasoning(
+                selection,
+                active_meta.get("model"),
+                active_meta.get("agent_class"),
+                active_meta.get("model_reasoning_effort"),
+            )
         model = selection.model
         reasoning_effort = selection.reasoning
         if agent_class is None and authority_class == "teamleiterin":
@@ -22495,6 +22538,7 @@ _RESOLUTION_SELECTION_REASON_CODES = frozenset(
         "requested_reasoning_outside_limits",
         "requested_reasoning_unsupported",
         "reasoning_defaulted",
+        "existing_session_reasoning_reused",
         "spark_model_capability_mismatch",
     }
 )

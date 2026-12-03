@@ -24302,6 +24302,47 @@ google_accounts:
         self.assertEqual(start.call_args.kwargs["name"], "Seraphina")
         self.assertTrue(start.call_args.kwargs["confirm_home_refresh"])
 
+    def test_start_reuses_existing_sufficient_effort_on_implicit_request(self) -> None:
+        lease = {"state": "held", "held_by_this_server": True}
+        active_meta = {
+            "agent_class": "arbeitsbiene",
+            "model": "gpt-6-luna",
+            "model_reasoning_effort": "xhigh",
+        }
+        decision = server_module.ResolutionDecision(
+            "arbeitsbiene", "persistent", "gpt-6-luna", "low",
+            ("reasoning_defaulted",), False, "arbeitsbiene", "persistent", None, None,
+        )
+        with (
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch("the_hive.server.canonical_agent_id", return_value="a1"),
+            patch("the_hive.server._headless_descriptor", return_value=None),
+            patch("the_hive.server._ollama_descriptor", return_value=None),
+            patch("the_hive.server.require_authenticated_agent_for_mutation", return_value={}),
+            patch("the_hive.server.ensure_agent_not_blocked_by_codex_usage"),
+            patch(
+                "the_hive.server._resolver_target_selection_inputs",
+                return_value=("arbeitsbiene", None),
+            ),
+            patch("the_hive.server.resolve_runtime_agent_selection", return_value=decision),
+            patch("the_hive.server.claim_agent", return_value={"status": "held", "lease": lease}),
+            patch("the_hive.server.agent_config", return_value={"session": "a1"}),
+            patch("the_hive.server.tmux_alive", return_value=True),
+            patch("the_hive.server._require_model_runner_admission"),
+            patch("the_hive.server.read_meta", return_value=active_meta),
+            patch(
+                "the_hive.server.start_agent",
+                return_value={"status": "already_running", "meta": active_meta},
+            ),
+        ):
+            result = server_module._start_agent_with_lease_unlocked(
+                "a1", agent_class="arbeitsbiene", lifecycle="persistent", complexity="simple"
+            )
+
+        self.assertEqual(result["status"], "already_running")
+        self.assertEqual(result["selection"]["reasoning"], "xhigh")
+        self.assertIsNone(result["selection"]["requested"]["reasoning"])
+
     def test_cli_start_threads_home_refresh_confirmation_as_boolean(self) -> None:
         with (
             patch.object(server_module, "call_validated_tool", return_value={}) as call,
@@ -42922,9 +42963,15 @@ class CliLifecycleTest(unittest.TestCase):
             },
         )
 
+    def test_cli_assign_write_explicit_persistent_luna_xhigh_keeps_matching_session(self):
+        self._assert_cli_assign_keeps_persistent_luna_xhigh(explicit=True)
+
+    def test_cli_assign_write_implicit_effort_keeps_matching_persistent_session(self):
+        self._assert_cli_assign_keeps_persistent_luna_xhigh(explicit=False)
+
     @patch("the_hive.server.print_json")
-    def test_cli_assign_write_explicit_persistent_luna_xhigh_keeps_matching_session(
-        self, mock_print_json
+    def _assert_cli_assign_keeps_persistent_luna_xhigh(
+        self, mock_print_json, *, explicit: bool
     ) -> None:
         mock_print_json.return_value = 0
         lease = {"state": "held", "holder": "test", "held_by_this_server": True}
@@ -42957,8 +43004,6 @@ class CliLifecycleTest(unittest.TestCase):
             "persistent",
             "--model",
             "gpt-6-luna",
-            "--reasoning-effort",
-            "xhigh",
             "--allow-unauthenticated",
             "--complexity",
             "complex",
@@ -42969,6 +43014,9 @@ class CliLifecycleTest(unittest.TestCase):
             "--low-risk",
             "--root-cause-known",
         ]
+
+        if explicit:
+            argv.extend(("--reasoning-effort", "xhigh"))
 
         patches = [
             patch("the_hive.server._fleet_initialize_recovery_startup_state"),
@@ -42990,7 +43038,7 @@ class CliLifecycleTest(unittest.TestCase):
             ),
             patch(
                 "the_hive.server.ensure_assignment_session_model",
-                return_value={"status": "unchanged"},
+                wraps=server_module.ensure_assignment_session_model,
             ),
             patch(
                 "the_hive.server.agent_config",
@@ -43024,11 +43072,15 @@ class CliLifecycleTest(unittest.TestCase):
             stack.enter_context(attested_codex_model_reader_for_test("d254-cli-a1"))
             for item in patches:
                 stack.enter_context(item)
+            ensure_session = server_module.ensure_assignment_session_model
             reserve = stack.enter_context(
                 patch("the_hive.server.reserve_managed_replacement")
             )
             run_tmux = stack.enter_context(patch("the_hive.server.run_tmux"))
             start_agent = stack.enter_context(patch("the_hive.server.start_agent"))
+            restart = stack.enter_context(
+                patch("the_hive.server._restart_assignment_session_after_capacity_probe")
+            )
             try:
                 result = main_cli(argv)
             except SystemExit as exc:
@@ -43048,8 +43100,18 @@ class CliLifecycleTest(unittest.TestCase):
             ("arbeitsbiene", "persistent", "gpt-6-luna", "xhigh"),
         )
         self.assertEqual(assignment["model_switch"]["status"], "unchanged")
+        self.assertEqual(ensure_session.call_args.kwargs["reasoning_effort"], "xhigh")
+        self.assertEqual(
+            assignment["selection"]["requested"]["reasoning"], "xhigh" if explicit else None
+        )
+        if not explicit:
+            selection = assignment["selection"]
+            self.assertIn("existing_session_reasoning_reused", selection["reason_codes"])
+            recorded = server_module._sanitize_assignment_selection(selection)
+            self.assertIn("existing_session_reasoning_reused", recorded["reason_codes"])
         reserve.assert_not_called()
         start_agent.assert_not_called()
+        restart.assert_not_called()
         self.assertFalse(
             any(
                 call.args and call.args[0] and call.args[0][0] == "kill-session"

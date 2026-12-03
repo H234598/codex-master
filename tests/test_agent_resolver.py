@@ -367,20 +367,30 @@ def test_binding_defaults_to_luna_low() -> None:
     assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "low")
 
 
-def test_persistent_worker_defaults_to_luna_xhigh() -> None:
-    decision = resolve(requested_lifecycle="persistent")
+@pytest.mark.parametrize("lifecycle", ["ephemeral", "binding", "persistent"])
+@pytest.mark.parametrize(
+    ("complexity", "reasoning"), [("simple", "low"), ("medium", "medium"), ("complex", "high")]
+)
+def test_worker_default_reasoning_follows_task_complexity(
+    lifecycle: str, complexity: str, reasoning: str
+) -> None:
+    decision = resolve(requested_lifecycle=lifecycle, complexity=complexity)
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "xhigh")
+    assert (decision.lifecycle, decision.model, decision.reasoning) == (
+        lifecycle,
+        "gpt-5.6-luna",
+        reasoning,
+    )
 
 
 @pytest.mark.parametrize("requested_reasoning", ["low", "medium", "high"])
-def test_persistent_worker_enforces_xhigh_minimum(requested_reasoning: str) -> None:
+def test_persistent_worker_honors_supported_effort(requested_reasoning: str) -> None:
     decision = resolve(
         requested_lifecycle="persistent",
         requested_reasoning=requested_reasoning,
     )
 
-    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", "xhigh")
+    assert (decision.model, decision.reasoning) == ("gpt-5.6-luna", requested_reasoning)
 
 
 def test_sol_root_fixture_defaults_to_exact_profiles_green_at_baseline() -> None:
@@ -912,7 +922,12 @@ def test_persistent_offer_options_round_trip_through_resolver_invariants() -> No
     ]
 
     assert persistent_options
-    assert all(item.reasoning in {"xhigh", "max"} for item in persistent_options)
+    assert any(
+        item.class_id == "arbeitsbiene"
+        and item.model == "gpt-5.6-luna"
+        and item.reasoning == "low"
+        for item in persistent_options
+    )
     for option in persistent_options:
         decision = resolve_agent_selection(
             ResolutionRequest(
@@ -940,8 +955,8 @@ def test_persistent_offer_options_round_trip_through_resolver_invariants() -> No
         )
 
 
-def test_offer_and_resolver_reject_persistent_class_without_xhigh_capacity() -> None:
-    incompatible_class = AgentClassPolicy(
+def test_offer_and_resolver_honor_persistent_class_with_high_limit() -> None:
+    high_only_class = AgentClassPolicy(
         "legacy-worker",
         default_lifecycle="persistent",
         allowed_lifecycles=("persistent",),
@@ -951,19 +966,26 @@ def test_offer_and_resolver_reject_persistent_class_without_xhigh_capacity() -> 
         supported_scopes=("read",),
     )
     offer = build_selection_offer(
-        classes=(incompatible_class,),
+        classes=(high_only_class,),
         models=MODELS,
         available_models={model.model_id for model in MODELS},
     )
 
-    assert offer.options == ()
-    with pytest.raises(ValueError, match="no_compatible_reasoning_level"):
-        resolve_agent_selection(
-            ResolutionRequest("read", "simple", requested_class="legacy-worker"),
-            classes=(incompatible_class,),
-            models=MODELS,
-            available_models={model.model_id for model in MODELS},
-        )
+    luna_options = [
+        item.reasoning for item in offer.options if item.model == "gpt-5.6-luna"
+    ]
+    assert luna_options == ["high"]
+    decision = resolve_agent_selection(
+        ResolutionRequest("read", "simple", requested_class="legacy-worker"),
+        classes=(high_only_class,),
+        models=MODELS,
+        available_models={model.model_id for model in MODELS},
+    )
+    assert (decision.lifecycle, decision.model, decision.reasoning) == (
+        "persistent",
+        "gpt-5.6-luna",
+        "high",
+    )
 
 
 def test_offer_generation_ignores_retired_spark_availability() -> None:
