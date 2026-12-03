@@ -471,7 +471,9 @@ def test_m3_tracker_is_deterministic_and_explicit_now_gates_reset() -> None:
     assert after_reset[0].reason == "reset_elapsed"
 
 
-def add_previous_generation(tree: EvidenceTree) -> Path:
+def add_previous_generation(
+    tree: EvidenceTree, *, producer: tuple[str, str] | None = None
+) -> Path:
     generation = "3" * 32
     previous = private_dir(tree.generations / generation)
     current = tree.generations / GENERATION
@@ -489,6 +491,10 @@ def add_previous_generation(tree: EvidenceTree) -> Path:
     authority_path = previous / "pool-authority-v2.json"
     authority = json.loads(authority_path.read_text(encoding="utf-8"))
     authority["generation_id"] = generation
+    if producer is not None:
+        release_id, source_digest = producer
+        usage.update(release_id=release_id, source_manifest_sha256=source_digest)
+        authority["release_id"] = release_id
     authority["usage_binding_sha256"] = hashlib.sha256(canonical(usage)).hexdigest()
     private_file(authority_path, canonical(authority))
     binding["pool_authority_sha256"] = hashlib.sha256(
@@ -1305,6 +1311,21 @@ def test_previous_historical_payload_is_checked_at_its_own_generation_time(
     private_file(pointer_path, canonical(pointer))
 
     assert read(evidence).status == "complete"
+
+
+@pytest.mark.parametrize(
+    ("source_digest", "expected_status"),
+    (
+        ("d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6", "complete"),
+        (SOURCE_DIGEST, "invalid"),
+    ),
+)
+def test_previous_binding_checks_the_attested_producer_pair(
+    evidence: EvidenceTree, source_digest: str, expected_status: str,
+) -> None:
+    add_previous_generation(evidence, producer=("0.6.542-d08706fbbc4e7b99", source_digest))
+
+    assert read(evidence).status == expected_status
 
 
 def test_previous_binding_from_another_release_is_rejected(

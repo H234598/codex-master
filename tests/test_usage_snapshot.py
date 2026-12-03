@@ -20,7 +20,7 @@ PRODUCER_NOW = datetime(2026, 8, 31, 12, 1, tzinfo=UTC)
 PRODUCER_ROOT = Path(
     os.environ.get("THE_HIVE_TEST_CODEX_USAGE_ROOT", "/home/teladi/Projekte/codex-usage/repo")
 )
-PRODUCER_COMMIT = "c4d536f1deaf47ed960bd1139c9ebc4803879090"
+PRODUCER_COMMIT = "54b1f3cb5cb16f468b8b0d7855a538eb7faba2b6"
 PRODUCER_SOURCE_FILES = (
     "pyproject.toml",
     "src/codex_usage/__init__.py",

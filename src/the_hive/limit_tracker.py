@@ -20,6 +20,7 @@ from the_hive.usage_snapshot import (
     UsageEvidenceV2,
     _Invalid,
     _canonical_manifest,
+    _matches_producer_identity,
     _pool_authority_v2,
     _source_inputs_v2,
 )
@@ -741,7 +742,7 @@ def _validate_pointer(pointer: dict[str, Any]) -> None:
 
 
 def _validate_binding_shape(
-    binding: dict[str, Any], *, generation: str
+    binding: dict[str, Any], *, generation: str, historical: bool = False
 ) -> dict[str, Any]:
     if (
         set(binding) != _BINDING_FIELDS
@@ -760,8 +761,9 @@ def _validate_binding_shape(
         or usage.get("usage_binding_schema_version") != 2
         or not _is_hex(usage.get("active_manifest_sha256"), 64)
         or not _is_hex(usage.get("payload_sha256"), 64)
-        or usage.get("source_manifest_sha256") != _PRODUCER_SOURCE_MANIFEST_SHA256
-        or release_id != _PRODUCER_RELEASE_ID
+        or not _matches_producer_identity(
+            release_id, usage.get("source_manifest_sha256"), historical=historical
+        )
         or not isinstance(usage.get("payload_size_bytes"), int)
         or isinstance(usage.get("payload_size_bytes"), bool)
         or not 1 <= usage["payload_size_bytes"] <= _MAX_PAYLOAD_BYTES
@@ -820,6 +822,7 @@ def _validate_generation_sidecars(
     usage: dict[str, Any],
     *,
     now: datetime,
+    historical: bool = False,
     current_account_ids: frozenset[str] | None = None,
 ) -> list[_Proof]:
     source_inputs, source_inputs_proof = _read_private_file_at(
@@ -844,7 +847,7 @@ def _validate_generation_sidecars(
         raise _InvalidEvidence("generation sidecar digest drift")
     try:
         _source_inputs_v2(source_inputs)
-        authority = _pool_authority_v2(authority_bytes, now=now)
+        authority = _pool_authority_v2(authority_bytes, now=now, historical=historical)
     except Exception as exc:
         raise _InvalidEvidence("invalid generation sidecar") from exc
     if (
@@ -889,7 +892,7 @@ def _validate_previous_binding(
         maximum=_MAX_BINDING_BYTES,
     )
     binding = _load_canonical_json(payload)
-    usage = _validate_binding_shape(binding, generation=generation)
+    usage = _validate_binding_shape(binding, generation=generation, historical=True)
     if hashlib.sha256(payload).hexdigest() != digest:
         raise _InvalidEvidence("previous binding drift")
     document_payload, document_proof = _read_private_file_at(
@@ -906,7 +909,7 @@ def _validate_previous_binding(
     document = _load_canonical_json(document_payload)
     _validate_document(document, now=_parse_timestamp(document.get("generated_at")))
     sidecar_proofs = _validate_generation_sidecars(
-        generation_fd, generation_dir, binding, usage, now=now
+        generation_fd, generation_dir, binding, usage, now=now, historical=True
     )
     return [generation_proof, binding_proof, document_proof, *sidecar_proofs]
 
