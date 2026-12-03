@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import hashlib
 import os
+import shutil
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -91,6 +94,92 @@ def series(
     return homes, transaction_root
 
 
+def test_v1_migration_pins_source_and_preserves_runtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    transaction_root = private_dir(tmp_path / "transactions")
+    staged = private_dir(tmp_path / "staged")
+    occupied = private_dir(transaction_root / "occupied")
+    occupied_inode = occupied.stat().st_ino
+    with pytest.raises(InplaceError, match="transaction_exists"):
+        inplace._move_v1_journal(staged, occupied)
+    assert staged.is_dir()
+    assert occupied.stat().st_ino == occupied_inode
+    occupied.rmdir()
+    update = make_home(tmp_path, "v1")
+    write_file(update.home / MANAGED[3], b"old class instructions\n")
+    write_file(update.home / MANAGED[4], b'{"model":"gpt-5.6-terra"}\n')
+    source = {name: (update.home / name).read_bytes() for name in MANAGED}
+    update = replace(
+        update,
+        marker=b'{"model":"gpt-6-luna"}\n',
+        expected_source_digests=tuple(
+            (name, hashlib.sha256(data).hexdigest()) for name, data in source.items()
+        ),
+        expected_home=update.home.stat(),
+    )
+    kwargs = {
+        "transaction_root": transaction_root,
+        "transaction_id": TX_ID,
+        "old_generation": OLD_GENERATION,
+        "new_generation": NEW_GENERATION,
+    }
+    runtime = unknown_snapshot(update.home)
+    with pytest.raises(InplaceError, match="invalid_request"):
+        apply_series_update((update,), registry_cas=lambda *_: True, **kwargs)
+    kwargs["_allow_v1"] = True
+    write_file(update.home / "config.toml", b"changed after migration preflight")
+    with pytest.raises(InplaceError, match="managed_drift"):
+        apply_series_update((update,), registry_cas=lambda *_: True, **kwargs)
+    assert not list(transaction_root.iterdir())
+    write_file(update.home / "config.toml", source["config.toml"])
+    original = update.home.rename(tmp_path / "original")
+    shutil.copytree(original, update.home)
+    with pytest.raises(InplaceError, match="home_drift"):
+        apply_series_update((update,), registry_cas=lambda *_: True, **kwargs)
+    assert not list(transaction_root.iterdir())
+    update.home.rename(tmp_path / "replacement")
+    original.rename(update.home)
+
+    def die_after_materialization(phase: str) -> None:
+        if phase == "before_cas":
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update(
+            (update,),
+            registry_cas=lambda *_: True,
+            _fault=die_after_materialization,
+            **kwargs,
+        )
+    assert inplace._pending_home_ids(transaction_root, TX_ID) == {"v1"}
+    recover_series_update(
+        {"v1": update.home},
+        transaction_root=transaction_root,
+        transaction_id=TX_ID,
+        # A concurrent account update reached the proposed generation without
+        # committing this series change.
+        authoritative_generation=NEW_GENERATION,
+        _allow_v1=True,
+        _authoritative_model="gpt-5.6-terra",
+    )
+    assert {name: (update.home / name).read_bytes() for name in MANAGED} == source
+    unlink = Path.unlink
+
+    def die_during_cleanup(path: Path, *args, **kwargs) -> None:
+        if path.parent.name.startswith(".v1-retired-"):
+            raise Crash
+        unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, "unlink", die_during_cleanup)
+        with pytest.raises(Crash):
+            apply_series_update((update,), registry_cas=lambda *_: True, **kwargs)
+    assert not list(transaction_root.iterdir())
+    assert (update.home / "config.toml").read_bytes() == update.config
+    assert unknown_snapshot(update.home) == runtime
+
+
 def unknown_snapshot(home: Path) -> dict[str, tuple[bytes, int, int]]:
     return {
         path.relative_to(home).as_posix(): (
@@ -162,9 +251,9 @@ def crashed_series(tmp_path: Path, point: str, *, absent: str | None = None):
             homes,
             transactions,
             lambda _a, _b: True,
-            fault=lambda event: (_ for _ in ()).throw(Crash)
-            if event == point
-            else None,
+            fault=lambda event: (
+                (_ for _ in ()).throw(Crash) if event == point else None
+            ),
         )
     return homes, transactions, before
 

@@ -1,8 +1,9 @@
-"""Crash-safe in-place updates for the managed files in Q-series homes."""
+"""Crash-safe in-place updates for designated Fleet home files."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, field
 import hashlib
 import json
@@ -11,6 +12,11 @@ from pathlib import Path
 import re
 import stat
 import uuid
+
+from the_hive.fleet_home_v2_cutover import (
+    FleetHomeV2CutoverError,
+    LocalFleetHomeV2Filesystem,
+)
 
 
 __all__ = [
@@ -23,7 +29,7 @@ __all__ = [
 MAX_Q_HOMES = 3
 MAX_JOURNAL_BYTES = 128 * 1024
 _TX_RE = re.compile(r"[0-9a-f]{32}\Z")
-_HOME_ID_RE = re.compile(r"q(?:[1-9]|[1-9][0-9]|100)\Z")
+_HOME_ID_RE = re.compile(r"(?:q(?:[1-9]|[1-9][0-9]|100)|v1)\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEMP_RE = re.compile(r"\.codex-inplace-[0-9a-f]{32}\Z")
 _SPECS = (
@@ -61,6 +67,8 @@ class QHomeUpdate:
     instructions: bytes = field(repr=False)
     marker: bytes = field(repr=False)
     class_instructions: bytes = field(default=b"", repr=False)
+    expected_source_digests: tuple[tuple[str, str], ...] = ()
+    expected_home: os.stat_result | None = field(default=None, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -408,6 +416,7 @@ def _validate_apply(
     old_generation: object,
     new_generation: object,
     registry_cas: object,
+    allow_v1: bool,
 ) -> tuple[QHomeUpdate, ...]:
     if (
         not isinstance(updates, tuple)
@@ -437,6 +446,21 @@ def _validate_apply(
         ):
             _fail("invalid_request")
         ids.add(update.home_id)
+        if update.home_id == "v1" and not isinstance(
+            update.expected_home, os.stat_result
+        ):
+            _fail("invalid_request")
+        if update.expected_source_digests or update.home_id == "v1":
+            expected = dict(update.expected_source_digests)
+            if (
+                len(update.expected_source_digests) != len(_SPECS)
+                or set(expected) != set(_SPEC_BY_NAME)
+                or any(
+                    not isinstance(value, str) or not _DIGEST_RE.fullmatch(value)
+                    for value in expected.values()
+                )
+            ):
+                _fail("invalid_request")
         for _name, attribute, _mode, limit in _SPECS:
             content = getattr(update, attribute)
             if not isinstance(content, bytes) or len(content) > limit:
@@ -450,6 +474,8 @@ def _validate_apply(
         paths.add(resolved)
     _directory(transaction_root, "unsafe_transaction_root")
     root = transaction_root.resolve(strict=True)
+    if ("v1" in ids and ids != {"v1"}) or ("v1" in ids) != allow_v1:
+        _fail("invalid_request")
     if any(root == path or path in root.parents for path in paths):
         _fail("unsafe_transaction_root")
     return result
@@ -473,19 +499,34 @@ def _prepare(
         homes[update.home_id] = update.home
         identities[update.home_id] = identity
         try:
+            if update.expected_home is not None and identity != _home_identity(
+                update.expected_home
+            ):
+                _fail("home_drift")
+            expected = dict(update.expected_source_digests)
             for item, spec in (
                 (candidate, spec) for candidate, spec in _ordered((update,))
             ):
                 name, _attribute, _mode, limit = spec
                 old, data = _read_leaf(home_fd, name, limit, missing_ok=True)
+                if expected and (old is None or old.digest != expected[name]):
+                    _fail("managed_drift")
                 snapshots.append((item, spec, old, data))
         finally:
             os.close(home_fd)
-    transaction = transaction_root / transaction_id
+    active = transaction_root / transaction_id
+    legacy_v1 = set(homes) == {"v1"}
+    transaction = (
+        transaction_root.parent / f".v1-prepare-{transaction_id}"
+        if legacy_v1
+        else active
+    )
+    if legacy_v1:
+        _directory(transaction.parent, "unsafe_transaction_root")
     try:
         transaction.mkdir(mode=0o700)
         transaction.chmod(0o700)
-        _fsync_dir(transaction_root)
+        _fsync_dir(transaction.parent)
     except FileExistsError:
         _fail("transaction_exists")
     except OSError:
@@ -533,7 +574,10 @@ def _prepare(
             "entries": entries,
         }
         _store_journal(transaction, journal)
-        return transaction, _parse_journal(transaction, transaction_id), homes
+        prepared = _parse_journal(transaction, transaction_id)
+        if legacy_v1:
+            _move_v1_journal(transaction, active)
+        return active, prepared, homes
     except Exception:
         _cleanup_partial(transaction, entries)
         raise
@@ -596,6 +640,8 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         ):
             _fail("invalid_journal")
         ids.append(home_id)
+    if "v1" in ids and len(ids) != 1:
+        _fail("invalid_journal")
     entries = raw["entries"]
     fields = {
         "home_id",
@@ -719,6 +765,10 @@ def _cleanup(transaction: Path, journal: dict[str, object]) -> None:
     temps = _scan_transaction(transaction, journal)
     names = (_entry_names(journal) - {"journal.json"}) | set(temps)
     try:
+        if set(_identities(journal)) == {"v1"}:
+            retired = transaction.parent.parent / f".v1-retired-{transaction.name}"
+            _move_v1_journal(transaction, retired)
+            transaction = retired
         for name in names:
             (transaction / name).unlink(missing_ok=True)
         (transaction / "journal.json").unlink()
@@ -727,6 +777,41 @@ def _cleanup(transaction: Path, journal: dict[str, object]) -> None:
         _fsync_dir(transaction.parent)
     except OSError:
         _fail("transaction_cleanup_failed")
+
+
+def _move_v1_journal(source: Path, target: Path) -> None:
+    expected = _home_identity(_directory(source, "invalid_journal"))
+    with ExitStack() as stack:
+        parents = []
+        for parent in (source.parent, target.parent):
+            pinned = _directory(parent, "unsafe_transaction_root")
+            parents.append(_open_home(parent, _home_identity(pinned)))
+            stack.callback(os.close, parents[-1])
+        source_fd, target_fd = parents
+        if (
+            _home_identity(
+                os.stat(source.name, dir_fd=source_fd, follow_symlinks=False)
+            )
+            != expected
+        ):
+            _fail("invalid_journal")
+        try:
+            LocalFleetHomeV2Filesystem().rename_noreplace_between_at(
+                source_fd, source.name, target_fd, target.name
+            )
+        except FleetHomeV2CutoverError as exc:
+            if str(exc) == "fleet_home_v2_cutover_collision":
+                _fail("transaction_exists")
+            _fail("transaction_move_failed")
+        if (
+            _home_identity(
+                os.stat(target.name, dir_fd=target_fd, follow_symlinks=False)
+            )
+            != expected
+        ):
+            _fail("invalid_journal")
+        os.fsync(target_fd)
+        os.fsync(source_fd)
 
 
 def _load_aux(transaction: Path, name: str, limit: int, digest: str) -> bytes:
@@ -912,8 +997,9 @@ def apply_series_update(
     new_generation: int,
     registry_cas: RegistryCAS,
     _fault: FaultHook | None = None,
+    _allow_v1: bool = False,
 ) -> int:
-    """Update Q homes in place and invoke registry CAS exactly once."""
+    """Update designated Codex homes in place and invoke registry CAS once."""
 
     try:
         updates = _validate_apply(
@@ -923,6 +1009,7 @@ def apply_series_update(
             old_generation,
             new_generation,
             registry_cas,
+            _allow_v1,
         )
         transaction, journal, homes = _prepare(
             updates, transaction_root, transaction_id, old_generation, new_generation
@@ -973,14 +1060,25 @@ def apply_series_update(
         raise InplaceError("update_failed") from None
 
 
+def _pending_home_ids(transaction_root: Path, transaction_id: str) -> frozenset[str]:
+    if not _TX_RE.fullmatch(transaction_id):
+        _fail("invalid_request")
+    _directory(transaction_root, "unsafe_transaction_root")
+    transaction = transaction_root / transaction_id
+    _directory(transaction, "invalid_journal")
+    return frozenset(_identities(_parse_journal(transaction, transaction_id)))
+
+
 def recover_series_update(
     homes: Mapping[str, Path],
     *,
     transaction_root: Path,
     transaction_id: str,
     authoritative_generation: int,
+    _allow_v1: bool = False,
+    _authoritative_model: str | None = None,
 ) -> int:
-    """Recover one retained Q-series journal from authoritative generation."""
+    """Recover a retained in-place update from the authoritative generation."""
 
     try:
         if (
@@ -996,25 +1094,43 @@ def recover_series_update(
         transaction = transaction_root / transaction_id
         _directory(transaction, "invalid_journal")
         journal = _parse_journal(transaction, transaction_id)
-        if authoritative_generation not in {
+        if ("v1" in _identities(journal)) != _allow_v1:
+            _fail("invalid_request")
+        if not _allow_v1 and authoritative_generation not in {
             journal["old_generation"],
             journal["new_generation"],
         }:
             _fail("generation_ambiguous")
-        if (
-            journal["phase"] == "committed"
-            and authoritative_generation == journal["old_generation"]
-        ):
-            _fail("recovery_diverged")
+        direction = authoritative_generation
         identities = _identities(journal)
         paths = _paths_for_recovery(homes, transaction_root, identities)
         _scan_transaction(transaction, journal)
         for entry in journal["entries"]:  # type: ignore[union-attr]
             spec = _SPEC_BY_NAME[entry["name"]]
-            _load_aux(transaction, entry["stage"], spec[3], entry["digest"])
+            desired = _load_aux(transaction, entry["stage"], spec[3], entry["digest"])
+            previous = None
             if entry["old"] is not None:
-                _load_aux(transaction, entry["backup"], spec[3], entry["old"].digest)
-        if authoritative_generation == journal["old_generation"]:
+                previous = _load_aux(
+                    transaction, entry["backup"], spec[3], entry["old"].digest
+                )
+            if _allow_v1 and spec[0] == ".codex-fleet-agent.json":
+                if previous is None or not isinstance(_authoritative_model, str):
+                    _fail("generation_ambiguous")
+                old_model = json.loads(previous).get("model")
+                new_model = json.loads(desired).get("model")
+                if old_model == new_model:
+                    _fail("invalid_journal")
+                if _authoritative_model == old_model:
+                    direction = journal["old_generation"]
+                elif _authoritative_model == new_model:
+                    direction = journal["new_generation"]
+                else:
+                    _fail("generation_ambiguous")
+                if authoritative_generation < direction:
+                    _fail("generation_ambiguous")
+        if direction == journal["old_generation"]:
+            if journal["phase"] == "committed":
+                _fail("recovery_diverged")
             _rollback(paths, identities, transaction, journal, strict=False)
         else:
             _roll_forward(paths, identities, transaction, journal)

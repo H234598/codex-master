@@ -228,6 +228,7 @@ from the_hive.fleet_inplace import (
     InplaceError,
     QHomeUpdate,
     apply_series_update as apply_q_series_update,
+    _pending_home_ids as fleet_inplace_pending_home_ids,
     recover_series_update as recover_q_series_update,
 )
 from the_hive.fleet_markdown import (
@@ -10126,16 +10127,22 @@ def _fleet_validate_agent_marker_shape(
     *,
     marker_error: str,
     policy_error: str,
+    legacy_version: bool = False,
 ) -> Mapping[str, Any]:
     if not isinstance(marker, dict):
         raise AgentError(marker_error)
-    if type(marker.get("schema_version")) is not int or marker["schema_version"] != 2:
+    if type(marker.get("schema_version")) is not int or marker["schema_version"] != (
+        1 if legacy_version else 2
+    ):
         raise AgentError(policy_error)
-    if "common_policy" not in marker:
+    if ("common_policy" in marker) == legacy_version:
         raise AgentError(policy_error)
+    expected_fields = _FLEET_AGENT_MARKER_BASE_FIELDS
+    if legacy_version:
+        expected_fields = expected_fields - {"common_policy"}
     if set(marker) not in {
-        _FLEET_AGENT_MARKER_BASE_FIELDS,
-        _FLEET_AGENT_MARKER_BASE_FIELDS | {_FLEET_RUNTIME_SKILL_PROFILE_FIELD},
+        expected_fields,
+        expected_fields | {_FLEET_RUNTIME_SKILL_PROFILE_FIELD},
     }:
         raise AgentError(marker_error)
     managed_files = marker.get("managed_files")
@@ -35113,6 +35120,10 @@ def _fleet_q_inplace_transaction_root(paths: FleetPaths) -> Path:
     return paths.root / "q-inplace"
 
 
+def _fleet_v1_transaction_root(paths: FleetPaths) -> Path:
+    return paths.root / "v1-inplace"
+
+
 def _fleet_q_inplace_pending_transaction(transaction_root: Path) -> str | None:
     try:
         root_stat = transaction_root.lstat()
@@ -35146,25 +35157,47 @@ def _fleet_q_inplace_pending_transaction(transaction_root: Path) -> str | None:
     return names[0] if names else None
 
 
-def _fleet_recover_pending_q_inplace(service: FleetService, paths: FleetPaths) -> None:
-    transaction_root = _fleet_q_inplace_transaction_root(paths)
+def _fleet_recover_pending_q_inplace(
+    service: FleetService, paths: FleetPaths, *, legacy_v1: bool = False
+) -> None:
+    transaction_root = (
+        _fleet_v1_transaction_root(paths)
+        if legacy_v1
+        else _fleet_q_inplace_transaction_root(paths)
+    )
     transaction_id = _fleet_q_inplace_pending_transaction(transaction_root)
     if transaction_id is None:
         return
     try:
         authoritative = service.load()
         inventory = build_inventory(authoritative, AGENT_POOL_ROOT)
+        pending = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
+        if (pending == {"v1"}) != legacy_v1:
+            raise InplaceError("invalid_journal")
         homes = {
             agent_id: descriptor.home
             for agent_id, descriptor in inventory.agents.items()
-            if descriptor.series_prefix == "q"
+            if agent_id in pending
         }
-        recover_q_series_update(
-            homes,
-            transaction_root=transaction_root,
-            transaction_id=transaction_id,
-            authoritative_generation=authoritative.generation,
-        )
+        with (
+            _fleet_idle_agent_locks(inventory, ["v1"])
+            if legacy_v1
+            else contextlib.nullcontext()
+        ):
+            recover_q_series_update(
+                homes,
+                transaction_root=transaction_root,
+                transaction_id=transaction_id,
+                authoritative_generation=authoritative.generation,
+                **(
+                    {
+                        "_allow_v1": True,
+                        "_authoritative_model": inventory.agents["v1"].model,
+                    }
+                    if legacy_v1
+                    else {}
+                ),
+            )
     except InplaceError as exc:
         server_code = (
             "fleet_update_recovery_diverged"
@@ -35198,6 +35231,106 @@ def _fleet_q_inplace_eligible(
     )
 
 
+def _fleet_v1_migration_eligible(
+    existing: FleetSeries,
+    candidate: FleetSeries,
+    materialization: Mapping[str, tuple[str, ...]],
+) -> bool:
+    return (
+        existing.prefix == candidate.prefix == "v"
+        and existing.count == 1
+        and existing.enabled
+        and existing.runner is RunnerKind.CODEX_CLI
+        and existing.provider is Provider.OPENAI_CHATGPT
+        and existing.skill_profile == "teamleiterin"
+        and existing == dataclass_replace(candidate, model=existing.model)
+        and is_disallowed_model(existing.model)
+        and gpt_model_family(candidate.model) in {"luna", "sol"}
+        and materialization["update_ids"] == ("v1",)
+        and not materialization["create_ids"]
+        and not materialization["remove_ids"]
+    )
+
+
+def _fleet_v1_migration_update(
+    old: AgentDescriptor,
+    new: AgentDescriptor,
+    pinned_home: os.stat_result,
+    files: Mapping[str, tuple[bytes, int]],
+) -> QHomeUpdate:
+    error = "fleet_home_content_invalid"
+    home_fd = open_directory_no_follow_matching(
+        old.home, pinned_home, error_text=error, changed_text="fleet_home_changed"
+    )
+    try:
+        marker_bytes, _ = _fleet_read_private_file_at(
+            home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error
+        )
+        try:
+            payload = json.loads(marker_bytes)
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise AgentError(error) from None
+        marker = _fleet_validate_agent_marker_shape(
+            payload, marker_error=error, policy_error=error, legacy_version=True
+        )
+        if (
+            marker["agent_id"] != old.agent_id
+            or marker["prefix"] != old.series_prefix
+            or marker["runner"] != old.runner.value
+            or marker["provider"] != old.provider.value
+            or marker["model"] != old.model
+            or marker.get(_FLEET_RUNTIME_SKILL_PROFILE_FIELD) is not None
+        ):
+            raise AgentError(error)
+        core = _Q_INPLACE_MANAGED_FILES - {FLEET_AGENT_MARKER_FILE}
+        portable = set(marker["files"]) - core
+        if not core <= set(marker["files"]) or any(
+            not _fleet_managed_name(name) or not _portable_skill_projection_name(name)
+            for name in portable
+        ):
+            raise AgentError(error)
+        before = {FLEET_AGENT_MARKER_FILE: hashlib.sha256(marker_bytes).hexdigest()}
+        for name, digest in marker["files"].items():
+            contents, _ = _fleet_read_private_file_at(
+                home_fd, name, 0o700 if name == "codex" else 0o600, error
+            )
+            actual = hashlib.sha256(contents).hexdigest()
+            if name == "config.toml":
+                configured = tomllib.loads(contents.decode("utf-8"))
+                if configured.get("model") != old.model:
+                    raise AgentError(error)
+                expected_config = tomllib.loads(files[name][0].decode("utf-8"))
+                config = _home_refresh_config(
+                    old.home,
+                    contents,
+                    model=new.model,
+                    reasoning_effort=expected_config["model_reasoning_effort"],
+                )
+            elif digest != actual:
+                raise AgentError(error)
+            if name in core:
+                before[name] = actual
+        next_marker = json.loads(files[FLEET_AGENT_MARKER_FILE][0])
+        next_marker["files"].update({name: marker["files"][name] for name in portable})
+        next_marker["files"]["config.toml"] = hashlib.sha256(config).hexdigest()
+        next_marker["managed_files"] = sorted(next_marker["files"])
+        return QHomeUpdate(
+            home_id=old.agent_id,
+            home=old.home,
+            wrapper=files["codex"][0],
+            config=config,
+            instructions=files["AGENTS.md"][0],
+            class_instructions=files["AGENTS.class-teamleiterin.md"][0],
+            marker=(json.dumps(next_marker, indent=2, sort_keys=True) + "\n").encode(),
+            expected_source_digests=tuple(sorted(before.items())),
+            expected_home=pinned_home,
+        )
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError):
+        raise AgentError(error) from None
+    finally:
+        os.close(home_fd)
+
+
 def _fleet_apply_q_inplace_update(
     service: FleetService,
     current: FleetSnapshot,
@@ -35206,9 +35339,14 @@ def _fleet_apply_q_inplace_update(
     materialization: Mapping[str, tuple[str, ...]],
     *,
     codex_executable: Path | None,
+    legacy_v1_home: os.stat_result | None = None,
 ) -> FleetSnapshot:
     paths = FleetPaths.from_state_root(STATE_ROOT)
-    transaction_root = _fleet_q_inplace_transaction_root(paths)
+    transaction_root = (
+        _fleet_v1_transaction_root(paths)
+        if legacy_v1_home is not None
+        else _fleet_q_inplace_transaction_root(paths)
+    )
     ensure_private_dir(transaction_root)
     planned_inventory = build_inventory(planned, AGENT_POOL_ROOT)
     with (
@@ -35239,6 +35377,14 @@ def _fleet_apply_q_inplace_update(
                     "invalid_request",
                     server_code="fleet_q_inplace_scope_invalid",
                 )
+            if legacy_v1_home is not None:
+                old_inventory = build_inventory(current, AGENT_POOL_ROOT)
+                updates.append(
+                    _fleet_v1_migration_update(
+                        old_inventory.agents[agent_id], descriptor, legacy_v1_home, files
+                    )
+                )
+                continue
             updates.append(
                 QHomeUpdate(
                     home_id=agent_id,
@@ -35280,6 +35426,7 @@ def _fleet_apply_q_inplace_update(
                 old_generation=current.generation,
                 new_generation=planned.generation,
                 registry_cas=registry_cas,
+                **({"_allow_v1": True} if legacy_v1_home is not None else {}),
             )
         except InplaceError as exc:
             if exc.code != "registry_cas_uncertain":
@@ -35294,6 +35441,16 @@ def _fleet_apply_q_inplace_update(
                     transaction_root=transaction_root,
                     transaction_id=transaction_id,
                     authoritative_generation=authoritative.generation,
+                    **(
+                        {
+                            "_allow_v1": True,
+                            "_authoritative_model": build_inventory(
+                                authoritative, AGENT_POOL_ROOT
+                            ).agents["v1"].model,
+                        }
+                        if legacy_v1_home is not None
+                        else {}
+                    ),
                 )
             except FleetInplaceUpdateError:
                 raise
@@ -35310,7 +35467,13 @@ def _fleet_apply_q_inplace_update(
                 ) from None
             except Exception:
                 raise _fleet_q_inplace_failure("registry_cas_uncertain") from None
-            if authoritative.generation == planned.generation:
+            committed = (
+                build_inventory(authoritative, AGENT_POOL_ROOT).agents["v1"].model
+                == candidate.model
+                if legacy_v1_home is not None
+                else authoritative.generation == planned.generation
+            )
+            if committed:
                 _fleet_publish_stored(service, authoritative)
                 raise _fleet_q_inplace_failure(
                     "registry_cas_uncertain",
@@ -35387,20 +35550,32 @@ def fleet_series_apply(
         if managed_changed and any(
             plan[name] for name in ("create_count", "update_count", "remove_count")
         ):
-            if candidate.prefix == "q":
-                if not _fleet_q_inplace_eligible(existing, candidate, materialization):
+            migrate_v1 = _fleet_v1_migration_eligible(
+                existing, candidate, materialization
+            )
+            if candidate.prefix == "q" or migrate_v1:
+                if not migrate_v1 and not _fleet_q_inplace_eligible(
+                    existing, candidate, materialization
+                ):
                     raise _fleet_q_inplace_failure(
                         "invalid_request",
                         server_code="fleet_q_inplace_scope_invalid",
                     )
-                stored = _fleet_apply_q_inplace_update(
-                    service,
-                    current,
-                    planned,
-                    candidate,
-                    materialization,
-                    codex_executable=codex_executable,
-                )
+                old_inventory = build_inventory(current, AGENT_POOL_ROOT)
+                with (
+                    _fleet_idle_agent_locks(old_inventory, ["v1"])
+                    if migrate_v1
+                    else contextlib.nullcontext({})
+                ) as pinned:
+                    stored = _fleet_apply_q_inplace_update(
+                        service,
+                        current,
+                        planned,
+                        candidate,
+                        materialization,
+                        codex_executable=codex_executable,
+                        legacy_v1_home=pinned.get("v1"),
+                    )
                 return {
                     "mutation_performed": True,
                     "generation": stored.generation,
@@ -47586,6 +47761,24 @@ def fleet_recovery_status() -> dict[str, Any]:
 
     try:
         journal = _fleet_load_recovery_journal()
+        paths = FleetPaths.from_state_root(STATE_ROOT)
+        inplace_transaction = _fleet_q_inplace_pending_transaction(
+            _fleet_v1_transaction_root(paths)
+        )
+        if inplace_transaction is not None:
+            if fleet_inplace_pending_home_ids(
+                _fleet_v1_transaction_root(paths), inplace_transaction
+            ) != {"v1"}:
+                raise AgentError("fleet_recovery_state_invalid")
+            return {
+                "state": "inplace_pending",
+                "blocking": True,
+                "retryable": True,
+                "generation": None,
+                "entry_count": 1,
+                "blocking_error_count": 0,
+                "raw_output": "not_returned",
+            }
         if journal is not None:
             current_root_digest = hashlib.sha256(
                 _pool_root_digest_text(AGENT_POOL_ROOT).encode("utf-8")
@@ -47603,7 +47796,7 @@ def fleet_recovery_status() -> dict[str, Any]:
             "error_code": "fleet_recovery_unavailable",
             "raw_output": "not_returned",
         }
-    except AgentError:
+    except (AgentError, InplaceError):
         return {
             "state": "invalid",
             "blocking": True,
@@ -48127,6 +48320,12 @@ def _fleet_recovery_finish(
 def fleet_recovery_retry() -> dict[str, Any]:
     journal = _fleet_load_recovery_journal()
     if journal is None:
+        paths = FleetPaths.from_state_root(STATE_ROOT)
+        if _fleet_q_inplace_pending_transaction(
+            _fleet_v1_transaction_root(paths)
+        ):
+            with fleet_mutation_lock(paths):
+                return fleet_recovery_status()
         return fleet_recovery_status()
     with fleet_mutation_lock():
         journal = _fleet_load_recovery_journal()
@@ -48268,6 +48467,16 @@ def fleet_mutation_lock(
                         time.sleep(min(0.01, remaining))
             acquired = True
             token = _FLEET_MUTATION_LOCK_STACK.set((*held_locks, lock_key))
+            paths = FleetPaths.from_state_root(STATE_ROOT)
+            if selected == paths.mutation_lock and _fleet_q_inplace_pending_transaction(
+                _fleet_v1_transaction_root(paths)
+            ):
+                journal = _fleet_load_recovery_journal()
+                if journal is not None and journal.phase is not RecoveryPhase.COMPLETE:
+                    raise AgentError("fleet_recovery_incomplete")
+                _fleet_recover_pending_q_inplace(
+                    current_fleet_service(), paths, legacy_v1=True
+                )
             yield
         except OSError as exc:
             raise AgentError("could_not_acquire_fleet_mutation_lock") from exc
