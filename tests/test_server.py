@@ -420,7 +420,7 @@ def write_managed_class_home_for_test(
     *,
     agent: str = "a",
     skill_profile: str = "teamleiterin",
-    model: str = "gpt-5.6-terra",
+    model: str = "gpt-6-sol",
 ) -> tuple[Path, server_module.AgentDescriptor, server_module.InventorySnapshot]:
     """Create one valid managed Fleet home with deterministic class skills."""
 
@@ -647,7 +647,7 @@ def write_legacy_home_refresh_for_test(
     )
     descriptor = dataclass_replace(
         legacy_descriptor,
-        model="gpt-5.6-luna",
+        model="gpt-6-luna",
         skill_profile="generic",
     )
     inventory = dataclass_replace(
@@ -1535,6 +1535,7 @@ def _overview_cli_test_snapshot(*, generation: int = 9) -> Any:
 class CodegraphProjectionTest(unittest.TestCase):
     def test_owned_hive_mcp_survives_queen_and_teamleader_refresh(self) -> None:
         for agent_class in ("koenigin", "teamleiterin"):
+            reasoning = "max" if agent_class == "koenigin" else "xhigh"
             with (
                 self.subTest(agent_class=agent_class),
                 tempfile.TemporaryDirectory() as tmp,
@@ -1580,7 +1581,7 @@ class CodegraphProjectionTest(unittest.TestCase):
                                     expected_pool_parent_stat=pool.parent.lstat(),
                                     expected_pool_root_stat=pool.lstat(),
                                     expected_home_stat=descriptor.home.lstat(),
-                                    model_reasoning_effort="low",
+                                    model_reasoning_effort=reasoning,
                                     refresh_codegraph=True,
                                     codegraph_section=projected,
                                 )
@@ -2114,18 +2115,18 @@ class CodegraphProjectionTest(unittest.TestCase):
 
     def test_refresh_removes_only_owned_codegraph(self) -> None:
         config = (
-            b'model = "old"\n[mcp_servers.codegraph]\n'
+            b'model = "gpt-6-sol"\n[mcp_servers.codegraph]\n'
             b'command = "/usr/bin/node"\nargs = ["serve", "--mcp"]\n'
             b'cwd = "/tmp/project"\n'
         )
         with self.assertRaises(server_module.AgentError):
             server_module._home_refresh_config(
-                Path("/tmp/home"), config, model="new", reasoning_effort="low"
+                Path("/tmp/home"), config, model="gpt-6-luna", reasoning_effort="low"
             )
         updated = server_module._home_refresh_config(
             Path("/tmp/home"),
             config,
-            model="new",
+            model="gpt-6-luna",
             reasoning_effort="low",
             allow_owned_codegraph=True,
         )
@@ -2135,7 +2136,7 @@ class CodegraphProjectionTest(unittest.TestCase):
             server_module._home_refresh_config(
                 Path("/tmp/home"),
                 foreign,
-                model="new",
+                model="gpt-6-luna",
                 reasoning_effort="low",
                 allow_owned_codegraph=True,
             )
@@ -32883,6 +32884,7 @@ google_accounts:
                         expected_pool_parent_stat=pool.parent.lstat(),
                         expected_pool_root_stat=pool.lstat(),
                         expected_home_stat=descriptor.home.lstat(),
+                        model_reasoning_effort="xhigh",
                     )
 
             self.assertEqual(managed_home_tree_for_test(descriptor.home), before)
@@ -33681,7 +33683,7 @@ google_accounts:
             )
             descriptor = dataclass_replace(
                 legacy_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="generic",
             )
             home = descriptor.home
@@ -34255,7 +34257,7 @@ google_accounts:
             pool, old_descriptor, _inventory = write_managed_class_home_for_test(root)
             descriptor = dataclass_replace(
                 old_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="worker",
             )
             home = descriptor.home
@@ -34302,7 +34304,7 @@ google_accounts:
 
             refreshed = json.loads(marker_path.read_text(encoding="utf-8"))
             self.assertTrue(changed)
-            self.assertEqual(refreshed["model"], "gpt-5.6-luna")
+            self.assertEqual(refreshed["model"], "gpt-6-luna")
             self.assertEqual(refreshed["runtime_skill_profile"], "worker")
             self.assertIn("AGENTS.class-worker.md", refreshed["managed_files"])
             self.assertNotIn("AGENTS.class-teamleiterin.md", refreshed["managed_files"])
@@ -34313,7 +34315,7 @@ google_accounts:
             pool, old_descriptor, _inventory = write_managed_class_home_for_test(root)
             descriptor = dataclass_replace(
                 old_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="generic",
             )
             home = descriptor.home
@@ -34353,7 +34355,7 @@ google_accounts:
                 )
                 descriptor = dataclass_replace(
                     old_descriptor,
-                    model="gpt-5.6-luna",
+                    model="gpt-6-luna",
                     skill_profile="generic",
                 )
                 home = descriptor.home
@@ -34435,7 +34437,7 @@ google_accounts:
                 )
                 descriptor = dataclass_replace(
                     old_descriptor,
-                    model="gpt-5.6-luna",
+                    model="gpt-6-luna",
                     skill_profile="generic",
                 )
                 home = descriptor.home
