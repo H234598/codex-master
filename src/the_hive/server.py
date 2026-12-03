@@ -226,6 +226,7 @@ from the_hive.fleet_migration_apply import (
 from the_hive.fleet_migration_materialization import MemberIdAllocation
 from the_hive.fleet_inplace import (
     InplaceError,
+    OllamaCommonUpdate,
     QHomeUpdate,
     apply_series_update as apply_q_series_update,
     _pending_home_ids as fleet_inplace_pending_home_ids,
@@ -30630,6 +30631,21 @@ def _fleet_series_plan_with_service(
     known_count = max(old_count, normalized.count)
     present_ids = _fleet_plan_materialized_ids(normalized.prefix, known_count)
     materialization = _fleet_materialization_sets(existing, normalized, present_ids)
+    if existing == normalized and _fleet_ollama_common_series(normalized):
+        inventory = build_inventory(current, AGENT_POOL_ROOT)
+        update_ids = tuple(
+            agent_id
+            for agent_id in materialization["keep_ids"]
+            if _fleet_ollama_common_update(inventory.agents[agent_id]) is not None
+        )
+        if update_ids and (materialization["create_ids"] or materialization["remove_ids"]):
+            raise AgentError("fleet_ollama_common_mixed_materialization")
+        materialization["update_ids"] = update_ids
+        materialization["keep_ids"] = tuple(
+            agent_id
+            for agent_id in materialization["keep_ids"]
+            if agent_id not in update_ids
+        )
     result = {
         "mutation_performed": False,
         "generation": current.generation,
@@ -35222,6 +35238,10 @@ def _fleet_v1_transaction_root(paths: FleetPaths) -> Path:
     return paths.root / "v1-inplace"
 
 
+def _fleet_ollama_common_transaction_root(paths: FleetPaths) -> Path:
+    return paths.root / "ollama-common-inplace"
+
+
 def _fleet_q_inplace_pending_transaction(transaction_root: Path) -> str | None:
     try:
         root_stat = transaction_root.lstat()
@@ -35255,14 +35275,35 @@ def _fleet_q_inplace_pending_transaction(transaction_root: Path) -> str | None:
     return names[0] if names else None
 
 
+def _fleet_pending_legacy_migration(
+    paths: FleetPaths,
+) -> tuple[Path, str, bool] | None:
+    v1_root = _fleet_v1_transaction_root(paths)
+    ollama_root = _fleet_ollama_common_transaction_root(paths)
+    v1 = _fleet_q_inplace_pending_transaction(v1_root)
+    ollama = _fleet_q_inplace_pending_transaction(ollama_root)
+    if v1 is not None and ollama is not None:
+        raise _fleet_q_inplace_failure("transaction_exists")
+    if v1 is not None:
+        return v1_root, v1, False
+    if ollama is not None:
+        return ollama_root, ollama, True
+    return None
+
+
 def _fleet_recover_pending_q_inplace(
-    service: FleetService, paths: FleetPaths, *, legacy_v1: bool = False
+    service: FleetService,
+    paths: FleetPaths,
+    *,
+    legacy_v1: bool = False,
+    ollama_common: bool = False,
 ) -> None:
-    transaction_root = (
-        _fleet_v1_transaction_root(paths)
-        if legacy_v1
-        else _fleet_q_inplace_transaction_root(paths)
-    )
+    if ollama_common:
+        transaction_root = _fleet_ollama_common_transaction_root(paths)
+    elif legacy_v1:
+        transaction_root = _fleet_v1_transaction_root(paths)
+    else:
+        transaction_root = _fleet_q_inplace_transaction_root(paths)
     transaction_id = _fleet_q_inplace_pending_transaction(transaction_root)
     if transaction_id is None:
         return
@@ -35272,16 +35313,34 @@ def _fleet_recover_pending_q_inplace(
         pending = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
         if (pending == {"v1"}) != legacy_v1:
             raise InplaceError("invalid_journal")
+        if ollama_common and not any(
+            _fleet_ollama_common_series(series)
+            and pending <= {f"{series.prefix}1", f"{series.prefix}2"}
+            for series in authoritative.series
+        ):
+            raise InplaceError("invalid_journal")
         homes = {
             agent_id: descriptor.home
             for agent_id, descriptor in inventory.agents.items()
             if agent_id in pending
         }
         with (
-            _fleet_idle_agent_locks(inventory, ["v1"])
-            if legacy_v1
+            _fleet_idle_agent_locks(inventory, sorted(pending))
+            if legacy_v1 or ollama_common
             else contextlib.nullcontext()
-        ):
+        ) as pinned:
+            def verify_ollama_common(committed: bool) -> None:
+                for agent_id in sorted(pending):
+                    agent = inventory.agents[agent_id]
+                    if committed:
+                        observed, _ = _fleet_managed_home_details(
+                            AGENT_POOL_ROOT, agent, strict_contents=True
+                        )
+                        if not source_identity_matches(observed, pinned[agent_id]):
+                            raise InplaceError("home_drift")
+                    elif _fleet_ollama_common_update(agent, pinned[agent_id]) is None:
+                        raise InplaceError("managed_drift")
+
             recover_q_series_update(
                 homes,
                 transaction_root=transaction_root,
@@ -35293,6 +35352,8 @@ def _fleet_recover_pending_q_inplace(
                         "_authoritative_model": inventory.agents["v1"].model,
                     }
                     if legacy_v1
+                    else {"_verify_ollama_common": verify_ollama_common}
+                    if ollama_common
                     else {}
                 ),
             )
@@ -35308,6 +35369,192 @@ def _fleet_recover_pending_q_inplace(
     except Exception:
         raise _fleet_q_inplace_failure("registry_cas_uncertain") from None
     _fleet_publish_stored(service, authoritative)
+
+
+def _fleet_ollama_common_series(series: FleetSeries) -> bool:
+    return (
+        series.prefix in {"o-a", "o-b", "o-c", "o-d", "o-e"}
+        and series.count == 2
+        and series.enabled
+        and series.runner is RunnerKind.CODEX_CLI
+        and series.provider is Provider.OLLAMA_LOCAL
+        and series.model == "llama3.2:3b"
+        and series.skill_profile == "worker"
+        and series.task_profile == "simple_only"
+        and series.account_id is None
+    )
+
+
+def _fleet_ollama_common_update(
+    agent: AgentDescriptor, pinned_home: os.stat_result | None = None
+) -> OllamaCommonUpdate | None:
+    error = "fleet_home_content_invalid"
+    if pinned_home is None:
+        try:
+            pinned_home = agent.home.lstat()
+        except OSError as exc:
+            raise AgentError(error) from exc
+    home_fd = open_directory_no_follow_matching(
+        agent.home, pinned_home, error_text=error, changed_text="fleet_home_changed"
+    )
+    try:
+        _fleet_private_directory_stat(os.fstat(home_fd), error)
+        marker_bytes, _ = _fleet_read_private_file_at(
+            home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error
+        )
+        payload = json.loads(marker_bytes)
+        if isinstance(payload, dict) and payload.get("schema_version") == 2:
+            _fleet_managed_home_details(AGENT_POOL_ROOT, agent, strict_contents=True)
+            return None
+        marker = _fleet_validate_agent_marker_shape(
+            payload, marker_error=error, policy_error=error, legacy_version=True
+        )
+        if (
+            marker["agent_id"] != agent.agent_id
+            or marker["prefix"] != agent.series_prefix
+            or marker["runner"] != RunnerKind.CODEX_CLI.value
+            or marker["provider"] != Provider.OLLAMA_LOCAL.value
+            or marker["model"] != agent.model
+            or marker.get(_FLEET_RUNTIME_SKILL_PROFILE_FIELD) is not None
+        ):
+            raise AgentError(error)
+        projection = fleet_markdown_projection(agent)
+        core = {"codex", "config.toml", "model.json", *projection.artifacts}
+        files = dict(marker["files"])
+        if not core <= files.keys() or any(
+            not _portable_skill_projection_name(name) for name in files.keys() - core
+        ):
+            raise AgentError(error)
+        for name, digest in files.items():
+            contents, _ = _fleet_read_private_file_at(
+                home_fd, name, 0o700 if name == "codex" else 0o600, error
+            )
+            if digest != hashlib.sha256(contents).hexdigest():
+                raise AgentError(error)
+            if name == "config.toml":
+                config = tomllib.loads(contents.decode("utf-8"))
+                providers = config.get("model_providers")
+                provider = providers.get("ollama-launch") if isinstance(providers, dict) else None
+                if (
+                    config.get("model") != agent.model
+                    or config.get("model_provider") != "ollama-launch"
+                    or config.get("model_catalog_json") != str(agent.home / "model.json")
+                    or not isinstance(provider, dict)
+                    or provider.get("base_url") != "http://127.0.0.1:11434/v1/"
+                    or provider.get("wire_api") != "responses"
+                ):
+                    raise AgentError(error)
+            if name == "model.json":
+                catalog = json.loads(contents)
+                models = catalog.get("models") if isinstance(catalog, dict) else None
+                if (
+                    not isinstance(models, list)
+                    or len(models) != 1
+                    or not isinstance(models[0], dict)
+                    or models[0].get("slug") != agent.model
+                ):
+                    raise AgentError(error)
+        before = {
+            FLEET_AGENT_MARKER_FILE: hashlib.sha256(marker_bytes).hexdigest(),
+            **{name: files[name] for name in projection.artifacts},
+        }
+        files.update(
+            (name, hashlib.sha256(contents).hexdigest())
+            for name, contents in projection.artifacts.items()
+        )
+        new_marker = {
+            **marker,
+            "schema_version": 2,
+            "common_policy": _fleet_marker_common_policy(projection),
+            "files": files,
+        }
+        return OllamaCommonUpdate(
+            home_id=agent.agent_id,
+            home=agent.home,
+            instructions=projection.artifacts["AGENTS.md"],
+            class_instructions=projection.artifacts["AGENTS.class-worker.md"],
+            marker=(json.dumps(new_marker, indent=2, sort_keys=True) + "\n").encode(),
+            expected_source_digests=tuple(sorted(before.items())),
+            expected_home=pinned_home,
+        )
+    except (UnicodeDecodeError, ValueError, OSError) as exc:
+        raise AgentError(error) from exc
+    finally:
+        os.close(home_fd)
+
+
+def _fleet_apply_ollama_common_updates(
+    service: FleetService,
+    current: FleetSnapshot,
+    planned: FleetSnapshot,
+    update_ids: tuple[str, ...],
+) -> FleetSnapshot:
+    if service.load() != current:
+        raise AgentError("fleet_registry_generation_conflict")
+    inventory = build_inventory(current, AGENT_POOL_ROOT)
+    transaction_root = _fleet_ollama_common_transaction_root(
+        FleetPaths.from_state_root(STATE_ROOT)
+    )
+    stored: FleetSnapshot | None = None
+    validation_error: AgentError | None = None
+    with _fleet_idle_agent_locks(inventory, list(update_ids)) as pinned:
+        with pool_root_lock(AGENT_POOL_ROOT), pool_root_operation(
+            AGENT_POOL_ROOT,
+            ensure=False,
+            error_text="fleet_pool_root_invalid",
+            require_private=True,
+        ) as root:
+            if not _fleet_root_marker_state(root):
+                raise AgentError("fleet_pool_marker_required")
+        updates: list[OllamaCommonUpdate] = []
+        for agent_id in update_ids:
+            update = _fleet_ollama_common_update(
+                inventory.agents[agent_id], pinned[agent_id]
+            )
+            if update is None:
+                raise AgentError("fleet_home_changed")
+            updates.append(update)
+
+        def registry_cas(old_generation: int, new_generation: int) -> bool:
+            nonlocal stored, validation_error
+            if (old_generation, new_generation) != (current.generation, planned.generation):
+                raise RuntimeError("generation mismatch")
+            try:
+                for agent_id in update_ids:
+                    observed, _ = _fleet_managed_home_details(
+                        AGENT_POOL_ROOT, inventory.agents[agent_id], strict_contents=True
+                    )
+                    if not source_identity_matches(observed, pinned[agent_id]):
+                        raise AgentError("fleet_home_changed")
+            except AgentError as exc:
+                validation_error = exc
+                return False
+            try:
+                stored = service.commit_snapshot(planned, expected_generation=old_generation)
+            except FleetConflictError:
+                return False
+            if stored.generation != new_generation:
+                raise RuntimeError("generation mismatch")
+            return True
+
+        ensure_private_dir(transaction_root)
+        try:
+            apply_q_series_update(
+                tuple(updates),
+                transaction_root=transaction_root,
+                transaction_id=uuid.uuid4().hex,
+                old_generation=current.generation,
+                new_generation=planned.generation,
+                registry_cas=registry_cas,
+            )
+        except InplaceError as exc:
+            if exc.code == "registry_conflict" and validation_error is not None:
+                raise validation_error from None
+            raise _fleet_q_inplace_failure(exc.code) from None
+    if stored is None:
+        raise _fleet_q_inplace_failure("registry_cas_uncertain")
+    _fleet_publish_stored(service, stored)
+    return stored
 
 
 def _fleet_q_inplace_eligible(
@@ -35645,6 +35892,25 @@ def fleet_series_apply(
     with fleet_mutation_lock(fleet_paths):
         if candidate.prefix == "q":
             _fleet_recover_pending_q_inplace(service, fleet_paths)
+        if (
+            existing == candidate
+            and _fleet_ollama_common_series(candidate)
+            and materialization["update_ids"]
+        ):
+            stored = _fleet_apply_ollama_common_updates(
+                service, current, planned, materialization["update_ids"]
+            )
+            return {
+                "mutation_performed": True,
+                "generation": stored.generation,
+                "created_count": 0,
+                "kept_count": len(materialization["keep_ids"]),
+                "updated_count": len(materialization["update_ids"]),
+                "removed_count": 0,
+                "cleanup_pending": False,
+                "pool_root": "not_returned",
+                "raw_output": "not_returned",
+            }
         if managed_changed and any(
             plan[name] for name in ("create_count", "update_count", "remove_count")
         ):
@@ -47865,20 +48131,21 @@ def fleet_recovery_status() -> dict[str, Any]:
     try:
         journal = _fleet_load_recovery_journal()
         paths = FleetPaths.from_state_root(STATE_ROOT)
-        inplace_transaction = _fleet_q_inplace_pending_transaction(
-            _fleet_v1_transaction_root(paths)
-        )
-        if inplace_transaction is not None:
-            if fleet_inplace_pending_home_ids(
-                _fleet_v1_transaction_root(paths), inplace_transaction
-            ) != {"v1"}:
+        pending = _fleet_pending_legacy_migration(paths)
+        if pending is not None:
+            transaction_root, transaction_id, ollama_common = pending
+            home_ids = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
+            if (
+                ollama_common
+                and not all(re.fullmatch(r"o-[a-e][12]", home_id) for home_id in home_ids)
+            ) or (not ollama_common and home_ids != {"v1"}):
                 raise AgentError("fleet_recovery_state_invalid")
             return {
                 "state": "inplace_pending",
                 "blocking": True,
                 "retryable": True,
                 "generation": None,
-                "entry_count": 1,
+                "entry_count": len(home_ids),
                 "blocking_error_count": 0,
                 "raw_output": "not_returned",
             }
@@ -48424,9 +48691,7 @@ def fleet_recovery_retry() -> dict[str, Any]:
     journal = _fleet_load_recovery_journal()
     if journal is None:
         paths = FleetPaths.from_state_root(STATE_ROOT)
-        if _fleet_q_inplace_pending_transaction(
-            _fleet_v1_transaction_root(paths)
-        ):
+        if _fleet_pending_legacy_migration(paths) is not None:
             with fleet_mutation_lock(paths):
                 return fleet_recovery_status()
         return fleet_recovery_status()
@@ -48571,14 +48836,21 @@ def fleet_mutation_lock(
             acquired = True
             token = _FLEET_MUTATION_LOCK_STACK.set((*held_locks, lock_key))
             paths = FleetPaths.from_state_root(STATE_ROOT)
-            if selected == paths.mutation_lock and _fleet_q_inplace_pending_transaction(
-                _fleet_v1_transaction_root(paths)
-            ):
+            pending = (
+                _fleet_pending_legacy_migration(paths)
+                if selected == paths.mutation_lock
+                else None
+            )
+            if pending is not None:
                 journal = _fleet_load_recovery_journal()
                 if journal is not None and journal.phase is not RecoveryPhase.COMPLETE:
                     raise AgentError("fleet_recovery_incomplete")
+                _, _, ollama_common = pending
                 _fleet_recover_pending_q_inplace(
-                    current_fleet_service(), paths, legacy_v1=True
+                    current_fleet_service(),
+                    paths,
+                    legacy_v1=not ollama_common,
+                    ollama_common=ollama_common,
                 )
             yield
         except OSError as exc:

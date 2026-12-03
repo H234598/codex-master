@@ -94,6 +94,75 @@ def series(
     return homes, transaction_root
 
 
+@pytest.mark.parametrize("generation", (OLD_GENERATION, NEW_GENERATION))
+def test_ollama_common_recovery_preserves_other_home_files(
+    tmp_path: Path, generation: int
+) -> None:
+    root = private_dir(tmp_path / "transactions")
+    home = make_home(tmp_path, "o-a1").home
+    names = ("AGENTS.md", "AGENTS.class-worker.md", ".codex-fleet-agent.json")
+    write_file(home / names[1], b"old worker profile")
+    write_file(home / "model.json", b"existing model configuration")
+    before = {name: (home / name).read_bytes() for name in names}
+    unchanged = {
+        name: ((home / name).read_bytes(), (home / name).stat().st_ino)
+        for name in ("codex", "config.toml", "model.json", "sessions/live.jsonl")
+    }
+    update = inplace.OllamaCommonUpdate(
+        home_id="o-a1",
+        home=home,
+        instructions=b"current common",
+        class_instructions=b"current worker profile",
+        marker=b"current marker",
+        expected_source_digests=tuple(
+            (name, hashlib.sha256(data).hexdigest()) for name, data in before.items()
+        ),
+        expected_home=home.stat(),
+    )
+
+    def interrupt(phase: str) -> None:
+        if phase == "before_cas":
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update(
+            (update,),
+            transaction_root=root,
+            transaction_id=TX_ID,
+            old_generation=OLD_GENERATION,
+            new_generation=NEW_GENERATION,
+            registry_cas=lambda *_: True,
+            _fault=interrupt,
+        )
+    arguments = dict(
+        transaction_root=root,
+        transaction_id=TX_ID,
+        authoritative_generation=generation,
+    )
+    with pytest.raises(InplaceError, match="invalid_request"):
+        recover_series_update({"o-a1": home}, **arguments)
+
+    def reject_drift(committed: bool) -> None:
+        assert committed == (generation == NEW_GENERATION)
+        raise InplaceError("managed_drift")
+
+    with pytest.raises(InplaceError, match="managed_drift"):
+        recover_series_update({"o-a1": home}, _verify_ollama_common=reject_drift, **arguments)
+    assert (root / TX_ID / "journal.json").is_file()
+    verified = []
+    recover_series_update({"o-a1": home}, _verify_ollama_common=verified.append, **arguments)
+    assert verified == [generation == NEW_GENERATION]
+    expected = before if generation == OLD_GENERATION else dict(
+        zip(names, (update.instructions, update.class_instructions, update.marker))
+    )
+    assert {name: (home / name).read_bytes() for name in names} == expected
+    assert {
+        name: ((home / name).read_bytes(), (home / name).stat().st_ino)
+        for name in unchanged
+    } == unchanged
+    assert not list(root.iterdir())
+
+
 def test_v1_migration_pins_source_and_preserves_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -102,7 +171,7 @@ def test_v1_migration_pins_source_and_preserves_runtime(
     occupied = private_dir(transaction_root / "occupied")
     occupied_inode = occupied.stat().st_ino
     with pytest.raises(InplaceError, match="transaction_exists"):
-        inplace._move_v1_journal(staged, occupied)
+        inplace._move_inplace_journal(staged, occupied)
     assert staged.is_dir()
     assert occupied.stat().st_ino == occupied_inode
     occupied.rmdir()
@@ -258,9 +327,10 @@ def crashed_series(tmp_path: Path, point: str, *, absent: str | None = None):
     return homes, transactions, before
 
 
-def test_public_api_is_q_specific_and_minimal() -> None:
+def test_public_api_exposes_only_the_supported_update_types() -> None:
     assert inplace.__all__ == [
         "InplaceError",
+        "OllamaCommonUpdate",
         "QHomeUpdate",
         "apply_series_update",
         "recover_series_update",

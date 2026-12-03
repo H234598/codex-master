@@ -21,6 +21,7 @@ from the_hive.fleet_home_v2_cutover import (
 
 __all__ = [
     "InplaceError",
+    "OllamaCommonUpdate",
     "QHomeUpdate",
     "apply_series_update",
     "recover_series_update",
@@ -30,6 +31,7 @@ MAX_Q_HOMES = 3
 MAX_JOURNAL_BYTES = 128 * 1024
 _TX_RE = re.compile(r"[0-9a-f]{32}\Z")
 _HOME_ID_RE = re.compile(r"(?:q(?:[1-9]|[1-9][0-9]|100)|v1)\Z")
+_OLLAMA_HOME_ID_RE = re.compile(r"o-[a-e][12]\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEMP_RE = re.compile(r"\.codex-inplace-[0-9a-f]{32}\Z")
 _SPECS = (
@@ -39,7 +41,12 @@ _SPECS = (
     ("AGENTS.class-teamleiterin.md", "class_instructions", 0o600, 256 * 1024),
     (".codex-fleet-agent.json", "marker", 0o600, 64 * 1024),
 )
-_SPEC_BY_NAME = {item[0]: item for item in _SPECS}
+_OLLAMA_SPECS = (
+    _SPECS[2],
+    ("AGENTS.class-worker.md", "class_instructions", 0o600, 256 * 1024),
+    _SPECS[4],
+)
+_SPEC_BY_NAME = {item[0]: item for item in (*_SPECS, *_OLLAMA_SPECS)}
 _PHASES = {
     "prepared",
     "materializing",
@@ -69,6 +76,20 @@ class QHomeUpdate:
     class_instructions: bytes = field(default=b"", repr=False)
     expected_source_digests: tuple[tuple[str, str], ...] = ()
     expected_home: os.stat_result | None = field(default=None, repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class OllamaCommonUpdate:
+    home_id: str
+    home: Path = field(repr=False)
+    instructions: bytes = field(repr=False)
+    class_instructions: bytes = field(repr=False)
+    marker: bytes = field(repr=False)
+    expected_source_digests: tuple[tuple[str, str], ...]
+    expected_home: os.stat_result = field(repr=False)
+
+
+_HomeUpdate = QHomeUpdate | OllamaCommonUpdate
 
 
 @dataclass(frozen=True, slots=True)
@@ -404,9 +425,18 @@ def _store_journal(transaction: Path, journal: dict[str, object]) -> None:
 
 
 def _ordered(
-    updates: tuple[QHomeUpdate, ...],
-) -> list[tuple[QHomeUpdate, tuple[str, str, int, int]]]:
-    return [(update, spec) for spec in _SPECS for update in updates]
+    updates: tuple[_HomeUpdate, ...],
+) -> list[tuple[_HomeUpdate, tuple[str, str, int, int]]]:
+    specs = _OLLAMA_SPECS if isinstance(updates[0], OllamaCommonUpdate) else _SPECS
+    return [(update, spec) for spec in specs for update in updates]
+
+
+def _migration_name(home_id: str) -> str | None:
+    if home_id == "v1":
+        return "v1"
+    if _OLLAMA_HOME_ID_RE.fullmatch(home_id):
+        return "ollama-common"
+    return None
 
 
 def _validate_apply(
@@ -417,7 +447,7 @@ def _validate_apply(
     new_generation: object,
     registry_cas: object,
     allow_v1: bool,
-) -> tuple[QHomeUpdate, ...]:
+) -> tuple[_HomeUpdate, ...]:
     if (
         not isinstance(updates, tuple)
         or not 1 <= len(updates) <= MAX_Q_HOMES
@@ -434,34 +464,38 @@ def _validate_apply(
         or not callable(registry_cas)
     ):
         _fail("invalid_request")
-    result: tuple[QHomeUpdate, ...] = updates
+    result: tuple[_HomeUpdate, ...] = updates
+    ollama_common = isinstance(result[0], OllamaCommonUpdate)
+    update_type = OllamaCommonUpdate if ollama_common else QHomeUpdate
+    home_id_re = _OLLAMA_HOME_ID_RE if ollama_common else _HOME_ID_RE
+    specs = _OLLAMA_SPECS if ollama_common else _SPECS
     ids: set[str] = set()
     paths: set[Path] = set()
     for update in result:
         if (
-            not isinstance(update, QHomeUpdate)
-            or not _HOME_ID_RE.fullmatch(update.home_id)
+            not isinstance(update, update_type)
+            or not home_id_re.fullmatch(update.home_id)
             or update.home_id in ids
             or not isinstance(update.home, Path)
         ):
             _fail("invalid_request")
         ids.add(update.home_id)
-        if update.home_id == "v1" and not isinstance(
+        if (ollama_common or update.home_id == "v1") and not isinstance(
             update.expected_home, os.stat_result
         ):
             _fail("invalid_request")
-        if update.expected_source_digests or update.home_id == "v1":
+        if update.expected_source_digests or ollama_common or update.home_id == "v1":
             expected = dict(update.expected_source_digests)
             if (
-                len(update.expected_source_digests) != len(_SPECS)
-                or set(expected) != set(_SPEC_BY_NAME)
+                len(update.expected_source_digests) != len(specs)
+                or set(expected) != {spec[0] for spec in specs}
                 or any(
                     not isinstance(value, str) or not _DIGEST_RE.fullmatch(value)
                     for value in expected.values()
                 )
             ):
                 _fail("invalid_request")
-        for _name, attribute, _mode, limit in _SPECS:
+        for _name, attribute, _mode, limit in specs:
             content = getattr(update, attribute)
             if not isinstance(content, bytes) or len(content) > limit:
                 _fail("invalid_request")
@@ -482,7 +516,7 @@ def _validate_apply(
 
 
 def _prepare(
-    updates: tuple[QHomeUpdate, ...],
+    updates: tuple[_HomeUpdate, ...],
     transaction_root: Path,
     transaction_id: str,
     old_generation: int,
@@ -491,7 +525,7 @@ def _prepare(
     homes: dict[str, Path] = {}
     identities: dict[str, tuple[int, int, int, int, int]] = {}
     snapshots: list[
-        tuple[QHomeUpdate, tuple[str, str, int, int], _FileState | None, bytes | None]
+        tuple[_HomeUpdate, tuple[str, str, int, int], _FileState | None, bytes | None]
     ] = []
     for update in updates:
         home_fd = _open_home(update.home)
@@ -515,13 +549,13 @@ def _prepare(
         finally:
             os.close(home_fd)
     active = transaction_root / transaction_id
-    legacy_v1 = set(homes) == {"v1"}
+    migration = _migration_name(updates[0].home_id)
     transaction = (
-        transaction_root.parent / f".v1-prepare-{transaction_id}"
-        if legacy_v1
+        transaction_root.parent / f".{migration}-prepare-{transaction_id}"
+        if migration
         else active
     )
-    if legacy_v1:
+    if migration:
         _directory(transaction.parent, "unsafe_transaction_root")
     try:
         transaction.mkdir(mode=0o700)
@@ -575,8 +609,8 @@ def _prepare(
         }
         _store_journal(transaction, journal)
         prepared = _parse_journal(transaction, transaction_id)
-        if legacy_v1:
-            _move_v1_journal(transaction, active)
+        if migration:
+            _move_inplace_journal(transaction, active)
         return active, prepared, homes
     except Exception:
         _cleanup_partial(transaction, entries)
@@ -629,7 +663,9 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         home_id, identity = item["home_id"], item["identity"]
         if (
             not isinstance(home_id, str)
-            or not _HOME_ID_RE.fullmatch(home_id)
+            or not (
+                _HOME_ID_RE.fullmatch(home_id) or _OLLAMA_HOME_ID_RE.fullmatch(home_id)
+            )
             or home_id in ids
             or not isinstance(identity, list)
             or len(identity) != 5
@@ -642,6 +678,12 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         ids.append(home_id)
     if "v1" in ids and len(ids) != 1:
         _fail("invalid_journal")
+    ollama_common = bool(_OLLAMA_HOME_ID_RE.fullmatch(ids[0]))
+    if any(
+        bool(_OLLAMA_HOME_ID_RE.fullmatch(home_id)) != ollama_common for home_id in ids
+    ):
+        _fail("invalid_journal")
+    specs = _OLLAMA_SPECS if ollama_common else _SPECS
     entries = raw["entries"]
     fields = {
         "home_id",
@@ -655,7 +697,7 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         "installed",
         "restored",
     }
-    expected = [(home_id, spec[0]) for spec in _SPECS for home_id in ids]
+    expected = [(home_id, spec[0]) for spec in specs for home_id in ids]
     if not isinstance(entries, list) or len(entries) != len(expected):
         _fail("invalid_journal")
     for index, (entry, coordinate) in enumerate(zip(entries, expected)):
@@ -765,9 +807,10 @@ def _cleanup(transaction: Path, journal: dict[str, object]) -> None:
     temps = _scan_transaction(transaction, journal)
     names = (_entry_names(journal) - {"journal.json"}) | set(temps)
     try:
-        if set(_identities(journal)) == {"v1"}:
-            retired = transaction.parent.parent / f".v1-retired-{transaction.name}"
-            _move_v1_journal(transaction, retired)
+        migration = _migration_name(next(iter(_identities(journal))))
+        if migration:
+            retired = transaction.parent.parent / f".{migration}-retired-{transaction.name}"
+            _move_inplace_journal(transaction, retired)
             transaction = retired
         for name in names:
             (transaction / name).unlink(missing_ok=True)
@@ -779,7 +822,7 @@ def _cleanup(transaction: Path, journal: dict[str, object]) -> None:
         _fail("transaction_cleanup_failed")
 
 
-def _move_v1_journal(source: Path, target: Path) -> None:
+def _move_inplace_journal(source: Path, target: Path) -> None:
     expected = _home_identity(_directory(source, "invalid_journal"))
     with ExitStack() as stack:
         parents = []
@@ -989,7 +1032,7 @@ def _roll_forward(
 
 
 def apply_series_update(
-    updates: tuple[QHomeUpdate, ...],
+    updates: tuple[_HomeUpdate, ...],
     *,
     transaction_root: Path,
     transaction_id: str,
@@ -1077,6 +1120,7 @@ def recover_series_update(
     authoritative_generation: int,
     _allow_v1: bool = False,
     _authoritative_model: str | None = None,
+    _verify_ollama_common: Callable[[bool], None] | None = None,
 ) -> int:
     """Recover a retained in-place update from the authoritative generation."""
 
@@ -1095,6 +1139,11 @@ def recover_series_update(
         _directory(transaction, "invalid_journal")
         journal = _parse_journal(transaction, transaction_id)
         if ("v1" in _identities(journal)) != _allow_v1:
+            _fail("invalid_request")
+        if (
+            any(_OLLAMA_HOME_ID_RE.fullmatch(home_id) for home_id in _identities(journal))
+            != callable(_verify_ollama_common)
+        ):
             _fail("invalid_request")
         if not _allow_v1 and authoritative_generation not in {
             journal["old_generation"],
@@ -1134,6 +1183,8 @@ def recover_series_update(
             _rollback(paths, identities, transaction, journal, strict=False)
         else:
             _roll_forward(paths, identities, transaction, journal)
+        if _verify_ollama_common is not None:
+            _verify_ollama_common(direction == journal["new_generation"])
         _cleanup(transaction, journal)
         return authoritative_generation
     except InplaceError:

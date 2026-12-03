@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 import subprocess
@@ -285,6 +286,112 @@ def test_ollama_home_uses_bounded_codex_profile_and_model_catalog() -> None:
     assert catalog["models"][0]["slug"] == "llama3.2:3b"
     assert catalog["models"][0]["context_window"] == 131072
     assert catalog["models"][0]["supports_parallel_tool_calls"] is False
+
+
+@pytest.mark.parametrize("interrupt_after_cas", (False, True))
+def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_after_cas: bool
+) -> None:
+    pool = tmp_path / "pool"
+    monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(server, "AGENT_POOL_ROOT", pool)
+    monkeypatch.setattr(server, "pool_home_processes", lambda _home: [])
+    options = dict(
+        prefix="o-a",
+        count=2,
+        runner="codex_cli",
+        provider="ollama_local",
+        model="llama3.2:3b",
+        account_id=None,
+        skill_profile="worker",
+        task_profile="simple_only",
+    )
+    markers = {}
+    preserved = {}
+    with server.temporary_agent_inventory(None):
+        created = server.fleet_series_apply(
+            **options, expected_generation=1, codex_executable=_runner(tmp_path)
+        )
+        for home in (pool / "o-a1", pool / "o-a2"):
+            marker_path = home / ".codex-fleet-agent.json"
+            marker = json.loads(marker_path.read_text())
+            marker.pop("common_policy")
+            marker["schema_version"] = 1
+            for name in ("AGENTS.md", "AGENTS.class-worker.md"):
+                old = b"previous Hive instructions\n"
+                (home / name).write_bytes(old)
+                marker["files"][name] = hashlib.sha256(old).hexdigest()
+            markers[marker_path] = json.dumps(marker).encode()
+            marker_path.write_bytes(markers[marker_path])
+            auth = home / "auth.json"
+            auth.write_bytes(b"{}")
+            auth.chmod(0o600)
+            for name in ("codex", "config.toml", "model.json", "auth.json"):
+                path = home / name
+                preserved[path] = (path.read_bytes(), path.stat().st_ino)
+
+        before = server.current_fleet_service().load()
+        missing = pool / "o-a2"
+        moved = tmp_path / "temporarily-missing"
+        missing.rename(moved)
+        with pytest.raises(server.AgentError, match="fleet_ollama_common_mixed_materialization"):
+            server.fleet_series_plan(**options, expected_generation=before.generation)
+        moved.rename(missing)
+        plan = server.fleet_series_plan(
+            **options, expected_generation=created["generation"]
+        )
+        assert plan["update_count"] == 2
+        assert all(path.read_bytes() == data for path, data in markers.items())
+
+        monkeypatch.setattr(server, "_fleet_tmux_state", lambda _session: "running")
+        with pytest.raises(server.AgentError, match="fleet_agent_running"):
+            server.fleet_series_apply(**options, expected_generation=before.generation)
+        assert server.current_fleet_service().load() == before
+        assert all(path.read_bytes() == data for path, data in markers.items())
+
+        monkeypatch.setattr(server, "_fleet_tmux_state", lambda _session: "stopped")
+        if interrupt_after_cas:
+            class Interrupted(BaseException):
+                pass
+
+            apply_inplace = server.apply_q_series_update
+
+            def fault(phase: str) -> None:
+                if phase == "after_cas":
+                    raise Interrupted
+
+            def interrupt(updates, **kwargs):
+                return apply_inplace(updates, **kwargs, _fault=fault)
+
+            monkeypatch.setattr(server, "apply_q_series_update", interrupt)
+            with pytest.raises(Interrupted):
+                server.fleet_series_apply(**options, expected_generation=before.generation)
+            assert server.fleet_recovery_status()["state"] == "inplace_pending"
+            model_catalog = pool / "o-a1/model.json"
+            model_catalog.write_bytes(b'{"models":[]}')
+            with pytest.raises(server.FleetInplaceUpdateError):
+                server.fleet_recovery_retry()
+            assert server.fleet_recovery_status()["state"] == "inplace_pending"
+            model_catalog.write_bytes(preserved[model_catalog][0])
+            assert server.fleet_recovery_retry()["state"] == "ready"
+        else:
+            result = server.fleet_series_apply(**options, expected_generation=before.generation)
+            assert result["updated_count"] == 2
+            assert result["created_count"] == result["removed_count"] == 0
+        after = server.current_fleet_service().load()
+        assert after.generation == before.generation + 1
+        assert after.series == before.series
+        assert not server.fleet_recovery_status()["blocking"]
+        assert server.fleet_series_plan(
+            **options, expected_generation=after.generation
+        )["keep_count"] == 2
+
+    for path in markers:
+        assert json.loads(path.read_text())["schema_version"] == 2
+        assert "Terra ist in jeder Version gesperrt." in (path.parent / "AGENTS.md").read_text()
+    assert {
+        path: (path.read_bytes(), path.stat().st_ino) for path in preserved
+    } == preserved
 
 
 def test_series_disable_is_registry_only_and_removes_from_dispatch_inventory() -> None:
