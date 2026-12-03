@@ -18,21 +18,17 @@ import time
 from typing import cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from the_hive.hive.principals import Principal
     from the_hive.quality_formatter import FormatterProjection, FormatterAdoption
+    from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
+    from the_hive.runtime_process import G5ScopeIdentity
 
-from the_hive.hive.principals import Principal, PrincipalRegistry
 from the_hive.hive.state import (
     MAX_HIVE_STATE_BYTES,
     HiveStateError,
     HiveStateStore,
 )
 from the_hive.hive.repositories import RepositoryRegistry, StorageAccess
-from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
-from the_hive.runtime_process import (
-    G5ScopeIdentity,
-    bind_g5_scope,
-    g5_scope_is_empty,
-)
 
 
 _STATE_PATH = PurePosixPath("worktree-lifecycle-v1.json")
@@ -188,11 +184,11 @@ class UseLease:
             and type(self.runtime_process) is not RuntimeProcessIdentity
         ):
             raise WorktreeLifecycleError("use_lease_invalid")
-        if (
-            self.runtime_scope is not None
-            and type(self.runtime_scope) is not G5ScopeIdentity
-        ):
-            raise WorktreeLifecycleError("use_lease_invalid")
+        if self.runtime_scope is not None:
+            from the_hive.runtime_process import G5ScopeIdentity
+
+            if type(self.runtime_scope) is not G5ScopeIdentity:
+                raise WorktreeLifecycleError("use_lease_invalid")
         _require_text(self.lease_id, code="use_lease_invalid", maximum=128)
         for value in (self.principal_id, self.session_id, self.assignment_id):
             _require_text(value, code="use_lease_invalid")
@@ -307,6 +303,9 @@ class G5ScopeBindingEvidence:
         now: int,
         adapter: SystemdUserCgroupAdapter | None = None,
     ) -> G5ScopeBindingEvidence:
+        from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
+        from the_hive.runtime_process import bind_g5_scope
+
         if type(lease) is not UseLease or type(scope) is not PreparedAgentScope:
             raise WorktreeLifecycleError("runtime_binding_evidence_invalid")
         _require_integer(now, code="runtime_binding_evidence_invalid")
@@ -367,6 +366,8 @@ class RuntimeEndEvidence:
             raise WorktreeLifecycleError("end_evidence_invalid")
         _require_integer(now, code="end_evidence_invalid")
         if lease.runtime_scope is not None:
+            from the_hive.runtime_process import g5_scope_is_empty
+
             if not g5_scope_is_empty(lease.runtime_scope):
                 raise WorktreeLifecycleError("runtime_process_active")
         elif lease.runtime_process is None:
@@ -692,6 +693,8 @@ def _runtime_scope_from_payload(payload: object) -> G5ScopeIdentity:
         "inode",
     }:
         raise WorktreeLifecycleError("lifecycle_state_invalid")
+    from the_hive.runtime_process import G5ScopeIdentity
+
     try:
         return G5ScopeIdentity(
             unit_name=payload["unit_name"],
@@ -1817,6 +1820,8 @@ class WorktreeLifecycleStore:
 
     def _producer_principal(self, principal_id: str) -> Principal:
         self._owner_active()
+        from the_hive.hive.principals import PrincipalRegistry
+
         return PrincipalRegistry(self._state).get(principal_id)
 
     def _producer_use(self, document: dict[str, object], run: ProducerRun) -> tuple[dict[str, object], UseLease] | None:
@@ -3622,6 +3627,8 @@ class WorktreeLifecycleStore:
             return bound_lease
 
     def end_use(self, lease: UseLease, evidence: RuntimeEndEvidence, *, now: int) -> None:
+        from the_hive.runtime_process import g5_scope_is_empty
+
         if type(lease) is not UseLease or type(evidence) is not RuntimeEndEvidence:
             raise WorktreeLifecycleError('end_evidence_invalid')
         if getattr(evidence, '_seal', None) is not _END_EVIDENCE_SEAL:
@@ -3869,6 +3876,8 @@ class WorktreeLifecycleStore:
             _require_text(reference_id, code='native_reference_invalid', maximum=128)
             _require_integer(now, code='lifecycle_time_invalid')
             _validate_live_binding(lease.binding)
+            from the_hive.runtime_process import bind_g5_scope
+
             current = bind_g5_scope(lease.runtime_scope.unit_name, lease.runtime_scope.control_group)
             if current != lease.runtime_scope:
                 raise WorktreeLifecycleError('native_runtime_changed')
@@ -3926,6 +3935,8 @@ class WorktreeLifecycleStore:
         now: int,
     ) -> int:
         """Persist the admission/use-lease join under the lifecycle fence."""
+        from the_hive.runtime_process import bind_g5_scope
+
         if (type(lease) is not UseLease or lease.owner_process != _current_process_identity()
                 or lease.runtime_scope is None):
             raise WorktreeLifecycleError('native_tracked_owner_required')
@@ -3981,6 +3992,8 @@ class WorktreeLifecycleStore:
             if row is None or row['token'] != asdict(token) or row['revision'] != expected_revision or (row['phase'] != 'runtime_ended_retained') or (row['retirement_claim'] is not None):
                 raise WorktreeLifecycleError('native_association_stale')
             ended = cast(dict[str, object], row['runtime_end'])
+            from the_hive.runtime_process import g5_scope_is_empty
+
             scope = _runtime_scope_from_payload(ended['scope'])
             if scope is None or not g5_scope_is_empty(scope):
                 raise WorktreeLifecycleError('native_runtime_end_unavailable')

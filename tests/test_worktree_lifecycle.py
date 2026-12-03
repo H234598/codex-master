@@ -74,7 +74,7 @@ def _persist_joined_native_use(
     state_path = root / "native-reentry-state"
     binding = _binding(root)
     unit_name = f"the-hive-resource-{secrets.token_hex(16)}.scope"
-    scope = lifecycle_module.G5ScopeIdentity(
+    scope = runtime_process.G5ScopeIdentity(
         unit_name,
         f"/the-hive.slice/{unit_name}",
         secrets.token_hex(16),
@@ -169,7 +169,7 @@ def test_native_reentry_replays_exact_ended_family_after_persisted_reopen(
     state_path, _binding_value, lease, token = _persist_joined_native_use(
         tmp_path, monkeypatch
     )
-    monkeypatch.setattr(lifecycle_module, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
     monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda _process: False)
 
     reopened = _reopened_json_lifecycle_store(state_path)
@@ -197,7 +197,7 @@ def test_native_reentry_keeps_scope_repopulation_interleaving_protected(
     )
     observations = iter((True, False))
     monkeypatch.setattr(
-        lifecycle_module,
+        runtime_process,
         "g5_scope_is_empty",
         lambda _scope: next(observations, False),
     )
@@ -225,7 +225,7 @@ def test_native_reentry_rejects_swapped_admission_and_use_lease_ids(
     row = lifecycle_module._native_associations(document)[token.reference_id]
     row["admission_join"]["use_lease_id"] = row["admission_join"]["agent_lease_id"]
     store._write_locked(document)
-    monkeypatch.setattr(lifecycle_module, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
     monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda _process: False)
 
     reopened = _reopened_json_lifecycle_store(state_path)
@@ -248,7 +248,7 @@ def test_native_reentry_keeps_absent_or_live_rows_protected(
         row.pop("admission_join")
         row["revision"] = row["token"]["revision"]
     state_path.write_text(json.dumps(document), encoding="utf-8")
-    monkeypatch.setattr(lifecycle_module, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
     monkeypatch.setattr(
         lifecycle_module,
         "_process_is_active",
@@ -507,7 +507,7 @@ def test_native_admission_join_persists_both_independent_lease_ids_and_fence(
     store._write_locked = lambda _document: None
     store._get_tree = lambda *_args, **_kwargs: tree
     monkeypatch.setattr(lifecycle_module, "_validate_live_binding", lambda _binding: None)
-    monkeypatch.setattr(lifecycle_module, "bind_g5_scope", lambda *_args: scope)
+    monkeypatch.setattr(runtime_process, "bind_g5_scope", lambda *_args: scope)
     assert lifecycle_module._native_associations(document)[token.reference_id].get(
         "admission_join"
     ) is None

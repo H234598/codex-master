@@ -1299,7 +1299,11 @@ owner_source = namespace["_PinOwnerSource"]
 exec_module = owner_source.exec_module
 
 def private_host(loader, module):
-    assert module.__name__ != "the_hive.hive.runtime"
+    assert module.__name__ not in {
+        "the_hive.hive.runtime",
+        "the_hive.resource_cgroup",
+        "the_hive.runtime_process",
+    }
     exec_module(loader, module)
     if module.__name__ == "the_hive.hive.state":
         store = module.HiveStateStore
