@@ -1203,11 +1203,6 @@ def activate_native_agent_resume(payload):
             "reason_codes": ["bundled_source"]}
 
 
-def reserve_native_agent_load(payload):
-    return {"allowed": False, "error_code": "fd_bundled_server",
-            "reason_codes": ["bundled_load_source"]}
-
-
 def reserve_native_agent_spawn(payload):
     return {"allowed": False, "error_code": "fd_bundled_server",
             "reason_codes": ["bundled_source"]}
@@ -1241,20 +1236,23 @@ def reserve_native_agent_spawn(payload):
         (
             "native_bee_event",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"send_input","tool_input":{"target":"agent-one"}}',
+            b"fd_bundled_server",
             b"bundled_source",
         ),
         (
             "native_bee_event",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"resume_agent","tool_input":{"id":"agent-one"}}',
-            b"bundled_load_source",
+            b"native_resume_target_unbound",
+            b"native_resume_target_unbound",
         ),
         (
             "native_spawn_admission",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"spawn_agent","tool_input":{},"cwd":"/tmp"}',
+            b"fd_bundled_server",
             b"bundled_source",
         ),
     )
-    for index, (hook_name, payload, reason) in enumerate(cases, start=20):
+    for index, (hook_name, payload, code, reason) in enumerate(cases, start=20):
         result = _dispatch(
             release_root=release_root,
             plugin_root=plugin_root,
@@ -1281,8 +1279,8 @@ def reserve_native_agent_spawn(payload):
         finally:
             result.close()
         assert completed.returncode == 0, completed.stderr.decode("utf-8")
-        assert b"fd_bundled_server" in completed.stdout
-        assert reason in completed.stdout
+        assert b"error_code=" + code in completed.stdout
+        assert b"reason_codes=" + reason in completed.stdout
 
 
 def test_core_rejects_same_shape_mutated_bundle_server_before_dispatch(

@@ -27,11 +27,10 @@ from the_hive.native_registry import (  # noqa: E402
     NATIVE_AGENT_LOAD_TARGET_FIELDS,
     RegistryByteBudgetError,
     encode_registry_for_write,
+    native_agent_load_hook_denial,
     normalize_registry,
     reservation_is_live,
 )
-from the_hive.hive.state import HiveStateStore  # noqa: E402
-from the_hive.worktree_lifecycle import WorktreeLifecycleStore  # noqa: E402
 
 
 def _read_payload() -> dict[str, object] | None:
@@ -113,6 +112,9 @@ def _write_registry(
     timestamp = time.time() if now is None else now
     if any(registry.get(key) for key in ("agents", "sessions", "reservations")):
         try:
+            from the_hive.hive.state import HiveStateStore
+            from the_hive.worktree_lifecycle import WorktreeLifecycleStore
+
             WorktreeLifecycleStore(
                 HiveStateStore(_hook_state_root() / "hive")
             ).reserve_native_reference(
@@ -502,41 +504,36 @@ def main() -> int:
     event_name = payload.get("hook_event_name")
     if event_name == "PreToolUse":
         tool = payload.get("tool_name")
-        may_load = isinstance(tool, str) and tool in NATIVE_AGENT_LOAD_TARGET_FIELDS
-        if not may_load:
-            if not _resume_association_is_known(payload):
+        if isinstance(tool, str) and tool in NATIVE_AGENT_LOAD_TARGET_FIELDS:
+            _deny_pretool(native_agent_load_hook_denial(payload))
+            return 0
+        if not _resume_association_is_known(payload):
+            _deny_pretool(
+                {
+                    "error_code": "spawn_capacity_unavailable",
+                    "reason_codes": ["session_metrics_unavailable"],
+                }
+            )
+            return 0
+        try:
+            from the_hive.selection.model_policy import native_reasoning_evidence_available
+
+            if not native_reasoning_evidence_available():
                 _deny_pretool(
                     {
-                        "error_code": "spawn_capacity_unavailable",
-                        "reason_codes": ["session_metrics_unavailable"],
+                        "error_code": "native_reasoning_unattested",
+                        "reason_codes": ["native_reasoning_unattested"],
                     }
                 )
                 return 0
-        try:
-            if not may_load:
-                from the_hive.selection.model_policy import (
-                    native_reasoning_evidence_available,
-                )
-
-                if not native_reasoning_evidence_available():
-                    _deny_pretool(
-                        {
-                            "error_code": "native_reasoning_unattested",
-                            "reason_codes": ["native_reasoning_unattested"],
-                        }
-                    )
-                    return 0
 
             from the_hive.server import (
                 activate_native_agent_resume,
                 native_hook_source_context,
-                reserve_native_agent_load,
             )
 
             with native_hook_source_context():
-                if may_load:
-                    result = reserve_native_agent_load(payload)
-                elif sys.argv[1:] == ["--copilot"]:
+                if sys.argv[1:] == ["--copilot"]:
                     result = activate_native_agent_resume(payload, copilot=True)
                 else:
                     result = activate_native_agent_resume(payload)

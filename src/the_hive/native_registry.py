@@ -14,6 +14,7 @@ from pathlib import Path
 import pwd
 import re
 
+from collections.abc import Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 
@@ -51,6 +52,34 @@ NATIVE_AGENT_LOAD_TARGET_FIELDS = {
     "collaborationfollowup_task": "target",
     "collaboration__followup_task": "target",
 }
+
+
+def native_agent_load_hook_denial(payload: Mapping[str, object]) -> dict[str, object]:
+    """Reject hook-only loads before the runtime resolves their effective target."""
+    tool = payload.get("tool_name")
+    field = NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) if isinstance(tool, str) else None
+    args = payload.get("tool_input")
+    target = args.get(field) if field and isinstance(args, dict) else None
+    if (
+        payload.get("hook_event_name") != "PreToolUse"
+        or not _identifier(payload.get("session_id"))
+        or not isinstance(target, str)
+        or not target.strip()
+        or not target.isprintable()
+        or (field == "id" and not _identifier(target))
+    ):
+        return {
+            "allowed": False,
+            "error_code": "invalid_pretooluse_input",
+            "reason_codes": ["invalid_input"],
+        }
+    # Alias resolution and input rewriting can still change the loaded thread.
+    # The original-runtime gate owns the effective target binding.
+    return {
+        "allowed": False,
+        "error_code": "native_resume_target_unbound",
+        "reason_codes": ["native_resume_target_unbound"],
+    }
 
 
 _ENCODING_PIN_GUARD = ContextVar("native_registry_encoding_pin_guard", default=None)

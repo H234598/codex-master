@@ -7,7 +7,6 @@ import subprocess
 import sys
 import tempfile
 import unittest
-from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -223,8 +222,7 @@ class NativeBeeHookTest(unittest.TestCase):
                     specific["permissionDecisionReason"],
                 )
 
-    def test_v2_agent_load_hooks_reject_unbound_effective_targets(self) -> None:
-        hook = runpy.run_path(str(HOOK))
+    def test_v2_agent_load_hooks_reject_unbound_targets_before_loading_server(self) -> None:
         for tool in (
             "collaborationsend_message",
             "collaboration__send_message",
@@ -240,12 +238,14 @@ class NativeBeeHookTest(unittest.TestCase):
             stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))
             with (
                 self.subTest(tool=tool),
+                patch.dict(
+                    sys.modules,
+                    {"the_hive.server": None, "the_hive.worktree_lifecycle": None},
+                ),
                 patch.object(sys, "stdin", stdin),
                 patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
-                patch("the_hive.server.spawn_admission_lock", nullcontext),
-                patch("the_hive.server._native_worktree_lifecycle_denial", return_value=None)
-                as broad_reservation,
             ):
+                hook = runpy.run_path(str(HOOK))
                 self.assertEqual(hook["main"](), 0)
                 specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
                 self.assertEqual(specific["permissionDecision"], "deny")
@@ -253,7 +253,6 @@ class NativeBeeHookTest(unittest.TestCase):
                     "native_resume_target_unbound",
                     specific["permissionDecisionReason"],
                 )
-                broad_reservation.assert_not_called()
 
     def test_spawn_hook_allows_valid_payload_without_output(self) -> None:
         spec = importlib.util.spec_from_file_location(

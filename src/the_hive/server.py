@@ -66,11 +66,11 @@ from the_hive.admin_contracts import (
     ADMIN_OPERATION_METADATA,
 )
 from the_hive.native_registry import (
-    NATIVE_AGENT_LOAD_TARGET_FIELDS,
     NATIVE_SPAWN_TOOL_NAMES,
     RegistryByteBudgetError,
     held_registry_encoding,
     hold_retained_pin_bindings,
+    native_agent_load_hook_denial,
     normalize_registry,
     reservation_is_live,
 )
@@ -6796,35 +6796,7 @@ def _native_tool_name_matches(value: Any, name: str) -> bool:
 
 def reserve_native_agent_load(payload: Mapping[str, Any]) -> dict[str, Any]:
     """Reject hook-only loads whose effective target has not been attested."""
-    tool = payload.get("tool_name")
-    field = NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) if isinstance(tool, str) else None
-    args = payload.get("tool_input")
-    target = args.get(field) if field and isinstance(args, dict) else None
-    if (
-        payload.get("hook_event_name") != "PreToolUse"
-        or not _validate_native_agent_identifier(
-            payload.get("session_id"), NATIVE_AGENT_ID_RE
-        )
-        or not isinstance(target, str)
-        or not target.strip()
-        or not target.isprintable()
-        or (
-            field == "id"
-            and not _validate_native_agent_identifier(target, NATIVE_AGENT_ID_RE)
-        )
-    ):
-        return {
-            "allowed": False,
-            "error_code": "invalid_pretooluse_input",
-            "reason_codes": ["invalid_input"],
-        }
-    # Codex can resolve aliases or update hook input after this point.
-    # Actual native loads need the effective binding in the original-runtime gate.
-    return {
-        "allowed": False,
-        "error_code": "native_resume_target_unbound",
-        "reason_codes": ["native_resume_target_unbound"],
-    }
+    return native_agent_load_hook_denial(payload)
 
 
 def _verify_original_native_project(original, effect: dict) -> None:
