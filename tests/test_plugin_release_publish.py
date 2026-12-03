@@ -378,7 +378,7 @@ def test_post_link_races_hold_and_remove_only_own_descriptor(
 
 
 @pytest.fixture
-def upgrade_release(release):
+def upgrade_release(release, private_pin_host):
     assert _run(release).returncode == 0
     home, plugin, _, _, _ = release
     target = plugin / "release-binding.json"
