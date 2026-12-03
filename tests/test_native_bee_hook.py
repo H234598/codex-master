@@ -8,6 +8,7 @@ import sys
 import time
 import tempfile
 import unittest
+from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -184,6 +185,72 @@ class NativeBeeHookTest(unittest.TestCase):
             timeout=10,
             check=False,
         )
+
+    @contextmanager
+    def bound_event_hook(self, state_root: Path):
+        from lifecycle_owner_fixture import create_owner_fixture
+        from the_hive import server
+        from the_hive.hive.state import HiveStateStore
+        from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+
+        work = state_root.with_name("native-owner-fixture")
+        work.mkdir(mode=0o700)
+        host = HiveStateStore(work / "pin-host")
+        with patch.object(HiveStateStore, "canonical_host", classmethod(lambda cls: host)):
+            fixture = create_owner_fixture(work)
+            try:
+                pins = HookSessionPinStoreV1.create_at(work / "pins")
+                runtime = server.ResourceGateRuntime(
+                    state=fixture.runtime.state,
+                    expected_boot_id="private-test",
+                    now_utc=lambda: None,
+                    monotonic_ns=lambda: 0,
+                    cgroup_profile=None,
+                    cgroup_adapter=None,
+                )
+                def run(payload: str) -> subprocess.CompletedProcess[str]:
+                    stdin = SimpleNamespace(buffer=io.BytesIO(payload.encode("utf-8")))
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with (
+                        patch.object(sys, "stdin", stdin),
+                        patch.object(sys, "stdout", stdout),
+                        patch.object(sys, "stderr", stderr),
+                    ):
+                        code = hook()
+                    return subprocess.CompletedProcess(
+                        [str(HOOK)], code, stdout.getvalue(), stderr.getvalue()
+                    )
+
+                with (
+                    fixture.bindings(),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PLUGIN_ROOT": str(REPO_ROOT),
+                            "CODEX_MASTER_MCP_STATE": str(state_root),
+                            "CODEX_HOME": str(work / "codex-home"),
+                        },
+                    ),
+                    patch.object(sys, "path", list(sys.path)),
+                    patch.object(
+                        server, "_trusted_managed_tmux_session_for_home", return_value=None
+                    ),
+                    patch.multiple(
+                        server,
+                        STATE_ROOT=state_root,
+                        LOCK_DIR=state_root / "locks",
+                        NATIVE_AGENT_REGISTRY_FILE=state_root / "native-agents.json",
+                        NATIVE_AGENT_REGISTRY_LOCK_FILE=state_root / "locks/native-agents.lock",
+                    ),
+                    patch.object(
+                        HookSessionPinStoreV1, "open_at", classmethod(lambda cls, root: pins)
+                    ),
+                    server._resource_gate_runtime_scope(runtime),
+                ):
+                    hook = runpy.run_path(str(HOOK))["main"]
+                    yield run
+            finally:
+                fixture.close()
 
     def run_spawn_hook(
         self, payload: str, *, state_root: Path | None = None
@@ -515,13 +582,15 @@ class NativeBeeHookTest(unittest.TestCase):
         )
 
     def test_session_start_initializes_empty_registry(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {"hook_event_name": "SessionStart", "session_id": "thr_parent"}
                 ),
-                state_root=state_root,
             )
 
             self.assertEqual(completed.returncode, 0)
@@ -675,9 +744,12 @@ class NativeBeeHookTest(unittest.TestCase):
         )
 
     def test_session_start_preserves_parallel_parent_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
-            first = self.run_hook(
+            first = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "SubagentStart",
@@ -686,13 +758,11 @@ class NativeBeeHookTest(unittest.TestCase):
                         "agent_type": "worker",
                     }
                 ),
-                state_root=state_root,
             )
-            second = self.run_hook(
+            second = run_hook(
                 json.dumps(
                     {"hook_event_name": "SessionStart", "session_id": "parent-two"}
                 ),
-                state_root=state_root,
             )
 
             self.assertEqual(first.returncode, 0)
@@ -713,11 +783,14 @@ class NativeBeeHookTest(unittest.TestCase):
             )
 
     def test_subagent_start_stores_only_allowlisted_state(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
             transcript_marker = "/tmp/SECRET_TRANSCRIPT_PATH.jsonl"
             message_marker = "SECRET_LAST_ASSISTANT_MESSAGE"
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "SubagentStart",
@@ -728,7 +801,6 @@ class NativeBeeHookTest(unittest.TestCase):
                         "last_assistant_message": message_marker,
                     }
                 ),
-                state_root=state_root,
             )
 
             self.assertEqual(completed.returncode, 0)
@@ -757,8 +829,11 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertNotIn(message_marker, state_text)
 
     def test_subagent_stop_returns_json_object_line(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            completed = self.run_hook(
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
+            completed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "SubagentStop",
@@ -766,7 +841,6 @@ class NativeBeeHookTest(unittest.TestCase):
                         "agent_id": "agent_1",
                     }
                 ),
-                state_root=Path(tmpdir) / "state",
             )
 
             self.assertEqual(completed.returncode, 0)
@@ -774,7 +848,10 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertEqual(completed.stderr, "")
 
     def test_completed_subagent_is_counted_only_while_a_resumed_turn_runs(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
             for payload in (
                 {
@@ -789,29 +866,27 @@ class NativeBeeHookTest(unittest.TestCase):
                     "agent_id": "agent_1",
                 },
             ):
-                completed = self.run_hook(json.dumps(payload), state_root=state_root)
+                completed = run_hook(json.dumps(payload))
                 self.assertEqual(completed.returncode, 0)
 
             state_path = state_root / "native-agents.json"
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["agents"][0]["activity_state"], "completed")
 
-            resumed = self.run_hook(
+            resumed = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "UserPromptSubmit",
                         "session_id": "agent_1",
                     }
                 ),
-                state_root=state_root,
             )
             self.assertEqual(resumed.returncode, 0)
             state = json.loads(state_path.read_text(encoding="utf-8"))
             self.assertEqual(state["agents"][0]["activity_state"], "active")
 
-            stopped = self.run_hook(
+            stopped = run_hook(
                 json.dumps({"hook_event_name": "Stop", "session_id": "agent_1"}),
-                state_root=state_root,
             )
             self.assertEqual(stopped.returncode, 0)
             state = json.loads(state_path.read_text(encoding="utf-8"))
@@ -948,30 +1023,39 @@ class NativeBeeHookTest(unittest.TestCase):
             )
             self.assertEqual(state["agents"][0]["activity_state"], "completed")
 
+    @staticmethod
+    def seed_completed_native_agent(state_root: Path, parent: str) -> Path:
+        state_root.mkdir(mode=0o700)
+        registry = state_root / "native-agents.json"
+        registry.write_text(
+            json.dumps(
+                {
+                    "schema_version": 2,
+                    "agents": [
+                        {
+                            "session_id": parent,
+                            "agent_id": "agent_1",
+                            "agent_type": "explorer",
+                            "activity_state": "completed",
+                            "updated_at": time.time(),
+                        }
+                    ],
+                    "sessions": [],
+                    "reservations": [],
+                }
+            ),
+            encoding="utf-8",
+        )
+        registry.chmod(0o600)
+        return registry
+
     def test_resume_hook_rejects_unknown_missing_and_foreign_targets_without_leaking_payload(
         self,
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_root = Path(tmpdir) / "state"
-            for payload in (
-                {
-                    "hook_event_name": "SubagentStart",
-                    "session_id": "parent_a",
-                    "agent_id": "agent_1",
-                    "agent_type": "explorer",
-                },
-                {
-                    "hook_event_name": "SubagentStop",
-                    "session_id": "parent_a",
-                    "agent_id": "agent_1",
-                },
-            ):
-                self.assertEqual(
-                    self.run_hook(
-                        json.dumps(payload), state_root=state_root
-                    ).returncode,
-                    0,
-                )
+            registry = self.seed_completed_native_agent(state_root, "parent_a")
+            before = registry.read_bytes()
 
             for payload in (
                 {
@@ -1001,10 +1085,13 @@ class NativeBeeHookTest(unittest.TestCase):
                     self.assertEqual(completed.returncode, 0)
                     self.assertEqual(output["hookEventName"], "PreToolUse")
                     self.assertEqual(output["permissionDecision"], "deny")
-                    self.assertNotIn("SECRET", completed.stdout)
-                    state_text = (state_root / "native-agents.json").read_text(
-                        encoding="utf-8"
+                    self.assertEqual(
+                        output["permissionDecisionReason"],
+                        "error_code=spawn_capacity_unavailable reason_codes=session_metrics_unavailable",
                     )
+                    self.assertNotIn("SECRET", completed.stdout)
+                    self.assertEqual(registry.read_bytes(), before)
+                    state_text = registry.read_text(encoding="utf-8")
                     self.assertEqual(
                         json.loads(state_text)["agents"][0]["activity_state"],
                         "completed",
@@ -1048,25 +1135,9 @@ class NativeBeeHookTest(unittest.TestCase):
     ) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             state_root = Path(tmpdir) / "state"
-            for payload in (
-                {
-                    "hook_event_name": "SubagentStart",
-                    "session_id": "thr_parent",
-                    "agent_id": "agent_1",
-                    "agent_type": "explorer",
-                },
-                {
-                    "hook_event_name": "SubagentStop",
-                    "session_id": "thr_parent",
-                    "agent_id": "agent_1",
-                },
-            ):
-                self.assertEqual(
-                    self.run_hook(
-                        json.dumps(payload), state_root=state_root
-                    ).returncode,
-                    0,
-                )
+            registry = self.seed_completed_native_agent(state_root, "thr_parent")
+            before = registry.read_bytes()
+
             payload = json.dumps(
                 {
                     "hook_event_name": "PreToolUse",
@@ -1078,7 +1149,8 @@ class NativeBeeHookTest(unittest.TestCase):
 
             completed = self.run_hook(payload + " " * 70_000, state_root=state_root)
 
-            state_text = (state_root / "native-agents.json").read_text(encoding="utf-8")
+            self.assertEqual(registry.read_bytes(), before)
+            state_text = registry.read_text(encoding="utf-8")
             self.assertEqual(completed.returncode, 0)
             self.assertEqual(completed.stdout, "")
             self.assertEqual(
@@ -1192,9 +1264,12 @@ class NativeBeeHookTest(unittest.TestCase):
             self.assertNotIn("SECRET", state_text)
 
     def test_session_end_marks_seeded_agent_unconfirmed_silently(self) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
+        with (
+            tempfile.TemporaryDirectory() as tmpdir,
+            self.bound_event_hook(Path(tmpdir) / "state") as run_hook,
+        ):
             state_root = Path(tmpdir) / "state"
-            started = self.run_hook(
+            started = run_hook(
                 json.dumps(
                     {
                         "hook_event_name": "SubagentStart",
@@ -1203,13 +1278,11 @@ class NativeBeeHookTest(unittest.TestCase):
                         "agent_type": "worker",
                     }
                 ),
-                state_root=state_root,
             )
-            completed = self.run_hook(
+            completed = run_hook(
                 json.dumps(
                     {"hook_event_name": "SessionEnd", "session_id": "thr_parent"}
                 ),
-                state_root=state_root,
             )
 
             self.assertEqual(started.returncode, 0)
