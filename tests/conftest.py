@@ -13,6 +13,16 @@ ROOT = Path(__file__).resolve().parents[1]
 _TEST_MANIFEST_COMMIT = "a" * 40
 
 
+@pytest.fixture
+def private_pin_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Provide an unenrolled test host without consulting the installed owner."""
+
+    from the_hive.hive.state import HiveStateStore
+
+    host = HiveStateStore(tmp_path / "pin-host")
+    monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(lambda cls: host))
+
+
 def _write_required_codex_skill_fixture(home: Path) -> dict[str, bytes]:
     expected = {
         ".agents/skills/code-review/SKILL.md": b"# Code review\n",

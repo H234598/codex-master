@@ -28,7 +28,6 @@ SCRIPT = ROOT / "scripts" / "the-hive-runtime-service"
 sys.path.insert(0, str(ROOT / "src"))
 
 from the_hive import runtime_lifecycle, usage_snapshot  # noqa: E402
-from the_hive.hive.state import HiveStateStore  # noqa: E402
 from the_hive.hook_session_pin_store import HookSessionPinStoreV1  # noqa: E402
 
 
@@ -50,13 +49,6 @@ _TEST_CODEX_CLIENT_ENV = "THE_HIVE_TEST_CODEX_CLIENT"
 _TEST_CODEX_CLIENT_SHA256 = (
     "9a820c17865fa825d04db416818679a9d63bd72e50835c396f496e5684626c9c"
 )
-
-
-@pytest.fixture
-def private_pin_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    # These plans use a private pin store with no enrolled host authority.
-    host = HiveStateStore(tmp_path / "pin-host")
-    monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(lambda cls: host))
 
 
 def _replace_file_with_live_inode(

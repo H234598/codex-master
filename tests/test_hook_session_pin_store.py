@@ -15,6 +15,8 @@ from the_hive.hook_session_pin_store import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("private_pin_host")
+
 ABI_V1 = "/usr/local/libexec/the-hive/hook-abi/v1/launcher"
 DAY_NS = 24 * 60 * 60 * 1_000_000_000
 HOOKS = {
