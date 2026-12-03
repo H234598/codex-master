@@ -36,6 +36,11 @@ def is_disallowed_model(selector: str | None) -> bool:
     )
 
 
+def native_reasoning_evidence_available() -> bool:
+    """The native hook ABI does not attest the child's effective effort."""
+    return False
+
+
 @dataclass(frozen=True, slots=True)
 class ModelDefinition:
     model_id: str

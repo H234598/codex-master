@@ -503,15 +503,30 @@ def main() -> int:
     if event_name == "PreToolUse":
         tool = payload.get("tool_name")
         may_load = isinstance(tool, str) and tool in NATIVE_AGENT_LOAD_TARGET_FIELDS
-        if not may_load and not _resume_association_is_known(payload):
-            _deny_pretool(
-                {
-                    "error_code": "spawn_capacity_unavailable",
-                    "reason_codes": ["session_metrics_unavailable"],
-                }
-            )
-            return 0
+        if not may_load:
+            if not _resume_association_is_known(payload):
+                _deny_pretool(
+                    {
+                        "error_code": "spawn_capacity_unavailable",
+                        "reason_codes": ["session_metrics_unavailable"],
+                    }
+                )
+                return 0
         try:
+            if not may_load:
+                from the_hive.selection.model_policy import (
+                    native_reasoning_evidence_available,
+                )
+
+                if not native_reasoning_evidence_available():
+                    _deny_pretool(
+                        {
+                            "error_code": "native_reasoning_unattested",
+                            "reason_codes": ["native_reasoning_unattested"],
+                        }
+                    )
+                    return 0
+
             from the_hive.server import (
                 activate_native_agent_resume,
                 native_hook_source_context,

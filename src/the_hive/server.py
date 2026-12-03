@@ -344,6 +344,9 @@ from the_hive.selection.model_policy import (
     is_disallowed_model,
     load_model_policy,
 )
+from the_hive.selection.model_policy import (
+    native_reasoning_evidence_available as _native_reasoning_evidence_available,
+)
 from the_hive.limit_tracker import (
     derive_limit_decisions,
     emergency_queen_status,
@@ -6971,11 +6974,6 @@ def _end_original_native_family(original, lease: UseLease, instance: str) -> Non
                         and row.get("instance") == instance
                         and row.get("parent_session_id") == lease.session_id)]
             _write_native_agent_registry(registry)
-
-
-def _native_reasoning_evidence_available() -> bool:
-    """The native hook ABI does not attest the child's effective effort."""
-    return False
 
 
 def activate_native_agent_resume(
