@@ -1,16 +1,19 @@
 """Fixed ABI-v1 hook dispatch core.
 
 The root-installation gate copies these exact bytes beside the immutable hook
-launcher.  This module never imports a mutable release generation: callers
-provide already-derived absolute roots and it validates the cache bundle,
-release generation, root-install plan, and session binding before returning
-held file-descriptor capabilities for the selected hook.
+launcher. Callers provide already-derived absolute roots. The core validates
+the cache bundle, release generation, root-install plan, and session binding.
+The operator's Pin owner imports verified source bytes for the write.
+The privileged cutover entry uses only the fixed root-owned companion.
 """
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
+import importlib
+from importlib.util import spec_from_loader
 import json
 import os
 from pathlib import Path
@@ -754,7 +757,7 @@ def _checked_directory_info(item: os.stat_result, expected: dict[str, int]) -> N
 
 def _read_manifest_regular_at(
     parent_fd: int, name: str, expected: dict[str, int | str]
-) -> None:
+) -> bytes:
     descriptor = -1
     try:
         descriptor = os.open(
@@ -807,6 +810,93 @@ def _read_manifest_regular_at(
         )
     ):
         raise _invalid()
+
+
+    return raw
+
+
+class _PinOwnerSource:
+    """Load operator-side Hive dependencies from a held, attested bundle."""
+
+    def __init__(self, bundle_fd: int, manifest: dict[str, Any], companion: bytes):
+        self.bundle_fd = bundle_fd
+        self.manifest = manifest
+        self.companion = companion
+
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname != "the_hive" and not fullname.startswith("the_hive."):
+            return None
+        parts = fullname.split(".")
+        if not all(part.isidentifier() for part in parts):
+            raise _invalid()
+        base = f"{_BUNDLE_DIRECTORY}/src/" + "/".join(parts)
+        for relative, package in ((base + "/__init__.py", True), (base + ".py", False)):
+            if relative in self.manifest["files"]:
+                spec = spec_from_loader(fullname, self, origin=relative, is_package=package)
+                spec.has_location = True
+                return spec
+        raise ModuleNotFoundError(fullname)
+
+    def create_module(self, spec):
+        return None
+
+    def exec_module(self, module):
+        parts = module.__spec__.origin.split("/")
+        directory = os.dup(self.bundle_fd)
+        try:
+            for index, name in enumerate(parts[1:-1], start=2):
+                child_fd = os.open(
+                    name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    dir_fd=directory,
+                )
+                os.close(directory)
+                directory = child_fd
+                expected = _manifest_directory(self.manifest, "/".join(parts[:index]))
+                _checked_directory_info(os.fstat(directory), expected)
+            raw = _read_manifest_regular_at(
+                directory, parts[-1], _manifest_file(self.manifest, module.__spec__.origin)
+            )
+        finally:
+            os.close(directory)
+        if module.__name__ == "the_hive.hook_session_pin_store":
+            if raw != self.companion:
+                raise _invalid()
+            raw = self.companion
+        module.__file__ = f"/proc/self/fd/{self.bundle_fd}/" + "/".join(parts[1:])
+        exec(compile(raw, module.__file__, "exec"), module.__dict__)
+
+
+@contextmanager
+def _pin_owner_store(bundle: Path, manifest: dict[str, Any], companion: bytes):
+    # The fixed launcher is isolated and must never import operator source
+    # when invoked as root. The separate cutover entry never enters this path.
+    if not sys.flags.isolated or os.geteuid() == 0 or any(
+        name == "the_hive" or name.startswith("the_hive.") for name in sys.modules
+    ):
+        raise _invalid()
+    bundle_fd = _open_checked_directory(bundle, owner_uid=os.geteuid())
+    loader = _PinOwnerSource(bundle_fd, manifest, companion)
+    try:
+        _checked_directory_info(os.fstat(bundle_fd), _manifest_bundle_directory(manifest))
+        sys.meta_path.insert(0, loader)
+        try:
+            store = importlib.import_module("the_hive.hook_session_pin_store")
+            # Resolve the current writer and its conditional certificate
+            # dependencies before create_at() can create a directory or lock.
+            importlib.import_module("the_hive.hive.lifecycle_owner")
+            importlib.import_module("the_hive.worktree_lifecycle")
+            importlib.import_module("the_hive.hive.runtime")
+            importlib.import_module("the_hive.native_registry")
+            yield store.HookSessionPinStoreV1
+        except (ImportError, OSError) as exc:
+            raise _invalid() from exc
+        finally:
+            sys.meta_path.remove(loader)
+            for name in tuple(sys.modules):
+                if name == "the_hive" or name.startswith("the_hive."):
+                    sys.modules.pop(name)
+    finally:
+        os.close(bundle_fd)
 
 
 def _attest_bundle_source_tree(bundle_fd: int, manifest: dict[str, Any]) -> None:
@@ -1039,70 +1129,24 @@ def dispatch_hook_v1(
         descriptor_raw=cache_descriptor_raw,
         root_install_plan=current_plan_raw,
     )
-    try:
-        store_type, _store_error = _pin_store_api(companion_raw)
-        store = (
-            store_type.create_at(state_root)
-            if event_name == "SessionStart"
-            else store_type.open_at(state_root)
-        )
-        existing = store.bindings().get(session_id)
-    except (AttributeError, TypeError, ValueError) as exc:
-        raise _invalid() from exc
-    if existing is None:
-        if event_name != "SessionStart" or source == "resume":
-            raise _invalid()
-        _attest_first_session_start_pointer(
-            release_root=release_root, descriptor=descriptor
-        )
-        selected = descriptor
+    with _pin_owner_store(current_bundle, current_manifest, companion_raw) as store_type:
         try:
-            store.bind_session(
-                session_id=session_id,
-                generation=selected["generation"],
-                runtime_manifest_digest=selected["runtime_manifest_digest"],
-                hooks=selected["hooks"],
-                now_unix_ns=now_unix_ns,
+            store = (
+                store_type.create_at(state_root)
+                if event_name == "SessionStart"
+                else store_type.open_at(state_root)
             )
+            existing = store.bindings().get(session_id)
         except (AttributeError, TypeError, ValueError) as exc:
             raise _invalid() from exc
-        selected_bundle = current_bundle
-        selected_manifest = current_manifest
-    else:
-        selected = _binding_descriptor(existing)
-        (
-            selected_bundle,
-            selected_manifest,
-            _selected_companion_raw,
-            selected_descriptor_raw,
-            selected_plan_raw,
-        ) = _attest_release(
-            release_root=release_root,
-            descriptor=selected,
-            abi_root=abi_root,
-            abi_owner_uid=abi_owner_uid,
-        )
-        _attest_dispatch_allowlist(
-            abi_root=abi_root,
-            abi_owner_uid=abi_owner_uid,
-            bundle_root=selected_bundle,
-            manifest=selected_manifest,
-            descriptor=selected,
-            descriptor_raw=selected_descriptor_raw,
-            root_install_plan=selected_plan_raw,
-        )
-        try:
-            if event_name == "SessionEnd":
-                store.end_session(session_id=session_id, now_unix_ns=now_unix_ns)
-            elif event_name == "SessionStart" and source == "resume":
-                store.resume_session(
-                    session_id=session_id,
-                    generation=selected["generation"],
-                    runtime_manifest_digest=selected["runtime_manifest_digest"],
-                    hooks=selected["hooks"],
-                    now_unix_ns=now_unix_ns,
-                )
-            else:
+        if existing is None:
+            if event_name != "SessionStart" or source == "resume":
+                raise _invalid()
+            _attest_first_session_start_pointer(
+                release_root=release_root, descriptor=descriptor
+            )
+            selected = descriptor
+            try:
                 store.bind_session(
                     session_id=session_id,
                     generation=selected["generation"],
@@ -1110,8 +1154,54 @@ def dispatch_hook_v1(
                     hooks=selected["hooks"],
                     now_unix_ns=now_unix_ns,
                 )
-        except (AttributeError, TypeError, ValueError) as exc:
-            raise _invalid() from exc
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise _invalid() from exc
+            selected_bundle = current_bundle
+            selected_manifest = current_manifest
+        else:
+            selected = _binding_descriptor(existing)
+            (
+                selected_bundle,
+                selected_manifest,
+                _selected_companion_raw,
+                selected_descriptor_raw,
+                selected_plan_raw,
+            ) = _attest_release(
+                release_root=release_root,
+                descriptor=selected,
+                abi_root=abi_root,
+                abi_owner_uid=abi_owner_uid,
+            )
+            _attest_dispatch_allowlist(
+                abi_root=abi_root,
+                abi_owner_uid=abi_owner_uid,
+                bundle_root=selected_bundle,
+                manifest=selected_manifest,
+                descriptor=selected,
+                descriptor_raw=selected_descriptor_raw,
+                root_install_plan=selected_plan_raw,
+            )
+            try:
+                if event_name == "SessionEnd":
+                    store.end_session(session_id=session_id, now_unix_ns=now_unix_ns)
+                elif event_name == "SessionStart" and source == "resume":
+                    store.resume_session(
+                        session_id=session_id,
+                        generation=selected["generation"],
+                        runtime_manifest_digest=selected["runtime_manifest_digest"],
+                        hooks=selected["hooks"],
+                        now_unix_ns=now_unix_ns,
+                    )
+                else:
+                    store.bind_session(
+                        session_id=session_id,
+                        generation=selected["generation"],
+                        runtime_manifest_digest=selected["runtime_manifest_digest"],
+                        hooks=selected["hooks"],
+                        now_unix_ns=now_unix_ns,
+                    )
+            except (AttributeError, TypeError, ValueError) as exc:
+                raise _invalid() from exc
     generation = selected["generation"]
     manifest_digest = selected["runtime_manifest_digest"]
     hooks = selected["hooks"]

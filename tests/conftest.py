@@ -23,6 +23,21 @@ def private_pin_host(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(lambda cls: host))
 
 
+@pytest.fixture
+def private_abi_pin_owner(private_pin_host, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Supply the owner to in-process ABI unit tests with a private host."""
+    from contextlib import contextmanager
+
+    from the_hive import hook_abi_v1_core, hook_session_pin_store
+
+    @contextmanager
+    def load(_bundle, _manifest, companion):
+        assert Path(hook_session_pin_store.__file__).read_bytes() == companion
+        yield hook_session_pin_store.HookSessionPinStoreV1
+
+    monkeypatch.setattr(hook_abi_v1_core, "_pin_owner_store", load)
+
+
 def _write_required_codex_skill_fixture(home: Path) -> dict[str, bytes]:
     expected = {
         ".agents/skills/code-review/SKILL.md": b"# Code review\n",

@@ -1534,6 +1534,7 @@ def test_parent_fsync_error_reports_complete_visibility(safe_tmp_path, monkeypat
     )
 
 
+@pytest.mark.usefixtures("private_abi_pin_owner")
 def test_gate_installed_abi_is_consumed_by_dispatcher(tmp_path, safe_tmp_path):
     installer = runpy.run_path(str(ROOT / "scripts/the-hive-hive-hourly-probe-install"))
     home = safe_tmp_path / "home"

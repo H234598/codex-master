@@ -19,6 +19,7 @@ from the_hive.runtime_layout import dispatch_allowlist_bytes
 
 ROOT = Path(__file__).resolve().parents[1]
 COMMIT = "a" * 40
+pytestmark = pytest.mark.usefixtures("private_abi_pin_owner")
 
 
 def _installer() -> dict[str, object]:
@@ -452,14 +453,14 @@ def test_core_rejects_allowlist_owner_drift_before_pin_or_hook_handoff(
                 return os.stat_result(values)
         return item
 
-    def unexpected_pin_store_api(*_args: object, **_kwargs: object) -> object:
+    def unexpected_pin_owner(*_args: object, **_kwargs: object) -> object:
         pytest.fail("pin API must not run with a foreign allowlist owner")
 
     def unexpected_hook_handoff(*_args: object, **_kwargs: object) -> object:
         pytest.fail("hook FD handoff must not run with a foreign allowlist owner")
 
     monkeypatch.setattr(hook_core.os, "fstat", fstat_with_foreign_allowlist_owner)
-    monkeypatch.setattr(hook_core, "_pin_store_api", unexpected_pin_store_api)
+    monkeypatch.setattr(hook_core, "_pin_owner_store", unexpected_pin_owner)
     monkeypatch.setattr(hook_core, "_open_hook_capabilities", unexpected_hook_handoff)
     with pytest.raises(HookAbiV1Error, match="hook_abi_v1_invalid"):
         _dispatch(
@@ -1198,11 +1199,6 @@ def native_hook_source_context():
     yield
 
 
-def activate_native_agent_resume(payload):
-    return {"allowed": False, "error_code": "fd_bundled_server",
-            "reason_codes": ["bundled_source"]}
-
-
 def reserve_native_agent_spawn(payload):
     return {"allowed": False, "error_code": "fd_bundled_server",
             "reason_codes": ["bundled_source"]}
@@ -1236,8 +1232,8 @@ def reserve_native_agent_spawn(payload):
         (
             "native_bee_event",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"send_input","tool_input":{"target":"agent-one"}}',
-            b"fd_bundled_server",
-            b"bundled_source",
+            b"native_reasoning_unattested",
+            b"native_reasoning_unattested",
         ),
         (
             "native_bee_event",
@@ -1281,6 +1277,78 @@ def reserve_native_agent_spawn(payload):
         assert completed.returncode == 0, completed.stderr.decode("utf-8")
         assert b"error_code=" + code in completed.stdout
         assert b"reason_codes=" + reason in completed.stdout
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="operator-side hook requires a non-root UID")
+def test_isolated_dispatch_loads_one_attested_pin_owner_before_writing(
+    tmp_path: Path,
+) -> None:
+    _, release, plugin, abi, state = _fixture(tmp_path)
+    probe = r'''
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+from unittest.mock import patch
+
+release, plugin, abi, state = map(Path, sys.argv[1:])
+namespace = runpy.run_path(str(abi / "hook_abi_v1_core.py"))
+dispatch = namespace["dispatch_hook_v1"]
+owner_source = namespace["_PinOwnerSource"]
+exec_module = owner_source.exec_module
+
+def private_host(loader, module):
+    exec_module(loader, module)
+    if module.__name__ == "the_hive.hive.state":
+        store = module.HiveStateStore
+        store.canonical_host = classmethod(lambda cls: cls(state.parent / "host"))
+
+def start(root):
+    return dispatch(
+        release_root=release,
+        plugin_root=plugin,
+        abi_root=abi,
+        state_root=root,
+        abi_owner_uid=os.geteuid(),
+        hook_name="native_bee_event",
+        stdin_bytes=b'{"session_id":"isolated","hook_event_name":"SessionStart"}',
+        now_unix_ns=10,
+    )
+
+with patch.object(owner_source, "exec_module", private_host):
+    result = start(state)
+    assert result.generation == "one"
+    result.close()
+    store_type, _ = namespace["_pin_store_api"](
+        (abi / "hook_session_pin_store.py").read_bytes()
+    )
+    assert store_type.open_at(state).bindings()["isolated"]["last_seen_at_unix_ns"] == 10
+    assert "the_hive" not in sys.modules
+
+    source = (
+        release / "generations/one/TheHivePluginBundleV1/src/the_hive/hive/lifecycle_owner.py"
+    )
+    raw = source.read_bytes()
+    source.write_bytes(b"#" + raw[1:])
+    assert source.read_bytes() != raw
+    rejected = state.with_name("rejected-pins")
+    try:
+        start(rejected)
+    except namespace["HookAbiV1Error"]:
+        assert not rejected.exists()
+    else:
+        raise AssertionError("an unverified lifecycle owner reached the pin write")
+    assert "the_hive" not in sys.modules
+'''
+    completed = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", probe, release, plugin, abi, state],
+        check=False,
+        text=True,
+        capture_output=True,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
 
 
 def test_core_rejects_same_shape_mutated_bundle_server_before_dispatch(
