@@ -2,6 +2,7 @@ import json
 import importlib.util
 import io
 import os
+import runpy
 import subprocess
 import sys
 import tempfile
@@ -184,6 +185,26 @@ class NativeBeeHookTest(unittest.TestCase):
         self.assertEqual(specific["hookEventName"], "PreToolUse")
         self.assertEqual(specific["permissionDecision"], "deny")
         self.assertNotIn(sentinel, completed.stdout)
+
+    def test_spawn_hook_rejects_disallowed_gpt_before_loading_server(self) -> None:
+        hook = runpy.run_path(str(SPAWN_HOOK))
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "tool_name": "spawn_agent",
+            "tool_input": {"model": "gpt-6.2-terra"},
+            "session_id": "019fc541-a1e2-7a63-a4bf-b307fcb78457",
+            "cwd": str(REPO_ROOT),
+        }
+        stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode("utf-8")))
+        with (
+            patch.dict(sys.modules, {"the_hive.server": None}),
+            patch.object(sys, "stdin", stdin),
+            patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+        ):
+            self.assertEqual(hook["main"](), 0)
+        specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
+        self.assertEqual(specific["permissionDecision"], "deny")
+        self.assertIn("error_code=retired_model_unavailable", specific["permissionDecisionReason"])
 
     def test_spawn_hook_allows_valid_payload_without_output(self) -> None:
         spec = importlib.util.spec_from_file_location(

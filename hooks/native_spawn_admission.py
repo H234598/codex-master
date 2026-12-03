@@ -52,6 +52,13 @@ def main() -> int:
             payload.get("cwd"), str
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
+        model = payload["tool_input"].get("model")
+        if isinstance(model, str):
+            from the_hive.selection.model_policy import is_disallowed_model
+
+            if is_disallowed_model(model):
+                return _deny("retired_model_unavailable", ["retired_model_unavailable"])
+
         from the_hive.server import (
             native_hook_source_context,
             reserve_native_agent_spawn,
