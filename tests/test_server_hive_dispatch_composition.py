@@ -6,7 +6,6 @@ stores. They do not prove native process, cgroup, or OS-level execution.
 
 from __future__ import annotations
 
-from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import pytest

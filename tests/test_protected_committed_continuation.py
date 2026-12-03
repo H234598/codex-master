@@ -372,9 +372,8 @@ def test_committed_continuation_recovers_after_later_owner_transition(
             return original(self, *args, **kwargs)
 
         monkeypatch.setattr(HiveStateStore, "_lifecycle_witness_compare_append", witness_append)
-        restore = lambda: monkeypatch.setattr(
-            HiveStateStore, "_lifecycle_witness_compare_append", original
-        )
+        def restore():
+            monkeypatch.setattr(HiveStateStore, "_lifecycle_witness_compare_append", original)
     elif stage == "anchor":
         original = worktree_lifecycle.WorktreeLifecycleStore._owner_set_anchor
 
@@ -382,9 +381,8 @@ def test_committed_continuation_recovers_after_later_owner_transition(
             return interrupt_after(lambda: original(self, *args, **kwargs))
 
         monkeypatch.setattr(worktree_lifecycle.WorktreeLifecycleStore, "_owner_set_anchor", set_anchor)
-        restore = lambda: monkeypatch.setattr(
-            worktree_lifecycle.WorktreeLifecycleStore, "_owner_set_anchor", original
-        )
+        def restore():
+            monkeypatch.setattr(worktree_lifecycle.WorktreeLifecycleStore, "_owner_set_anchor", original)
     else:
         original = source.commit
 
@@ -392,7 +390,8 @@ def test_committed_continuation_recovers_after_later_owner_transition(
             return interrupt_after(lambda: original(*args, **kwargs))
 
         monkeypatch.setattr(source, "commit", host_commit)
-        restore = lambda: monkeypatch.setattr(source, "commit", original)
+        def restore():
+            monkeypatch.setattr(source, "commit", original)
 
     with pytest.raises(OSError, match=f"after {stage}"):
         source.continue_protected_registration()
@@ -487,7 +486,9 @@ def test_committed_scope_accepts_only_qualified_root_observations(monkeypatch):
     for item in (*physical["directories"], physical["terminal_directory"]):
         item["mount"]["mount_id"] = 2
         item["mount"]["unique_id"] = 2
-    config = lambda data: SimpleNamespace(canonical_payload=lambda: data)
+    def config(data):
+        return SimpleNamespace(canonical_payload=lambda: data)
+
     guard = lifecycle_owner._only_protected_root_observations_changed
     assert guard(config(previous), config(current))
 

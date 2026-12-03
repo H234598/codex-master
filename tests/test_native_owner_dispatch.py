@@ -106,7 +106,7 @@ def test_agent_lock_yields_adopted_project_borrow_to_original_handle(monkeypatch
             monkeypatch.setattr(_LIFECYCLE_AGENT_LOCK_HELD, "depth", 1, raising=False)
             with pytest.raises(HiveStateError, match="execution_order_violation"):
                 _ExecutionInputBorrow(coordinator, access)
-            handle = producer.start(("/usr/bin/true",), {}, _execution_borrow=loan)
+            producer.start(("/usr/bin/true",), {}, _execution_borrow=loan)
         assert not loan.collected and source.borrows == access._execution_refs == 1
     finally:
         release_family.set()
@@ -481,12 +481,6 @@ def test_execution_binding_stays_active_for_unclear_family_end_and_releases_once
     monkeypatch.setattr(admission_runtime, "_NATIVE_RUNTIMES", {owner})
     monkeypatch.setattr(server, "_end_original_native_family",
         lambda *_args: None)
-    lifecycle = SimpleNamespace(
-        bind_native_original_runtime=Mock(side_effect=lambda lease, *_args, **_kwargs: lease),
-        associate_native_tracked_use=Mock(return_value=SimpleNamespace(revision=1)),
-        bind_native_admission=Mock(return_value=2),
-    )
-
     admission_runtime.collect_native_originals_on_owner_thread()
     original.family_ended.assert_called_once_with()
     registry.release_execution.assert_not_called()
@@ -876,7 +870,9 @@ def test_assignment_composer_passes_existing_resource_hive_runtime(monkeypatch):
         return FakeSelectionService()
 
     monkeypatch.setattr(server, "build_server_selection_service", fake_factory)
-    callback = lambda *_args: {"status": "unused"}
+    def callback(*_args):
+        return {"status": "unused"}
+
     with server._resource_gate_runtime_scope(resources):
         result = server.execute_server_hive_assignment(
             plan=SimpleNamespace(account_pool_binding=object()),
