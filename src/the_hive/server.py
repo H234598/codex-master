@@ -46331,6 +46331,7 @@ def fleet_account_probe(
                 "secret_missing",
                 "secret_unavailable",
                 "secret_read_failed",
+                "unsupported_provider",
             }:
                 code = "provider_unavailable"
             raise AgentError(code) from None

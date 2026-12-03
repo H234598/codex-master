@@ -710,6 +710,36 @@ def test_account_probe_persists_only_redacted_readiness_state(
     assert HF_PROBE_CREDENTIAL not in json.dumps(server.fleet_account_list())
 
 
+def test_native_codex_account_probe_does_not_change_fleet_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(server, "AGENT_POOL_ROOT", tmp_path / "pool")
+    stored = server.fleet_account_upsert(
+        account_id="native-a",
+        label="Native A",
+        provider="openai_chatgpt",
+        auth_kind="chatgpt_session",
+        enabled=True,
+        expected_generation=1,
+    )
+    before = server.fleet_account_list()
+    probe = Mock(wraps=server._fleet_account_probe)
+    monkeypatch.setattr(server, "_fleet_account_probe", probe)
+
+    with pytest.raises(server.AgentError, match="^generation_conflict$"):
+        server.fleet_account_probe(account_id="native-a", expected_generation=1)
+    with pytest.raises(server.AgentError, match="^unsupported_provider$"):
+        server.fleet_account_probe(
+            account_id="native-a", expected_generation=stored["generation"]
+        )
+
+    probe.assert_not_called()
+    assert server.fleet_account_list() == before
+    assert not (tmp_path / "state" / "fleet" / "events.jsonl").exists()
+
+
 def test_gemini_account_probe_reports_missing_secret_without_invalidating_account(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
