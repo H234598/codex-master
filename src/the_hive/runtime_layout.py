@@ -1625,6 +1625,18 @@ class RuntimeLayout:
         return raw
 
 
+_BASE_LAYOUT_CONSTRUCTION_MEMBERS = {
+    name: vars(RuntimeLayout).get(name)
+    for name in (
+        "__new__",
+        "__init__",
+        "__post_init__",
+        "__getattribute__",
+        *RuntimeLayout.__slots__,
+    )
+}
+
+
 @dataclass(frozen=True, slots=True)
 class _RuntimeLayoutAttestation:
     """Private, in-memory witness for one completed target attestation."""
@@ -1776,7 +1788,21 @@ def _attest_runtime_root(
         raise _invalid()
     _validate_root(root)
     root_stat = _lstat(root)
-    manifest, manifest_digest, manifest_bytes = _validated_manifest_bytes(root)
+    if layout_type is RuntimeLayout and all(
+        vars(RuntimeLayout).get(name) is original
+        for name, original in _BASE_LAYOUT_CONSTRUCTION_MEMBERS.items()
+    ):
+        # The base constructor validates the files against these bytes.
+        manifest_bytes = _read_regular_bytes(
+            root, _MANIFEST_NAME, max_bytes=_MAX_METADATA_BYTES
+        )
+        _, manifest_digest, _, spawn_helper_digest = _manifest_data_from_bytes(
+            manifest_bytes
+        )
+    else:
+        # Validate before handing control to a subclass or an overridden hook.
+        manifest, manifest_digest, manifest_bytes = _validated_manifest_bytes(root)
+        spawn_helper_digest = _spawn_helper_digest(manifest)
     token = _RUNTIME_LAYOUT_VALIDATION.set(manifest_bytes)
     try:
         layout = layout_type(
@@ -1785,7 +1811,7 @@ def _attest_runtime_root(
             probe_entrypoint=root / "bin" / "the-hive-hive-hourly-probe",
             metadata_root=root,
             spawn_helper=root / _RUNTIME_SPAWN_HELPER,
-            spawn_helper_digest=_spawn_helper_digest(manifest),
+            spawn_helper_digest=spawn_helper_digest,
             root_device=root_stat.st_dev,
             root_inode=root_stat.st_ino,
             manifest_digest=manifest_digest,

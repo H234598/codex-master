@@ -363,6 +363,47 @@ def test_runtime_layout_same_run_attestation_carries_one_manifest_read(
     assert attestation.layout.root == root
 
 
+def test_base_runtime_layout_validates_files_at_construction_and_final_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _runtime_layout_module()
+    assert module is not None
+    root = materialize_runtime_image(tmp_path)
+    validate = module._validate_attested_manifest_payload
+    reviews = []
+
+    def observe(target: Path, manifest: dict, digest: str) -> dict:
+        result = validate(target, manifest, digest)
+        reviews.append((target, digest))
+        return result
+
+    monkeypatch.setattr(module, "_validate_attested_manifest_payload", observe)
+    layout = module.RuntimeLayout.from_runtime_root(root)
+
+    assert reviews == [(root, layout.manifest_digest), (root, layout.manifest_digest)]
+
+
+def test_base_runtime_layout_validates_files_before_a_replaced_constructor_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _runtime_layout_module()
+    assert module is not None
+    root = materialize_runtime_image(tmp_path)
+    _write_file(root / "bin" / "the-hive-mcp", "#!/bin/sh\nexit 1\n", 0o755)
+    constructor_ran = []
+    initialize = module.RuntimeLayout.__post_init__
+
+    def observe(layout) -> None:
+        constructor_ran.append(True)
+        initialize(layout)
+
+    monkeypatch.setattr(module.RuntimeLayout, "__post_init__", observe)
+
+    with pytest.raises(module.LayoutError):
+        module.RuntimeLayout.from_runtime_root(root)
+    assert constructor_ran == []
+
+
 def test_runtime_layout_public_factory_returns_the_same_run_attested_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
