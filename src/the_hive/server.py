@@ -30404,6 +30404,8 @@ def _fleet_candidate_series(
         provider_kind = Provider(provider)
     except (TypeError, ValueError):
         raise AgentError("invalid_series") from None
+    if isinstance(model, str) and is_disallowed_model(model):
+        raise AgentError("retired_model_unavailable")
     if _is_astra_model_selector(model):
         raise AgentError("astra_default_unavailable")
     return FleetSeries(

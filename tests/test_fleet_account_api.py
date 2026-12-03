@@ -710,6 +710,32 @@ def test_account_probe_persists_only_redacted_readiness_state(
     assert HF_PROBE_CREDENTIAL not in json.dumps(server.fleet_account_list())
 
 
+@pytest.mark.parametrize("model", ["gpt-6.1-terra", "gpt-5.4-mini", "gpt-4.1"])
+def test_fleet_plan_rejects_disallowed_gpt_defaults_before_materialization(
+    model: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = tmp_path / "state"
+    pool = tmp_path / "pool"
+    monkeypatch.setattr(server, "STATE_ROOT", state)
+    monkeypatch.setattr(server, "AGENT_POOL_ROOT", pool)
+
+    with pytest.raises(server.AgentError, match="^retired_model_unavailable$"):
+        server.fleet_series_plan(
+            prefix="a",
+            count=1,
+            runner="codex_cli",
+            provider="ollama_local",
+            model=model,
+            account_id=None,
+            expected_generation=1,
+        )
+
+    assert not state.exists()
+    assert not pool.exists()
+
+
 def test_native_codex_account_probe_does_not_change_fleet_state(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
