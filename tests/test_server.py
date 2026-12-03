@@ -420,6 +420,7 @@ def write_managed_class_home_for_test(
     *,
     agent: str = "a",
     skill_profile: str = "teamleiterin",
+    model: str = "gpt-5.6-terra",
 ) -> tuple[Path, server_module.AgentDescriptor, server_module.InventorySnapshot]:
     """Create one valid managed Fleet home with deterministic class skills."""
 
@@ -436,7 +437,7 @@ def write_managed_class_home_for_test(
         label=agent.upper(),
         runner=server_module.RunnerKind.CODEX_CLI,
         provider=server_module.Provider.OPENAI_CHATGPT,
-        model="gpt-5.6-terra",
+        model=model,
         account_id=None,
         home=home,
         session=f"session-{agent}",
@@ -1822,7 +1823,9 @@ class CodegraphProjectionTest(unittest.TestCase):
     def test_journal_projects_and_removes_owned_definition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool, descriptor, _inventory = write_managed_class_home_for_test(root)
+            pool, descriptor, _inventory = write_managed_class_home_for_test(
+                root, model="gpt-6-luna"
+            )
             config = root / "operator.toml"
             config.write_text(
                 '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
@@ -1877,6 +1880,100 @@ class CodegraphProjectionTest(unittest.TestCase):
                 )
                 materialize(None)
                 self.assertNotIn("mcp_servers", tomllib.loads(path.read_text()))
+
+    def test_astra_task_keeps_the_fleet_home_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, descriptor, _ = write_managed_class_home_for_test(
+                root, model="gpt-6-luna"
+            )
+            config = root / "operator.toml"
+            config.write_text(
+                '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
+                'args = ["/opt/graph.js", "serve", "--mcp"]\n'
+            )
+            binding = server_module.WorktreeBinding(
+                "repo:1:2", root, root / ".git", 1, 2, 3
+            )
+            _, section = server_module._project_codegraph_stdio(config, binding)
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(
+                    server_module, "portable_gemini_skill_artifacts", return_value={}
+                ),
+            ):
+                server_module._materialize_managed_codex_runtime_class(
+                    descriptor,
+                    None,
+                    expected_pool_parent_stat=pool.parent.lstat(),
+                    expected_pool_root_stat=pool.lstat(),
+                    expected_home_stat=descriptor.home.lstat(),
+                    model="gpt-6-astra",
+                    model_reasoning_effort="xhigh",
+                    refresh_codegraph=True,
+                    codegraph_section=section,
+                )
+                server_module._fleet_managed_home_details(
+                    pool, descriptor, strict_contents=True
+                )
+            stored = tomllib.loads((descriptor.home / "config.toml").read_text())
+            self.assertEqual(stored["model"], "gpt-6-luna")
+            self.assertEqual(stored["model_reasoning_effort"], "medium")
+            self.assertEqual(stored["mcp_servers"]["codegraph"]["cwd"], str(root))
+
+    def test_astra_cannot_be_a_new_fleet_series_default(self) -> None:
+        for model in ("astra", "gpt-6-astra"):
+            with (
+                self.subTest(model=model),
+                self.assertRaisesRegex(
+                    server_module.AgentError, "astra_default_unavailable"
+                ),
+            ):
+                server_module._fleet_candidate_series(
+                    prefix="a",
+                    count=1,
+                    runner=server_module.RunnerKind.CODEX_CLI.value,
+                    provider=server_module.Provider.OPENAI_CHATGPT.value,
+                    model=model,
+                    account_id=None,
+                    enabled=True,
+                )
+
+    def test_existing_astra_default_is_repaired_without_codegraph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor, _ = write_managed_class_home_for_test(
+                Path(tmp), model="gpt-6-luna"
+            )
+            path = descriptor.home / "config.toml"
+            path.write_text(path.read_text().replace("gpt-6-luna", "gpt-6-astra"))
+            marker_path = descriptor.home / server_module.FLEET_AGENT_MARKER_FILE
+            marker = json.loads(marker_path.read_text())
+            marker["files"]["config.toml"] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+            marker_path.write_text(json.dumps(marker))
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(
+                    server_module, "portable_gemini_skill_artifacts", return_value={}
+                ),
+            ):
+                server_module._materialize_managed_codex_runtime_class(
+                    descriptor,
+                    None,
+                    expected_pool_parent_stat=pool.parent.lstat(),
+                    expected_pool_root_stat=pool.lstat(),
+                    expected_home_stat=descriptor.home.lstat(),
+                    model_reasoning_effort="xhigh",
+                    refresh_codegraph=True,
+                )
+                server_module._fleet_managed_home_details(
+                    pool, descriptor, strict_contents=True
+                )
+            stored = tomllib.loads(path.read_text())
+            self.assertEqual(stored["model"], "gpt-6-luna")
+            self.assertEqual(stored["model_reasoning_effort"], "medium")
+            self.assertNotIn("mcp_servers", stored)
 
     def test_post_lease_binding_mismatch_is_aborted(self) -> None:
         root = Path("/tmp/project")

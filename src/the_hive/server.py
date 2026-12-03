@@ -10599,12 +10599,19 @@ def _home_refresh_authorize_plugin_hook(
             os.close(fd)
 
 
+def _is_astra_model_selector(model: object) -> bool:
+    return isinstance(model, str) and (
+        gpt_model_family(model) == "astra" or model.strip().casefold() == "astra"
+    )
+
+
 def _home_refresh_config(
     home: Path,
     data: bytes,
     *,
     model: Any,
     reasoning_effort: Any,
+    astra_fallback_model: str | None = None,
     codegraph_section: str | None = None,
     allow_owned_codegraph: bool = False,
     expected_hive_mcp: Mapping[str, Any] | None = None,
@@ -10754,12 +10761,25 @@ def _home_refresh_config(
             )
 
     current_model = _home_refresh_text(model, field="model", maximum=128)
-    if reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
-        raise AgentError("agent_class_materialization_invalid")
     registry = load_model_policy(repo_root() / "codex-model-policy.json")
     definition = registry.get_exact(current_model) or registry.resolve_alias(
         current_model
     )
+    if (definition is not None and definition.family == "astra") or (
+        astra_fallback_model is not None
+        and _is_astra_model_selector(document.get("model"))
+    ):
+        # Astra is carried by the invocation; the home retains its series default.
+        definition = (
+            registry.get_exact(astra_fallback_model)
+            if astra_fallback_model is not None
+            else None
+        )
+        if definition is None or definition.family not in {"luna", "sol"}:
+            raise AgentError("astra_default_unavailable")
+        reasoning_effort = definition.default_reasoning
+    if reasoning_effort not in {"low", "medium", "high", "xhigh", "max"}:
+        raise AgentError("agent_class_materialization_invalid")
     if (
         definition is None
         or not definition.enabled
@@ -11378,6 +11398,7 @@ def _materialize_managed_codex_runtime_class(
                         managed_projection["config.toml"][0],
                         model=materialized_model,
                         reasoning_effort=model_reasoning_effort,
+                        astra_fallback_model=descriptor.model,
                     )
                     if not confirm_home_refresh:
                         raise AgentError("agent_home_refresh_confirmation_required")
@@ -11393,7 +11414,11 @@ def _materialize_managed_codex_runtime_class(
                 current_servers = current_config.get("mcp_servers", {})
                 if not isinstance(current_servers, dict):
                     raise AgentError("agent_class_materialization_invalid")
-                if codegraph_section is not None or "codegraph" in current_servers:
+                if (
+                    codegraph_section is not None
+                    or "codegraph" in current_servers
+                    or _is_astra_model_selector(current_config.get("model"))
+                ):
                     expected_hive_mcp = None
                     if MCP_SERVER_NAME in current_servers:
                         _name, generated_config = fleet_minimal_config(descriptor)
@@ -11409,6 +11434,7 @@ def _materialize_managed_codex_runtime_class(
                         reasoning_effort=(
                             model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
                         ),
+                        astra_fallback_model=descriptor.model,
                         codegraph_section=codegraph_section,
                         allow_owned_codegraph=True,
                         expected_hive_mcp=expected_hive_mcp,
@@ -30302,6 +30328,10 @@ def fleet_minimal_config(agent: AgentDescriptor) -> tuple[str, str]:
     ]
     registry = load_model_policy(repo_root() / "codex-model-policy.json")
     definition = registry.get_exact(agent.model) or registry.resolve_alias(agent.model)
+    if _is_astra_model_selector(agent.model) or (
+        definition is not None and definition.family == "astra"
+    ):
+        raise AgentError("astra_default_unavailable")
     if definition is not None:
         lines.append(
             f"model_reasoning_effort = {json.dumps(definition.default_reasoning)}"
@@ -30374,6 +30404,8 @@ def _fleet_candidate_series(
         provider_kind = Provider(provider)
     except (TypeError, ValueError):
         raise AgentError("invalid_series") from None
+    if _is_astra_model_selector(model):
+        raise AgentError("astra_default_unavailable")
     return FleetSeries(
         prefix,
         f"Series {prefix.upper()}" if isinstance(prefix, str) else "Series",
