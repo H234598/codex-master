@@ -189,8 +189,8 @@ _CUTOVER_MUTATION_ERROR = "systemd_mutation_failed"
 _CUTOVER_TELEMETRY_INVALID = "telemetry_invalid"
 _PRODUCER_CONSUMER_CONTRACT = {
     "_PRODUCER_VERSION": "0.6.542",
-    "_PRODUCER_SOURCE_MANIFEST_SHA256": "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
-    "_PRODUCER_RELEASE_ID": "0.6.542-d08706fbbc4e7b99",
+    "_PRODUCER_SOURCE_MANIFEST_SHA256": "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536",
+    "_PRODUCER_RELEASE_ID": "0.6.542-b644fb3d99e98225",
 }
 
 Systemctl = Callable[[tuple[str, ...]], Mapping[str, str]]
@@ -9301,7 +9301,7 @@ def _consumer_producer_contract(raw: bytes) -> bool:
         and len(node.ops) == len(node.comparators) == 1
         and isinstance(node.ops[0], ast.NotEq)
         and isinstance(node.comparators[0], ast.Constant)
-        and node.comparators[0].value == "python3.14"
+        and node.comparators[0].value == "python3.15"
         and isinstance(node.left, ast.Subscript)
         and isinstance(node.left.value, ast.Name)
         and node.left.value.id == "python_directory"

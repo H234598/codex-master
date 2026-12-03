@@ -18,6 +18,8 @@ from typing import Any, Iterator
 
 from the_hive.usage_snapshot import (
     UsageEvidenceV2,
+    _Invalid,
+    _canonical_manifest,
     _pool_authority_v2,
     _source_inputs_v2,
 )
@@ -25,9 +27,9 @@ from the_hive.usage_snapshot import (
 
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"
+    "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"
+_PRODUCER_RELEASE_ID = "0.6.542-b644fb3d99e98225"
 _SPARK_POOL = "gpt-5.3-codex-spark"
 _WINDOW_SECONDS = frozenset({18_000, 604_800, 2_592_000})
 _MAX_POINTER_BYTES = 4_096
@@ -493,10 +495,15 @@ def _validate_release_directory(item: os.stat_result) -> None:
         raise _InvalidEvidence("unsafe release directory")
 
 
-def _validate_release_file(item: os.stat_result) -> None:
+def _validate_release_file(item: os.stat_result, relative: str) -> None:
+    allowed_modes = {0o600, 0o700}
+    if relative == "./venv/bin/codex-usage":
+        allowed_modes = {0o700}
+    elif relative.rpartition("/")[0] == "./venv/bin":
+        allowed_modes.add(0o755)
     if (
         not stat.S_ISREG(item.st_mode)
-        or stat.S_IMODE(item.st_mode) not in {0o600, 0o700}
+        or stat.S_IMODE(item.st_mode) not in allowed_modes
         or item.st_uid != os.geteuid()
         or item.st_nlink != 1
         or item.st_size > _MAX_RELEASE_FILE_BYTES
@@ -520,7 +527,7 @@ def _release_tree_digest(
             if not _same_identity(initial, opened):
                 raise _InvalidEvidence("release entry changed before read")
             if stat.S_ISREG(opened.st_mode):
-                _validate_release_file(opened)
+                _validate_release_file(opened, relative)
                 chunks: list[bytes] = []
                 remaining = _MAX_RELEASE_FILE_BYTES + 1
                 while remaining:
@@ -637,7 +644,10 @@ def _verify_active(
         path=integration / "active.json",
         maximum=_MAX_ACTIVE_BYTES,
     )
-    active = _load_canonical_json(payload)
+    try:
+        active = _canonical_manifest(payload)
+    except _Invalid as exc:
+        raise _InvalidEvidence("invalid active manifest") from exc
     if (
         set(active) != _ACTIVE_FIELDS
         or type(active.get("schema_version")) is not int
@@ -671,11 +681,11 @@ def _verify_active(
         "launcher_path": str(release / "venv/bin/codex-usage"),
         "entrypoint_path": str(
             release
-            / "venv/lib/python3.14/site-packages/codex_usage/integration_entrypoint.py"
+            / "venv/lib/python3.15/site-packages/codex_usage/integration_entrypoint.py"
         ),
         "record_path": str(
             release
-            / "venv/lib/python3.14/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD"
+            / "venv/lib/python3.15/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD"
         ),
     }
     if any(active[name] != value for name, value in expected_paths.items()):
@@ -690,11 +700,11 @@ def _verify_active(
         ("launcher_sha256", "./venv/bin/codex-usage"),
         (
             "entrypoint_sha256",
-            "./venv/lib/python3.14/site-packages/codex_usage/integration_entrypoint.py",
+            "./venv/lib/python3.15/site-packages/codex_usage/integration_entrypoint.py",
         ),
         (
             "record_sha256",
-            "./venv/lib/python3.14/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD",
+            "./venv/lib/python3.15/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD",
         ),
     ):
         if (

@@ -47,10 +47,9 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"
+    "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"
-_RELEASE_RE = re.compile(r"^0\.6\.542-d08706fbbc4e7b99$")
+_PRODUCER_RELEASE_ID = "0.6.542-b644fb3d99e98225"
 _RETIRED_SPARK_SOURCE_POOL = "gpt-5.3-codex-spark"
 _AUTHORITY_POOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -625,7 +624,7 @@ def _hex(value: object) -> str:
 
 
 def _release_id(value: object) -> str:
-    if type(value) is not str or _RELEASE_RE.fullmatch(value) is None:
+    if type(value) is not str or value != _PRODUCER_RELEASE_ID:
         raise _Invalid()
     return value
 
@@ -1365,7 +1364,7 @@ def _active_manifest_v2(payload: bytes, state_home: Path) -> _ActiveAttestationV
         or len(python_directory) != 4
         or python_directory[:2] != ("venv", "lib")
         or python_directory[3] != "site-packages"
-        or python_directory[2] != "python3.14"
+        or python_directory[2] != "python3.15"
         or entrypoint != site_packages / "codex_usage" / "integration_entrypoint.py"
         or launcher != release_dir / "venv" / "bin" / "codex-usage"
         or wheel != release_dir / "producer.whl"

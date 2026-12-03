@@ -4536,22 +4536,29 @@ def test_d300_consumer_producer_contract_accepts_only_named_06542_identity() -> 
 
     valid = (
         b'_PRODUCER_VERSION = "0.6.542"\n'
-        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"\n'
-        b'_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"\n'
-        b'if python_directory[2] != "python3.14":\n    raise ValueError()\n'
+        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536"\n'
+        b'_PRODUCER_RELEASE_ID = "0.6.542-b644fb3d99e98225"\n'
+        b'if python_directory[2] != "python3.15":\n    raise ValueError()\n'
     )
     retired = valid.replace(b'"0.6.542"', b'"0.6.541"')
     other_version = valid.replace(b'"0.6.542"', b'"0.6.543"')
     other_manifest = valid.replace(
-        b"d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
+        b"b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536",
         b"0" * 64,
     )
+    retired_release = valid.replace(
+        b"b644fb3d99e98225770b73ed3a91fde28c4ae59e9262dcc8b68cfb2cff310536",
+        b"d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
+    ).replace(b"0.6.542-b644fb3d99e98225", b"0.6.542-d08706fbbc4e7b99")
+    previous_python = valid.replace(b"python3.15", b"python3.14")
     heuristic_only = b"# " + valid
 
     assert runtime_lifecycle._consumer_producer_contract(valid) is True
     assert runtime_lifecycle._consumer_producer_contract(retired) is False
     assert runtime_lifecycle._consumer_producer_contract(other_version) is False
     assert runtime_lifecycle._consumer_producer_contract(other_manifest) is False
+    assert runtime_lifecycle._consumer_producer_contract(retired_release) is False
+    assert runtime_lifecycle._consumer_producer_contract(previous_python) is False
     assert runtime_lifecycle._consumer_producer_contract(heuristic_only) is False
 
 
