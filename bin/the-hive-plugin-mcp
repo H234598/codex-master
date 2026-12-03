@@ -1,0 +1,24 @@
+#!/usr/bin/python3 -I
+"""Delegate the portable plugin's MCP connection to the installed runtime."""
+
+import os
+from pathlib import Path
+import pwd
+
+try:
+    account_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if not account_home.is_absolute() or os.environ.get("HOME") not in (
+        None,
+        os.fspath(account_home),
+    ):
+        raise ValueError("account home unavailable")
+    launcher = account_home / ".local/lib/the-hive-runtime/the-hive-mcp"
+    environment = {
+        key: value
+        for key, value in os.environ.items()
+        if key not in {"BASH_ENV", "ENV", "SHELLOPTS", "BASHOPTS"}
+        and not key.startswith("BASH_FUNC_")
+    }
+    os.execve(launcher, [os.fspath(launcher)], environment)
+except (KeyError, OSError, ValueError):
+    raise SystemExit(64) from None
