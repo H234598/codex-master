@@ -12036,10 +12036,26 @@ def _model_runner_admission(
 ) -> _ModelRunnerAdmission:
     """Resolve one model/runner capability; lifecycle callers also require local resources."""
 
+    if is_disallowed_model(model):
+        return _ModelRunnerAdmission(
+            False,
+            _MODEL_RUNNER_UNSUPPORTED,
+            "model_policy",
+            "complete",
+            "model_removed_or_disabled",
+        )
     selected = descriptor
     if selected is None:
         selected = current_agent_inventory().agents.get(agent)
     if getattr(selected, "provider", None) is Provider.OLLAMA_LOCAL:
+        if _is_astra_model_selector(model):
+            return _ModelRunnerAdmission(
+                False,
+                _MODEL_RUNNER_UNSUPPORTED,
+                "model_policy",
+                "complete",
+                "astra_exception_unattested",
+            )
         runner = getattr(selected, "runner", None)
         configured_model = getattr(selected, "model", None)
         if runner is not RunnerKind.CODEX_CLI:
@@ -41382,6 +41398,10 @@ def ollama_local_benchmark(
 
     if not isinstance(model, str) or not model or len(model) > 200:
         raise AgentError("ollama_model_invalid")
+    if is_disallowed_model(model):
+        raise AgentError("retired_model_unavailable")
+    if _is_astra_model_selector(model):
+        raise AgentError("astra_exception_unattested")
     if (
         isinstance(concurrency, bool)
         or not isinstance(concurrency, int)

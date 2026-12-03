@@ -53695,6 +53695,63 @@ def test_d236_ollama_model_runner_admission_rejects_wrong_model_or_runner() -> N
     assert wrong_runner.missing_factor == "provider_runner_binding"
 
 
+@pytest.mark.parametrize(
+    ("model", "missing_factor"),
+    [
+        ("gpt-oss:20b", "model_removed_or_disabled"),
+        ("gpt-6-astra", "astra_exception_unattested"),
+    ],
+)
+@pytest.mark.parametrize("enforce_ollama_resource", [True, False])
+def test_ollama_existing_model_binding_obeys_gpt_policy(
+    model: str, missing_factor: str, enforce_ollama_resource: bool
+) -> None:
+    descriptor = SimpleNamespace(
+        runner=server_module.RunnerKind.CODEX_CLI,
+        provider=server_module.Provider.OLLAMA_LOCAL,
+        model=model,
+    )
+    with patch.object(
+        server_module, "ollama_resource_status", return_value={"allowed": True}
+    ) as resource_gate:
+        admission = server_module._model_runner_admission(
+            "o1",
+            model,
+            descriptor=descriptor,
+            enforce_ollama_resource=enforce_ollama_resource,
+        )
+
+    assert admission.allowed is False
+    assert admission.evidence_source == "model_policy"
+    assert admission.missing_factor == missing_factor
+    resource_gate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "reason"),
+    [
+        ("gpt-oss:20b", "retired_model_unavailable"),
+        ("gpt-6-astra", "astra_exception_unattested"),
+    ],
+)
+def test_ollama_benchmark_rejects_unqualified_gpt_before_execution(
+    model: str, reason: str
+) -> None:
+    with (
+        patch.object(server_module, "system_resource_snapshot") as snapshot,
+        patch.object(
+            server_module,
+            "_run_bounded_stdout_command",
+            side_effect=AssertionError("benchmark must not execute a disallowed model"),
+        ) as command,
+        pytest.raises(AgentError, match=f"^{reason}$"),
+    ):
+        server_module.ollama_local_benchmark(model=model)
+
+    snapshot.assert_not_called()
+    command.assert_not_called()
+
+
 def test_d244_ollama_model_runner_admission_keeps_resource_gate_for_lifecycle() -> None:
     descriptor = server_module.AgentDescriptor(
         agent_id="o1",
