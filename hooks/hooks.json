@@ -16,7 +16,7 @@
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
+            "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event_pre_tool_use",
             "timeout": 10
           }
         ]

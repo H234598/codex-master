@@ -20,6 +20,7 @@ PLUGIN_MANIFEST = REPO_ROOT / ".codex-plugin" / "plugin.json"
 APP_MANIFEST = REPO_ROOT / ".app.json"
 HOOK_ABI_V1_LAUNCHER = "/usr/local/libexec/the-hive/hook-abi/v1/launcher"
 NATIVE_BEE_EVENT_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_bee_event"
+NATIVE_BEE_PRE_TOOL_USE_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_bee_event_pre_tool_use"
 NATIVE_SPAWN_ADMISSION_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_spawn_admission"
 
 
@@ -99,7 +100,7 @@ class NativeBeeHookTest(unittest.TestCase):
                     "hooks": [
                         {
                             "type": "command",
-                            "command": NATIVE_BEE_EVENT_COMMAND,
+                            "command": NATIVE_BEE_PRE_TOOL_USE_COMMAND,
                             "timeout": 10,
                         }
                     ],
@@ -144,13 +145,14 @@ class NativeBeeHookTest(unittest.TestCase):
 
         self.assertEqual(
             set(commands),
-            {NATIVE_BEE_EVENT_COMMAND, NATIVE_SPAWN_ADMISSION_COMMAND},
+            {
+                NATIVE_BEE_EVENT_COMMAND,
+                NATIVE_BEE_PRE_TOOL_USE_COMMAND,
+                NATIVE_SPAWN_ADMISSION_COMMAND,
+            },
         )
         for command in commands:
             with self.subTest(command=command):
-                self.assertIn(
-                    command, {NATIVE_BEE_EVENT_COMMAND, NATIVE_SPAWN_ADMISSION_COMMAND}
-                )
                 self.assertNotIn("${", command)
                 self.assertNotIn("python", command.casefold())
                 self.assertNotIn("cache", command.casefold())

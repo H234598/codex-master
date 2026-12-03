@@ -3,7 +3,7 @@ set -euo pipefail
 
 (( $# == 1 )) || exit 64
 case "$1" in
-  native_bee_event|native_spawn_admission|cutover_pin_exchange) ;;
+  native_bee_event|native_bee_event_pre_tool_use|native_spawn_admission|cutover_pin_exchange) ;;
   *) exit 64 ;;
 esac
 
@@ -14,6 +14,7 @@ exec /usr/bin/env -i \
   PATH=/usr/bin:/bin \
   PLUGIN_ROOT="${plugin_root}" \
   /usr/bin/python3 -I -B -c '
+import json
 import os
 from pathlib import Path
 import pwd
@@ -114,16 +115,34 @@ def _restore_original_standard_input(raw):
         os.close(descriptor)
 
 
+def _is_pre_tool_use(hook_name, raw_event):
+    if hook_name == "native_spawn_admission":
+        return True
+    if hook_name != "native_bee_event" or not 0 < len(raw_event) <= _MAX_EVENT_BYTES:
+        return False
+    try:
+        value = json.loads(raw_event)
+    except (ValueError, RecursionError):
+        return False
+    return isinstance(value, dict) and value.get("hook_event_name") == "PreToolUse"
+
+
+hook_name = sys.argv[1]
+event_requires_pre_tool_use = hook_name == "native_bee_event_pre_tool_use"
+if event_requires_pre_tool_use:
+    hook_name = "native_bee_event"
+raw_event = b""
 dispatch_result = None
 try:
-    hook_name = sys.argv[1]
     if hook_name == "cutover_pin_exchange":
         _load_dispatch()(sys.stdin.buffer.read(_MAX_EVENT_BYTES + 1))
         raise SystemExit(0)
+    raw_event = sys.stdin.buffer.read(_MAX_EVENT_BYTES + 1)
+    if event_requires_pre_tool_use and not _is_pre_tool_use(hook_name, raw_event):
+        raise ValueError("invalid PreToolUse event")
     plugin_root = Path(sys.argv[2])
     if not plugin_root.is_absolute():
         raise ValueError("relative plugin root")
-    raw_event = sys.stdin.buffer.read(_MAX_EVENT_BYTES + 1)
     release_root, state_root = _canonical_roots()
     dispatch_result = _load_dispatch()(
         plugin_root=plugin_root,
@@ -155,5 +174,8 @@ except Exception:
             dispatch_result.close()
         except Exception:
             pass
+    if event_requires_pre_tool_use or _is_pre_tool_use(hook_name, raw_event):
+        sys.stderr.write("error_code=hook_dispatch_unavailable\n")
+        raise SystemExit(2)
     raise SystemExit(64)
 ' "$1" "${plugin_root}"
