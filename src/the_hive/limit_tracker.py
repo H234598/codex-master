@@ -963,7 +963,7 @@ def _validate_document(
             quality.append("stale" if source_stale else "partial")
             account_index[account_id] = account
             continue
-        if not limits or not trackers or len(limits) > 32 or len(trackers) > 32:
+        if (status == "ok" and not limits) or len(limits) > 32 or len(trackers) > 32:
             raise _InvalidEvidence("missing limit evidence")
         limit_index: dict[tuple[str, int], dict[str, Any]] = {}
         for limit in limits:
@@ -1047,11 +1047,16 @@ def _validate_document(
             )
             if coverage == "stale":
                 tracker_quality = "stale"
-            elif coverage != "complete" or sample_count < 2 or not active_reset:
+            elif tracker_quality != "stale" and (
+                coverage != "complete" or sample_count < 2 or not active_reset
+            ):
                 tracker_quality = "partial"
+        missing_trackers = not trackers or any(
+            key not in tracker_index for key in limit_index if key[0] in {"main", _SPARK_POOL}
+        )
         if source_stale or tracker_quality == "stale":
             quality.append("stale")
-        elif status != "ok" or tracker_quality != "complete":
+        elif status != "ok" or tracker_quality != "complete" or missing_trackers:
             quality.append("partial")
         else:
             quality.append("complete")

@@ -897,6 +897,20 @@ def test_valid_credits_limit_is_not_a_tracker_pool(evidence: EvidenceTree) -> No
     assert result.automatic_decisions_allowed
 
 
+@pytest.mark.parametrize("keep_one_tracker", (False, True))
+def test_native_quota_without_complete_history_remains_nonautomatic(
+    evidence: EvidenceTree, keep_one_tracker: bool
+) -> None:
+    payload = document()
+    account = payload["accounts"][0]
+    account["tracker_evidence"] = account["tracker_evidence"][:int(keep_one_tracker)]
+    evidence.publish(payload)
+
+    result = read(evidence)
+    assert result.status == "partial"
+    assert not result.automatic_decisions_allowed
+
+
 @pytest.mark.parametrize("status", ["error", "login_required", "unknown"])
 def test_status_only_accounts_are_valid_but_not_automatic(
     evidence: EvidenceTree, status: str
