@@ -1459,3 +1459,33 @@ def test_astra_requires_explicit_selection_and_cannot_be_a_fallback() -> None:
     assert saved is not None
     assert saved["model"] == astra.model_id
     assert "astra_no_qualified_alternative" in saved["reason_codes"]
+
+
+@pytest.mark.parametrize("family", ("luna", "sol"))
+def test_higher_requested_effort_does_not_disqualify_astra_alternatives(
+    family: str,
+) -> None:
+    astra = ModelPolicy("gpt-6-astra", "astra", 50, ("high", "xhigh"), ("read",))
+    alternative = ModelPolicy(f"gpt-6-{family}", family, 10, ("high",), ("read",))
+    worker = AgentClassPolicy(
+        "arbeitsbiene",
+        "ephemeral",
+        ("ephemeral",),
+        (family, "astra"),
+        "low",
+        "xhigh",
+        ("read",),
+    )
+
+    with pytest.raises(ValueError, match="astra_qualified_alternative_available"):
+        resolve_agent_selection(
+            ResolutionRequest(
+                "read",
+                "complex",
+                requested_model=astra.model_id,
+                requested_reasoning="xhigh",
+            ),
+            classes=(worker,),
+            models=(alternative, astra),
+            available_models={alternative.model_id, astra.model_id},
+        )

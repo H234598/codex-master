@@ -570,6 +570,7 @@ def resolve_agent_selection(
                 reasons.append("default_model_unavailable")
 
     requested_reasoning = request.requested_reasoning
+    default_reasoning = _default_reasoning(request.complexity, lifecycle)
     if is_explicit_leadership and requested_reasoning is not None:
         try:
             validate_canonical_agent_tuple(
@@ -590,7 +591,6 @@ def resolve_agent_selection(
         if requested_reasoning is not None and requested_reasoning != reasoning:
             reasons.append("requested_reasoning_outside_limits")
     else:
-        default_reasoning = _default_reasoning(request.complexity, lifecycle)
         if requested_reasoning is None:
             requested_reasoning = default_reasoning
             reasons.append("reasoning_defaulted")
@@ -606,10 +606,14 @@ def resolve_agent_selection(
     validate_canonical_agent_tuple(class_policy, model, lifecycle, reasoning)
 
     if gpt_model_family(model.model_id) == "astra":
+        # A higher caller preference does not establish a higher task requirement.
+        alternative_reasoning_rank = min(
+            REASONING_RANK[reasoning], REASONING_RANK[default_reasoning]
+        )
         if any(
             gpt_model_family(alternative.model_id) in {"luna", "sol"}
             and any(
-                REASONING_RANK[level] >= REASONING_RANK[reasoning]
+                REASONING_RANK[level] >= alternative_reasoning_rank
                 for level in _allowed_reasoning_levels(
                     alternative, class_policy, lifecycle
                 )
