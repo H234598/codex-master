@@ -111,8 +111,10 @@ def _check_upgrade_archives(plugin: Path, identity: tuple[int, int]) -> None:
                 raw is None
                 or before[:7] != after[:7]
                 or before.st_mtime_ns != after.st_mtime_ns
-                or (after.st_dev, after.st_ino, after.st_gid)
-                != tuple(int(value) for value in match.groups()[1:4])
+                # The device number in the archive name is historical.
+                # Btrfs can renumber the same subvolume after a reboot.
+                or after.st_dev != parent.st_dev
+                or (after.st_ino, after.st_gid) != (int(match[3]), int(match[4]))
                 or hashlib.sha256(raw).hexdigest() != match[1]
             ):
                 _fail("plugin_descriptor_raced")

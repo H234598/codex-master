@@ -464,6 +464,25 @@ def test_upgrade_preserves_attested_predecessor_and_receipt(upgrade_release):
         _upgrade_call(namespace, upgrade_release)
 
 
+def test_upgrade_accepts_archive_after_device_renumbering(tmp_path):
+    namespace = runpy.run_path(str(OPERATOR))
+    archive = tmp_path / "source"
+    content = b"previous descriptor\n"
+    archive.write_bytes(content)
+    archive.chmod(0o644)
+    identity = archive.stat()
+    digest = hashlib.sha256(content).hexdigest()
+    historical = archive.with_name(
+        f".release-binding.json.previous-{digest}-{identity.st_dev + 1}-"
+        f"{identity.st_ino}-{identity.st_gid}-{'0' * 32}"
+    )
+    archive.rename(historical)
+
+    namespace["_check_upgrade_archives"](tmp_path, namespace["_directory"](tmp_path))
+    assert historical.read_bytes() == content
+    assert historical.stat().st_ino == identity.st_ino
+
+
 @pytest.mark.parametrize(
     "invalid",
     ["missing_pin", "wrong_pin", "previous", "generation", "manifest", "payload"],
