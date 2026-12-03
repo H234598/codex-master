@@ -13,7 +13,7 @@ SRC_ROOT = PLUGIN_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
 
-from the_hive.native_registry import NATIVE_SPAWN_TOOL_NAMES  # noqa: E402
+from the_hive.native_registry import ID_RE, NATIVE_SPAWN_TOOL_NAMES  # noqa: E402
 
 
 def _deny(error_code: str, reason_codes: list[str]) -> int:
@@ -47,18 +47,23 @@ def main() -> int:
             or payload.get("tool_name") not in NATIVE_SPAWN_TOOL_NAMES
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
-        if not isinstance(payload.get("session_id"), str) or not payload["session_id"]:
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or ID_RE.fullmatch(session_id) is None:
             return _deny("invalid_pretooluse_input", ["invalid_input"])
         if not isinstance(payload.get("tool_input"), dict) or not isinstance(
             payload.get("cwd"), str
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
-        model = payload["tool_input"].get("model")
-        if isinstance(model, str):
-            from the_hive.selection.model_policy import is_disallowed_model
+        from the_hive.selection.model_policy import (
+            is_disallowed_model,
+            native_reasoning_evidence_available,
+        )
 
-            if is_disallowed_model(model):
-                return _deny("retired_model_unavailable", ["retired_model_unavailable"])
+        model = payload["tool_input"].get("model")
+        if isinstance(model, str) and is_disallowed_model(model):
+            return _deny("retired_model_unavailable", ["retired_model_unavailable"])
+        if not native_reasoning_evidence_available():
+            return _deny("native_reasoning_unattested", ["native_reasoning_unattested"])
 
         from the_hive.server import (
             native_hook_source_context,

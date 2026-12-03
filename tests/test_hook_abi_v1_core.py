@@ -121,7 +121,10 @@ def _write_pointers(
 
 
 def _fixture(
-    tmp_path: Path, *, hook_server_stub: str | None = None
+    tmp_path: Path,
+    *,
+    hook_server_stub: str | None = None,
+    spawn_reasoning_fixture: bool = False,
 ) -> tuple[dict[str, object], Path, Path, Path, Path]:
     installer = _installer()
     release_root = tmp_path / "release"
@@ -131,6 +134,15 @@ def _fixture(
         server = first / "src" / "the_hive" / "server.py"
         server.write_text(hook_server_stub, encoding="utf-8")
         server.chmod(0o644)
+    if spawn_reasoning_fixture:
+        policy = first / "src/the_hive/selection/model_policy.py"
+        with policy.open("a", encoding="utf-8") as file:
+            file.write(
+                "\n\ndef native_reasoning_evidence_available():\n"
+                "    import os\n"
+                "    return os.environ.get('HIVE_TEST_SPAWN_REASONING_AVAILABLE') == '1'\n"
+            )
+    if hook_server_stub is not None or spawn_reasoning_fixture:
         _rewrite_manifest(installer, first, "one")
     first.rename(release_root / "generations" / "one")
     _write_pointers(release_root, current="one")
@@ -1204,7 +1216,7 @@ def reserve_native_agent_spawn(payload):
             "reason_codes": ["bundled_source"]}
 """
     _installer_value, release_root, plugin_root, abi_root, state_root = _fixture(
-        tmp_path, hook_server_stub=stub
+        tmp_path, hook_server_stub=stub, spawn_reasoning_fixture=True
     )
     started = _dispatch(
         release_root=release_root,
@@ -1234,21 +1246,33 @@ def reserve_native_agent_spawn(payload):
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"send_input","tool_input":{"target":"agent-one"}}',
             b"native_reasoning_unattested",
             b"native_reasoning_unattested",
+            False,
         ),
         (
             "native_bee_event",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"resume_agent","tool_input":{"id":"agent-one"}}',
             b"native_resume_target_unbound",
             b"native_resume_target_unbound",
+            False,
+        ),
+        (
+            "native_spawn_admission",
+            b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"spawn_agent","tool_input":{},"cwd":"/tmp"}',
+            b"native_reasoning_unattested",
+            b"native_reasoning_unattested",
+            False,
         ),
         (
             "native_spawn_admission",
             b'{"session_id":"session-one","hook_event_name":"PreToolUse","tool_name":"spawn_agent","tool_input":{},"cwd":"/tmp"}',
             b"fd_bundled_server",
             b"bundled_source",
+            True,
         ),
     )
-    for index, (hook_name, payload, code, reason) in enumerate(cases, start=20):
+    for index, (hook_name, payload, code, reason, reasoning_available) in enumerate(
+        cases, start=20
+    ):
         result = _dispatch(
             release_root=release_root,
             plugin_root=plugin_root,
@@ -1268,9 +1292,10 @@ def reserve_native_agent_spawn(payload):
                 env={
                     "PATH": "/usr/bin:/bin",
                     "PLUGIN_ROOT": f"/proc/self/fd/{result.bundle_fd}",
-                "THE_HIVE_HOOK_MANIFEST": result.runtime_manifest_digest,
-                "THE_HIVE_HOOK_GENERATION": result.generation,
+                    "THE_HIVE_HOOK_MANIFEST": result.runtime_manifest_digest,
+                    "THE_HIVE_HOOK_GENERATION": result.generation,
                     "CODEX_MASTER_MCP_STATE": str(agent_state),
+                    "HIVE_TEST_SPAWN_REASONING_AVAILABLE": "1" if reasoning_available else "0",
                 },
                 pass_fds=(result.hook_fd, result.bundle_fd),
             )

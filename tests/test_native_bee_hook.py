@@ -359,6 +359,36 @@ class NativeBeeHookTest(unittest.TestCase):
                     specific["permissionDecisionReason"],
                 )
 
+    def test_spawn_without_reasoning_evidence_denies_before_loading_server(self) -> None:
+        hook = runpy.run_path(str(SPAWN_HOOK))
+        for tool, model in (
+            ("spawn_agent", None),
+            ("multi_agent_v1__spawn_agent", "gpt-6-sol"),
+            ("collaborationspawn_agent", "gpt-6-luna"),
+            ("collaboration__spawn_agent", "gpt-6-astra"),
+        ):
+            payload = {
+                "hook_event_name": "PreToolUse",
+                "tool_name": tool,
+                "tool_input": {"model": model, "reasoning_effort": "low"},
+                "session_id": "test_parent",
+                "cwd": str(REPO_ROOT),
+            }
+            stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(payload).encode()))
+            with (
+                self.subTest(tool=tool, model=model),
+                patch.dict(sys.modules, {"the_hive.server": None}),
+                patch.object(sys, "stdin", stdin),
+                patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
+            ):
+                self.assertEqual(hook["main"](), 0)
+                specific = json.loads(stdout.getvalue())["hookSpecificOutput"]
+                self.assertEqual(specific["permissionDecision"], "deny")
+                self.assertIn(
+                    "error_code=native_reasoning_unattested",
+                    specific["permissionDecisionReason"],
+                )
+
     def test_v2_agent_load_hooks_reject_unbound_targets_before_loading_server(self) -> None:
         for tool in (
             "collaborationsend_message",
@@ -411,6 +441,10 @@ class NativeBeeHookTest(unittest.TestCase):
             patch.object(sys, "stdin", stdin),
             patch.object(sys, "stdout", new_callable=io.StringIO) as stdout,
             patch.object(sys, "stderr", new_callable=io.StringIO) as stderr,
+            patch(
+                "the_hive.selection.model_policy.native_reasoning_evidence_available",
+                return_value=True,
+            ),
             patch(
                 "the_hive.server.reserve_native_agent_spawn",
                 return_value={"allowed": True, "reservation_id": "res-token"},
