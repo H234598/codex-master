@@ -885,7 +885,6 @@ def _pin_owner_store(bundle: Path, manifest: dict[str, Any], companion: bytes):
             # dependencies before create_at() can create a directory or lock.
             importlib.import_module("the_hive.hive.lifecycle_owner")
             importlib.import_module("the_hive.worktree_lifecycle")
-            importlib.import_module("the_hive.hive.runtime")
             importlib.import_module("the_hive.native_registry")
             yield store.HookSessionPinStoreV1
         except (ImportError, OSError) as exc:

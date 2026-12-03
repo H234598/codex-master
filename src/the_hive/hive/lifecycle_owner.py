@@ -37,7 +37,8 @@ from the_hive.hive.state import (
     _WITNESS_LOCK_HELD,
     _LIFECYCLE_AGENT_LOCK_HELD,
 )
-from the_hive.hive.repositories import _fd_identity, _mount_identity
+from the_hive.hive.repositories import _fd_identity, _mount_identity, _open_data_directory
+from the_hive.hive.source_input import _SourceInput
 
 
 _SOURCE_ATTESTATION_SESSION = ContextVar("lifecycle-source-attestation-session", default=None)
@@ -565,7 +566,6 @@ def _validate_native_certificate(value):
 
 
 def _capture_native_inputs(native_registry_path, pins, stack):
-    from the_hive.hive.runtime import _SourceInput, _open_data_directory
     from the_hive.native_registry import normalize_registry
     from the_hive.hook_session_pin_store import _binding_name
 
@@ -775,7 +775,6 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     @contextmanager
     def _hold(self, *, refresh_checkpoint=None, refresh_runtime=None,
               continuation_checkpoint=None, continuation_runtime=None):
-        from the_hive.hive.runtime import _SourceInput, _open_data_directory
         from the_hive.hive.config import (
             load_agent_class_catalog_snapshot_bytes, load_hive_config_bytes,
             load_maintenance_declarations,
@@ -1036,8 +1035,6 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         effect and manifest publication, so no inverse Host -> Native lock is
         needed. Uncertified filesystem replacements still fail exact matching.
         """
-        from the_hive.hive.runtime import _SourceInput, _open_data_directory
-
         _validate_native_certificate(certificate)
         if (certificate["pin_root"] != self.pin_root
                 or certificate["files"][0]["path"] != str(self.native_registry_path)

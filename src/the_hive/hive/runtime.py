@@ -16,7 +16,7 @@ import pwd
 import subprocess
 import sys
 from the_hive.hive.principals import ExecutionBinding
-from the_hive.hive.repositories import RepositoryError, StorageAccess, StorageLocation, _OpenedDirectory, _fd_identity, _check_storage_chain, _metadata_digest, _open_data_child, _open_data_directory, _normalize_remote, _validate_storage_root
+from the_hive.hive.repositories import RepositoryError, StorageAccess, StorageLocation, _OpenedDirectory, _check_storage_chain, _metadata_digest, _open_data_child, _open_data_directory, _normalize_remote, _validate_storage_root
 from the_hive.storage_policy import StorageClass
 from the_hive.hive.types import validate_identifier
 
@@ -56,6 +56,7 @@ from the_hive.hive.repositories import (
     _check_vault_protection_metadata,
 )
 from the_hive.hive_policy import CommonPolicyError, _host_instructions_binding
+from the_hive.hive.source_input import HiveRuntimeError, _SourceInput
 from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.runtime_layout import (
     MAINTENANCE_CONFIG_NAME,
@@ -81,10 +82,6 @@ from the_hive.usage_snapshot import (
     UsageEvidenceV2,
     read_usage_evidence_v2,
 )
-
-
-class HiveRuntimeError(ValueError):
-    """Raised when the authoritative local Hive bundle cannot be assembled."""
 
 
 _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
@@ -1556,70 +1553,6 @@ class _SourceQualityExitStack(ExitStack):
             raise
         return False if exc is not None else result
 
-
-class _SourceInput:
-    """One exact source/config/helper file, read relative to a pinned directory."""
-
-    def __init__(self, parent: _OpenedDirectory, name: str) -> None:
-        self.parent = parent
-        self.name = name
-        self.fd: int | None = None
-        parent.revalidate()
-        if parent.fd is None:
-            raise HiveRuntimeError("source_context_closed")
-        self.fd = os.open(
-            name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            dir_fd=parent.fd,
-        )
-        try:
-            self.identity = _fd_identity(self.fd)
-            if (
-                not stat.S_ISREG(self.identity.mode)
-                or self.identity.uid not in {0, os.getuid()}
-                or self.identity.mode & 0o022
-            ):
-                raise HiveRuntimeError("source_input_untrusted")
-            self.content = self._read(self.fd)
-            self.revalidate()
-        except BaseException:
-            self.close()
-            raise
-
-    @staticmethod
-    def _read(fd: int) -> bytes:
-        os.lseek(fd, 0, os.SEEK_SET)
-        raw = bytearray()
-        while part := os.read(fd, 65536):
-            raw.extend(part)
-            if len(raw) > 2 * 1024 * 1024:
-                raise HiveRuntimeError("source_input_too_large")
-        return bytes(raw)
-
-    def revalidate(self) -> None:
-        self.parent.revalidate()
-        if self.fd is None or self.parent.fd is None:
-            raise HiveRuntimeError("source_context_closed")
-        if (
-            _fd_identity(self.fd) != self.identity
-            or self._read(self.fd) != self.content
-        ):
-            raise HiveRuntimeError("source_input_changed")
-        fd = os.open(
-            self.name,
-            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            dir_fd=self.parent.fd,
-        )
-        try:
-            if _fd_identity(fd) != self.identity or self._read(fd) != self.content:
-                raise HiveRuntimeError("source_input_changed")
-        finally:
-            os.close(fd)
-
-    def close(self) -> None:
-        if self.fd is not None:
-            descriptor, self.fd = self.fd, None
-            os.close(descriptor)
 
 class _SourceGuard:
     def __init__(
