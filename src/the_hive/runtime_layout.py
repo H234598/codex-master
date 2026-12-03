@@ -1520,6 +1520,7 @@ class RuntimeLayout:
             or "/" in generation
             or generation in {".", ".."}
             or not isinstance(manifest_digest, str)
+            or pointer_name not in {"current", "previous"}
         ):
             raise _invalid()
         _validate_root(release_root)
@@ -1539,7 +1540,7 @@ class RuntimeLayout:
         ):
             raise _invalid()
 
-        def attest(value: object) -> dict[str, object] | None:
+        def attest(value: object) -> RuntimeLayout | None:
             if value is None:
                 return None
             if not isinstance(value, dict) or set(value) != {
@@ -1562,18 +1563,22 @@ class RuntimeLayout:
             )
             if layout.manifest_digest != listed_digest:
                 raise _invalid()
-            return {"generation": listed_generation, "manifest_digest": listed_digest}
+            return layout
 
-        current = attest(pointers["current"])
-        previous = attest(pointers["previous"])
-        if pointer_name not in {"current", "previous"}:
+        other_pointer = "previous" if pointer_name == "current" else "current"
+        attest(pointers[other_pointer])
+        selected = attest(pointers[pointer_name])
+        if (
+            selected is None
+            or selected.root != release_root / _RELEASE_GENERATIONS_NAME / generation
+            or selected.manifest_digest != manifest_digest
+            or _read_regular_bytes(
+                release_root, _RELEASE_POINTERS_NAME, max_bytes=_MAX_METADATA_BYTES
+            )
+            != raw
+        ):
             raise _invalid()
-        selected = current if pointer_name == "current" else previous
-        if selected != {"generation": generation, "manifest_digest": manifest_digest}:
-            raise _invalid()
-        return cls.from_runtime_root(
-            release_root / _RELEASE_GENERATIONS_NAME / generation
-        )
+        return selected
 
     @classmethod
     def from_module_path(cls, module_path: Path) -> RuntimeLayout:
