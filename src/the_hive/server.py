@@ -28323,6 +28323,11 @@ def uninstall(
             )
 
 
+def _is_codex_model_control_input(text: str) -> bool:
+    words = text.split(maxsplit=1)
+    return bool(words) and "/model".startswith(words[0].casefold())
+
+
 def tui_accepts_input(text: str) -> bool:
     cleaned = strip_ansi(text)
     if not cleaned.strip():
@@ -28338,10 +28343,10 @@ def tui_accepts_input(text: str) -> bool:
         for marker in CODEX_TUI_INPUT_MARKERS
         if line.startswith(marker)
     ]
-    prompt_context_start = 0
-    if marker_indices:
-        prompt_context_start = max(0, max(marker_indices) - 1)
-    prompt_context = recent_lines[prompt_context_start:]
+    if not marker_indices:
+        return False
+    latest_index = marker_indices[-1]
+    prompt_context = recent_lines[max(0, latest_index - 1) :]
     lowered = "\n".join(prompt_context).lower()
 
     if any(
@@ -28352,10 +28357,11 @@ def tui_accepts_input(text: str) -> bool:
         return False
     if any(re.match(r"^›\s+\d+\.\s+", line) for line in prompt_context):
         return False
-    for line in prompt_context:
-        if any(line.startswith(marker) for marker in CODEX_TUI_INPUT_MARKERS):
-            return True
-    return False
+    latest_prompt = recent_lines[latest_index]
+    marker = next(
+        marker for marker in CODEX_TUI_INPUT_MARKERS if latest_prompt.startswith(marker)
+    )
+    return not _is_codex_model_control_input(latest_prompt.removeprefix(marker))
 
 
 def codex_update_prompt_visible(text: str) -> bool:
@@ -28630,6 +28636,11 @@ def send_agent(
         )
         or ""
     )
+    text = text.replace("\r\n", "\n")
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text):
+        raise AgentError("agent_text_terminal_control_unavailable")
+    if _is_codex_model_control_input(text):
+        raise AgentError("agent_model_change_requires_resolution")
     require_invocation_status(agent, operation=operation, enforce_ollama_resource=False)
     cfg = agent_config(agent)
     session = cfg["session"]
@@ -39931,7 +39942,7 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "agent_send",
-        "description": "Send text to one running Agentin through its tmux PTY. The Agentin response is not returned automatically.",
+        "description": "Send text to one running Agentin through its tmux PTY. Use a structured assignment to request a model change. The Agentin response is not returned automatically.",
         "inputSchema": {
             "type": "object",
             "required": ["agent", "text"],

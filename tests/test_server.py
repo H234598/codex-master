@@ -53884,6 +53884,71 @@ def test_send_does_not_reuse_astra_for_an_unqualified_prompt(
     sink.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    "text", ["/model", "  /MoDeL gpt-6.1-terra", "/", "/mo"]
+)
+def test_send_agent_rejects_direct_model_controls_and_draft_prefixes(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AssertionError("model controls must not reach agent admission"),
+        ) as admission,
+        pytest.raises(AgentError, match="^agent_model_change_requires_resolution$"),
+    ):
+        send_agent("a1", text, enter=False)
+
+    admission.assert_not_called()
+
+
+@pytest.mark.parametrize("draft", ["/", "/mo", "/model"])
+def test_tui_input_is_not_ready_with_a_pending_model_command(draft: str) -> None:
+    prompt = (
+        "› /model         choose what model and reasoning effort to use\n"
+        f"› {draft}\n"
+        "  GPT-6.2-Sol medium · ~/work"
+    )
+    assert server_module.tui_accepts_input(prompt) is False
+
+
+def test_tui_input_is_ready_with_an_ordinary_draft_after_model_command_history() -> None:
+    prompt = "› /model\n› Explain the result\n  GPT-6.2-Sol medium · ~/work"
+    assert server_module.tui_accepts_input(prompt) is True
+
+
+@pytest.mark.parametrize(
+    "text", ["Explain /model", "/model-guide.md", "/status", "Line one\r\nLine two"]
+)
+def test_send_agent_preserves_text_that_does_not_switch_models(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AgentError("ordinary prompt admission reached"),
+        ),
+        pytest.raises(AgentError, match="^ordinary prompt admission reached$"),
+    ):
+        send_agent("a1", text)
+
+
+@pytest.mark.parametrize("text", ["\x15/model", "\x1b[200~/model", "draft\r/model"])
+def test_send_agent_rejects_embedded_terminal_controls(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AssertionError("terminal controls must not reach agent admission"),
+        ) as admission,
+        pytest.raises(AgentError, match="^agent_text_terminal_control_unavailable$"),
+    ):
+        send_agent("a1", text)
+
+    admission.assert_not_called()
+
+
 def test_astra_report_requires_the_current_qualified_assignment() -> None:
     assignment_id = "20261203T100005000000Z-a1"
     record = {
