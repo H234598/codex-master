@@ -4562,6 +4562,31 @@ def test_d300_consumer_producer_contract_accepts_only_named_06542_identity() -> 
     assert runtime_lifecycle._consumer_producer_contract(heuristic_only) is False
 
 
+def test_publisher_transition_attests_only_the_exact_old_consumer_as_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = {
+        "generation": "b8759ad6f73f4773ef4d043cd15d557f15efa5cc",
+        "manifest_digest": "sha256:" + "a" * 64,
+        "consumer_sha256": "0031af9e7367bda429d0970cbeebf5d41daa600a66a00885d58535b762adaa71",
+        "consumer_pin": False,
+    }
+    monkeypatch.setattr(runtime_lifecycle, "_runtime_identity", lambda _root: identity)
+
+    predecessor = runtime_lifecycle._predecessor_identity(tmp_path)
+    assert predecessor == {**identity, "consumer_pin": True}
+    runtime_lifecycle._revalidate_v2_predecessor(tmp_path, predecessor)
+    assert identity["consumer_pin"] is False
+
+    identity["consumer_sha256"] = "0" * 64
+    assert runtime_lifecycle._predecessor_identity(tmp_path) == identity
+    with pytest.raises(
+        runtime_lifecycle.RuntimeLifecycleError,
+        match="^runtime_lifecycle_predecessor_changed$",
+    ):
+        runtime_lifecycle._revalidate_v2_predecessor(tmp_path, predecessor)
+
+
 def test_d296_accepts_attested_mixed_availability_without_granting_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

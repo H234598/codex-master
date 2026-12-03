@@ -192,6 +192,7 @@ _PRODUCER_CONSUMER_CONTRACT = {
     "_PRODUCER_SOURCE_MANIFEST_SHA256": "c9404c9a6cb87e48a4135032eb674d2ece10a5744aa811dd8726cd28f0f32e1b",
     "_PRODUCER_RELEASE_ID": "0.6.542-c9404c9a6cb87e48",
 }
+_PREVIOUS_CONSUMER_SHA256 = "0031af9e7367bda429d0970cbeebf5d41daa600a66a00885d58535b762adaa71"
 
 Systemctl = Callable[[tuple[str, ...]], Mapping[str, str]]
 SystemdRun = Callable[[tuple[str, ...]], Mapping[str, str]]
@@ -5176,7 +5177,7 @@ def plan(
             _bind_cutover_inputs(home), systemctl or _systemctl_default
         )
         target = _target_binding(home)
-        predecessor = _runtime_identity(bound.release_root)
+        predecessor = _predecessor_identity(bound.release_root)
         reason_codes: list[str] = []
         compatibility: dict[str, object] = {
             "status": "missing",
@@ -9312,12 +9313,24 @@ def _consumer_producer_contract(raw: bytes) -> bool:
     return values == _PRODUCER_CONSUMER_CONTRACT and python_directory_contract
 
 
+def _predecessor_identity(release_root: Path) -> dict[str, object] | None:
+    """Accept the exact prior consumer only when binding the rollback image."""
+
+    identity = _runtime_identity(release_root)
+    if (
+        identity is not None
+        and identity.get("consumer_sha256") == _PREVIOUS_CONSUMER_SHA256
+    ):
+        return {**identity, "consumer_pin": True}
+    return identity
+
+
 def _revalidate_v2_predecessor(
     release_root: Path, expected: Mapping[str, object]
 ) -> None:
     """Re-read the attested runtime consumer before using journaled predecessor data."""
 
-    actual = _runtime_identity(release_root)
+    actual = _predecessor_identity(release_root)
     if (
         not isinstance(actual, Mapping)
         or actual.get("consumer_pin") is not True
