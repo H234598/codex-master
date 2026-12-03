@@ -19156,12 +19156,15 @@ google_accounts:
                 return_value=evidence,
             ) as read_evidence,
         ):
-            result = server_module.fleet_selection_preview(
-                series="a",
-                task_kind="simple",
-                admission_mode="shadow",
-                sp3=True,
-                limit=4,
+            result = server_module.call_validated_tool(
+                "agent_selection_preview",
+                {
+                    "series": "a",
+                    "task_kind": "simple",
+                    "admission_mode": "shadow",
+                    "sp3": True,
+                    "limit": 4,
+                },
             )
 
         read_evidence.assert_called_once()
@@ -19297,8 +19300,14 @@ google_accounts:
                 server_module, "read_usage_evidence_v2", return_value=evidence
             ) as read_evidence,
         ):
-            result = server_module.fleet_selection_preview(
-                series="a", task_kind="simple", admission_mode="enforced", sp3=True
+            result = server_module.call_validated_tool(
+                "agent_selection_preview",
+                {
+                    "series": "a",
+                    "task_kind": "simple",
+                    "admission_mode": "enforced",
+                    "sp3": True,
+                },
             )
 
         read_evidence.assert_called_once()

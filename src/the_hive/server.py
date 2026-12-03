@@ -29256,6 +29256,18 @@ def call_tool(
     authority_class = principal_class or "arbeitsbiene"
     if name in _MASTERJET_ADMIN_TOOL_ROUTES:
         return _masterjet_admin_tool_call(name, args)
+    if name == "agent_selection_preview":
+        return fleet_selection_preview(
+            series=args.get("series"),
+            task_kind=args.get("task_kind", "unknown"),
+            admission_mode=args.get("admission_mode", "off"),
+            sp0=bool_arg(args, "sp0", False),
+            sp1a=bool_arg(args, "sp1a", False),
+            sp1b=bool_arg(args, "sp1b", False),
+            sp2=bool_arg(args, "sp2", False),
+            sp3=bool_arg(args, "sp3", False),
+            limit=int_arg(args, "limit", 8),
+        )
     if name in {tool["name"] for tool in hive_tool_definitions()}:
         if (
             name in HIVE_TEST_MUTATING_TOOL_NAMES
@@ -29793,18 +29805,6 @@ def call_tool(
             "ordinal_mapping": ordinal_mapping_preview(selected_series, limit=limit),
             "raw_output": "not_returned",
         }
-    if name == "agent_selection_preview":
-        return fleet_selection_preview(
-            series=args.get("series"),
-            task_kind=args.get("task_kind", "unknown"),
-            admission_mode=args.get("admission_mode", "off"),
-            sp0=bool_arg(args, "sp0", False),
-            sp1a=bool_arg(args, "sp1a", False),
-            sp1b=bool_arg(args, "sp1b", False),
-            sp2=bool_arg(args, "sp2", False),
-            sp3=bool_arg(args, "sp3", False),
-            limit=int_arg(args, "limit", 8),
-        )
     if name == "agent_pool_validate":
         return agent_pool_validate(
             args.get("spec") if isinstance(args.get("spec"), str) else None,
