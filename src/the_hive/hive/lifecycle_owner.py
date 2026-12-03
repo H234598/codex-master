@@ -675,8 +675,10 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     here certifies old history or enrolls a missing local lifecycle payload.
     """
 
-    def __init__(self, *, config_path, classes_path, state_root, native_registry_path):
+    def __init__(self, *, config_path, classes_path, state_root, native_registry_path,
+                 runtime_inputs=None):
         self.config_path, self.classes_path = config_path, classes_path
+        self.runtime_inputs = dict(runtime_inputs) if runtime_inputs is not None else None
         self.state_root, self.native_registry_path = state_root, native_registry_path
         self.active = False
         self._input_guard = threading.RLock()
@@ -822,14 +824,22 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 value = _SourceInput(parent, path.name)
                 stack.callback(value.close)
                 self.inputs.append(value)
+                if self.runtime_inputs is not None and path in {
+                    self.config_path, self.classes_path,
+                    self.config_path.with_name(MAINTENANCE_CONFIG_NAME),
+                } and self.runtime_inputs.get(path) != value.content:
+                    raise HiveStateError("lifecycle_runtime_configuration_changed")
                 return value.content
 
             config_raw, classes_raw = read(self.config_path), read(self.classes_path)
             classes = load_agent_class_catalog_snapshot_bytes(classes_raw)
             baseline = load_hive_config_bytes(config_raw, classes.classes)
-            maintenance = load_maintenance_declarations(
-                self.config_path.with_name(MAINTENANCE_CONFIG_NAME), classes.classes, read=read
-            )
+            maintenance_path = self.config_path.with_name(MAINTENANCE_CONFIG_NAME)
+            maintenance = load_maintenance_declarations(maintenance_path, classes.classes, read=read)
+            if self.runtime_inputs is not None and (
+                (maintenance is not None) != (maintenance_path in self.runtime_inputs)
+            ):
+                raise HiveStateError("lifecycle_runtime_configuration_changed")
             self.config, registration = select_protected_runtime_config(
                 baseline, classes.classes, maintenance=maintenance
             )

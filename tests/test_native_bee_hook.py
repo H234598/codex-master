@@ -5,11 +5,14 @@ import os
 import runpy
 import subprocess
 import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+import pytest
 
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -22,6 +25,140 @@ HOOK_ABI_V1_LAUNCHER = "/usr/local/libexec/the-hive/hook-abi/v1/launcher"
 NATIVE_BEE_EVENT_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_bee_event"
 NATIVE_BEE_PRE_TOOL_USE_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_bee_event_pre_tool_use"
 NATIVE_SPAWN_ADMISSION_COMMAND = f"{HOOK_ABI_V1_LAUNCHER} native_spawn_admission"
+
+
+def test_standalone_native_events_use_the_bound_registry_owner(
+    tmp_path, monkeypatch, capsys, private_pin_host
+):
+    from the_hive import native_registry, server
+    from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+    from lifecycle_owner_fixture import create_owner_fixture
+
+    fixture_root = tmp_path / "lifecycle"
+    fixture_root.mkdir(mode=0o700)
+    fixture = create_owner_fixture(fixture_root)
+    state = tmp_path / "native"
+    state.mkdir(mode=0o700)
+    path = state / "native-agents.json"
+    pin_store = HookSessionPinStoreV1.create_at(tmp_path / "pins")
+    monkeypatch.setattr(native_registry.HookSessionPinStoreV1, "open_at",
+                        classmethod(lambda cls, root: pin_store))
+    monkeypatch.setattr(server, "STATE_ROOT", state)
+    monkeypatch.setattr(server, "LOCK_DIR", state / "locks")
+    monkeypatch.setattr(server, "NATIVE_AGENT_REGISTRY_FILE", path)
+    monkeypatch.setattr(server, "NATIVE_AGENT_REGISTRY_LOCK_FILE",
+                        state / "locks" / "native-agents.lock")
+    hook = runpy.run_path(str(HOOK))
+    handler = hook["_record_native_event"]
+    try:
+        # Without the existing owner, a well-formed event cannot create a
+        # registry or fall back to another writer.
+        monkeypatch.setattr(server, "_compose_resource_gate_runtime", lambda **kwargs: None)
+        handler({"hook_event_name": "SessionStart", "session_id": "unbound"})
+        assert capsys.readouterr().err == "error_code=native_lifecycle_protection_unavailable\n"
+        assert not path.exists()
+
+        compositions = []
+        expired = {
+            "reservation_id": "expired",
+            "kind": "native_spawn",
+            "created_at": 1,
+            "parent_session_id": "bound",
+        }
+        reservations = [
+            {**expired, "reservation_id": f"live-{index}", "created_at": time.time()}
+            for index in range(2)
+        ]
+        path.write_text(json.dumps({
+            "schema_version": 2, "agents": [], "sessions": [],
+            "reservations": [expired, *reservations],
+        }), encoding="utf-8")
+        path.chmod(0o600)
+        reserved_before_write = []
+        reserve = server.WorktreeLifecycleStore.reserve_native_reference
+
+        def observe_reservation(store, *, reference_id, now):
+            reserve(store, reference_id=reference_id, now=now)
+            if not reserved_before_write:
+                assert reference_id == "native-registry-cleanup"
+                assert json.loads(path.read_bytes())["reservations"] == [expired, *reservations]
+            reserved_before_write.append(reference_id)
+
+        monkeypatch.setattr(server.WorktreeLifecycleStore, "reserve_native_reference",
+                            observe_reservation)
+
+        def compose(*, repository_roots, probe_cgroup):
+            assert repository_roots is None and probe_cgroup is False
+            compositions.append(True)
+            return server.ResourceGateRuntime(
+                state=fixture.runtime.state,
+                expected_boot_id="private-test",
+                now_utc=lambda: None,
+                monotonic_ns=lambda: 0,
+                cgroup_profile=None,
+                cgroup_adapter=None,
+            )
+
+        monkeypatch.setattr(server, "_compose_resource_gate_runtime", compose)
+        handler({"hook_event_name": "SessionStart", "session_id": []})
+        assert compositions == []
+        with fixture.bindings():
+            handler({"hook_event_name": "SessionStart", "session_id": "bound"})
+            assert capsys.readouterr().err == ""
+            initialized = json.loads(path.read_bytes())
+            assert initialized["sessions"][0]["activity_state"] == "active"
+            assert initialized["reservations"] == reservations
+            assert reserved_before_write == ["native-registry-cleanup"]
+            handler({
+                "hook_event_name": "SubagentStart", "session_id": "bound",
+                "agent_id": "bound-child", "agent_type": "worker",
+            })
+            assert capsys.readouterr().err == ""
+            with_child = json.loads(path.read_bytes())
+            assert with_child["reservations"] == reservations[1:]
+            assert with_child["agents"][0]["activity_state"] == "active"
+            handler({"hook_event_name": "SessionEnd", "session_id": "bound"})
+            assert capsys.readouterr().err == ""
+            updated = json.loads(path.read_bytes())
+            assert [(row["session_id"], row["activity_state"]) for row in updated["sessions"]] == [
+                ("bound", "ended"),
+            ]
+
+            assert updated["agents"][0]["activity_state"] == "unconfirmed"
+            before = path.read_bytes()
+            monkeypatch.setattr(server, "MAX_NATIVE_AGENT_REGISTRY_BYTES", len(before))
+            handler({"hook_event_name": "SessionStart", "session_id": "x" * 128})
+            assert capsys.readouterr().err == "error_code=native_registry_byte_budget_exceeded\n"
+            assert path.read_bytes() == before
+        assert len(compositions) == 4
+    finally:
+        fixture.close()
+
+
+def test_hook_configuration_drift_is_rejected_before_native_owner(tmp_path, monkeypatch):
+    from the_hive.hive.lifecycle_owner import HostLifecycleSource
+    from the_hive.hive.state import HiveStateError, HiveStateStore
+
+    host = HiveStateStore(tmp_path / "host")
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    config, classes = (tmp_path / name for name in ("codex-hive.json", "codex-agent-classes.json"))
+    config.write_bytes(b'{"changed": true}')
+    classes.write_bytes(b"{}")
+    native = tmp_path / "native-agents.json"
+    monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(lambda cls: host))
+    source = HostLifecycleSource(
+        config_path=config,
+        classes_path=classes,
+        state_root=state,
+        native_registry_path=native,
+        runtime_inputs={config: b"{}", classes: b"{}"},
+    )
+
+    with pytest.raises(HiveStateError, match="^lifecycle_runtime_configuration_changed$"):
+        with source.hold():
+            pytest.fail("changed configuration reached the Native owner")
+    assert not native.exists()
 
 
 class NativeBeeHookTest(unittest.TestCase):
@@ -118,7 +255,7 @@ class NativeBeeHookTest(unittest.TestCase):
                         {
                             "type": "command",
                             "command": NATIVE_BEE_EVENT_COMMAND,
-                            "timeout": 1,
+                            "timeout": 60,
                         }
                     ],
                 }
@@ -129,7 +266,7 @@ class NativeBeeHookTest(unittest.TestCase):
                 {
                     "type": "command",
                     "command": NATIVE_BEE_EVENT_COMMAND,
-                    "timeout": 1,
+                    "timeout": 60,
                 }
             ]
         }
@@ -1143,12 +1280,14 @@ class NativeRegistryCleanupTest(unittest.TestCase):
         )
 
     def test_normalizers_never_slice_protected_population(self):
+        from the_hive.native_registry import normalize_registry
+
         document = self.registry(
             [self.agent(i, "active") for i in range(1100)],
             [self.session(i, "active") for i in range(1100)],
         )
         for normalizer in (
-            self.hook._normalized_registry,
+            normalize_registry,
             self.server._native_agent_normalize_registry,
         ):
             normalized = normalizer(document)
@@ -1288,55 +1427,11 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             reservations[2:],
         )
         self.assertEqual(
-            self.hook._normalized_registry(self.registry(reservations=reservations)),
             self.server._native_agent_normalize_registry(
                 self.registry(reservations=reservations)
-            ),
+            )["reservations"],
+            reservations,
         )
-
-    def test_hook_writer_persists_lifecycle_reference_before_ttl_cleanup(self):
-        with tempfile.TemporaryDirectory() as tmpdir:
-            root = Path(tmpdir)
-            root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            observed = []
-
-            def record_reference(_store, *, reference_id, now):
-                observed.append((reference_id, now))
-
-            try:
-                with (
-                    patch.object(self.hook, "_hook_state_root", return_value=root),
-                    patch(
-                        "the_hive.native_registry.retained_pin_session_ids",
-                        return_value=frozenset(),
-                    ),
-                    patch(
-                        "the_hive.worktree_lifecycle.WorktreeLifecycleStore.reserve_native_reference",
-                        autospec=True,
-                        side_effect=record_reference,
-                    ) as reserve,
-                ):
-                    self.assertTrue(
-                        self.hook._write_registry(
-                            root_fd,
-                            self.registry(
-                                reservations=[
-                                    {
-                                        "reservation_id": "expired",
-                                        "kind": "native_spawn",
-                                        "created_at": 1,
-                                        "parent_session_id": "parent",
-                                    }
-                                ]
-                            ),
-                            now=2_000,
-                        )
-                    )
-                reserve.assert_called_once()
-                self.assertEqual(observed[0][0], "native-registry-cleanup")
-                self.assertEqual(self.hook._read_registry(root_fd)["reservations"], [])
-            finally:
-                os.close(root_fd)
 
     def test_atomic_byte_rejection_preserves_file_and_protected_reservations(self):
         rows = [
@@ -1354,11 +1449,6 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             with patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path):
                 with self.assertRaisesRegex(self.server.AgentError, "byte budget"):
                     self.server._write_native_agent_registry(document)
-            fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
-            try:
-                self.assertFalse(self.hook._write_registry(fd, document))
-            finally:
-                os.close(fd)
             self.assertEqual(path.read_bytes(), before)
             self.assertEqual(list(root.iterdir()), [path])
 
@@ -1482,7 +1572,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                         "the_hive.native_registry.retained_pin_session_ids",
                         return_value=frozenset(),
                     ),
-                    patch.object(self.hook.time, "time", return_value=2000),
+                    patch.object(self.server.time, "time", return_value=2000),
                 ):
                     payload = {
                         "hook_event_name": "SubagentStart",
@@ -1510,7 +1600,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             with (
                 patch.dict(os.environ, {"CODEX_MASTER_MCP_STATE": str(root)}),
                 patch.object(
-                    self.hook, "MAX_NATIVE_AGENT_REGISTRY_BYTES", len(before) + 1
+                    self.server, "MAX_NATIVE_AGENT_REGISTRY_BYTES", len(before) + 1
                 ),
                 patch.object(self.hook.sys, "stderr", errors),
             ):
@@ -1809,6 +1899,32 @@ def _load_bridge():
 
 
 class CopilotBridgeTest(unittest.TestCase):
+    def test_native_lifecycle_events_have_a_separate_bounded_deadline(self) -> None:
+        bridge = _load_bridge()
+        for event, expected_timeout, expected_error in (
+            ({"hook_event_name": "PreToolUse", "tool_name": "task"}, 5, ""),
+            (
+                {"hook_event_name": "SessionStart", "session_id": "test-session"},
+                55,
+                "error_code=native_lifecycle_protection_unavailable\n",
+            ),
+        ):
+            stdin = SimpleNamespace(buffer=io.BytesIO(json.dumps(event).encode()))
+            child = SimpleNamespace(
+                returncode=0,
+                stdout=b"",
+                stderr=b"error_code=native_lifecycle_protection_unavailable\nprivate detail\n",
+            )
+            with (
+                self.subTest(event=event["hook_event_name"]),
+                patch.object(bridge.sys, "stdin", stdin),
+                patch.object(bridge.sys, "stderr", new_callable=io.StringIO) as stderr,
+                patch.object(bridge.subprocess, "run", return_value=child) as run,
+            ):
+                self.assertEqual(bridge.main(), 0)
+                self.assertEqual(run.call_args.kwargs["timeout"], expected_timeout)
+                self.assertEqual(stderr.getvalue(), expected_error)
+
     def test_maps_copilot_subagent_tools_to_codex_contract(self) -> None:
         bridge = _load_bridge()
         self.assertEqual(

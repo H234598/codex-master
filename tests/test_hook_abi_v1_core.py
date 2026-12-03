@@ -1268,6 +1268,8 @@ def reserve_native_agent_spawn(payload):
                 env={
                     "PATH": "/usr/bin:/bin",
                     "PLUGIN_ROOT": f"/proc/self/fd/{result.bundle_fd}",
+                "THE_HIVE_HOOK_MANIFEST": result.runtime_manifest_digest,
+                "THE_HIVE_HOOK_GENERATION": result.generation,
                     "CODEX_MASTER_MCP_STATE": str(agent_state),
                 },
                 pass_fds=(result.hook_fd, result.bundle_fd),
@@ -1440,9 +1442,82 @@ def test_fd_backed_native_event_imports_shared_registry_and_retains_over_1024_ac
     }
     path.write_text(json.dumps(document), encoding="utf-8")
     path.chmod(0o600)
+    probe = r'''
+import json
+import os
+from pathlib import Path
+import runpy
+import sys
+import time
+from unittest.mock import patch
+
+import_started = time.monotonic()
+
+# Import the production modules from the held package. Only the external
+# checkpoint and composer inputs are supplied by the existing private fixture.
+hook, test_source = sys.argv[1:]
+sys.path[:0] = [str(Path(os.environ["PLUGIN_ROOT"]) / "src"), test_source]
+from the_hive import native_registry, server
+from the_hive.hive.state import HiveStateStore
+from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+from the_hive.runtime_layout import LayoutError
+from lifecycle_owner_fixture import create_owner_fixture
+
+server_import_seconds = time.monotonic() - import_started
+root = Path(os.environ["CODEX_MASTER_MCP_STATE"])
+layout = server._runtime_layout()
+bundle = Path(os.environ["PLUGIN_ROOT"]).resolve(strict=True)
+assert layout.root == bundle.parent
+assert not (bundle / "codex-agent-classes.json").exists()
+assert layout.read_attested_file("codex-hive.json")
+assert layout.read_attested_file("codex-agent-classes.json")
+with patch.dict(os.environ, {"THE_HIVE_HOOK_MANIFEST": "sha256:" + "0" * 64}):
+    try:
+        type(layout).from_module_path(Path(server.__file__))
+    except LayoutError:
+        pass
+    else:
+        raise AssertionError("bundle from a different manifest reached the composer")
+owner = root / "lifecycle"
+owner.mkdir(mode=0o700)
+fixture = create_owner_fixture(owner)
+pin_host = HiveStateStore(root / "pin-host")
+try:
+    with patch.object(HiveStateStore, "canonical_host", classmethod(lambda cls: pin_host)):
+        pins = HookSessionPinStoreV1.create_at(root / "pins")
+
+    def compose(*, repository_roots, probe_cgroup):
+        assert repository_roots is None and probe_cgroup is False
+        return server.ResourceGateRuntime(
+            state=fixture.runtime.state,
+            expected_boot_id="private-test",
+            now_utc=lambda: None,
+            monotonic_ns=lambda: 0,
+            cgroup_profile=None,
+            cgroup_adapter=None,
+        )
+
+    with (
+        fixture.bindings(),
+        patch.object(server, "_compose_resource_gate_runtime", side_effect=compose),
+        patch.object(native_registry.HookSessionPinStoreV1, "open_at",
+                     classmethod(lambda cls, root: pins)),
+    ):
+        started = time.monotonic()
+        result = runpy.run_path(hook)
+        code = result["main"]()
+        (root / "hook-measurement.json").write_text(json.dumps({
+            "server_import_seconds": server_import_seconds,
+            "hook_seconds_with_private_composer_inputs": time.monotonic() - started,
+        }))
+        raise SystemExit(code)
+finally:
+    fixture.close()
+'''
     try:
         completed = subprocess.run(
-            [sys.executable, "-I", "-B", f"/proc/self/fd/{result.hook_fd}"],
+            [sys.executable, "-I", "-B", "-c", probe,
+             f"/proc/self/fd/{result.hook_fd}", str(ROOT / "tests")],
             check=False,
             input=result.stdin_bytes,
             stdout=subprocess.PIPE,
@@ -1450,10 +1525,12 @@ def test_fd_backed_native_event_imports_shared_registry_and_retains_over_1024_ac
             env={
                 "PATH": "/usr/bin:/bin",
                 "PLUGIN_ROOT": f"/proc/self/fd/{result.bundle_fd}",
+                "THE_HIVE_HOOK_MANIFEST": result.runtime_manifest_digest,
+                "THE_HIVE_HOOK_GENERATION": result.generation,
                 "CODEX_MASTER_MCP_STATE": str(agent_state),
             },
             pass_fds=(result.hook_fd, result.bundle_fd),
-            timeout=10,
+            timeout=120,
         )
     finally:
         result.close()

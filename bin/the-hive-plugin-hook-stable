@@ -166,6 +166,8 @@ try:
         {
             "PATH": "/usr/bin:/bin",
             "PLUGIN_ROOT": f"/proc/self/fd/{dispatch_result.bundle_fd}",
+            "THE_HIVE_HOOK_MANIFEST": dispatch_result.runtime_manifest_digest,
+            "THE_HIVE_HOOK_GENERATION": dispatch_result.generation,
         },
     )
 except Exception:

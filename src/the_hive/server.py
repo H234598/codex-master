@@ -325,6 +325,7 @@ from the_hive.hive.repositories import (
 from the_hive.hive.config import (
     HiveConfigError,
     load_agent_class_catalog,
+    load_agent_class_catalog_snapshot_bytes,
     load_hive_config,
     load_hive_config_bytes,
     load_maintenance_declarations,
@@ -1480,16 +1481,19 @@ def _resource_gate_inputs(
     *,
     hive_runtime: HiveRuntime | None = None,
     monitor_self_cgroup: bool = False,
+    probe_cgroup: bool = True,
 ) -> ResourceGateRuntime:
     expected_boot_id = read_current_resource_boot_id()
-    try:
-        snapshot = (
-            build_approved_cgroup_runtime(monitor_self_cgroup=True)
-            if monitor_self_cgroup
-            else build_approved_cgroup_runtime()
-        )
-    except Exception:
-        snapshot = None
+    snapshot = None
+    if probe_cgroup:
+        try:
+            snapshot = (
+                build_approved_cgroup_runtime(monitor_self_cgroup=True)
+                if monitor_self_cgroup
+                else build_approved_cgroup_runtime()
+            )
+        except Exception:
+            pass
     if not (
         type(snapshot) is ApprovedCgroupRuntimeV1
         and type(snapshot.profile) is CgroupProfileV1
@@ -1521,6 +1525,7 @@ def _compose_resource_gate_runtime(
     *,
     repository_roots: Mapping[str, Path] | None = None,
     lifecycle_source: Any = None,
+    probe_cgroup: bool = True,
 ) -> ResourceGateRuntime | None:
     """Bind one authorized Hive state to the G5 callflow; no fallback store exists."""
 
@@ -1539,7 +1544,11 @@ def _compose_resource_gate_runtime(
             state = hive_runtime.state
             if not isinstance(state, HiveStateStore):
                 return None
-            result = _resource_gate_inputs(state, hive_runtime=hive_runtime)
+            result = (
+                _resource_gate_inputs(state, hive_runtime=hive_runtime)
+                if probe_cgroup
+                else _resource_gate_inputs(state, hive_runtime=hive_runtime, probe_cgroup=False)
+            )
             owner.pop_all()
             return result
 
@@ -1549,18 +1558,23 @@ def _compose_resource_gate_runtime(
 
 @contextlib.contextmanager
 def _resource_gate_composer_scope(
-    *, repository_roots: Mapping[str, Path] | None = None
+    *,
+    repository_roots: Mapping[str, Path] | None = None,
+    probe_cgroup: bool = True,
 ) -> Iterator[None]:
     """Keep one product or explicitly injected runtime through one callflow."""
 
     if _RESOURCE_GATE_RUNTIME.get() is not None:
         yield
         return
-    runtime = (
-        _compose_resource_gate_runtime()
-        if repository_roots is None
-        else _compose_resource_gate_runtime(repository_roots=repository_roots)
-    )
+    if not probe_cgroup:
+        runtime = _compose_resource_gate_runtime(
+            repository_roots=repository_roots, probe_cgroup=False
+        )
+    elif repository_roots is None:
+        runtime = _compose_resource_gate_runtime()
+    else:
+        runtime = _compose_resource_gate_runtime(repository_roots=repository_roots)
     if runtime is None:
         yield
         return
@@ -7361,6 +7375,14 @@ def record_native_agent_event(payload: Any, *, now: float | None = None) -> None
                     record["updated_at"] = timestamp
             _write_native_agent_registry(registry, now=timestamp)
             return
+
+
+def record_native_hook_event(payload: Mapping[str, Any]) -> None:
+    """Bind the existing Lifecycle owner before the standalone hook writes."""
+    with _resource_gate_composer_scope(probe_cgroup=False):
+        if _RESOURCE_GATE_RUNTIME.get() is None:
+            raise AgentError("native lifecycle protection unavailable")
+        record_native_agent_event(payload)
 
 
 def _read_native_agent_registry_read_only() -> tuple[dict[str, Any], str]:
@@ -14912,20 +14934,24 @@ def _load_runtime_maintenance_declarations(root, classes):
     return load_maintenance_declarations(declarations, classes)
 
 
-def _maintenance_repository_registry() -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
+def _maintenance_repository_registry(
+    *, config=None, config_root: Path | None = None,
+) -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
     from the_hive.runtime_layout import LayoutError
 
-    try:
-        config_root = repo_root().resolve(strict=True)
-    except OSError as exc:
-        raise AgentError("maintenance_repository_root_unavailable") from exc
-    try:
-        classes = load_agent_class_catalog(config_root / "codex-agent-classes.json")
-        config = _load_runtime_maintenance_declarations(config_root, classes)
-        if config is None:
-            config = load_hive_config(config_root / "codex-hive.json", classes)
-    except (OSError, AgentError, HiveConfigError, LayoutError) as exc:
-        raise AgentError("maintenance_repository_configuration_unavailable") from exc
+    if config_root is None:
+        try:
+            config_root = repo_root().resolve(strict=True)
+        except OSError as exc:
+            raise AgentError("maintenance_repository_root_unavailable") from exc
+    if config is None:
+        try:
+            classes = load_agent_class_catalog(config_root / "codex-agent-classes.json")
+            config = _load_runtime_maintenance_declarations(config_root, classes)
+            if config is None:
+                config = load_hive_config(config_root / "codex-hive.json", classes)
+        except (OSError, AgentError, HiveConfigError, LayoutError) as exc:
+            raise AgentError("maintenance_repository_configuration_unavailable") from exc
 
     bindings = []
     for item in config.repositories:
@@ -44284,10 +44310,33 @@ def build_current_hive_runtime(
     The configured principal set is still validated before exposing the runtime.
     """
 
+    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, _PLUGIN_BUNDLE_DIRECTORY
+
     root = repo_root()
-    classes = load_agent_class_catalog(root / "codex-agent-classes.json")
-    baseline = load_hive_config(root / "codex-hive.json", classes)
-    maintenance = _load_runtime_maintenance_declarations(root, classes)
+    runtime_inputs = None
+    if root.name == _PLUGIN_BUNDLE_DIRECTORY:
+        layout = _runtime_layout()
+        root = layout.root
+        config_path = root / "codex-hive.json"
+        classes_path = root / "codex-agent-classes.json"
+        maintenance_path = root / MAINTENANCE_CONFIG_NAME
+        contents = layout.read_attested_files(
+            (config_path.name, classes_path.name), optional=(maintenance_path.name,)
+        )
+        runtime_inputs = {root / name: raw for name, raw in contents.items()}
+        classes = load_agent_class_catalog_snapshot_bytes(contents[classes_path.name]).classes
+        baseline = load_hive_config_bytes(contents[config_path.name], classes)
+        maintenance = None
+        if maintenance_path in runtime_inputs:
+            maintenance = load_maintenance_declarations(
+                maintenance_path, classes, read=runtime_inputs.__getitem__
+            )
+            if maintenance is None:
+                raise AgentError("native_hook_runtime_configuration_changed")
+    else:
+        classes = load_agent_class_catalog(root / "codex-agent-classes.json")
+        baseline = load_hive_config(root / "codex-hive.json", classes)
+        maintenance = _load_runtime_maintenance_declarations(root, classes)
     config, _registration = select_protected_runtime_config(
         baseline, classes, maintenance=maintenance
     )
@@ -44297,7 +44346,11 @@ def build_current_hive_runtime(
             for item in config.repositories
         }
     elif repository_roots is None:
-        registry, _ = _maintenance_repository_registry()
+        registry, _ = (
+            _maintenance_repository_registry()
+            if runtime_inputs is None
+            else _maintenance_repository_registry(config=maintenance or baseline, config_root=root)
+        )
         local_roots = {}
         for repository in config.repositories:
             binding = registry.get(repository["repo_id"])
@@ -44313,10 +44366,11 @@ def build_current_hive_runtime(
         from the_hive.hive.lifecycle_owner import HostLifecycleSource
 
         lifecycle_source = HostLifecycleSource(
-            config_path=repo_root() / "codex-hive.json",
-            classes_path=repo_root() / "codex-agent-classes.json",
+            config_path=root / "codex-hive.json",
+            classes_path=root / "codex-agent-classes.json",
             state_root=STATE_ROOT / "hive",
             native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
+            **({"runtime_inputs": runtime_inputs} if runtime_inputs is not None else {}),
         )
     clock = now if callable(now) else None
     options = {"lifecycle_source": lifecycle_source} if lifecycle_source is not None else {}

@@ -29,7 +29,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -51,7 +51,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -62,7 +62,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -73,7 +73,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -84,7 +84,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -95,7 +95,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }

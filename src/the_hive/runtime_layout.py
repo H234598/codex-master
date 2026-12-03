@@ -1584,6 +1584,15 @@ class RuntimeLayout:
     def from_module_path(cls, module_path: Path) -> RuntimeLayout:
         if not isinstance(module_path, Path) or not module_path.is_absolute():
             raise _invalid()
+        held_bundle = None
+        if module_path.parts[1:4] == ("proc", "self", "fd"):
+            try:
+                held_bundle = os.fstat(int(module_path.parts[4]))
+                if not stat.S_ISDIR(held_bundle.st_mode):
+                    raise _invalid()
+                module_path = module_path.resolve(strict=True)
+            except (OSError, ValueError, IndexError) as exc:
+                raise _invalid() from exc
         current = module_path.parent
         while current != current.parent:
             if current.name == "src":
@@ -1597,32 +1606,59 @@ class RuntimeLayout:
                     "the_hive",
                 ):
                     _validate_regular(root, relative.as_posix(), 0o644)
+                    if held_bundle is not None:
+                        if root.name != _PLUGIN_BUNDLE_DIRECTORY:
+                            raise _invalid()
+                        layout = cls.from_runtime_root(root.parent)
+                        try:
+                            bundle_now = root.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            raise _invalid() from exc
+                        if (
+                            not os.path.samestat(held_bundle, bundle_now)
+                            or layout.root.name != os.environ.get("THE_HIVE_HOOK_GENERATION")
+                            or layout.manifest_digest != os.environ.get("THE_HIVE_HOOK_MANIFEST")
+                        ):
+                            raise _invalid()
+                        return layout
+                    if root.name == _PLUGIN_BUNDLE_DIRECTORY:
+                        raise _invalid()
                     return cls.from_runtime_root(root)
             current = current.parent
         raise _invalid()
 
     def read_attested_file(self, relative_path: str) -> bytes:
         """Read one manifest-pinned image member through no-follow descriptors."""
+        return self.read_attested_files((relative_path,))[relative_path]
 
+    def read_attested_files(
+        self, required: tuple[str, ...], *, optional: tuple[str, ...] = (),
+    ) -> dict[str, bytes]:
+        """Read a group from one manifest, including optional presence."""
         manifest, _digest = _validated_manifest(
             self.root, expected_digest=self.manifest_digest
         )
         files = manifest.get("files")
-        entry = files.get(relative_path) if isinstance(files, dict) else None
-        expected = entry.get("sha256") if isinstance(entry, dict) else None
-        if (
-            not isinstance(expected, str)
-            or len(expected) != 64
-            or any(character not in "0123456789abcdef" for character in expected)
-        ):
+        if not isinstance(files, dict):
             raise _invalid()
-        raw = _read_regular_bytes(
-            self.root, relative_path, max_bytes=_MAX_IMAGE_FILE_BYTES
-        )
-        if hashlib.sha256(raw).hexdigest() != expected:
-            raise _invalid()
+        contents = {}
+        for relative_path in (*required, *(path for path in optional if path in files)):
+            entry = files.get(relative_path)
+            expected = entry.get("sha256") if isinstance(entry, dict) else None
+            if (
+                not isinstance(expected, str)
+                or len(expected) != 64
+                or any(character not in "0123456789abcdef" for character in expected)
+            ):
+                raise _invalid()
+            raw = _read_regular_bytes(
+                self.root, relative_path, max_bytes=_MAX_IMAGE_FILE_BYTES
+            )
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise _invalid()
+            contents[relative_path] = raw
         validate_runtime_metadata(self)
-        return raw
+        return contents
 
 
 _BASE_LAYOUT_CONSTRUCTION_MEMBERS = {

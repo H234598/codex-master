@@ -12,49 +12,49 @@
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "SessionStart": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "UserPromptSubmit": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "SubagentStart": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "SubagentStop": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "Stop": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ],
     "SessionEnd": [
       {
         "type": "command",
         "command": "python3 ${PLUGIN_ROOT}/com.github.copilot/hooks/copilot_bridge.py",
-        "timeoutSec": 10
+        "timeoutSec": 60
       }
     ]
   }
