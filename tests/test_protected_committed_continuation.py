@@ -536,7 +536,11 @@ def test_committed_scope_accepts_only_qualified_root_observations(monkeypatch):
     access = SimpleNamespace(revalidate=lambda: None,
                              location=lambda name: SimpleNamespace(revalidate=lambda: None))
     check = lifecycle_owner.HostLifecycleSource._check_committed_continuation
-    assert check(source, checkpoint, row, {"project-one": access, "project-two": access}) == old_config.digest
+    prior_digest, added_projects = check(
+        source, checkpoint, row, {"project-one": access, "project-two": access}
+    )
+    assert prior_digest == old_config.digest
+    assert added_projects == ()
     with pytest.raises(HiveStateError, match="lifecycle_registration_continuation_source_changed"):
         check(source, checkpoint, {**row, "committed": None}, {"project-one": access})
     with pytest.raises(HiveStateError, match="lifecycle_registration_continuation_scope_changed"):
