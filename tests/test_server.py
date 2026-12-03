@@ -53832,6 +53832,89 @@ def test_d244_ollama_communication_status_skips_resource_admission() -> None:
     local_gate.assert_not_called()
 
 
+@pytest.mark.parametrize("enter", [True, False])
+@pytest.mark.parametrize("report", [False, True])
+def test_send_does_not_reuse_astra_for_an_unqualified_prompt(
+    enter: bool, report: bool
+) -> None:
+    descriptor = SimpleNamespace(provider=server_module.Provider.OPENAI_CHATGPT)
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(server_module, "require_invocation_status"),
+        patch.object(
+            server_module, "agent_config", return_value={"session": "a1-session"}
+        ),
+        patch.object(
+            server_module, "agent_lifecycle_lock", return_value=contextlib.nullcontext()
+        ),
+        patch.object(server_module, "tmux_alive", return_value=True),
+        patch.object(server_module, "require_managed_tmux_session"),
+        patch.object(
+            server_module, "wait_agent_input_ready", return_value={"ready": True}
+        ),
+        patch.object(
+            server_module,
+            "current_agent_inventory",
+            return_value=SimpleNamespace(agents={"a1": descriptor}),
+        ),
+        patch.object(server_module, "read_meta", return_value={"model": "gpt-6-astra"}),
+        patch.object(server_module, "_require_send_admission_binding"),
+        patch.object(
+            server_module,
+            "_tmux_args_for_session",
+            side_effect=lambda _session, args: args,
+        ),
+        patch.object(
+            server_module,
+            "run_tmux",
+            side_effect=AssertionError("unqualified input must not reach Astra"),
+        ) as sink,
+        pytest.raises(AgentError, match="^astra_exception_unattested$"),
+    ):
+        if report:
+            request_agent_report(
+                "a1",
+                "not-an-assignment\nDo a different task",
+                enter=enter,
+                lease={"state": "held"},
+            )
+        else:
+            send_agent("a1", "New task", enter=enter)
+
+    sink.assert_not_called()
+
+
+def test_astra_report_requires_the_current_qualified_assignment() -> None:
+    assignment_id = "20261203T100005000000Z-a1"
+    record = {
+        "assignment_id": assignment_id,
+        "created_at_utc": "2026-12-03T10:00:05+00:00",
+        "submitted": True,
+        "model": "gpt-6-astra",
+        "selection": {
+            "model": "gpt-6-astra",
+            "reason_codes": ["astra_no_qualified_alternative"],
+        },
+    }
+    with patch.object(
+        server_module, "list_assignments", return_value={"records": [record]}
+    ):
+        server_module._require_astra_assignment_report(
+            "a1", assignment_id, "gpt-6-astra", "2026-12-03T10:00:00+00:00"
+        )
+        with pytest.raises(AgentError, match="^astra_exception_unattested$"):
+            server_module._require_astra_assignment_report(
+                "a1", assignment_id, "gpt-6-astra", "2026-12-03T10:00:10+00:00"
+            )
+        with pytest.raises(AgentError, match="^astra_exception_unattested$"):
+            server_module._require_astra_assignment_report(
+                "a1",
+                "20261203T100003000000Z-a1",
+                "gpt-6-astra",
+                "2026-12-03T10:00:00+00:00",
+            )
+
+
 def test_d244_ollama_pure_send_skips_resource_gate_but_keeps_model_runner_binding() -> (
     None
 ):

@@ -23154,6 +23154,7 @@ def _request_agent_report_unlocked(
         operation="agent_report_request",
         lease=lease,
         ollama_binding=ollama_binding,
+        report_assignment_id=resolved_assignment_id,
     )
     return {
         "agent": agent,
@@ -28585,6 +28586,32 @@ def _require_send_effect_binding(
     )
 
 
+def _require_astra_assignment_report(
+    agent: str, assignment_id: str | None, model: str, started_at_utc: object
+) -> None:
+    if assignment_id is None or re.fullmatch(
+        r"[0-9]{8}T[0-9]{12}Z-" + re.escape(agent), assignment_id
+    ) is None:
+        raise AgentError("astra_exception_unattested")
+    records = list_assignments(agent, 1, initialize_state=False)["records"]
+    record = records[0] if records else {}
+    selection = record.get("selection")
+    started_at = parse_utc_timestamp(started_at_utc)
+    assigned_at = parse_utc_timestamp(record.get("created_at_utc"))
+    if (
+        record.get("assignment_id") != assignment_id
+        or record.get("submitted") is not True
+        or record.get("model") != model
+        or not isinstance(selection, dict)
+        or selection.get("model") != model
+        or "astra_no_qualified_alternative" not in (selection.get("reason_codes") or ())
+        or started_at is None
+        or assigned_at is None
+        or assigned_at < started_at
+    ):
+        raise AgentError("astra_exception_unattested")
+
+
 def send_agent(
     agent: str,
     text: str,
@@ -28594,6 +28621,7 @@ def send_agent(
     operation: str = "agent_send",
     lease: Mapping[str, Any] | None = None,
     ollama_binding: _ActiveOllamaSessionBinding | None = None,
+    report_assignment_id: str | None = None,
 ) -> dict[str, Any]:
     agent = canonical_agent_id(agent)
     text = (
@@ -28629,11 +28657,12 @@ def send_agent(
         descriptor = current_agent_inventory().agents.get(agent)
         if descriptor is None:
             raise AgentError(f"{operation} blocked by unknown agent status")
-        active_model = (
-            descriptor.model
-            if descriptor.provider is Provider.OLLAMA_LOCAL
-            else read_meta(agent).get("model")
-        )
+        if descriptor.provider is Provider.OLLAMA_LOCAL:
+            active_model = descriptor.model
+            active_meta = {}
+        else:
+            active_meta = read_meta(agent)
+            active_model = active_meta.get("model")
         if not isinstance(active_model, str) or not active_model:
             raise AgentError(
                 _MODEL_INVOCABILITY_UNATTESTED,
@@ -28648,6 +28677,16 @@ def send_agent(
                     "raw_output": "not_returned",
                 },
             )
+        if _is_astra_model_selector(active_model):
+            if operation == "agent_send":
+                raise AgentError("astra_exception_unattested")
+            if operation == "agent_report_request":
+                _require_astra_assignment_report(
+                    agent,
+                    report_assignment_id,
+                    active_model,
+                    active_meta.get("started_at_utc"),
+                )
         _require_send_admission_binding(
             agent,
             descriptor=descriptor,
