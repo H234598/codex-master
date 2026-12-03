@@ -162,6 +162,60 @@ def test_hook_configuration_drift_is_rejected_before_native_owner(tmp_path, monk
     assert not native.exists()
 
 
+@contextmanager
+def _bound_native_registry(state_root: Path):
+    """Provide an enrolled private owner for native registry integration tests."""
+    from lifecycle_owner_fixture import create_owner_fixture
+    from the_hive import server
+    from the_hive.hive.state import HiveStateStore
+    from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+
+    with tempfile.TemporaryDirectory(prefix="native-owner-", dir=state_root.parent) as tmp:
+        work = Path(tmp)
+        host = HiveStateStore(work / "pin-host")
+        with patch.object(HiveStateStore, "canonical_host", classmethod(lambda cls: host)):
+            fixture = create_owner_fixture(work)
+            try:
+                pins = HookSessionPinStoreV1.create_at(work / "pins")
+                runtime = server.ResourceGateRuntime(
+                    state=fixture.runtime.state,
+                    expected_boot_id="private-test",
+                    now_utc=lambda: None,
+                    monotonic_ns=lambda: 0,
+                    cgroup_profile=None,
+                    cgroup_adapter=None,
+                )
+                with (
+                    fixture.bindings(),
+                    patch.dict(
+                        os.environ,
+                        {
+                            "PLUGIN_ROOT": str(REPO_ROOT),
+                            "CODEX_MASTER_MCP_STATE": str(state_root),
+                            "CODEX_HOME": str(work / "codex-home"),
+                        },
+                    ),
+                    patch.object(sys, "path", list(sys.path)),
+                    patch.object(
+                        server, "_trusted_managed_tmux_session_for_home", return_value=None
+                    ),
+                    patch.multiple(
+                        server,
+                        STATE_ROOT=state_root,
+                        LOCK_DIR=work / "registry-locks",
+                        NATIVE_AGENT_REGISTRY_FILE=state_root / "native-agents.json",
+                        NATIVE_AGENT_REGISTRY_LOCK_FILE=work / "registry-locks/native-agents.lock",
+                    ),
+                    patch.object(
+                        HookSessionPinStoreV1, "open_at", classmethod(lambda cls, root: pins)
+                    ),
+                    server._resource_gate_runtime_scope(runtime),
+                ):
+                    yield pins
+            finally:
+                fixture.close()
+
+
 class NativeBeeHookTest(unittest.TestCase):
     def run_hook(
         self,
@@ -188,69 +242,23 @@ class NativeBeeHookTest(unittest.TestCase):
 
     @contextmanager
     def bound_event_hook(self, state_root: Path):
-        from lifecycle_owner_fixture import create_owner_fixture
-        from the_hive import server
-        from the_hive.hive.state import HiveStateStore
-        from the_hive.hook_session_pin_store import HookSessionPinStoreV1
+        with _bound_native_registry(state_root):
+            hook = runpy.run_path(str(HOOK))["main"]
 
-        work = state_root.with_name("native-owner-fixture")
-        work.mkdir(mode=0o700)
-        host = HiveStateStore(work / "pin-host")
-        with patch.object(HiveStateStore, "canonical_host", classmethod(lambda cls: host)):
-            fixture = create_owner_fixture(work)
-            try:
-                pins = HookSessionPinStoreV1.create_at(work / "pins")
-                runtime = server.ResourceGateRuntime(
-                    state=fixture.runtime.state,
-                    expected_boot_id="private-test",
-                    now_utc=lambda: None,
-                    monotonic_ns=lambda: 0,
-                    cgroup_profile=None,
-                    cgroup_adapter=None,
-                )
-                def run(payload: str) -> subprocess.CompletedProcess[str]:
-                    stdin = SimpleNamespace(buffer=io.BytesIO(payload.encode("utf-8")))
-                    stdout, stderr = io.StringIO(), io.StringIO()
-                    with (
-                        patch.object(sys, "stdin", stdin),
-                        patch.object(sys, "stdout", stdout),
-                        patch.object(sys, "stderr", stderr),
-                    ):
-                        code = hook()
-                    return subprocess.CompletedProcess(
-                        [str(HOOK)], code, stdout.getvalue(), stderr.getvalue()
-                    )
-
+            def run(payload: str) -> subprocess.CompletedProcess[str]:
+                stdin = SimpleNamespace(buffer=io.BytesIO(payload.encode("utf-8")))
+                stdout, stderr = io.StringIO(), io.StringIO()
                 with (
-                    fixture.bindings(),
-                    patch.dict(
-                        os.environ,
-                        {
-                            "PLUGIN_ROOT": str(REPO_ROOT),
-                            "CODEX_MASTER_MCP_STATE": str(state_root),
-                            "CODEX_HOME": str(work / "codex-home"),
-                        },
-                    ),
-                    patch.object(sys, "path", list(sys.path)),
-                    patch.object(
-                        server, "_trusted_managed_tmux_session_for_home", return_value=None
-                    ),
-                    patch.multiple(
-                        server,
-                        STATE_ROOT=state_root,
-                        LOCK_DIR=state_root / "locks",
-                        NATIVE_AGENT_REGISTRY_FILE=state_root / "native-agents.json",
-                        NATIVE_AGENT_REGISTRY_LOCK_FILE=state_root / "locks/native-agents.lock",
-                    ),
-                    patch.object(
-                        HookSessionPinStoreV1, "open_at", classmethod(lambda cls, root: pins)
-                    ),
-                    server._resource_gate_runtime_scope(runtime),
+                    patch.object(sys, "stdin", stdin),
+                    patch.object(sys, "stdout", stdout),
+                    patch.object(sys, "stderr", stderr),
                 ):
-                    hook = runpy.run_path(str(HOOK))["main"]
-                    yield run
-            finally:
-                fixture.close()
+                    code = hook()
+                return subprocess.CompletedProcess(
+                    [str(HOOK)], code, stdout.getvalue(), stderr.getvalue()
+                )
+
+            yield run
 
     def run_spawn_hook(
         self, payload: str, *, state_root: Path | None = None
@@ -1349,7 +1357,11 @@ class NativeRegistryCleanupTest(unittest.TestCase):
         self.server = server
         spec = importlib.util.spec_from_file_location("cleanup_hook", HOOK)
         self.hook = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(self.hook)
+        with (
+            patch.dict(os.environ, {"PLUGIN_ROOT": str(REPO_ROOT)}),
+            patch.object(sys, "path", list(sys.path)),
+        ):
+            spec.loader.exec_module(self.hook)
 
     @staticmethod
     def registry(agents=(), sessions=(), reservations=()):
@@ -1466,20 +1478,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             path = root / "native-agents.json"
             path.write_text(json.dumps(self.registry(rows)))
             path.chmod(0o600)
-            with (
-                patch.object(self.server, "STATE_ROOT", root),
-                patch.object(self.server, "LOCK_DIR", root / "locks"),
-                patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
-                patch.object(
-                    self.server,
-                    "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                    root / "locks" / "native-agents.lock",
-                ),
-                patch(
-                    "the_hive.native_registry.retained_pin_session_ids",
-                    return_value=frozenset(),
-                ),
-            ):
+            with _bound_native_registry(root):
                 ids = [row["agent_id"] for row in rows]
                 self.server.record_native_agent_event(
                     {
@@ -1553,7 +1552,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             path.write_text(json.dumps(self.registry()))
             path.chmod(0o600)
             before = path.read_bytes()
-            with patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path):
+            with _bound_native_registry(root):
                 with self.assertRaisesRegex(self.server.AgentError, "byte budget"):
                     self.server._write_native_agent_registry(document)
             self.assertEqual(path.read_bytes(), before)
@@ -1575,16 +1574,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                 path.write_bytes(raw)
                 path.chmod(0o600)
                 inode = path.stat().st_ino
-                with (
-                    patch.object(self.server, "STATE_ROOT", root),
-                    patch.object(self.server, "LOCK_DIR", root / "locks"),
-                    patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
-                    patch.object(
-                        self.server,
-                        "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                        root / "locks" / "native-agents.lock",
-                    ),
-                ):
+                with _bound_native_registry(root):
                     with self.assertRaisesRegex(
                         self.server.AgentError, "event update rejected"
                     ):
@@ -1609,34 +1599,21 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                 path = root / "native-agents.json"
                 path.write_text(json.dumps(document))
                 path.chmod(0o600)
-                with (
-                    patch.dict(os.environ, {"CODEX_MASTER_MCP_STATE": str(root)}),
-                    patch.object(self.server, "STATE_ROOT", root),
-                    patch.object(self.server, "LOCK_DIR", root / "locks"),
-                    patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
-                    patch.object(
-                        self.server,
-                        "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                        root / "locks" / "native-agents.lock",
-                    ),
-                    patch.object(
-                        self.server,
-                        "_trusted_managed_tmux_session_for_home",
-                        return_value=None,
-                    ),
-                ):
-                    for event in ("SessionEnd", "SessionStart"):
+                with _bound_native_registry(root):
+                    for event, activity in (
+                        ("SessionEnd", "ended"),
+                        ("SessionStart", "active"),
+                    ):
                         payload = {"hook_event_name": event, "session_id": "session-1"}
                         if module is self.hook:
-                            module._record_native_event(payload)
+                            with patch.object(sys, "stderr", new_callable=io.StringIO) as errors:
+                                module._record_native_event(payload)
+                            self.assertEqual(errors.getvalue(), "")
                         else:
                             module.record_native_agent_event(payload, now=2000)
-                        self.assertEqual(
-                            json.loads(path.read_text())["sessions"][0][
-                                "managed_session"
-                            ],
-                            "managed",
-                        )
+                        stored = json.loads(path.read_text())["sessions"][0]
+                        self.assertEqual(stored["managed_session"], "managed")
+                        self.assertEqual(stored["activity_state"], activity)
 
     def test_hook_and_server_writers_produce_identical_cleanup_and_one_reservation_consumption(
         self,
@@ -1661,24 +1638,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                 path.write_text(json.dumps(document))
                 path.chmod(0o600)
                 with (
-                    patch.dict(os.environ, {"CODEX_MASTER_MCP_STATE": str(root)}),
-                    patch.object(self.server, "STATE_ROOT", root),
-                    patch.object(self.server, "LOCK_DIR", root / "locks"),
-                    patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
-                    patch.object(
-                        self.server,
-                        "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                        root / "locks" / "native-agents.lock",
-                    ),
-                    patch.object(
-                        self.server,
-                        "_trusted_managed_tmux_session_for_home",
-                        return_value=None,
-                    ),
-                    patch(
-                        "the_hive.native_registry.retained_pin_session_ids",
-                        return_value=frozenset(),
-                    ),
+                    _bound_native_registry(root),
                     patch.object(self.server.time, "time", return_value=2000),
                 ):
                     payload = {
@@ -1705,7 +1665,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             before = path.read_bytes()
             errors = io.StringIO()
             with (
-                patch.dict(os.environ, {"CODEX_MASTER_MCP_STATE": str(root)}),
+                _bound_native_registry(root),
                 patch.object(
                     self.server, "MAX_NATIVE_AGENT_REGISTRY_BYTES", len(before) + 1
                 ),
@@ -1785,6 +1745,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                     {"hook-parent", "server-parent"},
                 )
 
+    @pytest.mark.usefixtures("private_pin_host")
     def test_canonical_pin_collection_retains_ended_grace_and_resume_and_fails_closed(
         self,
     ):
@@ -1854,17 +1815,18 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                 path = root / "native-agents.json"
                 path.write_text(json.dumps(document))
                 path.chmod(0o600)
-                with contextlib.ExitStack() as stack:
-                    for name, value in (
-                        ("STATE_ROOT", root),
-                        ("LOCK_DIR", root / "locks"),
-                        ("NATIVE_AGENT_REGISTRY_FILE", path),
-                        (
-                            "NATIVE_AGENT_REGISTRY_LOCK_FILE",
-                            root / "locks" / "native-agents.lock",
-                        ),
-                    ):
-                        stack.enter_context(patch.object(self.server, name, value))
+                with _bound_native_registry(root) as pins, contextlib.ExitStack() as stack:
+                    digest = "sha256:" + "a" * 64
+                    pins.bind_session(
+                        session_id="session-2",
+                        generation="one",
+                        runtime_manifest_digest=digest,
+                        hooks={
+                            "native_bee_event": digest,
+                            "native_spawn_admission": digest,
+                        },
+                        now_unix_ns=time.time_ns(),
+                    )
                     for name, value in (
                         ("canonical_agent_id", "agent"),
                         ("_headless_descriptor", None),
@@ -1889,12 +1851,6 @@ class NativeRegistryCleanupTest(unittest.TestCase):
                             self.server,
                             "agent_lifecycle_lock",
                             return_value=contextlib.nullcontext(),
-                        )
-                    )
-                    stack.enter_context(
-                        patch(
-                            "the_hive.native_registry.retained_pin_session_ids",
-                            return_value=frozenset({"session-2"}),
                         )
                     )
                     if expected is None:
@@ -1975,11 +1931,7 @@ class NativeRegistryCleanupTest(unittest.TestCase):
             path.write_text(json.dumps(self.registry()))
             path.chmod(0o600)
             with (
-                patch(
-                    "the_hive.native_registry.retained_pin_session_ids",
-                    return_value=frozenset(),
-                ),
-                patch.object(self.server, "NATIVE_AGENT_REGISTRY_FILE", path),
+                _bound_native_registry(root),
                 patch.object(self.server, "MAX_NATIVE_AGENT_REGISTRY_BYTES", budget),
             ):
                 self.server._write_native_agent_registry(document, now=2000)
