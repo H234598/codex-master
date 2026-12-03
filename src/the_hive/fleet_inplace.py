@@ -42,6 +42,7 @@ _SPECS = (
     (".codex-fleet-agent.json", "marker", 0o600, 64 * 1024),
 )
 _OLLAMA_SPECS = (
+    _SPECS[1],
     _SPECS[2],
     ("AGENTS.class-worker.md", "class_instructions", 0o600, 256 * 1024),
     _SPECS[4],
@@ -82,6 +83,7 @@ class QHomeUpdate:
 class OllamaCommonUpdate:
     home_id: str
     home: Path = field(repr=False)
+    config: bytes = field(repr=False)
     instructions: bytes = field(repr=False)
     class_instructions: bytes = field(repr=False)
     marker: bytes = field(repr=False)
@@ -923,12 +925,21 @@ def _materialize(
         if not _same(current, entry["old"]):
             _fail("managed_drift")
         desired = _load_aux(transaction, entry["stage"], spec[3], entry["digest"])
-        descriptor = _open_home(homes[home_id], identities[home_id])
-        try:
-            _replace_leaf(descriptor, name, current, desired, entry["mode"], spec[3])
-            installed, _ = _read_leaf(descriptor, name, spec[3], missing_ok=False)
-        finally:
-            os.close(descriptor)
+        if (
+            name == "config.toml"
+            and _OLLAMA_HOME_ID_RE.fullmatch(home_id)
+            and current is not None
+            and current.mode == entry["mode"]
+            and current.digest == entry["digest"]
+        ):
+            installed = current
+        else:
+            descriptor = _open_home(homes[home_id], identities[home_id])
+            try:
+                _replace_leaf(descriptor, name, current, desired, entry["mode"], spec[3])
+                installed, _ = _read_leaf(descriptor, name, spec[3], missing_ok=False)
+            finally:
+                os.close(descriptor)
         entry["applied"], entry["installed"] = True, installed
         _store_journal(transaction, journal)
         if fault is not None:

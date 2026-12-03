@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -308,6 +309,7 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
     )
     markers = {}
     preserved = {}
+    legacy_configs = {}
     with server.temporary_agent_inventory(None):
         created = server.fleet_series_apply(
             **options, expected_generation=1, codex_executable=_runner(tmp_path)
@@ -323,14 +325,47 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
                 marker["files"][name] = hashlib.sha256(old).hexdigest()
             markers[marker_path] = json.dumps(marker).encode()
             marker_path.write_bytes(markers[marker_path])
+            if interrupt_after_cas:
+                config = home / "config.toml"
+                config.write_text(
+                    'service_tier = "default"\n'
+                    'model = "llama3.2:3b"\n'
+                    'approval_policy = "never"\n'
+                    'sandbox_mode = "danger-full-access"\n'
+                    'model_provider = "ollama-launch"\n'
+                    '[model_providers.ollama-launch]\n'
+                    'name = "Ollama"\n'
+                    'base_url = "http://127.0.0.1:11434/v1/"\n'
+                    'wire_api = "responses"\n'
+                    '[tui]\n'
+                    'animations = false\n'
+                    f'[projects.{json.dumps(str(home))}]\n'
+                    'trust_level = "trusted"\n'
+                )
+                legacy_configs[config] = tomllib.loads(config.read_text())
             auth = home / "auth.json"
             auth.write_bytes(b"{}")
             auth.chmod(0o600)
             for name in ("codex", "config.toml", "model.json", "auth.json"):
                 path = home / name
-                preserved[path] = (path.read_bytes(), path.stat().st_ino)
+                if path not in legacy_configs:
+                    preserved[path] = (path.read_bytes(), path.stat().st_ino)
 
         before = server.current_fleet_service().load()
+        if interrupt_after_cas:
+            config = pool / "o-a1/config.toml"
+            original_config = config.read_bytes()
+            config.write_bytes(original_config.replace(b"animations = false", b"animations = 0"))
+            with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+                server.fleet_series_plan(**options, expected_generation=before.generation)
+            config.write_bytes(original_config)
+            marker_path = pool / "o-a1/.codex-fleet-agent.json"
+            malformed = json.loads(markers[marker_path])
+            malformed["files"]["config.toml"] = None
+            marker_path.write_text(json.dumps(malformed))
+            with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+                server.fleet_series_plan(**options, expected_generation=before.generation)
+            marker_path.write_bytes(markers[marker_path])
         missing = pool / "o-a2"
         moved = tmp_path / "temporarily-missing"
         missing.rename(moved)
@@ -392,6 +427,10 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
     assert {
         path: (path.read_bytes(), path.stat().st_ino) for path in preserved
     } == preserved
+    for path, config in legacy_configs.items():
+        assert tomllib.loads(path.read_text()) == config | {
+            "model_catalog_json": str(path.parent / "model.json")
+        }
 
 
 def test_series_disable_is_registry_only_and_removes_from_dispatch_inventory() -> None:

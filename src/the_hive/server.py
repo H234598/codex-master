@@ -35425,25 +35425,57 @@ def _fleet_ollama_common_update(
             not _portable_skill_projection_name(name) for name in files.keys() - core
         ):
             raise AgentError(error)
+        config_digest = files["config.toml"]
         for name, digest in files.items():
+            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+                raise AgentError(error)
             contents, _ = _fleet_read_private_file_at(
                 home_fd, name, 0o700 if name == "codex" else 0o600, error
             )
-            if digest != hashlib.sha256(contents).hexdigest():
+            observed_digest = hashlib.sha256(contents).hexdigest()
+            if name != "config.toml" and digest != observed_digest:
                 raise AgentError(error)
             if name == "config.toml":
                 config = tomllib.loads(contents.decode("utf-8"))
+                catalog_path = str(agent.home / "model.json")
+                catalog_reference = config.get("model_catalog_json")
                 providers = config.get("model_providers")
                 provider = providers.get("ollama-launch") if isinstance(providers, dict) else None
                 if (
                     config.get("model") != agent.model
                     or config.get("model_provider") != "ollama-launch"
-                    or config.get("model_catalog_json") != str(agent.home / "model.json")
+                    or (catalog_reference is not None and catalog_reference != catalog_path)
                     or not isinstance(provider, dict)
                     or provider.get("base_url") != "http://127.0.0.1:11434/v1/"
                     or provider.get("wire_api") != "responses"
                 ):
                     raise AgentError(error)
+                if digest != observed_digest or catalog_reference is None:
+                    legacy_config = {
+                        "service_tier": "default",
+                        "model": agent.model,
+                        "approval_policy": "never",
+                        "sandbox_mode": "danger-full-access",
+                        "model_provider": "ollama-launch",
+                        "model_providers": {
+                            "ollama-launch": {
+                                "name": "Ollama",
+                                "base_url": "http://127.0.0.1:11434/v1/",
+                                "wire_api": "responses",
+                            }
+                        },
+                        "tui": {"animations": False},
+                        "projects": {str(agent.home): {"trust_level": "trusted"}},
+                    }
+                    if config != legacy_config or config["tui"]["animations"] is not False:
+                        raise AgentError(error)
+                config_digest = observed_digest
+                new_config = contents
+                if "model_catalog_json" not in config:
+                    new_config = (
+                        f"model_catalog_json = {json.dumps(catalog_path)}\n".encode()
+                        + contents
+                    )
             if name == "model.json":
                 catalog = json.loads(contents)
                 models = catalog.get("models") if isinstance(catalog, dict) else None
@@ -35456,8 +35488,10 @@ def _fleet_ollama_common_update(
                     raise AgentError(error)
         before = {
             FLEET_AGENT_MARKER_FILE: hashlib.sha256(marker_bytes).hexdigest(),
+            "config.toml": config_digest,
             **{name: files[name] for name in projection.artifacts},
         }
+        files["config.toml"] = hashlib.sha256(new_config).hexdigest()
         files.update(
             (name, hashlib.sha256(contents).hexdigest())
             for name, contents in projection.artifacts.items()
@@ -35471,6 +35505,7 @@ def _fleet_ollama_common_update(
         return OllamaCommonUpdate(
             home_id=agent.agent_id,
             home=agent.home,
+            config=new_config,
             instructions=projection.artifacts["AGENTS.md"],
             class_instructions=projection.artifacts["AGENTS.class-worker.md"],
             marker=(json.dumps(new_marker, indent=2, sort_keys=True) + "\n").encode(),

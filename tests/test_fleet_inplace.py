@@ -100,17 +100,18 @@ def test_ollama_common_recovery_preserves_other_home_files(
 ) -> None:
     root = private_dir(tmp_path / "transactions")
     home = make_home(tmp_path, "o-a1").home
-    names = ("AGENTS.md", "AGENTS.class-worker.md", ".codex-fleet-agent.json")
-    write_file(home / names[1], b"old worker profile")
+    names = ("config.toml", "AGENTS.md", "AGENTS.class-worker.md", ".codex-fleet-agent.json")
+    write_file(home / "AGENTS.class-worker.md", b"old worker profile")
     write_file(home / "model.json", b"existing model configuration")
     before = {name: (home / name).read_bytes() for name in names}
     unchanged = {
         name: ((home / name).read_bytes(), (home / name).stat().st_ino)
-        for name in ("codex", "config.toml", "model.json", "sessions/live.jsonl")
+        for name in ("codex", "model.json", "sessions/live.jsonl")
     }
     update = inplace.OllamaCommonUpdate(
         home_id="o-a1",
         home=home,
+        config=b"legacy config plus current catalog",
         instructions=b"current common",
         class_instructions=b"current worker profile",
         marker=b"current marker",
@@ -153,7 +154,7 @@ def test_ollama_common_recovery_preserves_other_home_files(
     recover_series_update({"o-a1": home}, _verify_ollama_common=verified.append, **arguments)
     assert verified == [generation == NEW_GENERATION]
     expected = before if generation == OLD_GENERATION else dict(
-        zip(names, (update.instructions, update.class_instructions, update.marker))
+        zip(names, (update.config, update.instructions, update.class_instructions, update.marker))
     )
     assert {name: (home / name).read_bytes() for name in names} == expected
     assert {
