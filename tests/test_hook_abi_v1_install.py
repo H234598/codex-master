@@ -1,6 +1,7 @@
 """Small root-gate fixtures; all writes stay below pytest's temporary directory."""
 
 import hashlib
+import io
 import json
 import os
 import fcntl
@@ -10,6 +11,7 @@ import shutil
 import stat
 import sys
 import tempfile
+from types import SimpleNamespace
 
 import pytest
 from the_hive.hook_abi_v1_core import HookAbiV1Error, dispatch_hook_v1
@@ -249,6 +251,173 @@ def test_root_owner_upgrades_from_an_exact_read_only_snapshot_pin(safe_tmp_path)
     )
     assert current["root_state"]["binding"]["generation"] == next_generation
     assert current["root_state"]["upgrade_state"]["present"] is True
+
+
+@pytest.mark.parametrize(
+    "drift",
+    [
+        None, "retry", "published", "second_boot", "backup", "receipt",
+        "filesystem", "subvolume", "marker", "unauthenticated_stage",
+    ],
+)
+def test_committed_root_rebind_requires_same_objects_and_contents(
+    safe_tmp_path, monkeypatch, drift
+):
+    first_home, parent, _, first_pin = _fixture(safe_tmp_path, "e" * 40)
+    assert _install(first_home, parent, first_pin, "e" * 40) == "installed"
+    home, _, _, old_pin = _fixture(safe_tmp_path / "old")
+    assert _install(home, parent, old_pin) == "upgraded"
+    prior = GATE["_inspect_root_state"](
+        parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid()
+    )
+    generation = "c" * 40
+    next_home, _, _, next_pin = _fixture(safe_tmp_path / "next", generation)
+    assert _install(next_home, parent, next_pin, generation) == "upgraded"
+    marker = parent / ".root-hook-abi-upgrade-v1.json"
+    state = json.loads(marker.read_bytes())
+    backup = parent / state["backup_name"]
+    receipt = parent / GATE["ROOT_EFFECT_RECEIPT"]
+    old_device = parent.stat().st_dev + 1
+
+    def prior_device(value, device):
+        if isinstance(value, dict):
+            return {
+                key: device if key == "dev" else prior_device(item, device)
+                for key, item in value.items()
+            }
+        if isinstance(value, list):
+            return [prior_device(item, device) for item in value]
+        return value
+
+    if drift in ("retry", "unauthenticated_stage"):
+        retry_stage = parent / (".root-hook-abi-upgrade-v1.stage-" + state["transaction_id"])
+    rebound = state
+    historical_device = old_device + 1 if drift == "second_boot" else old_device
+    prior = prior_device(prior["root_state"], historical_device)
+    state = prior_device(state, old_device)
+    state["expected_root_state_sha256"] = _sha(GATE["_canonical"](prior))
+    for key in ("old_receipt", "expected_root_state_sha256"):
+        rebound[key] = state[key]
+    _put(marker, GATE["_canonical"](state))
+    marker_pin = _sha(marker.read_bytes())
+    uuid = "e9c2a623-2572-4cad-8162-760bac1b2f3b"
+    observed_uuid = (
+        "5a688d21-4933-40c3-8f00-53d32531e828" if drift == "filesystem" else uuid
+    )
+    if drift == "backup":
+        _put(backup / "launcher", b"changed", mode=0o755)
+    if drift == "receipt":
+        _put(receipt, receipt.read_bytes() + b"\n")
+    if drift == "marker":
+        marker_pin = "0" * 64
+    if drift == "retry":
+        staged = GATE["_rebound_root_marker"](rebound, parent.stat().st_dev, old_device + 1)
+        _put(retry_stage, GATE["_canonical"](staged))
+    if drift == "unauthenticated_stage":
+        staged = GATE["_rebound_root_marker"](rebound, parent.stat().st_dev, old_device + 1)
+        staged["old_target"]["present"] = 1
+        unrelated_stage = GATE["_canonical"](staged)
+        _put(retry_stage, unrelated_stage)
+
+    with pytest.raises(GATE["GateError"], match="hook_abi_gate_snapshot_untrusted"):
+        GATE["_inspect_root_state"](
+            parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid()
+        )
+    protected_paths = [
+        receipt, *parent.joinpath("v1").rglob("*"),
+        *(path for archive in parent.glob(".v1.previous-*") for path in archive.rglob("*")),
+    ]
+    protected_bytes = {path: path.read_bytes() for path in protected_paths if path.is_file()}
+    marker_before = marker.read_bytes()
+    rebind = GATE["rebind_committed_root_state"]
+    monkeypatch.setitem(
+        rebind.__globals__, "_root_filesystem",
+        lambda _fd: (observed_uuid, "/root", 257 if drift == "subvolume" else 256),
+    )
+    arguments = dict(
+        parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid(),
+        expected_marker_sha256=marker_pin, expected_filesystem_uuid=uuid,
+        expected_filesystem_root="/root", expected_subvolume_id=256,
+        expected_previous_device=old_device,
+    )
+    if drift in (None, "retry", "published", "second_boot"):
+        if drift == "published":
+            write = GATE["_write_upgrade_state"]
+
+            def lost_readback(*args, **kwargs):
+                write(*args, **kwargs)
+                raise GATE["GateError"]("interrupted_after_replace")
+
+            with monkeypatch.context() as interrupted:
+                interrupted.setitem(rebind.__globals__, "_write_upgrade_state", lost_readback)
+                with pytest.raises(GATE["GateError"], match="interrupted_after_replace"):
+                    rebind(next_home, os.getuid(), prior, **arguments)
+        else:
+            assert rebind(next_home, os.getuid(), prior, **arguments) == "root_boot_rebound"
+        marker_inode = marker.stat().st_ino
+        assert rebind(next_home, os.getuid(), prior, **arguments) == "root_boot_already_rebound"
+        assert marker.stat().st_ino == marker_inode
+        after = json.loads(marker.read_bytes())
+        assert after["expected_root_state_sha256"] == state["expected_root_state_sha256"]
+        assert after["old_receipt"] == state["old_receipt"]
+        assert after["backup_name"] == state["backup_name"]
+        assert all(
+            after[key]["dev"] == parent.stat().st_dev
+            for key in ("parent", "owner_lock", "receipt", "target", "old_target")
+        )
+        current = GATE["_inspect_root_state"](
+            parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid()
+        )
+        assert current["root_state"]["binding"]["generation"] == generation
+        if drift == "retry":
+            assert not retry_stage.exists()
+    else:
+        with pytest.raises(GATE["GateError"]):
+            rebind(next_home, os.getuid(), prior, **arguments)
+        assert marker.read_bytes() == marker_before
+        if drift == "unauthenticated_stage":
+            assert retry_stage.read_bytes() == unrelated_stage
+    assert {path: path.read_bytes() for path in protected_bytes} == protected_bytes
+
+
+def test_root_rebind_cli_binds_the_snapshot_and_operator(monkeypatch, capsys):
+    main = GATE["main"]
+    prior = {"parent": {"dev": 44}}
+    marker = "a" * 64
+    uuid = "e9c2a623-2572-4cad-8162-760bac1b2f3b"
+    envelope = {
+        "root_state": prior,
+        "schema": "RootHookAbiStateSnapshotV1",
+        "status": "complete",
+        "mutation_performed": False,
+        "root_state_sha256": _sha(GATE["_canonical"](prior)),
+    }
+
+    def rebind(home, uid, snapshot, **arguments):
+        assert home == Path("/home/operator") and uid == 1000 and snapshot == prior
+        assert arguments == {
+            "expected_marker_sha256": marker, "expected_filesystem_uuid": uuid,
+            "expected_filesystem_root": "/root", "expected_subvolume_id": 256,
+            "expected_previous_device": 44,
+        }
+        return "root_boot_rebound"
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    monkeypatch.setattr(
+        main.__globals__["pwd"], "getpwuid",
+        lambda uid: SimpleNamespace(pw_dir="/home/operator") if uid == 1000 else None,
+    )
+    monkeypatch.setitem(main.__globals__, "rebind_committed_root_state", rebind)
+    monkeypatch.setattr(sys, "stdin", SimpleNamespace(buffer=io.BytesIO(GATE["_canonical"](envelope))))
+    monkeypatch.setattr(sys, "argv", [
+        "the-hive-hook-abi-v1-install", "--rebind-committed-root-state", "--uid", "1000",
+        "--expected-root-boot-marker-sha256", marker, "--expected-root-filesystem-uuid", uuid,
+        "--expected-root-filesystem-root", "/root", "--expected-root-subvolume-id", "256",
+        "--expected-root-previous-device", "44",
+    ])
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out) == {"status": "root_boot_rebound"}
 
 
 def _legacy_backup_fixture(tmp_path):
