@@ -27,6 +27,8 @@ import unittest
 import uuid
 from unittest.mock import Mock, patch
 
+import pytest
+
 from the_hive.admission import (AdmissionPriority, AdmissionRecord, AdmissionState,
     LeaseBinding, ResourceBinding, ScopeBinding, create_admission)
 
@@ -72,10 +74,12 @@ class FixtureResourceRuntime:
 
 
 class OwnerTransitions(unittest.TestCase):
+    @pytest.fixture(autouse=True)
+    def _bind_private_scratch(self, tmp_path):
+        self._scratch = tmp_path
+
     def setUp(self):
-        scratch = Path(os.environ["TMPDIR"])
-        self.assertTrue(str(scratch).startswith("/home/teladi/Projekte/codex-master/.hive/tmp/"))
-        self.directory = tempfile.TemporaryDirectory(dir=scratch)
+        self.directory = tempfile.TemporaryDirectory(dir=self._scratch)
         self.addCleanup(self.directory.cleanup)
         self.project = os.open(self.directory.name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         self.addCleanup(os.close, self.project)

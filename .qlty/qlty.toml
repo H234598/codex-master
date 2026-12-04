@@ -22,6 +22,7 @@ file_types.python.globs = [
   "bin/codex-master-hive-hourly-probe",
   "bin/the-hive-home-broker",
   "bin/the-hive-limit-tracker",
+  "bin/the-hive-plugin-mcp",
   "bin/the-hive-publish-plan-path",
   "bin/the-hive-resource-scope-gate",
   "scripts/google-account-manager",

@@ -31680,6 +31680,7 @@ google_accounts:
             class_id="arbeitsbiene",
             model=DEFAULT_AGENT_MODEL,
             reasoning=DEFAULT_AGENT_MODEL_EFFORT,
+            requested_reasoning=None,
         )
         with (
             patch(
