@@ -155,7 +155,9 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor, succ
         _require(digest(catalog.content) == observation["catalog"], "vault_host_catalog_changed")
     classes = load_agent_class_catalog_snapshot_bytes(catalog.content).classes
     current_config = successor if needs_bridge else previous
-    principals = _expected_principals(current_config, classes)
+    # The successor is not accepted yet. Principal generation advances only
+    # after this Vault CAS through the separate principal owner.
+    principals = _expected_principals(previous, classes)
     if approval is None:
         metadata = _PinnedMetadata(current_config.vault_metadata).open()
         stack.callback(metadata.close)
