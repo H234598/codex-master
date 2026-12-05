@@ -1228,7 +1228,7 @@ def _reconcile_q_cache(
     journal: Mapping[str, object],
     homes: Mapping[str, Path],
     archive_root: Path | None,
-    verify_references: Callable[[Path], None] | None,
+    verify_references: Callable[[set[tuple[int, int]]], None] | None,
     *,
     archived: bool,
     fault: FaultHook | None = None,
@@ -1239,10 +1239,18 @@ def _reconcile_q_cache(
         return
     if not isinstance(archive_root, Path) or not callable(verify_references):
         _fail("invalid_request")
+    # Include the exact old wrappers in the move-time census. New direct
+    # wrappers consult this WAL, but a legacy shell might still hold the old
+    # script FD after its name was replaced.
+    old_wrappers = {
+        (entry["old"].dev, entry["old"].ino)
+        for entry in journal["entries"] if entry["name"] == "codex"
+    }
     try:
         reconcile_q_cache_retirement(
             archive_root, homes, journal["q_cache_retirement"],
-            archived=archived, verify_references=verify_references, move_allowed=move_allowed, preflight_only=preflight_only,
+            archived=archived, verify_references=lambda identities: verify_references(identities | old_wrappers),
+            move_allowed=move_allowed, preflight_only=preflight_only,
             fault=(lambda index: fault(f"q_cache_moved:{index}")) if fault is not None else None,
         )
     except Exception:
@@ -1261,7 +1269,7 @@ def apply_series_update(
     _allow_v1: bool = False,
     _q_archive_root: Path | None = None,
     _q_archive_plan: dict[str, object] | None = None,
-    _q_verify_references: Callable[[Path], None] | None = None,
+    _q_verify_references: Callable[[set[tuple[int, int]]], None] | None = None,
 ) -> int:
     """Update designated Codex homes in place and invoke registry CAS once."""
 
@@ -1311,8 +1319,9 @@ def apply_series_update(
             for entry in journal["entries"]:  # type: ignore[union-attr]
                 if not _same(_current(homes, identities, entry), entry["old"]):
                     _fail("managed_drift")
-            reconcile_q(True, _fault)
+            # Install the direct-entry fence before the first cache can move.
             _materialize(homes, identities, transaction, journal, _fault)
+            reconcile_q(True, _fault)
             if _fault is not None:
                 _fault("before_cas")
             reconcile_q(True, move_allowed=False)
@@ -1325,8 +1334,8 @@ def apply_series_update(
             if q_plan is not None or materializing_bound or any(entry["applied"] for entry in journal["entries"]):  # type: ignore[union-attr]
                 try:
                     # A directory binding can fail after atomic replace, before recording install.
-                    _rollback(homes, identities, transaction, journal, strict=not materializing_bound)
                     reconcile_q(False)
+                    _rollback(homes, identities, transaction, journal, strict=not materializing_bound)
                     _cleanup(transaction, journal)
                 except InplaceError:
                     raise InplaceError("rollback_diverged") from None
@@ -1341,8 +1350,8 @@ def apply_series_update(
             raise InplaceError("registry_cas_uncertain") from None
         if committed is not True:
             try:
-                _rollback(homes, identities, transaction, journal, strict=True)
                 reconcile_q(False)
+                _rollback(homes, identities, transaction, journal, strict=True)
                 _cleanup(transaction, journal)
             except InplaceError:
                 raise InplaceError("rollback_diverged") from None
@@ -1370,6 +1379,15 @@ def _pending_home_ids(transaction_root: Path, transaction_id: str) -> frozenset[
     return frozenset(_identities(_parse_journal(transaction, transaction_id)))
 
 
+def _pending_q_archive(transaction_root: Path, transaction_id: str) -> bool:
+    if not _TX_RE.fullmatch(transaction_id):
+        _fail("invalid_request")
+    _directory(transaction_root, "unsafe_transaction_root")
+    transaction = transaction_root / transaction_id
+    _directory(transaction, "invalid_journal")
+    return _parse_journal(transaction, transaction_id)["version"] == 4
+
+
 def recover_series_update(
     homes: Mapping[str, Path],
     *,
@@ -1382,7 +1400,7 @@ def recover_series_update(
     _verify_gemini_common: Callable[[bool], None] | None = None,
     _verify_codex_common: Callable[[bool], None] | None = None,
     _q_archive_root: Path | None = None,
-    _q_verify_references: Callable[[Path], None] | None = None,
+    _q_verify_references: Callable[[set[tuple[int, int]]], None] | None = None,
 ) -> int:
     """Recover a retained in-place update from the authoritative generation."""
 
@@ -1456,13 +1474,13 @@ def recover_series_update(
         if direction == journal["old_generation"]:
             if journal["phase"] == "committed":
                 _fail("recovery_diverged")
+            # Leave the direct guard installed until all legacy caches have
+            # been returned. Old wrapper bytes can be restored only last.
+            _reconcile_q_cache(journal, paths, _q_archive_root, _q_verify_references, archived=False)
             _rollback(paths, identities, transaction, journal, strict=False)
         else:
             _roll_forward(paths, identities, transaction, journal)
-        _reconcile_q_cache(
-            journal, paths, _q_archive_root, _q_verify_references,
-            archived=direction == journal["new_generation"],
-        )
+            _reconcile_q_cache(journal, paths, _q_archive_root, _q_verify_references, archived=True)
         verifier = _verify_codex_common if journal["version"] in {3, 4} else _verify_gemini_common if journal["version"] == 2 else _verify_ollama_common
         if verifier is not None:
             verifier(direction == journal["new_generation"])

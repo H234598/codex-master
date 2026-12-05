@@ -101,7 +101,9 @@ def _source_parent(
     return skills, ".portable"
 
 
-def _manifest(parent: int, name: str) -> tuple[list[int], str]:
+def _manifest(
+    parent: int, name: str, *, observer_ids: set[tuple[int, int]] | None = None
+) -> tuple[list[int], str]:
     initial = _lookup(parent, name)
     _check(initial is not None)
     root = os.open(name, _DIR, dir_fd=parent)
@@ -201,6 +203,8 @@ def _manifest(parent: int, name: str) -> tuple[list[int], str]:
                 )
         after = _lookup(parent, name)
         _check(after is not None and _metadata(after) == _metadata(initial))
+        if observer_ids is not None:
+            observer_ids.update((item[0], item[1]) for item in observed.values())
         return _stat_key(initial), hashlib.sha256(_data(rows)).hexdigest()
     finally:
         os.close(root)
@@ -341,7 +345,7 @@ def reconcile_q_cache_retirement(
     plan: dict[str, Any],
     *,
     archived: bool,
-    verify_references: Callable[[Path], None],
+    verify_references: Callable[[set[tuple[int, int]]], None],
     fault: Callable[[int], None] | None = None,
     move_allowed: bool = True,
     preflight_only: bool = False,
@@ -398,8 +402,9 @@ def reconcile_q_cache_retirement(
                     )
                     to_fd, to_name = (target, slot) if archived else (parent, name)
                     expected_cache = plan["members"][position]
+                    observer_ids = set() if move and from_fd != to_fd else None
                     _check(
-                        _manifest(from_fd, from_name)
+                        _manifest(from_fd, from_name, observer_ids=observer_ids)
                         == (expected_cache["identity"], expected_cache["sha256"])
                     )
                     if final:
@@ -420,13 +425,8 @@ def reconcile_q_cache_retirement(
                                 recheck, home, rel, plan["homes"][id_]
                             )
                             _check(_stat_key(os.fstat(current_parent)) == parent_id)
-                    if move and from_fd != to_fd:
-                        path = (
-                            home / rel
-                            if local is not None
-                            else archive_root / target_name / slot
-                        )
-                        verify_references(path)
+                    if observer_ids is not None:
+                        verify_references(observer_ids)
                         with ExitStack() as recheck:
                             current_parent, _ = _source_parent(
                                 recheck, home, rel, plan["homes"][id_]
