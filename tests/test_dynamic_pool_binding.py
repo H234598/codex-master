@@ -418,7 +418,11 @@ def test_execution_binding_forward_adapter_rejects_an_admission_without_binding(
 
 
 @pytest.mark.parametrize("report_status", ("complete", "partial"))
-def test_fresh_revalidation_runs_before_execution_and_the_actual_callback(report_status) -> None:
+@pytest.mark.parametrize("clock_offset", (0, 1))
+def test_fresh_revalidation_runs_before_execution_and_the_actual_callback(
+    report_status, clock_offset
+) -> None:
+    clock_time = NOW.astimezone(timezone(timedelta(hours=clock_offset)))
     reads: list[str] = []
     callbacks: list[str] = []
 
@@ -441,7 +445,7 @@ def test_fresh_revalidation_runs_before_execution_and_the_actual_callback(report
             callbacks.append("callback") or {"status": "ok"}
         ),
         pool_authority_reader=reader,
-        now=lambda: NOW,
+        now=lambda: clock_time,
     )
     service = SelectionService(
         AdmissionStore(), runtime, now=lambda: NOW, sleeper=lambda _delay: None

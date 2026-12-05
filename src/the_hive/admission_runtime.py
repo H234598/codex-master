@@ -846,10 +846,14 @@ class ServerAdmissionRuntime:
             evidence = self._pool_authority_reader()
             if type(evidence) is UsageEvidenceV2 and evidence.status == "partial":
                 allowed = False
+                observed = self._now()
                 if (
-                    type(evidence.pool_authorities) is tuple
+                    isinstance(observed, datetime)
+                    and observed.utcoffset() is not None
+                    and type(evidence.pool_authorities) is tuple
                     and current_account_quota(
-                        evidence, account_id=binding.account_id, now=self._now()
+                        evidence, account_id=binding.account_id,
+                        now=observed.astimezone(timezone.utc),
                     ) is not None
                 ):
                     matches = tuple(
