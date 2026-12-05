@@ -43517,6 +43517,13 @@ def _main_cli_impl(argv: list[str]) -> int:
         "continue-protected-registration",
         help="Continue the canonical lifecycle after an accepted protected remount",
     )
+    boot_continuation = worktree_maintenance_sub.add_parser(
+        "continue-committed-boot",
+        help="Reattach the confirmed lifecycle after an accepted boot-only protection refresh",
+    )
+    for field in ("host-anchor", "host-payload", "local-anchor", "witness", "checkpoint"):
+        boot_continuation.add_argument("--" + field, required=True, help="Reviewed SHA-256 (hex)")
+    boot_continuation.add_argument("--filesystem-uuid", required=True)
     p_worktree_maintenance.set_defaults(worktree_maintenance_command="plan")
 
     add_hive_cli_parsers(sub, fleet_subparsers=fleet_sub)
@@ -43535,7 +43542,9 @@ def _main_cli_impl(argv: list[str]) -> int:
             if args.worktree_maintenance_command == "run":
                 result = _run_worktree_maintenance()
                 return print_json(result)
-            if args.worktree_maintenance_command == "continue-protected-registration":
+            if args.worktree_maintenance_command in {
+                "continue-protected-registration", "continue-committed-boot",
+            }:
                 from the_hive.hive.lifecycle_owner import HostLifecycleSource
                 from the_hive.hive.state import HiveStateError
 
@@ -43547,10 +43556,20 @@ def _main_cli_impl(argv: list[str]) -> int:
                     native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
                 )
                 try:
-                    receipt = source.continue_protected_registration()
+                    if args.worktree_maintenance_command == "continue-committed-boot":
+                        from the_hive.hive.lifecycle_boot import BootContinuation
+
+                        receipt = source.continue_committed_boot(BootContinuation(
+                            args.host_anchor, args.host_payload, args.local_anchor,
+                            args.witness, args.checkpoint, args.filesystem_uuid,
+                        ))
+                        # The complete path and mount binding is private Host evidence.
+                        receipt = {"witness": receipt["witness"], "request": receipt["request"]}
+                    else:
+                        receipt = source.continue_protected_registration()
                 except HiveStateError as exc:
                     raise AgentError(str(exc)) from exc
-                return print_json({"operation": "continue-protected-registration", "receipt": receipt})
+                return print_json({"operation": args.worktree_maintenance_command, "receipt": receipt})
             if args.worktree_maintenance_command == "restore":
                 restored = _restore_worktree_archive_by_id(
                     args.repository_id, args.archive_id, args.destination_name

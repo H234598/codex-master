@@ -443,9 +443,52 @@ def validate_host_lifecycle_sources(values):
     if type(values) is not dict or len(values) > 4096:
         raise HiveStateError("lifecycle_host_source_invalid")
     for key, row in values.items():
+        boot_binding = row.get("boot_binding") if type(row) is dict else None
+        if type(row) is dict and "boot_binding" in row:
+            if (
+                type(boot_binding) is not dict
+                or set(boot_binding) - {"previous_plan", "ended_runs", "registration_observation"}
+                != {"witness", "identity", "request", "previous_host"}
+                or not all(_lifecycle_freshness_digest(boot_binding[k]) for k in ("witness", "request"))
+                or type(boot_binding["identity"]) is not dict
+                or type(boot_binding["previous_host"]) is not dict
+                or set(boot_binding["previous_host"]) != {"root", "lock", "registration"}
+                or row.get("committed") is None
+            ):
+                raise HiveStateError("lifecycle_host_source_invalid")
+            if "previous_plan" in boot_binding:
+                plan = boot_binding["previous_plan"]
+                if (
+                    type(plan) is not dict or set(plan) != {"request", "digest"}
+                    or not all(_lifecycle_freshness_digest(value) for value in plan.values())
+                ):
+                    raise HiveStateError("lifecycle_host_source_invalid")
+            if "registration_observation" in boot_binding:
+                observation = boot_binding["registration_observation"]
+                if (
+                    type(observation) is not dict
+                    or set(observation) != {"record", "config", "catalog", "native", "committed"}
+                    or not all(_lifecycle_freshness_digest(value) for value in observation.values())
+                ):
+                    raise HiveStateError("lifecycle_host_source_invalid")
+            fields = set(row) - {"boot_binding"}
+            ended = boot_binding.get("ended_runs", {})
+            if (
+                type(ended) is not dict or set(ended) - {"producer_runs", "quality_runs"}
+                or any(type(runs) is not dict or any(
+                        type(item) is not dict or set(item) - {"checkout_verified"} != {"project", "digest"}
+                    or type(item["project"]) is not str
+                    or not _lifecycle_freshness_digest(item["digest"])
+                        or ("checkout_verified" in item and item["checkout_verified"] is not True)
+                    for item in runs.values()
+                ) for runs in ended.values())
+            ):
+                raise HiveStateError("lifecycle_host_source_invalid")
+        else:
+            fields = set(row) if type(row) is dict else set()
         if (
             not _lifecycle_freshness_digest(key) or type(row) is not dict
-            or set(row) not in (
+            or fields not in (
                 {"root", "registration", "fence", "committed", "pending"},
                 {"root", "registration", "fence", "committed", "pending", "native_certificate"},
                 {"root", "registration", "fence", "committed", "pending", "producer_origin"},
@@ -687,11 +730,43 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         self._continuation_registration_pending = False
         self._continuation_added_projects = ()
         self._continuation_attested = None
+        self._continuation_boot_binding = None
 
     @contextmanager
     def hold(self):
         with self._hold() as held:
             yield held
+
+    def continue_committed_boot(self, request):
+        """Recover exactly the reviewed committed source through its canonical owners."""
+        from the_hive import server
+        from the_hive.hive.lifecycle_boot import BootContinuation
+        from the_hive.hive.lifecycle_boot_observations import _BootObservations
+
+        root = server.repo_root()
+        if (
+            type(request) is not BootContinuation
+            or self.config_path != root / "codex-hive.json"
+            or self.classes_path != root / "codex-agent-classes.json"
+            or self.state_root != server.STATE_ROOT / "hive"
+            or self.native_registry_path != server.NATIVE_AGENT_REGISTRY_FILE
+        ):
+            raise HiveStateError("lifecycle_boot_owner_changed")
+        with HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+            checkpoint.require_accepted()
+            if _BootObservations.required(checkpoint, request):
+                with self._hold(
+                    continuation_checkpoint=checkpoint, boot_request=request, reobserve_boot=True,
+                ) as receipt:
+                    return receipt
+            with server.build_current_hive_runtime(
+                repository_roots=None, materialize_principals=False, read_only=True,
+            ) as runtime:
+                with self._hold(
+                    continuation_checkpoint=checkpoint, continuation_runtime=runtime,
+                    boot_request=request,
+                ) as receipt:
+                    return receipt
 
     def continue_protected_registration(self):
         """Complete an accepted protection change or project admission through the Host owner.
@@ -776,7 +851,9 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
 
     @contextmanager
     def _hold(self, *, refresh_checkpoint=None, refresh_runtime=None,
-              continuation_checkpoint=None, continuation_runtime=None):
+              continuation_checkpoint=None, continuation_runtime=None, boot_request=None,
+              reobserve_boot=False):
+        from the_hive.hive.runtime import _SourceInput, _open_data_directory
         from the_hive.hive.config import (
             load_agent_class_catalog_snapshot_bytes, load_hive_config_bytes,
             load_maintenance_declarations,
@@ -849,8 +926,19 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             registration_digest = registration_digest.removeprefix("sha256:")
             if not _lifecycle_freshness_digest(registration_digest):
                 raise HiveStateError("lifecycle_registration_unqualified")
-            self.metadata = _PinnedMetadata(self.config.vault_metadata).open()
-            stack.callback(self.metadata.close)
+            boot_observations = None
+            if reobserve_boot:
+                from the_hive.hive.lifecycle_boot_observations import _BootObservations
+
+                boot_observations = _BootObservations.open(
+                    stack, checkpoint, boot_request, self.config, self.host, self.local_state,
+                )
+                self.metadata = boot_observations
+                principal_state = HiveStateStore(self.state_root, read_only=True, create=False)
+                boot_observations.bind_principals(principal_state, classes.classes, digest(classes_raw))
+            else:
+                self.metadata = _PinnedMetadata(self.config.vault_metadata).open()
+                stack.callback(self.metadata.close)
             self.projects = tuple(sorted(row["repo_id"] for row in self.config.repositories))
             if not self.projects or len(set(self.projects)) != len(self.projects):
                 raise HiveStateError("lifecycle_project_coverage_invalid")
@@ -858,7 +946,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             if checkpoint is not None:
                 from the_hive.hive_policy import _host_instructions_binding
 
-                if (
+                if boot_observations is None and (
                     prepared_runtime is None
                     or prepared_runtime.config.digest != self.config.digest
                     or prepared_runtime.state.physical_identity != self.local_state.physical_identity
@@ -872,7 +960,10 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                     digest(content) != self.config.host_instructions_digest
                 ):
                     raise HiveStateError("lifecycle_registration_refresh_policy_changed")
-                refresh_projects = stack.enter_context(prepared_runtime.hold_lifecycle_project_accesses())
+                refresh_projects = (
+                    stack.enter_context(prepared_runtime.hold_lifecycle_project_accesses())
+                    if boot_observations is None else boot_observations.projects
+                )
                 if tuple(sorted(refresh_projects)) != self.projects:
                     raise HiveStateError("lifecycle_project_coverage_missing")
             # Native -> Pin is the existing writer's lock order. Neither lock
@@ -887,7 +978,19 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 self.pin_root = self.native_certificate["pin_root"]
                 # Capture and register current observations atomically with
                 # respect to the actual Native -> Pin -> Host writer sequence.
-                with self.host.locked():
+                with self.host.locked(create=boot_request is None):
+                    if boot_request is not None:
+                        from the_hive.hive.lifecycle_boot import continue_locked
+
+                        receipt = continue_locked(
+                            self, checkpoint, prepared_runtime, refresh_projects, boot_request,
+                            boot_observations=boot_observations,
+                        )
+                    else:
+                        receipt = None
+                    if receipt is not None:
+                        yield receipt
+                        return
                     ledger = _ram_host_document(self.host.read_host_authority_locked(_HOST_RAM_PATH), self.host)
                     rows = ledger.setdefault("lifecycle_sources", {})
                     previous = rows.get(self.key)
@@ -900,8 +1003,13 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                         self._refresh_uncommitted_registration(refresh_checkpoint, ledger, previous, refresh_projects)
                     if continuation_checkpoint is not None:
                         prior_digest, added_projects = self._check_committed_continuation(
-                            continuation_checkpoint, previous, refresh_projects
+                            continuation_checkpoint, previous, refresh_projects,
+                            catalog_digest=digest(classes_raw),
                         )
+                        if self._continuation_boot_binding is not None:
+                            from the_hive.hive.runtime import _expected_principals
+
+                            self._continuation_boot_principals = _expected_principals(self.config, classes.classes)
                         self._continuation_previous_registration = prior_digest
                         self._continuation_added_projects = added_projects
                         self._continuation_checkpoint = continuation_checkpoint
@@ -946,6 +1054,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 self._continuation_checkpoint = None
                 self._continuation_added_projects = ()
                 self._continuation_attested = None
+                self._continuation_boot_binding = None
 
     def _refresh_uncommitted_registration(self, checkpoint, ledger, row, projects):
         from the_hive.hive.config import _protection_config
@@ -1004,18 +1113,26 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
                 _revalidate_project_accesses(projects)
                 checkpoint.revalidate()
 
-    def _check_committed_continuation(self, checkpoint, row, projects):
+    def _check_committed_continuation(self, checkpoint, row, projects, *, catalog_digest=None):
         from the_hive.hive.config import _protection_config
 
         prior = checkpoint.immediate_predecessor()
         accepted = checkpoint.record
         previous = _protection_config(base64.b64decode(prior["config_bytes_base64"], validate=True))
         added = _protected_project_additions(previous, self.config)
+        boot = (row or {}).get("boot_binding", {})
+        observation = boot.get("registration_observation")
+        committed = (row or {}).get("committed")
+        boot_predecessor = observation is not None and (
+            accepted.get("previous_record_digest") == "sha256:" + observation["record"]
+            or committed is not None and committed["witness_digest"] == boot["witness"]
+        )
         if (
             accepted["config_generation"] != self.config.digest
             or accepted["revision"] != prior["revision"] + 1
             or not (
-                added
+                boot_predecessor
+                or added
                 or _only_protected_root_observations_changed(previous, self.config)
                 or _only_host_instruction_digest_changed(previous, self.config)
             )
@@ -1030,10 +1147,64 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             or (row["registration"] == previous.digest and row["pending"] is not None)
         ):
             raise HiveStateError("lifecycle_registration_continuation_source_changed")
+        if boot_predecessor:
+            self._qualify_boot_registration(checkpoint, prior, previous, row, boot, catalog_digest)
+            added = ()
         self._revalidate_acquired_inputs()
         _revalidate_project_accesses(projects)
         checkpoint.revalidate()
+        if boot_predecessor:
+            self._continuation_boot_binding = boot
         return previous.digest, added
+
+    def _qualify_boot_registration(self, checkpoint, prior, previous, row, boot, catalog_digest):
+        """Compare R9 to the Boot-C payload under the exact accepted R8 predecessor."""
+        from the_hive.hive.state import _VaultLease
+
+        observation = boot["registration_observation"]
+        payload = self.config.canonical_payload()
+        old_owner = previous.vault_metadata.to_payload()["protection_owner"]
+        metadata = payload["vault_metadata"]
+        new_owner = metadata["protection_owner"]
+        # The revision is the sole registration change this Host proof allows.
+        metadata["protection_owner"] = old_owner
+        committed, pending = row["committed"], row["pending"]
+        same_entry = (
+            committed["witness_digest"] == boot["witness"]
+            and digest(committed) == observation["committed"]
+        )
+        if (
+            type(checkpoint) is not _VaultLease or checkpoint.lifecycle_source is not None
+            or checkpoint.immediate_predecessor_binding() != (prior, "sha256:" + observation["record"])
+            or new_owner != dict(old_owner, revision=old_owner["revision"] + 1)
+            or digest(payload) != observation["config"]
+            or catalog_digest != observation["catalog"]
+            or digest(self.native_certificate) != observation["native"]
+            or (row["registration"] == previous.digest and not same_entry)
+            or (row["registration"] == self.config.digest and pending is None and same_entry)
+            or (pending is not None and (
+                not same_entry or pending["transition"]["expected_witness_digest"] != boot["witness"]
+            ))
+        ):
+            raise HiveStateError("lifecycle_registration_boot_predecessor_changed")
+
+    def _verify_boot_registration_session(self, session, previous_witness):
+        boot = self._continuation_boot_binding
+        if boot is None:
+            return
+        from the_hive.hive.principals import PrincipalRegistry
+        from the_hive.hive.runtime import _verify_principal_parity
+
+        self.local_state._held_root_descriptor()
+        with self._ledger() as (_ledger, row):
+            if (
+                row.get("boot_binding") != boot or previous_witness != boot["witness"]
+                or digest(self.native_certificate) != boot["registration_observation"]["native"]
+                or session.previous_identity != boot["identity"]
+                or not _same_projects_except_generation(boot["identity"], session.identity)
+            ):
+                raise HiveStateError("lifecycle_registration_boot_binding_changed")
+        _verify_principal_parity(PrincipalRegistry(self.local_state), self._continuation_boot_principals)
 
     def _capture_native(self, pins, stack):
         return _capture_native_inputs(self.native_registry_path, pins, stack)
@@ -1261,6 +1432,8 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         }
         if self._continuation_added_projects:
             proof["added_projects"] = self._continuation_added_projects
+        if self._continuation_boot_binding is not None:
+            proof["boot_observation"] = digest(self._continuation_boot_binding)
         return proof
 
     def record_producer_event(self, run, kind, *, previous_state):
@@ -1364,6 +1537,16 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             return None if value is None else LifecycleFreshnessPending(
                 LifecycleFreshnessTransition(**value["transition"]), value["fencing_token"], value["issuer_revision"]
             )
+
+    def witnessed_boot_identity(self, witness_digest):
+        proof = self.boot_binding()
+        if proof is not None and proof["witness"] == witness_digest:
+            return proof["identity"]
+        return None
+
+    def boot_binding(self):
+        with self._ledger() as (_data, row):
+            return row.get("boot_binding")
 
     def prepare(self, expected, transition):
         with self._ledger() as (data, row):
@@ -1899,6 +2082,9 @@ class _Session:
         host,
         witness_root,
         witness_lock,
+        *,
+        boot_lineage=None,
+        boot_observations=None,
     ):
         self.coordinator = coordinator
         self.store = store
@@ -1914,16 +2100,20 @@ class _Session:
         self.previous_identity = None
         self.protected_legacy = None
         self._locations = {}
-        self.projects = self.project_rows(coordinator.runtime, accesses)
+        self.projects = (
+            self.project_rows(coordinator.runtime, accesses)
+            if boot_observations is None else boot_observations.project_rows()
+        )
         state = store._state
+        enrollment, lineage = boot_lineage or (origin.enrollment_id, origin.freshness_lineage)
         self.identity = json.loads(
             encode(
                 {
                     "root": _node(state._held_root_descriptor()),
                     "lock": state._authority_lock_identity(),
                     "projects": self.projects,
-                    "enrollment": origin.enrollment_id,
-                    "lineage": origin.freshness_lineage,
+                    "enrollment": enrollment,
+                    "lineage": lineage,
                     "witness_root": _node(witness_root),
                     "witness_lock": _node(witness_lock),
                 }
@@ -1931,7 +2121,7 @@ class _Session:
         )
         with state._lifecycle_anchor_parent() as (parent, _key):
             self.identity["anchor_parent"] = json.loads(encode(_node(parent)))
-        for value in (origin.enrollment_id, origin.freshness_lineage):
+        for value in (enrollment, lineage):
             if not _lifecycle_freshness_digest(value):
                 raise HiveStateError("lifecycle_origin_invalid")
         self.binding_digest = digest(self.identity)
@@ -2003,10 +2193,114 @@ class _Session:
     def local(self):
         return self.store._owner_observe_local()
 
-    def check_project_membership(self, document):
-        projects = {row["repo_id"]: row for row in self.projects}
+    def _check_historical_main(self, project, binding):
+        location = self.accesses[project].location("repo")
+        location.revalidate()
+        if binding["canonical_source_path"] != str(location.canonical_path):
+            raise HiveStateError("lifecycle_historical_source_path_changed")
+
+    @staticmethod
+    def _historical_checkout_binding(field, run):
+        if field == "producer_runs":
+            return run["binding"] if run.get("use_lease") is not None else None
+        # A quality run on main must describe the same checkout twice.
+        return run["source"] if run["source"] != run["main"] else None
+
+    def _check_historical_checkout(self, field, run, repo, worktrees):
+        from the_hive.worktree_lifecycle import _binding_from_payload, _binding_key
+
+        binding = self._historical_checkout_binding(field, run)
+        if binding is None:
+            return
+        # The access owns this container. Do not look up or open the ended
+        # checkout itself. The committed payload must retain its exact binding.
+        root = self.accesses[repo].project_container / ".hive" / "worktrees"
+        path = Path(binding["canonical_source_path"])
+        if path == root or not path.is_relative_to(root):
+            raise HiveStateError("lifecycle_historical_source_path_changed")
+        tree = worktrees.get(_binding_key(_binding_from_payload(binding)))
+        if tree is None or tree["binding"] != binding:
+            raise HiveStateError("lifecycle_historical_checkout_unwitnessed")
+        if field == "producer_runs":
+            lease_id = run["use_lease"]["lease_id"]
+            if not any(
+                item.get("lease_id") == lease_id and item.get("event") == "process_exit_observed"
+                for item in tree["use_history"]
+            ):
+                raise HiveStateError("lifecycle_historical_lease_unwitnessed")
+
+    def check_project_membership(self, document, *, previous_projects=(), boot_binding=None):
+        """Carry only exact ended rows from an authenticated project binding."""
+        previous = {row["repo_id"]: row for row in previous_projects}
+        current = {row["repo_id"]: row for row in self.projects}
+        anchored = {
+            row["repo_id"]: row
+            for row in (boot_binding or {}).get("identity", {}).get("projects", ())
+        }
+        archived = (boot_binding or {}).get("ended_runs", {})
+        remaining = dict(document)
+        ended = {}
+        for field in ("producer_runs", "quality_runs"):
+            remaining[field] = {}
+            ended[field] = {}
+            for key, row in document.get(field, {}).items():
+                if row["phase"] != "ended":
+                    remaining[field][key] = row
+                    continue
+                run = row["run"]
+                checkout = self._historical_checkout_binding(field, run)
+                proof = archived.get(field, {}).get(key)
+                if (
+                    proof is not None and proof["digest"] == digest(row)
+                    and (checkout is None or proof.get("checkout_verified") is True)
+                ):
+                    repo = proof["project"]
+                    observed = (previous or current).get(repo)
+                    target = anchored.get(repo)
+                    if (
+                        repo in self.accesses and repo in current and observed is not None
+                        and target is not None and dict(observed, generation=target["generation"]) == target
+                    ):
+                        ended[field][key] = proof
+                        continue
+                if not previous:
+                    remaining[field][key] = row
+                    continue
+                if field == "producer_runs":
+                    repo = run["project_id"]
+                    project = previous.get(repo)
+                else:
+                    matches = [
+                        item for item in previous.values()
+                        if run["common_key"] == self._project_common_key(item)
+                    ]
+                    project = matches[0] if len(matches) == 1 else None
+                    repo = project["repo_id"] if project is not None else None
+                if project is None or repo not in current or repo not in self.accesses:
+                    raise HiveStateError("lifecycle_historical_project_changed")
+                self._check_project_membership(
+                    {"worktrees": {}, field: {key: row}}, [project], historical=True,
+                )
+                self._check_historical_checkout(field, run, repo, document["worktrees"])
+                ended[field][key] = {"project": repo, "digest": digest(row)}
+                if checkout is not None:
+                    ended[field][key]["checkout_verified"] = True
+        self._check_project_membership(
+            remaining, self.projects, projection_producers=document.get("producer_runs", {}),
+        )
+        return ended
+
+    @staticmethod
+    def _project_common_key(project):
+        common = project["common"]
+        return f'{common["path"]}\0{common["device"]}:{common["inode"]}'
+
+    def _check_project_membership(
+        self, document, project_rows, *, historical=False, projection_producers=None,
+    ):
+        projects = {row["repo_id"]: row for row in project_rows}
         common_by_project = {
-            row["repo_id"]: row["common"]["path"] for row in self.projects
+            row["repo_id"]: row["common"]["path"] for row in project_rows
         }
         common_paths = set(common_by_project.values())
         for tree in document["worktrees"].values():
@@ -2025,7 +2319,7 @@ class _Session:
             ):
                 raise HiveStateError("lifecycle_uncovered_project")
             if projection is not None:
-                stored = document.get("producer_runs", {}).get(projection["producer_id"])
+                stored = (projection_producers or {}).get(projection["producer_id"])
                 if stored is None or stored["run"] != projection:
                     raise HiveStateError("lifecycle_producer_projection_mismatch")
         for row in document.get("producer_runs", {}).values():
@@ -2051,6 +2345,8 @@ class _Session:
                 )
             ):
                 raise HiveStateError("lifecycle_producer_project_binding_invalid")
+            if historical and joined is None:
+                self._check_historical_main(run["project_id"], run["binding"])
             if joined is not None and row["phase"] != "ended":
                 cache_key = (id(self.coordinator.runtime), run["project_id"], "worktrees")
                 collection = self._locations.get(cache_key)
@@ -2072,7 +2368,7 @@ class _Session:
         for row in document.get("quality_runs", {}).values():
             run = row["run"]
             matched = []
-            for project in self.projects:
+            for project in project_rows:
                 common = project["common"]
                 key = f'{common["path"]}\0{common["device"]}:{common["inode"]}'
                 if key == run["common_key"]:
@@ -2080,14 +2376,16 @@ class _Session:
             if not matched:
                 raise HiveStateError("lifecycle_uncovered_quality_project")
             main = run["main"]
-            if not any(
+            qualified = [project for project in matched if (
                 main["git_common_directory"] == project["common"]["path"]
                 and (main["device"], main["inode"])
                 == (project["source"]["node"]["device"], project["source"]["node"]["inode"])
                 and (row["phase"] == "ended" or run["generation"] == project["generation"])
-                for project in matched
-            ):
+            )]
+            if not qualified or (historical and len(qualified) != 1):
                 raise HiveStateError("lifecycle_quality_project_binding_invalid")
+            if historical:
+                self._check_historical_main(qualified[0]["repo_id"], main)
             if run["source"]["git_common_directory"] != main["git_common_directory"]:
                 raise HiveStateError("lifecycle_quality_project_binding_invalid")
         for row in document.get("native_associations", {}).values():
@@ -2178,15 +2476,18 @@ class _Session:
                 or digest(raw) != meta.get("payload")
                 or meta.get("identity") != self.identity):
             raise HiveStateError("lifecycle_protected_continuation_invalid")
-        old_head = records[index - 1][0]
+        old_head, old_witness = records[index - 1]
         old_identity = self._transaction_metadata(old_head)["identity"]
-        if (digest(old_identity) != old_head.project_binding_digest
-                or old_head.payload_digest != digest(raw)
+        if digest(old_identity) != old_head.project_binding_digest:
+            raise HiveStateError("lifecycle_protected_continuation_binding_changed")
+        old_identity = self.origin.witnessed_boot_identity(old_witness) or old_identity
+        if (old_head.payload_digest != digest(raw)
                 or not _same_projects_except_generation(
                     old_identity, self.identity, self.origin._continuation_added_projects
                 )):
             raise HiveStateError("lifecycle_protected_continuation_binding_changed")
         self.previous_identity = old_identity
+        self.origin._verify_boot_registration_session(self, old_witness)
         document = self.store._owner_validate_bytes(raw)
         self._verify_protected_legacy(records[:index], document)
         if self.protected_legacy is None or meta.get("protection") != self.protected_legacy:
@@ -2207,10 +2508,7 @@ class _Session:
         baseline = [] if self.protected_legacy is None else self.protected_legacy["native_references"]
         return [row for row in document["native_references"] if row not in baseline]
 
-    def verify_stable(self, *, allow_previous=False):
-        committed, pending = self.fresh_state()
-        records = self.records()
-        payload, anchor = self.local()
+    def _verify_committed_bytes(self, records, payload, anchor, committed, pending, enrollment, lineage):
         if pending is not None or not records or committed is None:
             raise HiveStateError("lifecycle_recovery_or_enrollment_required")
         head, head_digest = records[-1]
@@ -2222,7 +2520,7 @@ class _Session:
             or anchor["committed"] != digest(payload)
             or head.payload_digest != digest(payload)
             or (head.enrollment_id, head.freshness_lineage)
-            != (self.origin.enrollment_id, self.origin.freshness_lineage)
+            != (enrollment, lineage)
             or (
                 committed.witness_digest,
                 committed.witness_sequence,
@@ -2241,32 +2539,8 @@ class _Session:
             )
         ):
             raise HiveStateError("lifecycle_global_head_mismatch")
-        if head.project_binding_digest != self.binding_digest:
-            if not allow_previous:
-                raise HiveStateError("lifecycle_project_rebind_required")
-            if self.previous_projects is not None:
-                old = {**self.identity, "projects": self.previous_projects}
-            else:
-                raw = self.coordinator.witness._lifecycle_witness_read_evidence(
-                    kind="transaction",
-                    transaction_id=head.transaction_id,
-                    expected_digest=head.transition_digest,
-                )
-                old = json.loads(raw)["identity"]
-            if digest(old) != head.project_binding_digest:
-                raise HiveStateError("lifecycle_project_rebind_required")
-            # Project rebind is not permission to replace the local owner root,
-            # lock, witness or parent identity after a restore.
-            if {k: v for k, v in old.items() if k != "projects"} != {
-                k: v for k, v in self.identity.items() if k != "projects"
-            }:
-                raise HiveStateError("lifecycle_local_rebind_unqualified")
-            self.previous_identity = old
-        elif allow_previous:
-            self.previous_identity = self.identity
         document = self.store._owner_validate_bytes(payload)
         self._verify_protected_legacy(records, document)
-        self.check_project_membership(document)
         fences = digest(
             {k: (v["revision"], v["fence"]) for k, v in document["worktrees"].items()}
         )
@@ -2277,6 +2551,52 @@ class _Session:
             or not _lifecycle_freshness_digest(head.transition_digest)
         ):
             raise HiveStateError("lifecycle_head_fields_mismatch")
+        return document
+
+    def verify_stable(self, *, allow_previous=False):
+        committed, pending = self.fresh_state()
+        records = self.records()
+        payload, anchor = self.local()
+        document = self._verify_committed_bytes(
+            records, payload, anchor, committed, pending,
+            self.origin.enrollment_id, self.origin.freshness_lineage,
+        )
+        head, head_digest = records[-1]
+        boot_identity = (
+            self.origin.witnessed_boot_identity(head_digest)
+            if type(self.origin) is HostLifecycleSource else None
+        )
+        expected_binding = head.project_binding_digest if boot_identity is None else digest(boot_identity)
+        if expected_binding != self.binding_digest:
+            if not allow_previous:
+                raise HiveStateError("lifecycle_project_rebind_required")
+            if self.previous_projects is not None:
+                old = {**self.identity, "projects": self.previous_projects}
+            elif boot_identity is not None:
+                old = boot_identity
+            else:
+                raw = self.coordinator.witness._lifecycle_witness_read_evidence(
+                    kind="transaction",
+                    transaction_id=head.transaction_id,
+                    expected_digest=head.transition_digest,
+                )
+                old = json.loads(raw)["identity"]
+            if digest(old) != expected_binding:
+                raise HiveStateError("lifecycle_project_rebind_required")
+            # Project rebind is not permission to replace the local owner root,
+            # lock, witness or parent identity after a restore.
+            if {k: v for k, v in old.items() if k != "projects"} != {
+                k: v for k, v in self.identity.items() if k != "projects"
+            }:
+                raise HiveStateError("lifecycle_local_rebind_unqualified")
+            self.previous_identity = old
+        elif allow_previous:
+            self.previous_identity = self.identity
+        if allow_previous and type(self.origin) is HostLifecycleSource:
+            self.origin._verify_boot_registration_session(self, head_digest)
+        self.check_project_membership(document, boot_binding=(
+            self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None
+        ))
         return payload, head, head_digest, committed
 
     def _ensure_evidence(self, kind, transaction, raw):
@@ -2288,9 +2608,17 @@ class _Session:
         except HiveStateError as exc:
             if str(exc) != "lifecycle_witness_evidence_exists":
                 raise
+            if kind != "boot-plan":
+                witness._lifecycle_witness_read_evidence(
+                    kind=kind, transaction_id=transaction, expected_digest=digest(raw)
+                )
+        if kind == "boot-plan":
+            # Both newly published and existing plans need the same bound read
+            # before the Host anchor can select them.
             witness._lifecycle_witness_read_evidence(
-                kind=kind, transaction_id=transaction, expected_digest=digest(raw)
+                kind=kind, transaction_id=transaction, expected_digest=digest(raw), sync=True,
             )
+            return
         # Re-synchronizing exact verified bytes is safe after an uncertain fsync;
         # it never repeats a payload mutation or a product effect.
         name = f".lifecycle-witness-{kind}-{transaction}"
@@ -2313,7 +2641,9 @@ class _Session:
         self.revalidate()
         raw = original if kind == "ADOPT_PROTECTED_LEGACY" else encode(document)
         self.store._owner_validate_bytes(raw)
-        self.check_project_membership(document)
+        self.check_project_membership(document, boot_binding=(
+            self.origin.boot_binding() if type(self.origin) is HostLifecycleSource else None
+        ))
         committed, pending = self.fresh_state()
         if pending is not None:
             raise HiveStateError("lifecycle_recovery_required")
@@ -2503,13 +2833,22 @@ class _Session:
             kind="transaction", transaction_id=transaction, expected_digest=expected
         )
         meta = json.loads(raw)
-        if raw != encode(meta) or meta["identity"] != json.loads(encode(self.identity)):
+        boot_identity = (
+            self.origin.witnessed_boot_identity(records[-1][1])
+            if pending is None and type(self.origin) is HostLifecycleSource else None
+        )
+        if raw != encode(meta) or (boot_identity or meta["identity"]) != self.identity:
             raise HiveStateError("lifecycle_transaction_binding_changed")
         if pending is None:
             self.verify_stable()
             if committed.witness_digest != records[-1][1]:
                 raise HiveStateError("lifecycle_freshness_mismatch")
             return self._receipt(meta, committed, records[-1][1], existing_only=True)
+        if type(self.origin) is HostLifecycleSource and self.origin._continuation_boot_binding is not None:
+            staged = self.coordinator.witness._lifecycle_witness_read_evidence(
+                kind="staging", transaction_id=transaction, expected_digest=meta["payload"],
+            )
+            self._verify_continuation(meta, staged)
         rebound = self.fresh.resume_pending(pending, digest(meta))
         if (
             type(rebound) is not LifecycleFreshnessPending
