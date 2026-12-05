@@ -267,8 +267,15 @@ def test_wheel_contract_contains_installer_units_and_static_account_layout() -> 
             "systemd/user/the-hive-worktree-maintenance.service",
             "systemd/user/the-hive-worktree-maintenance.timer",
         ],
+        "lib/the-hive/systemd/system": [
+            "systemd/system/the-hive-worktree-reference-observer.socket",
+            "systemd/system/the-hive-worktree-reference-observer@.service",
+        ],
         "share/doc/the-hive": ["docs/operations/worktree-maintenance.md"],
-        "libexec/the-hive": ["scripts/install-host-agent"],
+        "libexec/the-hive": [
+            "scripts/install-host-agent",
+            "src/the_hive/maintenance_reference_scan.py",
+        ],
     }
 
 

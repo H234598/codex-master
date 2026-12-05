@@ -11,6 +11,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import wraps
 import fcntl
 import hashlib
 import json
@@ -19,12 +20,32 @@ from pathlib import Path
 import re
 import stat
 import tempfile
+import threading
 import ctypes
 import time
 
 
 class HookSessionPinStoreError(ValueError):
     """The canonical hook-session pin store is missing or untrusted."""
+
+
+def _close_pin_fds(*descriptors: int, primary: BaseException | None = None) -> None:
+    """Consume each owned descriptor once, including after a close error."""
+    first = None
+    for descriptor in dict.fromkeys(descriptors):
+        if descriptor < 0:
+            continue
+        try:
+            os.close(descriptor)
+        except BaseException as exc:
+            if primary is not None:
+                primary.add_note("pin_descriptor_close_failed: " + str(exc))
+            elif first is None:
+                first = exc
+            else:
+                first.add_note("pin_descriptor_close_failed: " + str(exc))
+    if first is not None:
+        raise first
 
 
 _STORE_SCHEMA = "HookSessionPinStoreV1"
@@ -144,6 +165,7 @@ def _open_private_directory(path: Path, *, create: bool) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     descriptor = -1
     handed_off = False
+    primary = None
     try:
         descriptor = os.open(path.anchor, flags)
         for part in path.parts[1:]:
@@ -154,12 +176,17 @@ def _open_private_directory(path: Path, *, create: bool) -> int:
                     raise
                 os.mkdir(part, _STATE_MODE, dir_fd=descriptor)
                 child = os.open(part, flags, dir_fd=descriptor)
-            before = os.fstat(child)
-            if not stat.S_ISDIR(before.st_mode):
-                os.close(child)
-                raise _invalid()
-            os.close(descriptor)
-            descriptor = child
+            parent, descriptor = descriptor, child
+            parent_error = None
+            try:
+                before = os.fstat(descriptor)
+                if not stat.S_ISDIR(before.st_mode):
+                    raise _invalid()
+            except BaseException as error:
+                parent_error = error
+                raise
+            finally:
+                _close_pin_fds(parent, primary=parent_error)
         item = os.fstat(descriptor)
         if (
             not stat.S_ISDIR(item.st_mode)
@@ -169,13 +196,19 @@ def _open_private_directory(path: Path, *, create: bool) -> int:
             raise _invalid()
         handed_off = True
         return descriptor
-    except HookSessionPinStoreError:
+    except HookSessionPinStoreError as error:
+        primary = error
         raise
     except OSError as exc:
-        raise _invalid() from exc
+        primary = _invalid()
+        raise primary from exc
+    except BaseException as error:
+        primary = error
+        raise
     finally:
         if descriptor >= 0 and not handed_off:
-            os.close(descriptor)
+            owned, descriptor = descriptor, -1
+            _close_pin_fds(owned, primary=primary)
 
 
 def _read_regular(directory: int, name: str) -> bytes:
@@ -355,6 +388,114 @@ class ReclamationEvidenceV1:
         )
 
 
+def _pin_owner_matches(pid, ident, thread):
+    return (
+        pid == os.getpid()
+        and ident == threading.get_ident()
+        and thread is threading.current_thread()
+    )
+
+
+class _PinOwnerContext:
+    """Reject a replacement thread before it can consume the owner generator."""
+
+    def __init__(self, context):
+        self._context = context
+        self._owner = None
+        self._closed = False
+
+    def __enter__(self):
+        if self._owner is not None:
+            raise _invalid()
+        self._owner = (os.getpid(), threading.get_ident(), threading.current_thread())
+        try:
+            return self._context.__enter__()
+        except BaseException:
+            self._closed = True
+            raise
+
+    def __exit__(self, exc_type, exc, traceback):
+        if self._owner is None or self._closed:
+            raise _invalid()
+        inherited = self._owner[0] != os.getpid()
+        if not inherited and not _pin_owner_matches(*self._owner):
+            raise _invalid()
+        # A forked child may consume only its inherited copies, never unlock.
+        self._closed = True
+        result = self._context.__exit__(exc_type, exc, traceback)
+        if inherited and exc_type is None:
+            raise _invalid()
+        return result
+
+
+def _pin_owner_context(function):
+    factory = contextmanager(function)
+
+    @wraps(function)
+    def create(*args, **kwargs):
+        return _PinOwnerContext(factory(*args, **kwargs))
+
+    return create
+
+
+class HookSessionPinReadGuardV1:
+    """Borrowed original Pin FDs; this is no end or retirement evidence."""
+
+    def __init__(self, store: HookSessionPinStoreV1, directory: int, lock: int):
+        self._store, self._directory, self._lock = store, directory, lock
+        self._pid, self._thread = os.getpid(), threading.get_ident()
+        self._owner_thread = threading.current_thread()
+        self._directory_identity = self._identity(os.fstat(directory))
+        self._lock_identity = self._identity(os.fstat(lock))
+        self._active = True
+
+    @staticmethod
+    def _identity(info: os.stat_result) -> tuple[int, int]:
+        return info.st_dev, info.st_ino
+
+    def revalidate(self) -> None:
+        if not self._active or not _pin_owner_matches(
+            self._pid, self._thread, self._owner_thread
+        ):
+            raise _invalid()
+        named = _open_private_directory(self._store.state_root, create=False)
+        primary = None
+        try:
+            directory = os.fstat(self._directory)
+            lock = os.fstat(self._lock)
+            linked = os.stat(_LOCK_NAME, dir_fd=named, follow_symlinks=False)
+            if (
+                self._identity(directory) != self._directory_identity
+                or self._identity(os.fstat(named)) != self._directory_identity
+                or self._identity(lock) != self._lock_identity
+                or self._identity(linked) != self._lock_identity
+                or directory.st_uid != os.geteuid()
+                or stat.S_IMODE(directory.st_mode) != _STATE_MODE
+                or not stat.S_ISREG(lock.st_mode)
+                or lock.st_uid != os.geteuid()
+                or lock.st_nlink != 1
+                or stat.S_IMODE(lock.st_mode) != _FILE_MODE
+            ):
+                raise _invalid()
+        except OSError as exc:
+            primary = _invalid()
+            raise primary from exc
+        except BaseException as error:
+            primary = error
+            raise
+        finally:
+            _close_pin_fds(named, primary=primary)
+
+    def session_ids(self) -> frozenset[str]:
+        self.revalidate()
+        result = frozenset(self._store._read_all_locked(self._directory))
+        self.revalidate()
+        return result
+
+    def __getstate__(self):
+        raise TypeError("a held Pin read cannot be serialized")
+
+
 @dataclass(frozen=True, slots=True)
 class HookSessionPinStoreV1:
     """The one lock-and-schema authority for canonical hook session pins."""
@@ -378,10 +519,56 @@ class HookSessionPinStoreV1:
         os.close(descriptor)
         return cls(state_root)
 
-    @contextmanager
+    @_pin_owner_context
     def _locked_directory(self, *, create_lock: bool):
+        try:
+            with self._locked_handles(create_lock=create_lock) as (directory, lock):
+                if not create_lock:
+                    yield directory
+                else:
+                    # The existing writer keeps its original Pin lock while
+                    # publishing current observations to an enrolled Host owner.
+                    from the_hive.hive.lifecycle_owner import hold_pin_owner_update
+
+                    guard = HookSessionPinReadGuardV1(self, directory, lock)
+                    try:
+                        with hold_pin_owner_update(guard):
+                            yield directory
+                    finally:
+                        guard._active = False
+        except OSError as exc:
+            raise _invalid() from exc
+
+    @_pin_owner_context
+    def hold_bindings(self):
+        """Hold the existing Pin lock through the caller's bounded operation."""
+        with self._locked_handles(create_lock=False) as (directory, lock):
+            guard = HookSessionPinReadGuardV1(self, directory, lock)
+            primary = None
+            try:
+                guard.revalidate()
+                yield guard
+                guard.revalidate()
+            except BaseException as error:
+                primary = error
+                raise
+            finally:
+                if guard._pid != os.getpid() or _pin_owner_matches(
+                    guard._pid, guard._thread, guard._owner_thread
+                ):
+                    guard._active = False
+                elif primary is None:
+                    raise _invalid()
+                else:
+                    primary.add_note("pin_guard_owner_mismatch_retained")
+
+    @_pin_owner_context
+    def _locked_handles(self, *, create_lock: bool):
+        owner = (os.getpid(), threading.get_ident(), threading.current_thread())
         directory = _open_private_directory(self.state_root, create=False)
         lock = -1
+        acquired = False
+        primary = None
         try:
             try:
                 lock = os.open(
@@ -404,22 +591,52 @@ class HookSessionPinStoreV1:
             ):
                 raise _invalid()
             fcntl.flock(lock, fcntl.LOCK_EX)
-            yield directory
-        except HookSessionPinStoreError:
+            acquired = True
+            yield directory, lock
+        except HookSessionPinStoreError as error:
+            primary = error
             raise
         except OSError as exc:
-            raise _invalid() from exc
+            if acquired:
+                primary = exc
+                raise
+            primary = _invalid()
+            raise primary from exc
+        except BaseException as error:
+            primary = error
+            raise
         finally:
-            if lock >= 0:
-                try:
-                    fcntl.flock(lock, fcntl.LOCK_UN)
-                finally:
-                    os.close(lock)
-            os.close(directory)
+            if owner[0] != os.getpid():
+                # close() drops only the child's references to the shared OFD.
+                owned, lock, directory = (lock, directory), -1, -1
+                _close_pin_fds(*owned, primary=primary)
+            elif not _pin_owner_matches(*owner):
+                if primary is None:
+                    raise _invalid()
+                primary.add_note("pin_lock_owner_mismatch_resources_retained")
+            else:
+                unlock_error = None
+                if acquired:
+                    try:
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    except BaseException as exc:
+                        unlock_error = exc
+                        if primary is not None:
+                            primary.add_note("pin_unlock_failed: " + str(exc))
+                owned, lock, directory = (lock, directory), -1, -1
+                _close_pin_fds(*owned, primary=primary or unlock_error)
+                if primary is None and unlock_error is not None:
+                    raise unlock_error
 
     def _read_all_locked(self, directory: int) -> dict[str, dict[str, object]]:
         try:
-            names = sorted(os.listdir(directory))
+            # An independent directory cursor observes entries published since
+            # a previous scan on this same held owner descriptor.
+            scan = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=directory)
+            try:
+                names = sorted(os.listdir(scan))
+            finally:
+                os.close(scan)
         except OSError as exc:
             raise _invalid() from exc
         bindings: dict[str, dict[str, object]] = {}

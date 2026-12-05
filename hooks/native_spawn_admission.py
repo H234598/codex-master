@@ -8,11 +8,12 @@ import sys
 from pathlib import Path
 
 MAX_STDIN_BYTES = 65537
-SPAWN_TOOL_NAMES = {"spawn_agent", "multi_agent_v1__spawn_agent"}
 PLUGIN_ROOT = Path(os.environ.get("PLUGIN_ROOT") or Path(__file__).resolve().parents[1])
 SRC_ROOT = PLUGIN_ROOT / "src"
 if str(SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(SRC_ROOT))
+
+from the_hive.native_registry import ID_RE, NATIVE_SPAWN_TOOL_NAMES  # noqa: E402
 
 
 def _deny(error_code: str, reason_codes: list[str]) -> int:
@@ -43,22 +44,38 @@ def main() -> int:
             return _deny("invalid_pretooluse_input", ["invalid_input"])
         if (
             payload.get("hook_event_name") != "PreToolUse"
-            or payload.get("tool_name") not in SPAWN_TOOL_NAMES
+            or payload.get("tool_name") not in NATIVE_SPAWN_TOOL_NAMES
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
-        if not isinstance(payload.get("session_id"), str) or not payload["session_id"]:
+        session_id = payload.get("session_id")
+        if not isinstance(session_id, str) or ID_RE.fullmatch(session_id) is None:
             return _deny("invalid_pretooluse_input", ["invalid_input"])
         if not isinstance(payload.get("tool_input"), dict) or not isinstance(
             payload.get("cwd"), str
         ):
             return _deny("invalid_pretooluse_input", ["invalid_input"])
+        from the_hive.selection.model_policy import (
+            is_disallowed_model,
+            native_reasoning_evidence_available,
+        )
+
+        model = payload["tool_input"].get("model")
+        if isinstance(model, str) and is_disallowed_model(model):
+            return _deny("retired_model_unavailable", ["retired_model_unavailable"])
+        if not native_reasoning_evidence_available():
+            return _deny("native_reasoning_unattested", ["native_reasoning_unattested"])
+
         from the_hive.server import (
             native_hook_source_context,
             reserve_native_agent_spawn,
         )
 
         with native_hook_source_context():
-            result = reserve_native_agent_spawn(payload)
+            result = (
+                reserve_native_agent_spawn(payload, copilot=True)
+                if sys.argv[1:] == ["--copilot"]
+                else reserve_native_agent_spawn(payload)
+            )
         if not isinstance(result, dict) or result.get("allowed") is not True:
             code = (
                 result.get("error_code", "spawn_capacity_unavailable")

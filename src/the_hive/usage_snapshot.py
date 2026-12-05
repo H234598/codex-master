@@ -47,10 +47,19 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"
+    "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"
-_RELEASE_RE = re.compile(r"^0\.6\.542-d08706fbbc4e7b99$")
+_PRODUCER_RELEASE_ID = "0.6.542-3ac86de25534f656"
+_HISTORICAL_PRODUCER_IDENTITIES = (
+    (
+        "0.6.542-a3e7e9bad9e2a02b",
+        "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
+    ),
+    (
+        "0.6.542-3ebbb14623bb3b6c",
+        "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
+    ),
+)
 _RETIRED_SPARK_SOURCE_POOL = "gpt-5.3-codex-spark"
 _AUTHORITY_POOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
@@ -624,10 +633,23 @@ def _hex(value: object) -> str:
     return value
 
 
-def _release_id(value: object) -> str:
-    if type(value) is not str or _RELEASE_RE.fullmatch(value) is None:
+def _release_id(value: object, *, historical: bool = False) -> str:
+    if type(value) is not str or (
+        value != _PRODUCER_RELEASE_ID
+        and not (historical and any(value == release for release, _ in _HISTORICAL_PRODUCER_IDENTITIES))
+    ):
         raise _Invalid()
     return value
+
+
+def _matches_producer_identity(
+    release_id: object, source_digest: object, *, historical: bool = False
+) -> bool:
+    identity = (release_id, source_digest)
+    return identity == (_PRODUCER_RELEASE_ID, _PRODUCER_SOURCE_MANIFEST_SHA256) or (
+        historical
+        and identity in _HISTORICAL_PRODUCER_IDENTITIES
+    )
 
 
 def _source_manifest_digest(value: object) -> str:
@@ -704,7 +726,7 @@ def _usage_binding_bytes(binding: _EvidenceBindingV2) -> bytes:
     )
 
 
-def _binding_v2(payload: bytes) -> _EvidenceBindingV2:
+def _binding_v2(payload: bytes, *, historical: bool = False) -> _EvidenceBindingV2:
     value = _canonical_json(payload, _MAX_BINDING_BYTES)
     _exact(
         value,
@@ -754,14 +776,18 @@ def _binding_v2(payload: bytes) -> _EvidenceBindingV2:
         or not 1 <= usage["payload_size_bytes"] <= _MAX_PAYLOAD_BYTES
     ):
         raise _Invalid()
+    release_id = _release_id(usage["release_id"], historical=historical)
+    source_digest = _hex(usage["source_manifest_sha256"])
+    if not _matches_producer_identity(release_id, source_digest, historical=historical):
+        raise _Invalid()
     return _EvidenceBindingV2(
         active_manifest_sha256=_hex(usage["active_manifest_sha256"]),
         generation_id=_generation_id(usage["generation_id"]),
         payload_sha256=_hex(usage["payload_sha256"]),
         payload_size_bytes=usage["payload_size_bytes"],
         published_at=_canonical_timestamp(usage["published_at"]),
-        release_id=_release_id(usage["release_id"]),
-        source_manifest_sha256=_source_manifest_digest(usage["source_manifest_sha256"]),
+        release_id=release_id,
+        source_manifest_sha256=source_digest,
         pool_authority_sha256=_hex(value["pool_authority_sha256"]),
         pool_authority_size_bytes=value["pool_authority_size_bytes"],
         source_inputs_sha256=_hex(value["source_inputs_sha256"]),
@@ -1033,7 +1059,9 @@ def _model_invocability_v1(
     )
 
 
-def _pool_authority_v2(payload: bytes, *, now: datetime) -> _PoolAuthorityProjectionV2:
+def _pool_authority_v2(
+    payload: bytes, *, now: datetime, historical: bool = False
+) -> _PoolAuthorityProjectionV2:
     value = _canonical_json(payload, _MAX_POOL_AUTHORITY_BYTES)
     schema_version = value.get("pool_authority_schema_version")
     if schema_version == 2:
@@ -1195,7 +1223,7 @@ def _pool_authority_v2(payload: bytes, *, now: datetime) -> _PoolAuthorityProjec
         expires_at=expires_at,
         generation_id=_generation_id(value["generation_id"]),
         issued_at=issued_at,
-        release_id=_release_id(value["release_id"]),
+        release_id=_release_id(value["release_id"], historical=historical),
         usage_binding_sha256=_hex(value["usage_binding_sha256"]),
         usage_payload_sha256=_hex(value["usage_payload_sha256"]),
         model_invocability=model_invocability,
@@ -1365,7 +1393,7 @@ def _active_manifest_v2(payload: bytes, state_home: Path) -> _ActiveAttestationV
         or len(python_directory) != 4
         or python_directory[:2] != ("venv", "lib")
         or python_directory[3] != "site-packages"
-        or python_directory[2] != "python3.14"
+        or python_directory[2] != "python3.15"
         or entrypoint != site_packages / "codex_usage" / "integration_entrypoint.py"
         or launcher != release_dir / "venv" / "bin" / "codex-usage"
         or wheel != release_dir / "producer.whl"
@@ -2631,7 +2659,7 @@ def _validate_generation_v2(
         _MAX_BINDING_BYTES,
         missing_is_unavailable=True,
     )
-    binding = _binding_v2(binding_bytes)
+    binding = _binding_v2(binding_bytes, historical=active is None)
     if (
         binding.generation_id != generation_id
         or hashlib.sha256(binding_bytes).hexdigest() != binding_sha256
@@ -2669,7 +2697,7 @@ def _validate_generation_v2(
         _MAX_POOL_AUTHORITY_BYTES,
         missing_is_unavailable=True,
     )
-    authority = _pool_authority_v2(authority_bytes, now=now)
+    authority = _pool_authority_v2(authority_bytes, now=now, historical=active is None)
     if (
         len(authority_bytes) != binding.pool_authority_size_bytes
         or hashlib.sha256(authority_bytes).hexdigest() != binding.pool_authority_sha256

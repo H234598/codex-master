@@ -3,6 +3,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 import subprocess
 import traceback
+from types import SimpleNamespace
 
 import pytest
 
@@ -28,7 +29,8 @@ from the_hive.hive.runtime import (
     global_pilot_readiness_from_evidence,
     _read_global_pilot_readiness_for_config,
 )
-from the_hive.hive.repositories import RepositoryRegistry
+from the_hive.hive.repositories import RepositoryError, RepositoryRegistry
+from the_hive.hive import runtime as runtime_module
 from the_hive.server import AgentError, build_server_admission_runtime
 from the_hive.usage_snapshot import (
     AccountUsageEvidenceV2,
@@ -462,6 +464,28 @@ def test_runtime_evidence_does_not_treat_unlocked_state_directory_as_ready(
     assert evidence.mutation_performed is False
 
 
+def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layout = SimpleNamespace(root=ROOT, read_attested_file=lambda name: (ROOT / name).read_bytes())
+    monkeypatch.setattr(runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout)
+    monkeypatch.setattr(
+        runtime_module, "select_protected_runtime_config",
+        lambda config, _classes, **_options: (config, ("/confirmed/config", config.digest)),
+    )
+
+    def reject_stale(_config):
+        raise RepositoryError("metadata_directory_changed")
+
+    monkeypatch.setattr(runtime_module, "_open_runtime_protection", reject_stale)
+    state_root = tmp_path / "state"
+    evidence = read_hive_runtime_evidence(state_root=state_root)
+    assert evidence.reason_codes == ("hive_config_unavailable",)
+    assert evidence.authority == "fail_closed"
+    assert evidence.mutation_performed is False
+    assert not state_root.exists()
+
+
 def _attested_usage_evidence(
     *, now: datetime, status: str = "complete", with_authority: bool = False
 ) -> UsageEvidenceV2:
@@ -590,6 +614,7 @@ def test_enforced_pilot_gate_does_not_authorize_any_static_usage_or_authority_ev
 def _pilot_readiness_evidence(
     *,
     status: str = "complete",
+    model_id: str = "gpt-6-sol",
     runner_invocable: bool = True,
     supported_in_api: bool = True,
 ) -> UsageEvidenceV2:
@@ -609,7 +634,7 @@ def _pilot_readiness_evidence(
             (
                 ModelInvocabilityV1(
                     "attested-pool",
-                    "gpt-6.1-sol",
+                    model_id,
                     "codex_cli",
                     True,
                     True,
@@ -659,7 +684,7 @@ def test_global_pilot_readiness_is_a_redacted_policy_validated_diagnostic(
     }
     public_text = str(readiness.public())
     assert "attested-pool" not in public_text
-    assert "gpt-6.1-sol" not in public_text
+    assert "gpt-6-sol" not in public_text
     assert "codex_cli" not in public_text
 
     assert (
@@ -771,6 +796,7 @@ def test_global_pilot_readiness_blocks_missing_partial_or_stale_v2(
         "usage_only",
         "uninvocable",
         "api_unavailable",
+        "model_reasoning_cap",
     ),
 )
 def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_runner_evidence(
@@ -802,6 +828,9 @@ def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_ru
     elif variant == "uninvocable":
         evidence = _pilot_readiness_evidence(runner_invocable=False)
         expected = "model_uninvocable"
+    elif variant == "model_reasoning_cap":
+        evidence = _pilot_readiness_evidence(model_id="gpt-6.1-sol")
+        expected = "model_policy_mismatch"
     else:
         evidence = _pilot_readiness_evidence(supported_in_api=False)
         expected = "model_policy_mismatch"
@@ -862,6 +891,18 @@ def test_external_ready_object_cannot_open_enforced_gate_or_bypass_exact_request
     assert enforced_pilot_gate(config, classes, external, now=lambda: NOW) == {
         "allowed": False,
         "reason_code": "pilot_account_attestation_invalid",
+        "raw_output": "not_returned",
+    }
+    legacy_classes = {
+        **classes,
+        "koenigin": replace(
+            classes["koenigin"], allowed_model_families=("terra", "sol"),
+            min_reasoning="medium", max_reasoning="xhigh",
+        ),
+    }
+    assert enforced_pilot_gate(config, legacy_classes, external, now=lambda: NOW) == {
+        "allowed": False,
+        "reason_code": "pilot_config_invalid",
         "raw_output": "not_returned",
     }
     binding = AccountPoolBindingV1("attested-pool", "dynamic-pool", "openai")

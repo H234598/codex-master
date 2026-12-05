@@ -3937,6 +3937,7 @@ def test_legacy_timer_accepts_only_bound_stopped_states(
     )
 
 
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_plan_is_deterministic_and_reports_missing_profile_without_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -4179,6 +4180,7 @@ def test_public_plan_is_deterministic_and_reports_missing_profile_without_effect
     assert after == before
 
 
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_plan_holds_for_present_unvalidated_profile_without_effects(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys
 ) -> None:
@@ -4536,66 +4538,125 @@ def test_d300_consumer_producer_contract_accepts_only_named_06542_identity() -> 
 
     valid = (
         b'_PRODUCER_VERSION = "0.6.542"\n'
-        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"\n'
-        b'_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"\n'
-        b'if python_directory[2] != "python3.14":\n    raise ValueError()\n'
+        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b"\n'
+        b'_PRODUCER_RELEASE_ID = "0.6.542-3ac86de25534f656"\n'
+        b'if python_directory[2] != "python3.15":\n    raise ValueError()\n'
     )
     retired = valid.replace(b'"0.6.542"', b'"0.6.541"')
     other_version = valid.replace(b'"0.6.542"', b'"0.6.543"')
     other_manifest = valid.replace(
-        b"d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
+        b"3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b",
         b"0" * 64,
     )
+    retired_release = valid.replace(
+        b"3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b",
+        b"a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
+    ).replace(b"0.6.542-3ac86de25534f656", b"0.6.542-a3e7e9bad9e2a02b")
+    previous_python = valid.replace(b"python3.15", b"python3.14")
     heuristic_only = b"# " + valid
 
     assert runtime_lifecycle._consumer_producer_contract(valid) is True
     assert runtime_lifecycle._consumer_producer_contract(retired) is False
     assert runtime_lifecycle._consumer_producer_contract(other_version) is False
     assert runtime_lifecycle._consumer_producer_contract(other_manifest) is False
+    assert runtime_lifecycle._consumer_producer_contract(retired_release) is False
+    assert runtime_lifecycle._consumer_producer_contract(previous_python) is False
     assert runtime_lifecycle._consumer_producer_contract(heuristic_only) is False
+
+
+def test_publisher_transition_attests_only_the_exact_old_consumer_as_predecessor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    identity = {
+        "generation": "42bf9f709aea04796bfb10937713a425318b25f8",
+        "manifest_digest": "sha256:" + "a" * 64,
+        "consumer_sha256": "21cec0417d74f56899aab773f3c54a492130b421b98c4763ba30fc45f767f4cd",
+        "consumer_pin": False,
+    }
+    monkeypatch.setattr(runtime_lifecycle, "_runtime_identity", lambda _root: identity)
+
+    predecessor = runtime_lifecycle._predecessor_identity(tmp_path)
+    assert predecessor == {**identity, "consumer_pin": True}
+    runtime_lifecycle._revalidate_v2_predecessor(tmp_path, predecessor)
+    assert identity["consumer_pin"] is False
+
+    identity["consumer_sha256"] = "0" * 64
+    assert runtime_lifecycle._predecessor_identity(tmp_path) == identity
+    with pytest.raises(
+        runtime_lifecycle.RuntimeLifecycleError,
+        match="^runtime_lifecycle_predecessor_changed$",
+    ):
+        runtime_lifecycle._revalidate_v2_predecessor(tmp_path, predecessor)
 
 
 def test_d296_accepts_attested_mixed_availability_without_granting_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    accounts = (
-        "BW_Nufker",
-        "BW_Privat",
-        "BW_Work",
-        "Birthe_Privat",
-        "GPT1",
-        "RH_Privat",
+    accounts = tuple(
+        usage_snapshot.AccountUsageEvidenceV2(name, (), (), ())
+        for name in ("alpha", "bravo")
     )
     authorities = tuple(
         usage_snapshot.PoolAuthorityV2(
-            account_id=account,
-            pool_id="openai",
+            account_id=account.account_id,
+            pool_id=str(index + 1),
             provider="openai",
-            allowed_lifecycles=("ephemeral", "persistent", "session"),
-            allowed_model_families=("luna", "sol", "terra"),
+            allowed_lifecycles=("ephemeral", "persistent"),
+            allowed_model_families=("astra", "luna", "sol"),
             hive_available=index != 1,
             persistent_leadership_eligible=index != 1,
             long_running_leadership_eligible=index != 1,
             reasoning_minimum="low",
-            reasoning_maximum="max",
+            reasoning_maximum="xhigh",
         )
         for index, account in enumerate(accounts)
     )
-    evidence = usage_snapshot.UsageEvidenceV2((), "stale", None, None, authorities)
+    evidence = usage_snapshot.UsageEvidenceV2(
+        accounts, "stale", None, None, authorities, generation_id="f" * 64
+    )
     monkeypatch.setattr(usage_snapshot, "read_usage_evidence_v2", lambda: evidence)
 
     assert runtime_lifecycle._d296_and_v2_accepted() is True
 
-    inconsistent = list(authorities)
-    inconsistent[1] = replace(inconsistent[1], persistent_leadership_eligible=True)
-    monkeypatch.setattr(
-        usage_snapshot,
-        "read_usage_evidence_v2",
-        lambda: usage_snapshot.UsageEvidenceV2(
-            (), "stale", None, None, tuple(inconsistent)
+    rejected = (
+        replace(evidence, generation_id=None),
+        replace(evidence, accounts=accounts[:1]),
+        replace(evidence, pool_authorities=(authorities[0], authorities[0])),
+        replace(evidence, status="invalid"),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], allowed_model_families=("luna", "sol", "terra")),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], allowed_lifecycles=("ephemeral",)),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], reasoning_maximum="ultra"),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                authorities[0],
+                replace(authorities[1], persistent_leadership_eligible=True),
+            ),
         ),
     )
-    assert runtime_lifecycle._d296_and_v2_accepted() is False
+    for candidate in rejected:
+        monkeypatch.setattr(
+            usage_snapshot, "read_usage_evidence_v2", lambda candidate=candidate: candidate
+        )
+        assert runtime_lifecycle._d296_and_v2_accepted() is False
 
 
 def test_verify_is_read_only_and_reports_separate_timer_states(tmp_path: Path) -> None:
@@ -9339,6 +9400,7 @@ def test_public_resume_requires_current_qualification_record(
     assert not qualification_root.exists()
 
 
+@pytest.mark.usefixtures("private_pin_host")
 @pytest.mark.parametrize(
     "scenario", ("strict_green", "pilot_blocked", "partial_blocked")
 )

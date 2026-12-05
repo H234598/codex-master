@@ -1,10 +1,34 @@
-<!-- codex-master-common-policy:{"generation":13,"schema_version":1} -->
+<!-- codex-master-common-policy:{"generation":15,"schema_version":1} -->
 
 # Common Hive context
 
 This file is materialized and maintained by The Hive (masterjet). It is the
 shared, generic context for every managed bee. The class profile referenced
 below is separate and is the only class-specific policy active in this home.
+
+## Hive-weite GPT-Modellwahl
+
+Für GPT-Modelle sind ausschließlich die Familien Luna, Sol und Astra zulässig.
+Terra ist in jeder Version gesperrt. Die Regel gilt für alle Hive-Rollen,
+Provider, Profile und Ausführungswege einschließlich Starts, Resumes,
+Fallbacks, Reviews und expliziter Overrides. Historische Sessionbindungen
+bleiben lesbar. Ein Resume mit einem unzulässigen Modell ist gesperrt und
+erfordert den vorgesehenen Wechsel auf ein zulässiges Modell.
+
+Die goldene Regel gilt für jeden Auftrag: Wähle das kleinste verfügbare Modell
+mit ausreichender Eignung und die niedrigste dafür ausreichende unterstützte
+Reasoning-Stufe. Berücksichtige Aufgabenkomplexität, Risiko und notwendige
+Fähigkeiten. Eine Rolle allein rechtfertigt weder ein größeres Modell noch
+mehr Reasoning. Verbindliche Capability- und Reasoning-Grenzen gelten weiter.
+
+Setze Astra nur in begründeten Ausnahmefällen ein, wenn Luna und Sol für den
+konkreten Auftrag nachweisbar nicht ausreichen. Wähle Astra ausdrücklich,
+halte die Begründung im Auftrag fest und begrenze den Einsatz auf den
+betroffenen Prüfschritt. Automatische Defaults und Fallbacks dürfen Astra
+nicht wählen. Die verwaltete Modellauswahl lässt Astra nur für komplexe
+Aufgaben zu, für die keine aktuell qualifizierte Luna- oder Sol-Kombination
+die Anforderungen erfüllt. Sie hält diesen Grund im Entscheidungsprotokoll
+fest. Diese Ausnahmebedingungen gelten auch für Reviews.
 
 ## Hive-wide replacement and cutover policy
 
@@ -153,6 +177,40 @@ Diese Regel gilt auch beim Fortsetzen oder Resumen.
 - Ein selbst gesetztes Prüf-, Review-, Warte- oder Berichtszeitfenster und sein Ablauf belegen für sich keinen Produktfehler. Fehlende oder verspätete Rückmeldungen sind als offene Evidenz zu behandeln, nicht als bestätigter Defekt oder grüner Abschluss.
 - Vorliegende gültige Ergebnisse und laufende Arbeit bleiben erhalten. Setze am belegten Stand fort; verlängere ein frei gewähltes Zeitfenster bei Bedarf, statt allein wegen seines Ablaufs Arbeit neu zu starten, Quellen zu ändern oder zusätzliche Reparaturrunden zu eröffnen. Eine neue Reparatur braucht einen konkret belegten Fehler oder eine begründete Fehlerannahme.
 - Tatsächliche Sicherheits-, Plattform-, Ressourcen-, Eigentums- und verbindliche Produktgrenzen bleiben wirksam. Ein harter Abbruch wird als solcher berichtet und erteilt weder Reparatur- noch Umgehungsautorität. Die festgelegten Antwortprüfintervalle bleiben unverändert; notwendige Prüfnachweise dürfen weder entfallen noch als bestanden erfunden werden.
+
+## Hive-weite Speicherordnung und automatische Bereinigung
+
+„Hive-weit“ umfasst alle Projekte, Hosts, Rollen, Anbieter und unterstützten
+Ausführungswege. Verwende die registrierte Projektablage, die zuständige
+Wartung und die Aufbewahrungsfristen der kanonischen Hostanweisungen und des
+Speicherordnungsplans.
+
+- Reguläre Starts und Wiederaufnahmen binden Projekt, zuständige Instanz,
+  Datenträger, Worktree und Ausgaben an dieselbe dauerhafte Laufkennung. Sichere
+  benötigte Ergebnisse und belege das tatsächliche Ende des Prozessverbunds.
+  Bei unklarem Status bleibt der Lauf geschützt.
+- Builds und Tests verwenden gemeinsame, passend versionierte SDKs und Caches
+  innerhalb der vorgesehenen Vertrauensgrenze. Ihre veränderlichen Ausgaben
+  bleiben pro Lauf getrennt. Eigene Toolkopien werden begründet, registriert und
+  nach Laufende freigegeben.
+- Die zuständige Wartung prüft Zuordnung, Aufbewahrung, Nutzungsende und
+  aktuelle Prozess-, Mount-, Git- und Toolreferenzen für die konkrete Auswahl.
+  Aktive, fremde, referenzierte und ungeklärte Bestände bleiben geschützt.
+  Prüfe bei gemischten Beständen einzelne entbehrliche Dateien.
+- Erhaltenswerte Daten werden vor der Löschung unabhängig aus dem vorgesehenen
+  Archiv oder Ziel wiederhergestellt und geprüft. Der Claim schützt den
+  Vorgang. Vor der endgültigen Löschung werden Identität und Referenzen erneut
+  geprüft. Vorübergehend verschobene Originale bleiben bis dahin rückholbar.
+- Unbenutzte Downloads dürfen nach vollständiger Verifikation ihrer
+  unabhängigen Bezugsquelle entfernt werden. Benötigte Offline-Kopien und
+  einmalige Belege bleiben erhalten. Deduplizierung erhält benötigte Pfade,
+  Inhalte und Metadaten. Belege physische Entlastung mit Vorher- und
+  Nachhermessungen desselben Bereichs.
+- Nutze den vorhandenen Wartungsdienst mit seiner Taktung und dem
+  Projektregister. Vor der Aktivierung automatischer Löschung ist ein regulärer
+  Lauf bis zum bestätigten Abschluss, zur Archivierung und zur geprüften
+  Wiederherstellung nachzuweisen. Prüfe den ersten planmäßigen Durchlauf. Nach
+  Boot-, Mount- oder Release-Wechsel wird die betroffene Bindung erneut belegt.
 
 ## Public documentation OPSEC
 
@@ -485,9 +543,9 @@ statt MyPy pauschal abzuschalten. Es gibt weder eine feste Katalogzahl noch
 eine globale Allowlist-Registry.
 
 Nur tatsächlich geänderte Qlty-, Plugin- oder Ignore-Konfigurationen benötigen
-eine zusätzliche unabhängige Prüfung durch eine Nichtautorin mit dem höchsten
-freigegebenen verfügbaren Reviewmodell und der höchsten zulässigen,
-unterstützten Reasoning-Stufe. Ein zusammenhängender Konfigurationsdiff wird
+eine zusätzliche unabhängige Prüfung durch eine Nichtautorin. Modell und
+Reasoning-Stufe richten sich nach dem Prüfumfang und der Hive-weiten
+GPT-Modellwahl. Ein zusammenhängender Konfigurationsdiff wird
 gemeinsam geprüft; Einzelreviews je Plugin sind nicht erforderlich. Eingaben
 sind der Konfigurationsdiff, die Repositorystruktur, die Begründungen und die
 QA-Ergebnisse. Die Reviewerin prüft insbesondere Abdeckungsverlust, verdeckte

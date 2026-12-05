@@ -18,6 +18,8 @@ from the_hive.runtime_layout import (
 )
 
 
+pytestmark = pytest.mark.usefixtures("private_pin_host")
+
 ROOT = Path(__file__).resolve().parents[1]
 TEST_MANIFEST_COMMIT = "a" * 40
 STAGE_SERVER_BOOTSTRAP = (

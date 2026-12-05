@@ -2251,6 +2251,7 @@ def test_resource_monitor_unit_checks_readonly_and_readwrite_paths_separately() 
         not path.startswith("/sys") for path in directives["ReadOnlyPaths"].split()
     )
     assert directives["BindReadOnlyPaths"].split() == [
+        "%h/.local/lib/the-hive-runtime:%h/.local/lib/the-hive-runtime:norbind",
         "%h/.local/lib/the-hive-runtime/generations/@MASTERJET_GENERATION@/bin/the-hive-resource-monitor:%h/.local/bin/the-hive-resource-monitor:norbind",
         "%h/.local/lib/the-hive-runtime/generations/@MASTERJET_GENERATION@/src:%h/.local/src:norbind",
         "%h/.local/lib/the-hive-runtime/generations/@MASTERJET_GENERATION@/codex-agent-classes.json:%h/.local/codex-agent-classes.json:norbind",

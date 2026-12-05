@@ -3,6 +3,8 @@ Description=Preview and run approved Hive worktree maintenance
 
 [Service]
 Type=oneshot
+Nice=19
+IOSchedulingClass=idle
 KeyringMode=private
 NoNewPrivileges=yes
 LockPersonality=yes

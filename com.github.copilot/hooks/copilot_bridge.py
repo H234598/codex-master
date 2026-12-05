@@ -44,7 +44,7 @@ def route_for(payload: dict[str, object]) -> tuple[str, str | None] | None:
         if tool in WAIT_TOOLS:
             return BEE_EVENT, WAIT_TOOLS[tool]
         return None
-    if event in LIFECYCLE_EVENTS:
+    if isinstance(event, str) and event in LIFECYCLE_EVENTS:
         return BEE_EVENT, None
     return None
 
@@ -87,16 +87,30 @@ def main() -> int:
         forwarded["tool_name"] = tool_name
     try:
         proc = subprocess.run(  # nosec B603 - fixed argv to our own hook script, no shell
-            [sys.executable, str(HOOKS_DIR / script)],
+            [sys.executable, str(HOOKS_DIR / script)]
+            + (["--copilot"] if is_pretool else []),
             input=json.dumps(forwarded).encode("utf-8"),
             capture_output=True,
-            timeout=5,
+            timeout=5 if is_pretool else 55,
             check=False,
         )
     except (OSError, subprocess.SubprocessError):
-        return _deny_pretool() if is_pretool else 0
+        if is_pretool:
+            return _deny_pretool()
+        sys.stderr.write("error_code=native_lifecycle_protection_unavailable\n")
+        return 0
     if proc.returncode != 0:
-        return _deny_pretool() if is_pretool else 0
+        if is_pretool:
+            return _deny_pretool()
+        sys.stderr.write("error_code=native_lifecycle_protection_unavailable\n")
+        return 0
+    if not is_pretool and proc.stderr:
+        for code in (
+            b"native_lifecycle_protection_unavailable",
+            b"native_registry_byte_budget_exceeded",
+        ):
+            if b"error_code=" + code in proc.stderr.splitlines():
+                sys.stderr.write("error_code=" + code.decode("ascii") + "\n")
     sys.stdout.write(proc.stdout.decode("utf-8", errors="replace"))
     return 0
 

@@ -35,7 +35,7 @@ import the_hive.server as server_module
 import the_hive.resource_cgroup as resource_cgroup
 from the_hive import __version__
 from the_hive.hive.types import TaskComplexity
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.worktree_lifecycle import WorktreeLifecycleError, WorktreeLifecycleStore
 from the_hive.masterjet_runtime import MasterjetRuntime
@@ -420,6 +420,7 @@ def write_managed_class_home_for_test(
     *,
     agent: str = "a",
     skill_profile: str = "teamleiterin",
+    model: str = "gpt-6-sol",
 ) -> tuple[Path, server_module.AgentDescriptor, server_module.InventorySnapshot]:
     """Create one valid managed Fleet home with deterministic class skills."""
 
@@ -436,7 +437,7 @@ def write_managed_class_home_for_test(
         label=agent.upper(),
         runner=server_module.RunnerKind.CODEX_CLI,
         provider=server_module.Provider.OPENAI_CHATGPT,
-        model="gpt-5.6-terra",
+        model=model,
         account_id=None,
         home=home,
         session=f"session-{agent}",
@@ -478,6 +479,8 @@ def write_managed_class_home_for_test(
 def write_s2b1_policy_home_for_test(
     root: Path,
     runner: server_module.RunnerKind,
+    *,
+    skill_profile: str = "generic",
 ) -> tuple[Path, server_module.AgentDescriptor]:
     """Create one marker-owned home through the production artifact writer."""
 
@@ -502,13 +505,14 @@ def write_s2b1_policy_home_for_test(
             if runner is server_module.RunnerKind.GEMINI_CLI
             else server_module.Provider.OPENAI_CHATGPT
         ),
-        model="test-model",
+        model="test-model" if runner is server_module.RunnerKind.GEMINI_CLI else "gpt-6-sol",
         account_id="gemini-project-1"
         if runner is server_module.RunnerKind.GEMINI_CLI
         else None,
         home=home,
         session="session-a1",
         enabled=True,
+        skill_profile=skill_profile,
         runner_path=home
         / ("gemini" if runner is server_module.RunnerKind.GEMINI_CLI else "codex"),
     )
@@ -646,7 +650,7 @@ def write_legacy_home_refresh_for_test(
     )
     descriptor = dataclass_replace(
         legacy_descriptor,
-        model="gpt-5.6-luna",
+        model="gpt-6-luna",
         skill_profile="generic",
     )
     inventory = dataclass_replace(
@@ -1534,6 +1538,7 @@ def _overview_cli_test_snapshot(*, generation: int = 9) -> Any:
 class CodegraphProjectionTest(unittest.TestCase):
     def test_owned_hive_mcp_survives_queen_and_teamleader_refresh(self) -> None:
         for agent_class in ("koenigin", "teamleiterin"):
+            reasoning = "max" if agent_class == "koenigin" else "xhigh"
             with (
                 self.subTest(agent_class=agent_class),
                 tempfile.TemporaryDirectory() as tmp,
@@ -1579,7 +1584,7 @@ class CodegraphProjectionTest(unittest.TestCase):
                                     expected_pool_parent_stat=pool.parent.lstat(),
                                     expected_pool_root_stat=pool.lstat(),
                                     expected_home_stat=descriptor.home.lstat(),
-                                    model_reasoning_effort="low",
+                                    model_reasoning_effort=reasoning,
                                     refresh_codegraph=True,
                                     codegraph_section=projected,
                                 )
@@ -1822,7 +1827,9 @@ class CodegraphProjectionTest(unittest.TestCase):
     def test_journal_projects_and_removes_owned_definition(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            pool, descriptor, _inventory = write_managed_class_home_for_test(root)
+            pool, descriptor, _inventory = write_managed_class_home_for_test(
+                root, model="gpt-6-luna"
+            )
             config = root / "operator.toml"
             config.write_text(
                 '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
@@ -1878,6 +1885,100 @@ class CodegraphProjectionTest(unittest.TestCase):
                 materialize(None)
                 self.assertNotIn("mcp_servers", tomllib.loads(path.read_text()))
 
+    def test_astra_task_keeps_the_fleet_home_default(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            pool, descriptor, _ = write_managed_class_home_for_test(
+                root, model="gpt-6-luna"
+            )
+            config = root / "operator.toml"
+            config.write_text(
+                '[mcp_servers.codegraph]\ncommand = "/usr/bin/node"\n'
+                'args = ["/opt/graph.js", "serve", "--mcp"]\n'
+            )
+            binding = server_module.WorktreeBinding(
+                "repo:1:2", root, root / ".git", 1, 2, 3
+            )
+            _, section = server_module._project_codegraph_stdio(config, binding)
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(
+                    server_module, "portable_gemini_skill_artifacts", return_value={}
+                ),
+            ):
+                server_module._materialize_managed_codex_runtime_class(
+                    descriptor,
+                    None,
+                    expected_pool_parent_stat=pool.parent.lstat(),
+                    expected_pool_root_stat=pool.lstat(),
+                    expected_home_stat=descriptor.home.lstat(),
+                    model="gpt-6-astra",
+                    model_reasoning_effort="xhigh",
+                    refresh_codegraph=True,
+                    codegraph_section=section,
+                )
+                server_module._fleet_managed_home_details(
+                    pool, descriptor, strict_contents=True
+                )
+            stored = tomllib.loads((descriptor.home / "config.toml").read_text())
+            self.assertEqual(stored["model"], "gpt-6-luna")
+            self.assertEqual(stored["model_reasoning_effort"], "medium")
+            self.assertEqual(stored["mcp_servers"]["codegraph"]["cwd"], str(root))
+
+    def test_astra_cannot_be_a_new_fleet_series_default(self) -> None:
+        for model in ("astra", "gpt-6-astra"):
+            with (
+                self.subTest(model=model),
+                self.assertRaisesRegex(
+                    server_module.AgentError, "astra_default_unavailable"
+                ),
+            ):
+                server_module._fleet_candidate_series(
+                    prefix="a",
+                    count=1,
+                    runner=server_module.RunnerKind.CODEX_CLI.value,
+                    provider=server_module.Provider.OPENAI_CHATGPT.value,
+                    model=model,
+                    account_id=None,
+                    enabled=True,
+                )
+
+    def test_existing_astra_default_is_repaired_without_codegraph(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor, _ = write_managed_class_home_for_test(
+                Path(tmp), model="gpt-6-luna"
+            )
+            path = descriptor.home / "config.toml"
+            path.write_text(path.read_text().replace("gpt-6-luna", "gpt-6-astra"))
+            marker_path = descriptor.home / server_module.FLEET_AGENT_MARKER_FILE
+            marker = json.loads(marker_path.read_text())
+            marker["files"]["config.toml"] = hashlib.sha256(
+                path.read_bytes()
+            ).hexdigest()
+            marker_path.write_text(json.dumps(marker))
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(
+                    server_module, "portable_gemini_skill_artifacts", return_value={}
+                ),
+            ):
+                server_module._materialize_managed_codex_runtime_class(
+                    descriptor,
+                    None,
+                    expected_pool_parent_stat=pool.parent.lstat(),
+                    expected_pool_root_stat=pool.lstat(),
+                    expected_home_stat=descriptor.home.lstat(),
+                    model_reasoning_effort="xhigh",
+                    refresh_codegraph=True,
+                )
+                server_module._fleet_managed_home_details(
+                    pool, descriptor, strict_contents=True
+                )
+            stored = tomllib.loads(path.read_text())
+            self.assertEqual(stored["model"], "gpt-6-luna")
+            self.assertEqual(stored["model_reasoning_effort"], "medium")
+            self.assertNotIn("mcp_servers", stored)
+
     def test_post_lease_binding_mismatch_is_aborted(self) -> None:
         root = Path("/tmp/project")
         expected = server_module.WorktreeBinding(
@@ -1887,10 +1988,15 @@ class CodegraphProjectionTest(unittest.TestCase):
         lifecycle.binding_for_source.return_value = expected
         lease = SimpleNamespace(binding=dataclass_replace(expected, inode=9))
         lifecycle.begin_use.return_value = lease
-        producer = Path("/tmp/private-producer")
+        project_tmp_root = root / ".hive" / "tmp"
+        producer = project_tmp_root / "private-producer"
         lifecycle.create_temporary_producer.return_value = producer
-        with patch.object(
-            server_module, "_worktree_lifecycle_store", return_value=lifecycle
+        with (
+            patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
+            patch.object(
+                server_module, "_managed_worktree_temporary_root",
+                return_value=project_tmp_root,
+            ) as project_root,
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_changed"
@@ -1902,14 +2008,23 @@ class CodegraphProjectionTest(unittest.TestCase):
                     assignment_id="assignment",
                     expected_binding=expected,
                 )
+        project_root.assert_called_once_with(lease.binding)
+        self.assertEqual(
+            lifecycle.create_temporary_producer.call_args.kwargs["project_tmp_root"],
+            project_tmp_root,
+        )
         lifecycle.abort_temporary_producer_before_spawn.assert_called_once()
         self.assertEqual(
             lifecycle.abort_temporary_producer_before_spawn.call_args.args,
             (lease, producer),
         )
         lifecycle.abort_temporary_producer_before_spawn.side_effect = OSError("failed")
-        with patch.object(
-            server_module, "_worktree_lifecycle_store", return_value=lifecycle
+        with (
+            patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
+            patch.object(
+                server_module, "_managed_worktree_temporary_root",
+                return_value=project_tmp_root,
+            ),
         ):
             with self.assertRaisesRegex(
                 server_module.AgentError, "codegraph_binding_cleanup_unverified"
@@ -2003,18 +2118,18 @@ class CodegraphProjectionTest(unittest.TestCase):
 
     def test_refresh_removes_only_owned_codegraph(self) -> None:
         config = (
-            b'model = "old"\n[mcp_servers.codegraph]\n'
+            b'model = "gpt-6-sol"\n[mcp_servers.codegraph]\n'
             b'command = "/usr/bin/node"\nargs = ["serve", "--mcp"]\n'
             b'cwd = "/tmp/project"\n'
         )
         with self.assertRaises(server_module.AgentError):
             server_module._home_refresh_config(
-                Path("/tmp/home"), config, model="new", reasoning_effort="low"
+                Path("/tmp/home"), config, model="gpt-6-luna", reasoning_effort="low"
             )
         updated = server_module._home_refresh_config(
             Path("/tmp/home"),
             config,
-            model="new",
+            model="gpt-6-luna",
             reasoning_effort="low",
             allow_owned_codegraph=True,
         )
@@ -2024,7 +2139,7 @@ class CodegraphProjectionTest(unittest.TestCase):
             server_module._home_refresh_config(
                 Path("/tmp/home"),
                 foreign,
-                model="new",
+                model="gpt-6-luna",
                 reasoning_effort="low",
                 allow_owned_codegraph=True,
             )
@@ -2888,10 +3003,16 @@ class ServerHelpersTest(unittest.TestCase):
 
             with (
                 patch.object(
+                    server_module, "_open_resource_monitor_state", return_value=state
+                ) as open_state,
+                patch.object(
                     server_module,
-                    "_compose_resource_gate_runtime",
+                    "_resource_gate_inputs",
                     return_value=runtime,
                 ) as compose,
+                patch.object(
+                    server_module, "build_current_hive_runtime", side_effect=AssertionError
+                ),
                 patch.object(
                     server_module,
                     "run_resource_monitor_loop",
@@ -2900,14 +3021,15 @@ class ServerHelpersTest(unittest.TestCase):
             ):
                 self.assertIsNone(server_module.run_resource_monitor())
 
-            compose.assert_called_once_with(monitor_self_cgroup=True)
+            open_state.assert_called_once_with()
+            compose.assert_called_once_with(state, monitor_self_cgroup=True)
             monitor.assert_called_once()
 
             with (
                 patch.object(
                     server_module,
-                    "_compose_resource_gate_runtime",
-                    return_value=None,
+                    "_open_resource_monitor_state",
+                    side_effect=HiveStateError("state_directory_unavailable"),
                 ),
                 patch.object(
                     server_module, "run_resource_monitor_loop"
@@ -2918,6 +3040,35 @@ class ServerHelpersTest(unittest.TestCase):
                 ):
                     server_module.run_resource_monitor()
             unavailable_monitor.assert_not_called()
+
+    def test_resource_monitor_state_requires_installed_canonical_store(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            home = Path(directory)
+            root = home / ".local/state/codex-master-mcp"
+            with (
+                patch.object(Path, "home", return_value=home),
+                patch.object(server_module, "STATE_ROOT", root),
+                patch.object(server_module, "_runtime_layout") as installed_layout,
+            ):
+                with self.assertRaises(HiveStateError):
+                    server_module._open_resource_monitor_state()
+                self.assertFalse(root.exists())
+                state = HiveStateStore(root / "hive")
+                with state.locked():
+                    pass
+                self.assertEqual(
+                    server_module._open_resource_monitor_state().physical_identity,
+                    state.physical_identity,
+                )
+                installed_layout.return_value.read_attested_file.assert_called_with(
+                    "bin/the-hive-resource-monitor"
+                )
+                with patch.object(server_module, "STATE_ROOT", home / "other"):
+                    with self.assertRaisesRegex(
+                        AgentError, "^resource_monitor_unavailable$"
+                    ):
+                        server_module._open_resource_monitor_state()
+                self.assertFalse((home / "other").exists())
 
     def test_resource_monitor_cgroup_preflight_uses_pinned_control_group_and_fails_closed(
         self,
@@ -10094,6 +10245,23 @@ class ServerHelpersTest(unittest.TestCase):
                     & set(marker)
                 )
 
+    def test_fleet_codex_pins_canonical_wrapper_when_path_is_restricted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp) / "codex.js"
+            executable.write_text("#!/usr/bin/node\n", encoding="utf-8")
+            executable.chmod(0o700)
+            with (
+                patch.object(server_module.shutil, "which", return_value=None),
+                patch.object(server_module, "_canonical_codex_wrapper_path", return_value=executable) as canonical,
+                server_module._fleet_pinned_executable(
+                    server_module.RunnerKind.CODEX_CLI,
+                    codex_executable=None,
+                    gemini_executable=None,
+                ) as (pinned, _pinned_stat),
+            ):
+                self.assertEqual(pinned, executable)
+                canonical.assert_called_once_with()
+
     def test_fleet_gemini_symlink_launcher_is_resolved_before_pinning(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -11927,6 +12095,137 @@ google_accounts:
                     self.assertEqual(
                         (runtime.stat().st_ino, runtime.read_bytes()), runtime_before
                     )
+
+    def test_fleet_q_common_archive_recovers_through_the_existing_owner(self) -> None:
+        from the_hive.fleet_q_cache_retirement import bind_q_cache_retirement
+
+        real_apply = server_module.apply_q_series_update
+
+        class SyntheticCrash(BaseException):
+            pass
+
+        for point in ("q_cache_moved:2", "after_cas"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool = root / ".codex-agents"
+                state = root / ".local/state/codex-master-mcp"
+                state.parent.mkdir(mode=0o700, parents=True)
+                state.parent.parent.chmod(0o700)
+                archive = root / "archives"
+                archive.mkdir(mode=0o700)
+                runner = root / "runner"
+                runner.write_text("#!/bin/sh\nexit 0\n")
+                runner.chmod(0o700)
+                with (
+                    patch.object(server_module, "STATE_ROOT", state),
+                    patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                    patch.object(server_module.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(root))),
+                    server_module.temporary_agent_inventory(None),
+                ):
+                    service = create_test_q_series(pool, runner)
+                    homes = {f"q{i}": pool / f"q{i}" for i in range(1, 4)}
+                    inodes = []
+                    legacy_wrappers = {}
+                    for home in homes.values():
+                        old = (home / "codex").stat()
+                        legacy_wrappers[home] = (old.st_dev, old.st_ino)
+                        skills = home / "skills"
+                        skills.mkdir(mode=0o700, exist_ok=True)
+                        (skills / ".system").mkdir(mode=0o755)
+                        for relative in ("plugins", "skills/.portable"):
+                            cache = home / relative
+                            cache.mkdir(mode=0o700)
+                            (cache / "fixture").write_bytes(relative.encode())
+                            inodes.append((cache, cache.stat().st_ino))
+                    plan = bind_q_cache_retirement(archive, homes, "0" * 32)
+                    plan.pop("transaction_id")
+                    digest = hashlib.sha256(
+                        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    access = SimpleNamespace(
+                        revalidate=lambda: None,
+                        collection=lambda name: SimpleNamespace(canonical_path=archive),
+                    )
+
+                    def direct_guard(home, _runner):
+                        return f"{runner} _guard-codex-daemon-free {home} {runner} || exit 76"
+
+                    def fault(phase):
+                        if phase == point:
+                            for home in homes.values():
+                                self.assertIn(direct_guard(home, runner).encode(),
+                                              (home / "codex").read_bytes().splitlines())
+                            stderr = io.StringIO()
+                            with (
+                                contextlib.redirect_stderr(stderr),
+                                patch.dict(os.environ, {"HOME": str(root / "alternative-home")}),
+                                patch.object(server_module, "STATE_ROOT", root / "alternative-state"),
+                                patch.object(server_module, "AGENT_POOL_ROOT", root / "alternative-pool"),
+                            ):
+                                server_module._fleet_direct_q_cache_fence(root / "other" / "q1")
+                                self.assertEqual(server_module.main_cli([
+                                    "_guard-codex-daemon-free", str(homes["q1"]), str(runner),
+                                ]), 76)
+                            self.assertEqual(stderr.getvalue().strip(), "fleet_recovery_incomplete")
+                            raise SyntheticCrash
+
+                    def crash_apply(*args, **kwargs):
+                        return real_apply(*args, **kwargs, _fault=fault)
+
+                    kwargs = dict(
+                        prefix="q", count=3, runner="codex_cli", provider="openai_chatgpt",
+                        model="old-model", account_id="q-account", expected_generation=3,
+                        skill_profile="teamleiterin", q_cache_binding_sha256=digest,
+                    )
+                    with (
+                        patch.object(server_module, "current_fleet_service", return_value=service),
+                        patch.object(server_module, "_readonly_fleet_service", return_value=service),
+                        patch.object(server_module, "_fleet_q_cache_archive_access", side_effect=lambda: contextlib.nullcontext(access)),
+                        patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))),
+                        patch.object(server_module, "_canonical_codex_wrapper_path", return_value=runner),
+                        patch.object(server_module, "_fleet_codex_common_wrapper",
+                                     side_effect=lambda agent, old, target: old + direct_guard(agent.home, target).encode() + b"\n"),
+                        patch.object(server_module, "_fleet_codex_daemon_guard_command", side_effect=direct_guard),
+                        patch.object(server_module, "_native_codex_cli_path_from_wrapper", return_value=runner),
+                        patch.object(server_module, "_attested_native_codex_payload_path", return_value=runner),
+                        patch("the_hive.maintenance_reference_scan.inspect_remotely",
+                              return_value=b"C") as observer,
+                    ):
+                        with self.assertRaisesRegex(AgentError, "fleet_q_cache_binding_changed"):
+                            server_module.fleet_series_plan(**(kwargs | {"q_cache_binding_sha256": "f" * 64}))
+                        before = [cache.stat().st_ino for cache, _ in inodes]
+                        planned = server_module.fleet_series_plan(**kwargs)
+                        self.assertEqual((planned["create_count"], planned["update_count"], planned["remove_count"]), (0, 3, 0))
+                        self.assertEqual(before, [cache.stat().st_ino for cache, _ in inodes])
+                        self.assertEqual(list(archive.iterdir()), [])
+                        with (
+                            patch.object(server_module, "apply_q_series_update", side_effect=crash_apply),
+                            self.assertRaises(SyntheticCrash),
+                        ):
+                            server_module.fleet_series_apply(**kwargs)
+                        self.assertEqual(server_module.fleet_recovery_status()["state"], "inplace_pending")
+                        self.assertTrue(server_module.fleet_recovery_status()["blocking"])
+                        with server_module.fleet_mutation_lock():
+                            self.assertFalse(server_module.fleet_recovery_status()["blocking"])
+                        self.assertTrue(observer.called)
+                        for call in observer.call_args_list:
+                            self.assertTrue(set(legacy_wrappers.values()) <= call.args[1])
+                        expected = tomllib.loads((homes["q1"] / "config.toml").read_text())
+                        agent = server_module.build_inventory(service.load(), pool).agents["q1"]
+                        self.assertTrue(server_module._fleet_q_cache_config_allowed(agent, expected))
+                        self.assertFalse(server_module._fleet_q_cache_config_allowed(
+                            agent, expected | {"plugins": {"custom": {"enabled": True}}},
+                        ))
+                        self.assertFalse(server_module._fleet_q_cache_config_allowed(
+                            agent, expected | {"mcp_servers": {"other": {"command": "/q1/plugins/command"}}},
+                        ))
+                        parked, = archive.iterdir()
+                        committed = point == "after_cas"
+                        self.assertEqual(service.load().generation, 4 if committed else 3)
+                        for index, (source, inode) in enumerate(inodes):
+                            destination = parked / f"cache-{index}"
+                            self.assertEqual((destination if committed else source).stat().st_ino, inode)
+                            self.assertFalse((source if committed else destination).exists())
 
     def test_fleet_q_series_cas_outcomes_reconcile_without_runtime_loss(self) -> None:
         from the_hive.fleet_service import FleetConflictError
@@ -14472,6 +14771,52 @@ google_accounts:
                         expected_home_stat=descriptor.home.lstat(),
                     )
             self.assertEqual(managed_home_tree_for_test(descriptor.home), before)
+
+    def test_gemini_empty_legacy_directory_policy_is_bound_to_the_known_home(self) -> None:
+        files = {"skills/.portable/agents/existing/SKILL.md"}
+        directories = server_module._fleet_artifact_directories(dict.fromkeys(files))
+        legacy = "skills/.portable/agents/autofix"
+        matching = server_module._fleet_gemini_tree_matches
+        self.assertTrue(matching("h1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("g1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("h1", files, directories | {legacy, f"{legacy}/unexpected"}, (), files))
+
+    def test_gemini_common_preparation_binds_existing_documents_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.GEMINI_CLI, skill_profile="worker"
+            )
+            home = descriptor.home
+            marker_file = home / server_module.FLEET_AGENT_MARKER_FILE
+            projection = server_module.fleet_markdown_projection(descriptor)
+            primary = projection.metadata.provider_artifact_name
+            class_name = projection.metadata.class_artifact_name
+            marker = json.loads(marker_file.read_bytes())
+            marker["schema_version"] = 1
+            marker.pop("common_policy")
+            for name in (primary, class_name):
+                content = b"old Common policy home document\n"
+                (home / name).write_bytes(content)
+                marker["files"][name] = hashlib.sha256(content).hexdigest()
+            marker_file.write_text(json.dumps(marker))
+            before = managed_home_tree_for_test(home)
+            update = server_module._fleet_gemini_common_update(descriptor)
+            self.assertIsNotNone(update)
+            self.assertEqual(update.class_name, class_name)
+            self.assertEqual(update.instructions, projection.artifacts[primary])
+            self.assertEqual(update.class_instructions, projection.artifacts[class_name])
+            result = json.loads(update.marker)
+            self.assertEqual(result["schema_version"], 2)
+            self.assertEqual(result["managed_files"], marker["managed_files"])
+            self.assertEqual(
+                {name for name, value in result["files"].items() if value != marker["files"][name]},
+                {primary, class_name},
+            )
+            self.assertEqual(managed_home_tree_for_test(home), before)
+            wrapper = home / "gemini"
+            wrapper.write_bytes(wrapper.read_bytes() + b"# not marker-bound\n")
+            with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                server_module._fleet_gemini_common_update(descriptor)
 
     def test_s2b1_home_rejects_internally_consistent_stale_policy_and_projection(
         self,
@@ -18991,12 +19336,15 @@ google_accounts:
                 return_value=evidence,
             ) as read_evidence,
         ):
-            result = server_module.fleet_selection_preview(
-                series="a",
-                task_kind="simple",
-                admission_mode="shadow",
-                sp3=True,
-                limit=4,
+            result = server_module.call_validated_tool(
+                "agent_selection_preview",
+                {
+                    "series": "a",
+                    "task_kind": "simple",
+                    "admission_mode": "shadow",
+                    "sp3": True,
+                    "limit": 4,
+                },
             )
 
         read_evidence.assert_called_once()
@@ -19132,8 +19480,14 @@ google_accounts:
                 server_module, "read_usage_evidence_v2", return_value=evidence
             ) as read_evidence,
         ):
-            result = server_module.fleet_selection_preview(
-                series="a", task_kind="simple", admission_mode="enforced", sp3=True
+            result = server_module.call_validated_tool(
+                "agent_selection_preview",
+                {
+                    "series": "a",
+                    "task_kind": "simple",
+                    "admission_mode": "enforced",
+                    "sp3": True,
+                },
             )
 
         read_evidence.assert_called_once()
@@ -22295,7 +22649,7 @@ google_accounts:
 
         self.assertEqual(
             (decision.class_id, decision.lifecycle, decision.model, decision.reasoning),
-            ("gottbiene", "persistent", "gpt-6.1-sol", "max"),
+            ("gottbiene", "persistent", "gpt-6-sol", "max"),
         )
 
     def test_verified_rpc_binds_teamleader_principal_to_tool_call(self) -> None:
@@ -23341,7 +23695,8 @@ google_accounts:
                 )
                 self.assertEqual(completed.returncode, 0, completed.stderr)
                 output = set(completed.stdout.splitlines())
-                self.assertIn(f"TMPDIR={temp_dir}", output)
+                for name in ("TMPDIR", "TMP", "TEMP"):
+                    self.assertIn(f"{name}={temp_dir}", output)
                 self.assertIn("THE_HIVE_MCP=1", output)
                 self.assertIn("CODEX_AGENT_MCP=1", output)
                 if managed:
@@ -23660,6 +24015,56 @@ google_accounts:
             meta_written = (meta_dir / "a.json").exists()
 
         self.assertFalse(meta_written)
+
+    def test_managed_codex_resolves_exact_generated_fleet_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            target = Path(tmp) / "codex-native"
+            wrapper = descriptor.home / "codex"
+            expected = server_module.fleet_wrapper_text(descriptor, target)
+            wrapper.write_text(expected)
+            with self.subTest("exact Fleet renderer"):
+                self.assertEqual(
+                    server_module._managed_codex_configured_binary(
+                        descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                        fleet_descriptor=descriptor,
+                    ),
+                    target,
+                )
+            wrapper.write_text(expected.replace(' --no-daemon "$@"', ' "$@"'))
+            with self.assertRaisesRegex(AgentError, "managed_codex_runner_metadata_invalid"):
+                server_module._managed_codex_configured_binary(
+                    descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                    fleet_descriptor=descriptor,
+                )
+
+    def test_generated_fleet_wrapper_keeps_daemon_guard_across_runtime_generations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            runtime = Path(tmp) / "the-hive-runtime"
+            target = Path(tmp) / "codex-native"
+            wrappers = []
+            for version in ("a" * 40, "b" * 40):
+                with patch.object(server_module, "repo_root", return_value=runtime / "generations" / version):
+                    wrappers.append(server_module.fleet_wrapper_text(descriptor, target))
+            self.assertEqual(wrappers[0], wrappers[1])
+            self.assertIn(f"{runtime}/the-hive-mcp _guard-codex-daemon-free {descriptor.home}", wrappers[0])
+            self.assertNotIn("/generations/", wrappers[0])
+
+    def test_fleet_daemon_guard_command_uses_existing_home_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            request = ["_guard-codex-daemon-free", str(home), sys.executable]
+            self.assertEqual(server_module.main_cli(request), 76)
+            write_codex_no_daemon_config_for_test(home)
+            self.assertEqual(server_module.main_cli(request), 0)
+            (home / "skills").mkdir(mode=0o700)
+            (home / "skills/.system").mkdir(mode=0o755)
+            self.assertEqual(server_module.main_cli(request), 76)
 
     def test_managed_codex_resolves_native_elf_from_static_package_metadata(
         self,
@@ -24126,6 +24531,47 @@ google_accounts:
 
         self.assertEqual(start.call_args.kwargs["name"], "Seraphina")
         self.assertTrue(start.call_args.kwargs["confirm_home_refresh"])
+
+    def test_start_reuses_existing_sufficient_effort_on_implicit_request(self) -> None:
+        lease = {"state": "held", "held_by_this_server": True}
+        active_meta = {
+            "agent_class": "arbeitsbiene",
+            "model": "gpt-6-luna",
+            "model_reasoning_effort": "xhigh",
+        }
+        decision = server_module.ResolutionDecision(
+            "arbeitsbiene", "persistent", "gpt-6-luna", "low",
+            ("reasoning_defaulted",), False, "arbeitsbiene", "persistent", None, None,
+        )
+        with (
+            patch("the_hive.server.require_fleet_recovery_ready"),
+            patch("the_hive.server.canonical_agent_id", return_value="a1"),
+            patch("the_hive.server._headless_descriptor", return_value=None),
+            patch("the_hive.server._ollama_descriptor", return_value=None),
+            patch("the_hive.server.require_authenticated_agent_for_mutation", return_value={}),
+            patch("the_hive.server.ensure_agent_not_blocked_by_codex_usage"),
+            patch(
+                "the_hive.server._resolver_target_selection_inputs",
+                return_value=("arbeitsbiene", None),
+            ),
+            patch("the_hive.server.resolve_runtime_agent_selection", return_value=decision),
+            patch("the_hive.server.claim_agent", return_value={"status": "held", "lease": lease}),
+            patch("the_hive.server.agent_config", return_value={"session": "a1"}),
+            patch("the_hive.server.tmux_alive", return_value=True),
+            patch("the_hive.server._require_model_runner_admission"),
+            patch("the_hive.server.read_meta", return_value=active_meta),
+            patch(
+                "the_hive.server.start_agent",
+                return_value={"status": "already_running", "meta": active_meta},
+            ),
+        ):
+            result = server_module._start_agent_with_lease_unlocked(
+                "a1", agent_class="arbeitsbiene", lifecycle="persistent", complexity="simple"
+            )
+
+        self.assertEqual(result["status"], "already_running")
+        self.assertEqual(result["selection"]["reasoning"], "xhigh")
+        self.assertIsNone(result["selection"]["requested"]["reasoning"])
 
     def test_cli_start_threads_home_refresh_confirmation_as_boolean(self) -> None:
         with (
@@ -29979,6 +30425,31 @@ google_accounts:
         self.assertIsNotNone(processes)
         self.assertEqual([item["pid"] for item in processes], [100])
 
+    def test_q_move_does_not_infer_idle_during_legacy_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "q1"
+            home.mkdir()
+            process = root / "proc" / "108"
+            process.mkdir(parents=True)
+            (process / "status").write_text(f"Name:\ttaskset\nUid:\t{os.getuid()}\nState:\tR\n")
+            (process / "environ").write_bytes(b"")
+            (process / "cwd").symlink_to(root)
+            self.assertEqual(server_module.pool_home_processes(home, process.parent), [])
+            self.assertIsNone(server_module.pool_home_processes(
+                home, process.parent, require_legacy_exec_visible=True,
+            ))
+            with patch.object(server_module, "read_proc_status", side_effect=[
+                {"Name": "taskset", "Uid": str(os.getuid()), "State": "R"}, {},
+            ]):
+                self.assertIsNone(server_module.pool_home_processes(
+                    home, process.parent, require_legacy_exec_visible=True,
+                ))
+            (process / "environ").write_bytes(f"CODEX_HOME={home}\0".encode())
+            self.assertEqual(len(server_module.pool_home_processes(
+                home, process.parent, require_legacy_exec_visible=True,
+            )), 1)
+
     @patch("the_hive.server.read_proc_environ", return_value=None)
     def test_pool_home_processes_uses_cwd_when_environment_is_unreadable(
         self, _mock_read_proc_environ
@@ -31464,6 +31935,7 @@ google_accounts:
             class_id="arbeitsbiene",
             model=DEFAULT_AGENT_MODEL,
             reasoning=DEFAULT_AGENT_MODEL_EFFORT,
+            requested_reasoning=None,
         )
         with (
             patch(
@@ -32616,6 +33088,24 @@ google_accounts:
 
                 self.assertEqual(managed_home_tree_for_test(home), before)
 
+    def test_attested_codex_cache_qualifies_only_its_required_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(Path(tmp), server_module.RunnerKind.CODEX_CLI)
+            home = descriptor.home
+            skills = home / "skills"
+            skills.mkdir(mode=0o700)
+            (skills / ".system").mkdir(mode=0o755)
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                managed = set(json.loads((home / server_module.FLEET_AGENT_MARKER_FILE).read_bytes())["files"])
+                with patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))):
+                    server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+                    (skills / "unbound").mkdir(mode=0o700)
+                    with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                        server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+            finally:
+                os.close(fd)
+
     def test_current_home_with_active_root_fails_before_runner_without_class_refresh(
         self,
     ) -> None:
@@ -32651,7 +33141,22 @@ google_accounts:
                 "session": descriptor.session,
             }
 
+            lease = {"lease_id": "fixture-lease"}
+            admission = SimpleNamespace(
+                resource=SimpleNamespace(agent_id=descriptor.agent_id, model_id=server_module.DEFAULT_AGENT_MODEL),
+                repo_id="fixture-repo",
+                lease_context=SimpleNamespace(expected_state="claimed", lease_id=lease["lease_id"]),
+            )
+            resources = Mock(spec=server_module.ResourceGateRuntime)
             with (
+                patch(
+                    "the_hive.admission_runtime.current_native_execution",
+                    return_value=(object(), admission),
+                ),
+                patch.object(server_module, "_RESOURCE_GATE_RUNTIME", Mock(get=lambda: resources)),
+                patch.object(server_module, "_require_agent_lease_binding") as lease_guard,
+                patch.object(server_module, "_hold_server_lifecycle_inputs", new=contextlib.nullcontext),
+                patch.object(server_module, "spawn_admission_lock", new=contextlib.nullcontext),
                 patch.object(server_module, "AGENT_POOL_ROOT", pool),
                 patch.object(server_module, "RAW_DIR", raw_dir),
                 patch.object(server_module, "require_fleet_recovery_ready"),
@@ -32684,9 +33189,10 @@ google_accounts:
             ):
                 with self.assertRaisesRegex(AgentError, "^fleet_home_content_invalid$"):
                     server_module._start_agent_unlocked(
-                        descriptor.agent_id, cwd=str(root)
+                        descriptor.agent_id, cwd=str(root), lease=lease
                     )
 
+            lease_guard.assert_called_once_with(descriptor.agent_id, lease)
             start_scope.assert_not_called()
 
     def test_current_class_materialization_checks_active_roots_before_noop(
@@ -32718,6 +33224,7 @@ google_accounts:
                         expected_pool_parent_stat=pool.parent.lstat(),
                         expected_pool_root_stat=pool.lstat(),
                         expected_home_stat=descriptor.home.lstat(),
+                        model_reasoning_effort="xhigh",
                     )
 
             self.assertEqual(managed_home_tree_for_test(descriptor.home), before)
@@ -33516,7 +34023,7 @@ google_accounts:
             )
             descriptor = dataclass_replace(
                 legacy_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="generic",
             )
             home = descriptor.home
@@ -34090,7 +34597,7 @@ google_accounts:
             pool, old_descriptor, _inventory = write_managed_class_home_for_test(root)
             descriptor = dataclass_replace(
                 old_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="worker",
             )
             home = descriptor.home
@@ -34137,7 +34644,7 @@ google_accounts:
 
             refreshed = json.loads(marker_path.read_text(encoding="utf-8"))
             self.assertTrue(changed)
-            self.assertEqual(refreshed["model"], "gpt-5.6-luna")
+            self.assertEqual(refreshed["model"], "gpt-6-luna")
             self.assertEqual(refreshed["runtime_skill_profile"], "worker")
             self.assertIn("AGENTS.class-worker.md", refreshed["managed_files"])
             self.assertNotIn("AGENTS.class-teamleiterin.md", refreshed["managed_files"])
@@ -34148,7 +34655,7 @@ google_accounts:
             pool, old_descriptor, _inventory = write_managed_class_home_for_test(root)
             descriptor = dataclass_replace(
                 old_descriptor,
-                model="gpt-5.6-luna",
+                model="gpt-6-luna",
                 skill_profile="generic",
             )
             home = descriptor.home
@@ -34188,7 +34695,7 @@ google_accounts:
                 )
                 descriptor = dataclass_replace(
                     old_descriptor,
-                    model="gpt-5.6-luna",
+                    model="gpt-6-luna",
                     skill_profile="generic",
                 )
                 home = descriptor.home
@@ -34270,7 +34777,7 @@ google_accounts:
                 )
                 descriptor = dataclass_replace(
                     old_descriptor,
-                    model="gpt-5.6-luna",
+                    model="gpt-6-luna",
                     skill_profile="generic",
                 )
                 home = descriptor.home
@@ -38812,7 +39319,7 @@ google_accounts:
                             {
                                 "hook_event_name": "PreToolUse",
                                 "tool_name": "spawn_agent",
-                                "tool_input": {"task": "parallel"},
+                                "tool_input": {"task": "parallel", "model": "gpt-6-luna"},
                                 "session_id": parent_session,
                                 "cwd": "/tmp",
                             }
@@ -42746,9 +43253,15 @@ class CliLifecycleTest(unittest.TestCase):
             },
         )
 
+    def test_cli_assign_write_explicit_persistent_luna_xhigh_keeps_matching_session(self):
+        self._assert_cli_assign_keeps_persistent_luna_xhigh(explicit=True)
+
+    def test_cli_assign_write_implicit_effort_keeps_matching_persistent_session(self):
+        self._assert_cli_assign_keeps_persistent_luna_xhigh(explicit=False)
+
     @patch("the_hive.server.print_json")
-    def test_cli_assign_write_explicit_persistent_luna_xhigh_keeps_matching_session(
-        self, mock_print_json
+    def _assert_cli_assign_keeps_persistent_luna_xhigh(
+        self, mock_print_json, *, explicit: bool
     ) -> None:
         mock_print_json.return_value = 0
         lease = {"state": "held", "holder": "test", "held_by_this_server": True}
@@ -42781,8 +43294,6 @@ class CliLifecycleTest(unittest.TestCase):
             "persistent",
             "--model",
             "gpt-6-luna",
-            "--reasoning-effort",
-            "xhigh",
             "--allow-unauthenticated",
             "--complexity",
             "complex",
@@ -42793,6 +43304,9 @@ class CliLifecycleTest(unittest.TestCase):
             "--low-risk",
             "--root-cause-known",
         ]
+
+        if explicit:
+            argv.extend(("--reasoning-effort", "xhigh"))
 
         patches = [
             patch("the_hive.server._fleet_initialize_recovery_startup_state"),
@@ -42814,7 +43328,7 @@ class CliLifecycleTest(unittest.TestCase):
             ),
             patch(
                 "the_hive.server.ensure_assignment_session_model",
-                return_value={"status": "unchanged"},
+                wraps=server_module.ensure_assignment_session_model,
             ),
             patch(
                 "the_hive.server.agent_config",
@@ -42848,11 +43362,15 @@ class CliLifecycleTest(unittest.TestCase):
             stack.enter_context(attested_codex_model_reader_for_test("d254-cli-a1"))
             for item in patches:
                 stack.enter_context(item)
+            ensure_session = server_module.ensure_assignment_session_model
             reserve = stack.enter_context(
                 patch("the_hive.server.reserve_managed_replacement")
             )
             run_tmux = stack.enter_context(patch("the_hive.server.run_tmux"))
             start_agent = stack.enter_context(patch("the_hive.server.start_agent"))
+            restart = stack.enter_context(
+                patch("the_hive.server._restart_assignment_session_after_capacity_probe")
+            )
             try:
                 result = main_cli(argv)
             except SystemExit as exc:
@@ -42872,8 +43390,18 @@ class CliLifecycleTest(unittest.TestCase):
             ("arbeitsbiene", "persistent", "gpt-6-luna", "xhigh"),
         )
         self.assertEqual(assignment["model_switch"]["status"], "unchanged")
+        self.assertEqual(ensure_session.call_args.kwargs["reasoning_effort"], "xhigh")
+        self.assertEqual(
+            assignment["selection"]["requested"]["reasoning"], "xhigh" if explicit else None
+        )
+        if not explicit:
+            selection = assignment["selection"]
+            self.assertIn("existing_session_reasoning_reused", selection["reason_codes"])
+            recorded = server_module._sanitize_assignment_selection(selection)
+            self.assertIn("existing_session_reasoning_reused", recorded["reason_codes"])
         reserve.assert_not_called()
         start_agent.assert_not_called()
+        restart.assert_not_called()
         self.assertFalse(
             any(
                 call.args and call.args[0] and call.args[0][0] == "kill-session"
@@ -46985,6 +47513,7 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_path),
+                patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
                 patch(
                     "the_hive.server._worktree_lifecycle_store",
                     return_value=WorktreeLifecycleStore(
@@ -49632,7 +50161,13 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         (home / ".local" / "lib").mkdir(mode=0o700, parents=True, exist_ok=True)
         pin_store = home / ".local" / "state" / "the-hive" / "hook-session-pins-v1"
         if not pin_store.exists():
-            installer["HookSessionPinStoreV1"].create_at(pin_store)
+            host_parent = root / "fixture-host"
+            host_parent.mkdir(mode=0o700)
+            host_store = HiveStateStore(host_parent / "state")
+            with patch.object(
+                HiveStateStore, "canonical_host", return_value=host_store
+            ):
+                installer["HookSessionPinStoreV1"].create_at(pin_store)
         release_root = home / ".local" / "lib" / "the-hive-runtime"
         installer["_build_runtime_image"](
             repository=self._release_source_root,
@@ -50710,10 +51245,9 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
             target = Path(tmpdir) / "systemd-user"
             target.mkdir()
             for name in (self.service_name, self.slice_name):
-                source = source_root / "systemd" / "user" / name
                 destination = target / name
-                destination.write_bytes(source.read_bytes())
-                destination.chmod(stat.S_IMODE(source.stat().st_mode))
+                destination.write_bytes(self._release_unit_bytes(name))
+                destination.chmod(0o644)
             states = self._states(service_state="active", service_enabled="enabled")
             states[self.service_name].update(
                 {
@@ -50757,8 +51291,27 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
                 result = server_module.resource_monitor_status(
                     root=source_root, systemd_user_dir=target
                 )
+                monitor_unit = target / self.service_name
+                template = source_root / "systemd" / "user" / self.service_name
+                monitor_unit.write_bytes(template.read_bytes())
+                stale = server_module.resource_monitor_status(
+                    root=source_root, systemd_user_dir=target
+                )
+                with patch.object(
+                    server_module,
+                    "_resource_monitor_read_release_sources",
+                    side_effect=AgentError("resource_monitor_release_binding_invalid"),
+                ):
+                    untrusted = server_module.resource_monitor_status(
+                        root=source_root, systemd_user_dir=target
+                    )
 
         self.assertTrue(result["ok"])
+        self.assertTrue(result["checks"]["monitor_unit"]["materialized"])
+        self.assertFalse(stale["ok"])
+        self.assertEqual(stale["checks"]["monitor_unit"]["state"], "stale")
+        self.assertFalse(untrusted["ok"])
+        self.assertEqual(untrusted["checks"]["monitor_unit"]["state"], "source_invalid")
         self.assertTrue(result["checks"]["slice_runtime"]["real_fragment"])
         self.assertTrue(result["checks"]["slice_runtime"]["monitor_child"])
         self.assertTrue(result["checks"]["snapshot"]["fresh"])
@@ -50771,17 +51324,24 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
     def test_doctor_requires_manual_hook_trust_or_new_session_without_fresh_native_coverage(
         self,
     ) -> None:
-        with patch.object(
-            server_module,
-            "native_hook_coverage_status",
-            return_value={
-                "manifest_installed": True,
-                "fresh_native_coverage": False,
-                "coverage_state": "stale",
-                "action": "manual_hook_trust_or_new_session_required",
-                "ok": False,
-            },
-            create=True,
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=()),
+            ),
+            patch.object(
+                server_module,
+                "native_hook_coverage_status",
+                return_value={
+                    "manifest_installed": True,
+                    "fresh_native_coverage": False,
+                    "coverage_state": "stale",
+                    "action": "manual_hook_trust_or_new_session_required",
+                    "ok": False,
+                },
+            ),
         ):
             result = server_module.doctor()
 
@@ -50793,16 +51353,23 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         self.assertEqual(check["action"], "manual_hook_trust_or_new_session_required")
 
     def test_doctor_accepts_fresh_v2_native_session_coverage(self) -> None:
-        with patch.object(
-            server_module,
-            "native_hook_coverage_status",
-            return_value={
-                "manifest_installed": True,
-                "fresh_native_coverage": True,
-                "coverage_state": "fresh_v2",
-                "ok": True,
-            },
-            create=True,
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=()),
+            ),
+            patch.object(
+                server_module,
+                "native_hook_coverage_status",
+                return_value={
+                    "manifest_installed": True,
+                    "fresh_native_coverage": True,
+                    "coverage_state": "fresh_v2",
+                    "ok": True,
+                },
+            ),
         ):
             result = server_module.doctor()
 
@@ -50812,6 +51379,58 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
         self.assertTrue(check["manifest_installed"])
         self.assertTrue(check["fresh_native_coverage"])
         self.assertNotIn("action", check)
+
+    @staticmethod
+    def _unavailable_mcp_health():
+        return SimpleNamespace(
+            canonical_cli_available=True,
+            client_binding_available=False,
+            registration={"reason": "fixture", "ok": False},
+            client_config={"name": "mcp_client_configuration", "ok": False},
+        )
+
+    def test_doctor_reports_unavailable_tmux_route_and_keeps_other_checks(self) -> None:
+        with (
+            patch.object(server_module, "_read_bound_mcp_health", return_value=self._unavailable_mcp_health()),
+            patch.object(server_module, "raw_log_retention_status", return_value={}),
+            patch.object(
+                server_module, "current_agent_inventory",
+                return_value=SimpleNamespace(agent_ids=("a",)),
+            ),
+            patch.object(
+                server_module, "agent_config",
+                return_value={"session": "fixture-a", "home": self._lease_layout_root, "runner": Path("/bin/sh")},
+            ),
+            patch.object(
+                server_module, "agent_home_process_summary",
+                return_value={
+                    "home": "not_returned",
+                    "process_count": 0,
+                    "external_process_count": 0,
+                    "managed_process_count": 0,
+                    "external_processes": [],
+                    "external_processes_truncated": False,
+                },
+            ),
+            patch.object(
+                server_module, "tmux_alive",
+                side_effect=AgentError("private tmux routing metadata is invalid"),
+            ),
+            patch.object(
+                server_module, "pane_pid", side_effect=AssertionError("route unavailable")
+            ),
+            patch.object(server_module, "native_hook_coverage_status", return_value={"ok": True}),
+        ):
+            result = server_module.doctor()
+
+        checks = {check["name"]: check for check in result["checks"]}
+        self.assertIsNone(checks["agent_a_tmux_session_state"]["running"])
+        self.assertFalse(checks["agent_a_tmux_session_state"]["ok"])
+        self.assertEqual(
+            checks["agent_a_single_identity_guard"]["state"], "tmux_routing_unavailable"
+        )
+        self.assertFalse(checks["agent_a_single_identity_guard"]["ok"])
+        self.assertTrue(checks["native_hook_coverage"]["ok"])
 
     def test_install_resource_monitor_rolls_back_when_parent_rebound_before_daemon_reload(
         self,
@@ -53437,6 +54056,63 @@ def test_d236_ollama_model_runner_admission_rejects_wrong_model_or_runner() -> N
     assert wrong_runner.missing_factor == "provider_runner_binding"
 
 
+@pytest.mark.parametrize(
+    ("model", "missing_factor"),
+    [
+        ("gpt-oss:20b", "model_removed_or_disabled"),
+        ("gpt-6-astra", "astra_exception_unattested"),
+    ],
+)
+@pytest.mark.parametrize("enforce_ollama_resource", [True, False])
+def test_ollama_existing_model_binding_obeys_gpt_policy(
+    model: str, missing_factor: str, enforce_ollama_resource: bool
+) -> None:
+    descriptor = SimpleNamespace(
+        runner=server_module.RunnerKind.CODEX_CLI,
+        provider=server_module.Provider.OLLAMA_LOCAL,
+        model=model,
+    )
+    with patch.object(
+        server_module, "ollama_resource_status", return_value={"allowed": True}
+    ) as resource_gate:
+        admission = server_module._model_runner_admission(
+            "o1",
+            model,
+            descriptor=descriptor,
+            enforce_ollama_resource=enforce_ollama_resource,
+        )
+
+    assert admission.allowed is False
+    assert admission.evidence_source == "model_policy"
+    assert admission.missing_factor == missing_factor
+    resource_gate.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("model", "reason"),
+    [
+        ("gpt-oss:20b", "retired_model_unavailable"),
+        ("gpt-6-astra", "astra_exception_unattested"),
+    ],
+)
+def test_ollama_benchmark_rejects_unqualified_gpt_before_execution(
+    model: str, reason: str
+) -> None:
+    with (
+        patch.object(server_module, "system_resource_snapshot") as snapshot,
+        patch.object(
+            server_module,
+            "_run_bounded_stdout_command",
+            side_effect=AssertionError("benchmark must not execute a disallowed model"),
+        ) as command,
+        pytest.raises(AgentError, match=f"^{reason}$"),
+    ):
+        server_module.ollama_local_benchmark(model=model)
+
+    snapshot.assert_not_called()
+    command.assert_not_called()
+
+
 def test_d244_ollama_model_runner_admission_keeps_resource_gate_for_lifecycle() -> None:
     descriptor = server_module.AgentDescriptor(
         agent_id="o1",
@@ -53515,6 +54191,154 @@ def test_d244_ollama_communication_status_skips_resource_admission() -> None:
         == "not_required_for_pure_communication"
     )
     local_gate.assert_not_called()
+
+
+@pytest.mark.parametrize("enter", [True, False])
+@pytest.mark.parametrize("report", [False, True])
+def test_send_does_not_reuse_astra_for_an_unqualified_prompt(
+    enter: bool, report: bool
+) -> None:
+    descriptor = SimpleNamespace(provider=server_module.Provider.OPENAI_CHATGPT)
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(server_module, "require_invocation_status"),
+        patch.object(
+            server_module, "agent_config", return_value={"session": "a1-session"}
+        ),
+        patch.object(
+            server_module, "agent_lifecycle_lock", return_value=contextlib.nullcontext()
+        ),
+        patch.object(server_module, "tmux_alive", return_value=True),
+        patch.object(server_module, "require_managed_tmux_session"),
+        patch.object(
+            server_module, "wait_agent_input_ready", return_value={"ready": True}
+        ),
+        patch.object(
+            server_module,
+            "current_agent_inventory",
+            return_value=SimpleNamespace(agents={"a1": descriptor}),
+        ),
+        patch.object(server_module, "read_meta", return_value={"model": "gpt-6-astra"}),
+        patch.object(server_module, "_require_send_admission_binding"),
+        patch.object(
+            server_module,
+            "_tmux_args_for_session",
+            side_effect=lambda _session, args: args,
+        ),
+        patch.object(
+            server_module,
+            "run_tmux",
+            side_effect=AssertionError("unqualified input must not reach Astra"),
+        ) as sink,
+        pytest.raises(AgentError, match="^astra_exception_unattested$"),
+    ):
+        if report:
+            request_agent_report(
+                "a1",
+                "not-an-assignment\nDo a different task",
+                enter=enter,
+                lease={"state": "held"},
+            )
+        else:
+            send_agent("a1", "New task", enter=enter)
+
+    sink.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "text", ["/model", "  /MoDeL gpt-6.1-terra", "/", "/mo"]
+)
+def test_send_agent_rejects_direct_model_controls_and_draft_prefixes(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AssertionError("model controls must not reach agent admission"),
+        ) as admission,
+        pytest.raises(AgentError, match="^agent_model_change_requires_resolution$"),
+    ):
+        send_agent("a1", text, enter=False)
+
+    admission.assert_not_called()
+
+
+@pytest.mark.parametrize("draft", ["/", "/mo", "/model"])
+def test_tui_input_is_not_ready_with_a_pending_model_command(draft: str) -> None:
+    prompt = (
+        "› /model         choose what model and reasoning effort to use\n"
+        f"› {draft}\n"
+        "  GPT-6.2-Sol medium · ~/work"
+    )
+    assert server_module.tui_accepts_input(prompt) is False
+
+
+def test_tui_input_is_ready_with_an_ordinary_draft_after_model_command_history() -> None:
+    prompt = "› /model\n› Explain the result\n  GPT-6.2-Sol medium · ~/work"
+    assert server_module.tui_accepts_input(prompt) is True
+
+
+@pytest.mark.parametrize(
+    "text", ["Explain /model", "/model-guide.md", "/status", "Line one\r\nLine two"]
+)
+def test_send_agent_preserves_text_that_does_not_switch_models(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AgentError("ordinary prompt admission reached"),
+        ),
+        pytest.raises(AgentError, match="^ordinary prompt admission reached$"),
+    ):
+        send_agent("a1", text)
+
+
+@pytest.mark.parametrize("text", ["\x15/model", "\x1b[200~/model", "draft\r/model"])
+def test_send_agent_rejects_embedded_terminal_controls(text: str) -> None:
+    with (
+        patch.object(server_module, "canonical_agent_id", return_value="a1"),
+        patch.object(
+            server_module,
+            "require_invocation_status",
+            side_effect=AssertionError("terminal controls must not reach agent admission"),
+        ) as admission,
+        pytest.raises(AgentError, match="^agent_text_terminal_control_unavailable$"),
+    ):
+        send_agent("a1", text)
+
+    admission.assert_not_called()
+
+
+def test_astra_report_requires_the_current_qualified_assignment() -> None:
+    assignment_id = "20261203T100005000000Z-a1"
+    record = {
+        "assignment_id": assignment_id,
+        "created_at_utc": "2026-12-03T10:00:05+00:00",
+        "submitted": True,
+        "model": "gpt-6-astra",
+        "selection": {
+            "model": "gpt-6-astra",
+            "reason_codes": ["astra_no_qualified_alternative"],
+        },
+    }
+    with patch.object(
+        server_module, "list_assignments", return_value={"records": [record]}
+    ):
+        server_module._require_astra_assignment_report(
+            "a1", assignment_id, "gpt-6-astra", "2026-12-03T10:00:00+00:00"
+        )
+        with pytest.raises(AgentError, match="^astra_exception_unattested$"):
+            server_module._require_astra_assignment_report(
+                "a1", assignment_id, "gpt-6-astra", "2026-12-03T10:00:10+00:00"
+            )
+        with pytest.raises(AgentError, match="^astra_exception_unattested$"):
+            server_module._require_astra_assignment_report(
+                "a1",
+                "20261203T100003000000Z-a1",
+                "gpt-6-astra",
+                "2026-12-03T10:00:00+00:00",
+            )
 
 
 def test_d244_ollama_pure_send_skips_resource_gate_but_keeps_model_runner_binding() -> (

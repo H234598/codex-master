@@ -174,6 +174,27 @@ class ControlCatalogTest(unittest.TestCase):
         scope = next(field for field in scope_check.fields if field.name == "scope")
         self.assertIsInstance(scope.default, tuple)
 
+    def test_fleet_q_digest_is_validated_by_the_control_catalog(self) -> None:
+        catalog = {tool.name: tool for tool in compile_catalog(TOOLS)}
+        arguments = {
+            "prefix": "q",
+            "count": 3,
+            "runner": "codex_cli",
+            "provider": "codex",
+            "model": "gpt-6-sol",
+            "expected_generation": 1,
+        }
+        name = "q_cache_binding_sha256"
+        for tool_name in ("fleet_series_plan", "fleet_series_apply"):
+            tool = catalog[tool_name]
+            with self.subTest(tool=tool_name):
+                self.assertEqual(serialize_arguments(tool, arguments), arguments)
+                qualified = {**arguments, name: "a0" * 32}
+                self.assertEqual(serialize_arguments(tool, qualified), qualified)
+                for bad in ("a" * 63, "A" * 64, "x" * 64, "a" * 63 + "\n"):
+                    with self.assertRaisesRegex(CatalogError, "SHA-256"):
+                        serialize_arguments(tool, {**arguments, name: bad})
+
     def test_descriptor_display_text_and_catalog_size_are_bounded(self) -> None:
         catalog = compile_catalog(
             [tool_fixture(description="x" * (MAX_DESCRIPTOR_TEXT_CHARS + 100))]

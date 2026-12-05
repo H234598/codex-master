@@ -18,6 +18,9 @@ from typing import Any, Iterator
 
 from the_hive.usage_snapshot import (
     UsageEvidenceV2,
+    _Invalid,
+    _canonical_manifest,
+    _matches_producer_identity,
     _pool_authority_v2,
     _source_inputs_v2,
 )
@@ -25,9 +28,9 @@ from the_hive.usage_snapshot import (
 
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"
+    "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-d08706fbbc4e7b99"
+_PRODUCER_RELEASE_ID = "0.6.542-3ac86de25534f656"
 _SPARK_POOL = "gpt-5.3-codex-spark"
 _WINDOW_SECONDS = frozenset({18_000, 604_800, 2_592_000})
 _MAX_POINTER_BYTES = 4_096
@@ -493,10 +496,15 @@ def _validate_release_directory(item: os.stat_result) -> None:
         raise _InvalidEvidence("unsafe release directory")
 
 
-def _validate_release_file(item: os.stat_result) -> None:
+def _validate_release_file(item: os.stat_result, relative: str) -> None:
+    allowed_modes = {0o600, 0o700}
+    if relative == "./venv/bin/codex-usage":
+        allowed_modes = {0o700}
+    elif relative.rpartition("/")[0] == "./venv/bin":
+        allowed_modes.add(0o755)
     if (
         not stat.S_ISREG(item.st_mode)
-        or stat.S_IMODE(item.st_mode) not in {0o600, 0o700}
+        or stat.S_IMODE(item.st_mode) not in allowed_modes
         or item.st_uid != os.geteuid()
         or item.st_nlink != 1
         or item.st_size > _MAX_RELEASE_FILE_BYTES
@@ -520,7 +528,7 @@ def _release_tree_digest(
             if not _same_identity(initial, opened):
                 raise _InvalidEvidence("release entry changed before read")
             if stat.S_ISREG(opened.st_mode):
-                _validate_release_file(opened)
+                _validate_release_file(opened, relative)
                 chunks: list[bytes] = []
                 remaining = _MAX_RELEASE_FILE_BYTES + 1
                 while remaining:
@@ -637,7 +645,10 @@ def _verify_active(
         path=integration / "active.json",
         maximum=_MAX_ACTIVE_BYTES,
     )
-    active = _load_canonical_json(payload)
+    try:
+        active = _canonical_manifest(payload)
+    except _Invalid as exc:
+        raise _InvalidEvidence("invalid active manifest") from exc
     if (
         set(active) != _ACTIVE_FIELDS
         or type(active.get("schema_version")) is not int
@@ -671,11 +682,11 @@ def _verify_active(
         "launcher_path": str(release / "venv/bin/codex-usage"),
         "entrypoint_path": str(
             release
-            / "venv/lib/python3.14/site-packages/codex_usage/integration_entrypoint.py"
+            / "venv/lib/python3.15/site-packages/codex_usage/integration_entrypoint.py"
         ),
         "record_path": str(
             release
-            / "venv/lib/python3.14/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD"
+            / "venv/lib/python3.15/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD"
         ),
     }
     if any(active[name] != value for name, value in expected_paths.items()):
@@ -690,11 +701,11 @@ def _verify_active(
         ("launcher_sha256", "./venv/bin/codex-usage"),
         (
             "entrypoint_sha256",
-            "./venv/lib/python3.14/site-packages/codex_usage/integration_entrypoint.py",
+            "./venv/lib/python3.15/site-packages/codex_usage/integration_entrypoint.py",
         ),
         (
             "record_sha256",
-            "./venv/lib/python3.14/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD",
+            "./venv/lib/python3.15/site-packages/codex_usage_integration_producer-0.6.542.dist-info/RECORD",
         ),
     ):
         if (
@@ -731,7 +742,7 @@ def _validate_pointer(pointer: dict[str, Any]) -> None:
 
 
 def _validate_binding_shape(
-    binding: dict[str, Any], *, generation: str
+    binding: dict[str, Any], *, generation: str, historical: bool = False
 ) -> dict[str, Any]:
     if (
         set(binding) != _BINDING_FIELDS
@@ -750,8 +761,9 @@ def _validate_binding_shape(
         or usage.get("usage_binding_schema_version") != 2
         or not _is_hex(usage.get("active_manifest_sha256"), 64)
         or not _is_hex(usage.get("payload_sha256"), 64)
-        or usage.get("source_manifest_sha256") != _PRODUCER_SOURCE_MANIFEST_SHA256
-        or release_id != _PRODUCER_RELEASE_ID
+        or not _matches_producer_identity(
+            release_id, usage.get("source_manifest_sha256"), historical=historical
+        )
         or not isinstance(usage.get("payload_size_bytes"), int)
         or isinstance(usage.get("payload_size_bytes"), bool)
         or not 1 <= usage["payload_size_bytes"] <= _MAX_PAYLOAD_BYTES
@@ -810,6 +822,7 @@ def _validate_generation_sidecars(
     usage: dict[str, Any],
     *,
     now: datetime,
+    historical: bool = False,
     current_account_ids: frozenset[str] | None = None,
 ) -> list[_Proof]:
     source_inputs, source_inputs_proof = _read_private_file_at(
@@ -834,7 +847,7 @@ def _validate_generation_sidecars(
         raise _InvalidEvidence("generation sidecar digest drift")
     try:
         _source_inputs_v2(source_inputs)
-        authority = _pool_authority_v2(authority_bytes, now=now)
+        authority = _pool_authority_v2(authority_bytes, now=now, historical=historical)
     except Exception as exc:
         raise _InvalidEvidence("invalid generation sidecar") from exc
     if (
@@ -879,7 +892,7 @@ def _validate_previous_binding(
         maximum=_MAX_BINDING_BYTES,
     )
     binding = _load_canonical_json(payload)
-    usage = _validate_binding_shape(binding, generation=generation)
+    usage = _validate_binding_shape(binding, generation=generation, historical=True)
     if hashlib.sha256(payload).hexdigest() != digest:
         raise _InvalidEvidence("previous binding drift")
     document_payload, document_proof = _read_private_file_at(
@@ -896,7 +909,7 @@ def _validate_previous_binding(
     document = _load_canonical_json(document_payload)
     _validate_document(document, now=_parse_timestamp(document.get("generated_at")))
     sidecar_proofs = _validate_generation_sidecars(
-        generation_fd, generation_dir, binding, usage, now=now
+        generation_fd, generation_dir, binding, usage, now=now, historical=True
     )
     return [generation_proof, binding_proof, document_proof, *sidecar_proofs]
 
@@ -953,7 +966,7 @@ def _validate_document(
             quality.append("stale" if source_stale else "partial")
             account_index[account_id] = account
             continue
-        if not limits or not trackers or len(limits) > 32 or len(trackers) > 32:
+        if (status == "ok" and not limits) or len(limits) > 32 or len(trackers) > 32:
             raise _InvalidEvidence("missing limit evidence")
         limit_index: dict[tuple[str, int], dict[str, Any]] = {}
         for limit in limits:
@@ -1037,11 +1050,16 @@ def _validate_document(
             )
             if coverage == "stale":
                 tracker_quality = "stale"
-            elif coverage != "complete" or sample_count < 2 or not active_reset:
+            elif tracker_quality != "stale" and (
+                coverage != "complete" or sample_count < 2 or not active_reset
+            ):
                 tracker_quality = "partial"
+        missing_trackers = not trackers or any(
+            key not in tracker_index for key in limit_index if key[0] in {"main", _SPARK_POOL}
+        )
         if source_stale or tracker_quality == "stale":
             quality.append("stale")
-        elif status != "ok" or tracker_quality != "complete":
+        elif status != "ok" or tracker_quality != "complete" or missing_trackers:
             quality.append("partial")
         else:
             quality.append("complete")

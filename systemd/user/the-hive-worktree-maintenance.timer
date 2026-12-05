@@ -1,10 +1,9 @@
 [Unit]
-Description=Daily approved Hive worktree maintenance
+Description=Periodic approved Hive worktree maintenance
 
 [Timer]
-OnCalendar=daily
-Persistent=true
-RandomizedDelaySec=20m
+OnBootSec=120min
+OnUnitInactiveSec=120min
 Unit=the-hive-worktree-maintenance.service
 
 [Install]

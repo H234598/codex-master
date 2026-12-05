@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import base64
 import contextlib
 from dataclasses import dataclass, replace
 from datetime import datetime
 import re
 from threading import RLock
 from pathlib import PurePosixPath
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from the_hive.hive.config import AgentClassProfile
 
 from the_hive.dynamic_pool import (
     AccountPoolBindingV1,
@@ -134,6 +139,7 @@ class ExecutionBinding:
     state: str
     expires_at_utc: str
     account_pool_binding: AccountPoolBindingV1 | None = None
+    admission_revision: int = 0
 
     def __post_init__(self) -> None:
         for value, field in (
@@ -166,6 +172,12 @@ class ExecutionBinding:
             self.account_pool_binding, AccountPoolBindingV1
         ):
             raise PrincipalError("invalid_dynamic_pool_binding")
+        if (
+            type(self.admission_revision) is not int
+            or self.admission_revision < 0
+            or self.admission_revision > 10**12
+        ):
+            raise PrincipalError("invalid_admission_revision")
         try:
             validate_utc_datetime(
                 datetime.fromisoformat(self.expires_at_utc.replace("Z", "+00:00"))
@@ -182,6 +194,7 @@ class ExecutionBinding:
             "agent_id": self.agent_id,
             "model_id": self.model_id,
             "admission_id": self.admission_id,
+            "admission_revision": self.admission_revision,
             "state": self.state,
             "expires_at_utc": self.expires_at_utc,
         }
@@ -218,6 +231,7 @@ def execution_binding_from_admission(
         "active",
         admission.expires_at_utc.isoformat(),
         pool_binding,
+        admission.revision,
     )
 
 
@@ -231,6 +245,7 @@ class PrincipalRegistry:
         self._lock = RLock()
         self._principals: dict[str, Principal] = {}
         self._bindings: dict[str, ExecutionBinding] = {}
+        self._config_transition: dict[str, object] | None = None
         if state is not None:
             self._load()
 
@@ -283,6 +298,144 @@ class PrincipalRegistry:
             self._persist()
             return retired
 
+    def transition_config_generation(
+        self,
+        classes: Mapping[str, AgentClassProfile],
+        *,
+        expected_previous_digest: str,
+        expected_target_digest: str,
+        expected_versions: Mapping[str, int],
+        resume: bool = False,
+    ) -> tuple[Principal, ...]:
+        """Explicit full-set CAS against the accepted protection-owner config.
+
+        Digests and versions are assertions, never a configuration source.
+        Retain the original assertions for an explicit ``resume=True`` retry:
+        only the exact target at each original version plus one is confirmed
+        again without advancing its records.
+        Unreleased bindings block even when their wall-clock lease expired.
+        A persistence error is an uncertain outcome; reload and resume rather
+        than issuing another transition with newly observed target versions.
+        """
+        from the_hive.hive.config import load_hive_config_bytes
+        from the_hive.hive.runtime import _expected_principals, _open_runtime_protection
+
+        if self._state is None:
+            raise PrincipalError("principal_transition_persistence_required")
+        if (
+            type(resume) is not bool
+            or not isinstance(expected_versions, Mapping)
+            or any(
+                type(value) is not str or not _DIGEST_RE.fullmatch(value)
+                for value in (expected_previous_digest, expected_target_digest)
+            )
+            or expected_previous_digest == expected_target_digest
+        ):
+            raise PrincipalError("invalid_principal_transition")
+        versions = dict(expected_versions)
+        if any(
+            type(key) is not str or type(value) is not int or not 1 <= value < 10**12
+            for key, value in versions.items()
+        ):
+            raise PrincipalError("invalid_principal_transition_versions")
+        receipt = {
+            "previous_digest": expected_previous_digest,
+            "target_digest": expected_target_digest,
+            "versions": versions,
+        }
+        with HiveStateStore.open_vault_protection_checkpoint() as lease:
+            lease.require_accepted()
+            record = lease.record
+            if record["config_generation"] != expected_target_digest:
+                raise PrincipalError("principal_transition_target_mismatch")
+            config = load_hive_config_bytes(
+                base64.b64decode(record["config_bytes_base64"], validate=True), classes
+            )
+            if config.digest != expected_target_digest:
+                raise PrincipalError("principal_transition_target_mismatch")
+            # Reuse all runtime protection checks while retaining the original
+            # checkpoint lease across both observations and the entire commit.
+            with _open_runtime_protection(config) as protection:
+                protection.require_accepted()
+                expected = _expected_principals(config, classes)
+                with self._transaction():
+                    observed = dict(self._principals)
+                    observed_receipt = self._config_transition
+                    updates = self._configuration_transition(
+                        expected, expected_previous_digest, versions, resume, receipt
+                    )
+                lease.revalidate()
+                with self._transaction():
+                    if (
+                        self._principals != observed
+                        or self._config_transition != observed_receipt
+                    ):
+                        raise PrincipalError("principal_transition_state_changed")
+                    # Reload and recheck bindings under the same state lock as
+                    # persistence. Unknown/orphan unreleased bindings also deny.
+                    if any(
+                        item.state != "released" for item in self._bindings.values()
+                    ):
+                        raise PrincipalError("principal_transition_execution_bound")
+                    config.revalidate_digest()
+                    protection.revalidate()
+                    lease.revalidate()
+                    if updates != observed:
+                        self._principals = updates
+                        self._config_transition = receipt
+                    # A visible resume target may follow a failed parent fsync.
+                    # Confirm its durability through the same locked owner path.
+                    try:
+                        self._persist()
+                        lease.revalidate()
+                    except BaseException:
+                        self._principals = observed
+                        self._config_transition = observed_receipt
+                        raise
+                    return tuple(sorted(updates.values(), key=lambda p: p.principal_id))
+
+    def _configuration_transition(
+        self,
+        expected: Mapping[str, Principal],
+        previous: str,
+        versions: Mapping[str, int],
+        resume: bool,
+        receipt: dict[str, object],
+    ) -> dict[str, Principal]:
+        if (
+            not expected
+            or set(self._principals) != set(expected)
+            or set(versions) != set(expected)
+        ):
+            raise PrincipalError("principal_transition_set_mismatch")
+        if any(item.state != "released" for item in self._bindings.values()):
+            raise PrincipalError("principal_transition_execution_bound")
+        for key, item in expected.items():
+            current = self._principals[key]
+            if replace(current, config_digest=item.config_digest, version=1) != item:
+                raise PrincipalError("principal_transition_declarative_mismatch")
+        if resume and all(
+            current.config_digest == expected[key].config_digest
+            and current.version == versions[key] + 1
+            for key, current in self._principals.items()
+        ):
+            if self._config_transition != receipt:
+                raise PrincipalError("principal_transition_receipt_mismatch")
+            return dict(self._principals)
+        if any(
+            current.config_digest != previous or current.version != versions[key]
+            for key, current in self._principals.items()
+        ):
+            raise PrincipalError("principal_transition_predecessor_mismatch")
+        return {
+            key: replace(
+                current,
+                config_digest=expected[key].config_digest,
+                version=current.version + 1,
+            )
+            for key, current in self._principals.items()
+        }
+
     def bind_execution(self, binding: ExecutionBinding) -> ExecutionBinding:
         if not isinstance(binding, ExecutionBinding):
             raise PrincipalError("invalid_execution_binding")
@@ -293,6 +446,8 @@ class PrincipalRegistry:
                 raise PrincipalError("principal_not_found") from exc
             if principal.state != "active":
                 raise PrincipalError("principal_inactive")
+            if binding.binding_id in self._bindings:
+                raise PrincipalError("duplicate_execution_binding")
             for current in self._bindings.values():
                 if (
                     current.state == "active"
@@ -427,6 +582,7 @@ class PrincipalRegistry:
         assert self._state is not None
         self._principals.clear()
         self._bindings.clear()
+        self._config_transition = None
         try:
             payload = self._state.read_json_locked(
                 PurePosixPath("principals.json"), max_bytes=4 * 1024 * 1024
@@ -443,6 +599,27 @@ class PrincipalRegistry:
             or not isinstance(raw_bindings, list)
         ):
             raise PrincipalError("principal_state_invalid")
+        receipt = payload.get("config_transition")
+        if receipt is not None:
+            if (
+                not isinstance(receipt, dict)
+                or set(receipt) != {"previous_digest", "target_digest", "versions"}
+                or any(
+                    type(receipt[key]) is not str
+                    or not _DIGEST_RE.fullmatch(receipt[key])
+                    for key in ("previous_digest", "target_digest")
+                )
+                or receipt["previous_digest"] == receipt["target_digest"]
+                or not isinstance(receipt["versions"], dict)
+                or any(
+                    type(key) is not str
+                    or type(value) is not int
+                    or not 1 <= value < 10**12
+                    for key, value in receipt["versions"].items()
+                )
+            ):
+                raise PrincipalError("principal_state_invalid")
+            self._config_transition = receipt
         for raw in raw_principals:
             principal = self._principal_from_payload(raw)
             if principal.principal_id in self._principals:
@@ -463,6 +640,11 @@ class PrincipalRegistry:
             PurePosixPath("principals.json"),
             {
                 "schema_version": 1,
+                **(
+                    {"config_transition": self._config_transition}
+                    if self._config_transition is not None
+                    else {}
+                ),
                 "principals": [
                     self._principal_payload(item) for item in self._principals.values()
                 ],
@@ -519,6 +701,7 @@ class PrincipalRegistry:
                 if item.account_pool_binding is not None
                 else None
             ),
+            "admission_revision": item.admission_revision,
         }
 
     @classmethod
@@ -563,6 +746,7 @@ class PrincipalRegistry:
                     if raw.get("account_pool_binding") is not None
                     else None
                 ),
+                raw.get("admission_revision", 0),
             )
         except (DynamicPoolBindingError, KeyError, PrincipalError, TypeError) as exc:
             raise PrincipalError("principal_state_invalid") from exc

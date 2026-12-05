@@ -22,6 +22,7 @@ _MAX_METADATA_BYTES = 256 * 1024
 _MAX_COMPATIBILITY_PROFILE_BYTES = 64 * 1024
 _ROOT_MODE = 0o700
 _MANIFEST_NAME = ".the-hive-runtime-manifest.json"
+MAINTENANCE_CONFIG_NAME = "codex-maintenance.json"
 _RELEASE_BINDING_NAME = "release-binding.json"
 _PLUGIN_BUNDLE_DIRECTORY = "TheHivePluginBundleV1"
 _ROOT_INSTALL_PLAN_NAME = "root-install-plan.json"
@@ -33,6 +34,10 @@ _HOOK_ABI_V1_CORE = "/usr/local/libexec/the-hive/hook-abi/v1/hook_abi_v1_core.py
 _RELEASE_POINTERS_NAME = ".the-hive-release-pointers.json"
 _RELEASE_GENERATIONS_NAME = "generations"
 _RUNTIME_SPAWN_HELPER = "src/the_hive/_runtime_spawn_helper.so"
+# Additive symbol ABI in the manifest-hashed helper, never inferred from an
+# installed systemd/compiler version. Old images remain readable; the producer
+# entry point requires this ABI before acquiring a scope or creating a run.
+RUNTIME_PRODUCER_ABI = 5
 _STATE_DIRECTORY_ENV = "STATE_DIRECTORY"
 _STATE_DIRECTORY_BASENAME = "the-hive-ga-i2d-quiescence"
 _STATE_DIRECTORY_MODE = 0o700
@@ -1515,6 +1520,7 @@ class RuntimeLayout:
             or "/" in generation
             or generation in {".", ".."}
             or not isinstance(manifest_digest, str)
+            or pointer_name not in {"current", "previous"}
         ):
             raise _invalid()
         _validate_root(release_root)
@@ -1534,7 +1540,7 @@ class RuntimeLayout:
         ):
             raise _invalid()
 
-        def attest(value: object) -> dict[str, object] | None:
+        def attest(value: object) -> RuntimeLayout | None:
             if value is None:
                 return None
             if not isinstance(value, dict) or set(value) != {
@@ -1557,23 +1563,36 @@ class RuntimeLayout:
             )
             if layout.manifest_digest != listed_digest:
                 raise _invalid()
-            return {"generation": listed_generation, "manifest_digest": listed_digest}
+            return layout
 
-        current = attest(pointers["current"])
-        previous = attest(pointers["previous"])
-        if pointer_name not in {"current", "previous"}:
+        other_pointer = "previous" if pointer_name == "current" else "current"
+        attest(pointers[other_pointer])
+        selected = attest(pointers[pointer_name])
+        if (
+            selected is None
+            or selected.root != release_root / _RELEASE_GENERATIONS_NAME / generation
+            or selected.manifest_digest != manifest_digest
+            or _read_regular_bytes(
+                release_root, _RELEASE_POINTERS_NAME, max_bytes=_MAX_METADATA_BYTES
+            )
+            != raw
+        ):
             raise _invalid()
-        selected = current if pointer_name == "current" else previous
-        if selected != {"generation": generation, "manifest_digest": manifest_digest}:
-            raise _invalid()
-        return cls.from_runtime_root(
-            release_root / _RELEASE_GENERATIONS_NAME / generation
-        )
+        return selected
 
     @classmethod
     def from_module_path(cls, module_path: Path) -> RuntimeLayout:
         if not isinstance(module_path, Path) or not module_path.is_absolute():
             raise _invalid()
+        held_bundle = None
+        if module_path.parts[1:4] == ("proc", "self", "fd"):
+            try:
+                held_bundle = os.fstat(int(module_path.parts[4]))
+                if not stat.S_ISDIR(held_bundle.st_mode):
+                    raise _invalid()
+                module_path = module_path.resolve(strict=True)
+            except (OSError, ValueError, IndexError) as exc:
+                raise _invalid() from exc
         current = module_path.parent
         while current != current.parent:
             if current.name == "src":
@@ -1587,32 +1606,71 @@ class RuntimeLayout:
                     "the_hive",
                 ):
                     _validate_regular(root, relative.as_posix(), 0o644)
+                    if held_bundle is not None:
+                        if root.name != _PLUGIN_BUNDLE_DIRECTORY:
+                            raise _invalid()
+                        layout = cls.from_runtime_root(root.parent)
+                        try:
+                            bundle_now = root.stat(follow_symlinks=False)
+                        except OSError as exc:
+                            raise _invalid() from exc
+                        if (
+                            not os.path.samestat(held_bundle, bundle_now)
+                            or layout.root.name != os.environ.get("THE_HIVE_HOOK_GENERATION")
+                            or layout.manifest_digest != os.environ.get("THE_HIVE_HOOK_MANIFEST")
+                        ):
+                            raise _invalid()
+                        return layout
+                    if root.name == _PLUGIN_BUNDLE_DIRECTORY:
+                        raise _invalid()
                     return cls.from_runtime_root(root)
             current = current.parent
         raise _invalid()
 
     def read_attested_file(self, relative_path: str) -> bytes:
         """Read one manifest-pinned image member through no-follow descriptors."""
+        return self.read_attested_files((relative_path,))[relative_path]
 
+    def read_attested_files(
+        self, required: tuple[str, ...], *, optional: tuple[str, ...] = (),
+    ) -> dict[str, bytes]:
+        """Read a group from one manifest, including optional presence."""
         manifest, _digest = _validated_manifest(
             self.root, expected_digest=self.manifest_digest
         )
         files = manifest.get("files")
-        entry = files.get(relative_path) if isinstance(files, dict) else None
-        expected = entry.get("sha256") if isinstance(entry, dict) else None
-        if (
-            not isinstance(expected, str)
-            or len(expected) != 64
-            or any(character not in "0123456789abcdef" for character in expected)
-        ):
+        if not isinstance(files, dict):
             raise _invalid()
-        raw = _read_regular_bytes(
-            self.root, relative_path, max_bytes=_MAX_IMAGE_FILE_BYTES
-        )
-        if hashlib.sha256(raw).hexdigest() != expected:
-            raise _invalid()
+        contents = {}
+        for relative_path in (*required, *(path for path in optional if path in files)):
+            entry = files.get(relative_path)
+            expected = entry.get("sha256") if isinstance(entry, dict) else None
+            if (
+                not isinstance(expected, str)
+                or len(expected) != 64
+                or any(character not in "0123456789abcdef" for character in expected)
+            ):
+                raise _invalid()
+            raw = _read_regular_bytes(
+                self.root, relative_path, max_bytes=_MAX_IMAGE_FILE_BYTES
+            )
+            if hashlib.sha256(raw).hexdigest() != expected:
+                raise _invalid()
+            contents[relative_path] = raw
         validate_runtime_metadata(self)
-        return raw
+        return contents
+
+
+_BASE_LAYOUT_CONSTRUCTION_MEMBERS = {
+    name: vars(RuntimeLayout).get(name)
+    for name in (
+        "__new__",
+        "__init__",
+        "__post_init__",
+        "__getattribute__",
+        *RuntimeLayout.__slots__,
+    )
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -1766,7 +1824,21 @@ def _attest_runtime_root(
         raise _invalid()
     _validate_root(root)
     root_stat = _lstat(root)
-    manifest, manifest_digest, manifest_bytes = _validated_manifest_bytes(root)
+    if layout_type is RuntimeLayout and all(
+        vars(RuntimeLayout).get(name) is original
+        for name, original in _BASE_LAYOUT_CONSTRUCTION_MEMBERS.items()
+    ):
+        # The base constructor validates the files against these bytes.
+        manifest_bytes = _read_regular_bytes(
+            root, _MANIFEST_NAME, max_bytes=_MAX_METADATA_BYTES
+        )
+        _, manifest_digest, _, spawn_helper_digest = _manifest_data_from_bytes(
+            manifest_bytes
+        )
+    else:
+        # Validate before handing control to a subclass or an overridden hook.
+        manifest, manifest_digest, manifest_bytes = _validated_manifest_bytes(root)
+        spawn_helper_digest = _spawn_helper_digest(manifest)
     token = _RUNTIME_LAYOUT_VALIDATION.set(manifest_bytes)
     try:
         layout = layout_type(
@@ -1775,7 +1847,7 @@ def _attest_runtime_root(
             probe_entrypoint=root / "bin" / "the-hive-hive-hourly-probe",
             metadata_root=root,
             spawn_helper=root / _RUNTIME_SPAWN_HELPER,
-            spawn_helper_digest=_spawn_helper_digest(manifest),
+            spawn_helper_digest=spawn_helper_digest,
             root_device=root_stat.st_dev,
             root_inode=root_stat.st_ino,
             manifest_digest=manifest_digest,

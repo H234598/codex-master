@@ -37,6 +37,7 @@ from the_hive.hook_session_pin_store import (  # noqa: E402
     HookSessionPinStoreV1,
 )
 from the_hive.runtime_layout import (  # noqa: E402
+    MAINTENANCE_CONFIG_NAME,
     RuntimeLayout,
     attest_pre_pricing_legacy_runtime,
     release_binding_bytes,
@@ -554,6 +555,9 @@ def _build_runtime_image(
             stage, tuple(target.parent.relative_to(stage).parts), mode=0o700
         )
         _install_regular(repository / source_name, target, mode=mode)
+    maintenance_config = repository / MAINTENANCE_CONFIG_NAME
+    if maintenance_config.exists() or maintenance_config.is_symlink():
+        _install_regular(maintenance_config, stage / MAINTENANCE_CONFIG_NAME, mode=0o644)
     for source_name, target_name in _RUNTIME_IMAGE_TREES:
         target = stage / target_name
         _child_directory(stage, tuple(target.relative_to(stage).parts), mode=0o700)

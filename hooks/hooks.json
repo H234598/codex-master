@@ -2,7 +2,7 @@
   "hooks": {
     "PreToolUse": [
       {
-        "matcher": "spawn_agent|multi_agent_v1__spawn_agent",
+        "matcher": "spawn_agent|multi_agent_v1__spawn_agent|collaborationspawn_agent|collaboration__spawn_agent",
         "hooks": [
           {
             "type": "command",
@@ -12,11 +12,11 @@
         ]
       },
       {
-        "matcher": "send_input|multi_agent_v1__send_input",
+        "matcher": "send_input|multi_agent_v1__send_input|resume_agent|multi_agent_v1__resume_agent|send_message|followup_task|collaborationsend_message|collaboration__send_message|collaborationfollowup_task|collaboration__followup_task",
         "hooks": [
           {
             "type": "command",
-            "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
+            "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event_pre_tool_use",
             "timeout": 10
           }
         ]
@@ -29,7 +29,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -40,7 +40,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -51,7 +51,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -62,7 +62,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -73,7 +73,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -84,7 +84,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }
@@ -95,7 +95,7 @@
           {
             "type": "command",
             "command": "/usr/local/libexec/the-hive/hook-abi/v1/launcher native_bee_event",
-            "timeout": 1
+            "timeout": 60
           }
         ]
       }

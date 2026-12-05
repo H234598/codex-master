@@ -11,6 +11,7 @@ from the_hive.admission import (
     ScopeBinding,
     create_admission,
 )
+from the_hive.runtime_process import ProducerHold, ProjectProducer
 from the_hive.selection import ModelRole, SelectionCandidate, SelectionPolicy, TaskKind
 from the_hive.selection import AdmissionMode, AdmissionPolicy
 from the_hive.selection_service import (
@@ -162,3 +163,26 @@ def test_reconcile_recovers_completed_execution_without_second_runtime_call() ->
         "raw_output": "not_returned",
     }
     assert store.get(executing.admission_id).state is AdmissionState.FINALIZED
+
+
+def test_producer_hold_keeps_execution_unresolved_without_retry():
+    hold = ProducerHold("producer_family_end_unverified", ProjectProducer())
+
+    class HeldRuntime(Runtime):
+        def execute(self, admission, operation):
+            super().execute(admission, operation)
+            raise hold
+
+    runtime = HeldRuntime()
+    store = AdmissionStore()
+    service = SelectionService(store, runtime)
+
+    with pytest.raises(ProducerHold) as raised:
+        service.execute_with_retry(plan, "assign")
+
+    assert raised.value is hold
+    executing = store.get("adm-one")
+    assert executing.state is AdmissionState.EXECUTING
+    assert service.reconcile_incomplete()["unresolved"] == 1
+    assert store.get("adm-one") == executing
+    assert [event[0] for event in runtime.events] == ["revalidate", "execute"]

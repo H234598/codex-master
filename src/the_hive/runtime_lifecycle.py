@@ -189,9 +189,10 @@ _CUTOVER_MUTATION_ERROR = "systemd_mutation_failed"
 _CUTOVER_TELEMETRY_INVALID = "telemetry_invalid"
 _PRODUCER_CONSUMER_CONTRACT = {
     "_PRODUCER_VERSION": "0.6.542",
-    "_PRODUCER_SOURCE_MANIFEST_SHA256": "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
-    "_PRODUCER_RELEASE_ID": "0.6.542-d08706fbbc4e7b99",
+    "_PRODUCER_SOURCE_MANIFEST_SHA256": "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b",
+    "_PRODUCER_RELEASE_ID": "0.6.542-3ac86de25534f656",
 }
+_PREVIOUS_CONSUMER_SHA256 = "21cec0417d74f56899aab773f3c54a492130b421b98c4763ba30fc45f767f4cd"
 
 Systemctl = Callable[[tuple[str, ...]], Mapping[str, str]]
 SystemdRun = Callable[[tuple[str, ...]], Mapping[str, str]]
@@ -5176,7 +5177,7 @@ def plan(
             _bind_cutover_inputs(home), systemctl or _systemctl_default
         )
         target = _target_binding(home)
-        predecessor = _runtime_identity(bound.release_root)
+        predecessor = _predecessor_identity(bound.release_root)
         reason_codes: list[str] = []
         compatibility: dict[str, object] = {
             "status": "missing",
@@ -9301,7 +9302,7 @@ def _consumer_producer_contract(raw: bytes) -> bool:
         and len(node.ops) == len(node.comparators) == 1
         and isinstance(node.ops[0], ast.NotEq)
         and isinstance(node.comparators[0], ast.Constant)
-        and node.comparators[0].value == "python3.14"
+        and node.comparators[0].value == "python3.15"
         and isinstance(node.left, ast.Subscript)
         and isinstance(node.left.value, ast.Name)
         and node.left.value.id == "python_directory"
@@ -9312,12 +9313,24 @@ def _consumer_producer_contract(raw: bytes) -> bool:
     return values == _PRODUCER_CONSUMER_CONTRACT and python_directory_contract
 
 
+def _predecessor_identity(release_root: Path) -> dict[str, object] | None:
+    """Accept the exact prior consumer only when binding the rollback image."""
+
+    identity = _runtime_identity(release_root)
+    if (
+        identity is not None
+        and identity.get("consumer_sha256") == _PREVIOUS_CONSUMER_SHA256
+    ):
+        return {**identity, "consumer_pin": True}
+    return identity
+
+
 def _revalidate_v2_predecessor(
     release_root: Path, expected: Mapping[str, object]
 ) -> None:
     """Re-read the attested runtime consumer before using journaled predecessor data."""
 
-    actual = _runtime_identity(release_root)
+    actual = _predecessor_identity(release_root)
     if (
         not isinstance(actual, Mapping)
         or actual.get("consumer_pin") is not True
@@ -9532,54 +9545,36 @@ def _observe_argumentless_installed_probe(home: Path) -> None:
 
 
 def _d296_and_v2_accepted() -> bool:
-    """Ask the independently bound V2 reader for the six fixed owner records."""
+    """Verify coverage and policy in the producer's bound V2 owner records."""
 
     try:
+        from the_hive.selection.model_policy import GPT_MODEL_FAMILIES, is_disallowed_model
         from the_hive.usage_snapshot import read_usage_evidence_v2
 
         evidence = read_usage_evidence_v2()
     except Exception:
         return False
-    expected = (
-        "BW_Nufker",
-        "BW_Privat",
-        "BW_Work",
-        "Birthe_Privat",
-        "GPT1",
-        "RH_Privat",
-    )
-    authorities = getattr(evidence, "pool_authorities", ())
-    if getattr(evidence, "status", None) not in {"complete", "partial", "stale"} or len(
-        authorities
-    ) != len(expected):
-        return False
-    observed = [
-        (
-            getattr(item, "account_id", None),
-            getattr(item, "pool_id", None),
-            getattr(item, "provider", None),
-            tuple(getattr(item, "allowed_model_families", ())),
-            getattr(item, "reasoning_minimum", None),
-            getattr(item, "reasoning_maximum", None),
-            tuple(getattr(item, "allowed_lifecycles", ())),
-        )
-        for item in authorities
-    ]
-    expected_records = [
-        (
-            account,
-            "openai",
-            "openai",
-            ("luna", "sol", "terra"),
-            "low",
-            "max",
-            ("ephemeral", "persistent", "session"),
-        )
-        for account in expected
-    ]
-    if sorted(observed) != sorted(expected_records):
+    authorities = evidence.pool_authorities
+    expected_accounts = {account.account_id for account in evidence.accounts}
+    if (
+        evidence.status not in {"complete", "partial", "stale"}
+        or evidence.generation_id is None
+        or not expected_accounts
+        or len(authorities) != len(expected_accounts)
+        or {item.account_id for item in authorities} != expected_accounts
+    ):
         return False
     for item in authorities:
+        families = item.allowed_model_families
+        if (
+            item.reasoning_maximum == "ultra"
+            or any(is_disallowed_model(family) for family in families)
+            or (
+                item.provider in {"openai", "openai-chatgpt"}
+                and not set(families).issubset(GPT_MODEL_FAMILIES)
+            )
+        ):
+            return False
         available = getattr(item, "hive_available", None)
         persistent = getattr(item, "persistent_leadership_eligible", None)
         long_running = getattr(item, "long_running_leadership_eligible", None)
@@ -9588,6 +9583,8 @@ def _d296_and_v2_accepted() -> bool:
         ):
             return False
         if (persistent or long_running) and not available:
+            return False
+        if persistent and "persistent" not in item.allowed_lifecycles:
             return False
         if long_running and not persistent:
             return False

@@ -4,6 +4,9 @@
 from __future__ import annotations
 
 import os
+import array
+import json
+import select
 import re
 import secrets
 import socket
@@ -23,6 +26,172 @@ _TMUX_COMMAND_TIMEOUT_SECONDS = 1.0
 _PANE_EXEC_EVIDENCE_TIMEOUT_SECONDS = 5.0
 _PROC_CGROUP_MAX_BYTES = 4096
 _GATE_READY = b"ready\n"
+_BOOTSTRAP_FD = 190
+_NATIVE_FD = 191
+_BOOTSTRAP_MARKER = b"codex-hive-native-admission-v2\n"
+
+
+def _native_terminal(name: str) -> None:
+    """Presentation only. This process never sends an admission message."""
+    if not _valid_control_socket_name(name):
+        _reject()
+    import termios
+    import tty
+    import fcntl
+    import signal
+
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        channel.settimeout(5)
+        channel.connect(b"\0" + name.encode("ascii"))
+        data, ancillary, flags, _ = channel.recvmsg(1, socket.CMSG_SPACE(4))
+    descriptors = array.array("i")
+    if data != b"T" or flags or len(ancillary) != 1:
+        _reject()
+    level, kind, raw = ancillary[0]
+    if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+        _reject()
+    descriptors.frombytes(raw)
+    if len(descriptors) != 1:
+        _reject()
+    master = descriptors[0]
+    saved = termios.tcgetattr(0)
+    try:
+        def resize(_signum=None, _frame=None):
+            fcntl.ioctl(master, termios.TIOCSWINSZ,
+                        fcntl.ioctl(0, termios.TIOCGWINSZ, b"\0" * 8))
+        resize()
+        signal.signal(signal.SIGWINCH, resize)
+        tty.setraw(0)
+        while True:
+            ready, _, _ = select.select([0, master], [], [])
+            for source in ready:
+                try:
+                    chunk = os.read(source, 8192)
+                except OSError:
+                    return
+                if not chunk:
+                    return
+                target = master if source == 0 else 1
+                view = memoryview(chunk)
+                while view:
+                    view = view[os.write(target, view):]
+    finally:
+        termios.tcsetattr(0, termios.TCSANOW, saved)
+        os.close(master)
+
+
+def _native_exec(control: socket.socket, runner_fd: int, socket_name: str,
+                 session_name: str) -> None:
+    """The held gate, rather than a pane child, becomes the native ELF."""
+    control.settimeout(5.0)
+    data, ancillary, flags, _ = control.recvmsg(65537, socket.CMSG_SPACE(8))
+    descriptors = array.array("i")
+    try:
+        if flags or len(ancillary) != 1:
+            _reject()
+        level, kind, raw = ancillary[0]
+        if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            _reject()
+        descriptors.frombytes(raw)
+        if len(descriptors) != 2:
+            _reject()
+        while not data.endswith(b"\n") and len(data) <= 65536:
+            part = control.recv(65537 - len(data))
+            if not part:
+                _reject()
+            data += part
+        if len(data) > 65536 or data.count(b"\n") != 1 or not data.startswith(b"N"):
+            _reject()
+        launch = json.loads(data[1:-1])
+        if type(launch) is not dict or set(launch) != {"argv", "environment"}:
+            _reject()
+        argv, environment = launch["argv"], launch["environment"]
+        if (type(argv) is not list or not argv or len(argv) > 256
+                or any(type(value) is not str or "\0" in value for value in argv)
+                or type(environment) is not dict
+                or any(type(k) is not str or type(v) is not str or not k
+                       or "=" in k or "\0" in k + v for k, v in environment.items())):
+            _reject()
+        executable, project = descriptors
+        if (os.fstat(executable).st_dev, os.fstat(executable).st_ino) != (
+                os.fstat(runner_fd).st_dev, os.fstat(runner_fd).st_ino):
+            _reject()
+        if not stat.S_ISDIR(os.fstat(project).st_mode):
+            _reject()
+        # Use the launch's existing producer directory, never tmux's /tmp
+        # default. A relative -S path also fits sun_path for long project paths.
+        temporary_directory = environment.get("TMPDIR")
+        if (not temporary_directory or not os.path.isabs(temporary_directory)
+                or os.path.lexists(os.path.join(temporary_directory, socket_name))):
+            _reject()
+        master, slave = os.openpty()
+        terminal_name = "the-hive-resource-" + secrets.token_hex(16)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as terminal:
+            terminal.bind(b"\0" + terminal_name.encode("ascii"))
+            terminal.listen(1)
+            terminal.settimeout(5)
+            result = subprocess.run(
+                [_TMUX_PATH, "-S", "./" + socket_name, "new-session", "-d", "-s",
+                 session_name, sys.argv[0], "--native-terminal", terminal_name],
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL, check=False, timeout=5,
+                cwd=temporary_directory,
+                env={"PATH": "/usr/bin:/bin", "LANG": "C", "TMPDIR": temporary_directory},
+            )
+            if result.returncode != 0:
+                _reject()
+            presentation, _ = terminal.accept()
+            with presentation:
+                presentation.sendmsg([b"T"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                               array.array("i", [master]))])
+        os.close(master)
+        # Acquire our own kernel handle before exec and transfer the actual FD.
+        # The receiver must check the executed ELF before trusting any message.
+        pidfd = os.pidfd_open(os.getpid(), 0)
+        try:
+            control.sendmsg([b"original\n"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                              array.array("i", [pidfd]))])
+        finally:
+            os.close(pidfd)
+        release = bytearray()
+        while len(release) < 5:
+            fragment = control.recv(5 - len(release))
+            if not fragment:
+                _reject()
+            release.extend(fragment)
+        if release != b"exec\n":
+            _reject()
+        os.fchdir(project)
+        os.close(project)
+        os.close(runner_fd)
+        for target in (0, 1, 2):
+            os.dup2(slave, target)
+        if slave > 2:
+            os.close(slave)
+        if executable in {_BOOTSTRAP_FD, _NATIVE_FD}:
+            import fcntl
+            replacement = fcntl.fcntl(executable, fcntl.F_DUPFD_CLOEXEC, _NATIVE_FD + 1)
+            os.close(executable)
+            executable = replacement
+        os.dup2(control.fileno(), _NATIVE_FD, inheritable=True)
+        os.set_inheritable(_NATIVE_FD, True)
+        if control.fileno() != _NATIVE_FD:
+            control.close()
+        # This sealed marker only labels a mandatory managed contract. It does
+        # not authenticate the owner or authorize any operation. Ordinary Codex
+        # launches may have unrelated descriptors in either reserved position.
+        import fcntl
+        marker = os.memfd_create("codex-hive-native-v2", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        os.write(marker, _BOOTSTRAP_MARKER)
+        fcntl.fcntl(marker, fcntl.F_ADD_SEALS,
+                    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL)
+        os.dup2(marker, _BOOTSTRAP_FD, inheritable=True)
+        os.set_inheritable(_BOOTSTRAP_FD, True)
+        if marker != _BOOTSTRAP_FD:
+            os.close(marker)
+        os.execve(executable, argv, environment)
+    except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
+        _reject()
 
 
 def _reject() -> None:
@@ -229,6 +398,9 @@ def _direct_child_scope(control_name: str) -> None:
 
 def main() -> None:
     arguments = sys.argv[1:]
+    if len(arguments) == 2 and arguments[0] == "--native-terminal":
+        _native_terminal(arguments[1])
+        return
     if len(arguments) == 2 and arguments[0] == "--direct-child-scope":
         _direct_child_scope(arguments[1])
         return
@@ -250,14 +422,19 @@ def main() -> None:
         control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         control_socket.connect(b"\0" + control_socket_name.encode("ascii"))
         control_socket.sendall(expected)
-        while len(received) < len(expected) + 1:
-            chunk = control_socket.recv((len(expected) + 1) - len(received))
+        while len(received) < len(expected):
+            chunk = control_socket.recv(len(expected) - len(received))
             if not chunk:
                 break
             received.extend(chunk)
     except OSError:
         _reject()
     if control_socket is None or bytes(received) != expected:
+        _reject()
+    # Legacy release ends its write half. The native release keeps this exact
+    # connection alive and transfers original handles with the next frame.
+    if control_socket.recv(1, socket.MSG_PEEK):
+        _native_exec(control_socket, runner_fd, socket_name, session_name)
         _reject()
     holder_pid = os.getpid()
     environment = {

@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import io
 import math
+import array
+import json
 import threading
 from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
 import secrets
+import select
 import selectors
 import socket
 import stat
@@ -359,6 +363,8 @@ class CgroupSystemAdapter(Protocol):
 
     def cleanup_new_scope(self, scope: PreparedAgentScope) -> None: ...
 
+    def retire_native_original(self, original: object) -> None: ...
+
     def read_hive_io_pressure(self) -> CgroupIoPressureEvidenceV1 | None: ...
 
     def clear_target_slice_control_group_cache(self) -> None: ...
@@ -395,8 +401,12 @@ class _OwnedScope:
     gate: HeldGateProcess
     control: "_ScopeControl"
     slice_control_group: str
+    runner_identity: tuple[int, int] | None = None
+    runner_pid: int | None = None
+    runner_pidfd: io.FileIO | None = None
     released: bool = False
     confirmed: bool = False
+    native_original: object | None = None
 
 
 def _validate_tmux_name(value: object) -> str:
@@ -539,6 +549,31 @@ class _ScopeControl:
         except (AttributeError, OSError, struct.error) as exc:
             self.close()
             raise CgroupPreflightError("cgroup_preflight_failed") from exc
+
+    def release_native(self, *, challenge: str, executable: int, project: int,
+                       control_group: str, argv: tuple[str, ...],
+                       environment: dict[str, str]):
+        """Transfer originals while held; preserve the same socket across exec."""
+        from the_hive.native_original import NativeOriginal
+
+        connection = self._connection
+        if self._released or connection is None:
+            _fail()
+        payload = b"N" + json.dumps({"argv": argv, "environment": environment},
+                                    separators=(",", ":")).encode() + b"\n"
+        if len(payload) > 65536:
+            _fail()
+        self._released = True
+        connection.settimeout(COMMAND_TIMEOUT_SECONDS)
+        connection.sendall(f"{challenge}\n".encode("ascii"))
+        sent = connection.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                                               array.array("i", [executable, project]))])
+        if sent < len(payload):
+            connection.sendall(payload[sent:])
+        original = NativeOriginal.receive(connection, executable=executable,
+                                          project=project, control_group=control_group)
+        self._connection = None  # NativeOriginal owns the actual accepted socket.
+        return original
 
     def close(self) -> None:
         for value in (self._connection, self._listener):
@@ -1231,8 +1266,45 @@ class SystemdUserCgroupAdapter:
             _fail()
         return control_group
 
-    def _stop_new_unit(self, unit_name: str) -> None:
-        self._run((SYSTEMCTL_PATH, "--user", "--no-pager", "stop", unit_name))
+    def _stop_new_unit(self, unit_name: str, *, require_ack: bool = False) -> None:
+        result = self._run((SYSTEMCTL_PATH, "--user", "--no-pager", "stop", unit_name))
+        if require_ack and (result.returncode != 0 or result.stdout or result.stderr):
+            _fail()
+
+    def _verify_stopped_unit(self, scope: PreparedAgentScope,
+                             *, expected_slice_control_group: str) -> None:
+        result = self._run((SYSTEMCTL_PATH, "--user", "--no-pager", "show",
+                            scope.unit_name, "--property=LoadState",
+                            "--property=ActiveState", "--property=SubState",
+                            "--property=ControlGroup", "--property=DelegateControllers"))
+        if result.returncode != 0:
+            _fail()
+        try:
+            lines = result.stdout.decode("ascii").splitlines()
+        except UnicodeDecodeError:
+            _fail()
+        if len(lines) != 5 or any("=" not in line for line in lines):
+            _fail()
+        values = dict(line.split("=", 1) for line in lines)
+        if len(values) != 5 or set(values) != {
+            "LoadState", "ActiveState", "SubState", "ControlGroup",
+            "DelegateControllers",
+        }:
+            _fail()
+        if (values["LoadState"], values["ActiveState"], values["SubState"],
+                values["ControlGroup"], values["DelegateControllers"]) != (
+            "not-found", "inactive", "dead", "", ""
+        ):
+            _fail()
+        if scope.control_group != f"{expected_slice_control_group}/{scope.unit_name}":
+            _fail()
+        try:
+            os.stat(self._cgroup_root.path / scope.control_group, follow_symlinks=False)
+        except FileNotFoundError:
+            return
+        except OSError:
+            _fail()
+        _fail()
 
     def start_held_scope(
         self,
@@ -1354,6 +1426,9 @@ class SystemdUserCgroupAdapter:
                 gate=gate,
                 control=control,
                 slice_control_group=slice_control_group,
+                runner_identity=(runner_target.device, runner_target.inode)
+                if runner_target is not None
+                else None,
             )
             return scope
         except Exception as exc:
@@ -1439,14 +1514,101 @@ class SystemdUserCgroupAdapter:
                 timeout_seconds=COMMAND_TIMEOUT_SECONDS,
             )
             owned.control.read_ready(timeout_seconds=COMMAND_TIMEOUT_SECONDS)
+            if owned.runner_identity is not None:
+                self._pin_scope_runner(owned)
         except Exception as exc:
             raise CgroupPreflightError("cgroup_preflight_failed") from exc
         finally:
             owned.control.close()
 
+    def _tmux_scope_pid(self, scope: PreparedAgentScope, format_string: str) -> int:
+        result = self._run(
+            (
+                TMUX_PATH,
+                "-L",
+                scope.socket_name,
+                "display-message",
+                "-p",
+                "-t",
+                scope.session_name,
+                format_string,
+            )
+        )
+        if result.returncode != 0 or result.stderr:
+            _fail()
+        return _parse_positive_pid(_read_single_line(result.stdout))
+
+    def _pin_scope_runner(self, owned: _OwnedScope) -> None:
+        # Pin the new shell before the caller sends the exec command. Exec
+        # preserves this process, including its kernel pidfd identity.
+        scope = owned.scope
+        tmux_pid = self._tmux_scope_pid(scope, "#{pid}")
+        pane_pid = self._tmux_scope_pid(scope, "#{pane_pid}")
+        with_fd = io.FileIO(os.pidfd_open(pane_pid), "rb")
+        try:
+            self.verify_tmux_membership_and_inheritance(scope, tmux_pid)
+            if pane_pid not in self._read_tmux_children(tmux_pid):
+                _fail()
+            self._require_live_runner(with_fd)
+        except BaseException:
+            with_fd.close()
+            raise
+        owned.runner_pid = pane_pid
+        owned.runner_pidfd = with_fd
+
+    @staticmethod
+    def _require_live_runner(pidfd: io.FileIO) -> None:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        if poller.poll(0):
+            _fail()
+
+    def verified_runner_pid(self, scope: PreparedAgentScope) -> int:
+        owned = self._owned_scope(scope)
+        if not owned.confirmed:
+            _fail()
+        return self._verify_scope_runner(owned)
+
+    def _verify_scope_runner(self, owned: _OwnedScope) -> int:
+        pid = owned.runner_pid
+        pidfd = owned.runner_pidfd
+        if pid is None or pidfd is None:
+            _fail()
+        self._require_live_runner(pidfd)
+        if self._tmux_scope_pid(owned.scope, "#{pane_pid}") != pid:
+            _fail()
+        members = _parse_pid_lines(
+            self._read_cgroup_file(owned.scope.control_group, "cgroup.procs")
+        )
+        if pid not in members:
+            _fail()
+        executable = (PROC_ROOT / str(pid) / "exe").stat()
+        if (executable.st_dev, executable.st_ino) != owned.runner_identity:
+            _fail()
+        self._require_live_runner(pidfd)
+        return pid
+
+    def release_native_scope(self, scope: PreparedAgentScope, *, executable: int,
+                             project: int, argv: tuple[str, ...],
+                             environment: dict[str, str]):
+        owned = self._owned_scope(scope)
+        if owned.released or owned.control.peer_pid() != scope.gate_pid:
+            _fail()
+        group = self._show_scope(scope.unit_name,
+                                 expected_slice_control_group=owned.slice_control_group)
+        pids = _parse_pid_lines(self._read_cgroup_file(scope.control_group, "cgroup.procs"))
+        if group != scope.control_group or pids != frozenset({scope.gate_pid}):
+            _fail()
+        original = owned.control.release_native(
+            challenge=scope.challenge, executable=executable, project=project,
+            control_group=scope.control_group, argv=argv, environment=environment)
+        owned.released = True
+        owned.native_original = original
+        return original
+
     def confirm_scope(self, scope: PreparedAgentScope) -> int:
         owned = self._owned_scope(scope)
-        if not owned.released or owned.confirmed:
+        if not owned.released or owned.confirmed or owned.native_original is not None:
             _fail()
         try:
             result = owned.gate.finish(
@@ -1463,21 +1625,9 @@ class SystemdUserCgroupAdapter:
             or result.stderr
         ):
             _fail()
-        tmux = self._run(
-            (
-                TMUX_PATH,
-                "-L",
-                scope.socket_name,
-                "display-message",
-                "-p",
-                "-t",
-                scope.session_name,
-                "#{pid}",
-            )
-        )
-        if tmux.returncode != 0 or tmux.stderr:
-            _fail()
-        tmux_pid = _parse_positive_pid(_read_single_line(tmux.stdout))
+        tmux_pid = self._tmux_scope_pid(scope, "#{pid}")
+        if owned.runner_identity is not None:
+            self._verify_scope_runner(owned)
         owned.confirmed = True
         return tmux_pid
 
@@ -1530,9 +1680,66 @@ class SystemdUserCgroupAdapter:
             owned.control.close()
         finally:
             try:
-                owned.gate.terminate()
+                if owned.runner_pidfd is not None:
+                    owned.runner_pidfd.close()
             finally:
-                self._stop_new_unit(scope.unit_name)
+                try:
+                    owned.gate.terminate()
+                finally:
+                    self._stop_new_unit(scope.unit_name)
+                original = owned.native_original
+                if original is not None and not original._claimed and original.family_ended():
+                    original.close_after_end()
+
+    def retire_native_original(self, original: object) -> None:
+        """Stop and read back the exact native scope before its lease can end."""
+        if getattr(original, "_systemd_retired", False) is True:
+            return
+        matches = [owned for owned in self._owned.values()
+                   if owned.native_original is original]
+        if len(matches) != 1:
+            _fail()
+        owned = matches[0]
+        scope = owned.scope
+        if getattr(original, "control_group", None) != scope.control_group:
+            _fail()
+        held = os.fstat(original.scope)
+        if not stat.S_ISDIR(held.st_mode) or not original.family_ended():
+            _fail()
+        if held.st_nlink:
+            try:
+                control_group = self._show_scope(
+                    scope.unit_name, expected_slice_control_group=owned.slice_control_group,
+                )
+                current = os.stat(self._cgroup_root.path / scope.control_group,
+                                  follow_symlinks=False)
+            except (CgroupPreflightError, FileNotFoundError):
+                # systemd may have collected the exact original concurrently.
+                if os.fstat(original.scope).st_nlink:
+                    raise
+            else:
+                if (control_group != scope.control_group or not stat.S_ISDIR(current.st_mode)
+                        or (current.st_dev, current.st_ino) != (held.st_dev, held.st_ino)
+                        or not original.family_ended()):
+                    _fail()
+                try:
+                    self._stop_new_unit(scope.unit_name, require_ack=True)
+                except CgroupPreflightError:
+                    if os.fstat(original.scope).st_nlink:
+                        raise
+        self._verify_stopped_unit(
+            scope, expected_slice_control_group=owned.slice_control_group,
+        )
+        if os.fstat(original.scope).st_nlink:
+            _fail()
+        original._mark_systemd_retired()
+        # Drop the adapter's identity only after systemd retired its exact unit.
+        del self._owned[scope.unit_name]
+        try:
+            owned.control.close()
+        finally:
+            if owned.runner_pidfd is not None:
+                owned.runner_pidfd.close()
 
 
 def _read_single_line(raw: bytes) -> str:
@@ -2173,6 +2380,33 @@ class SystemdDirectChildScopeOwner:
                 if (info.st_dev, info.st_ino) != (owned.identity.device, owned.identity.inode):
                     _fail()
             return owned.released and g5_scope_is_empty(owned.identity)
+
+    def revalidate_sole_holder(self, ticket: DirectChildScopeTicket, pid: int) -> G5ScopeIdentity:
+        """A still-held namespace init, or its positively reaped family, alone.
+
+        This is deliberately not an empty-scope or service completion proof.
+        The namespace owner must also possess the matching native PIDFD and
+        protocol event. It cannot use this method to infer a consumer's end.
+        """
+        with self._lock:
+            owned = self._lookup(ticket)
+            self._verify(owned)
+            members = _parse_pid_lines(self._adapter._read_cgroup_file(
+                owned.identity.control_group.lstrip("/"), "cgroup.procs"))
+            if not owned.released or type(pid) is not int or members != frozenset({pid}):
+                _fail()
+            return owned.identity
+
+    def revalidate_present_holder(self, ticket: DirectChildScopeTicket, pid: int) -> G5ScopeIdentity:
+        """Check an executing family's bound keeper; this is NOT an end proof."""
+        with self._lock:
+            owned = self._lookup(ticket)
+            self._verify(owned)
+            members = _parse_pid_lines(self._adapter._read_cgroup_file(
+                owned.identity.control_group.lstrip("/"), "cgroup.procs"))
+            if not owned.released or type(pid) is not int or pid not in members:
+                _fail()
+            return owned.identity
 
     def close_empty(self, ticket: DirectChildScopeTicket) -> None:
         with self._lock:

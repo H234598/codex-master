@@ -26,7 +26,7 @@ from the_hive.usage_snapshot import (
 
 NOW = datetime(2026, 8, 26, 18, 0, tzinfo=UTC)
 GENERATION = "1" * 32
-SOURCE_DIGEST = "d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6"
+SOURCE_DIGEST = "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b"
 RESET = "2026-08-27T00:00:00Z"
 
 
@@ -162,7 +162,7 @@ class EvidenceTree:
         payload: dict[str, object],
         *,
         producer_version: str = "0.6.542",
-        python_version: str = "3.14",
+        python_version: str = "3.15",
     ) -> None:
         self.root = private_dir(root)
         self.state_home = private_dir(root / "state")
@@ -195,6 +195,7 @@ class EvidenceTree:
             b"#!/bin/sh\nexec python -B -I -m codex_usage.integration_entrypoint\n",
             0o700,
         )
+        private_file(bin_dir / "python", b"interpreter", 0o755)
         self.entrypoint = private_file(package / "integration_entrypoint.py", b"pass\n")
         self.record = private_file(dist / "RECORD", b"record\n")
         self.publish(payload)
@@ -242,7 +243,7 @@ class EvidenceTree:
         payload = canonical(payload_value)
         generation_dir = private_dir(self.generations / generation)
         private_file(generation_dir / "account-usage-v2.json", payload)
-        active_payload = canonical(self.active())
+        active_payload = canonical(self.active()) + b"\n"
         private_file(self.integration / "active.json", active_payload)
         usage_binding = {
             "active_manifest_sha256": hashlib.sha256(active_payload).hexdigest(),
@@ -470,7 +471,9 @@ def test_m3_tracker_is_deterministic_and_explicit_now_gates_reset() -> None:
     assert after_reset[0].reason == "reset_elapsed"
 
 
-def add_previous_generation(tree: EvidenceTree) -> Path:
+def add_previous_generation(
+    tree: EvidenceTree, *, producer: tuple[str, str] | None = None
+) -> Path:
     generation = "3" * 32
     previous = private_dir(tree.generations / generation)
     current = tree.generations / GENERATION
@@ -488,6 +491,10 @@ def add_previous_generation(tree: EvidenceTree) -> Path:
     authority_path = previous / "pool-authority-v2.json"
     authority = json.loads(authority_path.read_text(encoding="utf-8"))
     authority["generation_id"] = generation
+    if producer is not None:
+        release_id, source_digest = producer
+        usage.update(release_id=release_id, source_manifest_sha256=source_digest)
+        authority["release_id"] = release_id
     authority["usage_binding_sha256"] = hashlib.sha256(canonical(usage)).hexdigest()
     private_file(authority_path, canonical(authority))
     binding["pool_authority_sha256"] = hashlib.sha256(
@@ -507,13 +514,26 @@ def add_previous_generation(tree: EvidenceTree) -> Path:
     return binding_path
 
 
-def test_d300_active_0_6_542_python_3_14_attested_layout_reads_complete(
+def test_d300_active_0_6_542_python_3_15_attested_layout_reads_complete(
     evidence: EvidenceTree,
 ) -> None:
     result = read(evidence)
     assert result.status == "complete"
     assert result.generation_id == GENERATION
     assert result.document["schema_version"] == 2
+
+
+@pytest.mark.parametrize("target", ("entrypoint", "launcher", "interpreter"))
+def test_native_venv_executable_mode_does_not_relax_other_release_modes(
+    evidence: EvidenceTree, target: str
+) -> None:
+    if target == "interpreter":
+        evidence.launcher.with_name("python").chmod(0o775)
+    else:
+        getattr(evidence, target).chmod(0o755)
+    evidence.publish(document())
+
+    assert read(evidence).status == "invalid"
 
 
 def test_old_0_6_536_python_3_13_attested_layout_is_rejected(tmp_path: Path) -> None:
@@ -527,14 +547,15 @@ def test_old_0_6_536_python_3_13_attested_layout_is_rejected(tmp_path: Path) -> 
     assert read(legacy).status == "invalid"
 
 
-def test_d300_active_0_6_542_python_3_13_attestation_path_is_rejected(
-    tmp_path: Path,
+@pytest.mark.parametrize("old_python", ("3.13", "3.14"))
+def test_d300_active_0_6_542_old_python_attestation_path_is_rejected(
+    tmp_path: Path, old_python: str,
 ) -> None:
     wrong_python_path = EvidenceTree(
         tmp_path / "wrong-python-path",
         document(),
         producer_version="0.6.542",
-        python_version="3.13",
+        python_version=old_python,
     )
 
     assert read(wrong_python_path).status == "invalid"
@@ -584,7 +605,7 @@ def test_d300_active_release_rejects_a_fully_rebound_other_source_manifest(
     active_path = evidence.integration / "active.json"
     active = json.loads(active_path.read_text(encoding="utf-8"))
     active["source_manifest_sha256"] = unexpected_manifest
-    private_file(active_path, canonical(active))
+    private_file(active_path, canonical(active) + b"\n")
 
     binding_path = evidence.generations / GENERATION / "account-usage-v2.binding.json"
     binding = json.loads(binding_path.read_text(encoding="utf-8"))
@@ -882,6 +903,20 @@ def test_valid_credits_limit_is_not_a_tracker_pool(evidence: EvidenceTree) -> No
     assert result.automatic_decisions_allowed
 
 
+@pytest.mark.parametrize("keep_one_tracker", (False, True))
+def test_native_quota_without_complete_history_remains_nonautomatic(
+    evidence: EvidenceTree, keep_one_tracker: bool
+) -> None:
+    payload = document()
+    account = payload["accounts"][0]
+    account["tracker_evidence"] = account["tracker_evidence"][:int(keep_one_tracker)]
+    evidence.publish(payload)
+
+    result = read(evidence)
+    assert result.status == "partial"
+    assert not result.automatic_decisions_allowed
+
+
 @pytest.mark.parametrize("status", ["error", "login_required", "unknown"])
 def test_status_only_accounts_are_valid_but_not_automatic(
     evidence: EvidenceTree, status: str
@@ -1031,7 +1066,7 @@ def test_all_schema_versions_require_exact_integer_type(
         active_path = evidence.integration / "active.json"
         active = json.loads(active_path.read_text(encoding="utf-8"))
         active["schema_version"] = value
-        private_file(active_path, canonical(active))
+        private_file(active_path, canonical(active) + b"\n")
         binding = json.loads(binding_path.read_text(encoding="utf-8"))
         binding["usage_binding"]["active_manifest_sha256"] = hashlib.sha256(
             active_path.read_bytes()
@@ -1276,6 +1311,23 @@ def test_previous_historical_payload_is_checked_at_its_own_generation_time(
     private_file(pointer_path, canonical(pointer))
 
     assert read(evidence).status == "complete"
+
+
+@pytest.mark.parametrize(
+    ("release_id", "source_digest", "expected_status"),
+    (
+        ("0.6.542-3ebbb14623bb3b6c", "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4", "complete"),
+        ("0.6.542-a3e7e9bad9e2a02b", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "complete"),
+        ("0.6.542-3ebbb14623bb3b6c", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "invalid"),
+        ("0.6.542-a3e7e9bad9e2a02b", SOURCE_DIGEST, "invalid"),
+    ),
+)
+def test_previous_binding_checks_the_attested_producer_pair(
+    evidence: EvidenceTree, release_id: str, source_digest: str, expected_status: str,
+) -> None:
+    add_previous_generation(evidence, producer=(release_id, source_digest))
+
+    assert read(evidence).status == expected_status
 
 
 def test_previous_binding_from_another_release_is_rejected(

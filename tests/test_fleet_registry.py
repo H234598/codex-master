@@ -588,7 +588,7 @@ def test_dynamic_worker_principal_round_trips_complete_resolution_carrier() -> N
     assert principal.class_id == "arbeitsbiene"
     assert principal.lifecycle == "ephemeral"
     assert principal.model == "gpt-5.6-luna"
-    assert principal.reasoning == "medium"
+    assert principal.reasoning == "low"
     assert principal.ticket_ledger_revision == 2
     assert principal.ticket_fence_epoch == 6
     assert principal.ticket_resolution_generation == 4

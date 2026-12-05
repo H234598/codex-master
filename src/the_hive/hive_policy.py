@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import stat
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +18,7 @@ from the_hive.runtime_migration_policy import (
 
 COMMON_POLICY_PATH = Path(__file__).with_name("markdown") / "common.md"
 MAX_COMMON_POLICY_BYTES = 64 * 1024
+MAX_HOST_INSTRUCTIONS_BYTES = 256 * 1024
 
 _HEADER_PREFIX = b"<!-- codex-master-common-policy:"
 _HEADER_SUFFIX = b" -->"
@@ -239,3 +242,56 @@ def load_common_policy(path: str | Path = COMMON_POLICY_PATH) -> CommonPolicyCon
         common_digest=hashlib.sha256(content).hexdigest(),
         common_bytes=content,
     )
+
+
+def _host_instructions_binding(path: Path) -> tuple[str, str]:
+    """Bind the runtime owner's explicit source without copying its policy.
+
+    Never infer this path from a worker HOME, CWD, account, or local-host default.
+    The provider digest includes both the configured path and its current bytes,
+    so a source edit invalidates the existing managed-artifact staleness check.
+    """
+
+    if (
+        not isinstance(path, Path)
+        or not path.is_absolute()
+        or any(ord(character) < 32 or ord(character) == 127 for character in str(path))
+        or any(character in str(path) for character in "<>")
+    ):
+        raise CommonPolicyError("host_instructions_path_invalid")
+    try:
+        if path.resolve(strict=True) != path:
+            raise CommonPolicyError("host_instructions_path_invalid")
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode):
+            raise CommonPolicyError("host_instructions_unavailable")
+        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+        with os.fdopen(os.open(path, flags), "rb") as source:
+            opened = os.fstat(source.fileno())
+            content = source.read(MAX_HOST_INSTRUCTIONS_BYTES + 1)
+            after = os.fstat(source.fileno())
+        current = path.lstat()
+    except (OSError, ValueError) as exc:
+        if isinstance(exc, CommonPolicyError):
+            raise
+        raise CommonPolicyError("host_instructions_unavailable") from None
+
+    def identity(info: os.stat_result) -> tuple[int, ...]:
+        return (
+            info.st_dev,
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+
+    if any(identity(info) != identity(before) for info in (opened, after, current)):
+        raise CommonPolicyError("host_instructions_changed")
+    if not content or len(content) > MAX_HOST_INSTRUCTIONS_BYTES:
+        raise CommonPolicyError("host_instructions_size_invalid")
+    try:
+        content.decode("utf-8")
+    except UnicodeDecodeError:
+        raise CommonPolicyError("host_instructions_encoding_invalid") from None
+    return str(path), hashlib.sha256(content).hexdigest()

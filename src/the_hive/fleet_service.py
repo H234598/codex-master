@@ -4221,6 +4221,9 @@ class FleetService:
             )
             if account is None:
                 raise ValueError("invalid_account")
+            # Native Codex authentication belongs to the individual Fleet home.
+            if account.provider is Provider.OPENAI_CHATGPT:
+                raise ValueError("unsupported_provider")
             probed_generation = current.generation
 
         reservation = None

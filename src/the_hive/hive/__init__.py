@@ -1,5 +1,8 @@
 """Typed, private Hive control-plane building blocks."""
 
+from importlib import import_module as _import_module
+from typing import TYPE_CHECKING
+
 from the_hive.hive.types import (
     Clock,
     DispatchPriority,
@@ -89,22 +92,55 @@ from the_hive.hive.config import (
     load_agent_class_catalog,
     load_hive_config,
 )
-from the_hive.hive.runtime import (
-    GlobalPilotReadinessV1,
-    HiveRuntime,
-    HiveRuntimeError,
-    HiveRuntimeEvidence,
-    build_hive_runtime,
-    enforced_pilot_gate,
-    global_pilot_readiness_from_evidence,
-    read_global_pilot_readiness,
-    read_hive_runtime_evidence,
+from the_hive.hive.source_input import HiveRuntimeError
+
+if TYPE_CHECKING:
+    from the_hive.hive.runtime import (
+        GlobalPilotReadinessV1,
+        HiveRuntime,
+        HiveRuntimeEvidence,
+        build_hive_runtime,
+        enforced_pilot_gate,
+        global_pilot_readiness_from_evidence,
+        read_global_pilot_readiness,
+        read_hive_runtime_evidence,
+    )
+    from the_hive.hive.status import (
+        aggregate_godbee_status,
+        aggregate_queen_status,
+        aggregate_teamlead_status,
+    )
+
+# Low-level owners import this package before their individual modules.
+# Load the composer and its status projections only when a caller uses them.
+_RUNTIME_EXPORTS = (
+    "HiveRuntime",
+    "GlobalPilotReadinessV1",
+    "HiveRuntimeEvidence",
+    "build_hive_runtime",
+    "enforced_pilot_gate",
+    "global_pilot_readiness_from_evidence",
+    "read_global_pilot_readiness",
+    "read_hive_runtime_evidence",
 )
-from the_hive.hive.status import (
-    aggregate_godbee_status,
-    aggregate_queen_status,
-    aggregate_teamlead_status,
+_STATUS_EXPORTS = (
+    "aggregate_godbee_status",
+    "aggregate_queen_status",
+    "aggregate_teamlead_status",
 )
+
+
+def __getattr__(name: str):
+    if name in _RUNTIME_EXPORTS:
+        return getattr(_import_module(".runtime", __name__), name)
+    if name in _STATUS_EXPORTS:
+        return getattr(_import_module(".status", __name__), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()).union(__all__))
+
 
 __all__ = [
     "Clock",

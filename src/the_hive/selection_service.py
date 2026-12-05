@@ -20,6 +20,7 @@ from the_hive.admission import (
     AdmissionState,
     AdmissionStore,
 )
+from the_hive.runtime_process import ProducerHold
 from the_hive.selection import (
     AdmissionPolicy,
     AdmissionPreview,
@@ -155,7 +156,7 @@ class SelectionService:
         plan_factory: Callable[[], AdmissionRecord],
         operation: str,
     ) -> Mapping[str, object]:
-        """Execute at most three fresh plans, compensating every failed attempt."""
+        """Try at most three plans and retain execution when the producer holds it."""
 
         if (
             not isinstance(operation, str)
@@ -240,6 +241,10 @@ class SelectionService:
                 else:
                     self._compensate(current)
                     raise SelectionServiceError("admission execution failed") from exc
+            except ProducerHold:
+                if current is None or current.state is not AdmissionState.EXECUTING:
+                    self._compensate(current)
+                raise
             except Exception:
                 self._compensate(current)
                 raise
