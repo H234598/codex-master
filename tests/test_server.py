@@ -23885,6 +23885,52 @@ google_accounts:
 
         self.assertFalse(meta_written)
 
+    def test_managed_codex_resolves_exact_generated_fleet_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            target = Path(tmp) / "codex-native"
+            wrapper = descriptor.home / "codex"
+            expected = server_module.fleet_wrapper_text(descriptor, target)
+            wrapper.write_text(expected)
+            with self.subTest("exact Fleet renderer"):
+                self.assertEqual(
+                    server_module._managed_codex_configured_binary(
+                        descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                        fleet_descriptor=descriptor,
+                    ),
+                    target,
+                )
+            wrapper.write_text(expected.replace(' --no-daemon "$@"', ' "$@"'))
+            with self.assertRaisesRegex(AgentError, "managed_codex_runner_metadata_invalid"):
+                server_module._managed_codex_configured_binary(
+                    descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                    fleet_descriptor=descriptor,
+                )
+
+    def test_generated_fleet_wrapper_keeps_daemon_guard_across_runtime_generations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            runtime = Path(tmp) / "the-hive-runtime"
+            target = Path(tmp) / "codex-native"
+            wrappers = []
+            for version in ("a" * 40, "b" * 40):
+                with patch.object(server_module, "repo_root", return_value=runtime / "generations" / version):
+                    wrappers.append(server_module.fleet_wrapper_text(descriptor, target))
+            self.assertEqual(wrappers[0], wrappers[1])
+            self.assertIn(f"{runtime}/the-hive-mcp _guard-codex-daemon-free {descriptor.home}", wrappers[0])
+            self.assertNotIn("/generations/", wrappers[0])
+
+    def test_fleet_daemon_guard_command_uses_existing_home_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            self.assertEqual(server_module.main_cli(["_guard-codex-daemon-free", str(home)]), 76)
+            write_codex_no_daemon_config_for_test(home)
+            self.assertEqual(server_module.main_cli(["_guard-codex-daemon-free", str(home)]), 0)
+
     def test_managed_codex_resolves_native_elf_from_static_package_metadata(
         self,
     ) -> None:

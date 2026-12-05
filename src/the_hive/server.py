@@ -9692,6 +9692,14 @@ def _managed_codex_daemon_guard_command(home: Path) -> str:
     )
 
 
+def _fleet_codex_daemon_guard_command(home: Path) -> str:
+    root = repo_root()
+    if root.parent.name != "generations" or re.fullmatch(r"[0-9a-f]{40}", root.name) is None:
+        return _managed_codex_daemon_guard_command(home)
+    stable = root.parent.parent / "the-hive-mcp"
+    return f"{shlex.quote(str(stable))} _guard-codex-daemon-free {shlex.quote(str(home))} || exit 76"
+
+
 def _managed_codex_wrapper_snapshot(wrapper: Path) -> os.stat_result:
     if not isinstance(wrapper, Path) or not wrapper.is_absolute():
         raise AgentError("managed_codex_runner_metadata_invalid")
@@ -9973,12 +9981,33 @@ def _managed_codex_configured_binary(
     home: Path,
     wrapper: Path,
     wrapper_snapshot: os.stat_result,
+    *,
+    fleet_descriptor: AgentDescriptor | None = None,
 ) -> Path:
     home = _managed_codex_home(home)
     wrapper_text = _read_managed_codex_wrapper(wrapper, wrapper_snapshot)
     candidates = _MANAGED_CODEX_BIN_LINE.findall(wrapper_text)
     if not candidates:
-        raise AgentError("managed_codex_runner_metadata_missing")
+        if fleet_descriptor is None:
+            raise AgentError("managed_codex_runner_metadata_missing")
+        if (
+            fleet_descriptor.agent_id != agent
+            or fleet_descriptor.home != home
+            or fleet_descriptor.runner is not RunnerKind.CODEX_CLI
+            or wrapper != home / "codex"
+        ):
+            raise AgentError("managed_codex_runner_metadata_invalid")
+        try:
+            lines = wrapper_text.splitlines()
+            words = shlex.split(lines[-1]) if lines else []
+        except ValueError as exc:
+            raise AgentError("managed_codex_runner_metadata_invalid") from exc
+        if len(words) != 4 or words[0] != "exec" or words[2:] != ["--no-daemon", "$@"]:
+            raise AgentError("managed_codex_runner_metadata_invalid")
+        configured = Path(words[1])
+        if not configured.is_absolute() or wrapper_text != fleet_wrapper_text(fleet_descriptor, configured):
+            raise AgentError("managed_codex_runner_metadata_invalid")
+        return configured
     if len(candidates) != 1:
         raise AgentError("managed_codex_runner_metadata_ambiguous")
     try:
@@ -10000,9 +10029,12 @@ def _managed_codex_native_path(
     home: Path,
     wrapper: Path,
     wrapper_snapshot: os.stat_result,
+    *,
+    fleet_descriptor: AgentDescriptor | None = None,
 ) -> tuple[Path, os.stat_result]:
     configured = _managed_codex_configured_binary(
-        agent, home, wrapper, wrapper_snapshot
+        agent, home, wrapper, wrapper_snapshot,
+        **({"fleet_descriptor": fleet_descriptor} if fleet_descriptor is not None else {}),
     )
     try:
         configured_stat = configured.lstat()
@@ -14381,7 +14413,8 @@ def _start_agent_unlocked(
         _require_managed_codex_daemon_free(managed_home)
         managed_wrapper_snapshot = _managed_codex_wrapper_snapshot(runner)
         _managed_codex_configured_binary(
-            agent, managed_home, runner, managed_wrapper_snapshot
+            agent, managed_home, runner, managed_wrapper_snapshot,
+            **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
         )
         if managed_fleet_home and descriptor is not None:
             try:
@@ -14583,6 +14616,7 @@ def _start_agent_unlocked(
                 managed_home,
                 runner,
                 managed_wrapper_snapshot,
+                **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
             runner_target = open_runner_execution_path(
                 agent,
@@ -30389,7 +30423,7 @@ def fleet_wrapper_text(
     executable_word = shlex.quote(str(executable))
     daemon_flag = "--no-daemon " if agent.runner is RunnerKind.CODEX_CLI else ""
     daemon_guard = (
-        (_managed_codex_daemon_guard_command(agent.home),)
+        (_fleet_codex_daemon_guard_command(agent.home),)
         if agent.runner is RunnerKind.CODEX_CLI
         else ()
     )
@@ -43028,6 +43062,15 @@ def _goddess_report_cli(argv: list[str]) -> int:
 def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
 
+    if argv[:1] == ["_guard-codex-daemon-free"]:
+        if len(argv) != 2 or not Path(argv[1]).is_absolute():
+            return 64
+        try:
+            _require_managed_codex_daemon_free(Path(argv[1]))
+        except AgentError as exc:
+            print(str(exc), file=sys.stderr)
+            return 76
+        return 0
     if argv[:1] == ["worktree-maintenance"]:
         return _main_cli_impl(argv)
     if argv[:2] == ["fleet", "overview"]:
