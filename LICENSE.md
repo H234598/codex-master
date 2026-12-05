@@ -1,7 +1,9 @@
 # TC-License / TC-Lizenz 1.0
 
-**Software:** codex-master  
-**Lizenzgeber:** H234598  
+**Software:** codex-master
+
+**Lizenzgeber:** H234598
+
 **Kontakt für Lizenzanfragen:** [Lizenzanfragen auf GitHub](https://github.com/H234598/TC-License/issues/1)
 
 Diese Projektfassung gilt für eigene Software von H234598. Fremde Beiträge und übernommene Komponenten unterliegen ihren jeweiligen Bedingungen. Bereits eingeräumte Rechte an früher bereitgestellten Ständen bleiben bestehen.
