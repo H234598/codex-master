@@ -221,24 +221,6 @@ def test_fresh_reader_rejects_unknown_stale_and_exact_provider_mismatch(
     )
 
 
-def test_only_bound_fresh_ordinary_quota_can_qualify_a_partial_report() -> None:
-    now = datetime.now(timezone.utc)
-    quota = CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=10), 76.0)
-    account = AccountUsageEvidenceV2("account-one", (), (), (), quota)
-    partial = replace(evidence(status="partial"), accounts=(account,))
-
-    assert exact_pool_authority_revalidation(binding(), reader=lambda: partial)
-    for denied in (
-        replace(partial, status="stale"),
-        replace(partial, accounts=(replace(account, current_quota=None),)),
-        replace(partial, accounts=(replace(account, account_id="another-account"),)),
-        replace(partial, accounts=(replace(account, current_quota=replace(quota, expires_at=now)),)),
-        replace(partial, accounts=(account, account)),
-        replace(partial, pool_authorities=(replace(partial.pool_authorities[0], hive_available=False),)),
-    ):
-        assert not exact_pool_authority_revalidation(binding(), reader=lambda: denied)
-
-
 def test_fresh_reader_rejects_an_exact_but_unavailable_pool_authority() -> None:
     """An exact triple is not executable while its Hive availability is false."""
 
@@ -435,13 +417,19 @@ def test_execution_binding_forward_adapter_rejects_an_admission_without_binding(
         )
 
 
-def test_fresh_revalidation_runs_before_execution_and_the_actual_callback() -> None:
+@pytest.mark.parametrize("report_status", ("complete", "partial"))
+def test_fresh_revalidation_runs_before_execution_and_the_actual_callback(report_status) -> None:
     reads: list[str] = []
     callbacks: list[str] = []
 
     def reader() -> UsageEvidenceV2:
         reads.append("reader")
-        return evidence()
+        report = evidence(status=report_status)
+        if report_status == "partial":
+            quota = CurrentQuotaV2(NOW - timedelta(minutes=1), NOW + timedelta(minutes=10), 76.0)
+            account = AccountUsageEvidenceV2("account-one", (), (), (), quota)
+            return replace(report, accounts=(account,))
+        return report
 
     gates = {
         name: lambda _record, name=name: RuntimeGateDecision(True, f"{name}_verified")
@@ -466,9 +454,18 @@ def test_fresh_revalidation_runs_before_execution_and_the_actual_callback() -> N
     assert callbacks == ["callback"]
 
 
-def test_reserve_to_callback_authority_drift_blocks_the_callback() -> None:
+@pytest.mark.parametrize("report_status", ("complete", "partial"))
+def test_reserve_to_callback_authority_drift_blocks_the_callback(report_status) -> None:
     callbacks: list[str] = []
-    values = iter((evidence(), evidence(hive_available=False)))
+
+    def observation(available):
+        report = evidence(status=report_status, hive_available=available)
+        if report_status == "partial":
+            quota = CurrentQuotaV2(NOW - timedelta(minutes=1), NOW + timedelta(minutes=10), 76.0)
+            report = replace(report, accounts=(AccountUsageEvidenceV2("account-one", (), (), (), quota),))
+        return report
+
+    values = iter((observation(True), observation(False)))
     gates = {
         name: lambda _record, name=name: RuntimeGateDecision(True, f"{name}_verified")
         for name in ADMISSION_RUNTIME_GATES

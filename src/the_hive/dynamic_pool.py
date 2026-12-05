@@ -7,7 +7,7 @@ from dataclasses import dataclass, replace
 import re
 from types import MappingProxyType
 
-from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
+from the_hive.usage_snapshot import UsageEvidenceV2
 
 
 _ACCOUNT_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
@@ -188,7 +188,7 @@ def exact_pool_authority_revalidation(
     *,
     reader: Callable[[], UsageEvidenceV2],
 ) -> bool:
-    """Require the exact pool triple and fresh account quota for a partial report."""
+    """Freshly accept one explicit complete V2 reader entry with the exact triple."""
 
     if not isinstance(binding, AccountPoolBindingV1):
         return False
@@ -198,11 +198,7 @@ def exact_pool_authority_revalidation(
         evidence = reader()
     except Exception:
         return False
-    if type(evidence) is not UsageEvidenceV2 or evidence.status not in {"complete", "partial"}:
-        return False
-    if evidence.status == "partial" and current_account_quota(
-        evidence, account_id=binding.account_id
-    ) is None:
+    if not isinstance(evidence, UsageEvidenceV2) or evidence.status != "complete":
         return False
     matches = tuple(
         authority
