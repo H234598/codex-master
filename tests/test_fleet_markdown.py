@@ -19,11 +19,6 @@ from the_hive.hive_policy import (
 
 _MARKDOWN_ROOT = Path(fleet_markdown.__file__).with_name("markdown")
 _COMMON_BYTES = (_MARKDOWN_ROOT / "common.md").read_bytes()
-_WEBARCHIVE_TRAILER = (
-    "\n\n## Webarchive reference\n\n"
-    f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{_MARKDOWN_ROOT / 'Webarchive-Recherche-Fallbacks.md'}` "
-    "lesen. Die Diensteliste nur bei Bedarf laden.\n"
-).encode("utf-8")
 _VISUAL_COMPANION_RULE = """## Visual Companion
 
 Entscheide pro Frage oder Arbeitsschritt, nicht pauschal pro Session. Bei
@@ -193,7 +188,6 @@ def test_codex_projection_preserves_artifact_api_and_profile_path() -> None:
             f"Read `./{class_name}` before acting. "
             "Only that class profile is active in this home.\n"
         ).encode()
-        + _WEBARCHIVE_TRAILER
     )
     expected_artifacts = {
         "AGENTS.md": expected_primary,
@@ -214,7 +208,6 @@ def test_gemini_projection_preserves_provider_paths() -> None:
     expected_primary = (
         _COMMON_BYTES
         + (f"\n\n## Active class profile\n\n@./{class_name}\n").encode()
-        + _WEBARCHIVE_TRAILER
     )
     expected_artifacts = {
         ".gemini/GEMINI.md": expected_primary,
