@@ -788,7 +788,7 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             monkeypatch.setattr(native_registry, "hold_retained_pin_bindings", lambda: nullcontext(object()))
             monkeypatch.setattr(state.HiveStateStore, "canonical_host", classmethod(lambda cls: boot.host))
             classes = {}
-            if fault == "principal_change":
+            if fault in {"principal_change", "r9_approved_replay"}:
                 accepted.principals = ({"principal_id": "worker", "class_id": "goddess",
                                         "parent_principal_id": None, "repo_id": None},)
                 classes["goddess"] = SimpleNamespace(authority_profile="fixture", scope_kind="global")
@@ -1122,6 +1122,14 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
             with pytest.raises(state.VaultProtectionError, match="vault_protection_boot_predecessor_unqualified"):
                 state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, alternate)
             assert journal.read_bytes() == before
+            list_principals = PrincipalRegistry.list
+            with monkeypatch.context() as mismatch:
+                mismatch.setattr(PrincipalRegistry, "list", lambda self, **kw: tuple(
+                    replace(item, config_digest=r9.digest) for item in list_principals(self, **kw)
+                ))
+                with pytest.raises(state.VaultProtectionError, match="vault_protection_boot_predecessor_unqualified"):
+                    state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+            assert journal.read_bytes() == before
             set_anchor = state._vault_set_anchor
 
             def stop_before_commit(files, anchor, *args, **kwargs):
@@ -1145,6 +1153,8 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
         with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
             assert checkpoint.record["revision"] == 9
             assert checkpoint.record["previous_record_digest"] == record_digest
+        assert principals.get("worker") == _expected_principals(accepted, classes)["worker"]
+        assert principals.get("worker").config_digest != r9.digest
         assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
         assert all(path.read_bytes() == raw for path, raw in witness_heads.items())
         return
