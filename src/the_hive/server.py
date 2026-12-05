@@ -225,7 +225,14 @@ from the_hive.fleet_migration_apply import (
     _preflight_g_migration,
 )
 from the_hive.fleet_migration_materialization import MemberIdAllocation
+from the_hive.fleet_codex_system_cache import (
+    CodexSystemCacheError,
+    codex_system_cache_digest,
+    codex_system_cache_state,
+    native_codex_payload_digest,
+)
 from the_hive.fleet_inplace import (
+    CodexCommonUpdate,
     GeminiCommonUpdate,
     InplaceError,
     OllamaCommonUpdate,
@@ -9692,12 +9699,15 @@ def _managed_codex_daemon_guard_command(home: Path) -> str:
     )
 
 
-def _fleet_codex_daemon_guard_command(home: Path) -> str:
+def _fleet_codex_daemon_guard_command(home: Path, configured: Path) -> str:
     root = repo_root()
     if root.parent.name != "generations" or re.fullmatch(r"[0-9a-f]{40}", root.name) is None:
         return _managed_codex_daemon_guard_command(home)
     stable = root.parent.parent / "the-hive-mcp"
-    return f"{shlex.quote(str(stable))} _guard-codex-daemon-free {shlex.quote(str(home))} || exit 76"
+    return (
+        f"{shlex.quote(str(stable))} _guard-codex-daemon-free {shlex.quote(str(home))} "
+        f"{shlex.quote(str(configured))} || exit 76"
+    )
 
 
 def _managed_codex_wrapper_snapshot(wrapper: Path) -> os.stat_result:
@@ -14625,6 +14635,12 @@ def _start_agent_unlocked(
                 require_elf=True,
                 error_code="managed_codex_runner_changed",
             )
+            if managed_fleet_home and descriptor is not None:
+                try:
+                    _fleet_revalidate_start_codex_cache(descriptor, managed_home_stat, runner_target.fd)
+                except BaseException:
+                    close_runner_execution_fd(agent)
+                    raise
         else:
             runner_target = open_runner_execution_path(agent, runner, runner_stat)
         raw_log = RAW_DIR / f"{run_id}.log"
@@ -30423,7 +30439,7 @@ def fleet_wrapper_text(
     executable_word = shlex.quote(str(executable))
     daemon_flag = "--no-daemon " if agent.runner is RunnerKind.CODEX_CLI else ""
     daemon_guard = (
-        (_fleet_codex_daemon_guard_command(agent.home),)
+        (_fleet_codex_daemon_guard_command(agent.home, executable),)
         if agent.runner is RunnerKind.CODEX_CLI
         else ()
     )
@@ -30716,11 +30732,11 @@ def _fleet_series_plan_with_service(
     present_ids = _fleet_plan_materialized_ids(normalized.prefix, known_count)
     materialization = _fleet_materialization_sets(existing, normalized, present_ids)
     if existing == normalized and (
-        _fleet_ollama_common_series(normalized) or _fleet_gemini_common_series(normalized)
+        _fleet_codex_common_series(normalized) or _fleet_gemini_common_series(normalized)
     ):
         inventory = build_inventory(current, AGENT_POOL_ROOT)
         gemini = normalized.runner is RunnerKind.GEMINI_CLI
-        prepare = _fleet_gemini_common_update if gemini else _fleet_ollama_common_update
+        prepare = _fleet_gemini_common_update if gemini else _fleet_codex_common_update
         update_ids = tuple(
             agent_id
             for agent_id in materialization["keep_ids"]
@@ -30728,7 +30744,9 @@ def _fleet_series_plan_with_service(
         )
         if update_ids and (materialization["create_ids"] or materialization["remove_ids"]):
             raise AgentError(
-                "fleet_gemini_common_mixed_materialization" if gemini else "fleet_ollama_common_mixed_materialization"
+                "fleet_gemini_common_mixed_materialization" if gemini else
+                "fleet_ollama_common_mixed_materialization" if normalized.provider is Provider.OLLAMA_LOCAL else
+                "fleet_codex_common_mixed_materialization"
             )
         materialization["update_ids"] = update_ids
         materialization["keep_ids"] = tuple(
@@ -31488,9 +31506,9 @@ def _fleet_open_artifact_parent(
         raise AgentError(error) from exc
 
 
-# ponytail: Only inert Codex runtime roots stay opaque. Active skills/.system,
-# plugins, and memories fail closed; never migrate or delete them before a
-# separate, version-bound trust policy exists.
+# Only inert Codex runtime roots stay opaque by default. System skills need
+# a separate release-bound read of the complete tree. Plugins and memories
+# remain outside this cache contract.
 _FLEET_CODEX_RUNTIME_DIRECTORIES = frozenset(
     {
         ".tmp",
@@ -32986,6 +33004,129 @@ def _fleet_gemini_tree_matches(
     return not any(name.startswith(f"{directory}/") for directory in extra_dirs for name in files)
 
 
+@contextlib.contextmanager
+def _fleet_attested_codex_cache(
+    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None
+) -> Iterator[frozenset[str]]:
+    error = "fleet_home_content_invalid"
+    native_fd = -1
+    try:
+        cache_digest = codex_system_cache_digest(home_fd)
+        if cache_digest is None:
+            yield frozenset()
+        else:
+            if verified_native is None:
+                wrapper = agent.home / "codex"
+                native, native_stat = _managed_codex_native_path(
+                    agent.agent_id, agent.home, wrapper,
+                    _managed_codex_wrapper_snapshot(wrapper), fleet_descriptor=agent,
+                )
+            else:
+                native = verified_native
+                native_stat = _managed_codex_native_snapshot(native)
+            native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
+                raise AgentError(error)
+            codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
+            yield frozenset({"skills/.system"})
+            if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
+                raise AgentError(error)
+        if codex_system_cache_digest(home_fd) != cache_digest:
+            raise AgentError(error)
+    except (CodexSystemCacheError, OSError) as exc:
+        raise AgentError(error) from exc
+    finally:
+        if native_fd >= 0:
+            os.close(native_fd)
+
+
+def _fleet_direct_codex_cache_guard(home: Path, configured: Path) -> None:
+    error = "fleet_home_content_invalid"
+    if not configured.is_absolute():
+        raise AgentError(error)
+    pinned = home.lstat()
+    home_fd = open_directory_no_follow_matching(home, pinned, error_text=error, changed_text=error)
+    native_fd = -1
+    try:
+        cache_digest = codex_system_cache_digest(home_fd)
+        if cache_digest is not None:
+            native = (
+                _managed_codex_native_from_launcher(configured)
+                if configured.is_symlink() or configured.name == "codex.js" else configured
+            )
+            native_stat = _managed_codex_native_snapshot(native)
+            native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+            if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
+                raise AgentError(error)
+            codex_system_cache_state(home.name, cache_digest, native_codex_payload_digest(native_fd))
+            if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
+                raise AgentError(error)
+        if codex_system_cache_digest(home_fd) != cache_digest or not source_identity_matches(home.lstat(), pinned):
+            raise AgentError(error)
+    except (CodexSystemCacheError, OSError) as exc:
+        raise AgentError(error) from exc
+    finally:
+        if native_fd >= 0:
+            os.close(native_fd)
+        os.close(home_fd)
+
+
+def _fleet_revalidate_start_codex_cache(
+    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int
+) -> None:
+    error = "fleet_home_content_invalid"
+    home_fd = open_directory_no_follow_matching(
+        agent.home, expected_home, error_text=error, changed_text=error
+    )
+    try:
+        digest = codex_system_cache_digest(home_fd)
+        native_digest = native_codex_payload_digest(native_fd) if digest is not None else None
+        codex_system_cache_state(agent.agent_id, digest, native_digest)
+        if codex_system_cache_digest(home_fd) != digest or not source_identity_matches(
+            agent.home.lstat(), expected_home
+        ):
+            raise AgentError(error)
+    except (CodexSystemCacheError, OSError) as exc:
+        raise AgentError(error) from exc
+    finally:
+        os.close(home_fd)
+
+
+def _fleet_validate_codex_home_tree(
+    home_fd: int, root: Path, agent: AgentDescriptor, expected_files: set[str], *,
+    strict_contents: bool, verified_native: Path | None = None,
+) -> None:
+    error = "fleet_home_content_invalid"
+    shared_runtime = (
+        _fleet_pinned_shared_runtime_symlinks(root, agent, error)
+        if agent.agent_id != f"{agent.series_prefix}1" else contextlib.nullcontext({})
+    )
+    with shared_runtime as symlinks, _fleet_attested_codex_cache(
+        home_fd, agent, verified_native=verified_native
+    ) as system_cache:
+        runtime_roots = _FLEET_CODEX_RUNTIME_DIRECTORIES | system_cache
+        actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
+            home_fd, error, allow_gemini_runtime=True,
+            opaque_runtime_directories=runtime_roots, allowed_runtime_symlinks=symlinks,
+        )
+        if strict_contents:
+            runtime_files = {
+                name for name in actual_files
+                if name in _FLEET_CODEX_RUNTIME_FILES or _FLEET_CODEX_RUNTIME_DATABASE_RE.fullmatch(name) is not None
+            }
+            for name in runtime_files:
+                _fleet_codex_runtime_regular_file_stat(home_fd, name, error)
+            allowed_files = expected_files | {
+                FLEET_AGENT_MARKER_FILE, "auth.json", ".gemini/projects.json", "settings.json"
+            } | runtime_files
+            allowed_directories = _fleet_artifact_directories(dict.fromkeys(expected_files)) | (actual_directories & runtime_roots)
+            if not actual_files <= allowed_files or actual_directories != allowed_directories:
+                raise AgentError(error)
+        _fleet_revalidate_symlink_snapshots(home_fd, actual_symlinks, error)
+        if "auth.json" in actual_files:
+            _fleet_read_private_file_at(home_fd, "auth.json", 0o600, error)
+
+
 def _fleet_managed_home_details(
     root: Path,
     agent: AgentDescriptor,
@@ -33100,76 +33241,20 @@ def _fleet_managed_home_details(
             policy_projection.metadata.provider_artifact_digest,
         ):
             raise AgentError("common_policy_generation_stale")
-        codex_runtime_directories: Collection[str] = ()
-        shared_runtime_sources: contextlib.AbstractContextManager[dict[str, str]] = (
-            contextlib.nullcontext({})
-        )
         if agent.runner is RunnerKind.CODEX_CLI:
-            codex_runtime_directories = _FLEET_CODEX_RUNTIME_DIRECTORIES
-            template_agent = f"{agent.series_prefix}1"
-            if agent.agent_id != template_agent:
-                shared_runtime_sources = _fleet_pinned_shared_runtime_symlinks(
-                    root,
-                    agent,
-                    "fleet_home_content_invalid",
-                )
-        with shared_runtime_sources as codex_runtime_symlinks:
+            _fleet_validate_codex_home_tree(home_fd, root, agent, expected_files, strict_contents=strict_contents)
+        else:
+            error = "fleet_home_content_invalid"
             actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
-                home_fd,
-                "fleet_home_content_invalid",
-                allow_gemini_runtime=True,
-                opaque_runtime_directories=codex_runtime_directories,
-                allowed_runtime_symlinks=codex_runtime_symlinks,
+                home_fd, error, allow_gemini_runtime=True
             )
-            allowed_files = {
-                FLEET_AGENT_MARKER_FILE,
-                *expected_files,
-                "auth.json",
-                ".gemini/projects.json",
-                "settings.json",
-            }
-            expected_directories = _fleet_artifact_directories(
-                {name: None for name in expected_files}
-            )
-            if strict_contents:
-                if agent.runner is RunnerKind.CODEX_CLI:
-                    runtime_regular_files = {
-                        path
-                        for path in actual_files
-                        if path in _FLEET_CODEX_RUNTIME_FILES
-                        or _FLEET_CODEX_RUNTIME_DATABASE_RE.fullmatch(path) is not None
-                    }
-                    for path in runtime_regular_files:
-                        _fleet_codex_runtime_regular_file_stat(
-                            home_fd,
-                            path,
-                            "fleet_home_content_invalid",
-                        )
-                    runtime_files = runtime_regular_files | set(actual_symlinks)
-                    runtime_directories = actual_directories & set(
-                        codex_runtime_directories
-                    )
-                    if (
-                        not (actual_files | set(actual_symlinks)) <= allowed_files | runtime_files
-                        or actual_directories != expected_directories | runtime_directories
-                    ):
-                        raise AgentError("fleet_home_content_invalid")
-                elif not _fleet_gemini_tree_matches(
-                    agent.agent_id, actual_files, actual_directories, actual_symlinks, expected_files
-                ):
-                    raise AgentError("fleet_home_content_invalid")
-        _fleet_revalidate_symlink_snapshots(
-            home_fd,
-            actual_symlinks,
-            "fleet_home_content_invalid",
-        )
-        if "auth.json" in actual_files:
-            _fleet_read_private_file_at(
-                home_fd,
-                "auth.json",
-                0o600,
-                "fleet_home_content_invalid",
-            )
+            if strict_contents and not _fleet_gemini_tree_matches(
+                agent.agent_id, actual_files, actual_directories, actual_symlinks, expected_files
+            ):
+                raise AgentError(error)
+            _fleet_revalidate_symlink_snapshots(home_fd, actual_symlinks, error)
+            if "auth.json" in actual_files:
+                _fleet_read_private_file_at(home_fd, "auth.json", 0o600, error)
         return home_stat, runtime_skill_profile
     except OSError as exc:
         raise AgentError("fleet_home_content_invalid") from exc
@@ -35380,6 +35465,10 @@ def _fleet_ollama_common_transaction_root(paths: FleetPaths) -> Path:
     return paths.root / "ollama-common-inplace"
 
 
+def _fleet_codex_common_transaction_root(paths: FleetPaths) -> Path:
+    return paths.root / "codex-common-inplace"
+
+
 def _fleet_gemini_common_transaction_root(paths: FleetPaths) -> Path:
     return paths.root / "gemini-common-inplace"
 
@@ -35419,11 +35508,12 @@ def _fleet_q_inplace_pending_transaction(transaction_root: Path) -> str | None:
 
 def _fleet_pending_legacy_migration(
     paths: FleetPaths,
-) -> tuple[Path, str, Literal["v1", "ollama", "gemini"]] | None:
+) -> tuple[Path, str, Literal["v1", "ollama", "gemini", "codex"]] | None:
     roots = (
         (_fleet_v1_transaction_root(paths), "v1"),
         (_fleet_ollama_common_transaction_root(paths), "ollama"),
         (_fleet_gemini_common_transaction_root(paths), "gemini"),
+        (_fleet_codex_common_transaction_root(paths), "codex"),
     )
     pending = [
         (root, transaction, kind)
@@ -35442,8 +35532,11 @@ def _fleet_recover_pending_q_inplace(
     legacy_v1: bool = False,
     ollama_common: bool = False,
     gemini_common: bool = False,
+    codex_common: bool = False,
 ) -> None:
-    if gemini_common:
+    if codex_common:
+        transaction_root = _fleet_codex_common_transaction_root(paths)
+    elif gemini_common:
         transaction_root = _fleet_gemini_common_transaction_root(paths)
     elif ollama_common:
         transaction_root = _fleet_ollama_common_transaction_root(paths)
@@ -35458,7 +35551,7 @@ def _fleet_recover_pending_q_inplace(
         authoritative = service.load()
         inventory = build_inventory(authoritative, AGENT_POOL_ROOT)
         pending = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
-        if (pending == {"v1"}) != legacy_v1:
+        if not codex_common and (pending == {"v1"}) != legacy_v1:
             raise InplaceError("invalid_journal")
         if ollama_common and not any(
             _fleet_ollama_common_series(series)
@@ -35471,6 +35564,12 @@ def _fleet_recover_pending_q_inplace(
             for series in authoritative.series
         ):
             raise InplaceError("invalid_journal")
+        if codex_common and not any(
+            _fleet_codex_common_series(series)
+            and pending <= {f"{series.prefix}{index}" for index in range(1, series.count + 1)}
+            for series in authoritative.series
+        ):
+            raise InplaceError("invalid_journal")
         homes = {
             agent_id: descriptor.home
             for agent_id, descriptor in inventory.agents.items()
@@ -35478,10 +35577,13 @@ def _fleet_recover_pending_q_inplace(
         }
         with (
             _fleet_idle_agent_locks(inventory, sorted(pending))
-            if legacy_v1 or ollama_common or gemini_common
+            if legacy_v1 or ollama_common or gemini_common or codex_common
             else contextlib.nullcontext()
         ) as pinned:
-            prepare = _fleet_gemini_common_update if gemini_common else _fleet_ollama_common_update
+            prepare = (
+                _fleet_codex_common_update if codex_common else
+                _fleet_gemini_common_update if gemini_common else _fleet_ollama_common_update
+            )
 
             def verify_common(committed: bool) -> None:
                 for agent_id in sorted(pending):
@@ -35510,6 +35612,8 @@ def _fleet_recover_pending_q_inplace(
                     if ollama_common
                     else {"_verify_gemini_common": verify_common}
                     if gemini_common
+                    else {"_verify_codex_common": verify_common}
+                    if codex_common
                     else {}
                 ),
             )
@@ -35674,6 +35778,139 @@ def _fleet_ollama_common_update(
         os.close(home_fd)
 
 
+def _fleet_codex_common_series(series: FleetSeries) -> bool:
+    return _fleet_ollama_common_series(series) or (
+        series.runner is RunnerKind.CODEX_CLI
+        and series.provider is Provider.OPENAI_CHATGPT
+        and series.skill_profile == "teamleiterin"
+        and (series.prefix, series.count) in {("q", 3), ("v", 1)}
+    )
+
+
+def _fleet_codex_common_wrapper(agent: AgentDescriptor, old: bytes, launcher: Path) -> bytes:
+    error = "fleet_home_content_invalid"
+    desired = fleet_wrapper_text(agent, launcher)
+    observed = old.decode("utf-8")
+    if observed == desired:
+        return old
+    guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
+    if agent.provider is Provider.OLLAMA_LOCAL:
+        legacy = desired.replace(guard + "\n", "", 1).replace(' --no-daemon "$@"', ' "$@"')
+        if observed == legacy:
+            return desired.encode()
+    runtime = agent.home.parent.parent / ".local/lib/the-hive-runtime/generations"
+    candidates = re.findall(rf"{re.escape(str(runtime))}/[0-9a-f]{{40}}/src(?= )", observed)
+    if len(candidates) == 1:
+        source = shlex.quote(str(Path(__file__).resolve().parents[1]))
+        legacy_guard = _managed_codex_daemon_guard_command(agent.home).replace(source, shlex.quote(candidates[0]), 1)
+        if observed == desired.replace(guard, legacy_guard, 1):
+            return desired.encode()
+    raise AgentError(error)
+
+
+def _fleet_codex_common_update(
+    agent: AgentDescriptor, pinned_home: os.stat_result | None = None
+) -> CodexCommonUpdate | None:
+    """Prepare only the five owned files of a present supported Codex Home."""
+
+    error = "fleet_home_content_invalid"
+    pinned_home = pinned_home if pinned_home is not None else agent.home.lstat()
+    home_fd = open_directory_no_follow_matching(
+        agent.home, pinned_home, error_text=error, changed_text="fleet_home_changed"
+    )
+    try:
+        _fleet_private_directory_stat(os.fstat(home_fd), error)
+        marker_bytes, _ = _fleet_read_private_file_at(home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error)
+        payload = json.loads(marker_bytes)
+        legacy = isinstance(payload, dict) and payload.get("schema_version") == 1
+        ollama = agent.provider is Provider.OLLAMA_LOCAL
+        if agent.runner is not RunnerKind.CODEX_CLI or (not ollama and (legacy or agent.provider is not Provider.OPENAI_CHATGPT)):
+            raise AgentError(error)
+        marker = _fleet_validate_agent_marker_shape(
+            payload, marker_error=error, policy_error=error, legacy_version=legacy
+        )
+        if (
+            marker["agent_id"] != agent.agent_id or marker["prefix"] != agent.series_prefix
+            or marker["runner"] != agent.runner.value or marker["provider"] != agent.provider.value
+            or marker["model"] != agent.model or marker.get(_FLEET_RUNTIME_SKILL_PROFILE_FIELD) is not None
+        ):
+            raise AgentError(error)
+        if not legacy:
+            _fleet_marker_common_policy_value(marker, error)
+        projection = fleet_markdown_projection(agent)
+        class_name = projection.metadata.class_artifact_name
+        candidate_class = "AGENTS.class-worker.md" if ollama else "AGENTS.class-teamleiterin.md"
+        if class_name != candidate_class:
+            raise AgentError(error)
+        core = {"codex", "config.toml", *projection.artifacts} | ({"model.json"} if ollama else set())
+        files = dict(marker["files"])
+        if not core <= files.keys() or any(not _portable_skill_projection_name(name) for name in files.keys() - core):
+            raise AgentError(error)
+        legacy_update = _fleet_ollama_common_update(agent, pinned_home) if legacy else None
+        if legacy and legacy_update is None:
+            raise AgentError(error)
+        before = {FLEET_AGENT_MARKER_FILE: hashlib.sha256(marker_bytes).hexdigest()}
+        bound_leaves: dict[str, bytes] = {}
+        for name, old_digest in files.items():
+            if not isinstance(old_digest, str) or re.fullmatch(r"[0-9a-f]{64}", old_digest) is None:
+                raise AgentError(error)
+            data, _ = _fleet_read_private_file_at(home_fd, name, 0o700 if name == "codex" else 0o600, error)
+            observed_digest = hashlib.sha256(data).hexdigest()
+            if observed_digest != old_digest:
+                tier = b'service_tier = "default"\n'
+                known_config = name == "config.toml" and (
+                    (legacy_update is not None and dict(legacy_update.expected_source_digests).get(name) == observed_digest)
+                    or (agent.series_prefix == "q" and data.splitlines(keepends=True).count(tier) == 1
+                        and hashlib.sha256(data.replace(tier, b"", 1)).hexdigest() == old_digest)
+                )
+                if not known_config:
+                    raise AgentError(error)
+            if name in core - {"model.json"}:
+                bound_leaves[name] = data
+                before[name] = observed_digest
+            if name == "model.json":
+                catalog = json.loads(data)
+                models = catalog.get("models") if isinstance(catalog, dict) else None
+                if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict) or models[0].get("slug") != agent.model:
+                    raise AgentError(error)
+        config = legacy_update.config if legacy_update is not None else bound_leaves["config.toml"]
+        settings = tomllib.loads(config.decode("utf-8"))
+        if settings.get("model") != agent.model:
+            raise AgentError(error)
+        if ollama:
+            if settings.get("model_provider") != "ollama-launch" or settings.get("model_catalog_json") != str(agent.home / "model.json"):
+                raise AgentError(error)
+        features = settings.get("features")
+        if "features" not in settings and ollama:
+            config += (b"\n" if config.endswith(b"\n") else b"\n\n") + b"[features]\ndaemon_auto_start = false\n"
+        elif not isinstance(features, dict) or features.get("daemon_auto_start") is not False:
+            raise AgentError(error)
+        launcher = _canonical_codex_wrapper_path()
+        wrapper = _fleet_codex_common_wrapper(agent, bound_leaves["codex"], launcher)
+        native = _attested_native_codex_payload_path(_native_codex_cli_path_from_wrapper(launcher))
+        _fleet_validate_codex_home_tree(
+            home_fd, agent.home.parent, agent, set(files), strict_contents=True, verified_native=native
+        )
+        if not source_identity_matches(agent.home.lstat(), pinned_home):
+            raise AgentError("fleet_home_changed")
+        desired = {"codex": wrapper, "config.toml": config, **projection.artifacts}
+        target_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in desired.items()}
+        common_policy = _fleet_marker_common_policy(projection)
+        if not legacy and marker["common_policy"] == common_policy and all(files[name] == value for name, value in target_hashes.items()):
+            return None
+        target_marker = {**marker, "schema_version": 2, "common_policy": common_policy, "files": files | target_hashes}
+        return CodexCommonUpdate(
+            home_id=agent.agent_id, home=agent.home, wrapper=wrapper, config=config,
+            instructions=projection.artifacts["AGENTS.md"], class_instructions=projection.artifacts[class_name],
+            class_name=class_name, marker=(json.dumps(target_marker, indent=2, sort_keys=True) + "\n").encode(),
+            expected_source_digests=tuple(sorted(before.items())), expected_home=pinned_home,
+        )
+    except (UnicodeDecodeError, ValueError, OSError) as exc:
+        raise AgentError(error) from exc
+    finally:
+        os.close(home_fd)
+
+
 def _fleet_gemini_common_series(series: FleetSeries) -> bool:
     return (
         re.fullmatch(r"[g-pr-t]", series.prefix) is not None
@@ -35792,9 +36029,11 @@ def _fleet_apply_common_updates(
     paths = FleetPaths.from_state_root(STATE_ROOT)
     transaction_root = (
         _fleet_gemini_common_transaction_root(paths)
-        if gemini else _fleet_ollama_common_transaction_root(paths)
+        if gemini else _fleet_codex_common_transaction_root(paths)
     )
-    prepare = _fleet_gemini_common_update if gemini else _fleet_ollama_common_update
+    if not gemini and _fleet_q_inplace_pending_transaction(_fleet_q_inplace_transaction_root(paths)) is not None:
+        raise AgentError("fleet_recovery_incomplete")
+    prepare = _fleet_gemini_common_update if gemini else _fleet_codex_common_update
     stored: FleetSnapshot | None = None
     validation_error: AgentError | None = None
     with _fleet_idle_agent_locks(inventory, list(update_ids)) as pinned:
@@ -35806,7 +36045,7 @@ def _fleet_apply_common_updates(
         ) as root:
             if not _fleet_root_marker_state(root):
                 raise AgentError("fleet_pool_marker_required")
-        updates: list[OllamaCommonUpdate | GeminiCommonUpdate] = []
+        updates: list[CodexCommonUpdate | GeminiCommonUpdate] = []
         for agent_id in update_ids:
             update = prepare(inventory.agents[agent_id], pinned[agent_id])
             if update is None:
@@ -36200,7 +36439,7 @@ def fleet_series_apply(
             _fleet_recover_pending_q_inplace(service, fleet_paths)
         if (
             existing == candidate
-            and (_fleet_ollama_common_series(candidate) or _fleet_gemini_common_series(candidate))
+            and (_fleet_codex_common_series(candidate) or _fleet_gemini_common_series(candidate))
             and materialization["update_ids"]
         ):
             stored = _fleet_apply_common_updates(
@@ -43063,12 +43302,14 @@ def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
 
     if argv[:1] == ["_guard-codex-daemon-free"]:
-        if len(argv) != 2 or not Path(argv[1]).is_absolute():
+        if len(argv) != 3 or not all(Path(argument).is_absolute() for argument in argv[1:]):
             return 64
+        home, configured = map(Path, argv[1:])
         try:
-            _require_managed_codex_daemon_free(Path(argv[1]))
-        except AgentError as exc:
-            print(str(exc), file=sys.stderr)
+            _require_managed_codex_daemon_free(home)
+            _fleet_direct_codex_cache_guard(home, configured)
+        except (AgentError, OSError) as exc:
+            print(str(exc) if isinstance(exc, AgentError) else "fleet_home_content_invalid", file=sys.stderr)
             return 76
         return 0
     if argv[:1] == ["worktree-maintenance"]:
@@ -48502,6 +48743,7 @@ def fleet_recovery_status() -> dict[str, Any]:
                 (kind == "v1" and home_ids == {"v1"})
                 or (kind == "ollama" and all(re.fullmatch(r"o-[a-e][12]", home_id) for home_id in home_ids))
                 or (kind == "gemini" and len(home_ids) == 1 and all(re.fullmatch(r"[g-pr-t]1", home_id) for home_id in home_ids))
+                or (kind == "codex" and all(re.fullmatch(r"(?:q[123]|v1|o-[a-e][12])", home_id) for home_id in home_ids))
             ):
                 raise AgentError("fleet_recovery_state_invalid")
             return {
@@ -49216,6 +49458,7 @@ def fleet_mutation_lock(
                     legacy_v1=kind == "v1",
                     ollama_common=kind == "ollama",
                     gemini_common=kind == "gemini",
+                    codex_common=kind == "codex",
                 )
             yield
         except OSError as exc:

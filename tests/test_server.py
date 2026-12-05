@@ -23927,9 +23927,13 @@ google_accounts:
     def test_fleet_daemon_guard_command_uses_existing_home_authority(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             home = Path(tmp)
-            self.assertEqual(server_module.main_cli(["_guard-codex-daemon-free", str(home)]), 76)
+            request = ["_guard-codex-daemon-free", str(home), sys.executable]
+            self.assertEqual(server_module.main_cli(request), 76)
             write_codex_no_daemon_config_for_test(home)
-            self.assertEqual(server_module.main_cli(["_guard-codex-daemon-free", str(home)]), 0)
+            self.assertEqual(server_module.main_cli(request), 0)
+            (home / "skills").mkdir(mode=0o700)
+            (home / "skills/.system").mkdir(mode=0o755)
+            self.assertEqual(server_module.main_cli(request), 76)
 
     def test_managed_codex_resolves_native_elf_from_static_package_metadata(
         self,

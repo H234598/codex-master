@@ -297,6 +297,10 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
     monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "state")
     monkeypatch.setattr(server, "AGENT_POOL_ROOT", pool)
     monkeypatch.setattr(server, "pool_home_processes", lambda _home: [])
+    synthetic_native = _runner(tmp_path)
+    monkeypatch.setattr(server, "_canonical_codex_wrapper_path", lambda: synthetic_native)
+    monkeypatch.setattr(server, "_native_codex_cli_path_from_wrapper", lambda path: path)
+    monkeypatch.setattr(server, "_attested_native_codex_payload_path", lambda path: path)
     options = dict(
         prefix="o-a",
         count=2,
@@ -312,7 +316,7 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
     legacy_configs = {}
     with server.temporary_agent_inventory(None):
         created = server.fleet_series_apply(
-            **options, expected_generation=1, codex_executable=_runner(tmp_path)
+            **options, expected_generation=1, codex_executable=synthetic_native
         )
         for home in (pool / "o-a1", pool / "o-a2"):
             marker_path = home / ".codex-fleet-agent.json"
@@ -429,7 +433,8 @@ def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
     } == preserved
     for path, config in legacy_configs.items():
         assert tomllib.loads(path.read_text()) == config | {
-            "model_catalog_json": str(path.parent / "model.json")
+            "model_catalog_json": str(path.parent / "model.json"),
+            "features": {"daemon_auto_start": False},
         }
 
 
