@@ -479,6 +479,8 @@ def write_managed_class_home_for_test(
 def write_s2b1_policy_home_for_test(
     root: Path,
     runner: server_module.RunnerKind,
+    *,
+    skill_profile: str = "generic",
 ) -> tuple[Path, server_module.AgentDescriptor]:
     """Create one marker-owned home through the production artifact writer."""
 
@@ -510,6 +512,7 @@ def write_s2b1_policy_home_for_test(
         home=home,
         session="session-a1",
         enabled=True,
+        skill_profile=skill_profile,
         runner_path=home
         / ("gemini" if runner is server_module.RunnerKind.GEMINI_CLI else "codex"),
     )
@@ -14637,6 +14640,52 @@ google_accounts:
                         expected_home_stat=descriptor.home.lstat(),
                     )
             self.assertEqual(managed_home_tree_for_test(descriptor.home), before)
+
+    def test_gemini_empty_legacy_directory_policy_is_bound_to_the_known_home(self) -> None:
+        files = {"skills/.portable/agents/existing/SKILL.md"}
+        directories = server_module._fleet_artifact_directories(dict.fromkeys(files))
+        legacy = "skills/.portable/agents/autofix"
+        matching = server_module._fleet_gemini_tree_matches
+        self.assertTrue(matching("h1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("g1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("h1", files, directories | {legacy, f"{legacy}/unexpected"}, (), files))
+
+    def test_gemini_common_preparation_binds_existing_documents_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.GEMINI_CLI, skill_profile="worker"
+            )
+            home = descriptor.home
+            marker_file = home / server_module.FLEET_AGENT_MARKER_FILE
+            projection = server_module.fleet_markdown_projection(descriptor)
+            primary = projection.metadata.provider_artifact_name
+            class_name = projection.metadata.class_artifact_name
+            marker = json.loads(marker_file.read_bytes())
+            marker["schema_version"] = 1
+            marker.pop("common_policy")
+            for name in (primary, class_name):
+                content = b"old Common policy home document\n"
+                (home / name).write_bytes(content)
+                marker["files"][name] = hashlib.sha256(content).hexdigest()
+            marker_file.write_text(json.dumps(marker))
+            before = managed_home_tree_for_test(home)
+            update = server_module._fleet_gemini_common_update(descriptor)
+            self.assertIsNotNone(update)
+            self.assertEqual(update.class_name, class_name)
+            self.assertEqual(update.instructions, projection.artifacts[primary])
+            self.assertEqual(update.class_instructions, projection.artifacts[class_name])
+            result = json.loads(update.marker)
+            self.assertEqual(result["schema_version"], 2)
+            self.assertEqual(result["managed_files"], marker["managed_files"])
+            self.assertEqual(
+                {name for name, value in result["files"].items() if value != marker["files"][name]},
+                {primary, class_name},
+            )
+            self.assertEqual(managed_home_tree_for_test(home), before)
+            wrapper = home / "gemini"
+            wrapper.write_bytes(wrapper.read_bytes() + b"# not marker-bound\n")
+            with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                server_module._fleet_gemini_common_update(descriptor)
 
     def test_s2b1_home_rejects_internally_consistent_stale_policy_and_projection(
         self,
