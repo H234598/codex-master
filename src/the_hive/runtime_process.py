@@ -839,6 +839,24 @@ def _unit_name() -> str:
     return f"codex-master-runtime-{os.geteuid()}-{secrets.token_hex(16)}.service"
 
 
+def _bound_read_only_hive_diagnostic(
+    arguments: Sequence[str], layout: RuntimeLayout
+) -> bool:
+    root = layout.root
+    return (
+        root.parent.name == "generations"
+        and len(arguments) == 6
+        and tuple(arguments[:5]) == (
+            os.fspath(layout.mcp_entrypoint),
+            os.fspath(root.parent.parent),
+            root.name,
+            layout.manifest_digest,
+            "hive",
+        )
+        and arguments[5] in {"status", "doctor"}
+    )
+
+
 def _systemd_run_arguments(
     arguments: Sequence[str],
     *,
@@ -846,12 +864,28 @@ def _systemd_run_arguments(
     environment: dict[str, str],
     manager_runtime: str,
     unit: str,
+    read_only_hive_diagnostic: bool = False,
 ) -> tuple[str, ...]:
     runtime_directory = environment["XDG_RUNTIME_DIR"]
     clean_environment = tuple(
         f"{name}={value}"
         for name, value in environment.items()
         if name != "XDG_RUNTIME_DIR"
+    )
+    # In a user unit a mount namespace can also remap root to overflow UID.
+    # These pinned diagnostics need host owner identities but no sockets.
+    isolation = (
+        (
+            "--property=NoNewPrivileges=yes",
+            "--property=SystemCallArchitectures=native",
+            "--property=SystemCallFilter=~@network-io io_uring_setup io_uring_enter io_uring_register pidfd_getfd",
+            "--property=SystemCallErrorNumber=EPERM",
+        )
+        if read_only_hive_diagnostic
+        else (
+            "--property=InaccessiblePaths="
+            f"{runtime_directory}/bus {runtime_directory}/systemd/private",
+        )
     )
     return (
         _SYSTEMD_RUN,
@@ -864,8 +898,7 @@ def _systemd_run_arguments(
         "--property=SendSIGKILL=yes",
         "--property=CollectMode=inactive-or-failed",
         "--property=ExitType=main",
-        "--property=InaccessiblePaths="
-        f"{runtime_directory}/bus {runtime_directory}/systemd/private",
+        *isolation,
         "--pipe",
         "--wait",
         "--collect",
@@ -1426,6 +1459,7 @@ def run_bounded(
         environment=environment,
         manager_runtime=_manager_runtime_limit(deadline),
         unit=unit,
+        read_only_hive_diagnostic=not input_data and _bound_read_only_hive_diagnostic(arguments, layout),
     )
     process: _SpawnedProcess | None = None
     selector: selectors.BaseSelector | None = None
