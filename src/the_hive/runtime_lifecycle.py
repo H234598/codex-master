@@ -189,10 +189,10 @@ _CUTOVER_MUTATION_ERROR = "systemd_mutation_failed"
 _CUTOVER_TELEMETRY_INVALID = "telemetry_invalid"
 _PRODUCER_CONSUMER_CONTRACT = {
     "_PRODUCER_VERSION": "0.6.542",
-    "_PRODUCER_SOURCE_MANIFEST_SHA256": "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
-    "_PRODUCER_RELEASE_ID": "0.6.542-a3e7e9bad9e2a02b",
+    "_PRODUCER_SOURCE_MANIFEST_SHA256": "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b",
+    "_PRODUCER_RELEASE_ID": "0.6.542-3ac86de25534f656",
 }
-_PREVIOUS_CONSUMER_SHA256 = "2ff796585d6f4529143caced50fe03338222b2a3ed2c0d59d755cfae2ee11e1f"
+_PREVIOUS_CONSUMER_SHA256 = "21cec0417d74f56899aab773f3c54a492130b421b98c4763ba30fc45f767f4cd"
 
 Systemctl = Callable[[tuple[str, ...]], Mapping[str, str]]
 SystemdRun = Callable[[tuple[str, ...]], Mapping[str, str]]
