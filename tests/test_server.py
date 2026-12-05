@@ -503,7 +503,7 @@ def write_s2b1_policy_home_for_test(
             if runner is server_module.RunnerKind.GEMINI_CLI
             else server_module.Provider.OPENAI_CHATGPT
         ),
-        model="test-model",
+        model="test-model" if runner is server_module.RunnerKind.GEMINI_CLI else "gpt-6-sol",
         account_id="gemini-project-1"
         if runner is server_module.RunnerKind.GEMINI_CLI
         else None,
