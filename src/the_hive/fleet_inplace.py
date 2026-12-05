@@ -18,6 +18,13 @@ from the_hive.fleet_home_v2_cutover import (
     LocalFleetHomeV2Filesystem,
 )
 
+from the_hive.fleet_q_cache_retirement import (
+    QCacheRetirementError,
+    prepare_q_archive,
+    reconcile_q_cache_retirement,
+    validate_q_cache_retirement,
+)
+
 
 __all__ = [
     "CodexCommonUpdate",
@@ -637,6 +644,7 @@ def _prepare(
     transaction_id: str,
     old_generation: int,
     new_generation: int,
+    q_cache_retirement: dict[str, object] | None = None,
 ) -> tuple[Path, dict[str, object], dict[str, Path]]:
     homes: dict[str, Path] = {}
     identities: dict[str, _Identity] = {}
@@ -726,6 +734,8 @@ def _prepare(
             ],
             "entries": entries,
         }
+        if q_cache_retirement is not None:
+            journal.update(version=4, q_cache_retirement=q_cache_retirement)
         _store_journal(transaction, journal)
         prepared = _parse_journal(transaction, transaction_id)
         if migration:
@@ -754,11 +764,13 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         "homes",
         "entries",
     }
+    if isinstance(raw, dict) and raw.get("version") == 4:
+        root_fields.add("q_cache_retirement")
     if (
         not isinstance(raw, dict)
         or set(raw) != root_fields
         or type(raw["version"]) is not int
-        or raw["version"] not in {1, 2, 3}
+        or raw["version"] not in {1, 2, 3, 4}
         or raw["transaction_id"] != transaction_id
     ):
         _fail("invalid_journal")
@@ -777,7 +789,7 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
     if not isinstance(homes_raw, list) or not 1 <= len(homes_raw) <= MAX_Q_HOMES:
         _fail("invalid_journal")
     gemini_common = raw["version"] == 2
-    codex_common = raw["version"] == 3
+    codex_common = raw["version"] in {3, 4}
     if gemini_common and len(homes_raw) != 1:
         _fail("invalid_journal")
     ids: list[str] = []
@@ -804,6 +816,13 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         ):
             _fail("invalid_journal")
         ids.append(home_id)
+    if raw["version"] == 4:
+        try:
+            q_plan = validate_q_cache_retirement(raw["q_cache_retirement"], transaction_id)
+        except QCacheRetirementError:
+            _fail("invalid_journal")
+        if q_plan["homes"] != {item["home_id"]: item["identity"] for item in homes_raw}:
+            _fail("invalid_journal")
     if "v1" in ids and len(ids) != 1:
         _fail("invalid_journal")
     ollama_common = bool(_OLLAMA_HOME_ID_RE.fullmatch(ids[0]))
@@ -950,7 +969,10 @@ def _cleanup(transaction: Path, journal: dict[str, object]) -> None:
     temps = _scan_transaction(transaction, journal)
     names = (_entry_names(journal) - {"journal.json"}) | set(temps)
     try:
-        migration = _migration_name(next(iter(_identities(journal))))
+        migration = (
+            "codex-common" if journal["version"] in {3, 4}
+            else _migration_name(next(iter(_identities(journal))))
+        )
         if migration:
             retired = transaction.parent.parent / f".{migration}-retired-{transaction.name}"
             _move_inplace_journal(transaction, retired)
@@ -1079,7 +1101,7 @@ def _materialize(
             _fail("managed_drift")
         desired = _load_aux(transaction, entry["stage"], spec[3], entry["digest"])
         if (
-            (journal["version"] == 3 or (name == "config.toml" and _OLLAMA_HOME_ID_RE.fullmatch(home_id)))
+            (journal["version"] in {3, 4} or (name == "config.toml" and _OLLAMA_HOME_ID_RE.fullmatch(home_id)))
             and current is not None
             and current.mode == entry["mode"]
             and current.digest == entry["digest"]
@@ -1100,7 +1122,7 @@ def _materialize(
 def _bound_unchanged_leaf(journal: Mapping[str, object], entry: Mapping[str, object]) -> bool:
     old = entry["old"]
     return (
-        journal["version"] == 3
+        journal["version"] in {3, 4}
         and isinstance(old, _FileState)
         and old.mode == entry["mode"]
         and old.digest == entry["digest"]
@@ -1202,6 +1224,31 @@ def _roll_forward(
             _fail("roll_forward_diverged")
 
 
+def _reconcile_q_cache(
+    journal: Mapping[str, object],
+    homes: Mapping[str, Path],
+    archive_root: Path | None,
+    verify_references: Callable[[Path], None] | None,
+    *,
+    archived: bool,
+    fault: FaultHook | None = None,
+    move_allowed: bool = True,
+    preflight_only: bool = False,
+) -> None:
+    if journal["version"] != 4:
+        return
+    if not isinstance(archive_root, Path) or not callable(verify_references):
+        _fail("invalid_request")
+    try:
+        reconcile_q_cache_retirement(
+            archive_root, homes, journal["q_cache_retirement"],
+            archived=archived, verify_references=verify_references, move_allowed=move_allowed, preflight_only=preflight_only,
+            fault=(lambda index: fault(f"q_cache_moved:{index}")) if fault is not None else None,
+        )
+    except Exception:
+        _fail("q_cache_retirement_binding_invalid")
+
+
 def apply_series_update(
     updates: tuple[_HomeUpdate, ...],
     *,
@@ -1212,6 +1259,9 @@ def apply_series_update(
     registry_cas: RegistryCAS,
     _fault: FaultHook | None = None,
     _allow_v1: bool = False,
+    _q_archive_root: Path | None = None,
+    _q_archive_plan: dict[str, object] | None = None,
+    _q_verify_references: Callable[[Path], None] | None = None,
 ) -> int:
     """Update designated Codex homes in place and invoke registry CAS once."""
 
@@ -1225,29 +1275,58 @@ def apply_series_update(
             registry_cas,
             _allow_v1,
         )
+        if _q_archive_plan is not None:
+            if (
+                not isinstance(_q_archive_root, Path)
+                or not callable(_q_verify_references)
+                or {item.home_id for item in updates} != {"q1", "q2", "q3"}
+                or not all(isinstance(item, CodexCommonUpdate) for item in updates)
+            ):
+                _fail("invalid_request")
+            try:
+                q_plan = prepare_q_archive(
+                    _q_archive_root,
+                    validate_q_cache_retirement(_q_archive_plan, transaction_id, prepared=False),
+                )
+            except QCacheRetirementError:
+                _fail("q_cache_retirement_binding_invalid")
+        elif _q_archive_root is not None or _q_verify_references is not None:
+            _fail("invalid_request")
+        else:
+            q_plan = None
         transaction, journal, homes = _prepare(
-            updates, transaction_root, transaction_id, old_generation, new_generation
+            updates, transaction_root, transaction_id, old_generation, new_generation, q_plan
         )
         identities = _identities(journal)
+
+        def reconcile_q(archived: bool, fault: FaultHook | None = None, *, move_allowed: bool = True) -> None:
+            _reconcile_q_cache(
+                journal, homes, _q_archive_root, _q_verify_references,
+                archived=archived, fault=fault, move_allowed=move_allowed,
+            )
+
         try:
             if _fault is not None:
                 _fault("prepared")
             for entry in journal["entries"]:  # type: ignore[union-attr]
                 if not _same(_current(homes, identities, entry), entry["old"]):
                     _fail("managed_drift")
+            reconcile_q(True, _fault)
             _materialize(homes, identities, transaction, journal, _fault)
             if _fault is not None:
                 _fault("before_cas")
-            if journal["version"] in {2, 3}:
+            reconcile_q(True, move_allowed=False)
+            if journal["version"] in {2, 3, 4}:
                 for entry in journal["entries"]:  # type: ignore[union-attr]
                     if not _same(_current(homes, identities, entry), entry["installed"]):
                         _fail("managed_drift")
         except Exception as error:
-            materializing_bound = journal["version"] in {2, 3} and journal["phase"] != "prepared"
-            if materializing_bound or any(entry["applied"] for entry in journal["entries"]):  # type: ignore[union-attr]
+            materializing_bound = journal["version"] in {2, 3, 4} and journal["phase"] != "prepared"
+            if q_plan is not None or materializing_bound or any(entry["applied"] for entry in journal["entries"]):  # type: ignore[union-attr]
                 try:
                     # A directory binding can fail after atomic replace, before recording install.
                     _rollback(homes, identities, transaction, journal, strict=not materializing_bound)
+                    reconcile_q(False)
                     _cleanup(transaction, journal)
                 except InplaceError:
                     raise InplaceError("rollback_diverged") from None
@@ -1263,6 +1342,7 @@ def apply_series_update(
         if committed is not True:
             try:
                 _rollback(homes, identities, transaction, journal, strict=True)
+                reconcile_q(False)
                 _cleanup(transaction, journal)
             except InplaceError:
                 raise InplaceError("rollback_diverged") from None
@@ -1272,6 +1352,7 @@ def apply_series_update(
         if _fault is not None:
             _fault("after_cas")
         _roll_forward(homes, identities, transaction, journal)
+        reconcile_q(True, move_allowed=False)
         _cleanup(transaction, journal)
         return new_generation
     except InplaceError:
@@ -1300,6 +1381,8 @@ def recover_series_update(
     _verify_ollama_common: Callable[[bool], None] | None = None,
     _verify_gemini_common: Callable[[bool], None] | None = None,
     _verify_codex_common: Callable[[bool], None] | None = None,
+    _q_archive_root: Path | None = None,
+    _q_verify_references: Callable[[Path], None] | None = None,
 ) -> int:
     """Recover a retained in-place update from the authoritative generation."""
 
@@ -1317,9 +1400,14 @@ def recover_series_update(
         transaction = transaction_root / transaction_id
         _directory(transaction, "invalid_journal")
         journal = _parse_journal(transaction, transaction_id)
+        q_retirement = journal["version"] == 4
+        if q_retirement and (
+            not isinstance(_q_archive_root, Path) or not callable(_q_verify_references)
+        ):
+            _fail("invalid_request")
         if (journal["version"] == 2) != callable(_verify_gemini_common):
             _fail("invalid_request")
-        if (journal["version"] == 3) != callable(_verify_codex_common):
+        if (journal["version"] in {3, 4}) != callable(_verify_codex_common):
             _fail("invalid_request")
         if (journal["version"] == 1 and "v1" in _identities(journal)) != _allow_v1:
             _fail("invalid_request")
@@ -1360,13 +1448,22 @@ def recover_series_update(
                     _fail("generation_ambiguous")
                 if authoritative_generation < direction:
                     _fail("generation_ambiguous")
+        _reconcile_q_cache(
+            journal, paths, _q_archive_root, _q_verify_references,
+            archived=direction == journal["new_generation"],
+            preflight_only=True,
+        )
         if direction == journal["old_generation"]:
             if journal["phase"] == "committed":
                 _fail("recovery_diverged")
             _rollback(paths, identities, transaction, journal, strict=False)
         else:
             _roll_forward(paths, identities, transaction, journal)
-        verifier = _verify_codex_common if journal["version"] == 3 else _verify_gemini_common if journal["version"] == 2 else _verify_ollama_common
+        _reconcile_q_cache(
+            journal, paths, _q_archive_root, _q_verify_references,
+            archived=direction == journal["new_generation"],
+        )
+        verifier = _verify_codex_common if journal["version"] in {3, 4} else _verify_gemini_common if journal["version"] == 2 else _verify_ollama_common
         if verifier is not None:
             verifier(direction == journal["new_generation"])
         _cleanup(transaction, journal)
