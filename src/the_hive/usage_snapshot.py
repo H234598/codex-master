@@ -202,11 +202,19 @@ class TrackerEvidenceV2:
 
 
 @dataclass(frozen=True, slots=True)
+class CurrentQuotaV2:
+    captured_at: datetime
+    expires_at: datetime
+    weekly_remaining: float
+
+
+@dataclass(frozen=True, slots=True)
 class AccountUsageEvidenceV2:
     account_id: str
     limits: tuple[UsageLimitV2, ...]
     trends: tuple[UsageTrendV2, ...]
     tracker_evidence: tuple[TrackerEvidenceV2, ...]
+    current_quota: CurrentQuotaV2 | None = None
 
 
 ModelInvocabilityStatus = Literal["complete", "unattested", "invalid", "stale"]
@@ -2584,12 +2592,34 @@ def _payload_v2(
             for (pool, window), (used, remaining, reset_at) in sorted(limits.items())
             if (pool, window) in trackers and reset_at is not None
         )
+        current_quota = None
+        weekly = limits.get(("main", 604800))
+        if (
+            status == "ok"
+            and not freshness["stale"]
+            and captured_at <= now < fresh_until
+            and weekly is not None
+        ):
+            expiry = fresh_until
+            for (pool, window), (_, remaining, reset_at) in limits.items():
+                if pool != "main":
+                    continue
+                if (
+                    remaining <= 0
+                    or reset_at is None
+                    or not now < reset_at <= captured_at + timedelta(seconds=window)
+                ):
+                    break
+                expiry = min(expiry, reset_at)
+            else:
+                current_quota = CurrentQuotaV2(captured_at, expiry, weekly[1])
         accounts.append(
             AccountUsageEvidenceV2(
                 account_id,
                 evidence_limits,
                 (),
                 tuple(trackers[key] for key in sorted(trackers)),
+                current_quota,
             )
         )
     status: ReaderStatus = "stale" if stale else "partial" if partial else "complete"
@@ -2965,22 +2995,61 @@ def read_usage_evidence_v2(
         return UsageEvidenceV2((), "invalid", None, None)
 
 
+def current_account_quota(
+    evidence: UsageEvidenceV2, *, account_id: str, now: datetime | None = None
+) -> CurrentQuotaV2 | None:
+    """Return one fresh ordinary-quota observation, not an admission decision."""
+    if now is None:
+        now = datetime.now(UTC)
+    if (
+        type(evidence) is not UsageEvidenceV2
+        or evidence.status not in {"complete", "partial"}
+        or type(evidence.accounts) is not tuple
+        or type(now) is not datetime
+        or now.utcoffset() != timedelta()
+        or any(type(entry) is not AccountUsageEvidenceV2 for entry in evidence.accounts)
+    ):
+        return None
+    matches = tuple(entry for entry in evidence.accounts if entry.account_id == account_id)
+    if len(matches) != 1:
+        return None
+    quota = matches[0].current_quota
+    if (
+        type(quota) is CurrentQuotaV2
+        and type(quota.weekly_remaining) is float
+        and 0 < quota.weekly_remaining <= 100
+        and type(quota.captured_at) is datetime
+        and type(quota.expires_at) is datetime
+        and quota.captured_at.utcoffset() == timedelta()
+        and quota.expires_at.utcoffset() == timedelta()
+        and quota.captured_at <= now < quota.expires_at
+        and quota.expires_at - quota.captured_at <= timedelta(minutes=15)
+    ):
+        return quota
+    return None
+
+
 def find_model_invocability(
     evidence: UsageEvidenceV2,
     *,
     account_id: str,
     model_id: str,
     runner_id: str,
+    now: datetime | None = None,
 ) -> ModelInvocabilityV1 | None:
     """Return one complete bound capability; never synthesize a negative or positive."""
     if (
         type(evidence) is not UsageEvidenceV2
-        or evidence.status != "complete"
+        or evidence.status not in {"complete", "partial"}
         or evidence.model_invocability.status != "complete"
         or not all(
             type(value) is str and value for value in (account_id, model_id, runner_id)
         )
     ):
+        return None
+    if evidence.status == "partial" and current_account_quota(
+        evidence, account_id=account_id, now=now if now is not None else datetime.now(UTC)
+    ) is None:
         return None
     matches = tuple(
         capability

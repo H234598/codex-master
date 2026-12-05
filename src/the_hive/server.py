@@ -129,6 +129,7 @@ from the_hive.usage_snapshot import (
     UsageEvidenceV2,
     UsageSnapshot,
     display_snapshot_from_evidence,
+    current_account_quota,
     find_model_invocability,
     read_usage_evidence_v2,
 )
@@ -12179,11 +12180,10 @@ def _model_runner_admission(
                 "complete",
                 "model_removed_or_disabled",
             )
+    observed_now = _dt.datetime.now(_dt.timezone.utc)
     attested = evidence
     if attested is None:
-        attested = read_usage_evidence_v2(
-            clock=lambda: _dt.datetime.now(_dt.timezone.utc)
-        )
+        attested = read_usage_evidence_v2(clock=lambda: observed_now)
     projection_status, projection_source = _model_invocability_projection_details(
         attested
     )
@@ -12193,7 +12193,12 @@ def _model_runner_admission(
         or evidence_status not in _USAGE_EVIDENCE_STATUSES
     ):
         evidence_status = "invalid"
-    if evidence_status != "complete":
+    account_id = getattr(selected, "account_id", None)
+    if evidence_status != "complete" and not (
+        evidence_status == "partial"
+        and isinstance(account_id, str)
+        and current_account_quota(attested, account_id=account_id, now=observed_now) is not None
+    ):
         return _ModelRunnerAdmission(
             False,
             _MODEL_INVOCABILITY_UNATTESTED,
@@ -12201,7 +12206,6 @@ def _model_runner_admission(
             evidence_status,
             f"usage_evidence_{evidence_status}",
         )
-    account_id = getattr(selected, "account_id", None)
     runner = getattr(selected, "runner", None)
     if (
         selected is None
@@ -12221,6 +12225,7 @@ def _model_runner_admission(
         account_id=account_id,
         model_id=model,
         runner_id=runner.value,
+        now=observed_now,
     )
     if capability is None:
         return _ModelRunnerAdmission(

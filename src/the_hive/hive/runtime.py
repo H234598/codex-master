@@ -76,10 +76,12 @@ from the_hive.selection.model_policy import (
     load_model_policy_bytes,
 )
 from the_hive.usage_snapshot import (
+    AccountUsageEvidenceV2,
     ModelInvocabilityV1,
     ModelInvocabilityProjectionV1,
     PoolAuthorityV2,
     UsageEvidenceV2,
+    current_account_quota,
     read_usage_evidence_v2,
 )
 
@@ -345,9 +347,7 @@ def _pilot_class_id(
 
 def _global_pilot_readiness_for_reader_fields(
     *,
-    status: object,
-    captured_at: object,
-    generated_at: object,
+    evidence: UsageEvidenceV2,
     pool_authorities: object,
     model_invocability: object,
     generation_id: object,
@@ -357,6 +357,9 @@ def _global_pilot_readiness_for_reader_fields(
     now: Callable[[], datetime] | None,
 ) -> GlobalPilotReadinessV1:
     """Project fields extracted only after the controlled V2 reader return."""
+    status = evidence.status
+    captured_at = evidence.captured_at
+    generated_at = evidence.generated_at
 
     if (
         not isinstance(generation_id, str)
@@ -375,9 +378,8 @@ def _global_pilot_readiness_for_reader_fields(
             freshness="unknown",
             reason_codes=("usage_invalid",),
         )
-    if status != "complete":
+    if status not in {"complete", "partial"}:
         reason = {
-            "partial": "usage_partial",
             "stale": "usage_stale",
             "unavailable": "usage_missing",
             "busy": "usage_missing",
@@ -389,7 +391,7 @@ def _global_pilot_readiness_for_reader_fields(
             freshness="stale" if status == "stale" else "unknown",
             reason_codes=(reason,),
         )
-    if captured_at is None or generated_at is None:
+    if generated_at is None:
         return _global_pilot_readiness(
             pilot="blocked",
             generation_id=generation_id,
@@ -404,6 +406,23 @@ def _global_pilot_readiness_for_reader_fields(
             freshness="unknown",
             reason_codes=("usage_invalid",),
         )
+
+    current_accounts: frozenset[str] | None = None
+    if status == "partial" or captured_at is None:
+        current_accounts = frozenset(
+            item.account_id
+            for item in (evidence.accounts if type(evidence.accounts) is tuple else ())
+            if type(item) is AccountUsageEvidenceV2
+            and type(item.account_id) is str
+            and current_account_quota(evidence, account_id=item.account_id, now=observed_now)
+        )
+        if not current_accounts:
+            return _global_pilot_readiness(
+                pilot="blocked",
+                generation_id=generation_id,
+                freshness="unknown",
+                reason_codes=("usage_partial" if status == "partial" else "usage_missing",),
+            )
 
     if not isinstance(config, HiveConfig) or config.mode != "enforced":
         return _global_pilot_readiness(
@@ -545,7 +564,10 @@ def _global_pilot_readiness_for_reader_fields(
     policy_mismatch = False
     candidates = 0
     for authority in authorities:
-        if authority.hive_available is not True:
+        if (
+            authority.hive_available is not True
+            or (current_accounts is not None and authority.account_id not in current_accounts)
+        ):
             unready_pool = True
             continue
         if (
@@ -659,9 +681,7 @@ def _read_global_pilot_readiness_for_config(
     if type(reader_result) is not UsageEvidenceV2:
         return _unknown_global_pilot_readiness("usage_unattested")
     return _global_pilot_readiness_for_reader_fields(
-        status=reader_result.status,
-        captured_at=reader_result.captured_at,
-        generated_at=reader_result.generated_at,
+        evidence=reader_result,
         pool_authorities=reader_result.pool_authorities,
         model_invocability=reader_result.model_invocability,
         generation_id=reader_result.generation_id,

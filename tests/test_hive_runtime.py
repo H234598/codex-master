@@ -756,6 +756,34 @@ def test_global_pilot_readiness_rejects_subclassed_reader_return(
     assert readiness.candidate_count == 0
 
 
+def test_global_pilot_can_use_bound_current_quota_without_forecast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    classes, config, models = _pilot_configuration()
+    partial = _pilot_readiness_evidence(status="partial")
+    quota_cls = getattr(usage_snapshot, "CurrentQuotaV2")
+    current = quota_cls(NOW - timedelta(minutes=1), NOW + timedelta(minutes=14), 72.0)
+    healthy = AccountUsageEvidenceV2("attested-pool", (), (), (), current)
+    unrelated = AccountUsageEvidenceV2("exhausted-peer", (), (), ())
+    evidence = replace(partial, captured_at=None, accounts=(healthy, unrelated))
+    monkeypatch.setattr(
+        "the_hive.hive.runtime.read_usage_evidence_v2", lambda *, clock: evidence
+    )
+
+    ready = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW
+    )
+    assert ready.pilot == "ready"
+    assert ready.candidate_count == 1
+
+    evidence = replace(evidence, accounts=(replace(healthy, current_quota=None), unrelated))
+    blocked = _read_global_pilot_readiness_for_config(
+        config=config, classes=classes, model_registry=models, now=lambda: NOW
+    )
+    assert blocked.pilot == "blocked"
+    assert blocked.reason_codes == ("usage_partial",)
+
+
 @pytest.mark.parametrize(
     ("status", "reason"),
     (

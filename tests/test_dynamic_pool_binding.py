@@ -1,8 +1,8 @@
 """D69 contracts for the immutable dynamic PoolAuthorityV2 binding."""
 
 import ast
-from dataclasses import FrozenInstanceError
-from datetime import datetime, timezone
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -50,7 +50,12 @@ from the_hive.selection import (
     preview_selection,
 )
 from the_hive.selection_service import SelectionService
-from the_hive.usage_snapshot import PoolAuthorityV2, UsageEvidenceV2
+from the_hive.usage_snapshot import (
+    AccountUsageEvidenceV2,
+    CurrentQuotaV2,
+    PoolAuthorityV2,
+    UsageEvidenceV2,
+)
 
 
 NOW = datetime(2026, 9, 14, 12, tzinfo=timezone.utc)
@@ -214,6 +219,24 @@ def test_fresh_reader_rejects_unknown_stale_and_exact_provider_mismatch(
         )
         is False
     )
+
+
+def test_only_bound_fresh_ordinary_quota_can_qualify_a_partial_report() -> None:
+    now = datetime.now(timezone.utc)
+    quota = CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=10), 76.0)
+    account = AccountUsageEvidenceV2("account-one", (), (), (), quota)
+    partial = replace(evidence(status="partial"), accounts=(account,))
+
+    assert exact_pool_authority_revalidation(binding(), reader=lambda: partial)
+    for denied in (
+        replace(partial, status="stale"),
+        replace(partial, accounts=(replace(account, current_quota=None),)),
+        replace(partial, accounts=(replace(account, account_id="another-account"),)),
+        replace(partial, accounts=(replace(account, current_quota=replace(quota, expires_at=now)),)),
+        replace(partial, accounts=(account, account)),
+        replace(partial, pool_authorities=(replace(partial.pool_authorities[0], hive_available=False),)),
+    ):
+        assert not exact_pool_authority_revalidation(binding(), reader=lambda: denied)
 
 
 def test_fresh_reader_rejects_an_exact_but_unavailable_pool_authority() -> None:
