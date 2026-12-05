@@ -32963,7 +32963,22 @@ google_accounts:
                 "session": descriptor.session,
             }
 
+            lease = {"lease_id": "fixture-lease"}
+            admission = SimpleNamespace(
+                resource=SimpleNamespace(agent_id=descriptor.agent_id, model_id=server_module.DEFAULT_AGENT_MODEL),
+                repo_id="fixture-repo",
+                lease_context=SimpleNamespace(expected_state="claimed", lease_id=lease["lease_id"]),
+            )
+            resources = Mock(spec=server_module.ResourceGateRuntime)
             with (
+                patch(
+                    "the_hive.admission_runtime.current_native_execution",
+                    return_value=(object(), admission),
+                ),
+                patch.object(server_module, "_RESOURCE_GATE_RUNTIME", Mock(get=lambda: resources)),
+                patch.object(server_module, "_require_agent_lease_binding") as lease_guard,
+                patch.object(server_module, "_hold_server_lifecycle_inputs", new=contextlib.nullcontext),
+                patch.object(server_module, "spawn_admission_lock", new=contextlib.nullcontext),
                 patch.object(server_module, "AGENT_POOL_ROOT", pool),
                 patch.object(server_module, "RAW_DIR", raw_dir),
                 patch.object(server_module, "require_fleet_recovery_ready"),
@@ -32996,9 +33011,10 @@ google_accounts:
             ):
                 with self.assertRaisesRegex(AgentError, "^fleet_home_content_invalid$"):
                     server_module._start_agent_unlocked(
-                        descriptor.agent_id, cwd=str(root)
+                        descriptor.agent_id, cwd=str(root), lease=lease
                     )
 
+            lease_guard.assert_called_once_with(descriptor.agent_id, lease)
             start_scope.assert_not_called()
 
     def test_current_class_materialization_checks_active_roots_before_noop(
