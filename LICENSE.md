@@ -1,0 +1,39 @@
+# TC-License / TC-Lizenz 1.0
+
+**Software:** codex-master  
+**Lizenzgeber:** H234598  
+**Kontakt für Lizenzanfragen:** [Lizenzanfragen auf GitHub](https://github.com/H234598/TC-License/issues/1)
+
+Diese Projektfassung gilt für eigene Software von H234598. Fremde Beiträge und übernommene Komponenten unterliegen ihren jeweiligen Bedingungen. Bereits eingeräumte Rechte an früher bereitgestellten Ständen bleiben bestehen.
+
+## 1. Geltungsbereich
+
+Diese Lizenz gilt für die vom Lizenzgeber ausdrücklich unter der TC-Lizenz 1.0 bereitgestellte Software, sowohl im Quellcode als auch in ausführbarer Form. Sie erfasst auch urheberrechtlich geschützte Teile der Software, die in eine geänderte Fassung oder in ein anderes Programm übernommen werden. Für gesondert lizenzierte Bestandteile gelten deren eigene Lizenzbedingungen.
+
+## 2. Kostenlose Privatnutzung und Weiterentwicklung
+
+Der Lizenzgeber räumt jeder natürlichen Person, die diese Bedingungen annimmt, ein einfaches, weltweites und unentgeltliches Nutzungsrecht für private, nichtkommerzielle Zwecke ein. Dafür ist keine Anmeldung erforderlich. Du darfst die Software installieren, ausführen, untersuchen, kopieren, bearbeiten und mit eigenen Programmen verbinden. Du darfst allein oder gemeinsam mit anderen Privatpersonen daran arbeiten und die ursprüngliche oder geänderte Fassung kostenlos weitergeben und öffentlich zugänglich machen, auch als eigenständigen Fork. Eine Pflicht, private Änderungen zu veröffentlichen, besteht nicht.
+
+Privat handelst du, wenn du in eigener Person außerhalb einer betrieblichen, beruflichen oder auf Einnahmen gerichteten Tätigkeit handelst. Dazu gehören etwa das persönliche Lernen, das Experimentieren und der Betrieb eines Hobbyprojekts. Ob du daneben angestellt oder selbstständig bist, ist für dein privates Projekt unerheblich.
+
+## 3. Weitergabe
+
+Wenn du die Software oder geschützte Teile davon weitergibst oder veröffentlichst, füge diesen Lizenztext einschließlich des Lizenzkontakts bei und erhalte vorhandene Urheberrechts- und Lizenzhinweise. Kennzeichne bei geänderten Fassungen, dass du Änderungen vorgenommen hast. Bei ausführbaren Fassungen kannst du den Text und die Hinweise in den mitgelieferten Lizenzinformationen bereitstellen.
+
+Wer eine Kopie erhält, kann die Rechte am übernommenen Code unmittelbar vom Lizenzgeber zu diesen Bedingungen erwerben. Die Rechte an deinen eigenen schöpferischen Beiträgen stehen dir zu. Wenn du eine bearbeitete Fassung unter dieser Lizenz weitergibst, räumst du den Empfängern auch an deinen darin enthaltenen Änderungen die Rechte nach Abschnitt 2 ein. Du kannst Dritten für den übernommenen Code nur dann weitergehende Rechte einräumen, wenn der Lizenzgeber dich dazu ausdrücklich ermächtigt hat.
+
+## 4. Nutzung durch Unternehmen und zur Erzielung von Einnahmen
+
+Für jede Nutzung durch ein Unternehmen oder in dessen Auftrag ist vor Beginn eine kostenpflichtige Geschäftslizenz zu vereinbaren. Dies gilt unabhängig von der Größe oder Rechtsform des Unternehmens, auch für Einzelunternehmen und für die freiberufliche Tätigkeit. Die Regel erfasst auch interne Entwicklung, Erprobung und interne Hilfsprogramme, selbst wenn die Software weder verkauft noch Kunden zugänglich gemacht wird.
+
+Wer die Software ganz oder teilweise einsetzt, um mit ihrem Einsatz unmittelbar oder mittelbar Einnahmen zu erzielen, braucht ebenfalls vor Beginn die ausdrückliche Genehmigung des Lizenzgebers nach Abschnitt 5. Das gilt auch für Privatpersonen und bereits veröffentlichte Forks. Beispiele sind der Einbau in eine verkaufte App, der Betrieb eines kostenpflichtigen oder werbefinanzierten Onlinedienstes und der Einsatz als Werkzeug für einen bezahlten Kundenauftrag. Maßgeblich ist der konkrete Einsatzzweck. Die Genehmigung ist bereits für die auf diesen Zweck gerichtete Entwicklung einzuholen. Wird aus einem Hobbyprojekt später ein solches Vorhaben, ist die Genehmigung vor dem Wechsel der Nutzung einzuholen.
+
+## 5. Anfrage und Genehmigung
+
+Beschreibe dem oben genannten Lizenzkontakt vor Beginn, wer die Software einsetzen möchte, für welches Produkt oder welchen Zweck sie benötigt wird und ob sie intern betrieben, in ein anderes Programm eingebunden, weitergegeben oder als Dienst angeboten werden soll. Der Lizenzgeber kann den Einsatz in einer gesonderten Vereinbarung in Textform genehmigen. Eine E-Mail genügt. Die Vereinbarung legt den erlaubten Umfang und die Vergütung fest. Die Nutzung darf beginnen, sobald die ausdrückliche Genehmigung vorliegt und die vereinbarten Voraussetzungen erfüllt sind. Eine Anfrage oder das Ausbleiben einer Antwort erteilt keine Erlaubnis.
+
+Auch Vereine, Bildungseinrichtungen, Behörden und andere Organisationen können über diesen Kontakt eine gesonderte Erlaubnis einholen. Über deren Konditionen entscheidet der Lizenzgeber im Einzelfall. Für eine Nutzung durch ein Unternehmen gilt die Entgeltpflicht aus Abschnitt 4.
+
+## 6. Gesetzliche Rechte und Verantwortung
+
+Gesetzlich zwingende Nutzungsbefugnisse gelten unabhängig von dieser Lizenz. Für die unentgeltliche Überlassung richten sich Gewährleistung und Haftung nach den anwendbaren gesetzlichen Vorschriften. Der Lizenzgeber übernimmt durch diese Lizenz keine Verpflichtung zu Support, Wartung oder Aktualisierungen.
