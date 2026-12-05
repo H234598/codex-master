@@ -32932,6 +32932,24 @@ google_accounts:
 
                 self.assertEqual(managed_home_tree_for_test(home), before)
 
+    def test_attested_codex_cache_qualifies_only_its_required_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(Path(tmp), server_module.RunnerKind.CODEX_CLI)
+            home = descriptor.home
+            skills = home / "skills"
+            skills.mkdir(mode=0o700)
+            (skills / ".system").mkdir(mode=0o755)
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                managed = set(json.loads((home / server_module.FLEET_AGENT_MARKER_FILE).read_bytes())["files"])
+                with patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))):
+                    server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+                    (skills / "unbound").mkdir(mode=0o700)
+                    with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                        server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+            finally:
+                os.close(fd)
+
     def test_current_home_with_active_root_fails_before_runner_without_class_refresh(
         self,
     ) -> None:

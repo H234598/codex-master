@@ -33119,7 +33119,11 @@ def _fleet_validate_codex_home_tree(
             allowed_files = expected_files | {
                 FLEET_AGENT_MARKER_FILE, "auth.json", ".gemini/projects.json", "settings.json"
             } | runtime_files
-            allowed_directories = _fleet_artifact_directories(dict.fromkeys(expected_files)) | (actual_directories & runtime_roots)
+            present_runtime_roots = actual_directories & runtime_roots
+            allowed_directories = (
+                _fleet_artifact_directories(dict.fromkeys(expected_files | present_runtime_roots))
+                | present_runtime_roots
+            )
             if not actual_files <= allowed_files or actual_directories != allowed_directories:
                 raise AgentError(error)
         _fleet_revalidate_symlink_snapshots(home_fd, actual_symlinks, error)
