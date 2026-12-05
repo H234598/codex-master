@@ -17,6 +17,52 @@ from the_hive.runtime_process import G5ScopeIdentity
 from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _STATE_PATH, WorktreeLifecycleStore
 
 
+def test_approved_mount_pairs_are_accounted_for_when_regular_checks_pass():
+    def mount(filesystem, path, boot):
+        return dict(filesystem=filesystem, mountpoint=path, boot_id=boot, root="/",
+                    options=["rw"], super_options=["rw"], source=filesystem)
+
+    def node(inode, directory_mount, path):
+        return dict(path=path, mount=directory_mount,
+                    identity=dict(device=7, inode=inode, uid=1000, gid=1000,
+                                  mode=0o700, acl_digest="unchanged"))
+
+    scope = lifecycle_boot._BootScope(
+        3, 4, mount("btrfs", "/home", "previous"), mount("btrfs", "/home", "current"),
+    )
+    a = node(1, mount("tmpfs", "/run", "previous"), "/run")
+    b = node(2, mount("tmpfs", "/run", "current"), "/run")
+    c = node(3, mount("fuseblk", "/run/media/disk", "previous"), "/run/media/disk")
+    d = node(3, mount("fuseblk", "/run/media/disk", "current"), "/run/media/disk")
+    assert scope.mount(a["mount"], b["mount"]) and not scope.observations(a, b)
+    assert scope.observations(c, d)
+
+    def historical(ancestor, terminal):
+        return dict(origin="retained", logical_boundary=dict(
+            path="/home/retired", first_missing_component="/home/retired", directories=[],
+            terminal_directory=None, alias=None,
+        ), physical_boundary=dict(
+            path=terminal["path"], first_missing_component=None, directories=[ancestor],
+            terminal_directory=terminal, alias=None,
+        ))
+
+    approved_mounts = (
+        (a["mount"], b["mount"], (7, 7)),
+        (c["mount"], d["mount"], (7, 7)),
+    )
+
+    def compare(observed, approvals):
+        return scope.compare_approved_foreign_denies(
+            historical(a, c), historical(b, observed), approved_aliases={},
+            approved_ancestors={"/run": (a, b)}, approved_mounts=approvals,
+        )
+
+    assert compare(d, approved_mounts)
+    unrelated = (c["mount"], dict(d["mount"], source="unobserved"), (7, 7))
+    assert not compare(d, (*approved_mounts, unrelated))
+    assert not compare(dict(d, identity=dict(d["identity"], inode=4)), approved_mounts)
+
+
 def _ended_records(path, common, source, fault):
     observed_path = path.with_name("other") if fault == "path" else path
     binding = lifecycle.WorktreeBinding(

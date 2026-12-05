@@ -382,20 +382,19 @@ class _BootScope:
             return omit_size(previous) == omit_size(observed)
 
         def compare_directory(prior, observed, *, terminal):
-            if self.observations(prior, observed):
-                return True
-            if prior is None or observed is None or prior["path"] != observed["path"]:
+            if prior is None or observed is None:
+                return prior is observed
+            if prior["path"] != observed["path"]:
                 return False
             a, b = prior["identity"], observed["identity"]
             old_mount, new_mount = prior["mount"], observed["mount"]
             devices = a["device"], b["device"]
-            mount_ok = self.mount(old_mount, new_mount) and self.device(*devices)
-            if not mount_ok:
-                pair = old_mount, new_mount, devices
-                try:
-                    index = approved_mounts.index(pair)
-                except ValueError:
-                    return False
+            pair = old_mount, new_mount, devices
+            try:
+                index = approved_mounts.index(pair)
+            except ValueError:
+                index = None
+            if index is not None:
                 if (
                     old_mount["filesystem"] not in {"tmpfs", "fuseblk"}
                     or old_mount["boot_id"] != self.old_mount["boot_id"]
@@ -406,6 +405,10 @@ class _BootScope:
                 ):
                     return False
                 used_mounts.add(index)
+            if self.observations(prior, observed):
+                return True
+            if index is None and not (self.mount(old_mount, new_mount) and self.device(*devices)):
+                return False
             if a["inode"] == b["inode"]:
                 return dict(a, device=b["device"]) == b
             path = prior["path"]
