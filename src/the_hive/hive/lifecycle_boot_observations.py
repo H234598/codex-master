@@ -1,10 +1,13 @@
 """Comparison-only pins for an already accepted protection revision."""
 
-from dataclasses import asdict, replace
+from dataclasses import asdict, dataclass, replace
 import base64
+import ctypes
 import json
 import os
 from pathlib import Path
+import struct
+import sys
 
 from the_hive.hive import repositories
 from the_hive.hive.lifecycle_boot import _BootScope, _require
@@ -36,6 +39,237 @@ class _BootProject:
             self.canonical_path, "rev-parse", "--path-format=absolute", "--git-common-dir",
         )
         _require(common == str(self.pins[2].path), "observation_project_changed")
+
+
+def _kernel_mount_generation_matches(mount):
+    """Use statmount(MNT_BASIC) without opening the historical mount path."""
+    _require(sys.platform == "linux" and os.uname().machine == "x86_64",
+             "approved_mount_generation_unavailable")
+    # Linux x86_64 __NR_statmount and the fixed MNT_ID_REQ_SIZE_VER0 header.
+    request = ctypes.create_string_buffer(struct.pack("=IIQQ", 24, 0, mount["unique_id"], 2))
+    buffer = ctypes.create_string_buffer(4096)
+    syscall = ctypes.CDLL(None, use_errno=True).syscall
+    syscall.restype = ctypes.c_long
+    if syscall(ctypes.c_long(457), ctypes.byref(request), ctypes.byref(buffer),
+               ctypes.c_size_t(len(buffer)), ctypes.c_uint(0)) != 0:
+        return False
+    size, _, mask = struct.unpack_from("=IIQ", buffer)
+    if not (64 <= size <= len(buffer) and mask & 2):
+        return False
+    unique, _, legacy, parent = struct.unpack_from("=QQII", buffer, 40)
+    return (unique, legacy, parent) == (mount["unique_id"], mount["mount_id"], mount["parent_id"])
+
+
+def _approved_foreign_binding_valid(binding):
+    from the_hive.hive.state import _lifecycle_freshness_digest
+
+    if (type(binding) is not dict or set(binding) != {"prepared", "paths", "mounts"}
+            or not _lifecycle_freshness_digest(binding["prepared"])):
+        return False
+    for key, count in (("paths", 3), ("mounts", 2)):
+        group = binding[key]
+        if (type(group) is not list or len(group) != count
+                or not all(type(text) is str and Path(text).anchor == "/"
+                           and str(Path(text)) == text and ".." not in Path(text).parts
+                           and all(ord(char) >= 32 for char in text) for text in group)
+                or group != sorted(set(group))):
+            return False
+    return True
+
+
+@dataclass(frozen=True, slots=True)
+class _ApprovedForeignBootInput:
+    prepared: object
+    reviewed_sha256: str
+    paths: tuple[Path, ...]
+    mountpoints: tuple[Path, ...]
+
+    def revalidate_request(self, request):
+        from the_hive.hive.config import PreparedVaultProtectionSuccessor
+        from the_hive.hive.lifecycle_owner import digest
+
+        _require(
+            type(self.prepared) is PreparedVaultProtectionSuccessor
+            and self.prepared.expected_record_digest == "sha256:" + request.checkpoint
+            and digest(self.prepared.config_bytes) == self.reviewed_sha256,
+            "approved_prepared_changed",
+        )
+        for group, count in ((self.paths, 3), (self.mountpoints, 2)):
+            _require(type(group) is tuple and len(group) == count, "approved_scope_changed")
+            _require(all(type(path) is type(Path()) and path.is_absolute()
+                         and path.anchor == "/" and ".." not in path.parts for path in group)
+                     and len(set(group)) == count, "approved_scope_changed")
+
+    def binding(self, request):
+        self.revalidate_request(request)
+        return {
+            "prepared": self.reviewed_sha256,
+            "paths": sorted(map(str, self.paths)),
+            "mounts": sorted(map(str, self.mountpoints)),
+        }
+
+
+class _HeldApprovedForeignDenies:
+    """Held, comparison-only observations for one reviewed prepared successor."""
+
+    @classmethod
+    def open(cls, stack, checkpoint, request, scope, prepared, reviewed_sha256, paths, mountpoints):
+        from the_hive.hive.config import PreparedVaultProtectionSuccessor, _protection_config
+        from the_hive.hive.lifecycle_owner import digest
+
+        record, _ = _BootObservations.authority(checkpoint, request)
+        _require(
+            type(prepared) is PreparedVaultProtectionSuccessor
+            and prepared.expected_revision == record["revision"]
+            and prepared.expected_record_digest == checkpoint.record_digest
+            and digest(prepared.config_bytes) == reviewed_sha256,
+            "approved_prepared_changed",
+        )
+        accepted = _protection_config(base64.b64decode(record["config_bytes_base64"], validate=True))
+        candidate = _protection_config(prepared.config_bytes)
+        scope.qualify_root_pair(accepted, candidate, request.filesystem_uuid)
+        return cls._capture(stack, accepted, candidate, scope, paths, mountpoints,
+                            lambda: _BootObservations.authority(checkpoint, request))
+
+    @classmethod
+    def open_for_vault_admission(cls, stack, host, previous, successor, approval, raw):
+        """Use the committed Host approval while the exclusive Vault owner is held."""
+        from the_hive.hive.lifecycle_owner import digest, encode
+        from the_hive.hive.state import _vault_filesystem_uuid
+
+        _require(_approved_foreign_binding_valid(approval) and digest(raw) == approval["prepared"],
+                 "approved_prepared_changed")
+        descriptor = host._held_root_descriptor()
+        host._verify_bound_root_descriptor(descriptor)
+        observed_mount = repositories._mount_identity(descriptor)
+        old = [node for node in previous.vault_metadata.directories
+               if host._root.is_relative_to(node.mount.mountpoint)
+               and _same_rebind_volume(node.mount, observed_mount)]
+        _require(bool(old) and all(node.mount == old[0].mount
+                                   and node.identity.device == old[0].identity.device for node in old),
+                 "approved_mount_changed")
+        before_mount, after_mount = (json.loads(encode(asdict(mount))) for mount in (old[0].mount, observed_mount))
+        scope = _BootScope(old[0].identity.device, host.physical_identity[0], before_mount, after_mount)
+        scope.qualify_root_pair(previous, successor, _vault_filesystem_uuid(host._root))
+
+        def revalidate_host():
+            host._verify_bound_root_path()
+            host._verify_bound_root_descriptor(host._held_root_descriptor())
+
+        return cls._capture(stack, previous, successor, scope,
+                            tuple(map(Path, approval["paths"])), tuple(map(Path, approval["mounts"])),
+                            revalidate_host)
+
+    @classmethod
+    def _capture(cls, stack, accepted, candidate, scope, paths, mountpoints, revalidate_owner):
+        old_history, new_history = (
+            config.vault_metadata.to_payload()["historical_protections"]
+            for config in (accepted, candidate)
+        )
+        _require(len(old_history) == len(new_history) == 1, "approved_scope_changed")
+        old, new = old_history[0], new_history[0]
+        older, newer = (item["logical_boundary"]["alias"] for item in (old, new))
+        _require(older is not None and newer is not None, "approved_scope_changed")
+        parents = [
+            {Path(pin["path"]): pin for pin in item["physical_boundary"]["directories"]}
+            for item in (old, new)
+        ]
+        alias_path = Path(newer["path"])
+        ancestor_paths = set(paths) - {alias_path}
+        allowed_mounts = set(mountpoints)
+        _require(
+            len(paths) == len(set(paths)) == 3 and alias_path in paths
+            and ancestor_paths <= parents[0].keys() & parents[1].keys()
+            and len(allowed_mounts) == len(mountpoints) == 2
+            and allowed_mounts <= parents[0].keys() & parents[1].keys(),
+            "approved_scope_changed",
+        )
+        pairs = []
+        selected_mounts = {}
+        for path in mountpoints:
+            a, b = (snapshot[path] for snapshot in parents)
+            before, after = a["mount"], b["mount"]
+            _require(before["mountpoint"] == after["mountpoint"] == str(path), "approved_scope_changed")
+            pairs.append((before, after, (a["identity"]["device"], b["identity"]["device"])))
+            selected_mounts[path] = after
+        aliases = {str(alias_path): (older, newer)}
+        ancestors = {str(path): tuple(snapshot[path] for snapshot in parents) for path in ancestor_paths}
+        _require(scope.configs(accepted, candidate, approved_foreign_deny=(aliases, ancestors, tuple(pairs))),
+                 "approved_scope_changed")
+
+        result = cls()
+        result.candidate = candidate
+        result._revalidate_owner = revalidate_owner
+        result._active = True
+        stack.callback(result._disable)
+        result._mounts = selected_mounts
+        row, = candidate.vault_metadata.historical_protections
+        result._denies = row.logical_boundary.path, row.physical_boundary.path
+        result._alias = row.logical_boundary.alias
+        result._owner = candidate.vault_metadata.owner_uid
+        result._parents = {}
+        result._revalidate_mounts()
+        for expected in row.physical_boundary.directories:
+            if expected.path in ancestor_paths:
+                observed, fd = repositories._observe_metadata_directory(expected.path, result._owner)
+                stack.callback(os.close, fd)
+                _require(observed == expected, "approved_ancestor_changed")
+                result._parents[expected.path] = expected, fd
+        active = replace(candidate.vault_metadata, schema_version=1,
+                         historical_protections=(), protection_owner=None)
+        foreign = tuple(path for path, mount in selected_mounts.items() if mount["filesystem"] == "fuseblk")
+        _require(
+            len(foreign) == 1
+            and all(not item.path.is_relative_to(path)
+                    for item in active.directories for path in (*result._denies, *foreign)),
+            "approved_scope_changed",
+        )
+        result._ordinary = repositories._PinnedMetadata(active).open()
+        stack.callback(result._ordinary.close)
+        result.revalidate_held()
+        return result
+
+    def _disable(self):
+        self._active = False
+
+    def _revalidate_mounts(self):
+        table = repositories._mount_table()
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        namespace = Path("/proc/self/ns/mnt").stat()
+        for mount in self._mounts.values():
+            row = (str(mount["mount_id"]), str(mount["parent_id"]), mount["device"], mount["root"],
+                   mount["mountpoint"], tuple(mount["options"]), mount["filesystem"], mount["source"],
+                   tuple(mount["super_options"]))
+            _require(
+                mount["boot_id"] == boot_id
+                and (mount["namespace_device"], mount["namespace_inode"]) == (namespace.st_dev, namespace.st_ino)
+                and table.get(mount["mount_id"]) == row
+                and _kernel_mount_generation_matches(mount),
+                "approved_mount_changed",
+            )
+        for row in table.values():
+            mountpoint = Path(row[4])
+            _require(not any(mountpoint.is_relative_to(path) for path in self._denies)
+                     and (row[6] != "autofs" or not any(path.is_relative_to(mountpoint) for path in self._denies)),
+                     "approved_mount_changed")
+
+    def revalidate_held(self):
+        _require(self._active, "approved_observation_released")
+        self._revalidate_owner()
+        self._revalidate_mounts()
+        self._ordinary.revalidate_held()
+        for path, (expected, held) in self._parents.items():
+            observed, fresh = repositories._observe_metadata_directory(path, self._owner)
+            try:
+                _require(observed == expected and repositories._fd_identity(held) == expected.identity
+                         and repositories._mount_identity(held) == expected.mount, "approved_ancestor_changed")
+            finally:
+                os.close(fresh)
+        alias = self._alias
+        parent = self._ordinary.directories[alias.path.parent]
+        _require(repositories._observe_alias(alias.path, parent, self._denies[1], self._owner) == alias,
+                 "approved_alias_changed")
+        self._revalidate_mounts()
 
 
 class _BootObservations:
@@ -70,7 +304,7 @@ class _BootObservations:
         )
 
     @classmethod
-    def open(cls, stack, checkpoint, request, accepted, host, local_state):
+    def open(cls, stack, checkpoint, request, accepted, host, local_state, *, approved_foreign=None):
         from the_hive.hive.config import _protection_config
         from the_hive.hive.lifecycle_owner import digest, encode
         from the_hive.hive.state import _vault_filesystem_uuid
@@ -107,55 +341,72 @@ class _BootObservations:
             old.identity.device, host.physical_identity[0],
             payload_mount(old.mount), payload_mount(current_mount),
         )
-        # A foreign historical mount requires a separate owner decision. Stop
-        # at the accepted observation, before traversing its retained path.
-        internal = {old.mount.mountpoint, Path("/")}
-        for item in accepted_metadata.historical_protections:
-            for boundary in (item.logical_boundary, item.physical_boundary):
-                pins = (*boundary.directories, boundary.terminal_directory)
-                _require(all(
-                    pin is None or pin.mount.filesystem == "btrfs"
-                    and pin.mount.mountpoint in internal for pin in pins
-                ), "observation_historical_scope_closed")
-                _require(
-                    boundary.path.is_relative_to(old.mount.mountpoint),
-                    "observation_historical_scope_closed",
-                )
-        live = repositories.qualify_registered_metadata(
-            accepted_metadata.registry_source,
-            aliases={vault.logical_root: vault.physical_root for vault in accepted_metadata.vaults
-                     if vault.alias is not None},
-            documentation_roots=tuple(doc.logical_path for doc in accepted_metadata.documentation),
-        )
-        history = []
-        for item in accepted_metadata.historical_protections:
-            logical, physical = item.logical_boundary, item.physical_boundary
-            observed = []
-            for boundary, target in (
-                (logical, item.origin.retained_vault.physical_root if logical.alias is not None else None),
-                (physical, None),
-            ):
-                current, descriptors = repositories._observe_historical_boundary(
-                    boundary.path, live.owner_uid, alias_target=target,
-                )
-                repositories._close_historical_descriptors(descriptors.values())
-                observed.append(current)
-            history.append(replace(item, logical_boundary=observed[0], physical_boundary=observed[1]))
-        live = replace(
-            live, schema_version=2, historical_protections=tuple(history),
-            protection_owner=accepted_metadata.protection_owner,
-        )
+        held_foreign = None
+        if approved_foreign is None:
+            # A foreign historical mount requires a separate owner decision. Stop
+            # at the accepted observation, before traversing its retained path.
+            internal = {old.mount.mountpoint, Path("/")}
+            for item in accepted_metadata.historical_protections:
+                for boundary in (item.logical_boundary, item.physical_boundary):
+                    pins = (*boundary.directories, boundary.terminal_directory)
+                    _require(all(
+                        pin is None or pin.mount.filesystem == "btrfs"
+                        and pin.mount.mountpoint in internal for pin in pins
+                    ), "observation_historical_scope_closed")
+                    _require(
+                        boundary.path.is_relative_to(old.mount.mountpoint),
+                        "observation_historical_scope_closed",
+                    )
+            live = repositories.qualify_registered_metadata(
+                accepted_metadata.registry_source,
+                aliases={vault.logical_root: vault.physical_root for vault in accepted_metadata.vaults
+                         if vault.alias is not None},
+                documentation_roots=tuple(doc.logical_path for doc in accepted_metadata.documentation),
+            )
+            history = []
+            for item in accepted_metadata.historical_protections:
+                logical, physical = item.logical_boundary, item.physical_boundary
+                observed = []
+                for boundary, target in (
+                    (logical, item.origin.retained_vault.physical_root if logical.alias is not None else None),
+                    (physical, None),
+                ):
+                    current, descriptors = repositories._observe_historical_boundary(
+                        boundary.path, live.owner_uid, alias_target=target,
+                    )
+                    repositories._close_historical_descriptors(descriptors.values())
+                    observed.append(current)
+                history.append(replace(item, logical_boundary=observed[0], physical_boundary=observed[1]))
+            live = replace(
+                live, schema_version=2, historical_protections=tuple(history),
+                protection_owner=accepted_metadata.protection_owner,
+            )
+        else:
+            _require(type(approved_foreign) is _ApprovedForeignBootInput, "approved_prepared_changed")
+            approved_foreign.revalidate_request(request)
+            held_foreign = _HeldApprovedForeignDenies.open(
+                stack, checkpoint, request, scope, approved_foreign.prepared,
+                approved_foreign.reviewed_sha256, approved_foreign.paths, approved_foreign.mountpoints,
+            )
+            # The existing Host proof labels observations with the accepted
+            # owner revision. Vault append later checks the exact successor.
+            live = replace(held_foreign.candidate.vault_metadata,
+                           protection_owner=accepted_metadata.protection_owner)
 
         result = cls()
         result.state = local_state
         result._checkpoint, result._request = checkpoint, request
+        result._approved_foreign = approved_foreign
         result._accepted = accepted
         result.crosses_boot = crosses_boot
         result.vault_metadata = live
-        scope.qualify_root_pair(accepted, result, request.filesystem_uuid)
-        _require(scope.observations(accepted_metadata.to_payload(), live.to_payload()), "observation_metadata_changed")
-        result._metadata = repositories._PinnedMetadata(live).open()
-        stack.callback(result._metadata.close)
+        if held_foreign is None:
+            scope.qualify_root_pair(accepted, result, request.filesystem_uuid)
+            _require(scope.observations(accepted_metadata.to_payload(), live.to_payload()), "observation_metadata_changed")
+            result._metadata = repositories._PinnedMetadata(live).open()
+            stack.callback(result._metadata.close)
+        else:
+            result._metadata = held_foreign
 
         boundaries = tuple(live.vaults) + tuple(item.origin.retained_vault for item in live.historical_protections)
         result.projects = {}

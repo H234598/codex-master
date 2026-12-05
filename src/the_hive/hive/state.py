@@ -3004,21 +3004,21 @@ class VaultProtectionCommit:
     record_digest: str
 
 
-def _vault_current(records):
+def _vault_current(records, check_current=None):
     from the_hive.hive.config import _protection_config, _validate_protection_current
 
     tail = records[-1]["record"]
     if tail["kind"] != "bootstrap_seed":
-        _validate_protection_current(
-            _protection_config(
-                base64.b64decode(tail["config_bytes_base64"], validate=True)
-            )
-        )
+        raw = base64.b64decode(tail["config_bytes_base64"], validate=True)
+        if check_current is None:
+            _validate_protection_current(_protection_config(raw))
+        else:
+            check_current(raw)
 
 
-def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None):
+def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None, check_current=None):
     records = _vault_records(data)
-    _vault_current(records)
+    _vault_current(records, check_current)
     files.revalidate_paths()
     if files.anchor()[1] != pending or files.journal(pending) != data:
         raise VaultProtectionError("vault_protection_generation_changed")
@@ -3037,7 +3037,7 @@ def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None):
     actual = files.validate()
     if actual[0] != _vault_encode(committed) or actual[1] != data:
         raise VaultProtectionError("vault_protection_generation_changed")
-    _vault_current(records)
+    _vault_current(records, check_current)
     files.revalidate_paths()
     return VaultProtectionCommit(
         committed["lineage_id"],
@@ -3046,12 +3046,12 @@ def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None):
     )
 
 
-def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None):
+def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None, check_current=None):
     prefix = b"" if before is None else before[1]
     line = _vault_encode(frame) + b"\n"
     data = prefix + line
     records = _vault_records(data)
-    _vault_current(records)
+    _vault_current(records, check_current)
     if before is not None and files.validate() != before:
         raise VaultProtectionError("vault_protection_generation_changed")
     pending = dict(
@@ -3094,7 +3094,9 @@ def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None):
         raise VaultProtectionError(
             "vault_protection_append_failed", stage="append", error_number=error.errno
         ) from error
-    return _finish_vault_commit(files, pending, data, revalidate_predecessor=revalidate_predecessor)
+    return _finish_vault_commit(
+        files, pending, data, revalidate_predecessor=revalidate_predecessor, check_current=check_current,
+    )
 
 
 def _bootstrap_vault_checkpoint():
@@ -3152,8 +3154,10 @@ def _append_vault_checkpoint(
             expected_record_digest,
             previous["record"]["lineage_id"],
         )
-        with hold_vault_boot_admission(before[2], frame) as revalidate:
-            return _append_vault_frame(files, before, frame, revalidate_predecessor=revalidate)
+        with hold_vault_boot_admission(before[2], frame) as (revalidate, check_current):
+            return _append_vault_frame(
+                files, before, frame, revalidate_predecessor=revalidate, check_current=check_current,
+            )
 
 
 def _validate_committed_vault_journal(anchor, data):
@@ -3358,8 +3362,10 @@ def _recover_vault_checkpoint(expected_pending_digest):
             or records[-1]["record"]["lineage_id"] != pending["lineage_id"]
         ):
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
-        with hold_vault_boot_admission(records[:-1], records[-1]) as revalidate:
-            return _finish_vault_commit(files, pending, data, revalidate_predecessor=revalidate)
+        with hold_vault_boot_admission(records[:-1], records[-1]) as (revalidate, check_current):
+            return _finish_vault_commit(
+                files, pending, data, revalidate_predecessor=revalidate, check_current=check_current,
+            )
 
 
 def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uuid):

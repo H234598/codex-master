@@ -114,7 +114,8 @@ def boot(tmp_path, monkeypatch, request):
         1, 1, "before", 1, 1, 1, "0:1", "/home", tmp_path, "btrfs", "/dev/fixture",
         ("rw",), ("rw", "subvol=/home"),
     )
-    after_mount = replace(before_mount, boot_id="after",
+    after_boot_id = "00000000-0000-4000-8000-000000000003" if mode == "reobserve_approved" else "after"
+    after_mount = replace(before_mount, boot_id=after_boot_id,
                           device=before_mount.device if old_device == new_device else "0:2",
                           mount_id=2, unique_id=2)
     monkeypatch.setattr(repositories, "_mount_identity", lambda fd: after_mount)
@@ -468,6 +469,7 @@ def test_next_checkpoint_cannot_use_unanchored_plan(boot, monkeypatch):
     ("reobserve", "r9_inode"), ("reobserve", "r9_witness"),
     ("reobserve", "r9_vault_pending"), ("reobserve", "r9_vault_pending_bad_host"),
     ("reobserve", "r9_vault_wrong_registration"), ("reobserve", "r9_vault_same_boot"),
+    ("reobserve_approved", "r9_approved_replay"),
     ("reobserve", "r9_vault_checkout_replaced"),
     ("reobserve", "r9_vault_common_redirected_before_commit"),
     ("reobserve", "r9_vault_after_later_boot"),
@@ -768,6 +770,35 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                 assert os.getxattr(boot.host._root.parent, lifecycle_boot._HOST_ANCHOR) == host_anchor
                 assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
                 return
+            attachment = None
+            if fault == "r9_approved_replay":
+                from the_hive.hive.lifecycle_boot_observations import _ApprovedForeignBootInput
+
+                raw = b"private-config-9"
+                prepared_approval = config.PreparedVaultProtectionSuccessor(raw, 8, record_digest)
+                attachment = _ApprovedForeignBootInput(
+                    prepared_approval, digest(raw),
+                    tuple(tmp_path / name for name in ("alias", "first", "second")),
+                    tuple(tmp_path / name for name in ("internal-approval-mount", "external-approval-mount")),
+                )
+                # Real pins for the foreign lookup are covered by the separate
+                # read-only probe. Keep real Host/Vault writes in this fixture.
+                ordinary_observer = _BootObservations.open
+
+                def pinned_fixture_observation(cls, *args, approved_foreign=None):
+                    result = ordinary_observer(*args)
+                    result._approved_foreign = approved_foreign
+                    if approved_foreign is not None:
+                        result.revalidate_held()
+                    return result
+
+                monkeypatch.setattr(_BootObservations, "open", classmethod(pinned_fixture_observation))
+
+            def continue_boot(approved=attachment):
+                if approved is None:
+                    return boot.source.continue_committed_boot(request)
+                return boot.source.continue_committed_boot(request, approved_foreign=approved)
+
             write = state.HiveStateStore._write_authority_anchor
             with monkeypatch.context() as cut:
                 def stop_after_pending(parent, value, **kwargs):
@@ -776,16 +807,37 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
                         raise OSError("Boot C pending durable")
                 cut.setattr(state.HiveStateStore, "_write_authority_anchor", staticmethod(stop_after_pending))
                 with pytest.raises(OSError, match="Boot C pending durable"):
-                    boot.source.continue_committed_boot(request)
+                    continue_boot()
+            if attachment is not None:
+                anchor_path = boot.host._root.parent
+                marker_raw = os.getxattr(anchor_path, lifecycle_boot._HOST_ANCHOR)
+                marker = json.loads(marker_raw)
+                evidence = boot.witness._lifecycle_witness_read_evidence(
+                    kind="boot-plan", transaction_id=marker["boot_plan_id"],
+                    expected_digest=marker["boot_plan"],
+                )
+                assert json.loads(evidence)["approved_foreign"] == {
+                    "digest": digest(attachment.binding(request)), "boot_id": mount_c.boot_id,
+                }
+                wrong_raw = b"other-review"
+                wrong = replace(attachment, prepared=replace(attachment.prepared, config_bytes=wrong_raw),
+                                reviewed_sha256=digest(wrong_raw))
+                for substituted in (None, wrong):
+                    with pytest.raises(state.HiveStateError, match="lifecycle_boot_pending_approval_changed"):
+                        continue_boot(substituted)
+                    assert os.getxattr(anchor_path, lifecycle_boot._HOST_ANCHOR) == marker_raw
+                    assert journal.read_bytes() == journal_bytes
             if not interrupted:
-                receipt = boot.source.continue_committed_boot(request)
-                assert boot.source.continue_committed_boot(request) == receipt
+                receipt = continue_boot()
+                assert continue_boot() == receipt
                 with boot.host.locked(create=False):
                     row = boot.host.read_host_authority_locked(_HOST_RAM_PATH)["lifecycle_sources"][boot.source.key]
                     assert row["registration"] == accepted.digest and row["fence"] == 5
                     assert row["committed"] == asdict(boot.committed)
                     assert row["committed"]["witness_sequence"] == 9
                 assert receipt["witness"] == boot.request.witness
+                if attachment is not None:
+                    assert row["boot_binding"]["approved_foreign"] == attachment.binding(request)
                 if direct:
                     assert "registration_observation" not in receipt
                 else:
@@ -1000,7 +1052,56 @@ def test_same_r8_reobserves_boot_c_with_real_vault_lease(boot, monkeypatch, tmp_
         assert state.HiveStateStore.recover_vault_protection_pending(pending_digest).revision == 9
         assert journal.read_bytes() == pending_payload
     else:
-        state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+        if fault == "r9_approved_replay":
+            from the_hive.hive.lifecycle_boot_observations import _HeldApprovedForeignDenies
+
+            def capture_vault_admission(cls, stack, host, previous, successor, approval, raw):
+                assert successor is r9 and digest(raw) == approval["prepared"]
+                assert previous.digest == accepted.digest
+                assert set(approval) == {"prepared", "paths", "mounts"}
+                ordinary = replace(successor.vault_metadata, schema_version=1,
+                                   historical_protections=(), protection_owner=None)
+                held = repositories._PinnedMetadata(ordinary).open()
+                stack.callback(held.close)
+                return held
+
+            monkeypatch.setattr(_HeldApprovedForeignDenies, "open_for_vault_admission",
+                                classmethod(capture_vault_admission))
+            monkeypatch.setattr(repositories, "_observe_historical_boundary",
+                                lambda *_a, **_kw: pytest.fail("approved Vault append traversed history"))
+            alternate_raw = b"private-config-9-unreviewed-spelling"
+            mock_configs[alternate_raw] = r9
+            alternate = replace(prepared, config_bytes=alternate_raw)
+            before = journal.read_bytes()
+            with pytest.raises(state.VaultProtectionError, match="vault_protection_boot_predecessor_unqualified"):
+                state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, alternate)
+            assert journal.read_bytes() == before
+            set_anchor = state._vault_set_anchor
+
+            def stop_before_commit(files, anchor, *args, **kwargs):
+                if anchor["phase"] == "committed":
+                    raise OSError("approved Vault pending durable")
+                return set_anchor(files, anchor, *args, **kwargs)
+
+            with monkeypatch.context() as cut:
+                cut.setattr(state, "_vault_set_anchor", stop_before_commit)
+                with pytest.raises(OSError, match="approved Vault pending durable"):
+                    state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+            pending = os.getxattr(vault_root, state._VAULT_ATTRIBUTE)
+            assert json.loads(pending)["phase"] == "pending"
+            pending_payload = journal.read_bytes()
+            receipt = state.HiveStateStore.recover_vault_protection_pending(state._vault_digest(pending))
+            assert receipt.revision == 9
+            assert journal.read_bytes() == pending_payload
+        else:
+            state.HiveStateStore.append_vault_protection_checkpoint(8, record_digest, prepared)
+    if fault == "r9_approved_replay":
+        with state.HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+            assert checkpoint.record["revision"] == 9
+            assert checkpoint.record["previous_record_digest"] == record_digest
+        assert (boot.local._root / _STATE_PATH).read_bytes() == boot.raw
+        assert all(path.read_bytes() == raw for path, raw in witness_heads.items())
+        return
     monkeypatch.setattr(config, "select_protected_runtime_config", lambda *args, **kwargs: (r9, None))
     monkeypatch.setattr(owner._Session, "project_rows", boot.runtime_project_rows)
 

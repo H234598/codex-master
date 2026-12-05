@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 from uuid import UUID
 
@@ -60,12 +61,15 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
     from the_hive.hive.state import VaultProtectionError
 
     if len(committed_frames) < 3:
-        yield None
+        yield None, None
         return
     earlier, tip = committed_frames[-2:]
 
+    def config_bytes(frame):
+        return base64.b64decode(frame["record"]["config_bytes_base64"], validate=True)
+
     def config(frame):
-        return _protection_config(base64.b64decode(frame["record"]["config_bytes_base64"], validate=True))
+        return _protection_config(config_bytes(frame))
 
     before, previous = config(earlier), config(tip)
 
@@ -75,14 +79,17 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
         return root.mount.boot_id
 
-    successor = config(successor_frame)
+    successor_raw = config_bytes(successor_frame)
+    successor = _protection_config(successor_raw)
     if boot_id(before) == boot_id(previous) == boot_id(successor):
-        yield None
+        yield None, None
         return
 
     with ExitStack() as stack:
         try:
-            verify = _open_vault_boot_predecessor(stack, tip["record_digest"], previous, successor)
+            verify, check_current = _open_vault_boot_predecessor(
+                stack, tip["record_digest"], previous, successor, successor_raw,
+            )
         except (OSError, KeyError, ValueError) as error:
             raise VaultProtectionError("vault_protection_boot_predecessor_unqualified") from error
 
@@ -92,13 +99,13 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
             except (OSError, KeyError, ValueError) as error:
                 raise VaultProtectionError("vault_protection_boot_predecessor_unqualified") from error
 
-        yield revalidate
+        yield revalidate, check_current
 
 
-def _open_vault_boot_predecessor(stack, record_digest, previous, successor):
+def _open_vault_boot_predecessor(stack, record_digest, previous, successor, successor_raw):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
-    from the_hive.hive.lifecycle_boot_observations import _BootProject
+    from the_hive.hive.lifecycle_boot_observations import _BootProject, _HeldApprovedForeignDenies
     from the_hive.hive.lifecycle_owner import HostLifecycleSource, _node, digest, encode
     from the_hive.hive.principals import PrincipalRegistry
     from the_hive.hive.repositories import _PinnedMetadata, _open_data_directory
@@ -123,6 +130,7 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor):
     boot = row.get("boot_binding", {})
     observation = boot.get("registration_observation")
     needs_bridge = observation is not None and "sha256:" + observation["record"] == record_digest
+    approval = boot.get("approved_foreign") if needs_bridge else None
     if needs_bridge:
         candidate = successor.canonical_payload()
         old_owner = previous.vault_metadata.to_payload()["protection_owner"]
@@ -131,6 +139,7 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor):
         _require(
             new_owner == dict(old_owner, revision=old_owner["revision"] + 1)
             and digest(candidate) == observation["config"]
+            and (approval is None or digest(successor_raw) == approval["prepared"])
             and digest(row["committed"]) == observation["committed"]
             and row["committed"]["witness_digest"] == boot["witness"]
             and digest(row.get("native_certificate")) == observation["native"],
@@ -147,8 +156,13 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor):
     classes = load_agent_class_catalog_snapshot_bytes(catalog.content).classes
     current_config = successor if needs_bridge else previous
     principals = _expected_principals(current_config, classes)
-    metadata = _PinnedMetadata(current_config.vault_metadata).open()
-    stack.callback(metadata.close)
+    if approval is None:
+        metadata = _PinnedMetadata(current_config.vault_metadata).open()
+        stack.callback(metadata.close)
+    else:
+        metadata = _HeldApprovedForeignDenies.open_for_vault_admission(
+            stack, host, previous, successor, approval, successor_raw,
+        )
 
     certificate = row.get("native_certificate")
     _require(certificate is not None, "vault_host_native_unavailable")
@@ -229,8 +243,14 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor):
         _require((info.st_mtime_ns, info.st_ctime_ns) == stamp, "vault_host_native_changed")
         if not needs_bridge:
             _validate_protection_current(previous)
+        elif approval is not None:
+            check_current(successor_raw)
 
-    return verify
+    def check_current(raw):
+        _require(raw == successor_raw, "vault_host_observation_changed")
+        _validate_protection_current(successor, held_metadata=metadata)
+
+    return verify, check_current if approval is not None else None
 
 
 class _BootScope:
@@ -338,9 +358,117 @@ class _BootScope:
             for key in old
         )
 
-    def configs(self, old, new):
+    def compare_approved_foreign_denies(
+        self, old, new, *, approved_aliases, approved_ancestors, approved_mounts,
+    ):
+        """Compare a typed deny observation, using exact externally qualified pairs.
+
+        This does not qualify an approval, open a path, or admit any mutation.
+        The caller must bind the supplied pairs to owner-held evidence.
+        """
+        if old.keys() != new.keys() or old["origin"] != new["origin"]:
+            return False
+        used_aliases, used_ancestors, used_mounts = set(), set(), set()
+
+        def stable_super_options(old_mount, new_mount):
+            previous, observed = old_mount["super_options"], new_mount["super_options"]
+            if old_mount["filesystem"] != "tmpfs":
+                return previous == observed
+
+            def omit_size(options):
+                sizes = [item for item in options if re.fullmatch(r"size=[0-9]+k", item)]
+                return [item for item in options if item not in sizes] if len(sizes) == 1 else options
+
+            return omit_size(previous) == omit_size(observed)
+
+        def compare_directory(prior, observed, *, terminal):
+            if self.observations(prior, observed):
+                return True
+            if prior is None or observed is None or prior["path"] != observed["path"]:
+                return False
+            a, b = prior["identity"], observed["identity"]
+            old_mount, new_mount = prior["mount"], observed["mount"]
+            devices = a["device"], b["device"]
+            mount_ok = self.mount(old_mount, new_mount) and self.device(*devices)
+            if not mount_ok:
+                pair = old_mount, new_mount, devices
+                try:
+                    index = approved_mounts.index(pair)
+                except ValueError:
+                    return False
+                if (
+                    old_mount["filesystem"] not in {"tmpfs", "fuseblk"}
+                    or old_mount["boot_id"] != self.old_mount["boot_id"]
+                    or new_mount["boot_id"] != self.new_mount["boot_id"]
+                    or any(old_mount[key] != new_mount[key]
+                           for key in ("filesystem", "mountpoint", "root", "options"))
+                    or not stable_super_options(old_mount, new_mount)
+                ):
+                    return False
+                used_mounts.add(index)
+            if a["inode"] == b["inode"]:
+                return dict(a, device=b["device"]) == b
+            path = prior["path"]
+            if (terminal or new_mount["filesystem"] != "tmpfs"
+                    or approved_ancestors.get(path) != (prior, observed)):
+                return False
+            if dict(a, device=b["device"], inode=b["inode"]) != b:
+                return False
+            used_ancestors.add(path)
+            return True
+
+        def compare_alias(prior, observed):
+            if self.observations(prior, observed):
+                return True
+            if prior is None or observed is None:
+                return False
+            a, b = prior["identity"], observed["identity"]
+            path = prior["path"]
+            if (
+                approved_aliases.get(path) != (prior, observed)
+                or path != observed["path"] or prior["link_text"] != observed["link_text"]
+                or not self.device(a["device"], b["device"])
+                or dict(a, device=b["device"], inode=b["inode"]) != b
+            ):
+                return False
+            used_aliases.add(path)
+            return True
+
+        for key in ("logical_boundary", "physical_boundary"):
+            a, b = old[key], new[key]
+            if (
+                a.keys() != b.keys() or a["path"] != b["path"]
+                or a["first_missing_component"] != b["first_missing_component"]
+                or len(a["directories"]) != len(b["directories"])
+                or not all(compare_directory(p, q, terminal=False)
+                           for p, q in zip(a["directories"], b["directories"]))
+                or not compare_directory(a["terminal_directory"], b["terminal_directory"], terminal=True)
+                or not compare_alias(a["alias"], b["alias"])
+            ):
+                return False
+        return (
+            used_aliases == approved_aliases.keys()
+            and used_ancestors == approved_ancestors.keys()
+            and used_mounts == set(range(len(approved_mounts)))
+        )
+
+    def configs(self, old, new, *, approved_foreign_deny=None):
         old, new = old.canonical_payload(), new.canonical_payload()
         old_meta, new_meta = old.pop("vault_metadata"), new.pop("vault_metadata")
+        if approved_foreign_deny is not None:
+            old_history, new_history = (
+                meta["historical_protections"] for meta in (old_meta, new_meta)
+            )
+            if len(old_history) != 1 or len(new_history) != 1:
+                return False
+            aliases, ancestors, mounts = approved_foreign_deny
+            if not self.compare_approved_foreign_denies(
+                old_history[0], new_history[0], approved_aliases=aliases,
+                approved_ancestors=ancestors, approved_mounts=mounts,
+            ):
+                return False
+            old_meta.pop("historical_protections")
+            new_meta.pop("historical_protections")
         old_repos, new_repos = old.pop("repositories"), new.pop("repositories")
         old_owner = old_meta.pop("protection_owner")
         new_owner = new_meta.pop("protection_owner")
@@ -439,6 +567,41 @@ def _read_anchor(raw, *, host):
     return value, digest(raw)
 
 
+def _canonical_boot_id(value):
+    try:
+        return type(value) is str and str(UUID(value)) == value
+    except (ValueError, TypeError, AttributeError):
+        return False
+
+
+def _approval_marker_valid(marker):
+    from the_hive.hive.state import _lifecycle_freshness_digest
+
+    return (type(marker) is dict and set(marker) == {"digest", "boot_id"}
+            and _lifecycle_freshness_digest(marker["digest"])
+            and _canonical_boot_id(marker["boot_id"]))
+
+
+def _require_pending_boot_approval(plan, pending_key, request_key, current):
+    stored = plan.get("approved_foreign")
+    if stored is None and current is None:
+        return
+    _require(_approval_marker_valid(current), "pending_approval_changed")
+    if pending_key == request_key:
+        _require(stored == current, "pending_approval_changed")
+        return
+    if stored is not None:
+        _require(_approval_marker_valid(stored), "pending_approval_changed")
+        prior_boot = stored["boot_id"]
+    else:
+        try:
+            row, = plan["ledger"]["lifecycle_sources"].values()
+            prior_boot = row["boot_binding"]["identity"]["root"]["mount"]["boot_id"]
+        except (KeyError, ValueError, TypeError, AttributeError) as error:
+            raise HiveStateError("lifecycle_boot_pending_approval_changed") from error
+    _require(_canonical_boot_id(prior_boot) and prior_boot != current["boot_id"], "pending_approval_changed")
+
+
 def _read_boot_plan(witness, host, anchor, ledger_digest, local_digest):
     """Reopen the exact qualified target, even while the ledger still holds its base."""
     from the_hive.hive.lifecycle_owner import digest, encode
@@ -450,13 +613,26 @@ def _read_boot_plan(witness, host, anchor, ledger_digest, local_digest):
     plan = json.loads(raw)
     _require(
         type(plan) is dict and raw == encode(plan)
-        and set(plan) == {"checkpoint", "filesystem_uuid", "host", "before_local", "local", "ledger"}
+        and set(plan) - {"approved_foreign"} == {
+            "checkpoint", "filesystem_uuid", "host", "before_local", "local", "ledger",
+        }
+        and ("approved_foreign" not in plan or _approval_marker_valid(plan["approved_foreign"]))
         and digest(host._encode(plan["ledger"])) == anchor["pending"]
         and ledger_digest in {anchor["committed"], anchor["pending"]}
         and local_digest in {plan["before_local"], digest(host._encode(plan["local"]))},
         "pending_conflict",
     )
     return plan
+
+
+def _boot_request_key(request, approved_foreign):
+    from the_hive.hive.lifecycle_boot_observations import _ApprovedForeignBootInput
+    from the_hive.hive.lifecycle_owner import digest
+
+    if approved_foreign is None:
+        return digest(asdict(request))
+    _require(type(approved_foreign) is _ApprovedForeignBootInput, "approved_prepared_changed")
+    return digest({"boot_request": asdict(request), "approved_foreign": approved_foreign.binding(request)})
 
 
 def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_observations=None):
@@ -498,7 +674,8 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         and accepted["revision"] == prior["revision"] + 1,
         "checkpoint_changed",
     )
-    request_key = digest(asdict(request))
+    approval = getattr(boot_observations, "_approved_foreign", None)
+    request_key = _boot_request_key(request, approval)
 
     with ExitStack() as stack:
         witness_root, witness_lock = stack.enter_context(witness._lifecycle_witness_lock(create=False))
@@ -518,10 +695,15 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
         plan = None
         superseding = False
         binding_anchor = anchor
+        approval_marker = None if approval is None else {
+            "digest": digest(approval.binding(request)),
+            "boot_id": _mount_identity(host._held_root_descriptor()).boot_id,
+        }
         if "boot" in anchor and "boot_plan" not in anchor:
-            _require(anchor["boot"] == request_key, "pending_plan_unavailable")
+            _require(approval is None and anchor["boot"] == request_key, "pending_plan_unavailable")
         if "boot_plan" in anchor:
             plan = _read_boot_plan(witness, host, anchor, ledger_digest, local_digest)
+            _require_pending_boot_approval(plan, anchor["boot"], request_key, approval_marker)
             if anchor["boot"] != request_key:
                 # The anchored plan belongs either to the immediate predecessor
                 # or to this exact record being reobserved on a later boot.
@@ -707,6 +889,8 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
                 proof["registration_observation"] = boot_observations.registration_evidence(
                     committed, source.native_certificate,
                 )
+                if approval is not None:
+                    proof["approved_foreign"] = approval.binding(request)
             if superseding:
                 proof["previous_plan"] = {
                     "request": anchor.get("boot_plan_id", anchor["boot"]), "digest": anchor["boot_plan"],
@@ -746,14 +930,17 @@ def continue_locked(source, checkpoint, runtime, accesses, request, *, boot_obse
             "cas_conflict",
         )
         if "boot" not in anchor or superseding:
-            boot_plan = encode({
+            plan_payload = {
                 "checkpoint": checkpoint.record_digest,
                 "filesystem_uuid": request.filesystem_uuid,
                 "host": {"root": new_host, "lock": new_lock},
                 "before_local": local_digest,
                 "local": desired_local,
                 "ledger": json.loads(proposed),
-            })
+            }
+            if approval_marker is not None:
+                plan_payload["approved_foreign"] = approval_marker
+            boot_plan = encode(plan_payload)
             # Only the Host xattr authorizes a plan. The observation-specific
             # name lets a later boot qualify its own bytes without reading or
             # replacing an orphan from the earlier mount observation.

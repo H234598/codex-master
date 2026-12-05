@@ -447,7 +447,7 @@ def validate_host_lifecycle_sources(values):
         if type(row) is dict and "boot_binding" in row:
             if (
                 type(boot_binding) is not dict
-                or set(boot_binding) - {"previous_plan", "ended_runs", "registration_observation"}
+                or set(boot_binding) - {"previous_plan", "ended_runs", "registration_observation", "approved_foreign"}
                 != {"witness", "identity", "request", "previous_host"}
                 or not all(_lifecycle_freshness_digest(boot_binding[k]) for k in ("witness", "request"))
                 or type(boot_binding["identity"]) is not dict
@@ -470,6 +470,12 @@ def validate_host_lifecycle_sources(values):
                     or set(observation) != {"record", "config", "catalog", "native", "committed"}
                     or not all(_lifecycle_freshness_digest(value) for value in observation.values())
                 ):
+                    raise HiveStateError("lifecycle_host_source_invalid")
+            if "approved_foreign" in boot_binding:
+                from the_hive.hive.lifecycle_boot_observations import _approved_foreign_binding_valid
+
+                if ("registration_observation" not in boot_binding
+                        or not _approved_foreign_binding_valid(boot_binding["approved_foreign"])):
                     raise HiveStateError("lifecycle_host_source_invalid")
             fields = set(row) - {"boot_binding"}
             ended = boot_binding.get("ended_runs", {})
@@ -737,11 +743,13 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
         with self._hold() as held:
             yield held
 
-    def continue_committed_boot(self, request):
+    def continue_committed_boot(self, request, *, approved_foreign=None):
         """Recover exactly the reviewed committed source through its canonical owners."""
         from the_hive import server
         from the_hive.hive.lifecycle_boot import BootContinuation
-        from the_hive.hive.lifecycle_boot_observations import _BootObservations
+        from the_hive.hive.lifecycle_boot_observations import (
+            _ApprovedForeignBootInput, _BootObservations,
+        )
 
         root = server.repo_root()
         if (
@@ -752,13 +760,25 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
             or self.native_registry_path != server.NATIVE_AGENT_REGISTRY_FILE
         ):
             raise HiveStateError("lifecycle_boot_owner_changed")
+        if approved_foreign is not None:
+            if type(approved_foreign) is not _ApprovedForeignBootInput:
+                raise HiveStateError("lifecycle_boot_approved_prepared_changed")
+            approved_foreign.revalidate_request(request)
         with HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
             checkpoint.require_accepted()
             if _BootObservations.required(checkpoint, request):
+                if approved_foreign is not None:
+                    with self._hold(
+                        continuation_checkpoint=checkpoint, boot_request=request,
+                        reobserve_boot=True, approved_foreign=approved_foreign,
+                    ) as receipt:
+                        return receipt
                 with self._hold(
                     continuation_checkpoint=checkpoint, boot_request=request, reobserve_boot=True,
                 ) as receipt:
                     return receipt
+            if approved_foreign is not None:
+                raise HiveStateError("lifecycle_boot_approved_scope_changed")
             with server.build_current_hive_runtime(
                 repository_roots=None, materialize_principals=False, read_only=True,
             ) as runtime:
@@ -852,7 +872,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
     @contextmanager
     def _hold(self, *, refresh_checkpoint=None, refresh_runtime=None,
               continuation_checkpoint=None, continuation_runtime=None, boot_request=None,
-              reobserve_boot=False):
+              reobserve_boot=False, approved_foreign=None):
         from the_hive.hive.runtime import _SourceInput, _open_data_directory
         from the_hive.hive.config import (
             load_agent_class_catalog_snapshot_bytes, load_hive_config_bytes,
@@ -932,6 +952,7 @@ class HostLifecycleSource(LifecycleSource, LifecycleOriginLease, LifecycleFreshn
 
                 boot_observations = _BootObservations.open(
                     stack, checkpoint, boot_request, self.config, self.host, self.local_state,
+                    **({"approved_foreign": approved_foreign} if approved_foreign is not None else {}),
                 )
                 self.metadata = boot_observations
                 principal_state = HiveStateStore(self.state_root, read_only=True, create=False)
