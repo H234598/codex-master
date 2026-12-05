@@ -20,6 +20,7 @@ from the_hive.fleet_home_v2_cutover import (
 
 
 __all__ = [
+    "CodexCommonUpdate",
     "GeminiCommonUpdate",
     "InplaceError",
     "OllamaCommonUpdate",
@@ -33,6 +34,7 @@ MAX_JOURNAL_BYTES = 128 * 1024
 _TX_RE = re.compile(r"[0-9a-f]{32}\Z")
 _HOME_ID_RE = re.compile(r"(?:q(?:[1-9]|[1-9][0-9]|100)|v1)\Z")
 _OLLAMA_HOME_ID_RE = re.compile(r"o-[a-e][12]\Z")
+_CODEX_COMMON_HOME_ID_RE = re.compile(r"(?:q[123]|v1|o-[a-e][12])\Z")
 _GEMINI_HOME_ID_RE = re.compile(r"[g-pr-t]1\Z")
 _DIGEST_RE = re.compile(r"[0-9a-f]{64}\Z")
 _TEMP_RE = re.compile(r"\.codex-inplace-[0-9a-f]{32}\Z")
@@ -112,6 +114,11 @@ class GeminiCommonUpdate:
     expected_source_digests: tuple[tuple[str, str], ...]
     expected_home: os.stat_result = field(repr=False)
     expected_provider_directory: os.stat_result = field(repr=False)
+
+
+@dataclass(frozen=True, slots=True)
+class CodexCommonUpdate(QHomeUpdate):
+    class_name: str = ""
 
 
 _HomeUpdate = QHomeUpdate | OllamaCommonUpdate | GeminiCommonUpdate
@@ -495,6 +502,8 @@ def _ordered(
     first = updates[0]
     if isinstance(first, GeminiCommonUpdate):
         specs = _gemini_specs(first.class_name)
+    elif isinstance(first, CodexCommonUpdate):
+        specs = _codex_common_specs(tuple(update.home_id for update in updates), first.class_name, "invalid_request")
     else:
         specs = _OLLAMA_SPECS if isinstance(first, OllamaCommonUpdate) else _SPECS
     return [(update, spec) for spec in specs for update in updates]
@@ -504,6 +513,18 @@ def _gemini_specs(class_name: str) -> tuple[tuple[str, str, int, int], ...]:
     if not isinstance(class_name, str) or class_name not in _GEMINI_CLASS_SPECS:
         _fail("invalid_request")
     return _GEMINI_COMMON_SPEC, _GEMINI_CLASS_SPECS[class_name], _SPECS[-1]
+
+
+def _codex_common_specs(ids: tuple[str, ...], class_name: object, error: str):
+    if ids == ("v1",) or all(home_id in {"q1", "q2", "q3"} for home_id in ids):
+        expected, specs = "AGENTS.class-teamleiterin.md", _SPECS
+    elif all(_OLLAMA_HOME_ID_RE.fullmatch(home_id) and home_id[:-1] == ids[0][:-1] for home_id in ids):
+        expected, specs = "AGENTS.class-worker.md", (_SPECS[0], *_OLLAMA_SPECS)
+    else:
+        _fail(error)
+    if class_name != expected:
+        _fail(error)
+    return specs
 
 
 def _migration_name(home_id: str) -> str | None:
@@ -549,6 +570,12 @@ def _validate_apply(
         update_type = GeminiCommonUpdate
         home_id_re = _GEMINI_HOME_ID_RE
         specs = _gemini_specs(first.class_name)
+    elif isinstance(first, CodexCommonUpdate):
+        if not all(type(update) is CodexCommonUpdate and isinstance(update.home_id, str) and update.class_name == first.class_name for update in result):
+            _fail("invalid_request")
+        update_type = CodexCommonUpdate
+        home_id_re = _CODEX_COMMON_HOME_ID_RE
+        specs = _codex_common_specs(tuple(update.home_id for update in result), first.class_name, "invalid_request")
     elif isinstance(first, OllamaCommonUpdate):
         update_type = OllamaCommonUpdate
         home_id_re = _OLLAMA_HOME_ID_RE
@@ -562,7 +589,7 @@ def _validate_apply(
     paths: set[Path] = set()
     for update in result:
         if (
-            not isinstance(update, update_type)
+            type(update) is not update_type
             or not home_id_re.fullmatch(update.home_id)
             or update.home_id in ids
             or not isinstance(update.home, Path)
@@ -597,7 +624,7 @@ def _validate_apply(
         paths.add(resolved)
     _directory(transaction_root, "unsafe_transaction_root")
     root = transaction_root.resolve(strict=True)
-    if ("v1" in ids and ids != {"v1"}) or ("v1" in ids) != allow_v1:
+    if ("v1" in ids and ids != {"v1"}) or ("v1" in ids and update_type is QHomeUpdate) != allow_v1:
         _fail("invalid_request")
     if any(root == path or path in root.parents for path in paths):
         _fail("unsafe_transaction_root")
@@ -641,7 +668,7 @@ def _prepare(
         finally:
             os.close(home_fd)
     active = transaction_root / transaction_id
-    migration = _migration_name(updates[0].home_id)
+    migration = "codex-common" if isinstance(updates[0], CodexCommonUpdate) else _migration_name(updates[0].home_id)
     transaction = (
         transaction_root.parent / f".{migration}-prepare-{transaction_id}"
         if migration
@@ -688,7 +715,7 @@ def _prepare(
                 }
             )
         journal: dict[str, object] = {
-            "version": 2 if isinstance(updates[0], GeminiCommonUpdate) else 1,
+            "version": 3 if isinstance(updates[0], CodexCommonUpdate) else 2 if isinstance(updates[0], GeminiCommonUpdate) else 1,
             "transaction_id": transaction_id,
             "old_generation": old_generation,
             "new_generation": new_generation,
@@ -731,7 +758,7 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         not isinstance(raw, dict)
         or set(raw) != root_fields
         or type(raw["version"]) is not int
-        or raw["version"] not in {1, 2}
+        or raw["version"] not in {1, 2, 3}
         or raw["transaction_id"] != transaction_id
     ):
         _fail("invalid_journal")
@@ -750,6 +777,7 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
     if not isinstance(homes_raw, list) or not 1 <= len(homes_raw) <= MAX_Q_HOMES:
         _fail("invalid_journal")
     gemini_common = raw["version"] == 2
+    codex_common = raw["version"] == 3
     if gemini_common and len(homes_raw) != 1:
         _fail("invalid_journal")
     ids: list[str] = []
@@ -762,6 +790,8 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
             or not (
                 _GEMINI_HOME_ID_RE.fullmatch(home_id)
                 if gemini_common
+                else _CODEX_COMMON_HOME_ID_RE.fullmatch(home_id)
+                if codex_common
                 else (_HOME_ID_RE.fullmatch(home_id) or _OLLAMA_HOME_ID_RE.fullmatch(home_id))
             )
             or home_id in ids
@@ -789,6 +819,11 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         if not isinstance(class_name, str) or class_name not in _GEMINI_CLASS_SPECS:
             _fail("invalid_journal")
         specs = _gemini_specs(class_name)
+    elif codex_common:
+        class_index = 3 * len(ids)
+        if not isinstance(entries, list) or len(entries) != 5 * len(ids) or not isinstance(entries[class_index], dict):
+            _fail("invalid_journal")
+        specs = _codex_common_specs(tuple(ids), entries[class_index].get("name"), "invalid_journal")
     else:
         specs = _OLLAMA_SPECS if ollama_common else _SPECS
     fields = {
@@ -823,7 +858,7 @@ def _parse_journal(transaction: Path, transaction_id: str) -> dict[str, object]:
         ):
             _fail("invalid_journal")
         old = _parse_state(entry["old"])
-        if gemini_common and old is None:
+        if (gemini_common or codex_common) and old is None:
             _fail("invalid_journal")
         if entry["backup"] != (None if old is None else f"old-{index:02d}"):
             _fail("invalid_journal")
@@ -1044,8 +1079,7 @@ def _materialize(
             _fail("managed_drift")
         desired = _load_aux(transaction, entry["stage"], spec[3], entry["digest"])
         if (
-            name == "config.toml"
-            and _OLLAMA_HOME_ID_RE.fullmatch(home_id)
+            (journal["version"] == 3 or (name == "config.toml" and _OLLAMA_HOME_ID_RE.fullmatch(home_id)))
             and current is not None
             and current.mode == entry["mode"]
             and current.digest == entry["digest"]
@@ -1063,6 +1097,16 @@ def _materialize(
     _store_journal(transaction, journal)
 
 
+def _bound_unchanged_leaf(journal: Mapping[str, object], entry: Mapping[str, object]) -> bool:
+    old = entry["old"]
+    return (
+        journal["version"] == 3
+        and isinstance(old, _FileState)
+        and old.mode == entry["mode"]
+        and old.digest == entry["digest"]
+    )
+
+
 def _rollback(
     homes: Mapping[str, Path],
     identities: Mapping[str, _Identity],
@@ -1077,6 +1121,8 @@ def _rollback(
         name, home_id = entry["name"], entry["home_id"]
         spec, old = _SPEC_BY_NAME[name], entry["old"]
         current = _current(homes, identities, entry)
+        if _bound_unchanged_leaf(journal, entry) and not _same(current, old):
+            _fail("rollback_diverged")
         if _same(current, old) or _same(current, entry["restored"]):
             continue
         if _same_payload(current, old):
@@ -1109,7 +1155,9 @@ def _rollback(
         entry["restored"] = restored
         _store_journal(transaction, journal)
     for entry in journal["entries"]:  # type: ignore[union-attr]
-        if not _same_payload(_current(homes, identities, entry), entry["old"]):
+        current = _current(homes, identities, entry)
+        matches = _same if _bound_unchanged_leaf(journal, entry) else _same_payload
+        if not matches(current, entry["old"]):
             _fail("rollback_diverged")
 
 
@@ -1125,6 +1173,8 @@ def _roll_forward(
         name, home_id = entry["name"], entry["home_id"]
         spec = _SPEC_BY_NAME[name]
         current = _current(homes, identities, entry)
+        if _bound_unchanged_leaf(journal, entry) and not _same(current, entry["old"]):
+            _fail("roll_forward_diverged")
         if (
             current is not None
             and current.mode == entry["mode"]
@@ -1147,6 +1197,7 @@ def _roll_forward(
             current is None
             or current.mode != entry["mode"]
             or current.digest != entry["digest"]
+            or (_bound_unchanged_leaf(journal, entry) and not _same(current, entry["old"]))
         ):
             _fail("roll_forward_diverged")
 
@@ -1187,16 +1238,16 @@ def apply_series_update(
             _materialize(homes, identities, transaction, journal, _fault)
             if _fault is not None:
                 _fault("before_cas")
-            if journal["version"] == 2:
+            if journal["version"] in {2, 3}:
                 for entry in journal["entries"]:  # type: ignore[union-attr]
                     if not _same(_current(homes, identities, entry), entry["installed"]):
                         _fail("managed_drift")
         except Exception as error:
-            materializing_gemini = journal["version"] == 2 and journal["phase"] != "prepared"
-            if materializing_gemini or any(entry["applied"] for entry in journal["entries"]):  # type: ignore[union-attr]
+            materializing_bound = journal["version"] in {2, 3} and journal["phase"] != "prepared"
+            if materializing_bound or any(entry["applied"] for entry in journal["entries"]):  # type: ignore[union-attr]
                 try:
                     # A directory binding can fail after atomic replace, before recording install.
-                    _rollback(homes, identities, transaction, journal, strict=not materializing_gemini)
+                    _rollback(homes, identities, transaction, journal, strict=not materializing_bound)
                     _cleanup(transaction, journal)
                 except InplaceError:
                     raise InplaceError("rollback_diverged") from None
@@ -1248,6 +1299,7 @@ def recover_series_update(
     _authoritative_model: str | None = None,
     _verify_ollama_common: Callable[[bool], None] | None = None,
     _verify_gemini_common: Callable[[bool], None] | None = None,
+    _verify_codex_common: Callable[[bool], None] | None = None,
 ) -> int:
     """Recover a retained in-place update from the authoritative generation."""
 
@@ -1267,10 +1319,12 @@ def recover_series_update(
         journal = _parse_journal(transaction, transaction_id)
         if (journal["version"] == 2) != callable(_verify_gemini_common):
             _fail("invalid_request")
-        if ("v1" in _identities(journal)) != _allow_v1:
+        if (journal["version"] == 3) != callable(_verify_codex_common):
+            _fail("invalid_request")
+        if (journal["version"] == 1 and "v1" in _identities(journal)) != _allow_v1:
             _fail("invalid_request")
         if (
-            any(_OLLAMA_HOME_ID_RE.fullmatch(home_id) for home_id in _identities(journal))
+            (journal["version"] == 1 and any(_OLLAMA_HOME_ID_RE.fullmatch(home_id) for home_id in _identities(journal)))
             != callable(_verify_ollama_common)
         ):
             _fail("invalid_request")
@@ -1312,7 +1366,7 @@ def recover_series_update(
             _rollback(paths, identities, transaction, journal, strict=False)
         else:
             _roll_forward(paths, identities, transaction, journal)
-        verifier = _verify_gemini_common if journal["version"] == 2 else _verify_ollama_common
+        verifier = _verify_codex_common if journal["version"] == 3 else _verify_gemini_common if journal["version"] == 2 else _verify_ollama_common
         if verifier is not None:
             verifier(direction == journal["new_generation"])
         _cleanup(transaction, journal)

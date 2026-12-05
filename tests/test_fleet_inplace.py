@@ -283,6 +283,54 @@ def test_gemini_common_does_not_commit_against_a_replaced_provider_directory(
     assert all((home / name).read_bytes() == b"old content" for name in names)
     assert not list(root.iterdir())
 
+
+@pytest.mark.parametrize("home_id,profile", [("q1", "teamleiterin"), ("v1", "teamleiterin"), ("o-a1", "worker")])
+@pytest.mark.parametrize("generation", [OLD_GENERATION, NEW_GENERATION])
+def test_codex_common_uses_bound_source_and_preserves_unchanged_files(tmp_path, home_id, profile, generation):
+    root = private_dir(tmp_path / "transactions")
+    home = make_home(tmp_path, home_id).home
+    class_name = f"AGENTS.class-{profile}.md"
+    write_file(home / class_name, b"old profile")
+    write_file(home / "model.json", b"existing runner catalog")
+    names = ("codex", "config.toml", "AGENTS.md", class_name, ".codex-fleet-agent.json")
+    old = {name: (home / name).read_bytes() for name in names}
+    preserved = {name: (home / name).stat().st_ino for name in ("config.toml", "model.json", "sessions/live.jsonl")}
+    update = inplace.CodexCommonUpdate(
+        home_id=home_id, home=home, wrapper=b"new guarded wrapper", config=old["config.toml"],
+        instructions=b"new common", class_instructions=b"new profile", class_name=class_name,
+        marker=b"new private marker", expected_home=home.stat(),
+        expected_source_digests=tuple((name, hashlib.sha256(data).hexdigest()) for name, data in old.items()),
+    )
+
+    def interrupt(phase):
+        if phase == "before_cas":
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update((update,), transaction_root=root, transaction_id=TX_ID,
+                            old_generation=OLD_GENERATION, new_generation=NEW_GENERATION,
+                            registry_cas=lambda *_: True, _fault=interrupt)
+    args = dict(transaction_root=root, transaction_id=TX_ID, authoritative_generation=generation)
+    with pytest.raises(InplaceError, match="invalid_request"):
+        recover_series_update({home_id: home}, **args)
+    config = home / "config.toml"
+    retained = home / "original-config.toml"
+    config.rename(retained)
+    write_file(config, old["config.toml"])
+    error = "rollback_diverged" if generation == OLD_GENERATION else "roll_forward_diverged"
+    with pytest.raises(InplaceError, match=error):
+        recover_series_update({home_id: home}, _verify_codex_common=lambda _: None, **args)
+    assert (root / TX_ID / "journal.json").is_file()
+    config.unlink()
+    retained.rename(config)
+    validated = []
+    recover_series_update({home_id: home}, _verify_codex_common=validated.append, **args)
+    assert validated == [generation == NEW_GENERATION]
+    new = dict(zip(names, (update.wrapper, update.config, update.instructions, update.class_instructions, update.marker)))
+    assert {name: (home / name).read_bytes() for name in names} == (new if generation == NEW_GENERATION else old)
+    assert {name: (home / name).stat().st_ino for name in preserved} == preserved
+    assert not list(root.iterdir())
+
 def test_v1_migration_pins_source_and_preserves_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -449,6 +497,7 @@ def crashed_series(tmp_path: Path, point: str, *, absent: str | None = None):
 
 def test_public_api_exposes_only_the_supported_update_types() -> None:
     assert inplace.__all__ == [
+        "CodexCommonUpdate",
         "GeminiCommonUpdate",
         "InplaceError",
         "OllamaCommonUpdate",
