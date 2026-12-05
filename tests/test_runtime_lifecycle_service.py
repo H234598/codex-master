@@ -4538,20 +4538,20 @@ def test_d300_consumer_producer_contract_accepts_only_named_06542_identity() -> 
 
     valid = (
         b'_PRODUCER_VERSION = "0.6.542"\n'
-        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"\n'
-        b'_PRODUCER_RELEASE_ID = "0.6.542-3ebbb14623bb3b6c"\n'
+        b'_PRODUCER_SOURCE_MANIFEST_SHA256 = "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b"\n'
+        b'_PRODUCER_RELEASE_ID = "0.6.542-a3e7e9bad9e2a02b"\n'
         b'if python_directory[2] != "python3.15":\n    raise ValueError()\n'
     )
     retired = valid.replace(b'"0.6.542"', b'"0.6.541"')
     other_version = valid.replace(b'"0.6.542"', b'"0.6.543"')
     other_manifest = valid.replace(
-        b"3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
+        b"a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
         b"0" * 64,
     )
     retired_release = valid.replace(
+        b"a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
         b"3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
-        b"d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6",
-    ).replace(b"0.6.542-3ebbb14623bb3b6c", b"0.6.542-d08706fbbc4e7b99")
+    ).replace(b"0.6.542-a3e7e9bad9e2a02b", b"0.6.542-3ebbb14623bb3b6c")
     previous_python = valid.replace(b"python3.15", b"python3.14")
     heuristic_only = b"# " + valid
 
@@ -4568,9 +4568,9 @@ def test_publisher_transition_attests_only_the_exact_old_consumer_as_predecessor
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     identity = {
-        "generation": "b8759ad6f73f4773ef4d043cd15d557f15efa5cc",
+        "generation": "c99842372cac2686187520691cbdbd29c0bd3f85",
         "manifest_digest": "sha256:" + "a" * 64,
-        "consumer_sha256": "0031af9e7367bda429d0970cbeebf5d41daa600a66a00885d58535b762adaa71",
+        "consumer_sha256": "2ff796585d6f4529143caced50fe03338222b2a3ed2c0d59d755cfae2ee11e1f",
         "consumer_pin": False,
     }
     monkeypatch.setattr(runtime_lifecycle, "_runtime_identity", lambda _root: identity)

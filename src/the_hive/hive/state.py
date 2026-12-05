@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Mapping
 import contextlib
 from contextvars import ContextVar
+import ctypes
 import base64
 from dataclasses import asdict, dataclass
 from enum import Enum
@@ -37,6 +38,7 @@ _EXISTING_STATE_READS = ContextVar("existing-state-reads", default=())
 _VAULT_JOURNAL = "vault-protection.jsonl"
 _VAULT_LOCK = ".vault-protection.lock"
 _VAULT_ATTRIBUTE = "user.codex_hive.vault_protection.v1"
+_VAULT_REBIND_ATTRIBUTE = "user.codex_hive.vault_rebind_volume.v1"
 
 
 class HiveStateError(ValueError):
@@ -441,7 +443,7 @@ class HiveStateStore:
             raise HiveStateError("lifecycle_witness_lock_changed")
 
     @contextlib.contextmanager
-    def _lifecycle_witness_lock(self) -> Any:
+    def _lifecycle_witness_lock(self, *, create: bool = True) -> Any:
         """Hold the separate witness lock before taking any local State lock."""
         self._ensure_writable()
         held = getattr(_WITNESS_LOCK_HELD, "values", None)
@@ -469,7 +471,7 @@ class HiveStateStore:
             self._verify_bound_root_path()
             lock = os.open(
                 ".lifecycle-witness.lock",
-                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC,
                 self._file_mode,
                 dir_fd=root,
             )
@@ -509,7 +511,7 @@ class HiveStateStore:
         """Persist private evidence, never a Lifecycle payload or admission."""
         if (
             type(kind) is not str
-            or kind not in {"staging", "receipt", "transaction"}
+            or kind not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
             or not isinstance(transaction_id, str)
             or len(transaction_id) != 64
             or any(char not in "0123456789abcdef" for char in transaction_id)
@@ -526,6 +528,9 @@ class HiveStateStore:
             )
             if not self._same_file(named_lock, os.fstat(lock)):
                 raise HiveStateError("lifecycle_witness_lock_changed")
+            if kind in {"boot-plan", "vault-pending"}:
+                self._publish_boot_plan(root, lock, name, data)
+                return
             try:
                 descriptor = os.open(
                     name,
@@ -555,13 +560,55 @@ class HiveStateStore:
             else:
                 os.close(descriptor)
 
+    def _publish_boot_plan(self, root, lock, name, data):
+        """Publish only a complete file and never replace evidence at its final name."""
+        temporary = ".lifecycle-boot-stage-" + secrets.token_hex(16)
+        fd = os.open(
+            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            self._file_mode, dir_fd=root,
+        )
+        try:
+            self._validate_private_file(os.fstat(fd), MAX_HIVE_STATE_BYTES)
+            remaining = memoryview(data)
+            while remaining:
+                count = os.write(fd, remaining)
+                if count <= 0:
+                    raise HiveStateError("lifecycle_witness_write_incomplete")
+                remaining = remaining[count:]
+            os.fsync(fd)
+            self._verify_lifecycle_witness_lock(root, lock)
+            libc = ctypes.CDLL(None, use_errno=True)
+            rename = getattr(libc, "renameat2", None)
+            if rename is None:
+                raise HiveStateError("lifecycle_boot_plan_atomic_publish_unavailable")
+            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rename.restype = ctypes.c_int
+            staged = os.fstat(fd)
+            named = os.stat(temporary, dir_fd=root, follow_symlinks=False)
+            if not self._same_file(staged, named):
+                raise HiveStateError("lifecycle_boot_plan_stage_changed")
+            if rename(root, os.fsencode(temporary), root, os.fsencode(name), 1):  # RENAME_NOREPLACE
+                reason = ctypes.get_errno()
+                if reason == errno.EEXIST:
+                    raise HiveStateError("lifecycle_witness_evidence_exists")
+                raise OSError(reason, os.strerror(reason))
+            os.fsync(root)
+        finally:
+            try:
+                with contextlib.suppress(FileNotFoundError):
+                    named = os.stat(temporary, dir_fd=root, follow_symlinks=False)
+                    if self._same_file(os.fstat(fd), named):
+                        os.unlink(temporary, dir_fd=root)
+            finally:
+                os.close(fd)
+
     def _lifecycle_witness_read_evidence(
-        self, *, kind: str, transaction_id: str, expected_digest: str
+        self, *, kind: str, transaction_id: str, expected_digest: str, sync: bool = False
     ) -> bytes:
         """Read bound evidence; this does not establish authority or admission."""
         if (
             type(kind) is not str
-            or kind not in {"staging", "receipt", "transaction"}
+            or kind not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
             or not _lifecycle_freshness_digest(transaction_id)
             or not _lifecycle_freshness_digest(expected_digest)
         ):
@@ -596,6 +643,9 @@ class HiveStateStore:
                     chunks.append(chunk)
                     remaining -= len(chunk)
                 data = b"".join(chunks)
+                if sync:
+                    os.fsync(descriptor)
+                    os.fsync(root)
                 after = os.fstat(descriptor)
                 named = os.stat(name, dir_fd=root, follow_symlinks=False)
                 if (
@@ -888,6 +938,11 @@ class HiveStateStore:
     def recover_vault_protection_pending(expected_pending_digest):
         """Explicit owner recovery, not a reader/exception-handler operation."""
         return _recover_vault_checkpoint(expected_pending_digest)
+
+    @staticmethod
+    def withdraw_boot_stale_vault_protection_pending(expected_pending_digest, *, expected_filesystem_uuid):
+        """Archive an exact unpublished candidate and reopen its accepted base."""
+        return _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, expected_filesystem_uuid)
 
     @staticmethod
     def rebind_committed_vault_checkpoint(
@@ -1397,10 +1452,10 @@ class HiveStateStore:
             self._remove_private_bytes_locked(relative)
 
     @contextlib.contextmanager
-    def locked(self) -> Any:
+    def locked(self, *, create: bool = True) -> Any:
         """Hold the cross-process state lock for a read/modify/write CAS."""
 
-        with self._lock():
+        with self._lock(create=create):
             yield self
 
     def append_bounded_jsonl(
@@ -1951,7 +2006,7 @@ class HiveStateStore:
                     temporary.unlink()
 
     @contextlib.contextmanager
-    def _lock(self) -> Any:
+    def _lock(self, *, create: bool = True) -> Any:
         key = str(self._lock_path)
         with _PROCESS_LOCKS_GUARD:
             process_lock = _PROCESS_LOCKS.setdefault(key, RLock())
@@ -1982,7 +2037,7 @@ class HiveStateStore:
         try:
             root_descriptor = self._open_private_root()
             self._verify_bound_root_descriptor(root_descriptor)
-            lock_descriptor = self._open_lock_descriptor(root_descriptor)
+            lock_descriptor = self._open_lock_descriptor(root_descriptor, create=create)
             try:
                 fcntl.flock(
                     lock_descriptor, fcntl.LOCK_SH if self._read_only else fcntl.LOCK_EX
@@ -2802,6 +2857,10 @@ class _VaultLease:
 
     def immediate_predecessor(self):
         """Return the accepted record immediately preceding this held record."""
+        return self.immediate_predecessor_binding()[0]
+
+    def immediate_predecessor_binding(self):
+        """Return predecessor bytes and digest from the same validated chain."""
         self.require_accepted()
         records = self._shared.expected[2]
         if len(records) < 2 or records[-2]["record"]["kind"] == "bootstrap_seed":
@@ -2809,7 +2868,7 @@ class _VaultLease:
         previous, current = records[-2:]
         if current["record"]["previous_record_digest"] != previous["record_digest"]:
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
-        return json.loads(_vault_encode(previous["record"]))
+        return json.loads(_vault_encode(previous["record"])), previous["record_digest"]
 
     def require_accepted(self):
         self.revalidate()
@@ -2945,21 +3004,21 @@ class VaultProtectionCommit:
     record_digest: str
 
 
-def _vault_current(records):
+def _vault_current(records, check_current=None):
     from the_hive.hive.config import _protection_config, _validate_protection_current
 
     tail = records[-1]["record"]
     if tail["kind"] != "bootstrap_seed":
-        _validate_protection_current(
-            _protection_config(
-                base64.b64decode(tail["config_bytes_base64"], validate=True)
-            )
-        )
+        raw = base64.b64decode(tail["config_bytes_base64"], validate=True)
+        if check_current is None:
+            _validate_protection_current(_protection_config(raw))
+        else:
+            check_current(raw)
 
 
-def _finish_vault_commit(files, pending, data):
+def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None, check_current=None):
     records = _vault_records(data)
-    _vault_current(records)
+    _vault_current(records, check_current)
     files.revalidate_paths()
     if files.anchor()[1] != pending or files.journal(pending) != data:
         raise VaultProtectionError("vault_protection_generation_changed")
@@ -2972,11 +3031,13 @@ def _finish_vault_commit(files, pending, data):
     committed = dict(
         pending, phase="committed", journal_node=_vault_node(os.fstat(files.journal_fd))
     )
+    if revalidate_predecessor is not None:
+        revalidate_predecessor()
     _vault_set_anchor(files, committed, "vault_protection_commit_sync_failed")
     actual = files.validate()
     if actual[0] != _vault_encode(committed) or actual[1] != data:
         raise VaultProtectionError("vault_protection_generation_changed")
-    _vault_current(records)
+    _vault_current(records, check_current)
     files.revalidate_paths()
     return VaultProtectionCommit(
         committed["lineage_id"],
@@ -2985,12 +3046,12 @@ def _finish_vault_commit(files, pending, data):
     )
 
 
-def _append_vault_frame(files, before, frame):
+def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None, check_current=None):
     prefix = b"" if before is None else before[1]
     line = _vault_encode(frame) + b"\n"
     data = prefix + line
     records = _vault_records(data)
-    _vault_current(records)
+    _vault_current(records, check_current)
     if before is not None and files.validate() != before:
         raise VaultProtectionError("vault_protection_generation_changed")
     pending = dict(
@@ -3006,6 +3067,8 @@ def _append_vault_frame(files, before, frame):
         base=None if before is None else _vault_head(prefix, before[2]),
         target=_vault_head(data, records),
     )
+    if revalidate_predecessor is not None:
+        revalidate_predecessor()
     _vault_set_anchor(
         files, pending, "vault_protection_pending_sync_failed", create=before is None
     )
@@ -3031,7 +3094,9 @@ def _append_vault_frame(files, before, frame):
         raise VaultProtectionError(
             "vault_protection_append_failed", stage="append", error_number=error.errno
         ) from error
-    return _finish_vault_commit(files, pending, data)
+    return _finish_vault_commit(
+        files, pending, data, revalidate_predecessor=revalidate_predecessor, check_current=check_current,
+    )
 
 
 def _bootstrap_vault_checkpoint():
@@ -3061,6 +3126,7 @@ def _append_vault_checkpoint(
     expected_revision, expected_record_digest, prepared_successor
 ):
     from the_hive.hive.config import PreparedVaultProtectionSuccessor
+    from the_hive.hive.lifecycle_boot import hold_vault_boot_admission
 
     if (
         type(prepared_successor) is not PreparedVaultProtectionSuccessor
@@ -3088,7 +3154,10 @@ def _append_vault_checkpoint(
             expected_record_digest,
             previous["record"]["lineage_id"],
         )
-        return _append_vault_frame(files, before, frame)
+        with hold_vault_boot_admission(before[2], frame) as (revalidate, check_current):
+            return _append_vault_frame(
+                files, before, frame, revalidate_predecessor=revalidate, check_current=check_current,
+            )
 
 
 def _validate_committed_vault_journal(anchor, data):
@@ -3134,6 +3203,47 @@ def _same_rebind_volume(previous, current) -> bool:
     )
 
 
+def _read_vault_rebind_volume(files, anchor_digest):
+    from the_hive.hive.repositories import MountIdentity, RepositoryError
+
+    try:
+        evidence = _vault_decode(os.getxattr(files.root_fd, _VAULT_REBIND_ATTRIBUTE))
+    except OSError as error:
+        if error.errno == errno.ENODATA:
+            return None
+        raise
+    if type(evidence) is not dict or not 1 <= len(evidence) <= 2:
+        raise VaultProtectionError("vault_protection_rebind_evidence_invalid")
+    volume = evidence.get(anchor_digest)
+    if anchor_digest not in evidence:
+        return None
+    _vault_fields(volume, ("mount", "filesystem_uuid"))
+    try:
+        mount = MountIdentity.from_payload(volume["mount"])
+        if (
+            mount.filesystem != "btrfs" or not files.root.is_relative_to(mount.mountpoint)
+            or str(UUID(volume["filesystem_uuid"])) != volume["filesystem_uuid"]
+        ):
+            raise ValueError("invalid vault rebind volume")
+    except (TypeError, ValueError, AttributeError, RepositoryError) as error:
+        raise VaultProtectionError("vault_protection_rebind_evidence_invalid") from error
+    return volume, mount
+
+
+def _persist_vault_rebind_volume(files, old_digest, old, target, mount, filesystem_uuid):
+    # Keep the older entry across interruption. The volume evidence is not a
+    # publication receipt when anchor bytes can recur under legacy writers.
+    evidence = {} if old is None else {old_digest: old[0]}
+    evidence[_vault_digest(_vault_encode(target))] = {
+        "filesystem_uuid": filesystem_uuid,
+        "mount": dict(asdict(mount), mountpoint=str(mount.mountpoint)),
+    }
+    raw = _vault_encode(evidence)
+    os.setxattr(files.root_fd, _VAULT_REBIND_ATTRIBUTE, raw)
+    _vault_sync(files.root_fd, "vault_protection_rebind_sync_failed", "volume_evidence")
+    return raw
+
+
 def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_uuid):
     from the_hive.hive.config import _protection_config
     from the_hive.hive.repositories import _mount_identity
@@ -3176,12 +3286,20 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
         head = records[-1]["record"]
         config = _protection_config(base64.b64decode(head["config_bytes_base64"], validate=True))
         current = _mount_identity(files.root_fd)
-        prior_mount_matches = any(
-            folder.identity.device == old_device
-            and files.root.is_relative_to(folder.mount.mountpoint)
-            and _same_rebind_volume(folder.mount, current)
-            for folder in config.vault_metadata.directories
-        )
+        last_volume = _read_vault_rebind_volume(files, anchor_digest)
+        if last_volume is None:
+            prior_mount_matches = any(
+                folder.identity.device == old_device
+                and files.root.is_relative_to(folder.mount.mountpoint)
+                and _same_rebind_volume(folder.mount, current)
+                for folder in config.vault_metadata.directories
+            )
+        else:
+            volume, last_mount = last_volume
+            prior_mount_matches = (
+                volume["filesystem_uuid"] == filesystem_uuid
+                and _same_rebind_volume(last_mount, current)
+            )
         if (
             head["kind"] != "accepted_config"
             or not prior_mount_matches
@@ -3190,17 +3308,19 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
             or _vault_filesystem_uuid(files.root) != filesystem_uuid
         ):
             raise VaultProtectionError("vault_protection_rebind_volume_mismatch")
-
         for fd, stage in (
             (files.journal_fd, "journal"),
             (files.root_fd, "owner_directory"),
             (files.parent_fd, "owner_parent"),
         ):
             _vault_sync(fd, "vault_protection_rebind_sync_failed", stage)
+        evidence_raw = _persist_vault_rebind_volume(files, anchor_digest, last_volume, rebound, current, filesystem_uuid)
         files.revalidate_paths()
         if (
             files._read_anchor() != (raw, anchor)
             or files.journal(rebound) != data
+            or os.getxattr(files.root_fd, _VAULT_REBIND_ATTRIBUTE) != evidence_raw
+            or _mount_identity(files.root_fd) != current
             or _vault_filesystem_uuid(files.root) != filesystem_uuid
         ):
             raise VaultProtectionError("vault_protection_generation_changed")
@@ -3211,6 +3331,8 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
 
 
 def _recover_vault_checkpoint(expected_pending_digest):
+    from the_hive.hive.lifecycle_boot import hold_vault_boot_admission
+
     _vault_hash(expected_pending_digest)
     with _exclusive_vault() as files:
         raw, pending = files.anchor()
@@ -3240,7 +3362,120 @@ def _recover_vault_checkpoint(expected_pending_digest):
             or records[-1]["record"]["lineage_id"] != pending["lineage_id"]
         ):
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
-        return _finish_vault_commit(files, pending, data)
+        with hold_vault_boot_admission(records[:-1], records[-1]) as (revalidate, check_current):
+            return _finish_vault_commit(
+                files, pending, data, revalidate_predecessor=revalidate, check_current=check_current,
+            )
+
+
+def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uuid):
+    from the_hive.hive.config import _protection_config
+    from the_hive.hive.repositories import _mount_identity
+
+    _vault_hash(expected_pending_digest)
+    try:
+        if type(filesystem_uuid) is not str or str(UUID(filesystem_uuid)) != filesystem_uuid:
+            raise ValueError("invalid filesystem UUID")
+    except (TypeError, ValueError) as error:
+        raise VaultProtectionError("vault_protection_rebind_filesystem_unavailable") from error
+
+    with _exclusive_vault() as files:
+        raw, pending = files._read_anchor()
+        base = pending["base"]
+        if pending["phase"] != "pending" or base is None or _vault_digest(raw) != expected_pending_digest:
+            raise VaultProtectionError("vault_protection_cas_conflict")
+        nodes = {
+            "root_node": _vault_node(os.fstat(files.root_fd)),
+            "lock_node": files.lock_node,
+            "journal_node": _vault_node(os.stat(_VAULT_JOURNAL, dir_fd=files.root_fd, follow_symlinks=False)),
+        }
+        old_device = pending["root_node"]["device"]
+        new_device = nodes["root_node"]["device"]
+        if any(
+            pending[name]["device"] != old_device
+            or node["device"] != new_device
+            or dict(pending[name], device=new_device) != node
+            for name, node in nodes.items()
+        ):
+            raise VaultProtectionError("vault_protection_rebind_identity_changed")
+        rebound = dict(pending, **nodes)
+        data = files.journal(rebound)
+        prefix = data[:base["byte_length"]]
+        if len(prefix) != base["byte_length"]:
+            raise VaultProtectionError("vault_protection_recovery_incomplete")
+        records = _vault_records(prefix)
+        if _vault_head(prefix, records) != base:
+            raise VaultProtectionError("vault_protection_checkpoint_invalid")
+        predecessor_size = len(_vault_encode(records[-1])) + 1
+        previous = _vault_head(prefix[:-predecessor_size], records[:-1]) if len(records) > 1 else None
+        base_anchor = dict(pending, phase="committed", base=previous, target=base)
+        base_digest = _vault_digest(_vault_encode(base_anchor))
+        last_volume = _read_vault_rebind_volume(files, base_digest)
+        if last_volume is not None and last_volume[0]["filesystem_uuid"] != filesystem_uuid:
+            raise VaultProtectionError("vault_protection_rebind_volume_mismatch")
+
+        witness = HiveStateStore(files.root, create=False)
+        evidence = {
+            "kind": "vault-pending", "transaction_id": expected_pending_digest.removeprefix("sha256:"),
+        }
+        evidence_digest = pending["target"]["chain_digest"].removeprefix("sha256:")
+        with witness._lifecycle_witness_lock(create=False) as (witness_root, witness_lock):
+            if data == prefix:
+                original = witness._lifecycle_witness_read_evidence(**evidence, expected_digest=evidence_digest)
+                if not original.startswith(prefix):
+                    raise VaultProtectionError("vault_protection_checkpoint_invalid")
+            else:
+                original = data
+            target_records = _vault_records(original)
+            if (
+                _vault_head(original, target_records) != pending["target"]
+                or target_records[:-1] != records
+                or target_records[-1]["record"]["lineage_id"] != pending["lineage_id"]
+            ):
+                raise VaultProtectionError("vault_protection_checkpoint_invalid")
+            target = _protection_config(base64.b64decode(target_records[-1]["record"]["config_bytes_base64"], validate=True))
+            mount = _mount_identity(files.root_fd)
+            if not any(
+                item.identity.device == old_device and files.root.is_relative_to(item.mount.mountpoint)
+                and _same_rebind_volume(item.mount, mount) for item in target.vault_metadata.directories
+            ):
+                raise VaultProtectionError("vault_protection_rebind_volume_mismatch")
+
+            def revalidate(expected):
+                files.revalidate_paths()
+                witness._verify_lifecycle_witness_lock(witness_root, witness_lock)
+                if (
+                    files._read_anchor() != (raw, pending) or files.journal(rebound) != expected
+                    or any(_mount_identity(fd) != mount for fd in (files.root_fd, witness_root, witness_lock))
+                    or files.lock_mount != mount or files.journal_mount != mount
+                    or _vault_filesystem_uuid(files.root) != filesystem_uuid
+                ):
+                    raise VaultProtectionError("vault_protection_generation_changed")
+
+            revalidate(data)
+            if data != prefix:
+                try:
+                    witness._lifecycle_witness_write_once(**evidence, data=original)
+                except HiveStateError as error:
+                    if str(error) != "lifecycle_witness_evidence_exists":
+                        raise
+            if witness._lifecycle_witness_read_evidence(**evidence, expected_digest=evidence_digest, sync=True) != original:
+                raise VaultProtectionError("vault_protection_checkpoint_invalid")
+            revalidate(data)
+            if data != prefix:
+                os.ftruncate(files.journal_fd, len(prefix))
+            for fd, stage in ((files.journal_fd, "journal"), (files.root_fd, "owner_directory"),
+                              (files.parent_fd, "owner_parent")):
+                _vault_sync(fd, "vault_protection_withdraw_sync_failed", stage)
+            committed = dict(base_anchor, **nodes)
+            volume_raw = _persist_vault_rebind_volume(files, base_digest, last_volume, committed, mount, filesystem_uuid)
+            revalidate(prefix)
+            if os.getxattr(files.root_fd, _VAULT_REBIND_ATTRIBUTE) != volume_raw:
+                raise VaultProtectionError("vault_protection_generation_changed")
+            _vault_set_anchor(files, committed, "vault_protection_withdraw_sync_failed")
+            if files.confirm() != (_vault_encode(committed), prefix, records):
+                raise VaultProtectionError("vault_protection_generation_changed")
+            return VaultProtectionCommit(committed["lineage_id"], base["revision"], base["record_digest"])
 
 
 __all__ = [

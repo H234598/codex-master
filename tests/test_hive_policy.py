@@ -99,19 +99,13 @@ def test_projects_same_common_bytes_into_distinct_complete_provider_artifacts() 
     projection = contract.project("worker")
 
     class_file = "AGENTS.class-worker.md"
-    archive_reference = Path(policy_api.__file__).resolve().with_name("markdown")
-    webarchive_trailer = (
-        "\n\n## Webarchive reference\n\n"
-        f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{archive_reference / 'Webarchive-Recherche-Fallbacks.md'}` "
-        "lesen. Die Diensteliste nur bei Bedarf laden.\n"
-    ).encode("utf-8")
     expected_codex = contract.common_bytes + (
         "\n\n## Active class profile\n\n"
         f"Read `./{class_file}` before acting. Only that class profile is active in this home.\n"
-    ).encode("utf-8") + webarchive_trailer
+    ).encode("utf-8")
     expected_gemini = contract.common_bytes + (
         f"\n\n## Active class profile\n\n@./{class_file}\n"
-    ).encode("utf-8") + webarchive_trailer
+    ).encode("utf-8")
 
     assert projection.class_file_name == class_file
     assert projection.codex.common_bytes == contract.common_bytes
@@ -127,6 +121,20 @@ def test_projects_same_common_bytes_into_distinct_complete_provider_artifacts() 
     assert (
         projection.gemini.artifact_digest == hashlib.sha256(expected_gemini).hexdigest()
     )
+
+
+def test_provider_projections_keep_their_digest_across_runtime_generations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    policy_api = load_policy_api()
+    contract = policy_api.load_common_policy()
+    projections = []
+    for generation in ("a" * 40, "b" * 40):
+        module = tmp_path / "generations" / generation / "src/the_hive/hive_policy.py"
+        monkeypatch.setattr(policy_api, "__file__", str(module))
+        projections.append(contract.project("worker"))
+
+    assert projections[0] == projections[1]
 
 
 @pytest.mark.parametrize("profile", ["", "../worker", "Worker", "worker.md", "a" * 65])

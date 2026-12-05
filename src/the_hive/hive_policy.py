@@ -62,24 +62,14 @@ class CommonPolicyContract:
         ):
             raise CommonPolicyError("common_policy_class_profile_invalid")
         class_file_name = f"AGENTS.class-{class_profile}.md"
-        webarchive_path = (
-            Path(__file__).resolve().parent
-            / "markdown"
-            / "Webarchive-Recherche-Fallbacks.md"
-        )
-        webarchive_reference = (
-            "\n\n## Webarchive reference\n\n"
-            f"Bei einem Webarchiv-Fallback die paketlokale Referenz unter `{webarchive_path}` "
-            "lesen. Die Diensteliste nur bei Bedarf laden.\n"
-        ).encode("utf-8")
         codex_bytes = self.common_bytes + (
             "\n\n## Active class profile\n\n"
             f"Read `./{class_file_name}` before acting. "
             "Only that class profile is active in this home.\n"
-        ).encode("utf-8") + webarchive_reference
+        ).encode("utf-8")
         gemini_bytes = self.common_bytes + (
             f"\n\n## Active class profile\n\n@./{class_file_name}\n"
-        ).encode("utf-8") + webarchive_reference
+        ).encode("utf-8")
         return CommonPolicyProjections(
             class_file_name=class_file_name,
             codex=_provider_projection(self, codex_bytes),

@@ -28,9 +28,9 @@ from the_hive.usage_snapshot import (
 
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
+    "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-3ebbb14623bb3b6c"
+_PRODUCER_RELEASE_ID = "0.6.542-a3e7e9bad9e2a02b"
 _SPARK_POOL = "gpt-5.3-codex-spark"
 _WINDOW_SECONDS = frozenset({18_000, 604_800, 2_592_000})
 _MAX_POINTER_BYTES = 4_096

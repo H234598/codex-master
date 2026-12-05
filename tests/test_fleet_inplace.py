@@ -164,6 +164,173 @@ def test_ollama_common_recovery_preserves_other_home_files(
     assert not list(root.iterdir())
 
 
+
+@pytest.mark.parametrize("generation", (OLD_GENERATION, NEW_GENERATION))
+def test_gemini_common_recovery_preserves_live_home(
+    tmp_path: Path, generation: int
+) -> None:
+    root = private_dir(tmp_path / "transactions")
+    home = private_dir(tmp_path / "g1")
+    names = (".gemini/GEMINI.md", ".gemini/AGENTS.class-worker.md", ".codex-fleet-agent.json")
+    before = {name: f"old {name}".encode() for name in names}
+    for name, content in before.items():
+        write_file(home / name, content)
+    history = home / ".gemini/history/project/chat.jsonl"
+    write_file(history, b"existing history")
+    stable_inodes = {path: path.stat().st_ino for path in (home, home / ".gemini", history)}
+    update = inplace.GeminiCommonUpdate(
+        home_id="g1",
+        home=home,
+        instructions=b"new common",
+        class_instructions=b"new worker class",
+        class_name=".gemini/AGENTS.class-worker.md",
+        marker=b"new marker",
+        expected_source_digests=tuple(
+            (name, hashlib.sha256(data).hexdigest()) for name, data in before.items()
+        ),
+        expected_home=home.stat(),
+        expected_provider_directory=(home / ".gemini").stat(),
+    )
+
+    def interrupt(phase: str) -> None:
+        if phase == "before_cas":
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update(
+            (update,),
+            transaction_root=root,
+            transaction_id=TX_ID,
+            old_generation=OLD_GENERATION,
+            new_generation=NEW_GENERATION,
+            registry_cas=lambda *_: True,
+            _fault=interrupt,
+        )
+
+    arguments = dict(
+        transaction_root=root, transaction_id=TX_ID, authoritative_generation=generation
+    )
+    with pytest.raises(InplaceError, match="invalid_request"):
+        recover_series_update({"g1": home}, **arguments)
+    journal = root / TX_ID / "journal.json"
+    original_journal = journal.read_bytes()
+    forged = json.loads(original_journal)
+    forged["entries"][0].update(old=None, backup=None)
+    journal.write_bytes(json.dumps(forged).encode())
+    with pytest.raises(InplaceError, match="invalid_journal"):
+        recover_series_update({"g1": home}, _verify_gemini_common=lambda _: None, **arguments)
+    journal.write_bytes(original_journal)
+    provider_directory = home / ".gemini"
+    retained = home / ".gemini-original"
+    provider_directory.rename(retained)
+    shutil.copytree(retained, provider_directory)
+    with pytest.raises(InplaceError, match="home_drift"):
+        recover_series_update({"g1": home}, _verify_gemini_common=lambda _: None, **arguments)
+    assert (root / TX_ID / "journal.json").is_file()
+    shutil.rmtree(provider_directory)
+    retained.rename(provider_directory)
+    verified = []
+    recover_series_update({"g1": home}, _verify_gemini_common=verified.append, **arguments)
+    assert verified == [generation == NEW_GENERATION]
+    expected = before if generation == OLD_GENERATION else dict(
+        zip(names, (update.instructions, update.class_instructions, update.marker))
+    )
+    assert {name: (home / name).read_bytes() for name in names} == expected
+    assert {path: path.stat().st_ino for path in stable_inodes} == stable_inodes
+    assert history.read_bytes() == b"existing history"
+    assert not list(root.iterdir())
+
+
+
+def test_gemini_common_does_not_commit_against_a_replaced_provider_directory(
+    tmp_path: Path,
+) -> None:
+    root = private_dir(tmp_path / "transactions")
+    home = private_dir(tmp_path / "g1")
+    provider = home / ".gemini"
+    retained = home / ".gemini-original"
+    names = (".gemini/GEMINI.md", ".gemini/AGENTS.class-worker.md", ".codex-fleet-agent.json")
+    for name in names:
+        write_file(home / name, b"old content")
+    update = inplace.GeminiCommonUpdate(
+        home_id="g1", home=home, instructions=b"new common",
+        class_instructions=b"new worker class", class_name=names[1], marker=b"new marker",
+        expected_source_digests=tuple((name, hashlib.sha256(b"old content").hexdigest()) for name in names),
+        expected_home=home.stat(), expected_provider_directory=provider.stat(),
+    )
+
+    def replace_before_cas(phase: str) -> None:
+        if phase == "before_cas":
+            provider.rename(retained)
+            shutil.copytree(retained, provider)
+
+    def must_not_commit(*_generations: int) -> bool:
+        pytest.fail("registry CAS was called for a replaced Gemini directory")
+
+    with pytest.raises(InplaceError, match="rollback_diverged"):
+        apply_series_update(
+            (update,), transaction_root=root, transaction_id=TX_ID,
+            old_generation=OLD_GENERATION, new_generation=NEW_GENERATION,
+            registry_cas=must_not_commit, _fault=replace_before_cas,
+        )
+    assert (root / TX_ID / "journal.json").is_file()
+    shutil.rmtree(provider)
+    retained.rename(provider)
+    recover_series_update(
+        {"g1": home}, transaction_root=root, transaction_id=TX_ID,
+        authoritative_generation=OLD_GENERATION, _verify_gemini_common=lambda _: None,
+    )
+    assert all((home / name).read_bytes() == b"old content" for name in names)
+    assert not list(root.iterdir())
+
+
+@pytest.mark.parametrize("home_id,profile", [("q1", "teamleiterin"), ("v1", "teamleiterin"), ("o-a1", "worker")])
+@pytest.mark.parametrize("generation", [OLD_GENERATION, NEW_GENERATION])
+def test_codex_common_uses_bound_source_and_preserves_unchanged_files(tmp_path, home_id, profile, generation):
+    root = private_dir(tmp_path / "transactions")
+    home = make_home(tmp_path, home_id).home
+    class_name = f"AGENTS.class-{profile}.md"
+    write_file(home / class_name, b"old profile")
+    write_file(home / "model.json", b"existing runner catalog")
+    names = ("codex", "config.toml", "AGENTS.md", class_name, ".codex-fleet-agent.json")
+    old = {name: (home / name).read_bytes() for name in names}
+    preserved = {name: (home / name).stat().st_ino for name in ("config.toml", "model.json", "sessions/live.jsonl")}
+    update = inplace.CodexCommonUpdate(
+        home_id=home_id, home=home, wrapper=b"new guarded wrapper", config=old["config.toml"],
+        instructions=b"new common", class_instructions=b"new profile", class_name=class_name,
+        marker=b"new private marker", expected_home=home.stat(),
+        expected_source_digests=tuple((name, hashlib.sha256(data).hexdigest()) for name, data in old.items()),
+    )
+
+    def interrupt(phase):
+        if phase == "before_cas":
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update((update,), transaction_root=root, transaction_id=TX_ID,
+                            old_generation=OLD_GENERATION, new_generation=NEW_GENERATION,
+                            registry_cas=lambda *_: True, _fault=interrupt)
+    args = dict(transaction_root=root, transaction_id=TX_ID, authoritative_generation=generation)
+    with pytest.raises(InplaceError, match="invalid_request"):
+        recover_series_update({home_id: home}, **args)
+    config = home / "config.toml"
+    retained = home / "original-config.toml"
+    config.rename(retained)
+    write_file(config, old["config.toml"])
+    error = "rollback_diverged" if generation == OLD_GENERATION else "roll_forward_diverged"
+    with pytest.raises(InplaceError, match=error):
+        recover_series_update({home_id: home}, _verify_codex_common=lambda _: None, **args)
+    assert (root / TX_ID / "journal.json").is_file()
+    config.unlink()
+    retained.rename(config)
+    validated = []
+    recover_series_update({home_id: home}, _verify_codex_common=validated.append, **args)
+    assert validated == [generation == NEW_GENERATION]
+    new = dict(zip(names, (update.wrapper, update.config, update.instructions, update.class_instructions, update.marker)))
+    assert {name: (home / name).read_bytes() for name in names} == (new if generation == NEW_GENERATION else old)
+    assert {name: (home / name).stat().st_ino for name in preserved} == preserved
+    assert not list(root.iterdir())
+
 def test_v1_migration_pins_source_and_preserves_runtime(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -330,6 +497,8 @@ def crashed_series(tmp_path: Path, point: str, *, absent: str | None = None):
 
 def test_public_api_exposes_only_the_supported_update_types() -> None:
     assert inplace.__all__ == [
+        "CodexCommonUpdate",
+        "GeminiCommonUpdate",
         "InplaceError",
         "OllamaCommonUpdate",
         "QHomeUpdate",
@@ -667,3 +836,104 @@ def test_semantically_foreign_journal_state_is_rejected_without_mutation(
     assert journal.is_file()
     for item in homes:
         assert_snapshot(item.home, before[item.home_id])
+
+
+@pytest.mark.parametrize(
+    "interrupt_at,generation",
+    [
+        ("q_cache_moved:2", OLD_GENERATION),
+        ("before_cas", OLD_GENERATION),
+        ("after_cas", NEW_GENERATION),
+    ],
+)
+def test_codex_q_archive_recovers_with_actual_fleet_journal(tmp_path, monkeypatch, interrupt_at, generation):
+    from the_hive.fleet_q_cache_retirement import bind_q_cache_retirement
+
+    root = private_dir(tmp_path / "transactions")
+    archive = private_dir(tmp_path / "archives")
+    homes = {}
+    updates = []
+    original = {}
+    names = ("codex", "config.toml", "AGENTS.md", "AGENTS.class-teamleiterin.md", ".codex-fleet-agent.json")
+    for id_ in ("q1", "q2", "q3"):
+        home = homes[id_] = make_home(tmp_path, id_).home
+        write_file(home / names[3], b"old class")
+        (home / "skills").chmod(0o700)
+        for rel in ("plugins", "skills/.portable"):
+            cache = home / rel
+            if not cache.is_dir():
+                private_dir(cache)
+            write_file(cache / "fixture", id_.encode())
+            original[id_, rel] = cache.stat().st_ino
+        updates.append(inplace.CodexCommonUpdate(
+            home_id=id_, home=home, wrapper=b"wrapper", config=b"config",
+            instructions=b"common", class_instructions=b"class",
+            class_name=names[3], marker=b"marker", expected_home=home.stat(),
+            expected_source_digests=tuple(
+                (name, hashlib.sha256((home / name).read_bytes()).hexdigest()) for name in names
+            ),
+        ))
+    before = {id_: tuple((home / name).read_bytes() for name in names) for id_, home in homes.items()}
+    plan = bind_q_cache_retirement(archive, homes, TX_ID)
+    cas = []
+
+    def interrupt(phase):
+        if phase == interrupt_at:
+            raise Crash
+
+    with pytest.raises(Crash):
+        apply_series_update(
+            tuple(updates), transaction_root=root, transaction_id=TX_ID,
+            old_generation=OLD_GENERATION, new_generation=NEW_GENERATION,
+            registry_cas=lambda *args: not cas.append(args), _fault=interrupt,
+            _q_archive_root=archive, _q_archive_plan=plan, _q_verify_references=lambda _: None,
+        )
+    committed = generation == NEW_GENERATION
+    assert bool(cas) is committed
+    assert inplace._pending_home_ids(root, TX_ID) == set(homes)
+    verified = []
+    args = dict(transaction_root=root, transaction_id=TX_ID,
+                authoritative_generation=generation, _verify_codex_common=verified.append)
+    with pytest.raises(InplaceError, match="invalid_request"):
+        recover_series_update(homes, **args)
+    after_crash = {id_: tuple((home / n).read_bytes() for n in names) for id_, home in homes.items()}
+    foreign = private_dir(tmp_path / "foreign-archive")
+    with pytest.raises(InplaceError, match="q_cache_retirement_binding_invalid"):
+        recover_series_update(
+            homes, **args, _q_archive_root=foreign, _q_verify_references=lambda _: None,
+        )
+    assert {id_: tuple((home / n).read_bytes() for n in names) for id_, home in homes.items()} == after_crash
+    assert (root / TX_ID / "journal.json").is_file()
+    if interrupt_at == "after_cas":
+        unlink = Path.unlink
+        retired = root.parent / f".codex-common-retired-{TX_ID}"
+
+        def crash_during_aux_unlink(path, *args, **kwargs):
+            if path.parent == retired:
+                unlink(path, *args, **kwargs)
+                raise Crash
+            return unlink(path, *args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "unlink", crash_during_aux_unlink)
+            with pytest.raises(Crash):
+                recover_series_update(
+                    homes, **args, _q_archive_root=archive, _q_verify_references=lambda _: None,
+                )
+        assert (retired / "journal.json").is_file()
+        assert not (root / TX_ID).exists()
+    else:
+        assert recover_series_update(
+            homes, **args, _q_archive_root=archive, _q_verify_references=lambda _: None,
+        ) == generation
+    assert verified == [committed]
+    for index, ((id_, relative), inode) in enumerate(original.items()):
+        source = homes[id_] / relative
+        target = archive / f"q-legacy-cache-{TX_ID}" / f"cache-{index}"
+        assert (target if committed else source).stat().st_ino == inode
+        assert not (source if committed else target).exists()
+    for id_, home in homes.items():
+        assert tuple((home / name).read_bytes() for name in names) == (
+            (b"wrapper", b"config", b"common", b"class", b"marker") if committed else before[id_]
+        )
+    assert not list(root.iterdir())

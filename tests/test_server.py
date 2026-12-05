@@ -479,6 +479,8 @@ def write_managed_class_home_for_test(
 def write_s2b1_policy_home_for_test(
     root: Path,
     runner: server_module.RunnerKind,
+    *,
+    skill_profile: str = "generic",
 ) -> tuple[Path, server_module.AgentDescriptor]:
     """Create one marker-owned home through the production artifact writer."""
 
@@ -503,13 +505,14 @@ def write_s2b1_policy_home_for_test(
             if runner is server_module.RunnerKind.GEMINI_CLI
             else server_module.Provider.OPENAI_CHATGPT
         ),
-        model="test-model",
+        model="test-model" if runner is server_module.RunnerKind.GEMINI_CLI else "gpt-6-sol",
         account_id="gemini-project-1"
         if runner is server_module.RunnerKind.GEMINI_CLI
         else None,
         home=home,
         session="session-a1",
         enabled=True,
+        skill_profile=skill_profile,
         runner_path=home
         / ("gemini" if runner is server_module.RunnerKind.GEMINI_CLI else "codex"),
     )
@@ -12093,6 +12096,137 @@ google_accounts:
                         (runtime.stat().st_ino, runtime.read_bytes()), runtime_before
                     )
 
+    def test_fleet_q_common_archive_recovers_through_the_existing_owner(self) -> None:
+        from the_hive.fleet_q_cache_retirement import bind_q_cache_retirement
+
+        real_apply = server_module.apply_q_series_update
+
+        class SyntheticCrash(BaseException):
+            pass
+
+        for point in ("q_cache_moved:2", "after_cas"):
+            with self.subTest(point=point), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                pool = root / ".codex-agents"
+                state = root / ".local/state/codex-master-mcp"
+                state.parent.mkdir(mode=0o700, parents=True)
+                state.parent.parent.chmod(0o700)
+                archive = root / "archives"
+                archive.mkdir(mode=0o700)
+                runner = root / "runner"
+                runner.write_text("#!/bin/sh\nexit 0\n")
+                runner.chmod(0o700)
+                with (
+                    patch.object(server_module, "STATE_ROOT", state),
+                    patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                    patch.object(server_module.pwd, "getpwuid", return_value=SimpleNamespace(pw_dir=str(root))),
+                    server_module.temporary_agent_inventory(None),
+                ):
+                    service = create_test_q_series(pool, runner)
+                    homes = {f"q{i}": pool / f"q{i}" for i in range(1, 4)}
+                    inodes = []
+                    legacy_wrappers = {}
+                    for home in homes.values():
+                        old = (home / "codex").stat()
+                        legacy_wrappers[home] = (old.st_dev, old.st_ino)
+                        skills = home / "skills"
+                        skills.mkdir(mode=0o700, exist_ok=True)
+                        (skills / ".system").mkdir(mode=0o755)
+                        for relative in ("plugins", "skills/.portable"):
+                            cache = home / relative
+                            cache.mkdir(mode=0o700)
+                            (cache / "fixture").write_bytes(relative.encode())
+                            inodes.append((cache, cache.stat().st_ino))
+                    plan = bind_q_cache_retirement(archive, homes, "0" * 32)
+                    plan.pop("transaction_id")
+                    digest = hashlib.sha256(
+                        json.dumps(plan, sort_keys=True, separators=(",", ":")).encode()
+                    ).hexdigest()
+                    access = SimpleNamespace(
+                        revalidate=lambda: None,
+                        collection=lambda name: SimpleNamespace(canonical_path=archive),
+                    )
+
+                    def direct_guard(home, _runner):
+                        return f"{runner} _guard-codex-daemon-free {home} {runner} || exit 76"
+
+                    def fault(phase):
+                        if phase == point:
+                            for home in homes.values():
+                                self.assertIn(direct_guard(home, runner).encode(),
+                                              (home / "codex").read_bytes().splitlines())
+                            stderr = io.StringIO()
+                            with (
+                                contextlib.redirect_stderr(stderr),
+                                patch.dict(os.environ, {"HOME": str(root / "alternative-home")}),
+                                patch.object(server_module, "STATE_ROOT", root / "alternative-state"),
+                                patch.object(server_module, "AGENT_POOL_ROOT", root / "alternative-pool"),
+                            ):
+                                server_module._fleet_direct_q_cache_fence(root / "other" / "q1")
+                                self.assertEqual(server_module.main_cli([
+                                    "_guard-codex-daemon-free", str(homes["q1"]), str(runner),
+                                ]), 76)
+                            self.assertEqual(stderr.getvalue().strip(), "fleet_recovery_incomplete")
+                            raise SyntheticCrash
+
+                    def crash_apply(*args, **kwargs):
+                        return real_apply(*args, **kwargs, _fault=fault)
+
+                    kwargs = dict(
+                        prefix="q", count=3, runner="codex_cli", provider="openai_chatgpt",
+                        model="old-model", account_id="q-account", expected_generation=3,
+                        skill_profile="teamleiterin", q_cache_binding_sha256=digest,
+                    )
+                    with (
+                        patch.object(server_module, "current_fleet_service", return_value=service),
+                        patch.object(server_module, "_readonly_fleet_service", return_value=service),
+                        patch.object(server_module, "_fleet_q_cache_archive_access", side_effect=lambda: contextlib.nullcontext(access)),
+                        patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))),
+                        patch.object(server_module, "_canonical_codex_wrapper_path", return_value=runner),
+                        patch.object(server_module, "_fleet_codex_common_wrapper",
+                                     side_effect=lambda agent, old, target: old + direct_guard(agent.home, target).encode() + b"\n"),
+                        patch.object(server_module, "_fleet_codex_daemon_guard_command", side_effect=direct_guard),
+                        patch.object(server_module, "_native_codex_cli_path_from_wrapper", return_value=runner),
+                        patch.object(server_module, "_attested_native_codex_payload_path", return_value=runner),
+                        patch("the_hive.maintenance_reference_scan.inspect_remotely",
+                              return_value=b"C") as observer,
+                    ):
+                        with self.assertRaisesRegex(AgentError, "fleet_q_cache_binding_changed"):
+                            server_module.fleet_series_plan(**(kwargs | {"q_cache_binding_sha256": "f" * 64}))
+                        before = [cache.stat().st_ino for cache, _ in inodes]
+                        planned = server_module.fleet_series_plan(**kwargs)
+                        self.assertEqual((planned["create_count"], planned["update_count"], planned["remove_count"]), (0, 3, 0))
+                        self.assertEqual(before, [cache.stat().st_ino for cache, _ in inodes])
+                        self.assertEqual(list(archive.iterdir()), [])
+                        with (
+                            patch.object(server_module, "apply_q_series_update", side_effect=crash_apply),
+                            self.assertRaises(SyntheticCrash),
+                        ):
+                            server_module.fleet_series_apply(**kwargs)
+                        self.assertEqual(server_module.fleet_recovery_status()["state"], "inplace_pending")
+                        self.assertTrue(server_module.fleet_recovery_status()["blocking"])
+                        with server_module.fleet_mutation_lock():
+                            self.assertFalse(server_module.fleet_recovery_status()["blocking"])
+                        self.assertTrue(observer.called)
+                        for call in observer.call_args_list:
+                            self.assertTrue(set(legacy_wrappers.values()) <= call.args[1])
+                        expected = tomllib.loads((homes["q1"] / "config.toml").read_text())
+                        agent = server_module.build_inventory(service.load(), pool).agents["q1"]
+                        self.assertTrue(server_module._fleet_q_cache_config_allowed(agent, expected))
+                        self.assertFalse(server_module._fleet_q_cache_config_allowed(
+                            agent, expected | {"plugins": {"custom": {"enabled": True}}},
+                        ))
+                        self.assertFalse(server_module._fleet_q_cache_config_allowed(
+                            agent, expected | {"mcp_servers": {"other": {"command": "/q1/plugins/command"}}},
+                        ))
+                        parked, = archive.iterdir()
+                        committed = point == "after_cas"
+                        self.assertEqual(service.load().generation, 4 if committed else 3)
+                        for index, (source, inode) in enumerate(inodes):
+                            destination = parked / f"cache-{index}"
+                            self.assertEqual((destination if committed else source).stat().st_ino, inode)
+                            self.assertFalse((source if committed else destination).exists())
+
     def test_fleet_q_series_cas_outcomes_reconcile_without_runtime_loss(self) -> None:
         from the_hive.fleet_service import FleetConflictError
 
@@ -14637,6 +14771,52 @@ google_accounts:
                         expected_home_stat=descriptor.home.lstat(),
                     )
             self.assertEqual(managed_home_tree_for_test(descriptor.home), before)
+
+    def test_gemini_empty_legacy_directory_policy_is_bound_to_the_known_home(self) -> None:
+        files = {"skills/.portable/agents/existing/SKILL.md"}
+        directories = server_module._fleet_artifact_directories(dict.fromkeys(files))
+        legacy = "skills/.portable/agents/autofix"
+        matching = server_module._fleet_gemini_tree_matches
+        self.assertTrue(matching("h1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("g1", files, directories | {legacy}, (), files))
+        self.assertFalse(matching("h1", files, directories | {legacy, f"{legacy}/unexpected"}, (), files))
+
+    def test_gemini_common_preparation_binds_existing_documents_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.GEMINI_CLI, skill_profile="worker"
+            )
+            home = descriptor.home
+            marker_file = home / server_module.FLEET_AGENT_MARKER_FILE
+            projection = server_module.fleet_markdown_projection(descriptor)
+            primary = projection.metadata.provider_artifact_name
+            class_name = projection.metadata.class_artifact_name
+            marker = json.loads(marker_file.read_bytes())
+            marker["schema_version"] = 1
+            marker.pop("common_policy")
+            for name in (primary, class_name):
+                content = b"old Common policy home document\n"
+                (home / name).write_bytes(content)
+                marker["files"][name] = hashlib.sha256(content).hexdigest()
+            marker_file.write_text(json.dumps(marker))
+            before = managed_home_tree_for_test(home)
+            update = server_module._fleet_gemini_common_update(descriptor)
+            self.assertIsNotNone(update)
+            self.assertEqual(update.class_name, class_name)
+            self.assertEqual(update.instructions, projection.artifacts[primary])
+            self.assertEqual(update.class_instructions, projection.artifacts[class_name])
+            result = json.loads(update.marker)
+            self.assertEqual(result["schema_version"], 2)
+            self.assertEqual(result["managed_files"], marker["managed_files"])
+            self.assertEqual(
+                {name for name, value in result["files"].items() if value != marker["files"][name]},
+                {primary, class_name},
+            )
+            self.assertEqual(managed_home_tree_for_test(home), before)
+            wrapper = home / "gemini"
+            wrapper.write_bytes(wrapper.read_bytes() + b"# not marker-bound\n")
+            with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                server_module._fleet_gemini_common_update(descriptor)
 
     def test_s2b1_home_rejects_internally_consistent_stale_policy_and_projection(
         self,
@@ -23836,6 +24016,56 @@ google_accounts:
 
         self.assertFalse(meta_written)
 
+    def test_managed_codex_resolves_exact_generated_fleet_wrapper(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            target = Path(tmp) / "codex-native"
+            wrapper = descriptor.home / "codex"
+            expected = server_module.fleet_wrapper_text(descriptor, target)
+            wrapper.write_text(expected)
+            with self.subTest("exact Fleet renderer"):
+                self.assertEqual(
+                    server_module._managed_codex_configured_binary(
+                        descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                        fleet_descriptor=descriptor,
+                    ),
+                    target,
+                )
+            wrapper.write_text(expected.replace(' --no-daemon "$@"', ' "$@"'))
+            with self.assertRaisesRegex(AgentError, "managed_codex_runner_metadata_invalid"):
+                server_module._managed_codex_configured_binary(
+                    descriptor.agent_id, descriptor.home, wrapper, wrapper.lstat(),
+                    fleet_descriptor=descriptor,
+                )
+
+    def test_generated_fleet_wrapper_keeps_daemon_guard_across_runtime_generations(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _pool, descriptor = write_s2b1_policy_home_for_test(
+                Path(tmp), server_module.RunnerKind.CODEX_CLI
+            )
+            runtime = Path(tmp) / "the-hive-runtime"
+            target = Path(tmp) / "codex-native"
+            wrappers = []
+            for version in ("a" * 40, "b" * 40):
+                with patch.object(server_module, "repo_root", return_value=runtime / "generations" / version):
+                    wrappers.append(server_module.fleet_wrapper_text(descriptor, target))
+            self.assertEqual(wrappers[0], wrappers[1])
+            self.assertIn(f"{runtime}/the-hive-mcp _guard-codex-daemon-free {descriptor.home}", wrappers[0])
+            self.assertNotIn("/generations/", wrappers[0])
+
+    def test_fleet_daemon_guard_command_uses_existing_home_authority(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            request = ["_guard-codex-daemon-free", str(home), sys.executable]
+            self.assertEqual(server_module.main_cli(request), 76)
+            write_codex_no_daemon_config_for_test(home)
+            self.assertEqual(server_module.main_cli(request), 0)
+            (home / "skills").mkdir(mode=0o700)
+            (home / "skills/.system").mkdir(mode=0o755)
+            self.assertEqual(server_module.main_cli(request), 76)
+
     def test_managed_codex_resolves_native_elf_from_static_package_metadata(
         self,
     ) -> None:
@@ -30195,6 +30425,31 @@ google_accounts:
         self.assertIsNotNone(processes)
         self.assertEqual([item["pid"] for item in processes], [100])
 
+    def test_q_move_does_not_infer_idle_during_legacy_exec(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            home = root / "q1"
+            home.mkdir()
+            process = root / "proc" / "108"
+            process.mkdir(parents=True)
+            (process / "status").write_text(f"Name:\ttaskset\nUid:\t{os.getuid()}\nState:\tR\n")
+            (process / "environ").write_bytes(b"")
+            (process / "cwd").symlink_to(root)
+            self.assertEqual(server_module.pool_home_processes(home, process.parent), [])
+            self.assertIsNone(server_module.pool_home_processes(
+                home, process.parent, require_legacy_exec_visible=True,
+            ))
+            with patch.object(server_module, "read_proc_status", side_effect=[
+                {"Name": "taskset", "Uid": str(os.getuid()), "State": "R"}, {},
+            ]):
+                self.assertIsNone(server_module.pool_home_processes(
+                    home, process.parent, require_legacy_exec_visible=True,
+                ))
+            (process / "environ").write_bytes(f"CODEX_HOME={home}\0".encode())
+            self.assertEqual(len(server_module.pool_home_processes(
+                home, process.parent, require_legacy_exec_visible=True,
+            )), 1)
+
     @patch("the_hive.server.read_proc_environ", return_value=None)
     def test_pool_home_processes_uses_cwd_when_environment_is_unreadable(
         self, _mock_read_proc_environ
@@ -32833,6 +33088,24 @@ google_accounts:
 
                 self.assertEqual(managed_home_tree_for_test(home), before)
 
+    def test_attested_codex_cache_qualifies_only_its_required_parent(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor = write_s2b1_policy_home_for_test(Path(tmp), server_module.RunnerKind.CODEX_CLI)
+            home = descriptor.home
+            skills = home / "skills"
+            skills.mkdir(mode=0o700)
+            (skills / ".system").mkdir(mode=0o755)
+            fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                managed = set(json.loads((home / server_module.FLEET_AGENT_MARKER_FILE).read_bytes())["files"])
+                with patch.object(server_module, "_fleet_attested_codex_cache", side_effect=lambda *a, **k: contextlib.nullcontext(frozenset({"skills/.system"}))):
+                    server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+                    (skills / "unbound").mkdir(mode=0o700)
+                    with self.assertRaisesRegex(AgentError, "fleet_home_content_invalid"):
+                        server_module._fleet_validate_codex_home_tree(fd, pool, descriptor, managed, strict_contents=True)
+            finally:
+                os.close(fd)
+
     def test_current_home_with_active_root_fails_before_runner_without_class_refresh(
         self,
     ) -> None:
@@ -32868,7 +33141,22 @@ google_accounts:
                 "session": descriptor.session,
             }
 
+            lease = {"lease_id": "fixture-lease"}
+            admission = SimpleNamespace(
+                resource=SimpleNamespace(agent_id=descriptor.agent_id, model_id=server_module.DEFAULT_AGENT_MODEL),
+                repo_id="fixture-repo",
+                lease_context=SimpleNamespace(expected_state="claimed", lease_id=lease["lease_id"]),
+            )
+            resources = Mock(spec=server_module.ResourceGateRuntime)
             with (
+                patch(
+                    "the_hive.admission_runtime.current_native_execution",
+                    return_value=(object(), admission),
+                ),
+                patch.object(server_module, "_RESOURCE_GATE_RUNTIME", Mock(get=lambda: resources)),
+                patch.object(server_module, "_require_agent_lease_binding") as lease_guard,
+                patch.object(server_module, "_hold_server_lifecycle_inputs", new=contextlib.nullcontext),
+                patch.object(server_module, "spawn_admission_lock", new=contextlib.nullcontext),
                 patch.object(server_module, "AGENT_POOL_ROOT", pool),
                 patch.object(server_module, "RAW_DIR", raw_dir),
                 patch.object(server_module, "require_fleet_recovery_ready"),
@@ -32901,9 +33189,10 @@ google_accounts:
             ):
                 with self.assertRaisesRegex(AgentError, "^fleet_home_content_invalid$"):
                     server_module._start_agent_unlocked(
-                        descriptor.agent_id, cwd=str(root)
+                        descriptor.agent_id, cwd=str(root), lease=lease
                     )
 
+            lease_guard.assert_called_once_with(descriptor.agent_id, lease)
             start_scope.assert_not_called()
 
     def test_current_class_materialization_checks_active_roots_before_noop(

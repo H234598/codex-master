@@ -859,7 +859,7 @@ def _validate_protection_record_config(
     return config
 
 
-def _validate_protection_current(config: HiveConfig) -> None:
+def _validate_protection_current(config: HiveConfig, *, held_metadata=None) -> None:
     """Check actual current fences without creating a registry or runtime."""
     from the_hive.hive.repositories import (
         _PinnedMetadata,
@@ -873,7 +873,7 @@ def _validate_protection_current(config: HiveConfig) -> None:
     metadata = config.vault_metadata
     if metadata is None or metadata.schema_version != 2:
         raise HiveConfigError("vault_protection_history_mismatch")
-    pin = _PinnedMetadata(metadata).open()
+    pin = _PinnedMetadata(metadata).open() if held_metadata is None else held_metadata
     opened = []
     try:
         if config.host_instructions is not None:
@@ -925,7 +925,7 @@ def _validate_protection_current(config: HiveConfig) -> None:
     finally:
         active_error = sys.exception()
         failure = None
-        owned, opened = [pin, *opened], []
+        owned = [pin, *opened] if held_metadata is None else opened
         for handle in owned:
             try:
                 handle.close()

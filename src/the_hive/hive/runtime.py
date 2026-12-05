@@ -743,9 +743,8 @@ def enforced_pilot_gate(
     queen = classes.get("koenigin")
     queen_ok = (
         isinstance(queen, AgentClassProfile)
-        and queen.allowed_model_families == ("terra", "sol")
-        and queen.min_reasoning == "medium"
-        and queen.max_reasoning == "xhigh"
+        and queen.allowed_model_families == ("sol",)
+        and queen.min_reasoning == queen.max_reasoning == "max"
         and queen.public_lifecycle == "persistent"
         and queen.allowed_lifecycles == ("persistent",)
     )
@@ -1494,7 +1493,7 @@ def _materialize_principals(
 
 def _verify_principal_parity(
     registry: PrincipalRegistry, expected: Mapping[str, Principal]
-) -> None:
+) -> dict[str, Principal]:
     actual = {item.principal_id: item for item in registry.list(limit=256)}
     if set(actual) != set(expected):
         raise HiveRuntimeError("hive_principal_set_mismatch")
@@ -1503,6 +1502,7 @@ def _verify_principal_parity(
         for principal_id, item in expected.items()
     ):
         raise HiveRuntimeError("hive_principal_state_mismatch")
+    return actual
 
 
 _CONFIRMED_USAGE_MAIN = Path("/home/teladi/Projekte/codex-usage/repo")

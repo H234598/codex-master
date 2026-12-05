@@ -26,7 +26,7 @@ from the_hive.usage_snapshot import (
 
 NOW = datetime(2026, 8, 26, 18, 0, tzinfo=UTC)
 GENERATION = "1" * 32
-SOURCE_DIGEST = "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
+SOURCE_DIGEST = "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b"
 RESET = "2026-08-27T00:00:00Z"
 
 
@@ -1316,14 +1316,14 @@ def test_previous_historical_payload_is_checked_at_its_own_generation_time(
 @pytest.mark.parametrize(
     ("source_digest", "expected_status"),
     (
-        ("d08706fbbc4e7b99c769787e42dd4c4ef4b956b1e3ec8fb0175acb8c58c566b6", "complete"),
+        ("3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4", "complete"),
         (SOURCE_DIGEST, "invalid"),
     ),
 )
 def test_previous_binding_checks_the_attested_producer_pair(
     evidence: EvidenceTree, source_digest: str, expected_status: str,
 ) -> None:
-    add_previous_generation(evidence, producer=("0.6.542-d08706fbbc4e7b99", source_digest))
+    add_previous_generation(evidence, producer=("0.6.542-3ebbb14623bb3b6c", source_digest))
 
     assert read(evidence).status == expected_status
 
