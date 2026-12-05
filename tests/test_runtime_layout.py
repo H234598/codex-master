@@ -363,6 +363,47 @@ def test_runtime_layout_same_run_attestation_carries_one_manifest_read(
     assert attestation.layout.root == root
 
 
+def test_base_runtime_layout_validates_files_at_construction_and_final_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _runtime_layout_module()
+    assert module is not None
+    root = materialize_runtime_image(tmp_path)
+    validate = module._validate_attested_manifest_payload
+    reviews = []
+
+    def observe(target: Path, manifest: dict, digest: str) -> dict:
+        result = validate(target, manifest, digest)
+        reviews.append((target, digest))
+        return result
+
+    monkeypatch.setattr(module, "_validate_attested_manifest_payload", observe)
+    layout = module.RuntimeLayout.from_runtime_root(root)
+
+    assert reviews == [(root, layout.manifest_digest), (root, layout.manifest_digest)]
+
+
+def test_base_runtime_layout_validates_files_before_a_replaced_constructor_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    module = _runtime_layout_module()
+    assert module is not None
+    root = materialize_runtime_image(tmp_path)
+    _write_file(root / "bin" / "the-hive-mcp", "#!/bin/sh\nexit 1\n", 0o755)
+    constructor_ran = []
+    initialize = module.RuntimeLayout.__post_init__
+
+    def observe(layout) -> None:
+        constructor_ran.append(True)
+        initialize(layout)
+
+    monkeypatch.setattr(module.RuntimeLayout, "__post_init__", observe)
+
+    with pytest.raises(module.LayoutError):
+        module.RuntimeLayout.from_runtime_root(root)
+    assert constructor_ran == []
+
+
 def test_runtime_layout_public_factory_returns_the_same_run_attested_layout(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -392,6 +433,57 @@ def test_runtime_layout_public_factory_returns_the_same_run_attested_layout(
     )
     assert layout is carried
     assert type(layout) is DerivedRuntimeLayout
+
+
+@pytest.mark.parametrize("role", ("current", "previous"))
+@pytest.mark.parametrize("pointer_changes", (False, True))
+def test_named_release_uses_one_attestation_per_pointer_and_rechecks_binding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, role: str, pointer_changes: bool
+) -> None:
+    module = _runtime_layout_module()
+    assert module is not None
+    root = tmp_path / "release"
+    generations = root / "generations"
+    generations.mkdir(mode=0o700, parents=True)
+    root.chmod(0o700)
+    bindings = {}
+    for name in ("current", "previous"):
+        stage = materialize_runtime_image(tmp_path / name)
+        generation = f"{name}-image"
+        target = stage.rename(generations / generation)
+        manifest = (target / ".the-hive-runtime-manifest.json").read_bytes()
+        bindings[name] = {
+            "generation": generation,
+            "manifest_digest": "sha256:" + hashlib.sha256(manifest).hexdigest(),
+        }
+    pointers = {"schema_version": 1, **bindings}
+    pointer_path = root / ".the-hive-release-pointers.json"
+    _write_file(pointer_path, json.dumps(pointers))
+    attest = module._attest_runtime_root
+    attested = []
+
+    def observe_attestation(target: Path, **kwargs):
+        attestation = attest(target, **kwargs)
+        attested.append(attestation.layout)
+        if pointer_changes and target.name == f"{role}-image":
+            _write_file(pointer_path, json.dumps({**pointers, role: None}))
+        return attestation
+
+    monkeypatch.setattr(module, "_attest_runtime_root", observe_attestation)
+    select = (
+        module.RuntimeLayout.from_current_release
+        if role == "current"
+        else module.RuntimeLayout.from_previous_release
+    )
+    arguments = (root, bindings[role]["generation"], bindings[role]["manifest_digest"])
+    if pointer_changes:
+        with pytest.raises(module.LayoutError):
+            select(*arguments)
+    else:
+        selected = select(*arguments)
+        other_role = "previous" if role == "current" else "current"
+        assert [item.root.name for item in attested] == [f"{other_role}-image", f"{role}-image"]
+        assert selected is attested[-1]
 
 
 def test_runtime_layout_final_validator_uses_raw_bytes_not_a_mutable_manifest_map(

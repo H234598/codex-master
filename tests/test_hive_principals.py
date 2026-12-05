@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -97,6 +97,8 @@ def test_execution_binding_is_unique_and_public_view_is_private() -> None:
     with pytest.raises(PrincipalError, match="duplicate_active_execution_binding"):
         registry.bind_execution(binding("bind-two"))
     assert registry.release_execution("bind-one").state == "released"
+    with pytest.raises(PrincipalError, match="duplicate_execution_binding"):
+        registry.bind_execution(binding("bind-one", dispatch_id="dispatch-two"))
 
 
 def test_active_execution_binding_lookup_returns_exact_live_binding() -> None:
@@ -199,6 +201,33 @@ def test_registry_persists_principals_and_bindings(tmp_path: Path) -> None:
     second = PrincipalRegistry(state)
     assert second.get("queen-repo").repo_id == "repo-one"
     assert second.public_bindings()[0]["binding_id"] == "bind-one"
+
+
+@pytest.mark.parametrize("valid", (True, False))
+def test_registry_retains_and_validates_config_transition(tmp_path: Path, valid: bool) -> None:
+    state = HiveStateStore(tmp_path / "hive")
+    registry = PrincipalRegistry(state)
+    chain(registry)
+    path = PurePosixPath("principals.json")
+    with state.locked():
+        document = state.read_json_locked(path, max_bytes=10000)
+        receipt = {
+            "previous_digest": "sha256:" + "b" * 64,
+            "target_digest": DIGEST,
+            "versions": {"godbee-main": 1, "queen-repo": 1, "lead-one": 1 if valid else True},
+        }
+        document["config_transition"] = receipt
+        state.replace_json_locked(path, document)
+    if not valid:
+        with pytest.raises(PrincipalError, match="principal_state_invalid"):
+            PrincipalRegistry(state)
+        return
+    reopened = PrincipalRegistry(state)
+    reopened.bind_execution(binding())
+    with state.locked():
+        saved = state.read_json_locked(path, max_bytes=10000)
+    assert saved["config_transition"] == receipt
+    assert saved["bindings"][0]["binding_id"] == "bind-one"
 
 
 def test_retire_uses_version_cas_and_blocks_new_binding() -> None:

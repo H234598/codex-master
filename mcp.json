@@ -1,9 +1,9 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/mcp.schema.json",
   "mcpServers": {
-    "codex-master-mcp": {
+    "the-hive-mcp": {
       "type": "stdio",
-      "command": "./bin/codex-master-mcp",
+      "command": "./bin/the-hive-plugin-mcp",
       "args": [],
       "cwd": "."
     }

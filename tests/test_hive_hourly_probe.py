@@ -34,6 +34,8 @@ from the_hive.runtime_layout import (
 from the_hive.runtime_process import BoundedProcessError, BoundedProcessResult
 
 
+pytestmark = pytest.mark.usefixtures("private_pin_host")
+
 ROOT = Path(__file__).resolve().parents[1]
 TEST_NON_F25_COMMIT = "a" * 40
 NOW = datetime(2026, 8, 30, 12, tzinfo=UTC)

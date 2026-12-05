@@ -522,7 +522,7 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
         from the_hive.hive import hourly_probe as probe_module
         from the_hive.runtime_layout import RuntimeLayout
         from the_hive.admission import AdmissionPriority, LeaseBinding
-        from the_hive.admission_runtime import AdmissionRuntimeError
+        from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
         from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
         from the_hive.fleet_registry import (
             AuthKind, FleetAccount, FleetSeries, FleetSnapshot, LimitState,
@@ -675,6 +675,8 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
                 self.admission_ids: list[str] = []
 
             def execute(self, admission, _fresh_lease):
+                _, executing_admission = current_native_execution()
+                assert executing_admission is admission
                 self.calls += 1
                 self.admission_ids.append(admission.admission_id)
                 return {"status": "test_only_port"}
@@ -762,6 +764,12 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
                 )
             except (AdmissionRuntimeError, SelectionDeniedError):
                 result = {"status": "denied"}
+            try:
+                current_native_execution()
+            except AdmissionRuntimeError:
+                pass
+            else:
+                raise AssertionError("execution admission escaped its callback")
             status = result.get("status")
             if status is None:
                 nested = result.get("result")

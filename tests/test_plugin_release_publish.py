@@ -378,7 +378,7 @@ def test_post_link_races_hold_and_remove_only_own_descriptor(
 
 
 @pytest.fixture
-def upgrade_release(release):
+def upgrade_release(release, private_pin_host):
     assert _run(release).returncode == 0
     home, plugin, _, _, _ = release
     target = plugin / "release-binding.json"
@@ -462,6 +462,25 @@ def test_upgrade_preserves_attested_predecessor_and_receipt(upgrade_release):
     archives[0].write_bytes(b"changed archive\n")
     with pytest.raises(Exception):
         _upgrade_call(namespace, upgrade_release)
+
+
+def test_upgrade_accepts_archive_after_device_renumbering(tmp_path):
+    namespace = runpy.run_path(str(OPERATOR))
+    archive = tmp_path / "source"
+    content = b"previous descriptor\n"
+    archive.write_bytes(content)
+    archive.chmod(0o644)
+    identity = archive.stat()
+    digest = hashlib.sha256(content).hexdigest()
+    historical = archive.with_name(
+        f".release-binding.json.previous-{digest}-{identity.st_dev + 1}-"
+        f"{identity.st_ino}-{identity.st_gid}-{'0' * 32}"
+    )
+    archive.rename(historical)
+
+    namespace["_check_upgrade_archives"](tmp_path, namespace["_directory"](tmp_path))
+    assert historical.read_bytes() == content
+    assert historical.stat().st_ino == identity.st_ino
 
 
 @pytest.mark.parametrize(

@@ -3311,8 +3311,9 @@ def test_headless_write_assignment_fails_closed_before_claim_or_process(
     run.assert_not_called()
 
 
-def test_headless_write_assignment_rejects_write_paths_outside_scope_before_binding(
-    tmp_path: Path, monkeypatch
+@pytest.mark.parametrize("foreign_repository", [False, True])
+def test_headless_write_assignment_rejects_outside_scope_before_binding(
+    tmp_path: Path, monkeypatch, foreign_repository: bool,
 ) -> None:
     descriptor = type(
         "Descriptor",
@@ -3321,7 +3322,9 @@ def test_headless_write_assignment_rejects_write_paths_outside_scope_before_bind
     )()
     scope_store = Mock()
     scope_store.has_available.return_value = True
-    scope_store.available_worktree.return_value = None
+    scope_store.available_worktree.return_value = SimpleNamespace(
+        repository_root=tmp_path / "foreign" if foreign_repository else tmp_path,
+    )
     scope_store.bind = Mock()
     claim = Mock()
 
@@ -3343,7 +3346,11 @@ def test_headless_write_assignment_rejects_write_paths_outside_scope_before_bind
     monkeypatch.setattr(server, "repo_root", lambda: tmp_path)
     monkeypatch.setattr(server, "_claim_agent_unlocked", claim)
 
-    with pytest.raises(server.AgentError, match="headless_write_scope_violation"):
+    reason = (
+        "headless_worktree_repository_mismatch" if foreign_repository
+        else "headless_write_scope_violation"
+    )
+    with pytest.raises(server.AgentError, match=reason):
         server._assign_headless_agent(
             "i1",
             role="arbeitsbiene",
@@ -3357,8 +3364,9 @@ def test_headless_write_assignment_rejects_write_paths_outside_scope_before_bind
     claim.assert_not_called()
 
 
+@pytest.mark.parametrize("attestation_changed", [False, True])
 def test_headless_write_assignment_binds_attestation_before_claim_and_passes_worktree(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, attestation_changed: bool,
 ) -> None:
     descriptor = type(
         "Descriptor",
@@ -3369,10 +3377,22 @@ def test_headless_write_assignment_binds_attestation_before_claim_and_passes_wor
             "home": tmp_path / "managed-home",
         },
     )()
-    attested_worktree = tmp_path / "attested-worktree"
+    project = tmp_path / "katmed-esp"
+    repository = project / "repo"
+    repository.mkdir(parents=True)
+    attested_worktree = project / ".hive" / "worktrees" / "attested-worktree"
     scope_store = Mock()
     scope_store.has_available.return_value = True
-    scope_store.available_worktree.return_value = None
+    attestation = SimpleNamespace(
+        repository_root=repository, worktree_path=attested_worktree,
+    )
+    scope_store._locked.side_effect = nullcontext
+    scope_store.available_worktree.return_value = attestation
+    if attestation_changed:
+        scope_store.available_worktree.side_effect = [
+            attestation,
+            SimpleNamespace(repository_root=repository, worktree_path=attested_worktree.with_name("different")),
+        ]
     scope_store.bind.return_value = SimpleNamespace(
         worktree_path=attested_worktree,
         attestation_id="a" * 32,
@@ -3412,6 +3432,19 @@ def test_headless_write_assignment_binds_attestation_before_claim_and_passes_wor
     )
     monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
     monkeypatch.setattr(server, "repo_root", lambda: tmp_path)
+    (tmp_path / ".the-hive-runtime-manifest.json").write_text("{}", encoding="utf-8")
+    bindings = tuple(
+        server.RepositoryBinding(
+            name, f"https://example.invalid/{name}.git",
+            tmp_path / name / "repo", "main", "sha256:" + "a" * 64,
+            project_container=tmp_path / name,
+        ) for name in ("codex-master", "katmed-esp")
+    )
+    registry = SimpleNamespace(validate=lambda _project_id: SimpleNamespace(allowed=True))
+    monkeypatch.setattr(
+        server, "_maintenance_repository_registry", lambda: (registry, bindings),
+    )
+    monkeypatch.setattr(server, "_begin_tracked_worktree_use", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         server,
         "current_fleet_service",
@@ -3445,28 +3478,39 @@ def test_headless_write_assignment_binds_attestation_before_claim_and_passes_wor
         lambda *_args, **kwargs: events.append("run") or run(*_args, **kwargs),
     )
 
-    result = server._assign_headless_agent(
-        "i1",
-        role="arbeitsbiene",
-        task="fix",
-        scope=["src"],
-        write_paths=["src/file.py"],
-        timeout_seconds=5,
-    )
+    def assign():
+        return server._assign_headless_agent(
+            "i1",
+            role="arbeitsbiene",
+            task="fix",
+            scope=["src"],
+            write_paths=["src/file.py"],
+            timeout_seconds=5,
+        )
 
+    if attestation_changed:
+        with pytest.raises(server.AgentError, match="headless_lifecycle_binding_changed"):
+            assign()
+        scope_store.bind.assert_not_called()
+        assert not events
+        return
+
+    result = assign()
     assert result["status"] == "failed"
     assert result["write_scope"]["code"] == "headless_write_scope_violation"
     scope_store.bind.assert_called_once()
+    assert scope_store.bind.call_args.args[:2] == ("i1", repository)
     assert events.index("record") < events.index("run")
     assert (
         run.call_args.kwargs["write_scope_binding"].worktree_path == attested_worktree
     )
 
 
+@pytest.mark.parametrize("managed_project", [False, True])
 def test_worktree_create_registers_public_attestation_without_path_leak(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, managed_project: bool
 ) -> None:
-    repository = tmp_path / "repository"
+    repository = tmp_path / ("repo" if managed_project else "repository")
     repository.mkdir()
     for args in (
         ("git", "init", "--quiet"),
@@ -3501,17 +3545,29 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
         server, "_worktree_lifecycle_store", lambda: lifecycle_store, raising=False
     )
 
-    result = server.worktree_create_for_agent(
-        "d1", path=".codex-master-worktrees/agent-d1"
-    )
+    if managed_project:
+        managed_root = tmp_path / ".hive" / "worktrees"
+        managed_root.mkdir(parents=True)
+        monkeypatch.setattr(
+            server, "_agent_worktree_location", lambda: (repository, managed_root)
+        )
+        result = server.worktree_create_for_agent("d1")
+    else:
+        result = server.worktree_create_for_agent(
+            "d1", path=".codex-master-worktrees/agent-d1"
+        )
 
     assert result["write_scope"]["state"] == "available"
     attestation_id = result["write_scope"]["attestation_id"]
-    assert result["path_kind"] == "repo_relative"
+    assert result["path_kind"] == ("project_relative" if managed_project else "repo_relative")
     assert str(repository) not in repr(result)
     attestation = scope_store.read(attestation_id)
     assert attestation.agent_id == "d1"
-    assert attestation.worktree_path.name == "agent-d1"
+    if managed_project:
+        assert attestation.worktree_path.parent == managed_root
+        assert server.worktree_status(result["path"])["path_state"] == "set"
+    else:
+        assert attestation.worktree_path.name == "agent-d1"
     binding = lifecycle_store.binding_for_source(attestation.worktree_path)
     assert binding is not None
 
@@ -3998,7 +4054,9 @@ def test_headless_write_runner_revalidates_and_uses_attested_cwd(
     service.read_secret.return_value = "secret"
     scope_store = Mock()
     scope_store.finalize.return_value = server.ScopeResult(True, "ok", 1, 1, 0)
-    binding = SimpleNamespace(worktree_path=tmp_path / "attested-worktree")
+    binding = SimpleNamespace(
+        repository_root=tmp_path, worktree_path=tmp_path / "attested-worktree",
+    )
     binding.worktree_path.mkdir()
     worktree_stat = binding.worktree_path.stat()
     scope_store.revalidate.return_value = SimpleNamespace(
@@ -4050,6 +4108,7 @@ def test_headless_write_runner_revalidates_and_uses_attested_cwd(
     )
     monkeypatch.setattr(server, "build_runner_plan", lambda *_args: plan)
     monkeypatch.setattr(server, "repo_root", lambda: tmp_path)
+    monkeypatch.setattr(server, "_begin_tracked_worktree_use", lambda *args, **kwargs: None)
     monkeypatch.setattr(
         server,
         "subprocess",
@@ -4113,7 +4172,7 @@ def test_headless_write_runner_rejects_worktree_path_swap_after_revalidation(
     moved = tmp_path / "moved-worktree"
     original.mkdir()
     replacement.mkdir()
-    binding = SimpleNamespace(worktree_path=original)
+    binding = SimpleNamespace(repository_root=tmp_path, worktree_path=original)
     scope_store = Mock()
     scope_store.finalize.return_value = server.ScopeResult(True, "ok", 0, 0, 0)
 
@@ -4204,7 +4263,7 @@ def test_headless_write_runner_rejects_parent_path_swap_after_revalidation(
     replacement.mkdir()
     (replacement / "attested-worktree").mkdir()
     replacement_stat = (replacement / "attested-worktree").stat()
-    binding = SimpleNamespace(worktree_path=original)
+    binding = SimpleNamespace(repository_root=tmp_path, worktree_path=original)
     scope_store = Mock()
     scope_store.finalize.return_value = server.ScopeResult(True, "ok", 0, 0, 0)
 
@@ -4461,6 +4520,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
             patch("the_hive.server.LOCK_DIR", native_state / "locks"),
             patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", native_registry),
             patch("the_hive.server.NATIVE_AGENT_REGISTRY_LOCK_FILE", native_lock),
+            patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
             patch(
                 "the_hive.server._worktree_lifecycle_store",
                 return_value=lifecycle_store,
@@ -4643,7 +4703,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
                     "tool_name": "spawn_agent",
                     "session_id": "parent-native",
                     "cwd": str(repository),
-                    "tool_input": {"task": "must not trust payload cwd"},
+                    "tool_input": {"task": "must not trust payload cwd", "model": "gpt-6-luna"},
                 }
             )
         server.record_native_agent_event(
@@ -4673,9 +4733,12 @@ def test_headless_write_worktree_create_assign_runner_integration(
     assert active_uses[0].principal_id == "d1"
 
 
-@pytest.mark.parametrize("runner_error", [False, True])
+@pytest.mark.parametrize(
+    ("runner_error", "readers_alive", "tracked_use"),
+    [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],
+)
 def test_headless_write_scope_violation_cannot_report_completed(
-    monkeypatch, tmp_path: Path, runner_error: bool
+    monkeypatch, tmp_path: Path, runner_error: bool, readers_alive: bool, tracked_use: bool
 ) -> None:
     descriptor = type(
         "Descriptor",
@@ -4695,7 +4758,9 @@ def test_headless_write_scope_violation_cannot_report_completed(
     scope_store.finalize.return_value = server.ScopeResult(
         False, "headless_write_scope_violation", 2, 1, 1
     )
-    binding = SimpleNamespace(worktree_path=tmp_path / "attested-worktree")
+    binding = SimpleNamespace(
+        repository_root=tmp_path, worktree_path=tmp_path / "attested-worktree",
+    )
     binding.worktree_path.mkdir()
     worktree_stat = binding.worktree_path.stat()
     scope_store.revalidate.return_value = SimpleNamespace(
@@ -4718,7 +4783,7 @@ def test_headless_write_scope_violation_cannot_report_completed(
         stderr_truncated=False,
         timed_out=False,
         cancelled=False,
-        readers_alive=False,
+        readers_alive=readers_alive,
     )
     plan = SimpleNamespace(
         unset_env=set(), env={}, secret_env_name="GEMINI_API_KEY", argv=("gemini",)
@@ -4753,6 +4818,10 @@ def test_headless_write_scope_violation_cannot_report_completed(
     )
     monkeypatch.setattr(server, "build_runner_plan", lambda *_args: plan)
     monkeypatch.setattr(server, "repo_root", lambda: tmp_path)
+    lifecycle_use = (object(), object()) if tracked_use else None
+    monkeypatch.setattr(
+        server, "_begin_tracked_worktree_use", lambda *args, **kwargs: lifecycle_use
+    )
     monkeypatch.setattr(server.subprocess, "Popen", Mock(return_value=process))
     process.wait.return_value = 0
 
@@ -4792,6 +4861,19 @@ def test_headless_write_scope_violation_cannot_report_completed(
             release_lease_on_completion=False,
         )
 
+    if readers_alive or tracked_use:
+        error_type, reason = (
+            (server.AgentError, "headless_process_family_end_unverified")
+            if readers_alive
+            else (RuntimeError, "runner failed")
+        )
+        with pytest.raises(error_type, match=reason):
+            call()
+        scope_store.finalize.assert_not_called()
+        service.release_gemini_request.assert_not_called()
+        assert not finished
+        assert marker["state"] in {"running", "cancelling"}
+        return
     if runner_error:
         with pytest.raises(server.AgentError, match="headless_write_scope_violation"):
             call()

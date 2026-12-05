@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import multiprocessing
+from contextlib import nullcontext
+from dataclasses import asdict, replace
 import json
 import os
 from pathlib import Path
@@ -8,13 +10,14 @@ from pathlib import PurePosixPath
 import subprocess
 import sys
 import secrets
+from unittest.mock import Mock
 from unittest.mock import patch
 
 import pytest
 
 from the_hive.hive.state import HiveStateStore
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
-from the_hive.resource_cgroup import PreparedAgentScope
+from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
 from the_hive import runtime_process
 from the_hive import server as server_module
 from the_hive.worktree_lifecycle import (
@@ -26,6 +29,9 @@ from the_hive.worktree_lifecycle import (
     WorktreeLifecycleError,
     WorktreeLifecycleStore,
 )
+from the_hive import worktree_lifecycle as lifecycle_module
+from the_hive.native_original import NativeOriginal
+from lifecycle_owner_fixture import create_owner_fixture
 
 
 def _binding(root: Path) -> WorktreeBinding:
@@ -60,6 +66,204 @@ def _register_origin(
         base_ref=None,
     )
     store._record_created_worktree(binding, attestation)
+
+
+def _persist_joined_native_use(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Path, WorktreeBinding, UseLease, object]:
+    state_path = root / "native-reentry-state"
+    binding = _binding(root)
+    unit_name = f"the-hive-resource-{secrets.token_hex(16)}.scope"
+    scope = runtime_process.G5ScopeIdentity(
+        unit_name,
+        f"/the-hive.slice/{unit_name}",
+        secrets.token_hex(16),
+        binding.device,
+        binding.inode,
+    )
+    lease = UseLease(
+        "use-lease-reentry-distinct",
+        binding,
+        "principal.reentry",
+        "session.reentry",
+        "assignment.reentry",
+        3,
+        5,
+        lifecycle_module._current_process_identity(),
+        lifecycle_module.RuntimeProcessIdentity(
+            456789, 123456, "fixture-boot", 456789, "a" * 64
+        ),
+        scope,
+        1,
+    )
+    token = lifecycle_module.NativeAssociation(
+        "native-reentry-reference",
+        "generation-reentry",
+        1,
+        lifecycle_module._current_process_identity(),
+    )
+    row = {
+        "token": asdict(token),
+        "lease": {
+            **lifecycle_module._lease_payload(lease),
+            "binding": lifecycle_module._binding_payload(binding),
+        },
+        "revision": 2,
+        "phase": "associated",
+        "created_at": 2,
+        "runtime_end": None,
+        "retirement_claim": None,
+        "native_coverage": "unissued",
+        "pin_resume_service_coverage": "unissued",
+        "admission_join": {
+            "admission_id": "admission-reentry",
+            "admission_revision": 9,
+            "agent_lease_id": "agent-lease-distinct",
+            "use_lease_id": lease.lease_id,
+            "use_lease_revision": lease.revision,
+            "use_lease_fence": lease.fence,
+            "execution_binding_id": "execution-binding-reentry",
+        },
+    }
+    tree = {
+        "binding": lifecycle_module._binding_payload(binding),
+        "revision": lease.revision,
+        "fence": lease.fence,
+        "active_uses": [lifecycle_module._lease_payload(lease)],
+        "temporary_producers": [],
+        "use_history": [],
+    }
+    document = {
+        "schema_version": 5,
+        "revision": 4,
+        "worktrees": {lifecycle_module._binding_key(binding): tree},
+        "native_references": [
+            {"reference_id": "native-opaque-pending", "created_at": 2}
+        ],
+        "ram_runs": {},
+        "producer_runs": {},
+        "quality_runs": {},
+        "native_associations": {token.reference_id: row},
+    }
+    state_path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(lifecycle_module, "_validate_live_binding", lambda _binding: None)
+    monkeypatch.setattr(lifecycle_module, "_g5_scope_reference_count", lambda *_args: 1)
+    assert lease.lease_id != "agent-lease-distinct"
+    return state_path, binding, lease, token
+
+
+def _reopened_json_lifecycle_store(state_path: Path) -> WorktreeLifecycleStore:
+    store = WorktreeLifecycleStore.__new__(WorktreeLifecycleStore)
+    store._owner_entry = lambda **_kwargs: nullcontext()
+    store._read_locked = lambda: json.loads(state_path.read_text(encoding="utf-8"))
+    store._write_locked = lambda document: state_path.write_text(
+        json.dumps(document), encoding="utf-8"
+    )
+    store._get_tree = lambda document, key, *_args, **_kwargs: document["worktrees"].get(key)
+    return store
+
+
+def test_native_reentry_replays_exact_ended_family_after_persisted_reopen(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path, _binding_value, lease, token = _persist_joined_native_use(
+        tmp_path, monkeypatch
+    )
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda _process: False)
+
+    reopened = _reopened_json_lifecycle_store(state_path)
+    assert reopened.reconcile_native_runtime_ends(now=4) == (token.reference_id,)
+    row = reopened.native_association(token)
+    assert row["phase"] == "runtime_ended_retained"
+    assert row["admission_join"]["agent_lease_id"] == "agent-lease-distinct"
+    assert row["admission_join"]["use_lease_id"] == lease.lease_id
+    assert row["admission_join"]["agent_lease_id"] != row["admission_join"]["use_lease_id"]
+    document = reopened._read_locked()
+    assert document["worktrees"][lifecycle_module._binding_key(_binding_value)]["active_uses"] == []
+
+    replayed = _reopened_json_lifecycle_store(state_path)
+    assert replayed.reconcile_native_runtime_ends(now=5) == ()
+    assert replayed.maintenance_global_reference_reasons() == (
+        "native_reference_active",
+    )
+
+
+def test_native_reentry_keeps_scope_repopulation_interleaving_protected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path, _binding_value, lease, token = _persist_joined_native_use(
+        tmp_path, monkeypatch
+    )
+    observations = iter((True, False))
+    monkeypatch.setattr(
+        runtime_process,
+        "g5_scope_is_empty",
+        lambda _scope: next(observations, False),
+    )
+    monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda _process: False)
+
+    reopened = _reopened_json_lifecycle_store(state_path)
+    assert reopened.reconcile_native_runtime_ends(now=4) == ()
+    document = reopened._read_locked()
+    active = document["worktrees"][lifecycle_module._binding_key(_binding_value)]["active_uses"]
+    assert active[0]["lease_id"] == lease.lease_id
+    assert document["native_associations"][token.reference_id]["phase"] == "associated"
+    assert reopened.maintenance_global_reference_reasons() == (
+        "native_reference_active",
+    )
+
+
+def test_native_reentry_rejects_swapped_admission_and_use_lease_ids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    state_path, _binding_value, lease, token = _persist_joined_native_use(
+        tmp_path, monkeypatch
+    )
+    store = _reopened_json_lifecycle_store(state_path)
+    document = store._read_locked()
+    row = lifecycle_module._native_associations(document)[token.reference_id]
+    row["admission_join"]["use_lease_id"] = row["admission_join"]["agent_lease_id"]
+    store._write_locked(document)
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(lifecycle_module, "_process_is_active", lambda _process: False)
+
+    reopened = _reopened_json_lifecycle_store(state_path)
+    with pytest.raises(WorktreeLifecycleError, match="native_association_invalid"):
+        reopened.reconcile_native_runtime_ends(now=4)
+    document = reopened._read_locked()
+    active = document["worktrees"][lifecycle_module._binding_key(_binding_value)]["active_uses"]
+    assert active[0]["lease_id"] == lease.lease_id
+    assert document["native_associations"][token.reference_id]["phase"] == "associated"
+
+
+@pytest.mark.parametrize("case", ["missing_join", "live_process"])
+def test_native_reentry_keeps_absent_or_live_rows_protected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str
+) -> None:
+    state_path, binding, lease, token = _persist_joined_native_use(tmp_path, monkeypatch)
+    document = json.loads(state_path.read_text(encoding="utf-8"))
+    row = document["native_associations"][token.reference_id]
+    if case == "missing_join":
+        row.pop("admission_join")
+        row["revision"] = row["token"]["revision"]
+    state_path.write_text(json.dumps(document), encoding="utf-8")
+    monkeypatch.setattr(runtime_process, "g5_scope_is_empty", lambda _scope: True)
+    monkeypatch.setattr(
+        lifecycle_module,
+        "_process_is_active",
+        lambda _process: case == "live_process",
+    )
+
+    reopened = _reopened_json_lifecycle_store(state_path)
+    assert reopened.reconcile_native_runtime_ends(now=4) == ()
+    persisted = reopened._read_locked()
+    active = persisted["worktrees"][lifecycle_module._binding_key(binding)]["active_uses"]
+    assert active[0]["lease_id"] == lease.lease_id
+    assert persisted["native_associations"][token.reference_id]["phase"] == "associated"
+    assert reopened.maintenance_global_reference_reasons() == (
+        "native_reference_active",
+    )
 
 
 def _begin_use_and_exit(
@@ -195,6 +399,7 @@ def _complete_use(
     session_id: str = "session.test",
     now: int = 1,
     slice_path: str = "/the-hive.slice",
+    runner: subprocess.Popen[bytes] | None = None,
 ) -> UseLease:
     lease = store.begin_use(
         binding,
@@ -230,7 +435,16 @@ def _complete_use(
         patch.object(runtime_process, "_CGROUP_ROOT", cgroup_root),
         patch.object(runtime_process, "_systemctl", fake_systemctl),
     ):
-        evidence = G5ScopeBindingEvidence.capture(lease, scope, now=now + 1)
+        if runner is None:
+            evidence = G5ScopeBindingEvidence.capture(lease, scope, now=now + 1)
+        else:
+            adapter = SystemdUserCgroupAdapter()
+            with patch.object(
+                SystemdUserCgroupAdapter, "verified_runner_pid", return_value=runner.pid
+            ):
+                evidence = G5ScopeBindingEvidence.capture(
+                    lease, scope, now=now + 1, adapter=adapter
+                )
         lease = store.bind_g5_runtime(lease, evidence, now=now + 1)
         reopened = WorktreeLifecycleStore(
             HiveStateStore(binding.canonical_source_path.parent / "state")
@@ -244,9 +458,179 @@ def _complete_use(
             "populated 0\nfrozen 0\n", encoding="ascii"
         )
         (cgroup / "cgroup.procs").write_text("", encoding="ascii")
+        if runner is not None:
+            assert lease.runtime_process is not None
+            assert lease.runtime_process.pid == runner.pid
+            with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
+                RuntimeEndEvidence.observe(lease, now=now + 2)
+            runner.terminate()
+            runner.wait(timeout=5)
         end_evidence = RuntimeEndEvidence.observe(lease, now=now + 2)
         store.end_use(lease, end_evidence, now=now + 3)
     return lease
+
+
+def test_native_admission_join_persists_both_independent_lease_ids_and_fence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binding = _binding(tmp_path)
+    owner = lifecycle_module._current_process_identity()
+    unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
+    scope = runtime_process.G5ScopeIdentity(
+        unit, f"/the-hive.slice/{unit}", secrets.token_hex(16), 1, 2
+    )
+    lease = UseLease(
+        "use-lease-generated-independently", binding, "principal.test",
+        "session.test", "assignment.test", 4, 7, owner,
+        lifecycle_module.RuntimeProcessIdentity(123, 456, "boot", 123, "a" * 64),
+        scope, 1,
+    )
+    token = lifecycle_module.NativeAssociation("native.test", "b" * 48, 1, owner)
+    row = {
+        "token": asdict(token),
+        "lease": {**lifecycle_module._lease_payload(lease),
+                  "binding": lifecycle_module._binding_payload(binding)},
+        "revision": 1,
+        "phase": "associated",
+        "created_at": 2,
+        "runtime_end": None,
+        "retirement_claim": None,
+        "native_coverage": "unissued",
+        "pin_resume_service_coverage": "unissued",
+    }
+    tree = {"active_uses": [lifecycle_module._lease_payload(lease)]}
+    document = {"revision": 8, "native_references": [{"reference_id": "native.test"}],
+                "native_associations": {"native.test": row}}
+    store = WorktreeLifecycleStore.__new__(WorktreeLifecycleStore)
+    store._owner_entry = lambda **_kwargs: nullcontext()
+    store._read_locked = lambda: document
+    store._write_locked = lambda _document: None
+    store._get_tree = lambda *_args, **_kwargs: tree
+    monkeypatch.setattr(lifecycle_module, "_validate_live_binding", lambda _binding: None)
+    monkeypatch.setattr(runtime_process, "bind_g5_scope", lambda *_args: scope)
+    assert lifecycle_module._native_associations(document)[token.reference_id].get(
+        "admission_join"
+    ) is None
+
+    store.bind_native_admission(
+        lease,
+        reference_id=token.reference_id,
+        admission_id="admission.test",
+        admission_revision=9,
+        agent_lease_id="agent-lease-generated-independently",
+        execution_binding_id="native-binding.test",
+        expected_revision=token.revision,
+        now=3,
+    )
+
+    join = row["admission_join"]
+    assert join["agent_lease_id"] != join["use_lease_id"]
+    assert join["use_lease_id"] == lease.lease_id
+    assert join["admission_revision"] == 9
+    assert (join["use_lease_revision"], join["use_lease_fence"]) == (4, 7)
+    assert row["revision"] == 2
+    persisted = lifecycle_module._native_associations(document)[token.reference_id]
+    assert persisted["lease"]["runtime_process"] == asdict(lease.runtime_process)
+    assert persisted["lease"]["runtime_scope"] == asdict(scope)
+
+    row.update(
+        phase="runtime_ended_retained",
+        revision=3,
+        runtime_end={"scope": asdict(scope), "observed_at": 4},
+    )
+    retained = lifecycle_module._native_associations(document)[token.reference_id]
+    assert retained["phase"] == "runtime_ended_retained"
+    assert retained["admission_join"]["execution_binding_id"] == "native-binding.test"
+    assert document["native_references"]  # A crash before registry release stays protected.
+
+    for stale in (
+        replace(lease, lease_id="agent-lease-generated-independently"),
+        replace(lease, revision=lease.revision - 1),
+    ):
+        with pytest.raises(WorktreeLifecycleError, match="use_lease_stale"):
+            store.bind_native_admission(
+                stale,
+                reference_id=token.reference_id,
+                admission_id="admission.other",
+                admission_revision=10,
+                agent_lease_id="agent-lease-other",
+                execution_binding_id="native-binding.other",
+                expected_revision=2,
+                now=4,
+            )
+
+
+@pytest.mark.parametrize("incarnation_change", [False, True])
+def test_native_original_process_identity_is_bound_from_held_scope_handle(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    incarnation_change: bool,
+) -> None:
+    binding = _binding(tmp_path)
+    owner = lifecycle_module._current_process_identity()
+    unit = f"the-hive-resource-{secrets.token_hex(16)}.scope"
+    scope_fd = os.open(binding.canonical_source_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        scope_stat = os.fstat(scope_fd)
+        scope = runtime_process.G5ScopeIdentity(
+            unit, f"/the-hive.slice/{unit}", secrets.token_hex(16),
+            scope_stat.st_dev, scope_stat.st_ino,
+        )
+        lease = UseLease(
+            "use-lease-native-source", binding, "principal.test", "session.test",
+            "assignment.test", 4, 7, owner, None, scope, 1,
+        )
+        identity = lifecycle_module.RuntimeProcessIdentity(
+            123, 456, "boot", 123, "a" * 64
+        )
+        changed_identity = lifecycle_module.RuntimeProcessIdentity(
+            123, 457, "boot", 123, "a" * 64
+        )
+        original = NativeOriginal(Mock(), -1, -1, -1, scope_fd, 123, scope.control_group)
+        original.verify_running = Mock()
+        tree = {"revision": 4, "fence": 7,
+                "active_uses": [lifecycle_module._lease_payload(lease)]}
+        document = {"revision": 8}
+        store = WorktreeLifecycleStore.__new__(WorktreeLifecycleStore)
+        store._owner_entry = lambda **_kwargs: nullcontext()
+        store._read_locked = lambda: document
+        store._write_locked = lambda _document: None
+        store._get_tree = lambda *_args, **_kwargs: tree
+        monkeypatch.setattr(lifecycle_module, "_validate_live_binding", lambda _binding: None)
+        identities = [
+            identity,
+            changed_identity if incarnation_change else identity,
+            identity,
+        ]
+        monkeypatch.setattr(
+            lifecycle_module,
+            "_runtime_process_identity",
+            lambda _pid: identities.pop(0) if identities else identity,
+        )
+        monkeypatch.setattr(lifecycle_module, "_runtime_reference_count", lambda *_args: 0)
+        monkeypatch.setattr(lifecycle_module, "_g5_scope_reference_count", lambda *_args: 1)
+
+        if incarnation_change:
+            with pytest.raises(
+                WorktreeLifecycleError, match="runtime_binding_evidence_mismatch"
+            ):
+                store.bind_native_original_runtime(lease, original, now=2)
+            assert original.verify_running.call_count == 3
+            assert tree["active_uses"] == [lifecycle_module._lease_payload(lease)]
+            return
+
+        bound = store.bind_native_original_runtime(lease, original, now=2)
+
+        # Liveness is checked around repeated full-incarnation snapshots and
+        # once more immediately before the durable write.
+        assert original.verify_running.call_count == 5
+        assert bound.runtime_process == identity
+        assert (bound.revision, bound.fence) == (5, 8)
+        assert tree["active_uses"] == [lifecycle_module._lease_payload(bound)]
+        with pytest.raises(WorktreeLifecycleError, match="use_lease_stale"):
+            store.bind_native_original_runtime(lease, original, now=3)
+    finally:
+        os.close(scope_fd)
 
 
 def test_full_user_manager_scope_persists_and_retires_after_cgroup_empty(
@@ -270,12 +654,39 @@ def test_full_user_manager_scope_persists_and_retires_after_cgroup_empty(
     )
 
 
-def test_unknown_worktree_is_not_claimed_as_attested_unused(tmp_path: Path) -> None:
+def test_missing_lifecycle_owner_fails_closed(tmp_path: Path) -> None:
     binding = _binding(tmp_path)
     store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
 
-    with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unknown"):
-        store.claim_maintenance(binding, now=1)
+    with pytest.raises(WorktreeLifecycleError, match="lifecycle_source_unavailable"):
+        _complete_use(store, binding, now=1)
+
+
+def test_unknown_worktree_is_not_claimed_as_attested_unused(tmp_path: Path) -> None:
+    fixture = create_owner_fixture(tmp_path)
+    try:
+        with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unknown"):
+            fixture.store.claim_maintenance(fixture.binding, now=1)
+    finally:
+        fixture.close()
+
+
+def test_empty_scope_cannot_retire_while_the_original_runner_is_live(tmp_path: Path) -> None:
+    binding = _binding(tmp_path)
+    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    nested = binding.canonical_source_path / "nested"
+    nested.mkdir()
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+        cwd=nested,
+        stdin=subprocess.PIPE,
+    ) as runner:
+        try:
+            lease = _complete_use(store, binding, runner=runner)
+            assert store.active_use_for_assignment(lease.assignment_id) is None
+        finally:
+            if runner.poll() is None:
+                runner.kill()
 
 
 def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
@@ -309,6 +720,33 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
     assert store.snapshot().active_uses == ()
     assert store.temporary_producers(binding) == ()
     assert store.last_use_ended_at(binding) is None
+
+
+def test_project_temporary_producer_keeps_run_identity_and_private_disk(
+    tmp_path: Path,
+) -> None:
+    binding = _binding(tmp_path)
+    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    _register_origin(store, binding, tmp_path)
+    base = tmp_path / ".hive" / "tmp"
+    base.mkdir(mode=0o700, parents=True)
+    lease = store.begin_use(
+        binding,
+        principal_id="principal.project",
+        session_id="session.project",
+        assignment_id="assignment.project",
+        now=10,
+    )
+
+    producer = store.create_temporary_producer(lease, now=11, project_tmp_root=base)
+
+    assert producer.parent == base
+    disk = producer / "disk"
+    assert disk.is_dir()
+    assert disk.stat().st_mode & 0o777 == 0o700
+    store.abort_temporary_producer_before_spawn(lease, producer, now=12)
+    assert not producer.exists()
+    assert store.active_use_for_assignment(lease.assignment_id) is None
 
 
 def test_pre_spawn_abort_keeps_changed_or_runtime_bound_temp_protected(

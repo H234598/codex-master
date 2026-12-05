@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime
+import hashlib
 import json
 import os
 import subprocess
 import sys
 import tempfile
+import tomllib
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -286,6 +288,257 @@ def test_ollama_home_uses_bounded_codex_profile_and_model_catalog() -> None:
     assert catalog["models"][0]["context_window"] == 131072
     assert catalog["models"][0]["supports_parallel_tool_calls"] is False
 
+
+@pytest.mark.parametrize("interrupt_after_cas", (False, True))
+def test_unchanged_ollama_series_migrates_legacy_common_without_replacing_homes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_after_cas: bool
+) -> None:
+    pool = tmp_path / "pool"
+    monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(server, "AGENT_POOL_ROOT", pool)
+    monkeypatch.setattr(server, "pool_home_processes", lambda _home: [])
+    synthetic_native = _runner(tmp_path)
+    monkeypatch.setattr(server, "_canonical_codex_wrapper_path", lambda: synthetic_native)
+    monkeypatch.setattr(server, "_native_codex_cli_path_from_wrapper", lambda path: path)
+    monkeypatch.setattr(server, "_attested_native_codex_payload_path", lambda path: path)
+    options = dict(
+        prefix="o-a",
+        count=2,
+        runner="codex_cli",
+        provider="ollama_local",
+        model="llama3.2:3b",
+        account_id=None,
+        skill_profile="worker",
+        task_profile="simple_only",
+    )
+    markers = {}
+    preserved = {}
+    legacy_configs = {}
+    with server.temporary_agent_inventory(None):
+        created = server.fleet_series_apply(
+            **options, expected_generation=1, codex_executable=synthetic_native
+        )
+        for home in (pool / "o-a1", pool / "o-a2"):
+            marker_path = home / ".codex-fleet-agent.json"
+            marker = json.loads(marker_path.read_text())
+            marker.pop("common_policy")
+            marker["schema_version"] = 1
+            for name in ("AGENTS.md", "AGENTS.class-worker.md"):
+                old = b"previous Hive instructions\n"
+                (home / name).write_bytes(old)
+                marker["files"][name] = hashlib.sha256(old).hexdigest()
+            markers[marker_path] = json.dumps(marker).encode()
+            marker_path.write_bytes(markers[marker_path])
+            if interrupt_after_cas:
+                config = home / "config.toml"
+                config.write_text(
+                    'service_tier = "default"\n'
+                    'model = "llama3.2:3b"\n'
+                    'approval_policy = "never"\n'
+                    'sandbox_mode = "danger-full-access"\n'
+                    'model_provider = "ollama-launch"\n'
+                    '[model_providers.ollama-launch]\n'
+                    'name = "Ollama"\n'
+                    'base_url = "http://127.0.0.1:11434/v1/"\n'
+                    'wire_api = "responses"\n'
+                    '[tui]\n'
+                    'animations = false\n'
+                    f'[projects.{json.dumps(str(home))}]\n'
+                    'trust_level = "trusted"\n'
+                )
+                legacy_configs[config] = tomllib.loads(config.read_text())
+            auth = home / "auth.json"
+            auth.write_bytes(b"{}")
+            auth.chmod(0o600)
+            for name in ("codex", "config.toml", "model.json", "auth.json"):
+                path = home / name
+                if path not in legacy_configs:
+                    preserved[path] = (path.read_bytes(), path.stat().st_ino)
+
+        before = server.current_fleet_service().load()
+        if interrupt_after_cas:
+            config = pool / "o-a1/config.toml"
+            original_config = config.read_bytes()
+            config.write_bytes(original_config.replace(b"animations = false", b"animations = 0"))
+            with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+                server.fleet_series_plan(**options, expected_generation=before.generation)
+            config.write_bytes(original_config)
+            marker_path = pool / "o-a1/.codex-fleet-agent.json"
+            malformed = json.loads(markers[marker_path])
+            malformed["files"]["config.toml"] = None
+            marker_path.write_text(json.dumps(malformed))
+            with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+                server.fleet_series_plan(**options, expected_generation=before.generation)
+            marker_path.write_bytes(markers[marker_path])
+        missing = pool / "o-a2"
+        moved = tmp_path / "temporarily-missing"
+        missing.rename(moved)
+        with pytest.raises(server.AgentError, match="fleet_ollama_common_mixed_materialization"):
+            server.fleet_series_plan(**options, expected_generation=before.generation)
+        moved.rename(missing)
+        plan = server.fleet_series_plan(
+            **options, expected_generation=created["generation"]
+        )
+        assert plan["update_count"] == 2
+        assert all(path.read_bytes() == data for path, data in markers.items())
+
+        monkeypatch.setattr(server, "_fleet_tmux_state", lambda _session: "running")
+        with pytest.raises(server.AgentError, match="fleet_agent_running"):
+            server.fleet_series_apply(**options, expected_generation=before.generation)
+        assert server.current_fleet_service().load() == before
+        assert all(path.read_bytes() == data for path, data in markers.items())
+
+        monkeypatch.setattr(server, "_fleet_tmux_state", lambda _session: "stopped")
+        if interrupt_after_cas:
+            class Interrupted(BaseException):
+                pass
+
+            apply_inplace = server.apply_q_series_update
+
+            def fault(phase: str) -> None:
+                if phase == "after_cas":
+                    raise Interrupted
+
+            def interrupt(updates, **kwargs):
+                return apply_inplace(updates, **kwargs, _fault=fault)
+
+            monkeypatch.setattr(server, "apply_q_series_update", interrupt)
+            with pytest.raises(Interrupted):
+                server.fleet_series_apply(**options, expected_generation=before.generation)
+            assert server.fleet_recovery_status()["state"] == "inplace_pending"
+            model_catalog = pool / "o-a1/model.json"
+            model_catalog.write_bytes(b'{"models":[]}')
+            with pytest.raises(server.FleetInplaceUpdateError):
+                server.fleet_recovery_retry()
+            assert server.fleet_recovery_status()["state"] == "inplace_pending"
+            model_catalog.write_bytes(preserved[model_catalog][0])
+            assert server.fleet_recovery_retry()["state"] == "ready"
+        else:
+            result = server.fleet_series_apply(**options, expected_generation=before.generation)
+            assert result["updated_count"] == 2
+            assert result["created_count"] == result["removed_count"] == 0
+        after = server.current_fleet_service().load()
+        assert after.generation == before.generation + 1
+        assert after.series == before.series
+        assert not server.fleet_recovery_status()["blocking"]
+        assert server.fleet_series_plan(
+            **options, expected_generation=after.generation
+        )["keep_count"] == 2
+
+    for path in markers:
+        assert json.loads(path.read_text())["schema_version"] == 2
+        assert "Terra ist in jeder Version gesperrt." in (path.parent / "AGENTS.md").read_text()
+    assert {
+        path: (path.read_bytes(), path.stat().st_ino) for path in preserved
+    } == preserved
+    for path, config in legacy_configs.items():
+        assert tomllib.loads(path.read_text()) == config | {
+            "model_catalog_json": str(path.parent / "model.json"),
+            "features": {"daemon_auto_start": False},
+        }
+
+
+
+@pytest.mark.parametrize("interrupt_after_cas", (False, True))
+def test_unchanged_gemini_series_migrates_existing_home_only(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt_after_cas: bool
+) -> None:
+    from the_hive.fleet_registry import AuthKind, FleetAccount, FleetSnapshot, LimitState, SecretState
+
+    pool = tmp_path / "pool"
+    monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "state")
+    monkeypatch.setattr(server, "AGENT_POOL_ROOT", pool)
+    monkeypatch.setattr(server, "pool_home_processes", lambda _home: [])
+    monkeypatch.setattr(server, "_fleet_tmux_state", lambda _session: "stopped")
+    options = dict(prefix="h", count=1, runner="gemini_cli", provider="gemini_api",
+                   model="auto", account_id="fixture", skill_profile="worker")
+    with server.temporary_agent_inventory(None):
+        service = server.current_fleet_service()
+        account = FleetAccount(
+            "fixture", "Account", Provider.GEMINI_API, AuthKind.API_KEY,
+            SecretState.CONFIGURED, LimitState.READY, True, None, datetime.now(UTC).isoformat(), None,
+        )
+        service.commit_snapshot(FleetSnapshot(1, 2, (account,), ()), expected_generation=1)
+        server.fleet_series_apply(**options, expected_generation=2, gemini_executable=_runner(tmp_path))
+        home = pool / "h1"
+        journal_marker = home / server.FLEET_AGENT_MARKER_FILE
+        payload = json.loads(journal_marker.read_bytes())
+        payload.pop("common_policy")
+        payload["schema_version"] = 1
+        for name in (".gemini/GEMINI.md", ".gemini/AGENTS.class-worker.md"):
+            (home / name).write_bytes(b"old common test fixture")
+            payload["files"][name] = hashlib.sha256(b"old common test fixture").hexdigest()
+        journal_marker.write_bytes(json.dumps(payload).encode())
+        history = home / ".gemini/history/project/session.json"
+        history.parent.mkdir(parents=True, mode=0o700)
+        history.parent.parent.chmod(0o700)
+        history.write_bytes(b"preserved session")
+        history.chmod(0o600)
+        residue = home / "skills/.portable/agents/autofix"
+        for path in (residue.parents[2], residue.parents[1], residue.parent, residue):
+            path.mkdir(mode=0o700, exist_ok=True)
+        managed_skill = residue.parent / "owned-fixture/SKILL.md"
+        managed_skill.parent.mkdir(mode=0o700)
+        managed_skill.write_bytes(b"existing managed skill")
+        managed_skill.chmod(0o600)
+        skill_name = managed_skill.relative_to(home).as_posix()
+        payload["files"][skill_name] = hashlib.sha256(managed_skill.read_bytes()).hexdigest()
+        payload["managed_files"] = sorted(payload["files"])
+        journal_marker.write_bytes(json.dumps(payload).encode())
+        stable = (home, home / ".gemini", history, home / "gemini", home / ".gemini/settings.json", residue, managed_skill)
+        before_inodes = [path.stat().st_ino for path in stable]
+        installed = service.load()
+        active_leaf = residue / "SKILL.md"
+        active_leaf.write_bytes(b"not managed by this home")
+        active_leaf.chmod(0o600)
+        with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+            server.fleet_series_plan(**options, expected_generation=installed.generation)
+        active_leaf.unlink()
+        plan = server.fleet_series_plan(**options, expected_generation=installed.generation)
+        assert (plan["create_count"], plan["update_count"], plan["remove_count"]) == (0, 1, 0)
+
+        if not interrupt_after_cas:
+            before_marker = journal_marker.read_bytes()
+            unexpected = home / "unmanaged"
+            unexpected.mkdir(mode=0o700)
+            with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+                server.fleet_series_apply(**options, expected_generation=installed.generation)
+            assert service.load() == installed
+            assert journal_marker.read_bytes() == before_marker
+            assert unexpected.is_dir()
+            unexpected.rmdir()
+
+        if interrupt_after_cas:
+            class Crash(BaseException):
+                pass
+
+            apply_inplace = server.apply_q_series_update
+
+            def fault(phase: str) -> None:
+                if phase == "after_cas":
+                    raise Crash
+
+            def interrupt(updates, **kwargs):
+                return apply_inplace(updates, **kwargs, _fault=fault)
+
+            monkeypatch.setattr(server, "apply_q_series_update", interrupt)
+            with pytest.raises(Crash):
+                server.fleet_series_apply(**options, expected_generation=installed.generation)
+            assert server.fleet_recovery_status()["state"] == "inplace_pending"
+            assert server.fleet_recovery_retry()["state"] == "ready"
+        else:
+            result = server.fleet_series_apply(**options, expected_generation=installed.generation)
+            assert (result["created_count"], result["updated_count"], result["removed_count"]) == (0, 1, 0)
+
+        after = service.load()
+        assert after.generation == installed.generation + 1
+        assert after.series == installed.series
+        assert after.accounts == installed.accounts
+        assert [path.stat().st_ino for path in stable] == before_inodes
+        assert history.read_bytes() == b"preserved session"
+        assert json.loads(journal_marker.read_bytes())["schema_version"] == 2
+        assert "Terra ist in jeder Version gesperrt." in (home / ".gemini/GEMINI.md").read_text()
+        assert server.fleet_series_plan(**options, expected_generation=after.generation)["update_count"] == 0
 
 def test_series_disable_is_registry_only_and_removes_from_dispatch_inventory() -> None:
     with tempfile.TemporaryDirectory() as tmp:

@@ -50,7 +50,7 @@
       "budget_key": "sol-latest",
       "family": "sol",
       "rank": 41,
-      "reasoning_levels": ["low", "medium", "high", "xhigh", "max"],
+      "reasoning_levels": ["low", "medium", "high", "xhigh"],
       "default_reasoning": "low",
       "cost_tier": "standard",
       "spawn_behavior": "manual"
@@ -70,7 +70,7 @@
       "budget_key": "astra",
       "family": "astra",
       "rank": 50,
-      "reasoning_levels": ["low", "medium", "high", "xhigh", "max"],
+      "reasoning_levels": ["low", "medium", "high", "xhigh"],
       "default_reasoning": "low",
       "cost_tier": "standard",
       "spawn_behavior": "manual"

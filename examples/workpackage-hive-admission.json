@@ -19,8 +19,8 @@
   "resource": {
     "agent_id": "a17",
     "account_key": "hmac:private-synthetic",
-    "budget_key": "standard",
-    "model_id": "gpt-5.4-mini",
+    "budget_key": "luna",
+    "model_id": "gpt-6-luna",
     "expected_usage_micro": 5000000
   },
   "state": "reserved",

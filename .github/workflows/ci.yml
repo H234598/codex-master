@@ -20,14 +20,14 @@ jobs:
       - name: Set up pinned producer Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
-          python-version: "3.14.8"
+          python-version: "3.15.2"
 
       - name: Install pinned offline producer build backend
         run: |
           # The producer executes this interpreter by FD with -I.
           python -m pip install --disable-pip-version-check "pytest>=8.0" \
             "setuptools @ https://files.pythonhosted.org/packages/95/9c/c510029fc6ef33a6275cd2c5d3cecd6613dfd6aa401d57c54f1c18852ccf/setuptools-84.0.0-py3-none-any.whl#sha256=51a52592b3b99e102b609654876bd65f19f999935166d1352678931132b0c670"
-          echo "THE_HIVE_TEST_CODEX_USAGE_PYTHON=${pythonLocation}/bin/python3.14" >> "${GITHUB_ENV}"
+          echo "THE_HIVE_TEST_CODEX_USAGE_PYTHON=${pythonLocation}/bin/python3.15" >> "${GITHUB_ENV}"
 
       - name: Set up test Python
         uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
@@ -57,7 +57,7 @@ jobs:
 
       - name: Fetch pinned Codex Usage producer source
         env:
-          CODEX_USAGE_COMMIT: f495de4fdae9e99d474a65129028984efb8b555d
+          CODEX_USAGE_COMMIT: 2f63cbec1383bae2d837ddc499ebea5e1d0f141f
         run: |
           producer_root="${RUNNER_TEMP}/codex-usage-test-source"
           git init "${producer_root}"
@@ -244,7 +244,7 @@ jobs:
           node --check cinnamon/applets/the-hive@H234598/applet.js
           node --test tests/test_cinnamon_applet.mjs
 
-      - name: Run pinned producer contract tests with Python 3.14
+      - name: Run pinned producer contract tests with Python 3.15
         run: >-
           PYTHONPATH="src:${THE_HIVE_TEST_CODEX_USAGE_ROOT}/src"
           "${THE_HIVE_TEST_CODEX_USAGE_PYTHON}" -m pytest -q tests/test_usage_snapshot.py

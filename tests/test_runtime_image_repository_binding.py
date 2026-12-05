@@ -149,14 +149,7 @@ def _attested_pool_evidence(now: datetime) -> UsageEvidenceV2:
     )
 
 
-def _p2_runtime_image(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
-    checkout = _p2_checkout(tmp_path)
-    home = tmp_path / "home"
-    home.mkdir(mode=0o700)
-    state_root = home / ".local" / "state" / "codex-master-mcp" / "hive"
-    state_root.parent.mkdir(mode=0o700, parents=True)
-    apply_pilot_provisioning(repository_root=checkout, state_root=state_root)
-
+def _structural_runtime_image(tmp_path: Path) -> tuple[Path, dict[str, object]]:
     installer = runpy.run_path(
         str(ROOT / "scripts" / "the-hive-hive-hourly-probe-install")
     )
@@ -168,6 +161,18 @@ def _p2_runtime_image(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
         generation=TEST_STRUCTURAL_COMMIT,
         commit=TEST_STRUCTURAL_COMMIT,
     )
+    return stage, installer
+
+
+def _p2_runtime_image(tmp_path: Path) -> tuple[Path, Path, dict[str, object]]:
+    checkout = _p2_checkout(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
+    state_root = home / ".local" / "state" / "codex-master-mcp" / "hive"
+    state_root.parent.mkdir(mode=0o700, parents=True)
+    apply_pilot_provisioning(repository_root=checkout, state_root=state_root)
+
+    stage, installer = _structural_runtime_image(tmp_path)
     (stage / "codex-hive.json").write_bytes((checkout / "codex-hive.json").read_bytes())
     (stage / "codex-hive.json").chmod(0o644)
     (stage / ".the-hive-runtime-manifest.json").unlink()
@@ -184,7 +189,7 @@ def test_user_runtime_cli_refuses_root_gate_install_without_mutation(
     tmp_path: Path,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    stage, _state_root, _installer = _p2_runtime_image(tmp_path)
+    stage, _installer = _structural_runtime_image(tmp_path)
     staged_server = runpy.run_path(str(stage / "src" / "the_hive" / "server.py"))
     target = tmp_path / "usr" / "libexec" / "the-hive-resource-scope-gate"
 
@@ -198,14 +203,16 @@ def test_user_runtime_cli_refuses_root_gate_install_without_mutation(
 def test_runtime_stage_validator_rejects_unattested_scope_gate_bytes(
     tmp_path: Path,
 ) -> None:
-    stage, _state_root, installer = _p2_runtime_image(tmp_path)
+    stage, installer = _structural_runtime_image(tmp_path)
+    home = tmp_path / "home"
+    home.mkdir(mode=0o700)
     gate = stage / "bin" / "the-hive-resource-scope-gate"
     gate.write_bytes(gate.read_bytes() + b"# changed after manifest\n")
 
     with pytest.raises(
         installer["InstallError"], match="^install_stage_validation_failed$"
     ):
-        installer["_validate_runtime_image_stage"](stage=stage, home=tmp_path / "home")
+        installer["_validate_runtime_image_stage"](stage=stage, home=home)
 
 
 def _published_launcher_release(

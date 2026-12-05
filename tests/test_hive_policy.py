@@ -33,7 +33,7 @@ def test_loads_canonical_policy_with_complete_file_digest() -> None:
     contract = policy_api.load_common_policy(path)
 
     assert contract.schema_version == 1
-    assert contract.generation == 13
+    assert contract.generation == 15
     assert contract.common_bytes == expected_bytes
     assert contract.common_digest == hashlib.sha256(expected_bytes).hexdigest()
 
@@ -121,6 +121,20 @@ def test_projects_same_common_bytes_into_distinct_complete_provider_artifacts() 
     assert (
         projection.gemini.artifact_digest == hashlib.sha256(expected_gemini).hexdigest()
     )
+
+
+def test_provider_projections_keep_their_digest_across_runtime_generations(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    policy_api = load_policy_api()
+    contract = policy_api.load_common_policy()
+    projections = []
+    for generation in ("a" * 40, "b" * 40):
+        module = tmp_path / "generations" / generation / "src/the_hive/hive_policy.py"
+        monkeypatch.setattr(policy_api, "__file__", str(module))
+        projections.append(contract.project("worker"))
+
+    assert projections[0] == projections[1]
 
 
 @pytest.mark.parametrize("profile", ["", "../worker", "Worker", "worker.md", "a" * 65])

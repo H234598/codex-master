@@ -1,0 +1,23 @@
+[Unit]
+Description=Hive read-only worktree reference observer
+
+[Service]
+Type=exec
+Nice=19
+IOSchedulingClass=idle
+User=root
+Group=root
+EnvironmentFile=/etc/the-hive/worktree-reference-observer.conf
+ExecStart=/usr/bin/python3 -I /usr/local/libexec/the-hive/maintenance_reference_scan.py ${THE_HIVE_WORKTREE_REFERENCE_UID}
+StandardInput=socket
+StandardOutput=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ProtectKernelTunables=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=CAP_SYS_PTRACE CAP_DAC_READ_SEARCH CAP_CHECKPOINT_RESTORE
+SystemCallFilter=~ptrace process_vm_readv process_vm_writev pidfd_getfd clone3
+RuntimeMaxSec=30s
+MemoryMax=256M

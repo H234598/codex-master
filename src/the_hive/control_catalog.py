@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import math
+import re
 
 from collections import Counter
 from collections.abc import Iterable, Mapping
@@ -17,6 +18,7 @@ MAX_DESCRIPTOR_NAME_CHARS = 128
 MAX_DESCRIPTOR_TEXT_CHARS = 2_000
 MAX_SUPPORTED_STRING_CHARS = 16_384
 MAX_SUPPORTED_ARRAY_ITEMS = 1_000
+_SHA256_HEX = r"[0-9a-f]{64}"
 
 
 class CatalogError(ValueError):
@@ -59,6 +61,7 @@ class FieldDescriptor:
     max_items: int | None = None
     item_max_length: int | None = None
     unique_items: bool = False
+    sha256_hex: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -188,7 +191,7 @@ RISK_BY_TOOL = MappingProxyType(
 )
 
 _ROOT_KEYWORDS = frozenset({"type", "required", "properties", "additionalProperties"})
-_STRING_KEYWORDS = frozenset({"type", "description", "default", "enum", "maxLength"})
+_STRING_KEYWORDS = frozenset({"type", "description", "default", "enum", "maxLength", "pattern"})
 _INTEGER_KEYWORDS = frozenset(
     {"type", "description", "default", "enum", "minimum", "maximum"}
 )
@@ -301,6 +304,8 @@ def _normalize_value(
             raise error_type(f"{label} must be one of the supported values")
         if field.max_length is not None and len(value) > field.max_length:
             raise error_type(f"{label} must not exceed {field.max_length} characters")
+        if field.sha256_hex and re.fullmatch(_SHA256_HEX, value) is None:
+            raise error_type(f"{label} must be a lowercase hexadecimal SHA-256 digest")
         return value
     if field.kind is FieldKind.INTEGER:
         if isinstance(value, bool) or not isinstance(value, int):
@@ -369,6 +374,7 @@ def _with_default(field: FieldDescriptor, schema: Mapping[str, Any]) -> FieldDes
         min_items=field.min_items,
         max_items=field.max_items,
         item_max_length=field.item_max_length,
+        sha256_hex=field.sha256_hex,
     )
 
 
@@ -385,6 +391,9 @@ def _compile_field(name: str, raw_schema: Any, required: bool) -> FieldDescripto
         max_length = _optional_non_negative_int(schema, "maxLength", label)
         if max_length is not None and max_length > MAX_SUPPORTED_STRING_CHARS:
             raise SchemaError(f"{label} maxLength exceeds supported bound")
+        sha256_hex = "pattern" in schema
+        if sha256_hex and (schema["pattern"] != f"^{_SHA256_HEX}$" or max_length != 64):
+            raise SchemaError(f"{label} uses an unsupported string pattern")
         enum = _enum_values(schema, label, str)
         if max_length is None and not enum:
             raise SchemaError(f"{label} string input is unbounded")
@@ -395,6 +404,7 @@ def _compile_field(name: str, raw_schema: Any, required: bool) -> FieldDescripto
             description=description,
             enum=enum,
             max_length=max_length,
+            sha256_hex=sha256_hex,
         )
     elif value_type == "integer":
         _reject_unknown_keywords(schema, _INTEGER_KEYWORDS, label)

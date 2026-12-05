@@ -1,0 +1,261 @@
+"""Owned G5-to-Codex handles, not an admission or context issuer.
+
+Only the scope adapter calls ``receive`` while its original gate is held.
+SO_PEERCRED identifies that gate. Its *own* transferred pidfd survives exec;
+every subsequent protocol fragment additionally needs SCM_CREDENTIALS from
+that same process, and the executed ELF is checked against the held file.
+"""
+
+from __future__ import annotations
+
+import array
+import errno
+import json
+import os
+import select
+import socket
+import stat
+import struct
+import time
+from typing import Any
+from threading import RLock
+
+_UNCLAIMED: set[NativeOriginal] = set()
+_UNCLAIMED_LOCK = RLock()
+
+
+class NativeBindingError(RuntimeError):
+    pass
+
+
+class NativeOriginal:
+    def __init__(self, connection: socket.socket, pidfd: int, executable: int,
+                 project: int, scope: int, pid: int, control_group: str) -> None:
+        self.connection = connection
+        self.pidfd = pidfd
+        self.executable = executable
+        self.project = project
+        self.scope = scope
+        self.pid = pid
+        self.control_group = control_group
+        self._closed = False
+        self._claimed = False
+        self._systemd_retired = False
+        self._state_lock = RLock()
+
+    @classmethod
+    def receive(cls, connection: socket.socket, *, executable: int,
+                project: int, control_group: str) -> NativeOriginal:
+        """Consume an FD from the still-held original gate, never reopen a PID."""
+        owned: list[int] = []
+        try:
+            pid, uid, _ = struct.unpack("3i", connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
+            if pid <= 0 or uid != os.getuid():
+                raise NativeBindingError("native_original_peer")
+            data, ancillary, flags, _ = connection.recvmsg(9, socket.CMSG_SPACE(4))
+            for level, kind, raw in ancillary:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    descriptors = array.array("i")
+                    descriptors.frombytes(raw[:len(raw) - len(raw) % descriptors.itemsize])
+                    owned.extend(descriptors)
+            if (flags or len(ancillary) != 1
+                    or ancillary[0][:2] != (socket.SOL_SOCKET, socket.SCM_RIGHTS)):
+                raise NativeBindingError("native_original_handles")
+            while len(data) < 9:
+                part = connection.recv(9 - len(data))
+                if not part:
+                    raise NativeBindingError("native_original_eof")
+                data += part
+            if data != b"original\n" or len(owned) != 1:
+                raise NativeBindingError("native_original_handles")
+            os.set_inheritable(owned[0], False)
+            # fdinfo is read only for the FD just transferred by our own gate.
+            with open(f"/proc/self/fdinfo/{owned[0]}", encoding="ascii") as info:
+                fields = dict(line.strip().split(":", 1) for line in info if ":" in line)
+            if int(fields.get("Pid", "-1")) != pid:
+                raise NativeBindingError("native_original_pidfd")
+            owned.extend([os.dup(executable), os.dup(project)])
+            owned.append(os.open("/sys/fs/cgroup" + control_group,
+                                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW))
+            if not stat.S_ISDIR(os.fstat(owned[2]).st_mode):
+                raise NativeBindingError("native_original_project")
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            result = cls(connection, *owned, pid, control_group)
+            owned = []
+            with _UNCLAIMED_LOCK:
+                _UNCLAIMED.add(result)
+            return result
+        finally:
+            for descriptor in owned:
+                os.close(descriptor)
+
+    def claim_by_admission_owner(self) -> None:
+        with self._state_lock:
+            if self._closed or self._claimed:
+                raise NativeBindingError("native_original_already_claimed")
+            self._claimed = True
+            with _UNCLAIMED_LOCK:
+                _UNCLAIMED.discard(self)
+
+    def release_exec(self) -> None:
+        self.connection.sendall(b"exec\n")
+
+    def verify_running(self) -> None:
+        if self._closed or select.select([self.pidfd], [], [], 0)[0]:
+            raise NativeBindingError("native_original_exited")
+        held = os.fstat(self.executable)
+        actual = os.stat(f"/proc/{self.pid}/exe")
+        if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
+            raise NativeBindingError("native_original_elf")
+        with open(f"/proc/{self.pid}/cgroup", "rb") as source:
+            if source.read(4097) != b"0::" + self.control_group.encode("ascii") + b"\n":
+                raise NativeBindingError("native_original_scope")
+        current = os.stat("/sys/fs/cgroup" + self.control_group, follow_symlinks=False)
+        held_scope = os.fstat(self.scope)
+        if (current.st_dev, current.st_ino) != (held_scope.st_dev, held_scope.st_ino):
+            raise NativeBindingError("native_original_scope_replaced")
+
+    def read(self, *, initial_timeout: float | None = None) -> dict[str, Any]:
+        """One JSON line; reject pipelining and credentials from a hook child."""
+        data = bytearray()
+        deadline = None
+        self.connection.settimeout(initial_timeout)
+        while len(data) <= 65536:
+            part, ancillary, flags, _ = self.connection.recvmsg(
+                1, socket.CMSG_SPACE(struct.calcsize("3i")))
+            for level, kind, raw in ancillary:
+                if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                    descriptors = array.array("i")
+                    descriptors.frombytes(raw[:len(raw) - len(raw) % descriptors.itemsize])
+                    for descriptor in descriptors:
+                        os.close(descriptor)
+            if not part or flags or len(ancillary) != 1:
+                raise NativeBindingError("native_frame_credentials")
+            level, kind, raw = ancillary[0]
+            if (level, kind) != (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                raise NativeBindingError("native_frame_credentials")
+            pid, uid, _ = struct.unpack("3i", raw)
+            if pid != self.pid or uid != os.getuid():
+                raise NativeBindingError("native_sender_changed")
+            data.extend(part)
+            if deadline is None:
+                deadline = time.monotonic() + 0.5
+            if part == b"\n":
+                self.verify_running()
+                def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+                    result: dict[str, Any] = {}
+                    for key, value in pairs:
+                        if key in result:
+                            raise NativeBindingError("native_duplicate_key")
+                        result[key] = value
+                    return result
+                message = json.loads(data, object_pairs_hook=unique,
+                                     parse_constant=lambda _: (_ for _ in ()).throw(
+                                         NativeBindingError("native_json_constant")))
+                if type(message) is not dict:
+                    raise NativeBindingError("native_frame_type")
+                return message
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise NativeBindingError("native_frame_timeout")
+            self.connection.settimeout(remaining)
+        raise NativeBindingError("native_frame_size")
+
+    def write(self, message: dict[str, Any]) -> None:
+        raw = json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+        if len(raw) > 65536:
+            raise NativeBindingError("native_reply_size")
+        self.connection.sendall(raw)
+
+    def _scope_directory_removed(self) -> bool:
+        return os.fstat(self.scope).st_nlink == 0
+
+    def family_ended(self) -> bool:
+        """Require both the original pidfd and a terminal cgroup observation."""
+        with self._state_lock:
+            if self._closed or not select.select([self.pidfd], [], [], 0)[0]:
+                return False
+            if self._systemd_retired:
+                return True
+            descriptor = -1
+            try:
+                descriptor = os.open("cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                     dir_fd=self.scope)
+                raw = os.read(descriptor, 4097)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENODEV):
+                    raise
+                return self._scope_directory_removed()
+            finally:
+                if descriptor >= 0:
+                    os.close(descriptor)
+            return len(raw) <= 4096 and b"populated 0\n" in raw.splitlines(keepends=True)
+
+    def _mark_systemd_retired(self) -> None:
+        """Record the G5 owner's acknowledged retirement of this exact scope."""
+        with self._state_lock:
+            if self._closed or not select.select([self.pidfd], [], [], 0)[0]:
+                raise NativeBindingError("native_family_end_unproven")
+            self._systemd_retired = True
+
+    def wait_family_end(self) -> None:
+        """Wait on the held kernel sources. Socket EOF is insufficient."""
+        if self.family_ended():
+            return
+        descriptor = -1
+        try:
+            descriptor = os.open("cgroup.events", os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                                 dir_fd=self.scope)
+            poller = select.poll()
+            poller.register(descriptor, select.POLLPRI | select.POLLERR)
+            poller.register(self.pidfd, select.POLLIN)
+            root_registered = True
+            while True:
+                # Acknowledge the notification before checking both sources.
+                os.lseek(descriptor, 0, os.SEEK_SET)
+                os.read(descriptor, 4097)
+                if self.family_ended():
+                    return
+                if root_registered and select.select([self.pidfd], [], [], 0)[0]:
+                    poller.unregister(self.pidfd)
+                    root_registered = False
+                if any(events & select.POLLNVAL for _, events in poller.poll()):
+                    raise NativeBindingError("native_family_wait_invalid")
+        except OSError as exc:
+            if (exc.errno not in (errno.ENOENT, errno.ENODEV)
+                    or not self._scope_directory_removed()):
+                raise
+            select.select([self.pidfd], [], [])
+            if not self.family_ended():
+                raise NativeBindingError("native_family_end_unproven") from exc
+        finally:
+            if descriptor >= 0:
+                os.close(descriptor)
+
+    def close_after_end(self, *, admission_owner: bool = False) -> None:
+        with self._state_lock:
+            if self._closed:
+                return
+            if self._claimed and not admission_owner:
+                raise NativeBindingError("native_original_claimed")
+            if not self.family_ended():
+                raise NativeBindingError("native_family_end_unproven")
+            self._closed = True
+            self.connection.close()
+            for descriptor in (self.pidfd, self.executable, self.project, self.scope):
+                os.close(descriptor)
+            with _UNCLAIMED_LOCK:
+                _UNCLAIMED.discard(self)
+
+
+def collect_unclaimed_originals() -> None:
+    """Failed starts keep unknown originals; only kernel end permits closure."""
+    with _UNCLAIMED_LOCK:
+        originals = tuple(_UNCLAIMED)
+    for original in originals:
+        try:
+            if original.family_ended():
+                original.close_after_end()
+        except (OSError, RuntimeError, ValueError):
+            pass
