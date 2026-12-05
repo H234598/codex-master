@@ -1314,16 +1314,18 @@ def test_previous_historical_payload_is_checked_at_its_own_generation_time(
 
 
 @pytest.mark.parametrize(
-    ("source_digest", "expected_status"),
+    ("release_id", "source_digest", "expected_status"),
     (
-        ("3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4", "complete"),
-        (SOURCE_DIGEST, "invalid"),
+        ("0.6.542-3ebbb14623bb3b6c", "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4", "complete"),
+        ("0.6.542-a3e7e9bad9e2a02b", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "complete"),
+        ("0.6.542-3ebbb14623bb3b6c", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "invalid"),
+        ("0.6.542-a3e7e9bad9e2a02b", SOURCE_DIGEST, "invalid"),
     ),
 )
 def test_previous_binding_checks_the_attested_producer_pair(
-    evidence: EvidenceTree, source_digest: str, expected_status: str,
+    evidence: EvidenceTree, release_id: str, source_digest: str, expected_status: str,
 ) -> None:
-    add_previous_generation(evidence, producer=("0.6.542-3ebbb14623bb3b6c", source_digest))
+    add_previous_generation(evidence, producer=(release_id, source_digest))
 
     assert read(evidence).status == expected_status
 

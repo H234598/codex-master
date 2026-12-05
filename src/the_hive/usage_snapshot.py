@@ -50,9 +50,15 @@ _PRODUCER_SOURCE_MANIFEST_SHA256 = (
     "3ac86de25534f65689ade4f2ecf29cf2564abeb6911d7582d78adebdbcf00d0b"
 )
 _PRODUCER_RELEASE_ID = "0.6.542-3ac86de25534f656"
-_PREVIOUS_PRODUCER_RELEASE_ID = "0.6.542-3ebbb14623bb3b6c"
-_PREVIOUS_PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4"
+_HISTORICAL_PRODUCER_IDENTITIES = (
+    (
+        "0.6.542-a3e7e9bad9e2a02b",
+        "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
+    ),
+    (
+        "0.6.542-3ebbb14623bb3b6c",
+        "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4",
+    ),
 )
 _RETIRED_SPARK_SOURCE_POOL = "gpt-5.3-codex-spark"
 _AUTHORITY_POOL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
@@ -630,7 +636,7 @@ def _hex(value: object) -> str:
 def _release_id(value: object, *, historical: bool = False) -> str:
     if type(value) is not str or (
         value != _PRODUCER_RELEASE_ID
-        and not (historical and value == _PREVIOUS_PRODUCER_RELEASE_ID)
+        and not (historical and any(value == release for release, _ in _HISTORICAL_PRODUCER_IDENTITIES))
     ):
         raise _Invalid()
     return value
@@ -642,7 +648,7 @@ def _matches_producer_identity(
     identity = (release_id, source_digest)
     return identity == (_PRODUCER_RELEASE_ID, _PRODUCER_SOURCE_MANIFEST_SHA256) or (
         historical
-        and identity == (_PREVIOUS_PRODUCER_RELEASE_ID, _PREVIOUS_PRODUCER_SOURCE_MANIFEST_SHA256)
+        and identity in _HISTORICAL_PRODUCER_IDENTITIES
     )
 
 
