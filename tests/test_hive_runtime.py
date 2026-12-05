@@ -614,6 +614,7 @@ def test_enforced_pilot_gate_does_not_authorize_any_static_usage_or_authority_ev
 def _pilot_readiness_evidence(
     *,
     status: str = "complete",
+    model_id: str = "gpt-6-sol",
     runner_invocable: bool = True,
     supported_in_api: bool = True,
 ) -> UsageEvidenceV2:
@@ -633,7 +634,7 @@ def _pilot_readiness_evidence(
             (
                 ModelInvocabilityV1(
                     "attested-pool",
-                    "gpt-6.1-sol",
+                    model_id,
                     "codex_cli",
                     True,
                     True,
@@ -683,7 +684,7 @@ def test_global_pilot_readiness_is_a_redacted_policy_validated_diagnostic(
     }
     public_text = str(readiness.public())
     assert "attested-pool" not in public_text
-    assert "gpt-6.1-sol" not in public_text
+    assert "gpt-6-sol" not in public_text
     assert "codex_cli" not in public_text
 
     assert (
@@ -795,6 +796,7 @@ def test_global_pilot_readiness_blocks_missing_partial_or_stale_v2(
         "usage_only",
         "uninvocable",
         "api_unavailable",
+        "model_reasoning_cap",
     ),
 )
 def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_runner_evidence(
@@ -826,6 +828,9 @@ def test_global_pilot_readiness_fail_closes_ambiguous_conflicting_mapping_and_ru
     elif variant == "uninvocable":
         evidence = _pilot_readiness_evidence(runner_invocable=False)
         expected = "model_uninvocable"
+    elif variant == "model_reasoning_cap":
+        evidence = _pilot_readiness_evidence(model_id="gpt-6.1-sol")
+        expected = "model_policy_mismatch"
     else:
         evidence = _pilot_readiness_evidence(supported_in_api=False)
         expected = "model_policy_mismatch"
@@ -886,6 +891,18 @@ def test_external_ready_object_cannot_open_enforced_gate_or_bypass_exact_request
     assert enforced_pilot_gate(config, classes, external, now=lambda: NOW) == {
         "allowed": False,
         "reason_code": "pilot_account_attestation_invalid",
+        "raw_output": "not_returned",
+    }
+    legacy_classes = {
+        **classes,
+        "koenigin": replace(
+            classes["koenigin"], allowed_model_families=("terra", "sol"),
+            min_reasoning="medium", max_reasoning="xhigh",
+        ),
+    }
+    assert enforced_pilot_gate(config, legacy_classes, external, now=lambda: NOW) == {
+        "allowed": False,
+        "reason_code": "pilot_config_invalid",
         "raw_output": "not_returned",
     }
     binding = AccountPoolBindingV1("attested-pool", "dynamic-pool", "openai")

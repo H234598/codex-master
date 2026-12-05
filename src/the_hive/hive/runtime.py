@@ -743,9 +743,8 @@ def enforced_pilot_gate(
     queen = classes.get("koenigin")
     queen_ok = (
         isinstance(queen, AgentClassProfile)
-        and queen.allowed_model_families == ("terra", "sol")
-        and queen.min_reasoning == "medium"
-        and queen.max_reasoning == "xhigh"
+        and queen.allowed_model_families == ("sol",)
+        and queen.min_reasoning == queen.max_reasoning == "max"
         and queen.public_lifecycle == "persistent"
         and queen.allowed_lifecycles == ("persistent",)
     )
