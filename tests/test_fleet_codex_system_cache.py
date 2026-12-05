@@ -195,3 +195,46 @@ def test_system_cache_rejects_repeated_directory_entry(
         cache.CodexSystemCacheError, match="fleet_codex_system_cache_invalid"
     ):
         observe(home)
+
+
+def test_attested_native_digest_is_bound_to_the_executable_fd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    executable = tmp_path / "codex"
+    content = b"\x7fELFbenign-fixture"
+    executable.write_bytes(content)
+    executable.chmod(0o755)
+    real_fstat = os.fstat
+    fd = os.open(executable, os.O_RDONLY | os.O_NOFOLLOW)
+    try:
+        from types import SimpleNamespace
+
+        def root_fixture(observed_fd):
+            stat = real_fstat(observed_fd)
+            fields = (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_gid",
+                "st_nlink",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+            )
+            return SimpleNamespace(
+                **{key: getattr(stat, key) for key in fields}, st_uid=0
+            )
+
+        monkeypatch.setattr(cache.os, "fstat", root_fixture)
+        os.lseek(fd, 2, os.SEEK_SET)
+        assert (
+            cache.native_codex_payload_digest(fd) == hashlib.sha256(content).hexdigest()
+        )
+        assert os.lseek(fd, 0, os.SEEK_CUR) == 2
+        executable.chmod(0o777)
+        with pytest.raises(
+            cache.CodexSystemCacheError, match="fleet_codex_system_cache_invalid"
+        ):
+            cache.native_codex_payload_digest(fd)
+    finally:
+        os.close(fd)

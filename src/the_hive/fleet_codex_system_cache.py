@@ -191,6 +191,32 @@ def codex_system_cache_digest(home_fd: int) -> str | None:
     return hashlib.sha256(payload).hexdigest()
 
 
+def native_codex_payload_digest(fd: int) -> str:
+    """Measure the exact executable through the FD used by the Fleet runner."""
+
+    try:
+        before = os.fstat(fd)
+        _require(
+            stat.S_ISREG(before.st_mode)
+            and before.st_uid == 0
+            and before.st_nlink == 1
+            and not before.st_mode & 0o022
+            and bool(before.st_mode & 0o111)
+            and 4 <= before.st_size <= 512 * _MAX_FILE
+            and os.pread(fd, 4, 0) == b"\x7fELF"
+        )
+        digest = hashlib.sha256()
+        for offset in range(0, before.st_size, _MAX_FILE):
+            size = min(_MAX_FILE, before.st_size - offset)
+            chunk = os.pread(fd, size, offset)
+            _require(len(chunk) == size)
+            digest.update(chunk)
+        _require(_identity(os.fstat(fd)) == _identity(before))
+        return digest.hexdigest()
+    except OSError as exc:
+        raise CodexSystemCacheError() from exc
+
+
 def codex_system_cache_state(
     home_id: str, cache_digest: str | None, native_digest: str | None
 ) -> Literal["absent", "current", "vendor_refresh"]:
