@@ -21,7 +21,7 @@ from typing import Protocol
 from the_hive.admission import AdmissionRecord, AdmissionState
 from the_hive.admission_journal import CompletionJournal, CompletionJournalError
 from the_hive.dynamic_pool import exact_pool_authority_revalidation
-from the_hive.usage_snapshot import UsageEvidenceV2
+from the_hive.usage_snapshot import PoolAuthorityV2, UsageEvidenceV2, current_account_quota
 
 
 ADMISSION_RUNTIME_GATES = (
@@ -842,8 +842,30 @@ class ServerAdmissionRuntime:
         binding = admission.resource.account_pool_binding
         if binding is None:
             return True
-        allowed = exact_pool_authority_revalidation(
-            binding,
-            reader=self._pool_authority_reader,
-        )
+        try:
+            evidence = self._pool_authority_reader()
+            if type(evidence) is UsageEvidenceV2 and evidence.status == "partial":
+                allowed = False
+                observed = self._now()
+                if (
+                    isinstance(observed, datetime)
+                    and observed.utcoffset() is not None
+                    and type(evidence.pool_authorities) is tuple
+                    and current_account_quota(
+                        evidence, account_id=binding.account_id,
+                        now=observed.astimezone(timezone.utc),
+                    ) is not None
+                ):
+                    matches = tuple(
+                        item for item in evidence.pool_authorities
+                        if type(item) is PoolAuthorityV2
+                        and item.account_id == binding.account_id
+                        and item.pool_id == binding.pool_id
+                        and item.provider == binding.authority_provider
+                    )
+                    allowed = len(matches) == 1 and matches[0].hive_available is True
+            else:
+                allowed = exact_pool_authority_revalidation(binding, reader=lambda: evidence)
+        except Exception:
+            allowed = False
         return allowed or self._deny("pool_authority_revalidation_denied")

@@ -1,8 +1,8 @@
 """D69 contracts for the immutable dynamic PoolAuthorityV2 binding."""
 
 import ast
-from dataclasses import FrozenInstanceError
-from datetime import datetime, timezone
+from dataclasses import FrozenInstanceError, replace
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -50,7 +50,12 @@ from the_hive.selection import (
     preview_selection,
 )
 from the_hive.selection_service import SelectionService
-from the_hive.usage_snapshot import PoolAuthorityV2, UsageEvidenceV2
+from the_hive.usage_snapshot import (
+    AccountUsageEvidenceV2,
+    CurrentQuotaV2,
+    PoolAuthorityV2,
+    UsageEvidenceV2,
+)
 
 
 NOW = datetime(2026, 9, 14, 12, tzinfo=timezone.utc)
@@ -412,13 +417,23 @@ def test_execution_binding_forward_adapter_rejects_an_admission_without_binding(
         )
 
 
-def test_fresh_revalidation_runs_before_execution_and_the_actual_callback() -> None:
+@pytest.mark.parametrize("report_status", ("complete", "partial"))
+@pytest.mark.parametrize("clock_offset", (0, 1))
+def test_fresh_revalidation_runs_before_execution_and_the_actual_callback(
+    report_status, clock_offset
+) -> None:
+    clock_time = NOW.astimezone(timezone(timedelta(hours=clock_offset)))
     reads: list[str] = []
     callbacks: list[str] = []
 
     def reader() -> UsageEvidenceV2:
         reads.append("reader")
-        return evidence()
+        report = evidence(status=report_status)
+        if report_status == "partial":
+            quota = CurrentQuotaV2(NOW - timedelta(minutes=1), NOW + timedelta(minutes=10), 76.0)
+            account = AccountUsageEvidenceV2("account-one", (), (), (), quota)
+            return replace(report, accounts=(account,))
+        return report
 
     gates = {
         name: lambda _record, name=name: RuntimeGateDecision(True, f"{name}_verified")
@@ -430,7 +445,7 @@ def test_fresh_revalidation_runs_before_execution_and_the_actual_callback() -> N
             callbacks.append("callback") or {"status": "ok"}
         ),
         pool_authority_reader=reader,
-        now=lambda: NOW,
+        now=lambda: clock_time,
     )
     service = SelectionService(
         AdmissionStore(), runtime, now=lambda: NOW, sleeper=lambda _delay: None
@@ -443,9 +458,18 @@ def test_fresh_revalidation_runs_before_execution_and_the_actual_callback() -> N
     assert callbacks == ["callback"]
 
 
-def test_reserve_to_callback_authority_drift_blocks_the_callback() -> None:
+@pytest.mark.parametrize("report_status", ("complete", "partial"))
+def test_reserve_to_callback_authority_drift_blocks_the_callback(report_status) -> None:
     callbacks: list[str] = []
-    values = iter((evidence(), evidence(hive_available=False)))
+
+    def observation(available):
+        report = evidence(status=report_status, hive_available=available)
+        if report_status == "partial":
+            quota = CurrentQuotaV2(NOW - timedelta(minutes=1), NOW + timedelta(minutes=10), 76.0)
+            report = replace(report, accounts=(AccountUsageEvidenceV2("account-one", (), (), (), quota),))
+        return report
+
+    values = iter((observation(True), observation(False)))
     gates = {
         name: lambda _record, name=name: RuntimeGateDecision(True, f"{name}_verified")
         for name in ADMISSION_RUNTIME_GATES

@@ -6,7 +6,7 @@ import os
 import subprocess
 import sys
 from base64 import urlsafe_b64decode
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -201,6 +201,63 @@ def refresh_current_binding(paths: dict[str, Path]) -> None:
     pointer = json.loads(paths["pointer"].read_text(encoding="utf-8"))
     pointer["current_binding_sha256"] = digest(binding_bytes)
     private_file(paths["pointer"], canonical(pointer))
+
+
+@pytest.mark.parametrize(
+    ("status", "remaining", "reset_at", "stale", "short_remaining", "expected"),
+    (
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0),
+        ("partial", 72.0, "2026-09-02T12:00:00Z", False, None, None),
+        ("ok", 0.0, "2026-09-02T12:00:00Z", False, None, None),
+        ("ok", 72.0, "2026-08-31T12:00:30Z", False, None, None),
+        ("ok", 72.0, "2026-09-09T12:00:00Z", False, None, None),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", True, None, None),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, 0.0, None),
+    ),
+    ids=("fresh-no-trend", "partial-account", "exhausted", "elapsed", "outside-window", "stale", "short-window-exhausted"),
+)
+def test_current_weekly_quota_is_independent_of_missing_forecast(
+    status, remaining, reset_at, stale, short_remaining, expected
+) -> None:
+    document = {
+        "accounts": [
+            {
+                "account_id": "synthetic-alpha",
+                "freshness": {
+                    "captured_at": "2026-08-31T12:00:00Z",
+                    "fresh_until": "2026-08-31T12:15:00Z",
+                    "stale": stale,
+                },
+                "limits": [
+                    {
+                        "pool": "main",
+                        "remaining_percent": remaining,
+                        "reset_at": reset_at,
+                        "used_percent": 100.0 - remaining,
+                        "window_seconds": 604800,
+                    },
+                ],
+                "status": status,
+                "tracker_evidence": [],
+            },
+        ],
+        "generated_at": "2026-08-31T12:00:00Z",
+        "schema_version": 2,
+    }
+    if short_remaining is not None:
+        document["accounts"][0]["limits"].insert(0, {
+            "pool": "main",
+            "remaining_percent": short_remaining,
+            "reset_at": "2026-08-31T14:00:00Z",
+            "used_percent": 100.0 - short_remaining,
+            "window_seconds": 18000,
+        })
+    accounts, aggregate, _, _ = usage_snapshot._payload_v2(canonical(document), PRODUCER_NOW)
+
+    assert aggregate == ("stale" if stale else "partial")
+    assert accounts[0].tracker_evidence == ()
+    quota = accounts[0].current_quota
+    assert (quota.weekly_remaining if quota is not None else None) == expected
 
 
 def test_d300_pinned_producer_06542_golden_generation_is_complete(
@@ -796,6 +853,30 @@ def _rebind_without_model_invocability(paths: dict[str, Path]) -> None:
 
 def _model_invocability_projection(*entries: object) -> dict[str, object]:
     return {"capability_schema_version": 1, "entries": list(entries)}
+
+
+def test_model_invocability_can_use_only_the_fresh_partial_account() -> None:
+    now = datetime.now(UTC)
+    quota = usage_snapshot.CurrentQuotaV2(now - timedelta(minutes=1), now + timedelta(minutes=10), 80.0)
+    account = usage_snapshot.AccountUsageEvidenceV2("synthetic-alpha", (), (), (), quota)
+    runner = usage_snapshot.ModelInvocabilityV1("synthetic-alpha", "gpt-6-luna", "codex_cli", True, True, True, True)
+    projection = usage_snapshot.ModelInvocabilityProjectionV1(
+        "complete", "pool_authority-v3.model_capabilities", (runner,)
+    )
+    evidence = usage_snapshot.UsageEvidenceV2(
+        (account,), "partial", None, now, model_invocability=projection
+    )
+
+    def capability(value):
+        return usage_snapshot.find_model_invocability(
+            value, account_id="synthetic-alpha", model_id="gpt-6-luna", runner_id="codex_cli"
+        )
+
+    assert capability(evidence) == runner
+    missing = usage_snapshot.UsageEvidenceV2((), "partial", None, now, model_invocability=projection)
+    assert capability(missing) is None
+    stale = usage_snapshot.UsageEvidenceV2((account,), "stale", None, now, model_invocability=projection)
+    assert capability(stale) is None
 
 
 def test_06538_model_invocability_is_unattested_without_bound_v3_projection(
