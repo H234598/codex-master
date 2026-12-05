@@ -4592,44 +4592,71 @@ def test_publisher_transition_attests_only_the_exact_old_consumer_as_predecessor
 def test_d296_accepts_attested_mixed_availability_without_granting_authority(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    accounts = (
-        "BW_Nufker",
-        "BW_Privat",
-        "BW_Work",
-        "Birthe_Privat",
-        "GPT1",
-        "RH_Privat",
+    accounts = tuple(
+        usage_snapshot.AccountUsageEvidenceV2(name, (), (), ())
+        for name in ("alpha", "bravo")
     )
     authorities = tuple(
         usage_snapshot.PoolAuthorityV2(
-            account_id=account,
-            pool_id="openai",
+            account_id=account.account_id,
+            pool_id=str(index + 1),
             provider="openai",
-            allowed_lifecycles=("ephemeral", "persistent", "session"),
-            allowed_model_families=("luna", "sol", "terra"),
+            allowed_lifecycles=("ephemeral", "persistent"),
+            allowed_model_families=("astra", "luna", "sol"),
             hive_available=index != 1,
             persistent_leadership_eligible=index != 1,
             long_running_leadership_eligible=index != 1,
             reasoning_minimum="low",
-            reasoning_maximum="max",
+            reasoning_maximum="xhigh",
         )
         for index, account in enumerate(accounts)
     )
-    evidence = usage_snapshot.UsageEvidenceV2((), "stale", None, None, authorities)
+    evidence = usage_snapshot.UsageEvidenceV2(
+        accounts, "stale", None, None, authorities, generation_id="f" * 64
+    )
     monkeypatch.setattr(usage_snapshot, "read_usage_evidence_v2", lambda: evidence)
 
     assert runtime_lifecycle._d296_and_v2_accepted() is True
 
-    inconsistent = list(authorities)
-    inconsistent[1] = replace(inconsistent[1], persistent_leadership_eligible=True)
-    monkeypatch.setattr(
-        usage_snapshot,
-        "read_usage_evidence_v2",
-        lambda: usage_snapshot.UsageEvidenceV2(
-            (), "stale", None, None, tuple(inconsistent)
+    rejected = (
+        replace(evidence, generation_id=None),
+        replace(evidence, accounts=accounts[:1]),
+        replace(evidence, pool_authorities=(authorities[0], authorities[0])),
+        replace(evidence, status="invalid"),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], allowed_model_families=("luna", "sol", "terra")),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], allowed_lifecycles=("ephemeral",)),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                replace(authorities[0], reasoning_maximum="ultra"),
+                authorities[1],
+            ),
+        ),
+        replace(
+            evidence,
+            pool_authorities=(
+                authorities[0],
+                replace(authorities[1], persistent_leadership_eligible=True),
+            ),
         ),
     )
-    assert runtime_lifecycle._d296_and_v2_accepted() is False
+    for candidate in rejected:
+        monkeypatch.setattr(
+            usage_snapshot, "read_usage_evidence_v2", lambda candidate=candidate: candidate
+        )
+        assert runtime_lifecycle._d296_and_v2_accepted() is False
 
 
 def test_verify_is_read_only_and_reports_separate_timer_states(tmp_path: Path) -> None:

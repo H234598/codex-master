@@ -9545,54 +9545,36 @@ def _observe_argumentless_installed_probe(home: Path) -> None:
 
 
 def _d296_and_v2_accepted() -> bool:
-    """Ask the independently bound V2 reader for the six fixed owner records."""
+    """Verify coverage and policy in the producer's bound V2 owner records."""
 
     try:
+        from the_hive.selection.model_policy import GPT_MODEL_FAMILIES, is_disallowed_model
         from the_hive.usage_snapshot import read_usage_evidence_v2
 
         evidence = read_usage_evidence_v2()
     except Exception:
         return False
-    expected = (
-        "BW_Nufker",
-        "BW_Privat",
-        "BW_Work",
-        "Birthe_Privat",
-        "GPT1",
-        "RH_Privat",
-    )
-    authorities = getattr(evidence, "pool_authorities", ())
-    if getattr(evidence, "status", None) not in {"complete", "partial", "stale"} or len(
-        authorities
-    ) != len(expected):
-        return False
-    observed = [
-        (
-            getattr(item, "account_id", None),
-            getattr(item, "pool_id", None),
-            getattr(item, "provider", None),
-            tuple(getattr(item, "allowed_model_families", ())),
-            getattr(item, "reasoning_minimum", None),
-            getattr(item, "reasoning_maximum", None),
-            tuple(getattr(item, "allowed_lifecycles", ())),
-        )
-        for item in authorities
-    ]
-    expected_records = [
-        (
-            account,
-            "openai",
-            "openai",
-            ("luna", "sol", "terra"),
-            "low",
-            "max",
-            ("ephemeral", "persistent", "session"),
-        )
-        for account in expected
-    ]
-    if sorted(observed) != sorted(expected_records):
+    authorities = evidence.pool_authorities
+    expected_accounts = {account.account_id for account in evidence.accounts}
+    if (
+        evidence.status not in {"complete", "partial", "stale"}
+        or evidence.generation_id is None
+        or not expected_accounts
+        or len(authorities) != len(expected_accounts)
+        or {item.account_id for item in authorities} != expected_accounts
+    ):
         return False
     for item in authorities:
+        families = item.allowed_model_families
+        if (
+            item.reasoning_maximum == "ultra"
+            or any(is_disallowed_model(family) for family in families)
+            or (
+                item.provider in {"openai", "openai-chatgpt"}
+                and not set(families).issubset(GPT_MODEL_FAMILIES)
+            )
+        ):
+            return False
         available = getattr(item, "hive_available", None)
         persistent = getattr(item, "persistent_leadership_eligible", None)
         long_running = getattr(item, "long_running_leadership_eligible", None)
@@ -9601,6 +9583,8 @@ def _d296_and_v2_accepted() -> bool:
         ):
             return False
         if (persistent or long_running) and not available:
+            return False
+        if persistent and "persistent" not in item.allowed_lifecycles:
             return False
         if long_running and not persistent:
             return False

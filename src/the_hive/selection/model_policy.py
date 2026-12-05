@@ -14,9 +14,12 @@ class ModelPolicyError(ValueError):
 
 
 RETIRED_MODEL_SELECTORS = frozenset({"gpt-5.3-codex-spark", "spark"})
+GPT_MODEL_FAMILIES = ("luna", "sol", "astra")
 
 
-_GPT_MODEL_ID = re.compile(r"gpt-\d+(?:\.\d+)*-(luna|sol|astra)(?:-[a-z0-9]+)*")
+_GPT_MODEL_ID = re.compile(
+    rf"gpt-\d+(?:\.\d+)*-({'|'.join(GPT_MODEL_FAMILIES)})(?:-[a-z0-9]+)*"
+)
 
 
 def gpt_model_family(model_id: str) -> str | None:
