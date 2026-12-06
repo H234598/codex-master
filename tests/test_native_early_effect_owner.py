@@ -13,7 +13,8 @@ class NativeEarlyEffectOwnerTests(unittest.TestCase):
         server._validate_original_early_effect_target(
             {"operation": operation, "thread_id": target, "agent_path": path},
             {"original_tool": tool, "original_input": arguments or {}},
-            root_thread=self.root, invoking_thread=invocation, instance="held-family", rows=rows,
+            root_thread=self.root, lease_session=self.root, invoking_thread=invocation,
+            instance="held-family", rows=rows,
         )
 
     def test_checkpoint_only_touches_the_parent_of_an_actual_fork(self):

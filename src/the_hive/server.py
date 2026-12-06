@@ -6940,7 +6940,8 @@ def _native_early_effect_is_load(tool: str) -> bool:
 
 
 def _validate_original_early_effect_target(target: dict, view: dict, *, root_thread: str,
-                                          invoking_thread: str, instance: str, rows) -> None:
+                                          lease_session: str, invoking_thread: str,
+                                          instance: str, rows) -> None:
     """Bind every preliminary mutation to the live original and its own thread."""
     operation, thread = target["operation"], target["thread_id"]
     tool, arguments = view.get("original_tool"), view.get("original_input")
@@ -6952,7 +6953,7 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
         if len(matches) != 1:
             return None
         row = matches[0]
-        if (row.get("instance") == instance and row.get("parent_session_id") == root_thread
+        if (row.get("instance") == instance and row.get("parent_session_id") == lease_session
                 and row.get("phase") == "committed"):
             return row
         return None
@@ -7024,7 +7025,7 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
 
 
 def _authorize_original_early_effect(original, lease: UseLease, target: dict, view: dict,
-                                     instance: str, invoking_thread: str,
+                                     instance: str, root_thread: str, invoking_thread: str,
                                      revalidate_resume: Callable[[], None] | None) -> None:
     """Revalidate ancillary effects without minting agent-capacity reservations."""
     from the_hive.native_original import NativeOriginal
@@ -7041,7 +7042,8 @@ def _authorize_original_early_effect(original, lease: UseLease, target: dict, vi
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
             _validate_original_early_effect_target(
-                target, view, root_thread=lease.session_id, invoking_thread=invoking_thread,
+                target, view, root_thread=root_thread, lease_session=lease.session_id,
+                invoking_thread=invoking_thread,
                 instance=instance, rows=registry["reservations"],
             )
         if _native_early_effect_is_load(view["original_tool"]):

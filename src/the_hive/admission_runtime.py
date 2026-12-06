@@ -674,8 +674,10 @@ class ServerAdmissionRuntime:
         )
         from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS, NATIVE_SPAWN_TOOL_NAMES
         import os
+        import uuid
 
         sequence = 1
+        root_thread = None
         generations: dict[int, object] = {}
         invocations: dict[tuple[str, str, str], dict[str, object]] = {}
         try:
@@ -687,6 +689,21 @@ class ServerAdmissionRuntime:
                         or request.get("instance") != instance):
                     raise NativeBindingError("native_replay_or_instance")
                 sequence += 1
+                if request.get("phase") == "bind_root":
+                    root = request.get("thread_id")
+                    if (sequence != 2 or set(request) != {
+                            "version", "sequence", "instance", "phase", "thread_id"}
+                            or type(root) is not str or str(uuid.UUID(root)) != root):
+                        raise NativeBindingError("native_root_thread_binding")
+                    original.verify_running()
+                    root_thread = root
+                    original.write({
+                        "version": 2, "sequence": request["sequence"], "instance": instance,
+                        "phase": "bind_root", "allowed": True, "request": request, "reservation": None,
+                    })
+                    continue
+                if root_thread is None:
+                    raise NativeBindingError("native_root_thread_unbound")
                 expected = {"version", "sequence", "instance", "phase", "generation",
                             "tool_use_id", "thread_id", "turn_id", "view", "target", "reservation"}
                 if set(request) != expected:
@@ -709,7 +726,6 @@ class ServerAdmissionRuntime:
                         or any(run not in runs for run in delegated)
                         or type(view["executor_view"]) is not dict or not view["executor_view"]):
                     raise NativeBindingError("native_loaded_runs_unresolved")
-                import uuid
                 if str(uuid.UUID(key[0])) != key[0]:
                     raise NativeBindingError("native_thread_uuid")
                 if any(not all(char.isascii() and (char.isalnum() or char in "_.:-")
@@ -769,12 +785,11 @@ class ServerAdmissionRuntime:
                             or target["operation"] not in {"spawn", "resume", "reload", *NATIVE_EARLY_EFFECT_OPERATIONS}
                             or type(target["thread_id"]) is not str):
                         raise NativeBindingError("native_target_unbound")
-                    import uuid
                     if str(uuid.UUID(target["thread_id"])) != target["thread_id"]:
                         raise NativeBindingError("native_target_uuid")
                     if (target["operation"] == "spawn"
                             and (view["original_tool"] not in NATIVE_SPAWN_TOOL_NAMES
-                                 or target["thread_id"] in {key[0], lease.session_id})):
+                                 or target["thread_id"] in {key[0], root_thread})):
                         raise NativeBindingError("native_spawn_original_unbound")
                     path = target["agent_path"]
                     if path is not None and (type(path) is not str or len(path) > 4096
@@ -808,7 +823,7 @@ class ServerAdmissionRuntime:
                             original.verify_running()
                             if ancillary:
                                 _authorize_original_early_effect(original, lease, target, view, instance,
-                                                                 key[0], revalidate_resume)
+                                                                 root_thread, key[0], revalidate_resume)
                                 reservation = secrets.token_hex(32)
                             else:
                                 reservation = _reserve_original_native_effect(
@@ -840,7 +855,7 @@ class ServerAdmissionRuntime:
                             target = request["target"]
                             if target["operation"] in NATIVE_EARLY_EFFECT_OPERATIONS:
                                 _authorize_original_early_effect(original, lease, target, view, instance,
-                                                                 key[0], revalidate_resume)
+                                                                 root_thread, key[0], revalidate_resume)
                             else:
                                 _commit_original_native_effect(original, lease, target, instance, reservation)
                         finally:

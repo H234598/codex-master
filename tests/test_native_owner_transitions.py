@@ -195,10 +195,32 @@ class OwnerTransitions(unittest.TestCase):
             "generation": 7, "tool_use_id": call, "thread_id": "00000000-0000-4000-8000-000000000001", "turn_id": "turn",
             "view": copy.deepcopy(self.view), "target": copy.deepcopy(target), "reservation": reservation}
 
-    def run_owner(self, next_message, *, collect=True):
-        self.original.read = next_message
-        self.owner._serve_native_original(self.original, self.admission, self.lease,
-                                          self.resources, "c" * 64, self.resume_producer)
+    def root_bind(self):
+        return {"version": 2, "sequence": 1, "instance": "c" * 64, "phase": "bind_root",
+                "thread_id": self.message(1, "preflight")["thread_id"]}
+
+    def run_owner(self, next_message, *, collect=True, raw_wire=False):
+        def established_messages():
+            yield self.root_bind()
+            while True:
+                try:
+                    value = next_message()
+                except StopIteration:
+                    return
+                yield value | {"sequence": value["sequence"] + 1}
+
+        writer = self.original.write
+        if raw_wire:
+            self.original.read = next_message
+        else:
+            source = established_messages()
+            self.original.read = lambda: next(source)
+            self.original.write = lambda value: writer(value) if value["phase"] != "bind_root" else None
+        try:
+            self.owner._serve_native_original(self.original, self.admission, self.lease,
+                                              self.resources, "c" * 64, self.resume_producer)
+        finally:
+            self.original.write = writer
         self.resources.cgroup_adapter.retire_native_original.assert_not_called()
         if collect:
             context = self.server._RESOURCE_GATE_RUNTIME
@@ -260,6 +282,51 @@ class OwnerTransitions(unittest.TestCase):
                 self.assertEqual(self.owner._native_targets, {})
                 self.assertEqual(self.writes, [])
                 self.capacity.assert_not_called()
+
+    def test_native_root_binding_leaves_the_named_lifecycle_session_intact(self):
+        root = self.lease.session_id
+        self.lease = dataclasses.replace(self.lease, session_id="existing-managed-tmux-name")
+        self.active[:] = [self.lease]
+        self.view["original_input"]["fork_context"] = True
+        checkpoint = self.target | {"operation": "checkpoint", "thread_id": root, "agent_path": "/root"}
+        bind = {"version": 2, "sequence": 1, "instance": "c" * 64, "phase": "bind_root",
+                "thread_id": root}
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return bind
+            if count == 1:
+                return self.message(2, "preflight")
+            if count == 2:
+                return self.message(3, "reserve", target=checkpoint)
+            if count == 3:
+                return self.message(4, "commit", target=checkpoint,
+                                    reservation=self.replies[-1]["reservation"])
+            return bind | {"sequence": 5, "thread_id": self.target["thread_id"]}
+
+        self.run_owner(messages, collect=False, raw_wire=True)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["bind_root", "preflight", "reserve", "commit"])
+        self.assertEqual(self.replies[0]["request"], bind)
+        self.assertEqual(self.active, [self.lease])
+        self.assertEqual(self.lease.session_id, "existing-managed-tmux-name")
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
+
+    def test_native_admission_does_not_infer_the_root_from_preflight_or_the_lease(self):
+        for request in (
+            self.message(1, "preflight"),
+            self.root_bind() | {"thread_id": "managed-tmux-name"},
+            self.root_bind() | {"thread_id": self.target["thread_id"].upper()},
+            self.root_bind() | {"reservation": None},
+        ):
+            with self.subTest(phase=request["phase"], thread=request["thread_id"]):
+                self.run_owner(lambda: request, collect=False, raw_wire=True)
+                self.assertEqual(self.replies, [])
+                self.assertEqual(self.writes, [])
+                self.assertEqual(self.gates, [])
 
     def test_checkpoint_and_eviction_use_exact_v2_acks_without_spending_an_agent_slot(self):
         self.view["original_input"]["fork_context"] = True
@@ -402,8 +469,8 @@ class OwnerTransitions(unittest.TestCase):
 
         def producer_exchange():
             try:
-                requests = [self.message(1, "preflight"),
-                            self.message(2, "reserve", target=self.target)]
+                requests = [self.root_bind(), self.message(2, "preflight"),
+                            self.message(3, "reserve", target=self.target)]
                 for request in requests:
                     raw = json.dumps(request, separators=(",", ":")).encode() + b"\n"
                     producer_socket.sendall(raw)
@@ -414,7 +481,7 @@ class OwnerTransitions(unittest.TestCase):
                             raise EOFError("owner closed before a v2 reply")
                         frame.extend(part)
                     replies.append(json.loads(frame))
-                commit = self.message(3, "commit", target=self.target,
+                commit = self.message(4, "commit", target=self.target,
                                      reservation=replies[-1]["reservation"])
                 producer_socket.sendall(json.dumps(commit, separators=(",", ":")).encode() + b"\n")
                 frame = bytearray()
@@ -441,19 +508,19 @@ class OwnerTransitions(unittest.TestCase):
                 read_failures.append(str(error))
                 raise
 
-        self.run_owner(observe_native_read)
+        self.run_owner(observe_native_read, raw_wire=True)
         producer.join(timeout=5)
         self.assertFalse(producer.is_alive(), "v2 producer fixture did not finish")
         self.assertEqual(failures, [], (read_failures, [reply["phase"] for reply in replies]))
         self.assertEqual([reply["phase"] for reply in replies],
-                         ["preflight", "reserve", "commit"])
+                         ["bind_root", "preflight", "reserve", "commit"])
         self.assertTrue(all(reply["allowed"] is True for reply in replies))
         self.assertEqual([reply["request"] for reply in replies],
-                         [self.message(1, "preflight"),
-                          self.message(2, "reserve", target=self.target),
-                          self.message(3, "commit", target=self.target,
+                         [self.root_bind(), self.message(2, "preflight"),
+                          self.message(3, "reserve", target=self.target),
+                          self.message(4, "commit", target=self.target,
                                        reservation=replies[-1]["reservation"])])
-        self.assertEqual(replies[1]["reservation"], replies[2]["reservation"])
+        self.assertEqual(replies[2]["reservation"], replies[3]["reservation"])
         self.assertEqual([write["reservations"][0]["phase"] for write in self.writes[:2]],
                          ["reserved", "committed"])
         self.assertEqual(self.registry["reservations"], [])

@@ -1128,12 +1128,14 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
         "effective_environment": {}, "executor_view": {"local": {"fixture": ""}},
     }
     preflight = {
-        "version": 2, "sequence": 1, "instance": instance, "phase": "preflight",
+        "version": 2, "sequence": 2, "instance": instance, "phase": "preflight",
         "generation": 1, "tool_use_id": "call", "thread_id": str(uuid.uuid4()),
         "turn_id": "turn", "view": view, "target": None, "reservation": None,
     }
-    reserve = dict(preflight, sequence=2, phase="reserve", target=target)
-    commit = dict(reserve, sequence=3, phase="commit", reservation=reservation)
+    bind = {"version": 2, "sequence": 1, "instance": instance, "phase": "bind_root",
+            "thread_id": preflight["thread_id"]}
+    reserve = dict(preflight, sequence=3, phase="reserve", target=target)
+    commit = dict(reserve, sequence=4, phase="commit", reservation=reservation)
 
     def wire_size(message, *, ascii_only=True):
         return len(json.dumps(message, separators=(",", ":"), ensure_ascii=ascii_only).encode()) + 1
@@ -1164,7 +1166,7 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
     project_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
         original = NativeOriginal(connection, -1, -1, project_fd, -1, 42, "fixture")
-        original.read = Mock(side_effect=[preflight, reserve, commit, EOFError()])
+        original.read = Mock(side_effect=[bind, preflight, reserve, commit, EOFError()])
         original.verify_running = Mock()
         admission_runtime.ServerAdmissionRuntime._serve_native_original(
             owner, original, admission, Mock(), nullcontext(), instance, Mock(),
@@ -1176,12 +1178,12 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
         reserve_effect.assert_not_called()
         commit_effect.assert_not_called()
         assert owner._native_targets == {}
-        assert connection.sendall.call_count == 1
+        assert connection.sendall.call_count == 2
     elif case == "commit_overflow":
         reserve_effect.assert_called_once()
         commit_effect.assert_not_called()
         assert owner._native_targets == {("fixture", thread_id): instance}
-        assert connection.sendall.call_count == 2
+        assert connection.sendall.call_count == 3
     else:
         reserve_effect.assert_called_once()
         commit_effect.assert_called_once()
