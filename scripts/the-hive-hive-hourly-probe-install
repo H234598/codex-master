@@ -201,6 +201,11 @@ _RUNTIME_IMAGE_FILES = (
     ("codex-agent-pool.json", "codex-agent-pool.json", 0o644),
     ("codex-model-policy.json", "codex-model-policy.json", 0o644),
     (
+        "systemd/the-hive-native-mcp.service",
+        "systemd/the-hive-native-mcp.service",
+        0o644,
+    ),
+    (
         "systemd/user/the-hive-resource-monitor.service",
         "systemd/user/the-hive-resource-monitor.service",
         0o644,
