@@ -90,6 +90,16 @@ Die Sperre serialisiert kooperierende Installer-Prozesse. Manipulation durch
 dieselbe UID, root oder den User-Systemd-Namensraum außerhalb dieser Grenze ist
 kein adversarielles Mutex-Schutzversprechen.
 
+Wenn beide installierten Units aus derselben länger zurückliegenden Generation
+stammen, kann die Lifecycle-Ownerin diese Generation und ihren vorher unabhängig
+ermittelten Manifest-Digest als Rückrollquelle bestätigen. Diese Wiederherstellung
+verlangt `--force` und beide Bindungswerte. Der Installer verwendet ausschließlich
+ein erhaltenes, attestiertes Image unter dem regulären Release-Root und akzeptiert
+das installierte Unit-Paar nur bei exakter Übereinstimmung mit dessen Vorlagen
+und Dateimodi. Fehlende, gemischte oder veränderte Units bleiben gesperrt. Der
+Installer installiert weiterhin aus der aktuellen Generation und verschiebt
+keinen Release-Pointer.
+
 ## Trust Boundaries
 
 Der Dienst ist eng eingeschränkt:

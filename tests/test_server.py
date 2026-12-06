@@ -50518,6 +50518,118 @@ class ResourceMonitorLifecycleTest(unittest.TestCase):
                 {self.service_name: "legacy\n", self.slice_name: "legacy\n"},
             )
 
+    def test_install_resource_monitor_recovers_only_the_bound_retained_pair(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            generation = "8" * 40
+            retained = self._published_release(root, generation)
+            self._published_release(root, "h4-previous")
+            current = self._published_release(root, "h4-current")
+            target = root / "systemd-user"
+            target.mkdir()
+            old = {
+                self.service_name: server_module._resource_monitor_render_service_template(
+                    retained.read_attested_file(f"systemd/user/{self.service_name}"),
+                    generation=generation,
+                    manifest_digest=retained.manifest_digest,
+                ),
+                self.slice_name: retained.read_attested_file(
+                    f"systemd/user/{self.slice_name}"
+                ),
+            }
+            self._use_real_release_sources()
+            for attempt in (
+                "exact",
+                "wrong_digest",
+                "wrong_unit",
+                "absent",
+                "without_force",
+                "reload_failed",
+            ):
+                with self.subTest(attempt=attempt):
+                    installed = dict(old)
+                    if attempt == "wrong_unit":
+                        installed[self.slice_name] += b"\n# drift\n"
+                    if attempt == "absent":
+                        for name in installed:
+                            (target / name).unlink()
+                        installed.clear()
+                    for name, raw in installed.items():
+                        (target / name).write_bytes(raw)
+                        (target / name).chmod(0o644)
+                    calls: list[list[str]] = []
+                    failures = (
+                        {"daemon-reload": [(1, "", "reload failed")]}
+                        if attempt == "reload_failed"
+                        else None
+                    )
+                    digest = (
+                        "sha256:" + "0" * 64
+                        if attempt == "wrong_digest"
+                        else retained.manifest_digest
+                    )
+                    with (
+                        patch.object(
+                            server_module, "_runtime_layout", return_value=current
+                        ),
+                        patch.object(
+                            server_module,
+                            "run_command",
+                            side_effect=self._systemctl_fake(
+                                calls, self._states(), failures=failures
+                            ),
+                        ),
+                    ):
+                        if attempt in {
+                            "wrong_digest",
+                            "wrong_unit",
+                            "absent",
+                            "without_force",
+                        }:
+                            with self.assertRaises(AgentError):
+                                server_module.install_resource_monitor(
+                                    systemd_user_dir=target,
+                                    force=attempt != "without_force",
+                                    retained_release=(generation, digest),
+                                )
+                            self.assertEqual(calls, [])
+                        else:
+                            result = server_module.install_resource_monitor(
+                                systemd_user_dir=target,
+                                force=True,
+                                retained_release=(generation, digest),
+                            )
+                            self.assertEqual(result["ok"], attempt == "exact")
+                            if attempt == "reload_failed":
+                                self.assertEqual(
+                                    result["primary_error"]["code"],
+                                    "daemon_reload_failed",
+                                )
+                    if attempt == "exact":
+                        live = (target / self.service_name).read_text()
+                        self.assertIn(f" h4-current {current.manifest_digest}\n", live)
+                        self.assertIn(
+                            [
+                                "systemctl",
+                                "--user",
+                                "enable",
+                                "--now",
+                                self.service_name,
+                            ],
+                            calls,
+                        )
+                    else:
+                        self.assertEqual(
+                            {
+                                name: (target / name).read_bytes()
+                                for name in old
+                                if (target / name).exists()
+                            },
+                            installed,
+                        )
+
     def test_install_resource_monitor_transaction_rolls_back_only_to_attested_previous(
         self,
     ) -> None:

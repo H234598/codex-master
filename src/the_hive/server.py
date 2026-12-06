@@ -25645,6 +25645,56 @@ def _resource_monitor_read_previous_release_sources() -> (
     }
 
 
+def _resource_monitor_read_retained_release_sources(
+    generation: str, manifest_digest: str
+) -> dict[str, dict[str, Any]]:
+    """Attest an explicitly selected retained image under the publish lease."""
+    from the_hive.runtime_layout import (
+        LayoutError,
+        RuntimeLayout,
+        validate_runtime_metadata,
+    )
+
+    if (
+        not isinstance(generation, str)
+        or re.fullmatch(r"[a-f0-9]{40}", generation) is None
+        or not isinstance(manifest_digest, str)
+        or re.fullmatch(r"sha256:[a-f0-9]{64}", manifest_digest) is None
+    ):
+        raise AgentError("resource_monitor_retained_release_invalid")
+    _, release_root, _ = _resource_monitor_current_release_layout()
+    root = release_root / _RESOURCE_MONITOR_RELEASE_GENERATIONS_NAME / generation
+    try:
+        retained = RuntimeLayout.from_runtime_root(root)
+        if retained.root != root or retained.manifest_digest != manifest_digest:
+            raise ValueError("retained release binding mismatch")
+        validate_runtime_metadata(retained)
+        payload = {
+            path: retained.read_attested_file(path)
+            for path in _RESOURCE_MONITOR_RELEASE_ATTESTED_PATHS
+        }
+    except (LayoutError, OSError, TypeError, ValueError) as exc:
+        raise AgentError("resource_monitor_retained_release_invalid") from exc
+    return {
+        RESOURCE_MONITOR_SERVICE_NAME: {
+            "bytes": _resource_monitor_render_service_template(
+                payload[_RESOURCE_MONITOR_SERVICE_TEMPLATE],
+                generation=generation,
+                manifest_digest=manifest_digest,
+            ),
+            "mode": _RESOURCE_MONITOR_RELEASE_UNIT_MODES[
+                _RESOURCE_MONITOR_SERVICE_TEMPLATE
+            ],
+        },
+        RESOURCE_MONITOR_SLICE_NAME: {
+            "bytes": payload[_RESOURCE_MONITOR_SLICE_TEMPLATE],
+            "mode": _RESOURCE_MONITOR_RELEASE_UNIT_MODES[
+                _RESOURCE_MONITOR_SLICE_TEMPLATE
+            ],
+        },
+    }
+
+
 def _resource_monitor_rollback_pair_kind(
     directory_fd: int,
     snapshots: Mapping[str, os.stat_result | None],
@@ -26470,11 +26520,18 @@ def install_resource_monitor(
     *,
     systemd_user_dir: Path | None = None,
     force: bool = False,
+    retained_release: tuple[str, str] | None = None,
 ) -> dict[str, Any]:
+    if retained_release is not None and not force:
+        raise AgentError("resource_monitor_target_stale_use_force")
     target_dir = systemd_user_dir or (Path.home() / ".config" / "systemd" / "user")
     with install_lock() as lock_handle, _resource_monitor_release_read_lease():
         sources = _resource_monitor_read_release_sources()
-        previous_sources = _resource_monitor_read_previous_release_sources()
+        rollback_sources = (
+            _resource_monitor_read_previous_release_sources()
+            if retained_release is None
+            else _resource_monitor_read_retained_release_sources(*retained_release)
+        )
         directory_fd = -1
         snapshots: dict[str, os.stat_result | None] = {}
         journals: list[dict[str, Any]] = []
@@ -26491,8 +26548,13 @@ def install_resource_monitor(
             target_identity = (opened_target.st_dev, opened_target.st_ino)
             snapshots = _resource_monitor_snapshot_targets(directory_fd)
             rollback_pair = _resource_monitor_rollback_pair_kind(
-                directory_fd, snapshots, sources, previous_sources
+                directory_fd,
+                snapshots,
+                sources if retained_release is None else {},
+                rollback_sources,
             )
+            if retained_release is not None and rollback_pair != "previous":
+                raise AgentError("resource_monitor_rollback_generation_required")
             if not force:
                 if rollback_pair == "previous":
                     raise AgentError("resource_monitor_target_stale_use_force")
@@ -43090,9 +43152,18 @@ def _resource_status_cli(argv: list[str]) -> int:
 def _resource_monitor_install_cli(argv: list[str]) -> int:
     parser = argparse.ArgumentParser(prog="the-hive-mcp install-resource-monitor")
     parser.add_argument("--force", action="store_true")
+    parser.add_argument("--retained-generation")
+    parser.add_argument("--retained-manifest-sha256")
     args = parser.parse_args(argv)
+    if (args.retained_generation is None) != (args.retained_manifest_sha256 is None):
+        parser.error("retained generation and manifest must be supplied together")
+    recovery = (
+        {"retained_release": (args.retained_generation, args.retained_manifest_sha256)}
+        if args.retained_generation is not None
+        else {}
+    )
     try:
-        result = install_resource_monitor(force=args.force)
+        result = install_resource_monitor(force=args.force, **recovery)
         print_json(result)
         return 0 if result.get("ok") else 1
     except Exception as exc:
