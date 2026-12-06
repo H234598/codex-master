@@ -1,0 +1,120 @@
+"""Wire boundary for an already supervised native launch, not admission policy."""
+
+from __future__ import annotations
+
+import array
+from dataclasses import dataclass
+import os
+import select
+import socket
+import struct
+import time
+
+from the_hive.native_original import NativeBindingError
+
+_RECORD = struct.Struct("=iII")
+_FD_BYTES = array.array("i").itemsize
+_CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(2 * _FD_BYTES)
+_DEADLINE_SECONDS = 5.0
+
+
+@dataclass(frozen=True)
+class NativeWitnessProcess:
+    """An original process handle held by the supervisor, never a request field."""
+
+    pid: int
+    uid: int
+    gid: int
+    pidfd: int
+
+    @property
+    def record(self) -> bytes:
+        return _RECORD.pack(self.pid, self.uid, self.gid)
+
+
+def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
+    if expected_pid <= 0 or os.readlink(f"/proc/self/fd/{pidfd}") != "anon_inode:[pidfd]":
+        raise NativeBindingError("native_witness_pidfd")
+    # Read pidfd metadata only, never inspect a caller-selected process path.
+    with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii") as info:
+        pid = next((line[4:].strip() for line in info if line.startswith("Pid:")), None)
+    if pid != str(expected_pid):
+        raise NativeBindingError("native_witness_pidfd")
+    status = os.fstat(pidfd)
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    if poller.poll(0):
+        raise NativeBindingError("native_witness_process_ended")
+    return status.st_dev, status.st_ino
+
+
+def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
+                       deadline: float, received: list[int]) -> bytes:
+    payload = bytearray()
+    while len(payload) < _RECORD.size:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        connection.settimeout(remaining)
+        chunk, ancillary, flags, _ = connection.recvmsg(
+            _RECORD.size + 1 - len(payload), _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
+        observed = []
+        unexpected = False
+        for level, kind, value in ancillary:
+            if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+                rights = array.array("i")
+                rights.frombytes(value[:len(value) - len(value) % _FD_BYTES])
+                received.extend(rights)
+                unexpected |= bool(payload) or len(value) != _FD_BYTES
+            elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+                observed.append(value)
+            else:
+                unexpected = True
+        if (not chunk or unexpected or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+                or observed != [requester.record] or len(received) != 1):
+            raise NativeBindingError("native_witness_request_binding")
+        payload.extend(chunk)
+    if len(payload) != _RECORD.size:
+        raise NativeBindingError("native_witness_request_size")
+    return bytes(payload)
+
+
+def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessProcess,
+                         owner: NativeWitnessProcess) -> None:
+    """Reply for one supervisor-held pair only and close the one-shot channel.
+
+    The root listener must enable SO_PASSCRED before accepting connections.
+    Registration, code integrity, and selection of the pair are the trusted
+    supervisor's responsibility. The proposed PID and FD do not register it.
+    """
+    received: list[int] = []
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    try:
+        with connection:
+            _live_identity(requester.pidfd, requester.pid)
+            if (not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                             _RECORD.size) != requester.record):
+                raise NativeBindingError("native_witness_requester")
+            raw = _receive_pin_query(connection, requester, deadline, received)
+            if (raw != owner.record
+                    or _live_identity(received[0], owner.pid)
+                    != _live_identity(owner.pidfd, owner.pid)):
+                raise NativeBindingError("native_witness_owner")
+            _live_identity(requester.pidfd, requester.pid)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            connection.settimeout(remaining)
+            sent = connection.sendmsg([owner.record], [
+                (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner.pidfd])),
+                (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                 _RECORD.pack(os.getpid(), os.getuid(), os.getgid())),
+            ], socket.MSG_NOSIGNAL)
+            if sent != _RECORD.size:
+                raise NativeBindingError("native_witness_response_size")
+    except (OSError, ValueError, struct.error) as exc:
+        raise NativeBindingError("native_witness_io") from exc
+    finally:
+        for fd in received:
+            os.close(fd)

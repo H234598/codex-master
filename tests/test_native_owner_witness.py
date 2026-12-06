@@ -1,0 +1,104 @@
+import array
+from contextlib import ExitStack
+import os
+import socket
+import struct
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from the_hive.native_owner_witness import NativeWitnessProcess, reply_to_pin_request
+from the_hive.native_original import NativeBindingError
+
+_RECORD = struct.Struct("=iII")
+
+
+def _pin(stack, pid):
+    fd = os.pidfd_open(pid)
+    stack.callback(os.close, fd)
+    return NativeWitnessProcess(pid, os.getuid(), os.getgid(), fd)
+
+
+def _identity(fd):
+    st = os.fstat(fd)
+    return st.st_dev, st.st_ino
+
+
+@pytest.mark.parametrize("case", ["exact", "fragmented", "different_handle", "wrong_requester",
+                                 "not_pidfd", "extra_handles", "wrong_target",
+                                 "no_credentials", "foreign_sender"])
+def test_witness_only_replies_for_prebound_live_processes(case):
+    with ExitStack() as cleanup:
+        client, server = socket.socketpair()
+        cleanup.enter_context(client)
+        cleanup.enter_context(server)
+        client.settimeout(4)
+        if case != "no_credentials":
+            server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        requester = _pin(cleanup, os.getpid())
+        owner = requester
+        if case in {"different_handle", "wrong_requester"}:
+            worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            cleanup.callback(worker.wait)
+            cleanup.callback(worker.terminate)
+            owner = _pin(cleanup, worker.pid)
+        expected_requester = owner if case == "wrong_requester" else requester
+        raw = _RECORD.pack(owner.pid, owner.uid, owner.gid)
+        rights = [owner.pidfd]
+        if case == "different_handle":
+            rights = [requester.pidfd]
+        elif case == "not_pidfd":
+            rights = [cleanup.enter_context(open(os.devnull, "rb")).fileno()]
+        elif case == "extra_handles":
+            rights = [owner.pidfd, owner.pidfd]
+        elif case == "wrong_target":
+            raw = _RECORD.pack(owner.pid + 1, owner.uid, owner.gid)
+        result = []
+        def respond():
+            try:
+                reply_to_pin_request(server, requester=expected_requester, owner=owner)
+                result.append(True)
+            except NativeBindingError:
+                result.append(False)
+        runner = threading.Thread(target=respond)
+        if case == "foreign_sender":
+            # The separate same-UID process can hold our endpoint, but its
+            # per-message kernel credentials must not match the paired PID.
+            subprocess.run(
+                [sys.executable, "-c",
+                 "import array,socket,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+                 "s.sendmsg([bytes.fromhex(sys.argv[2])],[(socket.SOL_SOCKET,socket.SCM_RIGHTS,"
+                 "array.array('i',[int(sys.argv[3])]))])",
+                 str(client.fileno()), raw.hex(), str(owner.pidfd)],
+                pass_fds=(client.fileno(), owner.pidfd), check=True, timeout=4,
+            )
+        else:
+            client.sendmsg(
+                [raw[:5] if case == "fragmented" else raw],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights))],
+            )
+            if case == "fragmented":
+                client.sendall(raw[5:])
+        runner.start()
+        runner.join(4)
+        assert not runner.is_alive()
+        if case not in {"exact", "fragmented"}:
+            assert result == [False]
+            try:
+                assert client.recv(1) == b""
+            except ConnectionResetError:
+                pass  # Closing a rejected connection may discard unread input.
+            return
+        assert result == [True]
+        received, ancillary, flags, _ = client.recvmsg(
+            _RECORD.size, socket.CMSG_SPACE(4), socket.MSG_CMSG_CLOEXEC)
+        assert (received, flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)) == (raw, 0)
+        [(level, kind, value)] = ancillary
+        assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+        [fd] = array.array("i", value)
+        cleanup.callback(os.close, fd)
+        assert _identity(fd) == _identity(owner.pidfd)
+        assert not os.get_inheritable(fd)
+        assert client.recv(1) == b""
