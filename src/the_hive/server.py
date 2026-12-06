@@ -45676,6 +45676,47 @@ def _server_lease_binding_matches(
 _POOL_PRODUCER_START = contextvars.ContextVar("pool-producer-admitted-start", default=None)
 
 
+def _start_admitted_native_codex_assignment(
+    admission: AdmissionRecord,
+    fresh_lease: Mapping[str, object],
+    *,
+    cwd: Path,
+    prompt: str,
+    reasoning_effort: str,
+    agent_class: str,
+) -> Mapping[str, object]:
+    """Execute a prepared assignment without resolving a different start target."""
+    from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+
+    try:
+        _, executing = current_native_execution()
+    except AdmissionRuntimeError as exc:
+        raise AgentError("native_assignment_not_admitted") from exc
+    if (
+        executing is not admission
+        or admission.state is not AdmissionState.EXECUTING
+        or admission.lease_context.expected_state != "claimed"
+        or admission.lease_context.lease_id is None
+        or not _server_lease_binding_matches(admission, fresh_lease)
+    ):
+        raise AgentError("native_assignment_not_admitted")
+    agent = admission.resource.agent_id
+    descriptor = current_agent_inventory().agents.get(agent)
+    if (
+        descriptor is None
+        or not descriptor.enabled
+        or descriptor.runner is not RunnerKind.CODEX_CLI
+        or descriptor.provider not in {Provider.OPENAI_CHATGPT, Provider.OPENAI_API}
+        or descriptor.home != AGENT_POOL_ROOT / agent
+    ):
+        raise AgentError("native_assignment_target_unavailable")
+    return _start_agent_unlocked(
+        agent, str(cwd), prompt, lease=dict(fresh_lease),
+        model=admission.resource.model_id,
+        model_reasoning_effort=reasoning_effort, agent_class=agent_class,
+    )
+
+
 def _start_admitted_pool_project_run(
     admission: AdmissionRecord,
     fresh_lease: Mapping[str, object],
@@ -46231,6 +46272,24 @@ def _build_server_hive_assignment_execution_bridge(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeCodexAssignmentStart:
+    cwd: Path
+    prompt: str
+    reasoning_effort: str
+    agent_class: str | None = None
+
+    def execute(
+        self, admission: AdmissionRecord, fresh_lease: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if self.agent_class is None:
+            raise AgentError("native_assignment_class_unbound")
+        return _start_admitted_native_codex_assignment(
+            admission, fresh_lease, cwd=self.cwd, prompt=self.prompt,
+            reasoning_effort=self.reasoning_effort, agent_class=self.agent_class,
+        )
+
+
 def dispatch_server_hive_assignment(
     *,
     control_plane: Any,
@@ -46257,18 +46316,16 @@ def dispatch_server_hive_assignment(
     ttl_seconds: int = 30,
     admission_clock: Callable[[], _dt.datetime] | None = None,
     sleeper: Callable[[float], None] | None = None,
+    native_start: _NativeCodexAssignmentStart | None = None,
 ) -> Mapping[str, object]:
     """Compose the persisted Hive dispatcher with the server admission owner.
 
     This is the explicit server-owned composition entry for the dynamic-pool
     dispatcher: it binds the real repository scope digest and retry admission
     ID, then crosses the existing server admission bridge. No public tool
-    invokes it implicitly. The native provider
-    execution owner is not yet available to this composition, so the
-    dispatcher is deliberately constructed without an effect port.  An
-    admitted callback therefore remains closed with
-    ``pool_execution_unavailable`` and cannot borrow the Headless/Gemini
-    ProjectProducer route.
+    invokes it implicitly. Only an explicitly prepared native start supplies
+    an effect port. The default remains closed with ``pool_execution_unavailable``
+    and cannot borrow the Headless/Gemini ProjectProducer route.
 
     The control-plane store must be supplied by its existing owner; this
     function never initializes production state or chooses a provider/account.
@@ -46300,7 +46357,20 @@ def dispatch_server_hive_assignment(
         now=admission_clock,
         sleeper=sleeper,
     )
-    dispatcher = HiveWorkDispatcher(control_plane)
+    if native_start is not None:
+        if (
+            type(native_start) is not _NativeCodexAssignmentStart
+            or native_start.agent_class is not None
+            or not isinstance(native_start.cwd, Path)
+            or not native_start.cwd.is_absolute()
+            or not isinstance(native_start.reasoning_effort, str)
+            or native_start.reasoning_effort not in REASONING_RANK
+            or not isinstance(native_start.prompt, str)
+            or len(native_start.prompt) > MAX_SEND_TEXT
+        ):
+            raise AgentError("native_assignment_start_invalid")
+        native_start = dataclass_replace(native_start, agent_class=intent.class_id)
+    dispatcher = HiveWorkDispatcher(control_plane, execution_port=native_start)
     return dispatcher.dispatch(
         queen_id=queen_id,
         workpackage=workpackage,
