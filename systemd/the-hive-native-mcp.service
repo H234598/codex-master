@@ -1,0 +1,20 @@
+[Unit]
+Description=The Hive protected native MCP supervisor
+BindsTo=user@@THE_HIVE_NATIVE_OWNER_UID@.service
+After=user@@THE_HIVE_NATIVE_OWNER_UID@.service
+RequiresMountsFor=@THE_HIVE_NATIVE_RUNTIME_IMAGE@ @THE_HIVE_NATIVE_PRIVATE_ORIGIN@
+
+[Service]
+Type=exec
+WorkingDirectory=/
+Environment=THE_HIVE_NATIVE_OWNER_UID=@THE_HIVE_NATIVE_OWNER_UID@
+ExecStart=@THE_HIVE_NATIVE_ROOT_PYTHON@ -I -B -m the_hive.native_mcp_service
+LoadCredential=native-mcp-generation:@THE_HIVE_NATIVE_GENERATION_CREDENTIAL@
+UMask=0077
+KillMode=mixed
+TimeoutStopSec=15s
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

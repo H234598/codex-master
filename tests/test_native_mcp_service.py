@@ -63,3 +63,44 @@ class NativeServiceGenerationTest(unittest.TestCase):
             _parse_service_config(encoded(full)[:-1] + b',"uid":1000}')
         with self.assertRaises(NativeBindingError):
             _parse_service_config(b" " * (16 * 1024 + 1))
+
+
+    def test_service_credential_must_match_the_rendered_user_unit(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        raw = json.dumps({
+            "version": 1,
+            "uid": 1000,
+            "image": "/run/the-hive/fixture-image",
+            "private_origin": "/var/lib/the-hive/fixture-source",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "native_codex": {"path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64},
+        }).encode()
+        interpreter = SimpleNamespace(argv=["fixture"], flags=SimpleNamespace(isolated=True))
+        with (
+            patch.object(native_mcp_service, "sys", interpreter),
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "_read_service_credential", return_value=raw) as read,
+            patch.object(native_mcp_service, "serve_native_mcp_supervisor", return_value=0) as serve,
+            patch.dict(native_mcp_service.os.environ, {
+                "CREDENTIALS_DIRECTORY": "/run/credentials/fixture",
+                "THE_HIVE_NATIVE_OWNER_UID": "1001",
+            }),
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_config_owner_mismatch"):
+                native_mcp_service.main()
+            serve.assert_not_called()
+            native_mcp_service.os.environ["THE_HIVE_NATIVE_OWNER_UID"] = "1000"
+            self.assertEqual(native_mcp_service.main(), 0)
+            read.assert_called_with(Path("/run/credentials/fixture"))
+            serve.assert_called_once_with(
+                image=Path("/run/the-hive/fixture-image"),
+                private_origin=Path("/var/lib/the-hive/fixture-source"),
+                manifest_digest="sha256:" + "a" * 64,
+                uid=1000,
+                native_codex=(Path("/usr/local/libexec/fixture-codex"), "b" * 64),
+            )

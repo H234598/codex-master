@@ -48,6 +48,7 @@ the_hive = ["markdown/*.md", "markdown/*.json", "markdown/classes/*.md", "rename
   "systemd/the-hive-admin.service",
   "systemd/the-hive-agent-api.service",
   "systemd/the-hive-host-agent.service",
+  "systemd/the-hive-native-mcp.service",
 ]
 "lib/the-hive/systemd/sysusers.d" = [
   "systemd/sysusers.d/the-hive-agent-api.conf",

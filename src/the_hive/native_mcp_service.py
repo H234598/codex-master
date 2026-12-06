@@ -211,6 +211,8 @@ def main() -> int:
     if not directory.is_absolute() or ".." in directory.parts:
         raise NativeBindingError("native_mcp_service_config_directory")
     generation = _parse_service_config(_read_service_credential(directory))
+    if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
+        raise NativeBindingError("native_mcp_service_config_owner_mismatch")
     return serve_native_mcp_supervisor(
         image=generation.image,
         private_origin=generation.private_origin,
