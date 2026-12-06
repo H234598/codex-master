@@ -71,6 +71,19 @@ def hive_status(
     if mode is not None and mode not in {"disabled", "shadow", "enforced"}:
         raise ValueError("invalid_hive_mode")
     evidence = _runtime_evidence(runtime_evidence)
+    # The argument is retained for compatibility but cannot override runtime evidence.
+    readiness = _global_pilot_readiness(
+        evidence, trusted_reader_projection=runtime_evidence is None
+    )
+    return _hive_status_payload(evidence, readiness, counts=counts)
+
+
+def _hive_status_payload(
+    evidence: HiveRuntimeEvidence,
+    readiness: GlobalPilotReadinessV1,
+    *,
+    counts: Mapping[str, int] | None = None,
+) -> Mapping[str, object]:
     values = (
         {
             "principals": evidence.principal_count,
@@ -84,10 +97,6 @@ def hive_status(
         for value in values.values()
     ):
         raise ValueError("invalid_hive_counts")
-    # The argument is retained for compatibility but cannot override runtime evidence.
-    readiness = _global_pilot_readiness(
-        evidence, trusted_reader_projection=runtime_evidence is None
-    )
     return {
         "schema_version": evidence.schema_version,
         "mode": evidence.mode,
@@ -203,6 +212,12 @@ def hive_doctor(
     readiness = _global_pilot_readiness(
         evidence, trusted_reader_projection=runtime_evidence is None
     )
+    return _hive_doctor_payload(evidence, readiness)
+
+
+def _hive_doctor_payload(
+    evidence: HiveRuntimeEvidence, readiness: GlobalPilotReadinessV1
+) -> Mapping[str, object]:
     return {
         "healthy": (
             evidence.authority == "ready"
@@ -223,6 +238,17 @@ def hive_doctor(
         "mutation_performed": evidence.mutation_performed,
         "raw_output": "not_returned",
         "global_pilot_readiness": readiness.public(),
+    }
+
+
+def hive_hourly_status_pair() -> Mapping[str, object]:
+    """Render both service diagnostics from one canonical read."""
+
+    evidence = read_hive_runtime_evidence()
+    readiness = _global_pilot_readiness(evidence, trusted_reader_projection=True)
+    return {
+        "status": _hive_status_payload(evidence, readiness),
+        "doctor": _hive_doctor_payload(evidence, readiness),
     }
 
 

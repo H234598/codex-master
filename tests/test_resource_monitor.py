@@ -3524,3 +3524,66 @@ def test_collect_build_and_persist_roundtrip_available_memory_mib_from_memavaila
     )
     assert document["schema_version"] == 1
     assert document["available_memory_mib"] == 1023
+
+
+def test_slow_evidence_publish_does_not_shift_the_next_sampling_deadline(tmp_path):
+    class StopMonitor(Exception):
+        pass
+
+    paths = resource_paths()
+    now = NOW
+    monotonic_ns = 10_000_000_000
+    starts = []
+    sleeps = 0
+
+    def advance(seconds):
+        nonlocal now, monotonic_ns
+        now += timedelta(seconds=seconds)
+        monotonic_ns += round(seconds * 1_000_000_000)
+
+    def sleep(seconds):
+        nonlocal sleeps
+        advance(seconds)
+        sleeps += 1
+        if sleeps == 11:
+            raise StopMonitor
+
+    class Backend(FakeResourceBackend):
+        def read_private_kernel_bytes(self, path, *, max_bytes):
+            if path != paths.stat:
+                return super().read_private_kernel_bytes(path, max_bytes=max_bytes)
+            starts.append(monotonic_ns)
+            i = len(starts)
+            return (
+                f"cpu {100 + i} 0 100 {700 + i} 50 0 0 0 0 0\n"
+                f"cpu0 {100 + i} 0 100 {700 + i} 50 0 0 0 0 0\n"
+            ).encode("ascii")
+
+        def run_sensors_json(self, **kwargs):
+            advance(.05)
+            return super().run_sensors_json(**kwargs)
+
+    class Store(HiveStateStore):
+        def replace_private_bytes(self, relative, payload):
+            super().replace_private_bytes(relative, payload)
+            if relative == RESOURCE_EVIDENCE_V2_PATH and json.loads(payload)["generation"] == 2:
+                advance(.25)
+
+    backend = Backend(resource_kernel_document(paths), host_shape_sensor_document())
+    store = Store(tmp_path / "state")
+    with pytest.raises(StopMonitor):
+        resource_monitor_module.run_resource_monitor(
+            store,
+            backend=backend,
+            clocks=ResourceClocks(now_utc=lambda: now, monotonic_ns=lambda: monotonic_ns),
+            sleep=sleep,
+            cgroup_preflight=lambda: True,
+        )
+
+    evidence = read_resource_evidence_v2(store, now_utc=now, expected_boot_id=BOOT_ID)
+    assert evidence.state is ResourceEvidenceStateV2.READY, starts
+    assert evidence.completed_sample_count == 11
+    assert all(
+        current - previous == 1_000_000_000
+        for previous, current in zip(starts, starts[1:])
+    )

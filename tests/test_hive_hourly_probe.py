@@ -796,7 +796,7 @@ def test_run_probe_persists_only_one_schema_v4_health_record(
     assert not (state_directory / "hive-hourly-alarm.json").exists()
 
 
-def test_run_probe_calls_runtime_status_outside_the_two_bounded_hive_diagnostics(
+def test_run_probe_keeps_the_paired_hive_diagnostic_in_the_bound_sandbox(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     stage = runtime_layout(tmp_path)
@@ -839,20 +839,8 @@ def test_run_probe_calls_runtime_status_outside_the_two_bounded_hive_diagnostics
     ) -> tuple[dict[str, object], bool]:
         bounded_commands.append((arguments, phase, bound_runtime_directory))
         binding = (str(release_root), generation, layout.manifest_digest)
-        if arguments == (*binding, "hive", "status"):
-            return green_hive_runtime(), True
-        assert arguments == (*binding, "hive", "doctor")
-        return (
-            {
-                "healthy": True,
-                "checks": {
-                    "authority": "ready",
-                    "repository": "ready",
-                    "state": "ready",
-                },
-            },
-            True,
-        )
+        assert arguments == (*binding, "hive", "hourly-status-pair")
+        return {"status": service_hive_runtime(), "doctor": service_hive_doctor()}, True
 
     monkeypatch.setattr(hourly_probe_module, "runtime_status", direct_status)
     monkeypatch.setattr(hourly_probe_module, "_run_json", bounded)
@@ -867,17 +855,121 @@ def test_run_probe_calls_runtime_status_outside_the_two_bounded_hive_diagnostics
     assert status_layouts == [(layout, True)]
     assert bounded_commands == [
         (
-            (str(release_root), generation, layout.manifest_digest, "hive", "status"),
+            (
+                str(release_root), generation, layout.manifest_digest, "hive",
+                "hourly-status-pair",
+            ),
             "hive_status",
-            hourly_probe_module._PROTECTED_HOME_RUNTIME_DIRECTORY,
-        ),
-        (
-            (str(release_root), generation, layout.manifest_digest, "hive", "doctor"),
-            "hive_doctor",
             hourly_probe_module._PROTECTED_HOME_RUNTIME_DIRECTORY,
         ),
     ]
     assert result["commands"]["runtime_status"] is True
+
+
+def test_run_probe_pins_one_usage_generation_across_status_and_doctor(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    layout = runtime_layout(tmp_path)
+    release_root = tmp_path / "release"
+    generation = "test-generation"
+    hive = service_hive_runtime()
+    doctor = service_hive_doctor()
+    calls = []
+
+    def bounded(_layout, command, *args, **kwargs):
+        assert command == layout.mcp_entrypoint
+        assert args[:3] == (str(release_root), generation, layout.manifest_digest)
+        calls.append(args[3:])
+        if args[3:] == ("hive", "hourly-status-pair"):
+            return {"status": hive, "doctor": doctor}, True
+        if args[3:] == ("hive", "status"):
+            return hive, True
+        assert args[3:] == ("hive", "doctor")
+        rollover = {**doctor["global_pilot_readiness"], "generation_id": "c" * 32}
+        return {**doctor, "global_pilot_readiness": rollover}, True
+
+    monkeypatch.setattr(hourly_probe_module, "_run_json", bounded)
+    monkeypatch.setattr(hourly_probe_module, "_current_release_binding",
+                        lambda active: (layout, release_root, generation))
+    monkeypatch.setattr(hourly_probe_module, "runtime_status",
+                        lambda **kwargs: green_runtime_status())
+    result = run_probe(layout=layout, state_directory=tmp_path / "state", now=lambda: NOW)
+
+    assert all(result["service_checks"].values())
+    assert result["global_pilot_readiness"] == hive["global_pilot_readiness"]
+    assert calls == [("hive", "hourly-status-pair")]
+    assert valid_probe_record(result)
+
+
+def test_bound_hourly_status_pair_keeps_the_no_network_runner_profile(tmp_path):
+    from types import SimpleNamespace
+    from the_hive.runtime_process import (
+        _bound_read_only_hive_diagnostic,
+        _systemd_run_arguments,
+    )
+
+    release = tmp_path / "runtime"
+    generation = "a" * 40
+    root = release / "generations" / generation
+    entry = root / "bin" / "the-hive-mcp"
+    digest = "sha256:" + "b" * 64
+    layout = SimpleNamespace(root=root, mcp_entrypoint=entry, manifest_digest=digest)
+    argv = (str(entry), str(release), generation, digest, "hive", "hourly-status-pair")
+    diagnosed = _bound_read_only_hive_diagnostic(argv, layout)
+    isolated = _systemd_run_arguments(
+        argv, cwd=root, environment={"XDG_RUNTIME_DIR": "/run/user/1000"},
+        manager_runtime="10000us", unit="test.service",
+        read_only_hive_diagnostic=diagnosed,
+    )
+
+    assert "--property=NoNewPrivileges=yes" in isolated
+    assert any(arg.startswith("--property=SystemCallFilter=~@network-io")
+               for arg in isolated)
+    assert not _bound_read_only_hive_diagnostic((*argv, "--extra"), layout)
+    assert not _bound_read_only_hive_diagnostic(
+        (*argv[:3], "sha256:" + "c" * 64, *argv[4:]), layout
+    )
+    assert not _bound_read_only_hive_diagnostic((*argv[:-1], "rollback"), layout)
+
+
+def test_hourly_pair_reads_the_canonical_producer_once_without_trusting_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from the_hive.hive import status
+    from the_hive.hive.cli import run_hive_cli
+    from the_hive.hive.runtime import GlobalPilotReadinessV1, HiveRuntimeEvidence
+
+    projection = service_hive_runtime()
+    expected = projection["global_pilot_readiness"]
+    readiness = GlobalPilotReadinessV1(
+        pilot=expected["pilot"], generation_id=expected["generation_id"],
+        freshness=expected["freshness"], candidate_count=expected["candidate_count"],
+        reason_codes=tuple(expected["reason_codes"]),
+    )
+    evidence = HiveRuntimeEvidence(
+        **{key: projection[key] for key in (
+            "schema_version", "mode", "config_digest", "catalog_digest",
+            "repository", "principal", "authority", "state", "pilot",
+        )},
+        reason_codes=tuple(projection["reason_codes"]),
+        repository_count=projection["counts"]["repositories"],
+        principal_count=projection["counts"]["principals"],
+        global_pilot_readiness=readiness,
+    )
+    reads = []
+
+    def read():
+        reads.append(True)
+        return evidence
+
+    monkeypatch.setattr(status, "read_hive_runtime_evidence", read)
+    pair = run_hive_cli({"hive_command": "hourly-status-pair"})
+    assert reads == [True]
+    assert pair["status"] == projection
+    assert pair["doctor"] == service_hive_doctor()
+    for command in ("status", "doctor"):
+        injected = run_hive_cli({"hive_command": command}, runtime_evidence=evidence)
+        assert injected["global_pilot_readiness"]["pilot"] == "blocked"
 
 
 def test_run_probe_emits_the_named_direct_mcp_timeout_limit(

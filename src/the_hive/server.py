@@ -52,6 +52,19 @@ from typing import (
 
 import yaml
 
+from the_hive.mcp_runtime_surface import (
+    MCPFrameError,
+    MCP_SERVER_NAME,
+    MAX_RPC_MESSAGE_BYTES,
+    SUPPORTED_PROTOCOL_VERSIONS,
+    handle_runtime_rpc,
+    mcp_header_name,
+    parse_content_length as parse_mcp_content_length,
+    read_mcp_message,
+    runtime_status_tool,
+    write_mcp_message,
+)
+
 from the_hive import __version__
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2AuthorityPort,
@@ -593,8 +606,6 @@ DEFAULT_WATCHDOG_REPORT_GRACE_SECONDS = 15
 MAX_WATCHDOG_REPORT_GRACE_SECONDS = 10 * 60
 DEFAULT_AGENT_LEASE_SECONDS = 1800
 MAX_AGENT_LEASE_SECONDS = 7200
-SUPPORTED_PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2024-11-05")
-MCP_SERVER_NAME = "the-hive-mcp"
 LEGACY_MCP_SERVER_NAME = "codex-master-mcp"
 MCP_DEFAULT_TOOLS_APPROVAL_MODE = "approve"
 CANONICAL_CODEX_CLI_PATH = Path("/usr/local/bin/codex")
@@ -685,7 +696,6 @@ MAX_PATH_TEXT = 1000
 MAX_GIT_REF_TEXT = 200
 MAX_ASSIGNMENT_ID = 200
 MAX_LIVE_DATA_TOPIC = 400
-MAX_RPC_MESSAGE_BYTES = 1024 * 1024
 MAX_TOOL_CATALOG_BYTES = 1024 * 1024
 MAX_ERROR_CHARS = 1200
 MAX_META_BYTES = 64 * 1024
@@ -40811,15 +40821,7 @@ _MASTERJET_ADMIN_TOOLS = [
 
 TOOLS: list[dict[str, Any]] = [
     *_MASTERJET_ADMIN_TOOLS,
-    {
-        "name": "runtime_status",
-        "description": "Return the autonomous runtime-image health contract without principal or client integration state.",
-        "inputSchema": {
-            "type": "object",
-            "properties": {},
-            "additionalProperties": False,
-        },
-    },
+    runtime_status_tool(),
     {
         "name": "agent_spawn_offers",
         "description": "Return short-lived, advisory spawn offers for currently admitted routes. Does not reserve capacity or return raw output.",
@@ -42333,89 +42335,22 @@ def handle_rpc(
 
 def parse_content_length(line: bytes, max_bytes: int = MAX_RPC_MESSAGE_BYTES) -> int:
     try:
-        length = int(line.decode("ascii").split(":", 1)[1].strip())
-    except (IndexError, UnicodeDecodeError, ValueError) as exc:
-        raise AgentError("invalid Content-Length header") from exc
-    if length <= 0:
-        raise AgentError("Content-Length must be positive")
-    if length > max_bytes:
-        raise AgentError(f"Content-Length exceeds {max_bytes} bytes")
-    return length
-
-
-def mcp_header_name(line: str | bytes) -> str:
-    if isinstance(line, bytes):
-        try:
-            line = line.decode("ascii")
-        except UnicodeDecodeError:
-            return ""
-    name, separator, _ = line.partition(":")
-    name = name.strip()
-    if not separator or not re.fullmatch(r"[A-Za-z0-9-]+", name):
-        return ""
-    return name.lower()
+        return parse_mcp_content_length(line, max_bytes)
+    except MCPFrameError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def read_message() -> dict[str, Any] | None:
     from the_hive.native_owner_dispatch import owner_input
-    stream = owner_input(sys.stdin.buffer)
-    while True:
-        first = stream.readline(MAX_RPC_MESSAGE_BYTES + 1)
-        if len(first) > MAX_RPC_MESSAGE_BYTES:
-            raise AgentError(f"RPC message line exceeds {MAX_RPC_MESSAGE_BYTES} bytes")
-        if not first:
-            return None
-        if first.strip():
-            break
-    if mcp_header_name(first):
-        header_lines = [first]
-        header_bytes = len(first)
-        while True:
-            line = stream.readline(MAX_RPC_MESSAGE_BYTES + 1)
-            if len(line) > MAX_RPC_MESSAGE_BYTES:
-                raise AgentError(
-                    f"RPC header line exceeds {MAX_RPC_MESSAGE_BYTES} bytes"
-                )
-            header_bytes += len(line)
-            if header_bytes > MAX_RPC_MESSAGE_BYTES:
-                raise AgentError(
-                    f"RPC header block exceeds {MAX_RPC_MESSAGE_BYTES} bytes"
-                )
-            if line in (b"\r\n", b"\n", b""):
-                break
-            header_lines.append(line)
-        content_length_line = next(
-            (
-                line
-                for line in header_lines
-                if mcp_header_name(line) == "content-length"
-            ),
-            None,
-        )
-        if content_length_line is None:
-            raise AgentError("missing Content-Length header")
-        length = parse_content_length(content_length_line)
-        body = stream.read(length)
-        if len(body) != length:
-            raise AgentError("incomplete RPC message body")
-        message = json.loads(body.decode("utf-8"))
-        if message is None:
-            raise AgentError("RPC message must be an object")
-        return message
-    stripped = first.strip()
-    if stripped:
-        message = json.loads(stripped.decode("utf-8"))
-        if message is None:
-            raise AgentError("RPC message must be an object")
-        return message
-    return None
+
+    try:
+        return read_mcp_message(owner_input(sys.stdin.buffer), max_bytes=MAX_RPC_MESSAGE_BYTES)
+    except MCPFrameError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def write_message(message: dict[str, Any]) -> None:
-    sys.stdout.buffer.write(
-        json.dumps(message, separators=(",", ":")).encode("utf-8") + b"\n"
-    )
-    sys.stdout.buffer.flush()
+    write_mcp_message(sys.stdout.buffer, message)
 
 
 def fleet_materialize_native_registry() -> dict[str, Any]:
@@ -42746,6 +42681,8 @@ def _sterile_runtime_surface_response(
 ) -> dict[str, Any] | None:
     """Serve only autonomous runtime RPCs without initializing private state."""
 
+    if autonomous_runtime_surface:
+        return handle_runtime_rpc(message, status_reader=runtime_status)
     method = message.get("method")
     if method in (
         "initialize",

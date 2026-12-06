@@ -272,6 +272,64 @@ def _published_launcher_release(
     return release_root, generation, manifest_digest, installer
 
 
+def test_runtime_status_launcher_uses_a_sterile_mcp_without_loading_fleet_server(
+    tmp_path: Path,
+) -> None:
+    release, generation, digest, _installer = _published_launcher_release(tmp_path)
+    entry = ROOT / "bin" / "the-hive-mcp"
+    requests = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize",
+         "params": {"protocolVersion": "2024-11-05"}},
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/call",
+         "params": {"name": "agent_start", "arguments": {}}},
+        {"jsonrpc": "2.0", "id": 4, "method": "tools/call",
+         "params": {"name": "runtime_status", "arguments": {"unexpected": True}}},
+    ]
+    completed = subprocess.run(
+        [entry, release, generation, digest, "--runtime-status-mcp"],
+        input="".join(json.dumps(message) + "\n" for message in requests),
+        text=True,
+        capture_output=True,
+        check=False,
+        timeout=30,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stderr == ""
+    answers = [json.loads(line) for line in completed.stdout.splitlines()]
+    assert [answer["id"] for answer in answers] == [1, 2, 3, 4]
+    assert answers[0]["result"]["protocolVersion"] == "2024-11-05"
+    assert answers[0]["result"]["serverInfo"]["name"] == "the-hive-mcp"
+    assert [tool["name"] for tool in answers[1]["result"]["tools"]] == ["runtime_status"]
+    for answer, message in zip(answers[2:], (
+        "teamleader authorization required", "unknown argument(s) for runtime_status",
+    ), strict=True):
+        assert answer["result"]["isError"] is True
+        assert json.loads(answer["result"]["content"][0]["text"]) == {"error": message}
+
+
+def test_sterile_status_call_keeps_the_real_reader_boundary() -> None:
+    from the_hive.mcp_runtime_surface import handle_runtime_rpc
+
+    reads = []
+    evidence = {"ok": False, "raw_output": "not_returned"}
+
+    def read():
+        reads.append(True)
+        return evidence
+
+    request = {
+        "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": {"name": "runtime_status", "arguments": {}},
+    }
+    answer = handle_runtime_rpc(request, status_reader=read)
+    assert answer is not None
+    assert answer["result"]["isError"] is False
+    assert json.loads(answer["result"]["content"][0]["text"]) == evidence
+    assert reads == [True]
+
+
 def test_stable_launchers_require_one_attested_current_generation_without_checkout_or_cache(
     tmp_path: Path,
 ) -> None:

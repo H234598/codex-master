@@ -853,7 +853,7 @@ def _bound_read_only_hive_diagnostic(
             layout.manifest_digest,
             "hive",
         )
-        and arguments[5] in {"status", "doctor"}
+        and arguments[5] in {"status", "doctor", "hourly-status-pair"}
     )
 
 

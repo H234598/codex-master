@@ -10,7 +10,12 @@ from typing import TYPE_CHECKING
 
 from the_hive.hive.migration import migration_status, rollback_hive_state
 from the_hive.hive.runtime import HiveRuntimeEvidence
-from the_hive.hive.status import hive_doctor, hive_status, selection_status
+from the_hive.hive.status import (
+    hive_doctor,
+    hive_hourly_status_pair,
+    hive_status,
+    selection_status,
+)
 from the_hive.runtime_status import runtime_status
 from the_hive.selection.reset_anchor import AnchorRecord, ResetAnchorPlanner
 
@@ -29,6 +34,7 @@ def add_hive_cli_parsers(
     hive_sub = hive.add_subparsers(dest="hive_command", required=True)
     for name in ("validate", "status", "doctor", "migration-status", "runtime-status"):
         hive_sub.add_parser(name)
+    hive_sub.add_parser("hourly-status-pair", help="Read one paired service diagnostic")
     rollback = hive_sub.add_parser(
         "rollback", help="Show the reversible rollback contract without mutating state"
     )
@@ -137,6 +143,8 @@ def run_hive_cli(
         return hive_status(runtime_evidence=runtime_evidence)
     if command == "doctor":
         return hive_doctor(runtime_evidence=runtime_evidence)
+    if command == "hourly-status-pair":
+        return hive_hourly_status_pair()
     if command == "migration-status":
         return migration_status()
     if command == "runtime-status":

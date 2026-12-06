@@ -40,5 +40,8 @@ except Exception:
 if layout.root / "src" != candidate:
     raise SystemExit(64)
 sys.argv = [str(layout.root / "bin" / "the-hive-mcp"), *sys.argv[4:]]
+if sys.argv[1:] == ["--runtime-status-mcp"]:
+    from the_hive.mcp_runtime_surface import serve_runtime_status
+    raise SystemExit(serve_runtime_status())
 runpy.run_module("the_hive.server", run_name="__main__", alter_sys=True)
 ' "$release_root" "$generation" "$manifest_digest" "${@:4}"
