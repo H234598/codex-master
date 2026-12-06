@@ -1465,50 +1465,31 @@ def run_probe(
             else _runtime_status_json(current_layout)
         )
         binding = (str(release_root), generation, current_layout.manifest_digest)
-        hive, hive_command, hive_diagnostic = _injected_command_result(
-            (
-                _run_json(
-                    current_layout,
-                    current_layout.mcp_entrypoint,
-                    *binding,
-                    "hive",
-                    "status",
-                    phase="hive_status",
-                    bound_runtime_directory=_PROTECTED_HOME_RUNTIME_DIRECTORY,
-                )
-                if protected_home_runtime
-                else _run_json(
-                    current_layout,
-                    current_layout.mcp_entrypoint,
-                    *binding,
-                    "hive",
-                    "status",
-                    phase="hive_status",
-                )
+        # Status and doctor must describe the same producer observation. A
+        # publisher rollover between separate processes can otherwise reject
+        # two individually valid reports.
+        options = (
+            {"bound_runtime_directory": _PROTECTED_HOME_RUNTIME_DIRECTORY}
+            if protected_home_runtime
+            else {}
+        )
+        pair, pair_command, pair_diagnostic = _injected_command_result(
+            _run_json(
+                current_layout,
+                current_layout.mcp_entrypoint,
+                *binding,
+                "hive",
+                "hourly-status-pair",
+                phase="hive_status",
+                **options,
             )
         )
-        doctor, doctor_command, doctor_diagnostic = _injected_command_result(
-            (
-                _run_json(
-                    current_layout,
-                    current_layout.mcp_entrypoint,
-                    *binding,
-                    "hive",
-                    "doctor",
-                    phase="hive_doctor",
-                    bound_runtime_directory=_PROTECTED_HOME_RUNTIME_DIRECTORY,
-                )
-                if protected_home_runtime
-                else _run_json(
-                    current_layout,
-                    current_layout.mcp_entrypoint,
-                    *binding,
-                    "hive",
-                    "doctor",
-                    phase="hive_doctor",
-                )
-            )
-        )
+        hive_command = doctor_command = pair_command
+        hive_diagnostic = doctor_diagnostic = pair_diagnostic
+        if pair_command and set(pair) == {"status", "doctor"}:
+            hive, doctor = pair["status"], pair["doctor"]
+        else:
+            hive, doctor = {}, {}
     runtime, runtime_command, runtime_diagnostic = _shape_command_result(runtime, runtime_command, runtime_diagnostic, _valid_runtime_status_shape)
     hive, hive_command, hive_diagnostic = _shape_command_result(hive, hive_command, hive_diagnostic, _valid_hive_status_shape)
     doctor, doctor_command, doctor_diagnostic = _shape_command_result(doctor, doctor_command, doctor_diagnostic, _valid_hive_doctor_shape)
