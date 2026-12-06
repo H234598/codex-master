@@ -149,7 +149,7 @@ def test_supervisor_selects_only_a_live_registered_requester_and_retires_the_pai
 
 @pytest.mark.parametrize("authorized", [True, False])
 def test_root_registration_checks_held_candidate_and_registers_before_ack(authorized):
-    from the_hive.native_owner_witness import NativeWitnessRegistry, register_witnessed_launch
+    from the_hive.native_owner_witness import NativeWitnessRegistry, _register_witnessed_launch
 
     with ExitStack() as cleanup:
         owner = _pin(cleanup, os.getpid())
@@ -173,7 +173,7 @@ def test_root_registration_checks_held_candidate_and_registers_before_ack(author
             assert candidate.record == owner.record
             assert _identity(candidate.pidfd) == _identity(owner.pidfd)
             return authorized
-        launch = register_witnessed_launch(
+        launch = _register_witnessed_launch(
             server, registry=registry, owner=owner, verify_held_requester=scope_check)
         if not authorized:
             with pytest.raises(NativeBindingError, match="native_witness_registration_scope"):
@@ -194,3 +194,55 @@ def test_root_registration_checks_held_candidate_and_registers_before_ack(author
                 [fd] = array.array("i", value)
                 cleanup.callback(os.close, fd)
                 assert _identity(fd) == _identity(owner.pidfd)
+
+
+@pytest.mark.parametrize("case", ["exact", "different_directory", "different_process",
+                                 "not_member", "noncanonical_path"])
+def test_witness_checks_original_pidfd_and_current_kernel_g5_membership(case):
+    from pathlib import Path
+    from the_hive.native_owner_witness import HeldNativeG5Scope
+
+    raw = Path("/proc/self/cgroup").read_bytes()
+    if not raw.startswith(b"0::/") or raw.count(b"\n") != 1 or raw == b"0::/\n":
+        pytest.skip("needs a non-root cgroup v2 scope")
+    control_group = raw[3:-1].decode("ascii")
+    scope_path = Path("/sys/fs/cgroup" + control_group)
+    if not scope_path.is_dir():
+        pytest.skip("process scope does not resolve in this mount namespace")
+    with ExitStack() as cleanup:
+        requester = _pin(cleanup, os.getpid())
+        candidate = requester
+        if case == "different_process":
+            worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+            cleanup.callback(worker.wait)
+            cleanup.callback(worker.terminate)
+            candidate = _pin(cleanup, worker.pid)
+        if case in {"different_directory", "not_member"}:
+            scope_path = scope_path.parent
+        if case == "not_member":
+            control_group = control_group.rsplit("/", 1)[0]
+        if case == "noncanonical_path":
+            control_group += "/../" + scope_path.name
+        directory = os.open(scope_path, os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, directory)
+        held = HeldNativeG5Scope(requester, control_group, directory)
+        if case == "exact":
+            assert held.verify(candidate) is True
+        else:
+            with pytest.raises(NativeBindingError, match="native_witness_g5_"):
+                held.verify(candidate)
+
+
+def test_public_registration_refuses_a_callback_in_place_of_held_kernel_scope():
+    from the_hive.native_owner_witness import NativeWitnessRegistry, register_witnessed_launch
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        client, server = socket.socketpair()
+        cleanup.enter_context(client)
+        cleanup.enter_context(server)
+        registry = NativeWitnessRegistry()
+        with pytest.raises(NativeBindingError, match="native_witness_g5_scope_unavailable"):
+            register_witnessed_launch(
+                server, registry=registry, owner=owner, held_scope=lambda _candidate: True)
+        assert client.recv(1) == b""

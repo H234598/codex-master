@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import array
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
 import select
@@ -197,11 +197,83 @@ class NativeWitnessRegistry:
             finally:
                 pair.use.release()
 
-@contextmanager
+_CGROUP_ROOT = "/sys/fs/cgroup"
+_DIRECTORY_FD_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+
+def _read_kernel_membership(directory: int | None, path: str, limit: int) -> bytes:
+    descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=directory)
+    with os.fdopen(descriptor, "rb") as source:
+        data = source.read(limit + 1)
+    if len(data) > limit:
+        raise NativeBindingError("native_witness_g5_membership_size")
+    return data
+
+
+@dataclass(frozen=True)
+class HeldNativeG5Scope:
+    """Original PID and cgroup handles obtained by the trusted launch supervisor."""
+
+    requester: NativeWitnessProcess
+    control_group: str
+    scope: int
+
+    def verify(self, candidate: NativeWitnessProcess) -> bool:
+        try:
+            path = self.control_group
+            parts = path.split("/")
+            if len(parts) < 2 or parts[0] != "" or any(
+                part in {"", ".", ".."} for part in parts[1:]
+            ):
+                raise NativeBindingError("native_witness_g5_scope_path")
+            expected = _live_identity(self.requester.pidfd, self.requester.pid)
+            if (candidate.record != self.requester.record
+                    or _live_identity(candidate.pidfd, candidate.pid) != expected):
+                raise NativeBindingError("native_witness_g5_original")
+            held = os.fstat(self.scope)
+            with ExitStack() as descriptors:
+                directory = os.open(_CGROUP_ROOT, _DIRECTORY_FD_FLAGS)
+                descriptors.callback(os.close, directory)
+                for part in parts[1:]:
+                    directory = os.open(part, _DIRECTORY_FD_FLAGS, dir_fd=directory)
+                    descriptors.callback(os.close, directory)
+                current = os.fstat(directory)
+                if (held.st_dev, held.st_ino) != (current.st_dev, current.st_ino):
+                    raise NativeBindingError("native_witness_g5_scope_identity")
+                group = _read_kernel_membership(None, f"/proc/{candidate.pid}/cgroup", 4096)
+                if group != b"0::" + path.encode("ascii") + b"\n":
+                    raise NativeBindingError("native_witness_g5_process_scope")
+                members = _read_kernel_membership(directory, "cgroup.procs", 65536)
+                # The gate may have started its separately non-authoritative
+                # terminal presentation by now. It does not replace the exact
+                # pidfd, and it is not required that the cgroup be a singleton.
+                if str(candidate.pid).encode("ascii") not in members.splitlines():
+                    raise NativeBindingError("native_witness_g5_scope_members")
+                if os.fstat(directory).st_nlink == 0:
+                    raise NativeBindingError("native_witness_g5_scope_removed")
+            if (_live_identity(self.requester.pidfd, self.requester.pid) != expected
+                    or _live_identity(candidate.pidfd, candidate.pid) != expected):
+                raise NativeBindingError("native_witness_g5_original")
+        except (OSError, ValueError) as exc:
+            raise NativeBindingError("native_witness_g5_scope_io") from exc
+        return True
+
+
 def register_witnessed_launch(connection: socket.socket, *, registry: NativeWitnessRegistry,
-                              owner: NativeWitnessProcess,
-                              verify_held_requester: Callable[[NativeWitnessProcess], bool],
-                              ) -> Iterator[NativeWitnessProcess]:
+                              owner: NativeWitnessProcess, held_scope: HeldNativeG5Scope,
+                              ) -> AbstractContextManager[NativeWitnessProcess]:
+    if type(held_scope) is not HeldNativeG5Scope:
+        connection.close()
+        raise NativeBindingError("native_witness_g5_scope_unavailable")
+    return _register_witnessed_launch(
+        connection, registry=registry, owner=owner, verify_held_requester=held_scope.verify)
+
+
+@contextmanager
+def _register_witnessed_launch(connection: socket.socket, *, registry: NativeWitnessRegistry,
+                               owner: NativeWitnessProcess,
+                               verify_held_requester: Callable[[NativeWitnessProcess], bool],
+                               ) -> Iterator[NativeWitnessProcess]:
     """Accept from the root supervisor's dedicated control channel only.
 
     The owner already belongs to that supervisor. The mandatory verifier
