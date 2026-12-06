@@ -132,27 +132,84 @@ def _valid_id(value: Any) -> bool:
     )
 
 
+def _result(message_id: Any, result: dict[str, Any]) -> dict[str, Any]:
+    return {"jsonrpc": "2.0", "id": message_id, "result": result}
+
+
+def _unknown_method(message: dict[str, Any]) -> dict[str, Any] | None:
+    if "id" not in message:
+        return None
+    message_id = message["id"]
+    if _valid_id(message_id):
+        return _error(message_id, -32000, "teamleader authorization required")
+    method = message.get("method")
+    if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
+        return _error(message_id, -32600, "Invalid Request")
+    if method in ("resources/list", "prompts/list"):
+        key = "resources" if method == "resources/list" else "prompts"
+        return _result(message_id, {key: []})
+    if method == "notifications/cancelled":
+        return None
+    return _error(message_id, -32601, "method not found")
+
+
+def _initialize(message_id: Any, params: Any) -> dict[str, Any]:
+    if not isinstance(params, dict):
+        return _error(message_id, -32602, "initialize params must be an object")
+    version = params.get("protocolVersion")
+    if version not in SUPPORTED_PROTOCOL_VERSIONS:
+        return _error(message_id, -32602, "Unsupported protocol version")
+    return _result(message_id, {
+        "protocolVersion": version,
+        "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
+        "serverInfo": {"name": MCP_SERVER_NAME, "version": __version__},
+    })
+
+
+def _runtime_call_error(params: Any) -> str | None:
+    if not isinstance(params, dict):
+        return "tools/call params must be an object"
+    name = params.get("name")
+    if not isinstance(name, str):
+        return "tools/call requires a known tool name"
+    if name != "runtime_status":
+        return "teamleader authorization required"
+    arguments = params.get("arguments")
+    if arguments is not None and not isinstance(arguments, dict):
+        return "tools/call arguments must be an object"
+    if arguments:
+        return "unknown argument(s) for runtime_status"
+    return None
+
+
+def _runtime_call(params: Any, status_reader) -> dict[str, Any]:
+    error = _runtime_call_error(params)
+    if error is None:
+        try:
+            if status_reader is None:
+                from the_hive.runtime_status import runtime_status
+
+                status_reader = runtime_status
+            payload = status_reader()
+        except Exception:
+            error = "runtime status failed"
+    if error is not None:
+        payload = {"error": error}
+    return {
+        "content": [{"type": "text", "text": json.dumps(payload, indent=2, sort_keys=True)}],
+        "isError": error is not None,
+    }
+
+
 def handle_runtime_rpc(message: Any, *, status_reader=None) -> dict[str, Any] | None:
     if not isinstance(message, dict):
         return _error(None, -32600, "Invalid Request")
     method = message.get("method")
     message_id = message.get("id")
-    notification = "id" not in message
-    if not notification and message_id is not None and not _valid_id(message_id):
+    if message_id is not None and not _valid_id(message_id):
         return _error(None, -32600, "Invalid Request")
     if method not in ("initialize", "notifications/initialized", "tools/list", "tools/call"):
-        if notification:
-            return None
-        if _valid_id(message_id):
-            return _error(message_id, -32000, "teamleader authorization required")
-        if message.get("jsonrpc") != "2.0" or not isinstance(method, str):
-            return _error(message_id, -32600, "Invalid Request")
-        if method in ("resources/list", "prompts/list"):
-            key = "resources" if method == "resources/list" else "prompts"
-            return {"jsonrpc": "2.0", "id": message_id, "result": {key: []}}
-        if method == "notifications/cancelled":
-            return None
-        return _error(message_id, -32601, "method not found")
+        return _unknown_method(message)
     if message.get("jsonrpc") != "2.0":
         return _error(message_id, -32600, "Invalid Request")
     if method == "notifications/initialized":
@@ -162,54 +219,12 @@ def handle_runtime_rpc(message: Any, *, status_reader=None) -> dict[str, Any] | 
     if params is None:
         params = {}
     if method == "initialize":
-        if not isinstance(params, dict):
-            return None if notification else _error(
-                message_id, -32602, "initialize params must be an object"
-            )
-        version = params.get("protocolVersion")
-        if version not in SUPPORTED_PROTOCOL_VERSIONS:
-            return None if notification else _error(
-                message_id, -32602, "Unsupported protocol version"
-            )
-        result = {
-            "protocolVersion": version,
-            "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-            "serverInfo": {"name": MCP_SERVER_NAME, "version": __version__},
-        }
+        answer = _initialize(message_id, params)
     elif method == "tools/list":
-        result = {"tools": [runtime_status_tool()]}
+        answer = _result(message_id, {"tools": [runtime_status_tool()]})
     else:
-        error = None
-        if not isinstance(params, dict):
-            error = "tools/call params must be an object"
-        elif not isinstance(params.get("name"), str):
-            error = "tools/call requires a known tool name"
-        elif params["name"] != "runtime_status":
-            error = "teamleader authorization required"
-        else:
-            arguments = params.get("arguments")
-            if arguments is not None and not isinstance(arguments, dict):
-                error = "tools/call arguments must be an object"
-            elif arguments:
-                error = "unknown argument(s) for runtime_status"
-        if error is None:
-            try:
-                if status_reader is None:
-                    from the_hive.runtime_status import runtime_status
-
-                    status_reader = runtime_status
-                payload = status_reader()
-            except Exception:
-                error = "runtime status failed"
-        if error is not None:
-            payload = {"error": error}
-        result = {
-            "content": [{"type": "text", "text": json.dumps(payload, indent=2, sort_keys=True)}],
-            "isError": error is not None,
-        }
-    if notification:
-        return None
-    return {"jsonrpc": "2.0", "id": message_id, "result": result}
+        answer = _result(message_id, _runtime_call(params, status_reader))
+    return answer if "id" in message else None
 
 
 def serve_runtime_status() -> int:
