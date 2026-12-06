@@ -53,6 +53,60 @@ def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
     return status.st_dev, status.st_ino
 
 
+# Linux UAPI asm-generic/socket.h. Unlike pidfd_open(SO_PEERCRED.pid),
+# SO_PEERPIDFD refers to the original peer even if its numeric PID is reused.
+_SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
+_PEER_FD = struct.Struct("=i")
+
+
+def _mcp_connection_identity(connection: socket.socket) -> tuple[int, int]:
+    info = os.fstat(connection.fileno())
+    return info.st_dev, info.st_ino
+
+
+@dataclass(frozen=True)
+class NativeMcpRequester:
+    """Identity of one original MCP connection, never a Hive role grant."""
+
+    process: NativeWitnessProcess
+    connection_identity: tuple[int, int]
+
+    def revalidate(self, connection: socket.socket) -> None:
+        try:
+            if (_mcp_connection_identity(connection) != self.connection_identity
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _RECORD.size)
+                    != self.process.record):
+                raise NativeBindingError("native_mcp_requester_connection")
+            _live_identity(self.process.pidfd, self.process.pid)
+        except OSError as exc:
+            raise NativeBindingError("native_mcp_requester_io") from exc
+
+
+@contextmanager
+def pin_native_mcp_requester(connection: socket.socket, *, uid: int) -> Iterator[NativeMcpRequester]:
+    """Hold the kernel peer of an accepted MCP stream through the protected fork."""
+    with ExitStack() as held:
+        try:
+            if (type(uid) is not int or uid <= 0 or connection.family != socket.AF_UNIX
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET):
+                raise NativeBindingError("native_mcp_requester_transport")
+            connection.getpeername()  # A bound listener is not an accepted peer.
+            pid, caller_uid, gid = _RECORD.unpack(connection.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _RECORD.size))
+            if pid <= 0 or caller_uid != uid:
+                raise NativeBindingError("native_mcp_requester_credentials")
+            (pidfd,) = _PEER_FD.unpack(connection.getsockopt(
+                socket.SOL_SOCKET, _SO_PEERPIDFD, _PEER_FD.size))
+            held.callback(os.close, pidfd)
+            os.set_inheritable(pidfd, False)
+            peer = NativeMcpRequester(NativeWitnessProcess(pid, caller_uid, gid, pidfd),
+                                      _mcp_connection_identity(connection))
+            peer.revalidate(connection)
+        except (OSError, struct.error) as exc:
+            raise NativeBindingError("native_mcp_requester_io") from exc
+        yield peer
+
+
 def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
                        deadline: float, received: list[int], *,
                        record_size: int = _RECORD.size, descriptor_count: int = 1) -> bytes:
