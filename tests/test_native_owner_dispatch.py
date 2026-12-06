@@ -3,10 +3,11 @@
 These tests prove thread and resource lifetime behavior, not provenance issuance
 or delegated-cgroup availability. No real repository metadata is opened.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 import io
+import json
 import os
 import secrets
 import threading
@@ -1092,3 +1093,83 @@ def test_original_claim_is_consumed_and_closed_handles_are_not_reused():
             lifecycle=object(), reference_id="fixture")
     original.wait_family_end.assert_not_called()
     original.close_after_end.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["unicode_reserve", "commit_boundary", "commit_overflow"])
+def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path, case):
+    reservation = "a" * 64
+    instance = "b" * 64
+    thread_id = str(uuid.uuid4())
+    view = {
+        "model": "gpt-6-sol", "project": str(tmp_path), "provider_id": "openai",
+        "provider_base_url": None, "executor": "local", "hook_runs": [],
+        "delegated_hook_runs": [], "session_environment_sha256": "c" * 64,
+        "loaded_executors_sha256": "d" * 64, "original_tool": "spawn_agent",
+        "original_input": {}, "reasoning_effort": "low", "routes": {},
+        "executor_view": {"local": {}},
+    }
+    target = {
+        "operation": "spawn", "thread_id": thread_id, "agent_path": None,
+        "effective_environment": {}, "executor_view": {"local": {"fixture": ""}},
+    }
+    preflight = {
+        "version": 2, "sequence": 1, "instance": instance, "phase": "preflight",
+        "generation": 1, "tool_use_id": "call", "thread_id": str(uuid.uuid4()),
+        "turn_id": "turn", "view": view, "target": None, "reservation": None,
+    }
+    reserve = dict(preflight, sequence=2, phase="reserve", target=target)
+    commit = dict(reserve, sequence=3, phase="commit", reservation=reservation)
+
+    def wire_size(message, *, ascii_only=True):
+        return len(json.dumps(message, separators=(",", ":"), ensure_ascii=ascii_only).encode()) + 1
+
+    def reply_size(request):
+        return wire_size({
+            "version": 2, "sequence": request["sequence"], "instance": instance,
+            "phase": request["phase"], "allowed": True, "request": request,
+            "reservation": reservation,
+        })
+
+    if case == "unicode_reserve":
+        target["executor_view"]["local"]["fixture"] = "🙂" * 5600
+        assert wire_size(reserve, ascii_only=False) < 65536 < reply_size(reserve)
+    else:
+        size = 65536 + (case == "commit_overflow")
+        target["executor_view"]["local"]["fixture"] = "x" * (size - reply_size(commit))
+        assert reply_size(commit) == size and reply_size(reserve) < 65536
+        assert wire_size(commit) < 65536
+
+    reserve_effect = Mock(return_value=reservation)
+    commit_effect = Mock()
+    monkeypatch.setattr(server, "_reserve_original_native_effect", reserve_effect)
+    monkeypatch.setattr(server, "_commit_original_native_effect", commit_effect)
+    owner = SimpleNamespace(_lock=threading.RLock(), _native_targets={}, _native_revalidate=Mock())
+    admission = SimpleNamespace(repo_id="fixture", resource=SimpleNamespace(model_id=view["model"]))
+    connection = Mock()
+    project_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        original = NativeOriginal(connection, -1, -1, project_fd, -1, 42, "fixture")
+        original.read = Mock(side_effect=[preflight, reserve, commit, EOFError()])
+        original.verify_running = Mock()
+        admission_runtime.ServerAdmissionRuntime._serve_native_original(
+            owner, original, admission, Mock(), nullcontext(), instance, Mock(),
+        )
+    finally:
+        os.close(project_fd)
+
+    if case == "unicode_reserve":
+        reserve_effect.assert_not_called()
+        commit_effect.assert_not_called()
+        assert owner._native_targets == {}
+        assert connection.sendall.call_count == 1
+    elif case == "commit_overflow":
+        reserve_effect.assert_called_once()
+        commit_effect.assert_not_called()
+        assert owner._native_targets == {("fixture", thread_id): instance}
+        assert connection.sendall.call_count == 2
+    else:
+        reserve_effect.assert_called_once()
+        commit_effect.assert_called_once()
+        assert owner._native_targets == {}
+        assert len(connection.sendall.call_args.args[0]) == 65536
+    connection.close.assert_called_once()

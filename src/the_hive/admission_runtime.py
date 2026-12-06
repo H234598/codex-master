@@ -666,7 +666,7 @@ class ServerAdmissionRuntime:
 
     def _serve_native_original(self, original, admission, lease, resources, instance: str,
                                revalidate_resume: Callable[[], None]) -> None:
-        from the_hive.native_original import NativeBindingError
+        from the_hive.native_original import NativeBindingError, encode_native_frame
         import os
 
         sequence = 1
@@ -716,6 +716,15 @@ class ServerAdmissionRuntime:
                 if (any(type(value) is not str or len(value) != 64 for value in loaded)
                         or generation in generations and generations[generation] != loaded):
                     raise NativeBindingError("native_generation_changed")
+                if phase not in ("preflight", "reserve", "commit"):
+                    raise NativeBindingError("native_phase")
+                # The reply echoes the request and ASCII-escapes non-ASCII text.
+                # Check that it fits before reserving or committing any target.
+                # The reserve owner issues exactly 64 lowercase hex characters.
+                reply = {"version": 2, "sequence": request["sequence"], "instance": instance,
+                         "phase": phase, "allowed": True, "request": request,
+                         "reservation": ("0" * 64 if phase == "reserve" else request["reservation"])}
+                encode_native_frame(reply)
                 generations[generation] = loaded
                 if phase == "preflight":
                     if (key in invocations or request["target"] is not None
@@ -816,11 +825,8 @@ class ServerAdmissionRuntime:
                     invocation["committed"] = True
                     with self._lock:
                         self._native_targets.pop(invocation["target_key"], None)
-                else:
-                    raise NativeBindingError("native_phase")
-                original.write({"version": 2, "sequence": request["sequence"],
-                    "instance": instance, "phase": phase, "allowed": True,
-                    "request": request, "reservation": reservation})
+                reply["reservation"] = reservation
+                original.write(reply)
         except (Exception,):
             # A transport/policy failure has no positive reply and no release.
             pass

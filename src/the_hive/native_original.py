@@ -28,6 +28,13 @@ class NativeBindingError(RuntimeError):
     pass
 
 
+def encode_native_frame(message: dict[str, Any]) -> bytes:
+    raw = json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    if len(raw) > 65536:
+        raise NativeBindingError("native_reply_size")
+    return raw
+
+
 class NativeOriginal:
     def __init__(self, connection: socket.socket, pidfd: int, executable: int,
                  project: int, scope: int, pid: int, control_group: str) -> None:
@@ -163,10 +170,7 @@ class NativeOriginal:
         raise NativeBindingError("native_frame_size")
 
     def write(self, message: dict[str, Any]) -> None:
-        raw = json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-        if len(raw) > 65536:
-            raise NativeBindingError("native_reply_size")
-        self.connection.sendall(raw)
+        self.connection.sendall(encode_native_frame(message))
 
     def _scope_directory_removed(self) -> bool:
         return os.fstat(self.scope).st_nlink == 0
