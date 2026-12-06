@@ -14693,6 +14693,7 @@ def _start_agent_unlocked(
     expected_worktree_binding: WorktreeBinding | None = None
     if managed_codex:
         from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+        from the_hive.native_owner_dispatch import current_native_owner
 
         try:
             native_owner, native_admission = current_native_execution()
@@ -14703,6 +14704,13 @@ def _start_agent_unlocked(
             or native_admission.resource.model_id != model
         ):
             raise AgentError("native_start_admission_mismatch")
+        try:
+            registrar = current_native_owner().registrar
+        except RuntimeError as exc:
+            raise AgentError("native_codex_payload_unavailable") from exc
+        if registrar is None or registrar.codex_payload is None:
+            raise AgentError("native_codex_payload_unavailable")
+        protected_payload = registrar.codex_payload
 
     cwd = (
         bounded_text(cwd, field="cwd", max_chars=MAX_PATH_TEXT)
@@ -14837,23 +14845,30 @@ def _start_agent_unlocked(
 
         if managed_codex:
             _require_managed_codex_daemon_free(managed_home)
-            execution_path, execution_stat = _managed_codex_native_path(
+            _managed_codex_configured_binary(
                 agent,
                 managed_home,
                 runner,
                 managed_wrapper_snapshot,
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
-            runner_target = open_runner_execution_path(
-                agent,
-                execution_path,
-                execution_stat,
-                require_elf=True,
-                error_code="managed_codex_runner_changed",
+            execution_path = protected_payload.path
+            from the_hive.native_original import NativeBindingError
+
+            try:
+                execution_fd, execution_stat = protected_payload.open_execution()
+            except NativeBindingError as exc:
+                raise AgentError("managed_codex_runner_changed") from exc
+            close_runner_execution_fd(agent)
+            RUNNER_EXECUTION_FDS[agent] = execution_fd
+            runner_target = RunnerExecutionTargetV1(
+                owner_pid=os.getpid(), fd=execution_fd,
+                device=execution_stat.st_dev, inode=execution_stat.st_ino,
             )
             if managed_fleet_home and descriptor is not None:
                 try:
-                    _fleet_revalidate_start_codex_cache(descriptor, managed_home_stat, runner_target.fd)
+                    _fleet_revalidate_start_codex_cache(descriptor, managed_home_stat,
+                                                       protected_payload.reader)
                 except BaseException:
                     close_runner_execution_fd(agent)
                     raise

@@ -236,6 +236,7 @@ def serve_protected_mcp_child(
     uid: int, gid: int, groups: tuple[int, ...],
     supervisor_credentials: tuple[int, int, int], supervisor_pidfd: int,
     registration_control_fd: int, requester_connection_fd: int | None = None,
+    native_codex: tuple[str, int, str, tuple[int, ...]] | None = None,
 ) -> int:
     """Enter the regular MCP server in the already forked root-supervised child.
 
@@ -254,12 +255,19 @@ def serve_protected_mcp_child(
                 or requester_connection_fd in keep):
             raise NativeMcpBootstrapError("native_mcp_requester_descriptor")
         keep.add(requester_connection_fd)
+    if native_codex is not None:
+        fd = native_codex[1]
+        if type(fd) is not int or fd < 3 or fd in keep:
+            raise NativeMcpBootstrapError("native_codex_payload_descriptor")
+        keep.add(fd)
+        os.set_inheritable(fd, False)
     verify_protected_mcp_view(image, private_origin, uid, manifest_digest)
     _close_unrelated_fds(keep)
     drop_supervised_owner(uid, gid, groups)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(image / "src"))
     from the_hive.runtime_layout import RuntimeLayout
+    from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import (
         NativeLaunchRegistrar, NativeRegistrationChannelFactory, NativeWitnessProcess,
         pin_native_mcp_requester,
@@ -273,6 +281,12 @@ def serve_protected_mcp_child(
     with ExitStack() as held:
         control = held.enter_context(socket.socket(fileno=registration_control_fd))
         factory = NativeRegistrationChannelFactory(control, supervisor=supervisor)
+        payload = None
+        if native_codex is not None:
+            path, reader, digest, snapshot = native_codex
+            held.callback(os.close, reader)
+            payload = NativeCodexPayload(Path(path), reader, digest, tuple(snapshot))
+            payload.checked_stat()
         requester = None
         if requester_connection_fd is not None:
             connection = held.enter_context(socket.socket(fileno=requester_connection_fd))
@@ -286,5 +300,5 @@ def serve_protected_mcp_child(
                 if peer_home and Path(peer_home).is_absolute():
                     os.environ["CODEX_HOME"] = peer_home
             requester = (proof, connection)
-        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory),
+        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory, payload),
                          native_requester=requester)

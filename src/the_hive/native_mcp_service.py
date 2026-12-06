@@ -13,6 +13,7 @@ import stat
 import sys
 
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
+from the_hive.native_codex_payload import hold_root_native_codex
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
@@ -56,6 +57,7 @@ def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[s
 
 def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
+    native_codex: tuple[Path, str] | None = None,
 ) -> int:
     """Serve the fixed Linux endpoints for one root-approved existing owner."""
     if os.geteuid() != 0 or not sys.flags.isolated:
@@ -65,12 +67,15 @@ def serve_native_mcp_supervisor(
     if account.pw_uid != uid or account.pw_gid <= 0 or not Path(account.pw_dir).is_absolute():
         raise NativeBindingError("native_mcp_service_account")
     with ExitStack() as held:
+        payload = (held.enter_context(hold_root_native_codex(*native_codex))
+                   if native_codex is not None else None)
         descriptor = held.enter_context(_open_witness_cgroup(scope))
         _controllers = set(_read_kernel_membership(descriptor, "cgroup.controllers", 4096).split())
         if not _G5_CONTROLLERS <= _controllers:
             raise NativeBindingError("native_mcp_service_g5_controllers")
         launch = held.enter_context(prepare_protected_mcp_launcher(
             image=image, private_origin=private_origin, manifest_digest=manifest_digest,
+            native_codex=payload,
             uid=uid, gid=account.pw_gid, groups=(), environment={
                 "HOME": account.pw_dir, "USER": account.pw_name, "LOGNAME": account.pw_name,
                 "XDG_RUNTIME_DIR": f"/run/user/{uid}",

@@ -14,6 +14,7 @@ import subprocess
 import sys
 
 from the_hive.native_mcp_bootstrap import verify_protected_mcp_view
+from the_hive.native_codex_payload import NativeCodexPayload
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     NativeMcpRequester, NativeWitnessProcess, open_registration_control_pair,
@@ -60,6 +61,7 @@ def _stop_worker(worker: subprocess.Popen[bytes]) -> None:
 def prepare_protected_mcp_launcher(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int, gid: int,
     groups: tuple[int, ...], environment: Mapping[str, str],
+    native_codex: NativeCodexPayload | None = None,
 ) -> Iterator[McpOwnerLauncher]:
     """Prepare one trusted release and target identity, not caller launch arguments."""
     if os.geteuid() != 0 or not sys.flags.isolated:
@@ -104,10 +106,17 @@ def prepare_protected_mcp_launcher(
                             registration_control_fd=child_control.fileno(),
                             requester_connection_fd=connection.fileno(), bootstrap_fd=bootstrap,
                             bootstrap_size=len(raw), bootstrap_sha256=expected["sha256"])
+                extra_fds = ()
+                if native_codex is not None:
+                    native_codex.checked_stat()
+                    spec["native_codex"] = (str(native_codex.path), native_codex.reader,
+                                            native_codex.sha256, native_codex.identity)
+                    extra_fds = (native_codex.reader,)
                 worker = subprocess.Popen(
                     ["/usr/bin/python3", "-I", "-B", "-c", _WORKER, json.dumps(spec)],
                     stdin=connection, stdout=connection, cwd="/", env=child_environment,
-                    pass_fds=(bootstrap, supervisor_pidfd, child_control.fileno(), connection.fileno()),
+                    pass_fds=(bootstrap, supervisor_pidfd, child_control.fileno(), connection.fileno(),
+                              *extra_fds),
                 )
                 child_lifetime.callback(_stop_worker, worker)
                 child_control.close()

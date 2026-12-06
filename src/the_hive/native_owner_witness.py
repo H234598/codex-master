@@ -13,9 +13,13 @@ import socket
 import stat
 import struct
 from threading import Lock
+from typing import TYPE_CHECKING
 import time
 
 from the_hive.native_original import NativeBindingError
+
+if TYPE_CHECKING:
+    from the_hive.native_codex_payload import NativeCodexPayload
 
 _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
@@ -571,6 +575,7 @@ class NativeLaunchRegistrar:
 
     supervisor: NativeWitnessProcess
     open_channel: Callable[[], socket.socket]
+    codex_payload: NativeCodexPayload | None = None
 
     def confirm(self, original: object) -> None:
         from the_hive.native_original import NativeOriginal
@@ -579,6 +584,9 @@ class NativeLaunchRegistrar:
             raise NativeBindingError("native_witness_original_unavailable")
         if self.supervisor.uid != 0:
             raise NativeBindingError("native_witness_not_root")
+        if (self.codex_payload is not None
+                and not os.path.samestat(self.codex_payload.checked_stat(), os.fstat(original.executable))):
+            raise NativeBindingError("native_witness_original_executable")
         received: list[int] = []
         deadline = time.monotonic() + _DEADLINE_SECONDS
         try:
