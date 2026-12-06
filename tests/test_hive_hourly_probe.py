@@ -901,6 +901,37 @@ def test_run_probe_pins_one_usage_generation_across_status_and_doctor(
     assert valid_probe_record(result)
 
 
+def test_bound_hourly_status_pair_keeps_the_no_network_runner_profile(tmp_path):
+    from types import SimpleNamespace
+    from the_hive.runtime_process import (
+        _bound_read_only_hive_diagnostic,
+        _systemd_run_arguments,
+    )
+
+    release = tmp_path / "runtime"
+    generation = "a" * 40
+    root = release / "generations" / generation
+    entry = root / "bin" / "the-hive-mcp"
+    digest = "sha256:" + "b" * 64
+    layout = SimpleNamespace(root=root, mcp_entrypoint=entry, manifest_digest=digest)
+    argv = (str(entry), str(release), generation, digest, "hive", "hourly-status-pair")
+    diagnosed = _bound_read_only_hive_diagnostic(argv, layout)
+    isolated = _systemd_run_arguments(
+        argv, cwd=root, environment={"XDG_RUNTIME_DIR": "/run/user/1000"},
+        manager_runtime="10000us", unit="test.service",
+        read_only_hive_diagnostic=diagnosed,
+    )
+
+    assert "--property=NoNewPrivileges=yes" in isolated
+    assert any(arg.startswith("--property=SystemCallFilter=~@network-io")
+               for arg in isolated)
+    assert not _bound_read_only_hive_diagnostic((*argv, "--extra"), layout)
+    assert not _bound_read_only_hive_diagnostic(
+        (*argv[:3], "sha256:" + "c" * 64, *argv[4:]), layout
+    )
+    assert not _bound_read_only_hive_diagnostic((*argv[:-1], "rollback"), layout)
+
+
 def test_hourly_pair_reads_the_canonical_producer_once_without_trusting_injection(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

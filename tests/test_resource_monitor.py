@@ -3583,4 +3583,7 @@ def test_slow_evidence_publish_does_not_shift_the_next_sampling_deadline(tmp_pat
     evidence = read_resource_evidence_v2(store, now_utc=now, expected_boot_id=BOOT_ID)
     assert evidence.state is ResourceEvidenceStateV2.READY, starts
     assert evidence.completed_sample_count == 11
-    assert all(r - l == 1_000_000_000 for l, r in zip(starts, starts[1:]))
+    assert all(
+        current - previous == 1_000_000_000
+        for previous, current in zip(starts, starts[1:])
+    )
