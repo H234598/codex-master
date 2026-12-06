@@ -663,16 +663,31 @@ class OwnerTransitions(unittest.TestCase):
         commit(self.original, self.lease, self.target, "c" * 64, first)
         reloaded = copy.deepcopy(self.target)
         reloaded["operation"] = "reload"
-        second = reserve(self.original, self.lease, reloaded, self.view, "c" * 64,
-                         self.resume_producer)
+        root = self.root_bind()["thread_id"]
+        routing = {"root_thread": root, "invoking_thread": root}
+        view = self.view | {"original_tool": "collaboration__followup_task",
+                            "original_input": {"target": reloaded["thread_id"]}}
+        second = reserve(self.original, self.lease, reloaded, view, "c" * 64,
+                         self.resume_producer, **routing)
         self.assertNotEqual(first, second)
         with self.assertRaisesRegex(RuntimeError, "native_original_commit_replay"):
             commit(self.original, self.lease, reloaded, "c" * 64, first)
         commit(self.original, self.lease, reloaded, "c" * 64, second)
         reloaded["agent_path"] = "/root/redirected"
-        with self.assertRaisesRegex(RuntimeError, "native_original_target_reserved"):
+        with self.assertRaisesRegex(RuntimeError, "native_early_effect_target_unbound"):
+            reserve(self.original, self.lease, reloaded, view, "c" * 64,
+                    self.resume_producer, **routing)
+
+        reloaded["agent_path"] = self.target["agent_path"]
+        wrong_ref = view | {"original_input": {"target": str(uuid.uuid4())}}
+        count = len(self.writes)
+        with self.assertRaisesRegex(RuntimeError, "native_early_effect_recipient_unbound"):
+            reserve(self.original, self.lease, reloaded, wrong_ref, "c" * 64,
+                    self.resume_producer, **routing)
+        with self.assertRaisesRegex(RuntimeError, "native_reload_original_unbound"):
             reserve(self.original, self.lease, reloaded, self.view, "c" * 64,
-                    self.resume_producer)
+                    self.resume_producer, **routing)
+        self.assertEqual(len(self.writes), count)
 
     def test_resume_commit_rejects_replaced_worktree(self):
         reserve = self.server._reserve_original_native_effect
@@ -681,8 +696,11 @@ class OwnerTransitions(unittest.TestCase):
         first = reserve(self.original, self.lease, self.target, self.view, instance)
         commit(self.original, self.lease, self.target, instance, first)
         resume = {**self.target, "operation": "reload"}
-        reservation = reserve(self.original, self.lease, resume, self.view, instance,
-                              self.resume_producer)
+        root = self.root_bind()["thread_id"]
+        view = self.view | {"original_tool": "collaboration__send_message",
+                            "original_input": {"target": resume["thread_id"]}}
+        reservation = reserve(self.original, self.lease, resume, view, instance,
+                              self.resume_producer, root_thread=root, invoking_thread=root)
 
         project = Path(self.directory.name)
         moved = project.with_name(f"{project.name}-original")

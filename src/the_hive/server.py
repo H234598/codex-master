@@ -7055,7 +7055,9 @@ def _authorize_original_early_effect(original, lease: UseLease, target: dict, vi
 
 def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                                     view: dict, instance: str,
-                                    revalidate_resume: Callable[[], None] | None = None) -> str:
+                                    revalidate_resume: Callable[[], None] | None = None, *,
+                                    root_thread: str | None = None,
+                                    invoking_thread: str | None = None) -> str:
     """Capacity reservation by the existing owner after original-source checks.
 
     This is not an alternate hook ABI. It is called only by the executing
@@ -7084,6 +7086,20 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
             registry, state = _read_native_agent_registry()
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
+            if target["operation"] == "reload":
+                original_tool = view.get("original_tool")
+                if (root_thread is None or invoking_thread is None
+                        or target["thread_id"] in {root_thread, invoking_thread}
+                        or type(original_tool) is not str
+                        or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"):
+                    raise AgentError("native_reload_original_unbound")
+                # Reload can only prepare the same registered recipient as the
+                # following delivery. Reuse its absolute/relative target proof.
+                _validate_original_early_effect_target(
+                    target | {"operation": "deliver"}, view, root_thread=root_thread,
+                    invoking_thread=invoking_thread, lease_session=lease.session_id,
+                    instance=instance, rows=registry["reservations"],
+                )
             for row in registry["reservations"]:
                 if (row.get("kind") == "native_original"
                         and row.get("thread_id") == target["thread_id"]):

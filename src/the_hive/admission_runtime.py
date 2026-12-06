@@ -856,7 +856,8 @@ class ServerAdmissionRuntime:
                                 reservation = secrets.token_hex(32)
                             else:
                                 reservation = _reserve_original_native_effect(
-                                    original, lease, target, view, instance, revalidate_resume)
+                                    original, lease, target, view, instance, revalidate_resume,
+                                    root_thread=root_thread, invoking_thread=key[0])
                         finally:
                             _RESOURCE_GATE_RUNTIME.reset(token)
                     invocation["reservation"] = reservation
