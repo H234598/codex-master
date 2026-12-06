@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 import os
 import selectors
@@ -11,8 +12,9 @@ import time
 
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
-    DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess, NativeWitnessRegistry,
-    _live_identity, offer_registration_channel, register_transferred_g5_launch,
+    DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
+    NativeWitnessRegistry, _live_identity, offer_registration_channel, pin_native_mcp_requester,
+    register_transferred_g5_launch,
 )
 
 _WINDOW_SECONDS = 5.0
@@ -36,6 +38,20 @@ class _Registration:
     held: ExitStack
 
 
+McpOwnerLauncher = Callable[
+    [socket.socket, NativeMcpRequester],
+    AbstractContextManager[tuple[socket.socket, NativeWitnessProcess]],
+]
+
+
+@dataclass
+class _McpIngress:
+    listener: socket.socket
+    authority: DelegatedNativeG5Slice
+    launch: McpOwnerLauncher
+    held: ExitStack
+
+
 class NativeWitnessSupervisor:
     """Serve witness and registrar channels until the original owners finish.
 
@@ -54,6 +70,7 @@ class NativeWitnessSupervisor:
         self._owners: dict[int, _Owner] = {}
         self._registrations: dict[int, _Registration] = {}
         self._witnesses: dict[socket.socket, float] = {}
+        self._mcp_ingress: _McpIngress | None = None
 
     def __enter__(self) -> NativeWitnessSupervisor:
         return self
@@ -63,8 +80,13 @@ class NativeWitnessSupervisor:
             self._remove_owner(owner)
         for connection in tuple(self._witnesses):
             self._close_witness(connection)
-        self._selector.close()
-        self._listener.close()
+        try:
+            if self._mcp_ingress is not None:
+                self._mcp_ingress.held.close()
+                self._mcp_ingress = None
+        finally:
+            self._selector.close()
+            self._listener.close()
 
     @property
     def registration_count(self) -> int:
@@ -89,6 +111,44 @@ class NativeWitnessSupervisor:
             self._selector.register(control, selectors.EVENT_READ, ("control", entry))
             entry.held = held.pop_all()
             self._owners[owner.pid] = entry
+
+    def add_mcp_listener(self, listener: socket.socket, *, authority: DelegatedNativeG5Slice,
+                         launch: McpOwnerLauncher) -> None:
+        """Attach the root launcher's stream listener to the same event loop.
+
+        The launcher receives a live, kernel-pinned client and must return the
+        original child handle without reading a client-selected launch request.
+        This method takes ownership of the listener once validation succeeds.
+        """
+        if (self._mcp_ingress is not None or authority.uid <= 0
+                or listener.family != socket.AF_UNIX
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)):
+            raise NativeBindingError("native_mcp_supervisor_ingress")
+        with ExitStack() as held:
+            directory = os.dup(authority.directory)
+            held.callback(os.close, directory)
+            listener.setblocking(False)
+            self._selector.register(listener, selectors.EVENT_READ, ("mcp_ingress", None))
+            held.callback(listener.close)
+            held.callback(self._selector.unregister, listener)
+            self._mcp_ingress = _McpIngress(listener, replace(authority, directory=directory),
+                                             launch, held.pop_all())
+
+    def _accept_mcp(self, ingress: _McpIngress) -> None:
+        try:
+            connection, _ = ingress.listener.accept()
+        except BlockingIOError:
+            return
+        try:
+            with connection, pin_native_mcp_requester(connection, uid=ingress.authority.uid) as peer:
+                with ExitStack() as lifetime:
+                    control, owner = lifetime.enter_context(ingress.launch(connection, peer))
+                    peer.revalidate(connection)
+                    self.add_owner(control, owner=owner, authority=ingress.authority)
+                    self._owners[owner.pid].held.callback(lifetime.pop_all().close)
+        except NativeBindingError:
+            pass  # Never start an owner for an unresolved original requester.
 
     def _retire(self, item: _Registration) -> None:
         if self._registrations.get(item.scope.requester.pid) is item:
@@ -204,6 +264,8 @@ class NativeWitnessSupervisor:
             kind, target = key.data
             if kind == "listen":
                 self._accept_witness()
+            elif kind == "mcp_ingress" and self._mcp_ingress is not None:
+                self._accept_mcp(self._mcp_ingress)
             elif kind == "witness" and target in self._witnesses:
                 if self._witnesses[target] <= time.monotonic():
                     self._close_witness(target)
@@ -224,5 +286,5 @@ class NativeWitnessSupervisor:
                         self._activate(target, key.fileobj)
 
     def run(self) -> None:
-        while self._owners:
+        while self._owners or self._mcp_ingress is not None:
             self.step()
