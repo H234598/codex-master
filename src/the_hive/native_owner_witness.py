@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import array
-from dataclasses import dataclass
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field, replace
 import os
 import select
 import socket
 import struct
+from threading import Lock
 import time
+from typing import Iterator
 
 from the_hive.native_original import NativeBindingError
 
@@ -118,3 +121,73 @@ def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessP
     finally:
         for fd in received:
             os.close(fd)
+
+
+@dataclass
+class _SupervisedPair:
+    requester: NativeWitnessProcess
+    owner: NativeWitnessProcess
+    use: Lock = field(default_factory=Lock)
+    live: bool = True
+
+
+class NativeWitnessRegistry:
+    """Hold only process pairs registered by the surrounding root supervisor.
+
+    The socket has no registration operation. The supervisor must call
+    supervise() with the originally held descriptors before releasing the
+    managed client into exec, and keep the context for that launch's lifetime.
+    """
+
+    def __init__(self) -> None:
+        self._pairs: dict[int, _SupervisedPair] = {}
+        self._lock = Lock()
+
+    @contextmanager
+    def supervise(self, *, requester: NativeWitnessProcess,
+                  owner: NativeWitnessProcess) -> Iterator[None]:
+        with ExitStack() as descriptors:
+            originals = []
+            for process in (requester, owner):
+                fd = os.dup(process.pidfd)
+                descriptors.callback(os.close, fd)
+                _live_identity(fd, process.pid)
+                originals.append(replace(process, pidfd=fd))
+            pair = _SupervisedPair(*originals)
+            with self._lock:
+                if requester.pid in self._pairs:
+                    raise NativeBindingError("native_witness_already_registered")
+                self._pairs[requester.pid] = pair
+            try:
+                yield
+            finally:
+                # A revocation waits for only this pair's bounded response.
+                # Other registered launches are never blocked by its input.
+                with pair.use:
+                    pair.live = False
+                    with self._lock:
+                        del self._pairs[requester.pid]
+
+    def answer(self, connection: socket.socket) -> None:
+        """Select from kernel credentials only, then revalidate against the pin."""
+        with connection:
+            try:
+                credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                    _RECORD.size)
+                pid, _, _ = _RECORD.unpack(credentials)
+            except (OSError, struct.error) as exc:
+                raise NativeBindingError("native_witness_requester") from exc
+            with self._lock:
+                pair = self._pairs.get(pid)
+            if pair is None:
+                raise NativeBindingError("native_witness_unregistered")
+            # Permit at most one outstanding connection for this process,
+            # instead of queuing unbounded contenders behind its read deadline.
+            if not pair.use.acquire(blocking=False):
+                raise NativeBindingError("native_witness_pair_busy")
+            try:
+                if not pair.live or credentials != pair.requester.record:
+                    raise NativeBindingError("native_witness_unregistered")
+                reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner)
+            finally:
+                pair.use.release()

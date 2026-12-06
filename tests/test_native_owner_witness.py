@@ -102,3 +102,46 @@ def test_witness_only_replies_for_prebound_live_processes(case):
         assert _identity(fd) == _identity(owner.pidfd)
         assert not os.get_inheritable(fd)
         assert client.recv(1) == b""
+
+
+def test_supervisor_selects_only_a_live_registered_requester_and_retires_the_pair():
+    from the_hive.native_owner_witness import NativeWitnessRegistry
+
+    with ExitStack() as cleanup:
+        requester = _pin(cleanup, os.getpid())
+        registry = NativeWitnessRegistry()
+        def verify_request(allowed):
+            client, server = socket.socketpair()
+            with client, server:
+                client.settimeout(4)
+                server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                client.sendmsg(
+                    [requester.record],
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                      array.array("i", [requester.pidfd]))],
+                )
+                if not allowed:
+                    with pytest.raises(NativeBindingError, match="native_witness_unregistered"):
+                        registry.answer(server)
+                    try:
+                        assert client.recv(1) == b""
+                    except ConnectionResetError:
+                        pass
+                    return
+                registry.answer(server)
+                reply, ancillary, _, _ = client.recvmsg(_RECORD.size, socket.CMSG_SPACE(4))
+                assert reply == requester.record
+                [(level, kind, value)] = ancillary
+                assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+                [fd] = array.array("i", value)
+                try:
+                    assert _identity(fd) == _identity(requester.pidfd)
+                finally:
+                    os.close(fd)
+        verify_request(False)
+        with registry.supervise(requester=requester, owner=requester):
+            with pytest.raises(NativeBindingError, match="native_witness_already_registered"):
+                with registry.supervise(requester=requester, owner=requester):
+                    pytest.fail("live pairing was replaced")
+            verify_request(True)
+        verify_request(False)
