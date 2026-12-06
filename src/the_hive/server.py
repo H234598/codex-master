@@ -14362,7 +14362,7 @@ def _g5_start_scope(
             require_cgroup_preflight(cgroup_runtime[1], cgroup_runtime[0])
             scope = cgroup_runtime[1].start_held_scope(
                 profile=cgroup_runtime[0], socket_name=f"g5-{uuid.uuid4().hex[:20]}",
-                session_name=session, runner_target=runner_target)
+                session_name=session, runner_target=runner_target, held_native=True)
             cgroup_runtime[1].verify_scope(scope, cgroup_runtime[0])
         else:
             scope = start_released_scope(

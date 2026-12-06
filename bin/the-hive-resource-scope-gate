@@ -11,6 +11,7 @@ import re
 import secrets
 import socket
 import stat
+import struct
 import subprocess
 import sys
 import time
@@ -80,14 +81,15 @@ def _native_terminal(name: str) -> None:
         os.close(master)
 
 
-def _native_exec(control: socket.socket, runner_fd: int, socket_name: str,
-                 session_name: str) -> None:
+def _native_exec(control: socket.socket, device: int, inode: int,
+                 socket_name: str, session_name: str) -> None:
     """The held gate, rather than a pane child, becomes the native ELF."""
     control.settimeout(5.0)
-    data, ancillary, flags, _ = control.recvmsg(65537, socket.CMSG_SPACE(8))
+    data, ancillary, flags, _ = control.recvmsg(
+        65537, socket.CMSG_SPACE(8), socket.MSG_CMSG_CLOEXEC)
     descriptors = array.array("i")
     try:
-        if flags or len(ancillary) != 1:
+        if flags & ~socket.MSG_CMSG_CLOEXEC or len(ancillary) != 1:
             _reject()
         level, kind, raw = ancillary[0]
         if (level, kind) != (socket.SOL_SOCKET, socket.SCM_RIGHTS):
@@ -113,8 +115,10 @@ def _native_exec(control: socket.socket, runner_fd: int, socket_name: str,
                        or "=" in k or "\0" in k + v for k, v in environment.items())):
             _reject()
         executable, project = descriptors
-        if (os.fstat(executable).st_dev, os.fstat(executable).st_ino) != (
-                os.fstat(runner_fd).st_dev, os.fstat(runner_fd).st_ino):
+        executable_info = os.fstat(executable)
+        if (not stat.S_ISREG(executable_info.st_mode) or executable_info.st_nlink != 1
+                or (executable_info.st_dev, executable_info.st_ino) != (device, inode)
+                or not os.access(f"/proc/self/fd/{executable}", os.X_OK)):
             _reject()
         if not stat.S_ISDIR(os.fstat(project).st_mode):
             _reject()
@@ -163,7 +167,6 @@ def _native_exec(control: socket.socket, runner_fd: int, socket_name: str,
             _reject()
         os.fchdir(project)
         os.close(project)
-        os.close(runner_fd)
         for target in (0, 1, 2):
             os.dup2(slave, target)
         if slave > 2:
@@ -404,6 +407,9 @@ def main() -> None:
     if len(arguments) == 2 and arguments[0] == "--direct-child-scope":
         _direct_child_scope(arguments[1])
         return
+    held_native = len(arguments) == 8 and arguments[-1] == "--native-original"
+    if held_native:
+        arguments = arguments[:-1]
     if len(arguments) != 7:
         _reject()
     control_socket_name, socket_name, session_name, owner_pid_text, source_fd_text, device_text, inode_text = arguments
@@ -413,7 +419,7 @@ def main() -> None:
     source_fd = _parse_decimal(source_fd_text, allow_zero=True)
     device = _parse_decimal(device_text, allow_zero=True)
     inode = _parse_decimal(inode_text, allow_zero=False)
-    runner_fd = _open_runner_target(owner_pid, source_fd, device, inode)
+    runner_fd = None if held_native else _open_runner_target(owner_pid, source_fd, device, inode)
     challenge = secrets.token_hex(32)
     expected = f"{challenge}\n".encode("ascii")
     control_socket: socket.socket | None = None
@@ -421,6 +427,11 @@ def main() -> None:
     try:
         control_socket = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         control_socket.connect(b"\0" + control_socket_name.encode("ascii"))
+        if held_native:
+            peer = control_socket.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+            peer_pid, peer_uid, _peer_gid = struct.unpack("=iII", peer)
+            if (peer_pid, peer_uid) != (owner_pid, os.getuid()):
+                _reject()
         control_socket.sendall(expected)
         while len(received) < len(expected):
             chunk = control_socket.recv(len(expected) - len(received))
@@ -433,8 +444,12 @@ def main() -> None:
         _reject()
     # Legacy release ends its write half. The native release keeps this exact
     # connection alive and transfers original handles with the next frame.
-    if control_socket.recv(1, socket.MSG_PEEK):
-        _native_exec(control_socket, runner_fd, socket_name, session_name)
+    has_native_frame = bool(control_socket.recv(1, socket.MSG_PEEK))
+    if held_native:
+        if has_native_frame:
+            _native_exec(control_socket, device, inode, socket_name, session_name)
+        _reject()
+    if has_native_frame or runner_fd is None:
         _reject()
     holder_pid = os.getpid()
     environment = {
