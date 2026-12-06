@@ -1427,12 +1427,13 @@ class ResourceEvidenceOperatorViewV2:
 
 
 def _adopt_original_native_source(original, native_owner, admission, *, lease, resources,
-                                 lifecycle, reference_id, producer=None):
+                                 lifecycle, reference_id, producer=None, auth_sha256=None):
     """Return a rejected handoff on its caller; adopted inputs use the dispatcher."""
     try:
         native_owner.adopt_native_original(
             original, admission, lease=lease, resources=resources,
             lifecycle=lifecycle, reference_id=reference_id, producer=producer,
+            **({"auth_sha256": auth_sha256} if auth_sha256 is not None else {}),
         )
     except BaseException:
         with native_owner._lock:
@@ -15154,7 +15155,10 @@ def _start_agent_unlocked(
                             lease=tracked_worktree_use[1], resources=g5_runtime,
                             lifecycle=tracked_worktree_use[0],
                             producer=(run_id, producer_tmpdir),
-                            reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}")
+                            reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}",
+                            **({"auth_sha256": native_target.auth_sha256}
+                               if native_target is not None else {}),
+                        )
                     finally:
                         os.close(project_fd)
                         close_runner_execution_fd(agent)

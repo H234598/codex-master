@@ -1282,3 +1282,38 @@ def test_dispatcher_cannot_close_wake_pipe_mid_completion(monkeypatch):
             releaser.join(3)
     assert not worker.is_alive()
     assert errors == []
+
+
+def test_native_hello_carries_only_the_bound_credential_digest():
+    from the_hive.native_original import NativeBindingError, native_original_hello_reply
+
+    manifest = "sha256:" + "a" * 64
+    digest = "c" * 64
+    reply = native_original_hello_reply("b" * 64, hook_manifest=manifest, auth_sha256=digest)
+    assert reply["auth_sha256"] == digest
+    assert set(reply) == {
+        "version", "sequence", "instance", "allowed", "phase", "hook_manifest", "auth_sha256",
+    }
+    for invalid in ("", "c" * 63, "x" * 64, {"digest": digest}, False):
+        with pytest.raises(NativeBindingError, match="native_auth_binding"):
+            native_original_hello_reply("b" * 64, hook_manifest=manifest, auth_sha256=invalid)
+    with pytest.raises(NativeBindingError, match="native_auth_binding"):
+        native_original_hello_reply("b" * 64, hook_manifest=None, auth_sha256=digest)
+
+
+def test_native_g5_adoption_forwards_pin_to_its_original_owner_only():
+    from the_hive import server
+
+    runtime = Mock()
+    original, admission = object(), object()
+    options = {"lease": object(), "resources": object(), "lifecycle": object(),
+               "reference_id": "native-fixture", "producer": None}
+    server._adopt_original_native_source(original, runtime, admission, **options)
+    runtime.adopt_native_original.assert_called_once_with(original, admission, **options)
+    runtime.reset_mock()
+    server._adopt_original_native_source(
+        original, runtime, admission, auth_sha256="c" * 64, **options,
+    )
+    runtime.adopt_native_original.assert_called_once_with(
+        original, admission, auth_sha256="c" * 64, **options,
+    )

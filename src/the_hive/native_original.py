@@ -54,7 +54,9 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
     return raw
 
 
-def native_original_hello_reply(instance: str, *, hook_manifest: str | None) -> dict[str, Any]:
+def native_original_hello_reply(
+    instance: str, *, hook_manifest: str | None, auth_sha256: str | None = None,
+) -> dict[str, Any]:
     result: dict[str, Any] = {
         "version": 2, "sequence": 0, "instance": instance, "allowed": True, "phase": "hello",
     }
@@ -62,6 +64,11 @@ def native_original_hello_reply(instance: str, *, hook_manifest: str | None) -> 
         if type(hook_manifest) is not str or not re.fullmatch(r"sha256:[a-f0-9]{64}", hook_manifest):
             raise NativeBindingError("native_hook_manifest_binding")
         result["hook_manifest"] = hook_manifest
+    if auth_sha256 is not None:
+        if (hook_manifest is None or type(auth_sha256) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}", auth_sha256)):
+            raise NativeBindingError("native_auth_binding")
+        result["auth_sha256"] = auth_sha256
     return result
 
 

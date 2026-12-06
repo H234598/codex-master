@@ -438,7 +438,8 @@ class ServerAdmissionRuntime:
     def adopt_native_original(self, original: object, admission: AdmissionRecord,
                               *, lease: object, resources: object,
                               lifecycle: object, reference_id: str,
-                              producer: tuple[str, Path] | None = None) -> None:
+                              producer: tuple[str, Path] | None = None,
+                              auth_sha256: str | None = None) -> None:
         """Retain originals acquired by the actual G5 launch inside execute().
 
         The source does not issue a context. This runtime revalidates its own
@@ -637,7 +638,9 @@ class ServerAdmissionRuntime:
         try:
             registrar = getattr(dispatcher, "registrar", None)
             hello_reply = native_original_hello_reply(
-                instance, hook_manifest=registrar.hook_manifest if registrar is not None else None)
+                instance, hook_manifest=registrar.hook_manifest if registrar is not None else None,
+                auth_sha256=auth_sha256,
+            )
             worker = Thread(target=run, name="hive-native-original", daemon=True)
             loan.bind_worker(worker)
             # Root must bind this exact, still-held original before it can
