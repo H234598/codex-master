@@ -56,3 +56,43 @@ def test_protected_runtime_path_rejects_a_user_writable_or_symlink_ancestor(tmp_
     for target in (tmp_path, symlink):
         with pytest.raises(bootstrap.NativeMcpBootstrapError, match="native_mcp_runtime_tree"):
             bootstrap.require_protected_runtime_tree(target)
+
+
+@pytest.mark.parametrize("bad", [None, "writable", "injected_source", "tampered_source"])
+def test_protected_view_rejects_writable_or_unattested_runtime_image(tmp_path, monkeypatch, bad):
+    import hashlib
+    import json
+    from types import SimpleNamespace
+
+    source = tmp_path / "private" / "release"
+    image = tmp_path / "view" / "release"
+    image.mkdir(parents=True)
+    package = image / "src" / "the_hive"
+    package.mkdir(parents=True)
+    code = package / "server.py"
+    code.write_bytes(b"pinned")
+    expected = {"src/the_hive/server.py": {
+        "size": 6, "mode": code.stat().st_mode & 0o777, "sha256": hashlib.sha256(b"pinned").hexdigest(),
+    }}
+    directories = {}
+    for directory in (image, package.parent, package):
+        observed = directory.stat()
+        directories[directory.relative_to(image).as_posix()] = {
+            "mode": observed.st_mode & 0o777, "nlink": observed.st_nlink,
+        }
+    payload = json.dumps({"files": expected, "directories": directories, "generation": "release"}).encode()
+    (image / ".the-hive-runtime-manifest.json").write_bytes(payload)
+    monkeypatch.setattr(bootstrap, "_validate_private_view_origin", Mock())
+    if bad == "injected_source":
+        (package / "injected.py").write_text("unattested")
+    if bad == "tampered_source":
+        code.write_bytes(b"forged")
+    monkeypatch.setattr(bootstrap.os, "statvfs", lambda _path: SimpleNamespace(
+        f_flag=0 if bad == "writable" else os.ST_RDONLY))
+    pin = "sha256:" + hashlib.sha256(payload).hexdigest()
+    if bad is None:
+        bootstrap.verify_protected_mcp_view(image, source, os.getuid(), pin)
+    else:
+        reason = "readonly" if bad == "writable" else "content"
+        with pytest.raises(bootstrap.NativeMcpBootstrapError, match="native_mcp_image_" + reason):
+            bootstrap.verify_protected_mcp_view(image, source, os.getuid(), pin)

@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import ctypes
+import errno
+from hashlib import sha256
+import json
 import os
 from pathlib import Path
+import socket
 import stat
+import sys
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -108,3 +114,149 @@ def attest_supervised_mcp_release(root: Path, manifest_digest: str) -> RuntimeLa
     if layout.root != root or layout.manifest_digest != manifest_digest:
         raise NativeMcpBootstrapError("native_mcp_runtime_pin")
     return layout
+
+_MANIFEST = ".the-hive-runtime-manifest.json"
+_METADATA_FILES = {_MANIFEST, "root-install-plan.json", "TheHivePluginBundleV1/release-binding.json"}
+_MAX_FILE = 32 * 1024 * 1024
+
+
+def _validate_private_view_origin(image: Path, origin: Path, uid: int) -> None:
+    if (not image.is_absolute() or not origin.is_absolute()
+            or ".." in image.parts or ".." in origin.parts
+            or image == origin or image.name != origin.name or len(origin.parents) < 3):
+        raise NativeMcpBootstrapError("native_mcp_image_origin")
+    # The origin sits in a root-only staging directory. The bind view's
+    # container is traversable, but no ordinary user can replace its path.
+    for path in (*image.parents, *origin.parents):
+        node = path.lstat()
+        if node.st_uid != 0 or node.st_mode & 0o022 or not stat.S_ISDIR(node.st_mode):
+            raise NativeMcpBootstrapError("native_mcp_image_origin")
+    if stat.S_IMODE(origin.parent.parent.lstat().st_mode) != 0o700:
+        raise NativeMcpBootstrapError("native_mcp_image_origin")
+    exposed, hidden = image.lstat(), origin.lstat()
+    if (not os.path.samestat(exposed, hidden) or exposed.st_uid != uid
+            or not stat.S_ISDIR(exposed.st_mode)):
+        raise NativeMcpBootstrapError("native_mcp_image_origin")
+
+
+def _runtime_file_digest(path: Path, expected_size: int) -> str:
+    if type(expected_size) is not int or not 0 < expected_size <= _MAX_FILE:
+        raise NativeMcpBootstrapError("native_mcp_image_content")
+    digest = sha256()
+    remaining = expected_size
+    with path.open("rb") as stream:
+        while remaining:
+            block = stream.read(min(remaining, 1024 * 1024))
+            if not block:
+                raise NativeMcpBootstrapError("native_mcp_image_content")
+            remaining -= len(block)
+            digest.update(block)
+        if stream.read(1):
+            raise NativeMcpBootstrapError("native_mcp_image_content")
+    return digest.hexdigest()
+
+
+def verify_protected_mcp_view(image: Path, origin: Path, uid: int, manifest_digest: str) -> None:
+    """Verify the read-only, root-staged bind view before importing its code.
+
+    The root launcher must create a private staging origin and expose only
+    this read-only bind. No writable origin descriptor may reach the child.
+    """
+    try:
+        _validate_private_view_origin(image, origin, uid)
+        if not os.statvfs(image).f_flag & os.ST_RDONLY:
+            raise NativeMcpBootstrapError("native_mcp_image_readonly")
+        manifest = image / _MANIFEST
+        status = manifest.lstat()
+        if (not stat.S_ISREG(status.st_mode) or status.st_uid != uid
+                or status.st_nlink != 1 or not 0 < status.st_size <= _MAX_FILE):
+            raise NativeMcpBootstrapError("native_mcp_image_content")
+        payload = manifest.read_bytes()
+        if "sha256:" + sha256(payload).hexdigest() != manifest_digest:
+            raise NativeMcpBootstrapError("native_mcp_runtime_pin")
+        body = json.loads(payload)
+        files, directories = body["files"], body["directories"]
+        if not isinstance(files, dict) or not isinstance(directories, dict) or body["generation"] != image.name:
+            raise NativeMcpBootstrapError("native_mcp_image_content")
+        found_files, found_dirs = set(), set()
+        def fail_walk(error: OSError) -> None:
+            raise error
+        for path, subdirs, names in os.walk(image, onerror=fail_walk):
+            directory = Path(path)
+            relative = directory.relative_to(image).as_posix()
+            observed = directory.lstat()
+            expected = directories.get(relative)
+            if (not stat.S_ISDIR(observed.st_mode) or observed.st_uid != uid
+                    or expected != {"mode": stat.S_IMODE(observed.st_mode), "nlink": observed.st_nlink}):
+                raise NativeMcpBootstrapError("native_mcp_image_content")
+            found_dirs.add(relative)
+            for name in subdirs:
+                if not stat.S_ISDIR((directory / name).lstat().st_mode):
+                    raise NativeMcpBootstrapError("native_mcp_image_content")
+            for name in names:
+                file = directory / name
+                relative = file.relative_to(image).as_posix()
+                expected = files.get(relative)
+                observed = file.lstat()
+                if not stat.S_ISREG(observed.st_mode) or observed.st_uid != uid or observed.st_nlink != 1:
+                    raise NativeMcpBootstrapError("native_mcp_image_content")
+                if expected is None:
+                    if relative not in _METADATA_FILES:
+                        raise NativeMcpBootstrapError("native_mcp_image_content")
+                    continue
+                if (not isinstance(expected, dict) or expected.get("size") != observed.st_size
+                        or expected.get("mode") != stat.S_IMODE(observed.st_mode)
+                        or _runtime_file_digest(file, observed.st_size) != expected.get("sha256")):
+                    raise NativeMcpBootstrapError("native_mcp_image_content")
+                found_files.add(relative)
+        if found_files != files.keys() or found_dirs != directories.keys():
+            raise NativeMcpBootstrapError("native_mcp_image_content")
+    except (OSError, ValueError, TypeError, KeyError) as exc:
+        raise NativeMcpBootstrapError("native_mcp_image_content") from exc
+
+
+def _close_unrelated_fds(keep: set[int]) -> None:
+    for descriptor in keep - {0, 1, 2}:
+        if descriptor < 3:
+            raise NativeMcpBootstrapError("native_mcp_supervisor_descriptor")
+        os.set_inheritable(descriptor, False)
+    for name in os.listdir("/proc/self/fd"):
+        descriptor = int(name)
+        if descriptor not in keep:
+            try:
+                os.close(descriptor)
+            except OSError as exc:
+                # The directory listing can include its own already closed FD.
+                if exc.errno != errno.EBADF:
+                    raise
+
+
+def serve_protected_mcp_child(
+    *, image: Path, private_origin: Path, manifest_digest: str,
+    uid: int, gid: int, groups: tuple[int, ...],
+    supervisor_credentials: tuple[int, int, int], supervisor_pidfd: int,
+    registration_channel_factory: Callable[[], socket.socket], registration_fds: tuple[int, ...],
+) -> int:
+    """Enter the regular MCP server in the already forked root-supervised child.
+
+    The supervisor supplies inherited stdio and only its protected channel
+    factory. There is deliberately no command-line or tool-input entry here.
+    """
+    if (os.geteuid() != 0 or not sys.flags.isolated or supervisor_credentials[1] != 0
+            or supervisor_pidfd < 3 or any(fd < 3 for fd in registration_fds)
+            or any(name == "the_hive" or name.startswith("the_hive.") for name in sys.modules)):
+        raise NativeMcpBootstrapError("native_mcp_supervised_entry")
+    verify_protected_mcp_view(image, private_origin, uid, manifest_digest)
+    _close_unrelated_fds({0, 1, 2, supervisor_pidfd, *registration_fds})
+    drop_supervised_owner(uid, gid, groups)
+    sys.dont_write_bytecode = True
+    sys.path.insert(0, str(image / "src"))
+    from the_hive.runtime_layout import RuntimeLayout
+    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
+
+    if RuntimeLayout.from_runtime_root(image).manifest_digest != manifest_digest:
+        raise NativeMcpBootstrapError("native_mcp_runtime_pin")
+    from the_hive.server import serve_mcp
+
+    supervisor = NativeWitnessProcess(*supervisor_credentials, supervisor_pidfd)
+    return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, registration_channel_factory))
