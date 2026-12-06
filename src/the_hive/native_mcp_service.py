@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
+from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import pwd
@@ -22,6 +24,8 @@ from the_hive.native_owner_witness import (
 from the_hive.native_witness_supervisor import NativeWitnessSupervisor
 
 ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
+_SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
+_SERVICE_CONFIG_MAX_BYTES = 16 * 1024
 
 
 def _managed_g5_slice(uid: int) -> str:
@@ -100,3 +104,121 @@ def serve_native_mcp_supervisor(
         while not stop:
             supervisor.step(1)
     return 0
+
+
+def _unique_service_config_pairs(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise NativeBindingError("native_mcp_service_config_duplicate")
+        values[key] = value
+    return values
+
+
+@dataclass(frozen=True)
+class NativeServiceGeneration:
+    image: Path
+    private_origin: Path
+    manifest_digest: str
+    uid: int
+    native_codex: tuple[Path, str]
+
+
+def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
+    def invalid() -> NativeBindingError:
+        return NativeBindingError("native_mcp_service_config_invalid")
+
+    def absolute(value: object) -> Path:
+        if type(value) is not str or len(value) > 4096 or not value.isprintable():
+            raise invalid()
+        path = Path(value)
+        if not path.is_absolute() or path.as_posix() != value or ".." in path.parts or path == Path("/"):
+            raise invalid()
+        return path
+
+    def digest(value: object) -> str:
+        if type(value) is not str or len(value) != 64 or any(bit not in "0123456789abcdef" for bit in value):
+            raise invalid()
+        return value
+
+    if not 0 < len(raw) <= _SERVICE_CONFIG_MAX_BYTES:
+        raise invalid()
+    try:
+        config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_service_config_pairs)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise invalid() from error
+    if type(config) is not dict or set(config) != {
+        "version", "uid", "image", "private_origin", "manifest_digest", "native_codex",
+    } or type(config["version"]) is not int or config["version"] != 1:
+        raise invalid()
+    manifest = config["manifest_digest"]
+    if type(manifest) is not str or not manifest.startswith("sha256:"):
+        raise invalid()
+    digest(manifest[len("sha256:"):])
+    payload = config["native_codex"]
+    if type(payload) is not dict or set(payload) != {"path", "sha256"}:
+        raise invalid()
+    uid = config["uid"]
+    _managed_g5_slice(uid)
+    image = absolute(config["image"])
+    origin = absolute(config["private_origin"])
+    if image == origin or image in origin.parents or origin in image.parents:
+        raise invalid()
+    return NativeServiceGeneration(
+        image=image,
+        private_origin=origin,
+        manifest_digest=manifest,
+        uid=uid,
+        native_codex=(absolute(payload["path"]), digest(payload["sha256"])),
+    )
+
+
+def _read_service_credential(directory: Path) -> bytes:
+    def private(info: os.stat_result) -> bool:
+        return info.st_uid == 0 and not info.st_mode & 0o022
+
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if not private(os.fstat(dfd)):
+            raise NativeBindingError("native_mcp_service_config_directory")
+        fd = os.open(
+            _SERVICE_CONFIG_CREDENTIAL,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dfd,
+        )
+        with os.fdopen(fd, "rb") as credential:
+            before = os.fstat(credential.fileno())
+            if not (private(before) and stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                    and 0 < before.st_size <= _SERVICE_CONFIG_MAX_BYTES):
+                raise NativeBindingError("native_mcp_service_config_file")
+            raw = credential.read(_SERVICE_CONFIG_MAX_BYTES + 1)
+            after = os.fstat(credential.fileno())
+            if (len(raw) != before.st_size or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                raise NativeBindingError("native_mcp_service_config_changed")
+            return raw
+    finally:
+        os.close(dfd)
+
+
+def main() -> int:
+    # ExecStart must use the root-owned installed interpreter and its isolated
+    # module search, not a user-provided Python source or a CLI override.
+    if len(sys.argv) != 1 or os.geteuid() != 0 or not sys.flags.isolated:
+        raise NativeBindingError("native_mcp_service_root")
+    directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise NativeBindingError("native_mcp_service_config_directory")
+    generation = _parse_service_config(_read_service_credential(directory))
+    return serve_native_mcp_supervisor(
+        image=generation.image,
+        private_origin=generation.private_origin,
+        manifest_digest=generation.manifest_digest,
+        uid=generation.uid,
+        native_codex=generation.native_codex,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
