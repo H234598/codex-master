@@ -670,6 +670,7 @@ class ServerAdmissionRuntime:
     def _serve_native_original(self, original, admission, lease, resources, instance: str,
                                revalidate_resume: Callable[[], None]) -> None:
         from the_hive.native_original import NativeBindingError, encode_native_frame
+        from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS
         import os
 
         sequence = 1
@@ -763,7 +764,7 @@ class ServerAdmissionRuntime:
                             or request["reservation"] is not None
                             or type(target) is not dict
                             or set(target) != {"operation", "thread_id", "agent_path", "effective_environment", "executor_view"}
-                            or target["operation"] not in {"spawn", "resume", "reload"}
+                            or target["operation"] not in {"spawn", "resume", "reload", *NATIVE_EARLY_EFFECT_OPERATIONS}
                             or type(target["thread_id"]) is not str):
                         raise NativeBindingError("native_target_unbound")
                     import uuid
@@ -774,10 +775,12 @@ class ServerAdmissionRuntime:
                             or not path.startswith("/") or any(ord(char) < 32 for char in path)
                             or path != "/" and any(part in {"", ".", ".."} for part in path[1:].split("/"))):
                         raise NativeBindingError("native_target_path")
-                    if (target["thread_id"] in invocation["effect_targets"]
+                    ancillary = target["operation"] in NATIVE_EARLY_EFFECT_OPERATIONS
+                    effect_key = (target["operation"] if ancillary else "agent", target["thread_id"])
+                    if (effect_key in invocation["effect_targets"]
                             or len(invocation["effect_targets"]) >= 64):
                         raise NativeBindingError("native_effect_replay_or_budget")
-                    invocation["effect_targets"].add(target["thread_id"])
+                    invocation["effect_targets"].add(effect_key)
                     # Exclusivity is held by the existing admission owner, not
                     # the producer. No TTL or tool-turn end releases this set.
                     target_key = (admission.repo_id, target["thread_id"])
@@ -787,7 +790,8 @@ class ServerAdmissionRuntime:
                         self._native_targets[target_key] = instance
                         invocation["target_key"] = target_key
                     from the_hive.server import (
-                        _RESOURCE_GATE_RUNTIME, _reserve_original_native_effect,
+                        _RESOURCE_GATE_RUNTIME, _authorize_original_early_effect,
+                        _reserve_original_native_effect,
                     )
                     # Acquire a fresh owner entry on this thread. Never copy a
                     # caller's stale lock-prefix/contextvars into a worker.
@@ -796,8 +800,13 @@ class ServerAdmissionRuntime:
                         try:
                             self._native_revalidate(admission)
                             original.verify_running()
-                            reservation = _reserve_original_native_effect(
-                                original, lease, target, view, instance, revalidate_resume)
+                            if ancillary:
+                                _authorize_original_early_effect(original, lease, target, view, instance,
+                                                                 key[0], revalidate_resume)
+                                reservation = secrets.token_hex(32)
+                            else:
+                                reservation = _reserve_original_native_effect(
+                                    original, lease, target, view, instance, revalidate_resume)
                         finally:
                             _RESOURCE_GATE_RUNTIME.reset(token)
                     invocation["reservation"] = reservation
@@ -811,7 +820,8 @@ class ServerAdmissionRuntime:
                             or invocation["reservation"] != request["reservation"]):
                         raise NativeBindingError("native_commit_replay")
                     from the_hive.server import (
-                        _RESOURCE_GATE_RUNTIME, _commit_original_native_effect,
+                        _RESOURCE_GATE_RUNTIME, _authorize_original_early_effect,
+                        _commit_original_native_effect,
                     )
                     reservation = invocation["reservation"]
                     with self._lock:
@@ -821,8 +831,12 @@ class ServerAdmissionRuntime:
                         token = _RESOURCE_GATE_RUNTIME.set(resources)
                         try:
                             self._native_revalidate(admission)
-                            _commit_original_native_effect(original, lease, request["target"],
-                                                           instance, reservation)
+                            target = request["target"]
+                            if target["operation"] in NATIVE_EARLY_EFFECT_OPERATIONS:
+                                _authorize_original_early_effect(original, lease, target, view, instance,
+                                                                 key[0], revalidate_resume)
+                            else:
+                                _commit_original_native_effect(original, lease, target, instance, reservation)
                         finally:
                             _RESOURCE_GATE_RUNTIME.reset(token)
                     invocation["committed"] = True

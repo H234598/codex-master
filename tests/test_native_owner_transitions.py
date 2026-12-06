@@ -10,6 +10,7 @@ import ast
 import array
 import contextlib
 import contextvars
+import hashlib
 import copy
 import dataclasses
 import datetime
@@ -29,6 +30,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from the_hive import native_registry
 from the_hive.admission import (AdmissionPriority, AdmissionRecord, AdmissionState,
     LeaseBinding, ResourceBinding, ScopeBinding, create_admission)
 
@@ -54,7 +56,7 @@ def definitions(file, names, namespace):
 @dataclasses.dataclass(frozen=True)
 class FixtureLease:
     lease_id: str = "owned-lease"
-    session_id: str = "owned-session"
+    session_id: str = "00000000-0000-4000-8000-000000000001"
 
 
 class FixtureCgroupAdapter:
@@ -103,7 +105,9 @@ class OwnerTransitions(unittest.TestCase):
             "ResourceGateRuntime": FixtureResourceRuntime,
             "SystemdUserCgroupAdapter": FixtureCgroupAdapter,
             "os": os, "time": __import__("time"), "uuid": uuid, "secrets": secrets,
-            "json": __import__("json"),
+            "json": __import__("json"), "hashlib": hashlib,
+            "NATIVE_SPAWN_TOOL_NAMES": native_registry.NATIVE_SPAWN_TOOL_NAMES,
+            "NATIVE_AGENT_LOAD_TARGET_FIELDS": native_registry.NATIVE_AGENT_LOAD_TARGET_FIELDS,
             "agent_base_args": self.policy, "gpt_model_family": gpt_model_family, "require_resource_capacity_preflight": Mock(),
             "_hold_server_lifecycle_inputs": lifecycle_inputs,
             "spawn_admission_lock": contextlib.nullcontext,
@@ -115,7 +119,10 @@ class OwnerTransitions(unittest.TestCase):
             "_RESOURCE_GATE_RUNTIME": contextvars.ContextVar("fixture-resources", default=None),
         })
         definitions("src/the_hive/server.py", ["_verify_original_native_project", "_reserve_original_native_effect",
-            "_commit_original_native_effect", "_end_original_native_family"], self.server.__dict__)
+            "_commit_original_native_effect", "_end_original_native_family", "_native_effect_target_binding",
+            "_native_tool_name_matches", "_validate_original_native_effect_environment",
+            "_native_early_effect_is_load", "_validate_original_early_effect_target",
+            "_authorize_original_early_effect"], self.server.__dict__)
         lifecycle_module = types.ModuleType("the_hive.worktree_lifecycle")
         lifecycle_module.RuntimeEndEvidence = types.SimpleNamespace(observe=Mock(return_value=object()))
         self.addCleanup(patch.stopall)
@@ -123,6 +130,7 @@ class OwnerTransitions(unittest.TestCase):
         package.__path__ = []
         patch.dict(sys.modules, {"the_hive": package, "the_hive.server": self.server,
             "the_hive.native_original": native,
+            "the_hive.native_registry": native_registry,
             "the_hive.worktree_lifecycle": lifecycle_module}).start()
         self.namespace = {"dataclass": dataclasses.dataclass, "RLock": threading.RLock,
             "AdmissionRecord": AdmissionRecord, "AdmissionState": AdmissionState,
@@ -221,6 +229,37 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.active, [])
         self.assertNotIn("process", self.gates)  # Replaced by the mocked original check, not pane PID.
         self.policy.assert_called_once_with("fixture-model", "medium")
+
+    def test_checkpoint_and_eviction_use_exact_v2_acks_without_spending_an_agent_slot(self):
+        self.view["original_input"]["fork_context"] = True
+        checkpoint = self.target | {"operation": "checkpoint", "thread_id": self.lease.session_id,
+                                    "agent_path": "/root"}
+        evicted = self.target | {"operation": "evict", "agent_path": "/root/worker"}
+        self.registry["reservations"].append({
+            "kind": "native_original", "thread_id": evicted["thread_id"], "instance": "c" * 64,
+            "parent_session_id": self.lease.session_id, "phase": "committed",
+            "target_binding": self.server._native_effect_target_binding(evicted),
+        })
+        initial_registry = copy.deepcopy(self.registry)
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return self.message(1, "preflight")
+            if count in (1, 3):
+                return self.message(count + 1, "reserve", target=checkpoint if count == 1 else evicted)
+            if count in (2, 4):
+                return self.message(count + 1, "commit", target=checkpoint if count == 2 else evicted,
+                                    reservation=self.replies[-1]["reservation"])
+            raise EOFError
+
+        self.run_owner(messages, collect=False)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["preflight", "reserve", "commit", "reserve", "commit"])
+        self.assertEqual(self.registry, initial_registry)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
                          and hasattr(socket, "SO_PASSCRED"),

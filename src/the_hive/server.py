@@ -80,6 +80,7 @@ from the_hive.admin_contracts import (
     ADMIN_OPERATION_METADATA,
 )
 from the_hive.native_registry import (
+    NATIVE_AGENT_LOAD_TARGET_FIELDS,
     NATIVE_SPAWN_TOOL_NAMES,
     RegistryByteBudgetError,
     held_registry_encoding,
@@ -6902,21 +6903,13 @@ def _verify_original_native_project(original, effect: dict) -> None:
         raise AgentError("native_effect_project_changed") from exc
 
 
-def _reserve_original_native_effect(original, lease: UseLease, target: dict,
-                                    view: dict, instance: str,
-                                    revalidate_resume: Callable[[], None] | None = None) -> str:
-    """Capacity reservation by the existing owner after original-source checks.
+def _native_effect_target_binding(target: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    This is not an alternate hook ABI. It is called only by the executing
-    admission runtime holding the original G5 handles; wire fields alone never
-    reach it. Legacy hook reservations and unknown references stay protected.
-    """
-    from the_hive.native_original import NativeOriginal
-    import hashlib
 
-    if type(original) is not NativeOriginal or type(lease) is not UseLease:
-        raise AgentError("native_original_unavailable")
-    original.verify_running()
+def _validate_original_native_effect_environment(original, target: dict, view: dict) -> None:
     effect = target["effective_environment"]
     if (type(effect) is not dict
             or set(effect) != {"model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url"}
@@ -6939,10 +6932,107 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                    or type(item.get("shell")) is not dict
                    for key, item in executors.items())):
         raise AgentError("native_effect_executor_view_unresolved")
-    target_binding = hashlib.sha256(json.dumps(
-        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     _verify_original_native_project(original, effect)
+
+
+def _native_early_effect_is_load(tool: str) -> bool:
+    return tool in NATIVE_AGENT_LOAD_TARGET_FIELDS or _native_tool_name_matches(tool, "send_input")
+
+
+def _validate_original_early_effect_target(target: dict, view: dict, *, root_thread: str,
+                                          invoking_thread: str, instance: str, rows) -> None:
+    """Bind every preliminary mutation to the live original and its own thread."""
+    operation, thread = target["operation"], target["thread_id"]
+    tool, arguments = view.get("original_tool"), view.get("original_input")
+    if type(tool) is not str or type(arguments) is not dict:
+        raise AgentError("native_early_effect_tool_unbound")
+    def committed_child(thread_id):
+        matches = [row for row in rows if row.get("kind") == "native_original"
+                   and row.get("thread_id") == thread_id]
+        if len(matches) != 1:
+            return None
+        row = matches[0]
+        if (row.get("instance") == instance and row.get("parent_session_id") == root_thread
+                and row.get("phase") == "committed"):
+            return row
+        return None
+
+    if invoking_thread != root_thread and committed_child(invoking_thread) is None:
+        raise AgentError("native_early_effect_caller_unbound")
+    if operation == "checkpoint":
+        if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
+            raise AgentError("native_early_effect_checkpoint_unbound")
+        if _native_tool_name_matches(tool, "spawn_agent"):
+            fork = arguments.get("fork_context") is True
+        else:
+            turns = arguments.get("fork_turns")
+            mode = (turns.strip().lower() or "all") if isinstance(turns, str) else "all"
+            number = mode.removeprefix("+")
+            digits = number.lstrip("0")
+            legacy_nonzero = (number.isascii() and number.isdecimal() and 0 < len(digits) <= 20
+                              and int(digits) <= 2**64 - 1)
+            fork = (arguments.get("fork_context") is None and (turns is None or isinstance(turns, str))
+                    and (mode == "all" or legacy_nonzero))
+        if not fork:
+            raise AgentError("native_early_effect_checkpoint_not_requested")
+        if thread == root_thread:
+            if target["agent_path"] not in {None, "/root"}:
+                raise AgentError("native_early_effect_path_unbound")
+            return
+    elif operation == "evict":
+        if (thread in {root_thread, invoking_thread}
+                or (tool not in NATIVE_SPAWN_TOOL_NAMES and not _native_early_effect_is_load(tool))):
+            raise AgentError("native_early_effect_eviction_unbound")
+    else:
+        raise AgentError("native_early_effect_operation")
+    row = committed_child(thread)
+    if row is None or row.get("target_binding") != _native_effect_target_binding(target):
+        raise AgentError("native_early_effect_target_unbound")
+
+
+def _authorize_original_early_effect(original, lease: UseLease, target: dict, view: dict,
+                                     instance: str, invoking_thread: str,
+                                     revalidate_resume: Callable[[], None] | None) -> None:
+    """Revalidate ancillary effects without minting agent-capacity reservations."""
+    from the_hive.native_original import NativeOriginal
+
+    if type(original) is not NativeOriginal or type(lease) is not UseLease:
+        raise AgentError("native_original_unavailable")
+    original.verify_running()
+    _validate_original_native_effect_environment(original, target, view)
+    with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
+        if lease not in lifecycle.snapshot().active_uses:
+            raise AgentError("native_original_lease_fenced")
+        with native_agent_registry_lock():
+            registry, state = _read_native_agent_registry()
+            if state != "ready":
+                raise AgentError("native_original_registry_unavailable")
+            _validate_original_early_effect_target(
+                target, view, root_thread=lease.session_id, invoking_thread=invoking_thread,
+                instance=instance, rows=registry["reservations"],
+            )
+        if _native_early_effect_is_load(view["original_tool"]):
+            if revalidate_resume is None:
+                raise AgentError("native_resume_temporary_producer_unavailable")
+            revalidate_resume()
+
+
+def _reserve_original_native_effect(original, lease: UseLease, target: dict,
+                                    view: dict, instance: str,
+                                    revalidate_resume: Callable[[], None] | None = None) -> str:
+    """Capacity reservation by the existing owner after original-source checks.
+
+    This is not an alternate hook ABI. It is called only by the executing
+    admission runtime holding the original G5 handles; wire fields alone never
+    reach it. Legacy hook reservations and unknown references stay protected.
+    """
+    from the_hive.native_original import NativeOriginal
+
+    if type(original) is not NativeOriginal or type(lease) is not UseLease:
+        raise AgentError("native_original_unavailable")
+    original.verify_running()
+    _validate_original_native_effect_environment(original, target, view)
+    target_binding = _native_effect_target_binding(target)
     require_resource_capacity_preflight(operation="native_spawn")
     with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
         if lease not in lifecycle.snapshot().active_uses:

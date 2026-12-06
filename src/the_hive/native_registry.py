@@ -54,6 +54,9 @@ NATIVE_AGENT_LOAD_TARGET_FIELDS = {
 }
 
 
+NATIVE_EARLY_EFFECT_OPERATIONS = frozenset({"checkpoint", "evict"})
+
+
 def native_agent_load_hook_denial(payload: Mapping[str, object]) -> dict[str, object]:
     """Reject hook-only loads before the runtime resolves their effective target."""
     tool = payload.get("tool_name")
