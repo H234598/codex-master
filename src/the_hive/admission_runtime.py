@@ -672,7 +672,7 @@ class ServerAdmissionRuntime:
         from the_hive.native_original import (
             NativeBindingError, encode_native_frame, native_loaded_view_fingerprints,
         )
-        from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS
+        from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS, NATIVE_SPAWN_TOOL_NAMES
         import os
 
         sequence = 1
@@ -772,6 +772,10 @@ class ServerAdmissionRuntime:
                     import uuid
                     if str(uuid.UUID(target["thread_id"])) != target["thread_id"]:
                         raise NativeBindingError("native_target_uuid")
+                    if (target["operation"] == "spawn"
+                            and (view["original_tool"] not in NATIVE_SPAWN_TOOL_NAMES
+                                 or target["thread_id"] in {key[0], lease.session_id})):
+                        raise NativeBindingError("native_spawn_original_unbound")
                     path = target["agent_path"]
                     if path is not None and (type(path) is not str or len(path) > 4096
                             or not path.startswith("/") or any(ord(char) < 32 for char in path)

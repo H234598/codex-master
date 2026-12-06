@@ -242,6 +242,25 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.gates, [])
         self.assertEqual(self.writes, [])
 
+    def test_primary_spawn_cannot_create_the_caller_or_use_an_unrelated_tool(self):
+        for tool, target in (
+            ("resume_agent", self.target),
+            ("spawn_agent", self.target | {"thread_id": self.lease.session_id}),
+        ):
+            with self.subTest(tool=tool, target=target):
+                self.view["original_tool"] = tool
+                self.replies.clear()
+                messages = iter([
+                    self.message(1, "preflight"),
+                    self.message(2, "reserve", target=target),
+                ])
+                self.run_owner(lambda: next(messages), collect=False)
+                self.assertEqual([reply["phase"] for reply in self.replies], ["preflight"])
+                self.assertEqual(self.registry["reservations"], [])
+                self.assertEqual(self.owner._native_targets, {})
+                self.assertEqual(self.writes, [])
+                self.capacity.assert_not_called()
+
     def test_checkpoint_and_eviction_use_exact_v2_acks_without_spending_an_agent_slot(self):
         self.view["original_input"]["fork_context"] = True
         checkpoint = self.target | {"operation": "checkpoint", "thread_id": self.lease.session_id,
