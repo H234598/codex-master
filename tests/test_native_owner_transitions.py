@@ -139,8 +139,8 @@ class OwnerTransitions(unittest.TestCase):
             "ADMISSION_RUNTIME_GATES": ("authority", "repository", "scope", "account",
                 "model", "usage", "lease", "process", "auth", "config"),
             "MAX_REASON_LENGTH": 96, "secrets": secrets}
-        definitions("src/the_hive/admission_runtime.py", ["AdmissionRuntimeError",
-            "RuntimeGateDecision", "ServerAdmissionRuntime"], self.namespace)
+        definitions("src/the_hive/admission_runtime.py", ["_has_exact_native_hook_trace",
+            "AdmissionRuntimeError", "RuntimeGateDecision", "ServerAdmissionRuntime"], self.namespace)
         cls = self.namespace["ServerAdmissionRuntime"]
         self.owner = cls.__new__(cls)
         self.owner._lock = threading.RLock()
@@ -179,7 +179,8 @@ class OwnerTransitions(unittest.TestCase):
                                            "shell": {"shell_path": "/bin/sh", "shell_type": "Sh"}}},
             "original_tool": "spawn_agent", "original_input": {"message": "original"},
             "reasoning_effort": "medium", "routes": {},
-            "hook_runs": ["handler:original-call"], "delegated_hook_runs": ["handler:original-call"]}
+            "hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:original-call"],
+            "delegated_hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:original-call"]}
         executors, environment = native.native_loaded_view_fingerprints(self.view)
         self.view.update(loaded_executors_sha256=executors, session_environment_sha256=environment)
         self.target = {"operation": "spawn", "thread_id": str(uuid.uuid4()), "agent_path": None,
@@ -191,9 +192,12 @@ class OwnerTransitions(unittest.TestCase):
                 "routes": {"local": self.directory.name}}}
 
     def message(self, sequence, phase, *, call="original-call", target=None, reservation=None):
+        view = copy.deepcopy(self.view)
+        for key in ("hook_runs", "delegated_hook_runs"):
+            view[key] = [run.removesuffix(":original-call") + ":" + call for run in view[key]]
         return {"version": 2, "sequence": sequence, "instance": "c" * 64, "phase": phase,
             "generation": 7, "tool_use_id": call, "thread_id": "00000000-0000-4000-8000-000000000001", "turn_id": "turn",
-            "view": copy.deepcopy(self.view), "target": copy.deepcopy(target), "reservation": reservation}
+            "view": view, "target": copy.deepcopy(target), "reservation": reservation}
 
     def root_bind(self):
         return {"version": 2, "sequence": 1, "instance": "c" * 64, "phase": "bind_root",
@@ -252,6 +256,32 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.active, [])
         self.assertNotIn("process", self.gates)  # Replaced by the mocked original check, not pane PID.
         self.policy.assert_called_once_with("fixture-model", "medium")
+
+    def test_hook_trace_gaps_are_rejected_before_root_admission(self):
+        for mutation in ("absent", "unobserved", "duplicate", "other_call", "other_hook", "traversal"):
+            with self.subTest(mutation=mutation):
+                self.setUp()
+                value = self.message(1, "preflight")
+                view = value["view"]
+                run = view["hook_runs"][0]
+                if mutation == "absent":
+                    view["delegated_hook_runs"] = []
+                elif mutation == "unobserved":
+                    view["hook_runs"] = ["pre-tool-use:2:/fixture/other/hooks/hooks.json:original-call"]
+                elif mutation == "duplicate":
+                    view["hook_runs"].append(run)
+                else:
+                    wrong = {
+                        "other_call": run.replace("original-call", "foreign-call"),
+                        "other_hook": run.replace("hooks.json", "other.json"),
+                        "traversal": run.replace("/the-hive/", "/../the-hive/"),
+                    }[mutation]
+                    view["hook_runs"] = [wrong]
+                    view["delegated_hook_runs"] = [wrong]
+                self.run_owner(lambda: value, collect=False)
+                self.assertEqual(self.replies, [])
+                self.assertEqual(self.gates, [])
+                self.assertEqual(self.writes, [])
 
     def test_altered_view_fingerprints_are_rejected_before_root_admission(self):
         def message():

@@ -1115,8 +1115,10 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
     thread_id = str(uuid.uuid4())
     view = {
         "model": "gpt-6-sol", "project": str(tmp_path), "provider_id": "openai",
-        "provider_base_url": None, "executor": "local", "hook_runs": [],
-        "delegated_hook_runs": [], "original_tool": "spawn_agent",
+        "provider_base_url": None, "executor": "local",
+        "hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:call"],
+        "delegated_hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:call"],
+        "original_tool": "spawn_agent",
         "original_input": {}, "reasoning_effort": "low", "routes": {},
         "executor_view": {"local": {}},
     }

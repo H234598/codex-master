@@ -45,6 +45,25 @@ _NATIVE_RUNTIMES: set[ServerAdmissionRuntime] = set()
 _NATIVE_RUNTIME_LOCK = RLock()
 
 
+def _has_exact_native_hook_trace(runs: object, delegated: object, call_id: str) -> bool:
+    # The authenticated approved executable is the source of the hook outcome.
+    # This reference only binds that outcome to a call. It grants no effects.
+    if (type(runs) is not list or type(delegated) is not list
+            or not 1 <= len(runs) <= 64 or len(delegated) != 1
+            or any(type(run) is not str or not 1 <= len(run) <= 8192 for run in runs)
+            or len(set(runs)) != len(runs)
+            or type(delegated[0]) is not str or delegated[0] not in runs
+            or any(not run.endswith(":" + call_id) for run in runs)):
+        return False
+    scope, separator, handler = delegated[0].removesuffix(":" + call_id).partition(":")
+    if not separator or scope != "pre-tool-use":
+        return False
+    order, separator, path = handler.partition(":")
+    return (bool(separator) and 1 <= len(order) <= 20 and order.isascii() and order.isdigit()
+            and path.startswith("/") and path.endswith("/hooks/hooks.json") and path.isprintable()
+            and all(part not in {"", ".", ".."} for part in path[1:].split("/")))
+
+
 def collect_native_originals_on_owner_thread() -> None:
     """Collect completed loans only on their issuer, including dispatcher wakes."""
     import os
@@ -722,10 +741,7 @@ class ServerAdmissionRuntime:
                         "reasoning_effort", "routes", "executor_view"}:
                     raise NativeBindingError("native_loaded_view_fields")
                 runs, delegated = view["hook_runs"], view["delegated_hook_runs"]
-                if (type(runs) is not list or type(delegated) is not list
-                        or len(runs) > 64 or len(delegated) > 64
-                        or any(type(run) is not str or not 1 <= len(run) <= 8192 for run in runs)
-                        or any(run not in runs for run in delegated)
+                if (not _has_exact_native_hook_trace(runs, delegated, key[2])
                         or type(view["executor_view"]) is not dict or not view["executor_view"]):
                     raise NativeBindingError("native_loaded_runs_unresolved")
                 if str(uuid.UUID(key[0])) != key[0]:
