@@ -41156,6 +41156,11 @@ _MASTERJET_ADMIN_TOOLS = [
 ]
 
 
+NATIVE_WRITE_ARGUMENTS = frozenset({
+    "agent", "task", "scope", "write_paths", "reasoning_effort", "native_assignment",
+})
+
+
 TOOLS: list[dict[str, Any]] = [
     *_MASTERJET_ADMIN_TOOLS,
     runtime_status_tool(),
@@ -41665,6 +41670,12 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["agent", "task", "write_paths"],
+            "if": {"required": ["native_assignment"]},
+            "then": {
+                "required": ["scope"],
+                "properties": {"scope": {"minItems": 1}},
+                "propertyNames": {"enum": sorted(NATIVE_WRITE_ARGUMENTS)},
+            },
             "properties": {
                 "agent": agent_selector_schema(single=True),
                 "task": text_schema(MAX_TASK_TEXT),
@@ -42422,6 +42433,9 @@ def validate_tool_call(name: Any, args: Any) -> tuple[str, dict[str, Any]]:
         )
     for field, value in args.items():
         validate_schema_value(field, value, properties[field])
+    if name == "agent_assign_write" and "native_assignment" in args:
+        if set(args) - NATIVE_WRITE_ARGUMENTS or not args.get("scope"):
+            raise AgentError("native_assignment_request_invalid")
     return name, args
 
 
@@ -42507,6 +42521,19 @@ def validate_schema_value(field: str, value: Any, schema: dict[str, Any]) -> Non
     if value_type == "boolean":
         if not isinstance(value, bool):
             raise AgentError(f"{field} must be a boolean")
+        return
+    if value_type == "object":
+        if not isinstance(value, dict):
+            raise AgentError(f"{field} must be an object")
+        properties = schema.get("properties", {})
+        for key in schema.get("required", ()):
+            if key not in value or value[key] is None:
+                raise AgentError(f"{field}.{key} is required")
+        for key, child in value.items():
+            if key in properties:
+                validate_schema_value(f"{field}.{key}", child, properties[key])
+            elif schema.get("additionalProperties") is False:
+                raise AgentError(f"{field} has an unknown field")
         return
     if value_type == "array":
         if not isinstance(value, list):
@@ -46524,7 +46551,7 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
 
     details = args.get("native_assignment")
     if (
-        set(args) - {"agent", "task", "scope", "write_paths", "reasoning_effort", "native_assignment"}
+        set(args) - NATIVE_WRITE_ARGUMENTS
         or not isinstance(details, Mapping) or set(details) != {"repo_id", "cwd"}
     ):
         raise AgentError("native_assignment_request_invalid")

@@ -225,14 +225,24 @@ def test_existing_write_tool_routes_only_an_explicit_native_assignment(monkeypat
         "write_paths": ["src"], "reasoning_effort": "high",
         "native_assignment": {"repo_id": "codex-master", "cwd": str(tmp_path)},
     }
-    assert server.call_tool("agent_assign_write", request, principal_class="koenigin") == {
+    assert server.call_validated_tool("agent_assign_write", request, principal_class="koenigin") == {
         "status": "started"
     }
     route.assert_called_once_with("a1", request)
+    invalid_requests = (
+        ({"native_assignment": {"repo_id": "codex-master"}}, "native_assignment.cwd is required"),
+        ({"native_assignment": {"repo_id": "codex-master", "cwd": 1}}, "must be a string"),
+        ({"native_assignment": request["native_assignment"] | {"override": True}}, "unknown field"),
+        ({"enter": True}, "native_assignment_request_invalid"),
+        ({"scope": []}, "native_assignment_request_invalid"),
+    )
+    for invalid, message in invalid_requests:
+        with pytest.raises(server.AgentError, match=message):
+            server.call_validated_tool("agent_assign_write", request | invalid, principal_class="koenigin")
     legacy.assert_not_called()
     request.pop("native_assignment")
     with pytest.raises(server.AgentError, match="legacy_writer"):
-        server.call_tool("agent_assign_write", request, principal_class="koenigin")
+        server.call_validated_tool("agent_assign_write", request, principal_class="koenigin")
     route.assert_called_once()
 
 

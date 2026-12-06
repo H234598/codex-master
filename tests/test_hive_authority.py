@@ -317,7 +317,12 @@ def test_grant_requires_parent_capability_subset_and_scope(tmp_path: Path) -> No
         )
 
 
-def test_catalog_teamlead_can_delegate_task_execution_but_cannot_execute_it(tmp_path):
+@pytest.mark.parametrize("lead_role, specialist_role", [
+    ("teamleiterin", "spezialistin"), ("teamlead", "specialist"),
+])
+def test_catalog_teamlead_can_delegate_task_execution_but_cannot_execute_it(
+    tmp_path, lead_role, specialist_role,
+):
     """Direct capabilities and narrowly delegated work are different rights."""
     catalog = load_agent_class_catalog(
         Path(__file__).parents[1] / "codex-agent-classes.json"
@@ -327,10 +332,10 @@ def test_catalog_teamlead_can_delegate_task_execution_but_cannot_execute_it(tmp_
     for pid, role, parent, repo in (
         ("godbee-main", "gottbiene", None, None),
         ("queen-repo", "koenigin", "godbee-main", "repo-one"),
-        ("lead-one", "teamleiterin", "queen-repo", "repo-one"),
-        ("specialist-one", "spezialistin", "lead-one", "repo-one"),
+        ("lead-one", lead_role, "queen-repo", "repo-one"),
+        ("specialist-one", specialist_role, "lead-one", "repo-one"),
     ):
-        profile = catalog[role]
+        profile = catalog[{"teamlead": "teamleiterin", "specialist": "spezialistin"}.get(role, role)]
         principals.create(Principal(
             pid, role, parent, profile.authority_profile, profile.scope_kind,
             repo, "active", DIGEST, 1,

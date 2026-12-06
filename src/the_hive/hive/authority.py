@@ -467,8 +467,8 @@ class AuthorityEngine:
     ) -> bool:
         # Assigning a scoped task is not permission for the lead to execute it.
         return (
-            issuer.class_id == "teamleiterin"
-            and subject.class_id == "spezialistin"
+            issuer.class_id in {"teamleiterin", "teamlead"}
+            and subject.class_id in {"spezialistin", "specialist"}
             and "hive.workpackage.assign" in self._capabilities(issuer)
             and SPECIALIST_EXECUTION_CAPABILITY in self._capabilities(subject)
             and subject.parent_principal_id == issuer.principal_id
