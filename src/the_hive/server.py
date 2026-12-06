@@ -6984,7 +6984,8 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
             return
     elif operation == "evict":
         if (thread in {root_thread, invoking_thread}
-                or (tool not in NATIVE_SPAWN_TOOL_NAMES and not _native_early_effect_is_load(tool))):
+                or (tool not in NATIVE_SPAWN_TOOL_NAMES and not _native_early_effect_is_load(tool)
+                    and not _native_tool_name_matches(tool, "send_input"))):
             raise AgentError("native_early_effect_eviction_unbound")
     elif operation in {"deliver", "interrupt"}:
         reference = arguments.get("target")
@@ -7047,7 +7048,9 @@ def _authorize_original_early_effect(original, lease: UseLease, target: dict, vi
                 invoking_thread=invoking_thread,
                 instance=instance, rows=registry["reservations"],
             )
-        if _native_early_effect_is_load(view["original_tool"]):
+        if (_native_early_effect_is_load(view["original_tool"])
+                or (target["operation"] == "evict"
+                    and _native_tool_name_matches(view["original_tool"], "send_input"))):
             if revalidate_resume is None:
                 raise AgentError("native_resume_temporary_producer_unavailable")
             revalidate_resume()
@@ -7091,7 +7094,8 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                 if (root_thread is None or invoking_thread is None
                         or target["thread_id"] in {root_thread, invoking_thread}
                         or type(original_tool) is not str
-                        or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"):
+                        or (NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"
+                            and not _native_tool_name_matches(original_tool, "send_input"))):
                     raise AgentError("native_reload_original_unbound")
                 # Reload can only prepare the same registered recipient as the
                 # following delivery. Reuse its absolute/relative target proof.

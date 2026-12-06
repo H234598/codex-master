@@ -689,6 +689,30 @@ class OwnerTransitions(unittest.TestCase):
                     self.resume_producer, **routing)
         self.assertEqual(len(self.writes), count)
 
+    def test_v1_sender_can_reload_only_its_exact_registered_recipient(self):
+        reserve = self.server._reserve_original_native_effect
+        commit = self.server._commit_original_native_effect
+        instance = "c" * 64
+        first = reserve(self.original, self.lease, self.target, self.view, instance)
+        commit(self.original, self.lease, self.target, instance, first)
+        target = self.target | {"operation": "reload"}
+        root = self.root_bind()["thread_id"]
+        routing = {"root_thread": root, "invoking_thread": root}
+        view = self.view | {"original_tool": "multi_agent_v1__send_input",
+                            "original_input": {"target": target["thread_id"], "message": "fixture"}}
+        ticket = reserve(self.original, self.lease, target, view, instance, self.resume_producer,
+                         **routing)
+        commit(self.original, self.lease, target, instance, ticket)
+        writes = len(self.writes)
+        for args in ({"target": str(uuid.uuid4())}, {"id": target["thread_id"]}):
+            with self.subTest(args=args), self.assertRaisesRegex(
+                RuntimeError, "native_early_effect_recipient_unbound"
+            ):
+                reserve(self.original, self.lease, target, view | {"original_input": args},
+                        instance, self.resume_producer, **routing)
+        self.assertEqual(len(self.writes), writes)
+        self.assertEqual(self.registry["reservations"][0]["phase"], "committed")
+
     def test_resume_commit_rejects_replaced_worktree(self):
         reserve = self.server._reserve_original_native_effect
         commit = self.server._commit_original_native_effect
