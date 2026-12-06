@@ -857,6 +857,15 @@ def rollback_pilot_provisioning(
                 raise PilotProvisionerError("pilot_journal_invalid")
             if not (_is_target(current, target) or _is_shadow_baseline(current)):
                 raise PilotProvisionerError("pilot_config_drift")
+            try:
+                principal_state = store.read_json_locked(_PRINCIPALS, max_bytes=4 * 1024 * 1024)
+            except HiveStateError as exc:
+                if str(exc) != "state_not_found":
+                    raise PilotProvisionerError("pilot_principal_state_invalid") from exc
+            else:
+                # This legacy rollback owns only the original declarative file.
+                if principal_state.get("schema_version") != 1 or "native_assignments" in principal_state:
+                    raise PilotProvisionerError("pilot_native_assignment_history_present")
             if _is_target(current, target):
                 _materialize_target(
                     target, snapshot, repository_root, state_root, materialize=False

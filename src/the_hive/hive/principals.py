@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 import base64
 import contextlib
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from datetime import datetime
+from hashlib import sha256
 import re
 from threading import RLock
 from pathlib import PurePosixPath
@@ -235,6 +236,38 @@ def execution_binding_from_admission(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeAssignmentRoles:
+    queen_id: str
+    repo_id: str
+    dispatch_id: str
+    agent_id: str
+    config_digest: str
+
+    def __post_init__(self) -> None:
+        try:
+            for value in (self.queen_id, self.repo_id, self.dispatch_id, self.agent_id):
+                validate_identifier(value, field="native_assignment_role")
+        except HiveValidationError as exc:
+            raise PrincipalError(str(exc)) from exc
+        if not isinstance(self.config_digest, str) or not _DIGEST_RE.fullmatch(self.config_digest):
+            raise PrincipalError("invalid_native_assignment_config")
+
+    @property
+    def ids(self) -> tuple[str, str]:
+        token = sha256(f"{self.repo_id}:{self.dispatch_id}".encode()).hexdigest()[:40]
+        return f"native-lead-{token}", f"native-specialist-{token}"
+
+    def principals(self) -> tuple[Principal, Principal]:
+        lead_id, specialist_id = self.ids
+        return (
+            Principal(lead_id, "teamleiterin", self.queen_id, "teamlead",
+                      "repository", self.repo_id, "active", self.config_digest, 1),
+            Principal(specialist_id, "spezialistin", lead_id, "specialist",
+                      "repository", self.repo_id, "active", self.config_digest, 1),
+        )
+
+
 class PrincipalRegistry:
     """CAS-like principal registry with optional private JSON persistence."""
 
@@ -245,6 +278,8 @@ class PrincipalRegistry:
         self._lock = RLock()
         self._principals: dict[str, Principal] = {}
         self._bindings: dict[str, ExecutionBinding] = {}
+        self._native_assignments: dict[str, _NativeAssignmentRoles] = {}
+        self._native_roles: dict[str, _NativeAssignmentRoles] = {}
         self._config_transition: dict[str, object] | None = None
         if state is not None:
             self._load()
@@ -253,7 +288,7 @@ class PrincipalRegistry:
         with self._transaction():
             try:
                 validate_identifier(principal_id, field="principal")
-                return self._principals[principal_id]
+                return self._resolve_principal(principal_id)
             except (HiveValidationError, KeyError) as exc:
                 raise PrincipalError("principal_not_found") from exc
 
@@ -275,12 +310,71 @@ class PrincipalRegistry:
         if not isinstance(principal, Principal):
             raise PrincipalError("invalid_principal")
         with self._transaction():
-            if principal.principal_id in self._principals:
+            if principal.principal_id in self._principals or principal.principal_id in self._native_roles:
                 raise PrincipalError("duplicate_principal")
             self._validate_parent(principal)
             self._principals[principal.principal_id] = principal
             self._persist()
             return principal
+
+    def _assignment_queen(self, queen_id: str, repo_id: str) -> Principal:
+        queen = self._principals.get(queen_id)
+        if (
+            queen is None or queen.state != "active"
+            or queen.class_id != "koenigin" or queen.repo_id != repo_id
+        ):
+            raise PrincipalError("native_assignment_queen_unbound")
+        return queen
+
+    def _resolve_principal(self, principal_id: str) -> Principal:
+        if principal_id in self._principals:
+            return self._principals[principal_id]
+        record = self._native_roles[principal_id]
+        queen = self._assignment_queen(record.queen_id, record.repo_id)
+        if queen.config_digest != record.config_digest:
+            raise PrincipalError("native_assignment_policy_changed")
+        lead, specialist = record.principals()
+        return lead if lead.principal_id == principal_id else specialist
+
+    def _index_native_assignment(self, record: _NativeAssignmentRoles) -> None:
+        if record.dispatch_id in self._native_assignments or any(
+            principal in self._native_roles or principal in self._principals
+            for principal in record.ids
+        ):
+            raise PrincipalError("native_assignment_role_collision")
+        self._native_assignments[record.dispatch_id] = record
+        for principal in record.ids:
+            self._native_roles[principal] = record
+
+    def register_native_assignment_roles(
+        self, *, queen_id: str, repo_id: str, dispatch_id: str, agent_id: str,
+    ) -> tuple[Principal, Principal]:
+        """Record one private assignment; never add to the configured principal set."""
+        with self._transaction():
+            queen = self._assignment_queen(queen_id, repo_id)
+            record = _NativeAssignmentRoles(
+                queen_id, repo_id, dispatch_id, agent_id, queen.config_digest,
+            )
+            previous = self._native_assignments.get(dispatch_id)
+            if previous != record:
+                self._index_native_assignment(record)
+                self._persist()
+            return record.principals()
+
+    def assignment_dispatch(self, principal_id: str) -> str | None:
+        with self._transaction():
+            record = self._native_roles.get(principal_id)
+            return record.dispatch_id if record is not None else None
+
+    def _require_native_assignment_binding(self, binding: ExecutionBinding) -> None:
+        record = self._native_roles.get(binding.principal_id)
+        if record is not None and (
+            binding.principal_id != record.ids[1]
+            or binding.dispatch_id != record.dispatch_id
+            or binding.agent_id != record.agent_id
+            or binding.repo_id != record.repo_id
+        ):
+            raise PrincipalError("native_assignment_binding_mismatch")
 
     def retire(self, principal_id: str, *, expected_version: int) -> Principal:
         with self._transaction():
@@ -441,11 +535,12 @@ class PrincipalRegistry:
             raise PrincipalError("invalid_execution_binding")
         with self._transaction():
             try:
-                principal = self._principals[binding.principal_id]
+                principal = self._resolve_principal(binding.principal_id)
             except KeyError as exc:
                 raise PrincipalError("principal_not_found") from exc
             if principal.state != "active":
                 raise PrincipalError("principal_inactive")
+            self._require_native_assignment_binding(binding)
             if binding.binding_id in self._bindings:
                 raise PrincipalError("duplicate_execution_binding")
             for current in self._bindings.values():
@@ -486,7 +581,7 @@ class PrincipalRegistry:
         with self._transaction():
             try:
                 validate_identifier(principal_id, field="principal")
-                principal = self._principals[principal_id]
+                principal = self._resolve_principal(principal_id)
             except (HiveValidationError, KeyError):
                 raise PrincipalError("principal_not_found") from None
             if principal.state != "active":
@@ -494,6 +589,7 @@ class PrincipalRegistry:
             for binding in self._bindings.values():
                 if binding.state != "active" or binding.principal_id != principal_id:
                     continue
+                self._require_native_assignment_binding(binding)
                 try:
                     expires_at = validate_utc_datetime(
                         datetime.fromisoformat(
@@ -531,8 +627,9 @@ class PrincipalRegistry:
                 raise PrincipalError("execution_binding_inactive")
             if binding.principal_id != principal_id or binding.repo_id != repo_id:
                 raise PrincipalError("execution_binding_mismatch")
+            self._require_native_assignment_binding(binding)
             try:
-                principal = self._principals[binding.principal_id]
+                principal = self._resolve_principal(binding.principal_id)
             except KeyError:
                 raise PrincipalError("execution_binding_invalid") from None
             if principal.state != "active":
@@ -583,6 +680,8 @@ class PrincipalRegistry:
         self._principals.clear()
         self._bindings.clear()
         self._config_transition = None
+        self._native_assignments.clear()
+        self._native_roles.clear()
         try:
             payload = self._state.read_json_locked(
                 PurePosixPath("principals.json"), max_bytes=4 * 1024 * 1024
@@ -593,8 +692,13 @@ class PrincipalRegistry:
             raise PrincipalError("principal_state_invalid") from exc
         raw_principals = payload.get("principals")
         raw_bindings = payload.get("bindings")
+        version = payload.get("schema_version")
+        native_assignments = payload.get("native_assignments", [])
         if (
-            payload.get("schema_version") != 1
+            type(version) is not int or version not in {1, 2}
+            or (version == 2) != ("native_assignments" in payload)
+            or not isinstance(native_assignments, list)
+            or (version == 2 and not native_assignments)
             or not isinstance(raw_principals, list)
             or not isinstance(raw_bindings, list)
         ):
@@ -627,6 +731,13 @@ class PrincipalRegistry:
             self._principals[principal.principal_id] = principal
         for principal in tuple(self._principals.values()):
             self._validate_parent(principal)
+        for raw in native_assignments:
+            if not isinstance(raw, dict):
+                raise PrincipalError("principal_state_invalid")
+            try:
+                self._index_native_assignment(_NativeAssignmentRoles(**raw))
+            except TypeError as exc:
+                raise PrincipalError("principal_state_invalid") from exc
         for raw in raw_bindings:
             binding = self._binding_from_payload(raw)
             if binding.binding_id in self._bindings:
@@ -639,7 +750,13 @@ class PrincipalRegistry:
         self._state.replace_json_locked(
             PurePosixPath("principals.json"),
             {
-                "schema_version": 1,
+                "schema_version": 2 if self._native_assignments else 1,
+                **(
+                    {"native_assignments": [
+                        asdict(item) for item in self._native_assignments.values()
+                    ]}
+                    if self._native_assignments else {}
+                ),
                 **(
                     {"config_transition": self._config_transition}
                     if self._config_transition is not None

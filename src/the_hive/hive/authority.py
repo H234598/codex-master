@@ -218,6 +218,8 @@ class AuthorityEngine:
             return AuthorityDecision(False, "principal_not_found")
         if actor.state != "active":
             return AuthorityDecision(False, "principal_inactive")
+        if not self._matches_assignment_dispatch(actor.principal_id, request.dispatch_id):
+            return AuthorityDecision(False, "native_assignment_dispatch_mismatch")
         if request.capability not in self._capabilities(actor):
             return AuthorityDecision(False, "capability_denied")
         if request.repo_id != actor.repo_id:
@@ -355,6 +357,10 @@ class AuthorityEngine:
                 or capability not in grant.capabilities
             ):
                 return AuthorityDecision(False, "grant_binding_mismatch", grant_id)
+            if not all(self._matches_assignment_dispatch(principal, dispatch_id) for principal in (
+                grant.issuer_principal_id, subject_principal_id
+            )):
+                return AuthorityDecision(False, "native_assignment_dispatch_mismatch", grant_id)
             if capability == SPECIALIST_EXECUTION_CAPABILITY:
                 try:
                     issuer = self._context.principals.get(grant.issuer_principal_id)
@@ -395,6 +401,9 @@ class AuthorityEngine:
             raise AuthorityError("principal_inactive")
         if subject.parent_principal_id != issuer.principal_id:
             raise AuthorityError("parent_mismatch")
+        if not all(self._matches_assignment_dispatch(p.principal_id, values["dispatch_id"])
+                   for p in (issuer, subject)):
+            raise AuthorityError("native_assignment_dispatch_mismatch")
         repo_id = values["repo_id"]
         if issuer.repo_id not in {None, repo_id} or subject.repo_id != repo_id:
             raise AuthorityError("repository_mismatch")
@@ -447,6 +456,10 @@ class AuthorityEngine:
 
     def _capabilities(self, principal: Principal) -> frozenset[str]:
         return self._context.capabilities.get(principal.authority_profile, frozenset())
+
+    def _matches_assignment_dispatch(self, principal_id: str, dispatch_id: object) -> bool:
+        expected = self._context.principals.assignment_dispatch(principal_id)
+        return expected is None or expected == dispatch_id
 
     def _may_delegate_specialist_execution(
         self, issuer: Principal, subject: Principal, repo_id: object,

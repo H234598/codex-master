@@ -401,6 +401,34 @@ def test_consume_is_nonce_bound_request_bound_and_single_use(tmp_path: Path) -> 
     )
 
 
+def test_native_assignment_roles_cannot_grant_to_another_dispatch(tmp_path):
+    existing = engine(tmp_path)
+    lead, specialist = existing.context.principals.register_native_assignment_roles(
+        queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a1",
+    )
+    authority = AuthorityEngine(AuthorityContext(
+        existing.context.principals, existing.context.repositories,
+        {"teamlead": frozenset({"hive.workpackage.assign"}),
+         "specialist": frozenset({"hive.task.execute"})},
+    ), now=lambda: NOW)
+    options = dict(
+        grant_id="native-grant", issuer_principal_id=lead.principal_id,
+        subject_principal_id=specialist.principal_id, repo_id="repo-one",
+        capabilities=("hive.task.execute",), scope=("src",), write_paths=("src/x",),
+        max_delegation_depth=1, issued_at_utc=NOW, expires_at_utc=NOW + timedelta(minutes=5),
+        nonce="native-dispatch-nonce", request_digest=REQUEST_DIGEST,
+    )
+    with pytest.raises(AuthorityError, match="native_assignment_dispatch_mismatch"):
+        authority.issue_grant(dispatch_id="dispatch-other", **options)
+    assert authority.issue_grant(dispatch_id="dispatch-one", **options).status == "active"
+    for dispatch, allowed in (("dispatch-one", True), ("dispatch-other", False)):
+        decision = authority.authorize(AuthorityRequest(
+            lead.principal_id, "hive.workpackage.assign", "repo-one", dispatch,
+            "wp-one", ("src",), ("src/x",),
+        ))
+        assert decision.allowed is allowed
+
+
 def test_file_backed_consume_reloads_under_cross_process_lock(tmp_path: Path) -> None:
     first = engine(tmp_path)
     grant(first)
