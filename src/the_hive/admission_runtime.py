@@ -440,7 +440,7 @@ class ServerAdmissionRuntime:
                               lifecycle: object, reference_id: str,
                               producer: tuple[str, Path] | None = None,
                               auth_sha256: str | None = None,
-                              write_roots: tuple[tuple[str, int, int], ...] | None = None) -> None:
+                              write_roots: tuple[tuple[str, int, int, str], ...] | None = None) -> None:
         """Retain originals acquired by the actual G5 launch inside execute().
 
         The source does not issue a context. This runtime revalidates its own

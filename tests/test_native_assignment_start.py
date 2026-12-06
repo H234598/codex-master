@@ -198,7 +198,7 @@ def test_native_scoped_argv_cannot_inherit_full_access(tmp_path):
     assert settings["approval_policy"] == "never"
 
 
-@pytest.mark.parametrize("kind", ["escape", "symlink", "single_file"])
+@pytest.mark.parametrize("kind", ["escape", "symlink"])
 def test_native_scope_does_not_turn_an_unsupported_path_into_a_directory_grant(tmp_path, kind):
     cwd = tmp_path / "worktree"
     cwd.mkdir()
@@ -206,8 +206,6 @@ def test_native_scope_does_not_turn_an_unsupported_path_into_a_directory_grant(t
     foreign.mkdir()
     if kind == "symlink":
         (cwd / "leaf").symlink_to(foreign, target_is_directory=True)
-    elif kind == "single_file":
-        (cwd / "leaf").write_text("exact file")
     requested = "../foreign" if kind == "escape" else "leaf"
     with pytest.raises(server.AgentError):
         server._native_assignment_scope_args(
@@ -553,7 +551,7 @@ def test_native_write_root_binding_denies_replacement_at_each_recheck(tmp_path):
     )
     captured = server._native_assignment_write_roots(project, ("src/generated",))
     expected = owned.stat()
-    assert captured == ((str(owned), expected.st_dev, expected.st_ino),)
+    assert captured == ((str(owned), expected.st_dev, expected.st_ino, "directory"),)
     bound = replace(target, write_roots=captured)
     bound.require_matching_write_roots(("src/generated",))
 
@@ -564,5 +562,33 @@ def test_native_write_root_binding_denies_replacement_at_each_recheck(tmp_path):
 
     owned.rmdir()
     owned.symlink_to(project / "src" / "previous", target_is_directory=True)
-    with pytest.raises(server.AgentError, match="native_assignment_filesystem_directory_required"):
+    with pytest.raises(server.AgentError, match="native_assignment_filesystem_target_type"):
         bound.require_matching_write_roots(("src/generated",))
+
+
+def test_native_exact_file_pin_does_not_accept_directory_or_hardlink(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    file = project / "owned.txt"
+    file.write_text("exact file")
+    initial = file.stat()
+    pins = server._native_assignment_write_roots(project, ("owned.txt",))
+    assert pins == ((str(file), initial.st_dev, initial.st_ino, "file"),)
+    legacy = ["--no-daemon", "--yolo", "-s", "danger-full-access", "--search"]
+    routed = server._native_assignment_scope_args(project, ("owned.txt",), legacy, roots=pins)
+    settings = {}
+    for i, arg in enumerate(routed):
+        if arg == "-c":
+            settings.update(tomllib.loads(routed[i + 1]))
+    assert settings["permissions"]["hive-assignment"]["filesystem"] == {str(file): "write"}
+    assert settings["cli_auth_credentials_store"] == "file"
+
+    alias = project / "alias"
+    alias.hardlink_to(file)
+    with pytest.raises(server.AgentError, match="native_assignment_filesystem_target_type"):
+        server._native_assignment_write_roots(project, ("owned.txt",))
+    alias.unlink()
+    file.rename(project / "preserved")
+    file.mkdir()
+    with pytest.raises(server.AgentError, match="native_assignment_write_roots_changed"):
+        server._native_assignment_scope_args(project, ("owned.txt",), legacy, roots=pins)

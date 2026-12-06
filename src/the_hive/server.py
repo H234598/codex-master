@@ -586,14 +586,14 @@ def _service_tier_for_agent(agent: str) -> str:
 def _native_assignment_write_roots(
     cwd: Path, declared_paths: tuple[str, ...], *,
     project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
-) -> tuple[tuple[str, int, int], ...]:
-    """Resolve approved directories relative to one opened, verified worktree."""
+) -> tuple[tuple[str, int, int, str], ...]:
+    """Resolve exact write roots relative to one opened, verified worktree."""
     import errno
 
     if not declared_paths:
         raise AgentError("native_assignment_filesystem_scope_missing")
     flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    roots: list[tuple[str, int, int]] = []
+    roots: list[tuple[str, int, int, str]] = []
     try:
         fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
         try:
@@ -609,12 +609,19 @@ def _native_assignment_write_roots(
                     raise AgentError("native_assignment_filesystem_path_invalid")
                 current = os.dup(fd)
                 try:
-                    for part in relative.parts:
-                        child = os.open(part, flags, dir_fd=current)
+                    for index, part in enumerate(relative.parts):
+                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+                        child = os.open(part, component_flags, dir_fd=current)
                         os.close(current)
                         current = child
                     opened = os.fstat(current)
-                    roots.append((str(cwd / relative), opened.st_dev, opened.st_ino))
+                    if stat_module.S_ISDIR(opened.st_mode):
+                        kind = "directory"
+                    elif stat_module.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+                        kind = "file"
+                    else:
+                        raise AgentError("native_assignment_filesystem_target_type")
+                    roots.append((str(cwd / relative), opened.st_dev, opened.st_ino, kind))
                 finally:
                     os.close(current)
         finally:
@@ -628,13 +635,13 @@ def _native_assignment_write_roots(
 
 def _native_assignment_scope_args(
     cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str], *,
-    roots: tuple[tuple[str, int, int], ...] | None = None,
+    roots: tuple[tuple[str, int, int, str], ...] | None = None,
 ) -> list[str]:
     """Translate the admitted write scope without widening a filesystem grant."""
     observed = _native_assignment_write_roots(cwd, declared_paths)
     if roots is not None and roots != observed:
         raise AgentError("native_assignment_write_roots_changed")
-    grants = [f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _ in observed]
+    grants = [f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed]
     suffix = ["--yolo", "-s", "danger-full-access", "--search"]
     if legacy_args[-len(suffix):] != suffix:
         raise AgentError("native_assignment_filesystem_argv_unrecognized")
@@ -643,6 +650,7 @@ def _native_assignment_scope_args(
     return [
         *legacy_args[:-len(suffix)], "--search",
         "-c", 'approval_policy="never"',
+        "-c", 'cli_auth_credentials_store="file"',
         "-c", 'default_permissions="hive-assignment"',
         "-c", permissions,
         "-c", "features.use_legacy_landlock=false",
@@ -45865,7 +45873,7 @@ class _NativeCodexAssignmentTarget:
     home_identity: tuple[int, int]
     worktree: WorktreeBinding
     auth_sha256: str
-    write_roots: tuple[tuple[str, int, int], ...] = ()
+    write_roots: tuple[tuple[str, int, int, str], ...] = ()
 
     def matches_descriptor(self, descriptor: AgentDescriptor) -> bool:
         return (

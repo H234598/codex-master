@@ -1311,7 +1311,7 @@ def test_native_g5_adoption_forwards_pin_to_its_original_owner_only():
     server._adopt_original_native_source(original, runtime, admission, **options)
     runtime.adopt_native_original.assert_called_once_with(original, admission, **options)
     runtime.reset_mock()
-    roots = (("/fixture/project/src", 9, 11),)
+    roots = (("/fixture/project/src", 9, 11, "directory"),)
     server._adopt_original_native_source(
         original, runtime, admission, auth_sha256="c" * 64, write_roots=roots, **options,
     )
@@ -1325,19 +1325,19 @@ def test_native_hello_carries_unique_bounded_roots_with_the_same_auth_pin():
 
     args = {"instance": "b" * 64, "hook_manifest": "sha256:" + "a" * 64,
             "auth_sha256": "c" * 64}
-    pins = (("/fixture/project/src", 9, 11), ("/fixture/project/docs", 9, 12))
+    pins = (("/fixture/project/src", 9, 11, "directory"), ("/fixture/project/docs", 9, 12, "file"))
     reply = native_original_hello_reply(**args, write_roots=pins)
     assert reply["write_roots"] == [
         {"path": "/fixture/project/src", "device": 9, "inode": 11, "kind": "directory"},
-        {"path": "/fixture/project/docs", "device": 9, "inode": 12, "kind": "directory"},
+        {"path": "/fixture/project/docs", "device": 9, "inode": 12, "kind": "file"},
     ]
     with pytest.raises(NativeBindingError, match="native_write_root_binding"):
         native_original_hello_reply(**(args | {"auth_sha256": None}), write_roots=pins)
     for invalid in (
-        pins + (("/fixture/project/src", 10, 13),),
-        (("relative", 9, 1),), (("/fixture/../escape", 9, 1),),
-        (("/fixture/project/src", True, 1),),
-        tuple((f"/fixture/project/{i}/" + "a" * 990, 9, i + 1) for i in range(65)),
+        pins + (("/fixture/project/src", 10, 13, "directory"),),
+        (("relative", 9, 1, "directory"),), (("/fixture/../escape", 9, 1, "directory"),),
+        (("/fixture/project/src", True, 1, "directory"),),
+        tuple((f"/fixture/project/{i}/" + "a" * 990, 9, i + 1, "directory") for i in range(65)),
     ):
         with pytest.raises(NativeBindingError, match="native_write_root_binding"):
             native_original_hello_reply(**args, write_roots=invalid)

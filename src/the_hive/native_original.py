@@ -55,7 +55,7 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
 
 
 def native_write_roots_payload(
-    roots: tuple[tuple[str, int, int], ...],
+    roots: tuple[tuple[str, int, int, str], ...],
 ) -> list[dict[str, str | int]]:
     from pathlib import PurePosixPath
 
@@ -64,19 +64,20 @@ def native_write_roots_payload(
     seen: set[str] = set()
     result: list[dict[str, str | int]] = []
     for entry in roots:
-        if type(entry) is not tuple or len(entry) != 3:
+        if type(entry) is not tuple or len(entry) != 4:
             raise NativeBindingError("native_write_root_binding")
-        path, device, inode = entry
+        path, device, inode, kind = entry
         if (
             type(path) is not str or not 1 < len(path) <= 4096 or not path.isprintable()
             or not path.startswith("/") or path.startswith("//") or path in seen
             or ".." in PurePosixPath(path).parts or PurePosixPath(path).as_posix() != path
             or type(device) is not int or not 0 <= device < 2**64
             or type(inode) is not int or not 0 < inode < 2**64
+            or type(kind) is not str or kind not in {"directory", "file"}
         ):
             raise NativeBindingError("native_write_root_binding")
         seen.add(path)
-        result.append({"path": path, "device": device, "inode": inode, "kind": "directory"})
+        result.append({"path": path, "device": device, "inode": inode, "kind": kind})
     # Preserve headroom for the bounded authenticated hello fields.
     if len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode()) > 60_000:
         raise NativeBindingError("native_write_root_binding")
@@ -85,7 +86,7 @@ def native_write_roots_payload(
 
 def native_original_hello_reply(
     instance: str, *, hook_manifest: str | None, auth_sha256: str | None = None,
-    write_roots: tuple[tuple[str, int, int], ...] | None = None,
+    write_roots: tuple[tuple[str, int, int, str], ...] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "version": 2, "sequence": 0, "instance": instance, "allowed": True, "phase": "hello",
