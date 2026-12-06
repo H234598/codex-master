@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import array
 import errno
+from hashlib import sha256
 import json
 import os
 import select
@@ -26,6 +27,21 @@ _UNCLAIMED_LOCK = RLock()
 
 class NativeBindingError(RuntimeError):
     pass
+
+
+def native_loaded_view_fingerprints(view: dict[str, Any]) -> tuple[str, str]:
+    """Digest the exact executor and session-environment projections on the wire."""
+    environment = {key: view[key] for key in (
+        "model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url",
+    )}
+
+    def digest(domain: bytes, value: Any) -> str:
+        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return sha256(domain + b"\0" + canonical).hexdigest()
+
+    return (digest(b"hive-v2-executors", view["executor_view"]),
+            digest(b"hive-v2-session-environment", environment))
 
 
 def encode_native_frame(message: dict[str, Any]) -> bytes:

@@ -669,7 +669,9 @@ class ServerAdmissionRuntime:
 
     def _serve_native_original(self, original, admission, lease, resources, instance: str,
                                revalidate_resume: Callable[[], None]) -> None:
-        from the_hive.native_original import NativeBindingError, encode_native_frame
+        from the_hive.native_original import (
+            NativeBindingError, encode_native_frame, native_loaded_view_fingerprints,
+        )
         from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS
         import os
 
@@ -717,7 +719,7 @@ class ServerAdmissionRuntime:
                     raise NativeBindingError("native_connection_budget")
                 loaded = (view.get("loaded_executors_sha256"),
                           view.get("session_environment_sha256"))
-                if (any(type(value) is not str or len(value) != 64 for value in loaded)
+                if (loaded != native_loaded_view_fingerprints(view)
                         or generation in generations and generations[generation] != loaded):
                     raise NativeBindingError("native_generation_changed")
                 if phase not in ("preflight", "reserve", "commit"):

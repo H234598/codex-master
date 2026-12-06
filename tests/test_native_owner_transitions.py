@@ -179,8 +179,9 @@ class OwnerTransitions(unittest.TestCase):
                                            "shell": {"shell_path": "/bin/sh", "shell_type": "Sh"}}},
             "original_tool": "spawn_agent", "original_input": {"message": "original"},
             "reasoning_effort": "medium", "routes": {},
-            "hook_runs": ["handler:original-call"], "delegated_hook_runs": ["handler:original-call"],
-            "loaded_executors_sha256": "a" * 64, "session_environment_sha256": "b" * 64}
+            "hook_runs": ["handler:original-call"], "delegated_hook_runs": ["handler:original-call"]}
+        executors, environment = native.native_loaded_view_fingerprints(self.view)
+        self.view.update(loaded_executors_sha256=executors, session_environment_sha256=environment)
         self.target = {"operation": "spawn", "thread_id": str(uuid.uuid4()), "agent_path": None,
             "executor_view": {"local": {"cwd": self.directory.name,
                                            "shell": {"shell_path": "/bin/sh", "shell_type": "Sh"}}},
@@ -229,6 +230,17 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.active, [])
         self.assertNotIn("process", self.gates)  # Replaced by the mocked original check, not pane PID.
         self.policy.assert_called_once_with("fixture-model", "medium")
+
+    def test_altered_view_fingerprints_are_rejected_before_root_admission(self):
+        def message():
+            value = self.message(1, "preflight")
+            value["view"]["loaded_executors_sha256"] = "0" * 64
+            return value
+
+        self.run_owner(message, collect=False)
+        self.assertEqual(self.replies, [])
+        self.assertEqual(self.gates, [])
+        self.assertEqual(self.writes, [])
 
     def test_checkpoint_and_eviction_use_exact_v2_acks_without_spending_an_agent_slot(self):
         self.view["original_input"]["fork_context"] = True

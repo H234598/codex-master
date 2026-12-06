@@ -1116,11 +1116,13 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
     view = {
         "model": "gpt-6-sol", "project": str(tmp_path), "provider_id": "openai",
         "provider_base_url": None, "executor": "local", "hook_runs": [],
-        "delegated_hook_runs": [], "session_environment_sha256": "c" * 64,
-        "loaded_executors_sha256": "d" * 64, "original_tool": "spawn_agent",
+        "delegated_hook_runs": [], "original_tool": "spawn_agent",
         "original_input": {}, "reasoning_effort": "low", "routes": {},
         "executor_view": {"local": {}},
     }
+    from the_hive.native_original import native_loaded_view_fingerprints
+    executors, environment = native_loaded_view_fingerprints(view)
+    view.update(loaded_executors_sha256=executors, session_environment_sha256=environment)
     target = {
         "operation": "spawn", "thread_id": thread_id, "agent_path": None,
         "effective_environment": {}, "executor_view": {"local": {"fixture": ""}},
