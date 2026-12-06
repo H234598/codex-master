@@ -7,6 +7,9 @@ RequiresMountsFor=@THE_HIVE_NATIVE_RUNTIME_IMAGE@ @THE_HIVE_NATIVE_PRIVATE_ORIGI
 [Service]
 Type=exec
 WorkingDirectory=/
+# Keep the exposed image read-only and local to the service on every start.
+PrivateMounts=yes
+BindReadOnlyPaths=@THE_HIVE_NATIVE_PRIVATE_ORIGIN@:@THE_HIVE_NATIVE_RUNTIME_IMAGE@
 Environment=THE_HIVE_NATIVE_OWNER_UID=@THE_HIVE_NATIVE_OWNER_UID@
 ExecStart=@THE_HIVE_NATIVE_ROOT_PYTHON@ -I -B -m the_hive.native_mcp_service
 LoadCredential=native-mcp-generation:@THE_HIVE_NATIVE_GENERATION_CREDENTIAL@
