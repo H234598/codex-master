@@ -1210,3 +1210,57 @@ def test_supervised_mcp_startup_carries_the_fixed_registrar_to_nested_launcher(m
     assert server.serve_mcp(native_registrar=registrar) == 0
     with pytest.raises(RuntimeError, match="native_witness_registration_requires_regular_mcp"):
         server.serve_mcp(autonomous_runtime_surface=True, native_registrar=registrar)
+
+
+def test_dispatcher_cannot_close_wake_pipe_mid_completion(monkeypatch):
+    dispatcher = NativeOwnerDispatch()
+    original_write = os.write
+    original_close = os.close
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    reader_closed = threading.Event()
+    errors = []
+    returned = Mock()
+    completed = dispatcher.register(returned)
+
+    def intercept_write(fd, value):
+        if fd == dispatcher.writer:
+            entered_write.set()
+            assert release_write.wait(3)
+        return original_write(fd, value)
+
+    def intercept_close(fd):
+        original_close(fd)
+        if fd == dispatcher.reader:
+            reader_closed.set()
+
+    def finish():
+        try:
+            completed()
+        except OSError as error:
+            errors.append(error)
+
+    def unblock():
+        # With a locked wake pipe, close waits for the bounded write. The
+        # former dispatcher closed it immediately and the write then failed.
+        reader_closed.wait(.3)
+        release_write.set()
+
+    monkeypatch.setattr(os, "write", intercept_write)
+    monkeypatch.setattr(os, "close", intercept_close)
+    worker = threading.Thread(target=finish)
+    releaser = threading.Thread(target=unblock)
+    worker.start()
+    try:
+        assert entered_write.wait(3)
+        dispatcher.drain()
+        returned.assert_called_once_with()
+        releaser.start()
+        dispatcher.close()
+    finally:
+        release_write.set()
+        worker.join(3)
+        if releaser.ident is not None:
+            releaser.join(3)
+    assert not worker.is_alive()
+    assert errors == []

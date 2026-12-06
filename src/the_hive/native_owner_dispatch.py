@@ -31,6 +31,8 @@ class NativeOwnerDispatch:
         self.pid = os.getpid()
         self.thread = threading.current_thread()
         self.reader, self.writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        self._wake_lock = threading.Lock()
+        self._wake_closed = False
         self.pending = {}
         self.completed = SimpleQueue()
         self.failures = []
@@ -59,11 +61,14 @@ class NativeOwnerDispatch:
                 if notified:
                     return
                 notified = True
-                self.completed.put(key)
-                try:
-                    os.write(self.writer, b"\0")
-                except BlockingIOError:
-                    pass  # An unread wake already exists; the queue is authoritative.
+                with self._wake_lock:
+                    if self._wake_closed:
+                        raise RuntimeError("native_return_dispatch_closed")
+                    self.completed.put(key)
+                    try:
+                        os.write(self.writer, b"\0")
+                    except BlockingIOError:
+                        pass  # Already-readable pipe; the queue is authoritative.
 
         return finished
 
@@ -125,8 +130,12 @@ class NativeOwnerDispatch:
                     interruption = error
             self.drain()
         finally:
-            os.close(self.reader)
-            os.close(self.writer)
+            # drain() may already have consumed the queue entry before the
+            # worker's wake write. Retire both descriptors only after it ends.
+            with self._wake_lock:
+                self._wake_closed = True
+                os.close(self.reader)
+                os.close(self.writer)
         if self.failures:
             raise RuntimeError("native_owner_return_failed") from self.failures[0][1]
         if interruption is not None:
