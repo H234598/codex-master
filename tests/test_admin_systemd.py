@@ -254,6 +254,7 @@ def test_wheel_contract_contains_installer_units_and_static_account_layout() -> 
             "systemd/the-hive-admin.service",
             "systemd/the-hive-agent-api.service",
             "systemd/the-hive-host-agent.service",
+            "systemd/the-hive-native-mcp.service",
         ],
         "lib/the-hive/systemd/sysusers.d": [
             "systemd/sysusers.d/the-hive-agent-api.conf",

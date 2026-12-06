@@ -14760,7 +14760,6 @@ def _start_agent_unlocked(
     expected_worktree_binding: WorktreeBinding | None = None
     if managed_codex:
         from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
-        from the_hive.native_owner_dispatch import current_native_owner
 
         try:
             native_owner, native_admission = current_native_execution()
@@ -14771,13 +14770,6 @@ def _start_agent_unlocked(
             or native_admission.resource.model_id != model
         ):
             raise AgentError("native_start_admission_mismatch")
-        try:
-            registrar = current_native_owner().registrar
-        except RuntimeError as exc:
-            raise AgentError("native_codex_payload_unavailable") from exc
-        if registrar is None or registrar.codex_payload is None:
-            raise AgentError("native_codex_payload_unavailable")
-        protected_payload = registrar.codex_payload
 
     cwd = (
         bounded_text(cwd, field="cwd", max_chars=MAX_PATH_TEXT)
@@ -14851,6 +14843,24 @@ def _start_agent_unlocked(
             _home_stat, existing_runtime_profile = _fleet_managed_home_details(
                 AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None
             )
+
+        if managed_codex:
+            from the_hive.native_owner_dispatch import current_native_owner
+
+            try:
+                registrar = current_native_owner().registrar
+            except RuntimeError as exc:
+                raise AgentError("native_codex_payload_unavailable") from exc
+            if registrar is None or registrar.codex_payload is None:
+                raise AgentError("native_codex_payload_unavailable")
+            protected_payload = registrar.codex_payload
+            qualified_configured_runner = _managed_codex_configured_binary(
+                agent, managed_home, runner, managed_wrapper_snapshot,
+                **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
+            )
+            _require_managed_codex_replacement_source(qualified_configured_runner, protected_payload.path)
+
+        if managed_fleet_home and descriptor is not None:
             refresh_reasoning_effort = (
                 model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
             )
@@ -14919,8 +14929,9 @@ def _start_agent_unlocked(
                 managed_wrapper_snapshot,
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
+            if configured != qualified_configured_runner:
+                raise AgentError("managed_codex_runner_changed")
             execution_path = protected_payload.path
-            _require_managed_codex_replacement_source(configured, execution_path)
             from the_hive.native_original import NativeBindingError
 
             try:
