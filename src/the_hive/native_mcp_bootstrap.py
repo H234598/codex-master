@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 import ctypes
 import errno
 from hashlib import sha256
@@ -234,26 +235,34 @@ def serve_protected_mcp_child(
     *, image: Path, private_origin: Path, manifest_digest: str,
     uid: int, gid: int, groups: tuple[int, ...],
     supervisor_credentials: tuple[int, int, int], supervisor_pidfd: int,
-    registration_control_fd: int,
+    registration_control_fd: int, requester_connection_fd: int | None = None,
 ) -> int:
     """Enter the regular MCP server in the already forked root-supervised child.
 
-    The supervisor supplies inherited stdio and only its protected channel
-    factory. There is deliberately no command-line or tool-input entry here.
+    The supervisor supplies inherited stdio and its protected channel factory.
+    Only an inherited actual request socket can identify the original MCP peer.
+    There is deliberately no command-line or tool-input entry here.
     """
     if (os.geteuid() != 0 or not sys.flags.isolated or supervisor_credentials[1] != 0
             or supervisor_pidfd < 3 or registration_control_fd < 3
             or supervisor_pidfd == registration_control_fd
             or any(name == "the_hive" or name.startswith("the_hive.") for name in sys.modules)):
         raise NativeMcpBootstrapError("native_mcp_supervised_entry")
+    keep = {0, 1, 2, supervisor_pidfd, registration_control_fd}
+    if requester_connection_fd is not None:
+        if (type(requester_connection_fd) is not int or requester_connection_fd < 3
+                or requester_connection_fd in keep):
+            raise NativeMcpBootstrapError("native_mcp_requester_descriptor")
+        keep.add(requester_connection_fd)
     verify_protected_mcp_view(image, private_origin, uid, manifest_digest)
-    _close_unrelated_fds({0, 1, 2, supervisor_pidfd, registration_control_fd})
+    _close_unrelated_fds(keep)
     drop_supervised_owner(uid, gid, groups)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(image / "src"))
     from the_hive.runtime_layout import RuntimeLayout
     from the_hive.native_owner_witness import (
         NativeLaunchRegistrar, NativeRegistrationChannelFactory, NativeWitnessProcess,
+        pin_native_mcp_requester,
     )
 
     if RuntimeLayout.from_runtime_root(image).manifest_digest != manifest_digest:
@@ -261,6 +270,13 @@ def serve_protected_mcp_child(
     from the_hive.server import serve_mcp
 
     supervisor = NativeWitnessProcess(*supervisor_credentials, supervisor_pidfd)
-    with socket.socket(fileno=registration_control_fd) as control:
+    with ExitStack() as held:
+        control = held.enter_context(socket.socket(fileno=registration_control_fd))
         factory = NativeRegistrationChannelFactory(control, supervisor=supervisor)
-        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory))
+        requester = None
+        if requester_connection_fd is not None:
+            connection = held.enter_context(socket.socket(fileno=requester_connection_fd))
+            proof = held.enter_context(pin_native_mcp_requester(connection, uid=uid))
+            requester = (proof, connection)
+        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory),
+                         native_requester=requester)

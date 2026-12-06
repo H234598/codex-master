@@ -393,10 +393,12 @@ from the_hive.selection_service import SelectionRequest, SelectionService
 from the_hive.hive.types import TaskComplexity
 
 if TYPE_CHECKING:
+    from socket import socket as Socket
+
     from the_hive.admin_contracts import AdminPrincipalV1
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
-    from the_hive.native_owner_witness import NativeLaunchRegistrar
+    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
 
 
 STATE_ROOT = Path(
@@ -1442,7 +1444,11 @@ _RESOURCE_GATE_RUNTIME_TYPED_G5: contextvars.ContextVar[
     tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None
 ] = contextvars.ContextVar("codex_master_resource_gate_typed_g5", default=None)
 _NATIVE_LAUNCH_INPUTS = contextvars.ContextVar("native-launch-inputs", default=None)
-_UNBOUND_SUPERVISED_MCP = contextvars.ContextVar("unbound-supervised-mcp", default=False)
+# None is direct stdio MCP. An empty tuple is a supervised server with no
+# original requester, which must remain on the sterile surface.
+_SUPERVISED_MCP_REQUESTER: contextvars.ContextVar[
+    tuple[NativeMcpRequester, Socket] | tuple[()] | None
+] = contextvars.ContextVar("supervised-mcp-requester", default=None)
 
 
 @contextlib.contextmanager
@@ -3889,10 +3895,42 @@ def managed_home_in_process_ancestry(
     return None
 
 
+def _supervised_mcp_home(
+    proof: NativeMcpRequester, connection: Socket,
+) -> tuple[Path, bool] | None:
+    from the_hive.native_original import NativeBindingError
+    from the_hive.native_owner_witness import NativeMcpRequester
+
+    if type(proof) is not NativeMcpRequester or proof.process.uid != os.geteuid():
+        return None
+    try:
+        proof.revalidate(connection)
+        caller = read_proc_environ(Path("/proc") / str(proof.process.pid))
+        if caller is None:
+            return None
+        raw_home = caller.get("CODEX_HOME")
+        if raw_home:
+            peer_home = Path(raw_home)
+        else:
+            peer_base = caller.get("HOME") or pwd.getpwuid(proof.process.uid).pw_dir
+            peer_home = Path(peer_base) / ".codex"
+        active_home = active_codex_home_path()
+        if not peer_home.is_absolute() or normalized_compare_path(peer_home) != active_home:
+            return None
+        ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid)
+        proof.revalidate(connection)
+        if ancestry is not None and active_codex_home_path() == active_home:
+            return active_home, ancestry
+    except (NativeBindingError, OSError, KeyError):
+        pass
+    return None
+
+
 def master_tool_access_status() -> dict[str, Any]:
-    if _UNBOUND_SUPERVISED_MCP.get():
-        # The registrar attests new native processes, not the incoming MCP
-        # requester. The root supervisor is not that requester's ancestor.
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    bound = _supervised_mcp_home(*requester) if requester else None
+    if requester is not None and bound is None:
+        # The registrar attests new native processes, not the MCP caller.
         return {
             "authorized": False,
             "role": "non_teamleader",
@@ -3902,14 +3940,17 @@ def master_tool_access_status() -> dict[str, Any]:
         }
     context = codex_home_context()
     principal_class: str | None = None
-    ancestry_managed = managed_home_in_process_ancestry()
-    digest = teamleader_principal_digest(active_codex_home_path())
+    active_home, ancestry_managed = (
+        bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
+    )
+    digest = teamleader_principal_digest(active_home)
     record = read_hive_principals().get(digest)
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
             matched_agent = context.get("matched_agent")
             if (
                 record.get("class") == "teamleiterin"
+                and (bound is None or ancestry_managed is True)
                 and isinstance(matched_agent, str)
                 and record.get("agent_id") == matched_agent
             ):
@@ -42727,17 +42768,25 @@ def _sterile_runtime_surface_response(
 
 
 def serve_mcp(*, autonomous_runtime_surface: bool = False,
-              native_registrar: NativeLaunchRegistrar | None = None) -> int:
+              native_registrar: NativeLaunchRegistrar | None = None,
+              native_requester: tuple[NativeMcpRequester, Socket] | None = None) -> int:
     """Serve MCP with startup inventory and optional supervisor-held registrar."""
 
     if native_registrar is not None and autonomous_runtime_surface:
         raise RuntimeError("native_witness_registration_requires_regular_mcp")
+    inherited_requester = _SUPERVISED_MCP_REQUESTER.get()
+    if native_requester is not None and (native_registrar is None or inherited_requester is not None):
+        raise RuntimeError("native_mcp_requester_context")
+    requester = inherited_requester
+    if native_registrar is not None and requester is None:
+        requester = native_requester if native_requester is not None else ()
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
-    unbound = native_registrar is not None or _UNBOUND_SUPERVISED_MCP.get()
-    requester_context = _UNBOUND_SUPERVISED_MCP.set(unbound)
+    requester_context = _SUPERVISED_MCP_REQUESTER.set(requester)
     try:
-        if not autonomous_runtime_surface and not unbound:
+        if not autonomous_runtime_surface and (
+            requester is None or master_tool_access_status()["authorized"]
+        ):
             try:
                 admin_socket_created = _connect_masterjet_admin_socket()
             except AgentError:
@@ -42746,7 +42795,7 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False,
         with native_owner_scope(registrar=native_registrar):
             return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
     finally:
-        _UNBOUND_SUPERVISED_MCP.reset(requester_context)
+        _SUPERVISED_MCP_REQUESTER.reset(requester_context)
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
 

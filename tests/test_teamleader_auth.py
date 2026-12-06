@@ -95,6 +95,51 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                 admin.assert_not_called()
                 self.assertTrue(server.master_tool_access_status()["authorized"])
 
+    @unittest.skipIf(os.geteuid() == 0, "needs a real nonprivileged MCP requester")
+    def test_supervised_mcp_uses_the_bound_peer_home_and_ancestry(self) -> None:
+        import socket
+        from unittest.mock import Mock
+
+        from the_hive.native_owner_witness import (
+            NativeLaunchRegistrar,
+            NativeWitnessProcess,
+            pin_native_mcp_requester,
+        )
+
+        home = server.active_codex_home_path()
+        digest = server.teamleader_principal_digest(home)
+        registrar = NativeLaunchRegistrar(
+            NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
+        )
+        first, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
+            for peer_env, managed, allowed in (
+                ({"CODEX_HOME": str(home)}, False, True),
+                ({"CODEX_HOME": str(home)}, True, False),
+                ({"CODEX_HOME": str(home)}, None, False),
+                ({"CODEX_HOME": str(home / "different")}, False, False),
+                (None, False, False),
+            ):
+                with (
+                    self.subTest(peer_env_matches=peer_env == {"CODEX_HOME": str(home)}, managed=managed),
+                    patch.object(server, "codex_home_context", return_value={"home_kind": "main_home"}),
+                    patch.object(server, "read_hive_principals", return_value={
+                        digest: {"class": "koenigin", "agent_id": None},
+                    }),
+                    patch.object(server, "read_proc_environ", return_value=peer_env) as read_env,
+                    patch.object(server, "managed_home_in_process_ancestry", return_value=managed) as ancestry,
+                    patch.object(server, "_connect_masterjet_admin_socket", return_value=False) as admin,
+                    patch.object(server, "_serve_mcp_impl", side_effect=lambda **_: server.master_tool_access_status()),
+                ):
+                    status = server.serve_mcp(native_registrar=registrar, native_requester=(proof, first))
+                    self.assertIs(status["authorized"], allowed)
+                    read_env.assert_called_with(Path("/proc") / str(proof.process.pid))
+                    if allowed:
+                        ancestry.assert_called_with(start_pid=proof.process.pid)
+                        admin.assert_called_once()
+                    else:
+                        admin.assert_not_called()
+
     def test_legacy_registry_migration_keeps_only_current_default_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
