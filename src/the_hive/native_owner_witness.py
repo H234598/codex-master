@@ -178,25 +178,44 @@ class NativeWitnessRegistry:
                     with self._lock:
                         del self._pairs[requester.pid]
 
+    def _peer_pair(self, connection: socket.socket) -> _SupervisedPair:
+        try:
+            credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _RECORD.size)
+            pid, _, _ = _RECORD.unpack(credentials)
+        except (OSError, struct.error) as exc:
+            raise NativeBindingError("native_witness_requester") from exc
+        with self._lock:
+            pair = self._pairs.get(pid)
+        if pair is None or credentials != pair.requester.record:
+            raise NativeBindingError("native_witness_unregistered")
+        return pair
+
+    def accepts_requester(self, connection: socket.socket) -> bool:
+        """Cheap kernel-peer filter before admitting a socket to the poll set."""
+        try:
+            pair = self._peer_pair(connection)
+            if not pair.use.acquire(blocking=False):
+                return False
+            try:
+                if not pair.live:
+                    return False
+                _live_identity(pair.requester.pidfd, pair.requester.pid)
+                return True
+            finally:
+                pair.use.release()
+        except (OSError, NativeBindingError):
+            return False
+
     def answer(self, connection: socket.socket) -> None:
         """Select from kernel credentials only, then revalidate against the pin."""
         with connection:
-            try:
-                credentials = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
-                                                    _RECORD.size)
-                pid, _, _ = _RECORD.unpack(credentials)
-            except (OSError, struct.error) as exc:
-                raise NativeBindingError("native_witness_requester") from exc
-            with self._lock:
-                pair = self._pairs.get(pid)
-            if pair is None:
-                raise NativeBindingError("native_witness_unregistered")
+            pair = self._peer_pair(connection)
             # Permit at most one outstanding connection for this process,
             # instead of queuing unbounded contenders behind its read deadline.
             if not pair.use.acquire(blocking=False):
                 raise NativeBindingError("native_witness_pair_busy")
             try:
-                if not pair.live or credentials != pair.requester.record:
+                if not pair.live:
                     raise NativeBindingError("native_witness_unregistered")
                 reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner)
             finally:

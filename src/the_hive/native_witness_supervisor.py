@@ -1,0 +1,228 @@
+"""Event-driven lifetime owner for the protected MCP and native witness."""
+
+from __future__ import annotations
+
+from contextlib import ExitStack
+from dataclasses import dataclass, replace
+import os
+import selectors
+import socket
+import time
+
+from the_hive.native_original import NativeBindingError
+from the_hive.native_owner_witness import (
+    DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess, NativeWitnessRegistry,
+    _live_identity, offer_registration_channel, register_transferred_g5_launch,
+)
+
+_WINDOW_SECONDS = 5.0
+_WITNESS_BACKLOG = 32
+
+
+@dataclass
+class _Owner:
+    process: NativeWitnessProcess
+    authority: DelegatedNativeG5Slice
+    control: socket.socket
+    held: ExitStack
+    pending: socket.socket | None = None
+    expires: float = 0.0
+
+
+@dataclass
+class _Registration:
+    owner: _Owner
+    scope: HeldNativeG5Scope
+    held: ExitStack
+
+
+class NativeWitnessSupervisor:
+    """Serve witness and registrar channels until the original owners finish.
+
+    Owner attachment is a supervisor operation, not a socket RPC. The
+    caller starts the protected MCP and passes its original pidfd and the
+    independently approved G5 slice. No event-loop branch retires a G5
+    resource lease; it merely removes the authentication entry.
+    """
+
+    def __init__(self, listener: socket.socket) -> None:
+        self._listener = listener
+        listener.setblocking(False)
+        self._selector = selectors.DefaultSelector()
+        self._selector.register(listener, selectors.EVENT_READ, ("listen", None))
+        self._registry = NativeWitnessRegistry()
+        self._owners: dict[int, _Owner] = {}
+        self._registrations: dict[int, _Registration] = {}
+        self._witnesses: dict[socket.socket, float] = {}
+
+    def __enter__(self) -> NativeWitnessSupervisor:
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        for owner in tuple(self._owners.values()):
+            self._remove_owner(owner)
+        for connection in tuple(self._witnesses):
+            self._close_witness(connection)
+        self._selector.close()
+        self._listener.close()
+
+    @property
+    def registration_count(self) -> int:
+        return len(self._registrations)
+
+    def add_owner(self, control: socket.socket, *, owner: NativeWitnessProcess,
+                  authority: DelegatedNativeG5Slice) -> None:
+        if owner.pid in self._owners or owner.uid != authority.uid:
+            control.close()
+            raise NativeBindingError("native_witness_supervisor_owner")
+        with ExitStack() as held:
+            held.callback(control.close)
+            pidfd = os.dup(owner.pidfd)
+            held.callback(os.close, pidfd)
+            _live_identity(pidfd, owner.pid)
+            directory = os.dup(authority.directory)
+            held.callback(os.close, directory)
+            entry = _Owner(replace(owner, pidfd=pidfd), replace(authority, directory=directory),
+                           control, ExitStack())
+            self._selector.register(pidfd, selectors.EVENT_READ, ("owner_end", entry))
+            held.callback(self._selector.unregister, pidfd)
+            self._selector.register(control, selectors.EVENT_READ, ("control", entry))
+            entry.held = held.pop_all()
+            self._owners[owner.pid] = entry
+
+    def _retire(self, item: _Registration) -> None:
+        if self._registrations.get(item.scope.requester.pid) is item:
+            del self._registrations[item.scope.requester.pid]
+            self._selector.unregister(item.scope.requester.pidfd)
+            item.held.close()
+
+    def _discard_pending(self, owner: _Owner) -> None:
+        if owner.pending is not None:
+            self._selector.unregister(owner.pending)
+            owner.pending.close()
+            owner.pending = None
+
+    def _close_control(self, owner: _Owner) -> None:
+        self._discard_pending(owner)
+        if owner.control.fileno() >= 0:
+            self._selector.unregister(owner.control)
+            owner.control.close()
+
+    def _remove_owner(self, owner: _Owner) -> None:
+        if self._owners.get(owner.process.pid) is not owner:
+            return
+        del self._owners[owner.process.pid]
+        self._close_control(owner)
+        for item in tuple(self._registrations.values()):
+            if item.owner is owner:
+                self._retire(item)
+        owner.held.close()
+
+    def _offer(self, owner: _Owner, descriptor: int) -> None:
+        if owner.pending is not None:
+            self._close_control(owner)
+            return
+        try:
+            fresh = offer_registration_channel(owner.control, owner=owner.process)
+        except NativeBindingError:
+            # offer_registration_channel already closed its end. epoll still
+            # has the old selector key even after the underlying fd is closed.
+            self._selector.unregister(descriptor)
+            return
+        try:
+            self._selector.register(fresh, selectors.EVENT_READ, ("register", owner))
+        except BaseException:
+            fresh.close()
+            raise
+        owner.pending = fresh
+        owner.expires = time.monotonic() + _WINDOW_SECONDS
+
+    def _activate(self, owner: _Owner, connection: socket.socket) -> None:
+        if owner.pending is not connection:
+            return
+        self._selector.unregister(connection)
+        owner.pending = None
+        try:
+            with ExitStack() as held:
+                scope = held.enter_context(register_transferred_g5_launch(
+                    connection, registry=self._registry, owner=owner.process,
+                    authority=owner.authority))
+                item = _Registration(owner, scope, ExitStack())
+                self._selector.register(scope.requester.pidfd, selectors.EVENT_READ, ("end", item))
+                item.held = held.pop_all()
+                self._registrations[scope.requester.pid] = item
+        except NativeBindingError:
+            connection.close()  # No reply and no live registration.
+
+    def _accept_witness(self) -> None:
+        try:
+            connection, _ = self._listener.accept()
+        except BlockingIOError:
+            return
+        if (len(self._witnesses) >= _WITNESS_BACKLOG
+                or not self._registry.accepts_requester(connection)):
+            connection.close()
+            return
+        try:
+            self._selector.register(connection, selectors.EVENT_READ, ("witness", connection))
+        except BaseException:
+            connection.close()
+            raise
+        self._witnesses[connection] = time.monotonic() + _WINDOW_SECONDS
+
+    def _close_witness(self, connection: socket.socket) -> None:
+        if self._witnesses.pop(connection, None) is not None:
+            self._selector.unregister(connection)
+            connection.close()
+
+    def step(self, timeout: float | None = None) -> None:
+        now = time.monotonic()
+        deadlines = []
+        for owner in self._owners.values():
+            if owner.pending is not None:
+                if owner.expires <= now:
+                    self._discard_pending(owner)
+                else:
+                    deadlines.append(owner.expires)
+        for connection, expires in tuple(self._witnesses.items()):
+            if expires <= now:
+                self._close_witness(connection)
+            else:
+                deadlines.append(expires)
+        if deadlines:
+            bound = max(0.0, min(deadlines) - now)
+            timeout = bound if timeout is None else min(timeout, bound)
+        events = self._selector.select(timeout)
+        # Withdraw already-ended processes before servicing queued requests.
+        for key, _ in events:
+            kind, target = key.data
+            if kind == "owner_end":
+                self._remove_owner(target)
+            elif kind == "end":
+                self._retire(target)
+        for key, _ in events:
+            kind, target = key.data
+            if kind == "listen":
+                self._accept_witness()
+            elif kind == "witness" and target in self._witnesses:
+                if self._witnesses[target] <= time.monotonic():
+                    self._close_witness(target)
+                    continue
+                self._selector.unregister(target)
+                del self._witnesses[target]
+                try:
+                    self._registry.answer(target)
+                except NativeBindingError:
+                    pass  # The registry closes rejected connections.
+            elif kind in {"control", "register"} and self._owners.get(target.process.pid) is target:
+                if kind == "control" and target.control.fileno() >= 0:
+                    self._offer(target, key.fd)
+                elif kind == "register":
+                    if target.expires <= time.monotonic():
+                        self._discard_pending(target)
+                    else:
+                        self._activate(target, key.fileobj)
+
+    def run(self) -> None:
+        while self._owners:
+            self.step()
