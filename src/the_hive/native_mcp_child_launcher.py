@@ -64,7 +64,8 @@ def prepare_protected_mcp_launcher(
     native_codex: NativeCodexPayload | None = None,
 ) -> Iterator[McpOwnerLauncher]:
     """Prepare one trusted release and target identity, not caller launch arguments."""
-    if os.geteuid() != 0 or not sys.flags.isolated:
+    supervisor_python = sys.executable
+    if os.geteuid() != 0 or not sys.flags.isolated or not os.path.isabs(supervisor_python):
         raise NativeBindingError("native_mcp_worker_supervisor")
     if (type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
             or any(type(group) is not int or group <= 0 for group in groups)
@@ -115,7 +116,7 @@ def prepare_protected_mcp_launcher(
                                             proof.wire() if proof is not None else None)
                     extra_fds = (native_codex.reader,)
                 worker = subprocess.Popen(
-                    ["/usr/bin/python3", "-I", "-B", "-c", _WORKER, json.dumps(spec)],
+                    [supervisor_python, "-I", "-B", "-c", _WORKER, json.dumps(spec)],
                     stdin=connection, stdout=connection, cwd="/", env=child_environment,
                     pass_fds=(bootstrap, supervisor_pidfd, child_control.fileno(), connection.fileno(),
                               *extra_fds),
