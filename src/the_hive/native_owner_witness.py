@@ -88,7 +88,8 @@ def pin_native_mcp_requester(connection: socket.socket, *, uid: int) -> Iterator
     with ExitStack() as held:
         try:
             if (type(uid) is not int or uid <= 0 or connection.family != socket.AF_UNIX
-                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET):
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                    not in (socket.SOCK_STREAM, socket.SOCK_SEQPACKET)):
                 raise NativeBindingError("native_mcp_requester_transport")
             connection.getpeername()  # A bound listener is not an accepted peer.
             pid, caller_uid, gid = _RECORD.unpack(connection.getsockopt(

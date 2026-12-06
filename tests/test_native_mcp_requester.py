@@ -53,6 +53,18 @@ class NativeMcpRequesterTests(unittest.TestCase):
                 if child is not None:
                     os.waitpid(child, 0)
 
+    def test_stream_keeps_the_kernel_peer_for_buffered_mcp_stdio(self):
+        first, second = socket.socketpair(type=socket.SOCK_STREAM)
+        with first, second:
+            with witness.pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
+                proof.revalidate(first)
+                self.assertEqual(proof.process.pid, os.getpid())
+                payload = b"x" * (32 * 1024) + b"\n"
+                second.sendall(payload)
+                with first.makefile("rb", buffering=8192) as mcp_stdin:
+                    self.assertEqual(mcp_stdin.readline(), payload)
+                proof.revalidate(first)
+
     def test_same_process_cannot_replace_the_socket(self):
         first, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
         different, other = socket.socketpair(type=socket.SOCK_SEQPACKET)
