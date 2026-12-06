@@ -236,7 +236,7 @@ def serve_protected_mcp_child(
     uid: int, gid: int, groups: tuple[int, ...],
     supervisor_credentials: tuple[int, int, int], supervisor_pidfd: int,
     registration_control_fd: int, requester_connection_fd: int | None = None,
-    native_codex: tuple[str, int, str, tuple[int, ...]] | None = None,
+    native_codex: tuple[str, int, str, tuple[int, ...], dict[str, object] | None] | None = None,
 ) -> int:
     """Enter the regular MCP server in the already forked root-supervised child.
 
@@ -268,6 +268,7 @@ def serve_protected_mcp_child(
     sys.path.insert(0, str(image / "src"))
     from the_hive.runtime_layout import RuntimeLayout
     from the_hive.native_codex_payload import NativeCodexPayload
+    from the_hive.fleet_codex_system_cache import CodexSystemCacheProof
     from the_hive.native_owner_witness import (
         NativeLaunchRegistrar, NativeRegistrationChannelFactory, NativeWitnessProcess,
         pin_native_mcp_requester,
@@ -283,9 +284,11 @@ def serve_protected_mcp_child(
         factory = NativeRegistrationChannelFactory(control, supervisor=supervisor)
         payload = None
         if native_codex is not None:
-            path, reader, digest, snapshot = native_codex
+            path, reader, digest, snapshot, proof_wire = native_codex
             held.callback(os.close, reader)
-            payload = NativeCodexPayload(Path(path), reader, digest, tuple(snapshot))
+            proof = (CodexSystemCacheProof.from_wire(proof_wire, executable_sha256=digest)
+                     if proof_wire is not None else None)
+            payload = NativeCodexPayload(Path(path), reader, digest, tuple(snapshot), proof)
             payload.checked_stat()
         requester = None
         if requester_connection_fd is not None:

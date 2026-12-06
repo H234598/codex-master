@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import hashlib
 import json
 import os
@@ -43,6 +44,41 @@ _PREDECESSOR_BY_HOME = {
 class CodexSystemCacheError(ValueError):
     def __init__(self) -> None:
         super().__init__(_ERROR)
+
+
+@dataclass(frozen=True)
+class CodexSystemCacheProof:
+    """Root-provisioned equivalence for one exact non-vendor binary."""
+
+    executable_sha256: str
+    current_tree_sha256: str
+    refreshed_trees: frozenset[str]
+
+    def wire(self) -> dict[str, object]:
+        return {
+            "schema_version": 1,
+            "executable_sha256": self.executable_sha256,
+            "system_skill_cache_sha256": self.current_tree_sha256,
+            "app_server_skills_list": True,
+            "refreshed_trees": sorted(self.refreshed_trees),
+        }
+
+    @classmethod
+    def from_wire(cls, value: object, *, executable_sha256: str) -> CodexSystemCacheProof:
+        _require(type(value) is dict and set(value) == {
+            "schema_version", "executable_sha256", "system_skill_cache_sha256",
+            "app_server_skills_list", "refreshed_trees",
+        })
+        _require(type(value["schema_version"]) is int and value["schema_version"] == 1
+                 and value["executable_sha256"] == executable_sha256
+                 and re.fullmatch(r"[a-f0-9]{64}", executable_sha256) is not None
+                 and value["app_server_skills_list"] is True
+                 and value["system_skill_cache_sha256"] == _CURRENT_TREE)
+        refreshed = value["refreshed_trees"]
+        _require(type(refreshed) is list and len(refreshed) <= 2
+                 and all(type(tree) is str and tree in {_TREE_0147, _TREE_0148} for tree in refreshed)
+                 and len(set(refreshed)) == len(refreshed))
+        return cls(executable_sha256, _CURRENT_TREE, frozenset(refreshed))
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -218,13 +254,18 @@ def native_codex_payload_digest(fd: int) -> str:
 
 
 def codex_system_cache_state(
-    home_id: str, cache_digest: str | None, native_digest: str | None
+    home_id: str, cache_digest: str | None, native_digest: str | None,
+    *, proof: CodexSystemCacheProof | None = None,
 ) -> Literal["absent", "current", "vendor_refresh"]:
     """Classify a measured tree only for the selected, attested native payload."""
 
     if cache_digest is None:
         return "absent"
-    _require(native_digest == _NATIVE_X64_0174_SHA256)
+    if native_digest != _NATIVE_X64_0174_SHA256:
+        _require(type(proof) is CodexSystemCacheProof
+                 and proof.executable_sha256 == native_digest
+                 and proof.current_tree_sha256 == _CURRENT_TREE
+                 and (cache_digest == _CURRENT_TREE or cache_digest in proof.refreshed_trees))
     if cache_digest == _CURRENT_TREE:
         return "current"
     _require(_PREDECESSOR_BY_HOME.get(home_id) == cache_digest)

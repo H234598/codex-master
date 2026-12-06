@@ -243,6 +243,7 @@ from the_hive.fleet_migration_apply import (
 from the_hive.fleet_migration_materialization import MemberIdAllocation
 from the_hive.fleet_codex_system_cache import (
     CodexSystemCacheError,
+    CodexSystemCacheProof,
     codex_system_cache_digest,
     codex_system_cache_state,
     native_codex_payload_digest,
@@ -14867,8 +14868,9 @@ def _start_agent_unlocked(
             )
             if managed_fleet_home and descriptor is not None:
                 try:
-                    _fleet_revalidate_start_codex_cache(descriptor, managed_home_stat,
-                                                       protected_payload.reader)
+                    _fleet_revalidate_start_codex_cache(
+                        descriptor, managed_home_stat, protected_payload.reader,
+                        proof=protected_payload.cache_proof)
                 except BaseException:
                     close_runner_execution_fd(agent)
                     raise
@@ -33416,7 +33418,8 @@ def _fleet_direct_codex_cache_guard(home: Path, configured: Path) -> None:
 
 
 def _fleet_revalidate_start_codex_cache(
-    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int
+    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int,
+    *, proof: CodexSystemCacheProof | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     home_fd = open_directory_no_follow_matching(
@@ -33425,7 +33428,7 @@ def _fleet_revalidate_start_codex_cache(
     try:
         digest = codex_system_cache_digest(home_fd)
         native_digest = native_codex_payload_digest(native_fd) if digest is not None else None
-        codex_system_cache_state(agent.agent_id, digest, native_digest)
+        codex_system_cache_state(agent.agent_id, digest, native_digest, proof=proof)
         if codex_system_cache_digest(home_fd) != digest or not source_identity_matches(
             agent.home.lstat(), expected_home
         ):

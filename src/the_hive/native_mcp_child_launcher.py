@@ -109,8 +109,10 @@ def prepare_protected_mcp_launcher(
                 extra_fds = ()
                 if native_codex is not None:
                     native_codex.checked_stat()
+                    proof = native_codex.cache_proof
                     spec["native_codex"] = (str(native_codex.path), native_codex.reader,
-                                            native_codex.sha256, native_codex.identity)
+                                            native_codex.sha256, native_codex.identity,
+                                            proof.wire() if proof is not None else None)
                     extra_fds = (native_codex.reader,)
                 worker = subprocess.Popen(
                     ["/usr/bin/python3", "-I", "-B", "-c", _WORKER, json.dumps(spec)],

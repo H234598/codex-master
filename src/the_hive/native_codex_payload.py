@@ -5,12 +5,15 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+import json
 import os
 from pathlib import Path
 import re
 import stat
 
-from the_hive.fleet_codex_system_cache import CodexSystemCacheError, native_codex_payload_digest
+from the_hive.fleet_codex_system_cache import (
+    CodexSystemCacheError, CodexSystemCacheProof, native_codex_payload_digest,
+)
 from the_hive.native_original import NativeBindingError
 
 
@@ -43,6 +46,7 @@ class NativeCodexPayload:
     reader: int
     sha256: str
     identity: tuple[int, ...]
+    cache_proof: CodexSystemCacheProof | None = None
 
     def checked_stat(self) -> os.stat_result:
         try:
@@ -82,7 +86,7 @@ def hold_root_native_codex(path: Path, sha256: str) -> Iterator[NativeCodexPaylo
     except OSError as exc:
         raise NativeBindingError("native_codex_payload_binding") from exc
     try:
-        payload = NativeCodexPayload(path, fd, sha256, identity)
+        payload = NativeCodexPayload(path, fd, sha256, identity, _cache_proof(path, sha256))
         payload.checked_stat()
         try:
             digest = native_codex_payload_digest(fd)
@@ -94,3 +98,28 @@ def hold_root_native_codex(path: Path, sha256: str) -> Iterator[NativeCodexPaylo
         yield payload
     finally:
         os.close(fd)
+
+
+def _cache_proof(path: Path, sha256: str) -> CodexSystemCacheProof | None:
+    """Only the fixed sibling in the already checked root directory can supply proof."""
+    receipt = path.with_name("system-skill-cache-proof.json")
+    try:
+        before = receipt.lstat()
+    except FileNotFoundError:
+        return None
+    try:
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != 0
+                or before.st_nlink != 1 or before.st_mode & 0o022
+                or not 0 < before.st_size <= 4096):
+            raise NativeBindingError("native_codex_cache_proof")
+        fd = os.open(receipt, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as reader:
+            if _payload_identity(os.fstat(reader.fileno())) != _payload_identity(before):
+                raise NativeBindingError("native_codex_cache_proof")
+            raw = reader.read(4097)
+            if (len(raw) != before.st_size
+                    or _payload_identity(receipt.lstat()) != _payload_identity(before)):
+                raise NativeBindingError("native_codex_cache_proof")
+        return CodexSystemCacheProof.from_wire(json.loads(raw), executable_sha256=sha256)
+    except (OSError, ValueError) as exc:
+        raise NativeBindingError("native_codex_cache_proof") from exc
