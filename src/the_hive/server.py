@@ -15107,6 +15107,8 @@ def _start_agent_unlocked(
                 )
                 if managed_codex:
                     _require_agent_lease_binding(agent, lease)
+                if native_target is not None:
+                    native_target.require_matching_auth(managed_home)
             except Exception:
                 _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
                 _abort_tracked_worktree_use_before_spawn(
@@ -30024,6 +30026,8 @@ def call_tool(
         "agent_assign_write",
     }:
         selected_agent = single_agent_id(str(args.get("agent", "")), name)
+        if name == "agent_assign_write" and "native_assignment" in args:
+            return _execute_native_write_assignment(selected_agent, args)
         if _headless_descriptor(selected_agent) is not None:
             require_fleet_recovery_ready("agent_assign")
             role = (
@@ -41664,6 +41668,16 @@ TOOLS: list[dict[str, Any]] = [
             "properties": {
                 "agent": agent_selector_schema(single=True),
                 "task": text_schema(MAX_TASK_TEXT),
+                "native_assignment": {
+                    "type": "object",
+                    "description": "Explicit protected native start on a registered worktree for an existing Codex agent.",
+                    "properties": {
+                        "repo_id": text_schema(128),
+                        "cwd": text_schema(MAX_PATH_TEXT),
+                    },
+                    "required": ["repo_id", "cwd"],
+                    "additionalProperties": False,
+                },
                 "skill": text_schema(MAX_SKILL_REF),
                 "required_skills": text_array_schema(
                     max_chars=MAX_SKILL_REF, default=[]
@@ -45742,6 +45756,7 @@ class _NativeCodexAssignmentTarget:
     model_id: str
     home_identity: tuple[int, int]
     worktree: WorktreeBinding
+    auth_sha256: str
 
     def matches_descriptor(self, descriptor: AgentDescriptor) -> bool:
         return (
@@ -45752,6 +45767,32 @@ class _NativeCodexAssignmentTarget:
 
     def matches_home(self, observed: os.stat_result) -> bool:
         return (observed.st_dev, observed.st_ino) == self.home_identity
+
+    def require_matching_auth(self, home: Path) -> None:
+        if not hmac.compare_digest(
+            self.auth_sha256, _native_codex_auth_sha256(home, self.account_key)
+        ):
+            raise AgentError("native_assignment_auth_changed")
+
+
+def _native_codex_auth_sha256(home: Path, account_key: str) -> str:
+    """Bind the on-disk credential to the registered Usage profile, without exposing it."""
+    try:
+        source = pool_codex_usage_auth_source(
+            {"codex_usage_profiles_root": CODEX_USAGE_PROFILES_ROOT}, account_key,
+        )
+        approved, active = (
+            pool_read_private_bytes(
+                path, MAX_CODEX_CONFIG_BYTES, "native_assignment_auth_unavailable",
+                expected_mode=0o600, expected_uid=os.geteuid(),
+            )
+            for path in (source, home / "auth.json")
+        )
+    except (AgentError, OSError) as exc:
+        raise AgentError("native_assignment_auth_unavailable") from exc
+    if not approved or not hmac.compare_digest(approved, active):
+        raise AgentError("native_assignment_auth_mismatch")
+    return hashlib.sha256(active).hexdigest()
 
 
 def _start_admitted_native_codex_assignment(
@@ -45803,6 +45844,7 @@ def _start_admitted_native_codex_assignment(
     home = _managed_codex_home(descriptor.home)
     if not target.matches_home(home.lstat()):
         raise AgentError("native_assignment_home_changed")
+    target.require_matching_auth(home)
     return _start_agent_unlocked(
         agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
         model=admission.resource.model_id,
@@ -46435,6 +46477,7 @@ def _prepare_native_codex_assignment_start(
     _require_managed_codex_daemon_free(home)
     if agent_auth_status(agent, snapshot=inventory).get("authenticated") is not True:
         raise AgentError("native_assignment_auth_unavailable")
+    auth_sha256 = _native_codex_auth_sha256(home, descriptor.account_id)
     now = _dt.datetime.now(_dt.timezone.utc)
     evidence = read_usage_evidence_v2(clock=lambda: now)
     if current_account_quota(evidence, account_id=descriptor.account_id, now=now) is None:
@@ -46460,7 +46503,7 @@ def _prepare_native_codex_assignment_start(
     worktree = resources.native_start_binding(repo_id, cwd)
     target = _NativeCodexAssignmentTarget(
         agent, descriptor.account_id, descriptor.model,
-        (observed.st_dev, observed.st_ino), worktree,
+        (observed.st_dev, observed.st_ino), worktree, auth_sha256,
     )
     return queens[0], _NativeCodexAssignmentStart(
         target=target, prompt=normalized_prompt, reasoning_effort=reasoning_effort,
@@ -46469,6 +46512,140 @@ def _prepare_native_codex_assignment_start(
             descriptor.account_id, authority.pool_id, authority.provider, descriptor.provider.value,
         )
     })
+
+
+def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
+    """Join one supervised write request to the existing native admission owner."""
+    from the_hive.admission_journal import FileCompletionJournal
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.state import HiveStateError
+    from the_hive.hive.types import DispatchPriority
+    from the_hive.selection import SelectionBand, SelectionResult
+
+    details = args.get("native_assignment")
+    if (
+        set(args) - {"agent", "task", "scope", "write_paths", "reasoning_effort", "native_assignment"}
+        or not isinstance(details, Mapping) or set(details) != {"repo_id", "cwd"}
+    ):
+        raise AgentError("native_assignment_request_invalid")
+    repo_id = bounded_text(details["repo_id"], field="repo_id", max_chars=128, required=True)
+    cwd_text = bounded_text(details["cwd"], field="cwd", max_chars=MAX_PATH_TEXT, required=True)
+    task = bounded_text(args.get("task"), field="task", max_chars=MAX_TASK_TEXT, required=True)
+    if repo_id is None or cwd_text is None or task is None:
+        raise AgentError("native_assignment_request_invalid")
+    cwd = Path(cwd_text)
+    scope = tuple(as_string_list(args.get("scope"), field="scope", max_chars=MAX_PATH_TEXT))
+    paths = tuple(as_string_list(args.get("write_paths"), field="write_paths", max_chars=MAX_PATH_TEXT))
+    reasoning = args.get("reasoning_effort", "low")
+    if not isinstance(reasoning, str) or not scope or not paths:
+        raise AgentError("native_assignment_request_invalid")
+
+    with _resource_gate_composer_scope(), _optional_agent_owner_prefix() as owner_held:
+        if not owner_held:
+            raise AgentError("native_start_project_owner_unavailable")
+        with agent_lifecycle_lock(agent):
+            queen, start, inventory = _prepare_native_codex_assignment_start(
+                repo_id=repo_id, agent=agent, cwd=cwd, prompt=task, reasoning_effort=reasoning,
+            )
+            target = start.target
+            resources = _RESOURCE_GATE_RUNTIME.get()
+            hive = resources.hive_runtime
+            # Validate the approved paths before the first durable assignment or lease.
+            if not scope_check(list(scope), list(paths), cwd)["allowed"]:
+                raise AgentError("native_assignment_scope_denied")
+            _native_assignment_scope_args(
+                cwd, paths, agent_base_args(target.model_id, reasoning, agent_class="spezialistin"),
+            )
+            hive.repositories.scope_digest(repo_id, "write", paths)
+            process_count = agent_home_process_summary(agent).get("process_count")
+            if (
+                agent_lease_status(agent, initialize_state=False).get("state")
+                not in {"unclaimed", "expired"}
+                or tmux_alive(agent_config(agent)["session"])
+                or type(process_count) is not int
+                or process_count != 0
+            ):
+                raise AgentError("native_assignment_target_in_use")
+
+            require_fleet_recovery_ready("agent_start")
+            require_fleet_recovery_ready("agent_claim")
+            require_resource_capacity_preflight(operation="agent_claim")
+            completion = FileCompletionJournal(hive.state._root, event_store=hive.events)
+
+            now = _dt.datetime.now(_dt.timezone.utc)
+            token = secrets.token_hex(16)
+            dispatch_id = f"dispatch-{token}"
+            workpackage_id, request_id = f"work-{token}", f"request-{token}"
+            control = HiveControlPlaneStore(hive.state)
+            with hive.state.locked():
+                try:
+                    control.load_task9()
+                except HiveStateError as exc:
+                    cause = exc.__cause__
+                    if not isinstance(cause, HiveStateError) or str(cause) != "state_not_found":
+                        raise
+                    control.initialize_task9(now=now)
+            lead, specialist = hive.principals.register_native_assignment_roles(
+                queen_id=queen, repo_id=repo_id, dispatch_id=dispatch_id, agent_id=agent,
+            )
+            context_digest = "sha256:" + hashlib.sha256(
+                json.dumps([request_id, repo_id, agent, scope, paths, task]).encode()
+            ).hexdigest()
+            grant = hive.authority.issue_grant(
+                grant_id=f"grant-{token}", issuer_principal_id=lead.principal_id,
+                subject_principal_id=specialist.principal_id, repo_id=repo_id,
+                dispatch_id=dispatch_id, capabilities=(SPECIALIST_EXECUTION_CAPABILITY,),
+                scope=scope, write_paths=paths, max_delegation_depth=0,
+                issued_at_utc=now, expires_at_utc=now + _dt.timedelta(seconds=DEFAULT_AGENT_LEASE_SECONDS),
+                nonce=secrets.token_hex(32), request_digest=context_digest,
+            )
+            priority = DispatchPriority.DP1
+            complexity = TaskComplexity.UNKNOWN
+            workpackage = WorkPackage(
+                workpackage_id, dispatch_id, lead.principal_id, task, scope, paths,
+                ("Complete the requested task within the declared scope.",),
+                (), "teamlead_commit", (), {}, "ready", now,
+            )
+            intent = AssignmentIntent(
+                f"intent-{token}", request_id, dispatch_id, workpackage_id, repo_id,
+                lead.principal_id, grant.grant_id, specialist.class_id, priority, complexity,
+                {"primary_only": True, "reasoning_effort": reasoning},
+                {"mode": "write", "path_count": len(paths)}, "standard", (request_id,), context_digest,
+            )
+            selection = SelectionResult(agent, target.model_id, SelectionBand.SP0, 0)
+            planner = {
+                "workpackage_id": workpackage_id, "repo_id": repo_id,
+                "teamlead_principal_id": lead.principal_id,
+                "specialist_principal_id": specialist.principal_id,
+                "writer_class_id": specialist.class_id,
+                "agent_id": agent, "account_key": target.account_key, "model_id": target.model_id,
+                "model_role": "primary", "task_complexity": complexity.value, "scope": scope,
+                "write_paths": paths, "mode": "enforced", "pilot_enabled": True, "account_confirmed": True,
+                "authority_verified": True, "repository_verified": True, "scope_verified": True,
+                "lease_available": True, "selection_band": "none",
+            }
+            claim = _claim_agent_unlocked(agent)
+            lease = claim["lease"]
+            if claim["status"] not in {"claimed", "claimed_expired"} or not lease.get("lease_id"):
+                raise AgentError("native_assignment_lease_unavailable")
+            # A dispatch can fail after handing off an original. Its existing
+            # lifecycle/cleanup owner, not this request, then decides when to release.
+            result = dispatch_server_hive_assignment(
+                control_plane=control, queen_id=queen, workpackage=workpackage,
+                intent=intent, grant=grant, selection=selection, dynamic_inventory=inventory,
+                planner_input=planner, authority_engine=hive.authority,
+                repository_registry=hive.repositories, admission_id=f"admission-{token}",
+                lease_context=LeaseBinding("claimed", lease["lease_id"]), budget_key="standard",
+                expected_usage_micro=0, priority=AdmissionPriority(priority.value, "explicit-native-assignment"),
+                pool_authority_reader=read_usage_evidence_v2, now=now,
+                completion_journal=completion, native_start=start,
+            )
+    effect = result.get("result")
+    return {
+        "status": "started" if isinstance(effect, Mapping) and effect.get("status") == "started" else "not_started",
+        "agent": agent, "dispatch_id": dispatch_id, "model": target.model_id,
+        "reasoning_effort": reasoning, "raw_output": "not_returned",
+    }
 
 
 def dispatch_server_hive_assignment(

@@ -1,7 +1,9 @@
 """Verify the boundary between assignment admission and the native launch."""
 
 from dataclasses import replace
+from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
+from hashlib import sha256
 import tomllib
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -23,7 +25,7 @@ from the_hive.usage_snapshot import AccountUsageEvidenceV2, CurrentQuotaV2, Pool
 
 @pytest.mark.parametrize(
     "case", ["match", "wrong_lease", "no_execution", "non_native", "changed_home",
-             "changed_account", "borrowed_pool"]
+             "changed_account", "borrowed_pool", "changed_auth"]
 )
 def test_native_assignment_runs_only_under_the_exact_claimed_lease(
     monkeypatch, tmp_path, case
@@ -68,11 +70,20 @@ def test_native_assignment_runs_only_under_the_exact_claimed_lease(
             "repo:1:2", tree, tmp_path / "common.git",
             tree_stat.st_dev, tree_stat.st_ino, 1,
         ),
+        auth_sha256=sha256(b"fixture credential").hexdigest(),
     )
     if case == "changed_home":
         home.rename(home.with_name("retained"))
         home.mkdir(mode=0o700)
     monkeypatch.setattr(server, "AGENT_POOL_ROOT", home.parent)
+    auth_profiles = tmp_path / "usage"
+    account_home = auth_profiles / "account-one" / "codex-home"
+    account_home.mkdir(parents=True)
+    (account_home / "auth.json").write_text("fixture credential")
+    (account_home / "auth.json").chmod(0o600)
+    (home / "auth.json").write_text("different" if case == "changed_auth" else "fixture credential")
+    (home / "auth.json").chmod(0o600)
+    monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", auth_profiles)
     descriptor = SimpleNamespace(
         agent_id="a1", home=home, enabled=True,
         runner=(server.RunnerKind.GEMINI_CLI if case == "non_native"
@@ -124,6 +135,7 @@ def test_native_launcher_rechecks_bound_worktree_before_touching_home(monkeypatc
     )
     target = server._NativeCodexAssignmentTarget(
         "a1", "account-one", "gpt-6-sol", (home_stat.st_dev, home_stat.st_ino), expected,
+        sha256(b"fixture credential").hexdigest(),
     )
     descriptor = SimpleNamespace(
         agent_id="a1", home=home, runner=server.RunnerKind.CODEX_CLI,
@@ -200,6 +212,154 @@ def test_native_scope_does_not_turn_an_unsupported_path_into_a_directory_grant(t
         )
 
 
+def test_existing_write_tool_routes_only_an_explicit_native_assignment(monkeypatch, tmp_path):
+    """The native request cannot fall back to the legacy unscoped writer."""
+    route = Mock(return_value={"status": "started"})
+    monkeypatch.setattr(server, "_execute_native_write_assignment", route, raising=False)
+    monkeypatch.setattr(server, "single_agent_id", lambda agent, _tool: agent)
+    legacy = Mock(side_effect=server.AgentError("legacy_writer"))
+    monkeypatch.setattr(server, "_headless_descriptor", lambda _agent: None)
+    monkeypatch.setattr(server, "call_agent_lifecycle", legacy)
+    request = {
+        "agent": "a1", "task": "Bound assignment", "scope": ["src"],
+        "write_paths": ["src"], "reasoning_effort": "high",
+        "native_assignment": {"repo_id": "codex-master", "cwd": str(tmp_path)},
+    }
+    assert server.call_tool("agent_assign_write", request, principal_class="koenigin") == {
+        "status": "started"
+    }
+    route.assert_called_once_with("a1", request)
+    legacy.assert_not_called()
+    request.pop("native_assignment")
+    with pytest.raises(server.AgentError, match="legacy_writer"):
+        server.call_tool("agent_assign_write", request, principal_class="koenigin")
+    route.assert_called_once()
+
+
+@pytest.mark.parametrize("escape", [False, True])
+def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeypatch, tmp_path, escape):
+    from the_hive.dynamic_pool import AccountPoolBindingV1, DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+    from the_hive.hive.admission import create_assignment_admission
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+    from the_hive.hive.authority import AuthorityContext, AuthorityEngine
+    from the_hive.hive.events import HiveEventStore
+    from the_hive.hive.principals import Principal, PrincipalRegistry
+    from the_hive.hive.repositories import RepositoryBinding, RepositoryRegistry
+    from the_hive.hive.state import HiveStateStore
+
+    root = tmp_path / "repo"
+    cwd = tmp_path / "tree"
+    for location in (root, cwd):
+        (location / "src").mkdir(parents=True)
+    identities = cwd.stat()
+    target = server._NativeCodexAssignmentTarget(
+        "a1", "account-one", "gpt-6-luna", (123, 456),
+        server.WorktreeBinding(
+            "repo:1:2", cwd, tmp_path / "common.git",
+            identities.st_dev, identities.st_ino, 1,
+        ),
+        "a" * 64,
+    )
+    start = server._NativeCodexAssignmentStart(target, "Canary", "high")
+    inventory = DynamicPoolInventoryV1({
+        "a1": DynamicPoolInventoryEntryV1("account-one", "pool", "openai", "openai_chatgpt")
+    })
+    state = HiveStateStore(tmp_path / "state")
+    principals = PrincipalRegistry(state)
+    digest = "sha256:" + "1" * 64
+    principals.create(Principal("god", "gottbiene", None, "godbee", "global", None, "active", digest, 1))
+    principals.create(Principal(
+        "queen-codex-master", "koenigin", "god", "queen", "repository", "codex-master", "active", digest, 1,
+    ))
+    repositories = RepositoryRegistry([
+        RepositoryBinding("codex-master", "https://github.com/example/repo.git", root, "main", digest),
+    ])
+    authority = AuthorityEngine(AuthorityContext(principals, repositories, {
+        "teamlead": frozenset({"hive.workpackage.assign"}),
+        "specialist": frozenset({"hive.task.execute"}),
+    }), state=state)
+    hive = SimpleNamespace(state=state, principals=principals, repositories=repositories,
+                           authority=authority, events=HiveEventStore(state))
+    runtime = server.ResourceGateRuntime(
+        state=state, expected_boot_id="fixture", now_utc=lambda: None,
+        monotonic_ns=lambda: 0, cgroup_profile=None, cgroup_adapter=None, hive_runtime=hive,
+    )
+    monkeypatch.setattr(server, "_resource_gate_composer_scope", lambda: nullcontext())
+    monkeypatch.setattr(server, "_optional_agent_owner_prefix", lambda: nullcontext(True))
+    monkeypatch.setattr(server, "agent_lifecycle_lock", lambda _agent: nullcontext())
+    monkeypatch.setattr(server, "_prepare_native_codex_assignment_start",
+                        lambda **_options: ("queen-codex-master", start, inventory))
+    monkeypatch.setattr(server, "agent_config", lambda _agent: {"session": "fixture"})
+    monkeypatch.setattr(server, "tmux_alive", lambda _session: False)
+    monkeypatch.setattr(server, "agent_home_process_summary", lambda _agent: {"process_count": 0})
+    monkeypatch.setattr(server, "agent_lease_status", lambda *_args, **_kw: {"state": "unclaimed"})
+    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda _operation: None)
+    monkeypatch.setattr(server, "require_resource_capacity_preflight", lambda **_kw: None)
+    claim = Mock(return_value={"status": "claimed", "lease": {"lease_id": "claim-one"}})
+    monkeypatch.setattr(server, "_claim_agent_unlocked", claim)
+    def build_bridge(**payload):
+        work, intent, grant = payload["workpackage"], payload["intent"], payload["grant"]
+        assert work.dispatch_id == intent.dispatch_id == grant.dispatch_id
+        assert work.write_paths == grant.write_paths == ("src",)
+        assert principals.assignment_dispatch(grant.subject_principal_id) == work.dispatch_id
+        assert authority.validate_grant(
+            grant.grant_id, subject_principal_id=grant.subject_principal_id,
+            repo_id="codex-master", dispatch_id=work.dispatch_id,
+            scope=("src",), write_paths=("src",), capability="hive.task.execute",
+        ).allowed
+        assert payload["lease_context"] == LeaseBinding("claimed", "claim-one")
+        def execute(*, plan, pool_authority_reader, hive_assignment_callback):
+            assert plan.account_pool_binding == AccountPoolBindingV1(
+                "account-one", "pool", "openai", "openai_chatgpt",
+            )
+            assert plan.dispatch_id == work.dispatch_id
+            record = create_assignment_admission(
+                plan=plan, workpackage=work, intent=intent, grant=grant,
+                authority=authority, repositories=repositories,
+                admission_id=payload["admission_id"], lease_context=payload["lease_context"],
+                budget_key=payload["budget_key"], expected_usage_micro=payload["expected_usage_micro"],
+                priority=payload["priority"], now=grant.issued_at_utc,
+                capability=payload["authority_capability"],
+            )
+            assert record.resource.agent_id == target.agent_id
+            assert record.lease_context == LeaseBinding("claimed", "claim-one")
+            return {"result": {"status": "started", "lease": "private-value"}}
+
+        return SimpleNamespace(
+            base_admission_id=lambda: payload["admission_id"],
+            scope_digest=repositories.scope_digest,
+            execute=execute,
+        )
+
+    forwarded = Mock(side_effect=build_bridge)
+    monkeypatch.setattr(server, "_build_server_hive_assignment_execution_bridge", forwarded)
+    request = {
+        "agent": "a1", "task": "Canary", "scope": ["src"],
+        "write_paths": ["../outside" if escape else "src"], "reasoning_effort": "high",
+        "native_assignment": {"repo_id": "codex-master", "cwd": str(cwd)},
+    }
+    token = server._RESOURCE_GATE_RUNTIME.set(runtime)
+    try:
+        if escape:
+            with pytest.raises(server.AgentError, match="native_assignment_scope_denied"):
+                server._execute_native_write_assignment("a1", request)
+            claim.assert_not_called()
+            forwarded.assert_not_called()
+            assert authority.public_grants() == ()
+        else:
+            result = server._execute_native_write_assignment("a1", request)
+            assert result["status"] == "started" and "lease" not in result
+            claim.assert_called_once_with("a1")
+            forwarded.assert_called_once()
+            from the_hive.hive.control_plane_store import HiveControlPlaneStore
+
+            persisted = HiveWorkDispatcher(HiveControlPlaneStore(state)).rehydrate(result["dispatch_id"])
+            assert persisted.state == "bridge_returned"
+            assert persisted.bound_account_pool_binding.account_id == "account-one"
+    finally:
+        server._RESOURCE_GATE_RUNTIME.reset(token)
+
+
 @pytest.mark.parametrize("case", ["match", "direct", "borrowed_quota"])
 def test_native_start_preparation_reads_only_the_bound_queens_home(
     monkeypatch, tmp_path, case,
@@ -222,6 +382,13 @@ def test_native_start_preparation_reads_only_the_bound_queens_home(
     monkeypatch.setattr(server, "AGENT_POOL_ROOT", home.parent)
     monkeypatch.setattr(server, "_require_managed_codex_daemon_free", lambda *_args: None)
     monkeypatch.setattr(server, "agent_auth_status", lambda *_args, **_kw: {"authenticated": True})
+    auth_profiles = tmp_path / "usage"
+    account_home = auth_profiles / "account-one" / "codex-home"
+    account_home.mkdir(parents=True)
+    for auth in (account_home / "auth.json", home / "auth.json"):
+        auth.write_text("fixture credential")
+        auth.chmod(0o600)
+    monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", auth_profiles)
     checked_model = Mock()
     monkeypatch.setattr(server, "_require_model_runner_admission", checked_model)
     monkeypatch.setattr(server.ResourceGateRuntime, "native_start_binding", lambda *_args: binding)

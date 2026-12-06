@@ -236,6 +236,7 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
             "repo:1:2", tmp_path, tmp_path / "common.git",
             identity.st_dev, identity.st_ino, 1,
         ),
+        "a" * 64,
     )
     result = _invoke(control, admission, native_start=server._NativeCodexAssignmentStart(
         target=target, prompt="Bound canary", reasoning_effort="high",
