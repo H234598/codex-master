@@ -103,6 +103,42 @@ class NativeMcpSupervisorIngressTests(unittest.TestCase):
                     os.close(pidfd)
                     os.close(scope)
 
+    def test_spawn_oserror_closes_only_that_request_and_accepts_the_next(self):
+        import errno
+
+        witness = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        ingress = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        with witness, ingress:
+            for listener in (witness, ingress):
+                listener.bind(b"")
+                listener.listen(1)
+            attempts = []
+
+            @contextmanager
+            def launch(connection, proof):
+                proof.revalidate(connection)
+                attempts.append(proof.process.pid)
+                raise OSError(errno.EAGAIN, "test spawn resource limit")
+                yield  # pragma: no cover
+
+            scope = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with NativeWitnessSupervisor(witness) as supervisor:
+                    supervisor.add_mcp_listener(
+                        ingress,
+                        authority=DelegatedNativeG5Slice(os.getuid(), "/fixture-only", scope),
+                        launch=launch,
+                    )
+                    for expected in (1, 2):
+                        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+                            client.settimeout(3)
+                            client.connect(ingress.getsockname())
+                            supervisor.step(2)
+                            self.assertEqual(client.recv(1), b"")
+                        self.assertEqual(len(attempts), expected)
+            finally:
+                os.close(scope)
+
     def test_wrong_uid_is_closed_before_launch(self):
         witness = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         ingress = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)

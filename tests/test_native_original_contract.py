@@ -116,6 +116,22 @@ class NativeOriginalContract(unittest.TestCase):
                 original.close_after_end()
             closed.assert_not_called()
 
+    def test_verifier_close_error_does_not_leak_original_descriptors(self):
+        original = self.original(b"")
+        original.connection = Mock()
+        original.family_ended = Mock(return_value=True)
+        original.claim_by_admission_owner()
+        close_verifier = Mock(side_effect=OSError("test verifier close failure"))
+        original.bind_executable_verifier(Mock(), close_verifier)
+
+        with patch.object(module.os, "close") as closed:
+            with self.assertRaisesRegex(OSError, "test verifier close failure"):
+                original.close_after_end(admission_owner=True)
+            original.close_after_end(admission_owner=True)
+        original.connection.close.assert_called_once_with()
+        close_verifier.assert_called_once_with()
+        self.assertEqual([call.args for call in closed.call_args_list], [(10,), (11,), (12,), (13,)])
+
     def test_collector_snapshot_cannot_close_original_after_concurrent_claim(self):
         original = self.original(b"")
         entered = threading.Event()

@@ -20,6 +20,7 @@ import stat
 import struct
 import time
 from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any
 from threading import RLock
 
@@ -286,13 +287,16 @@ class NativeOriginal:
             if not self.family_ended():
                 raise NativeBindingError("native_family_end_unproven")
             self._closed = True
-            self.connection.close()
-            if self._executable_verifier is not None:
-                self._executable_verifier[1]()
-            for descriptor in (self.pidfd, self.executable, self.project, self.scope):
-                os.close(descriptor)
-            with _UNCLAIMED_LOCK:
-                _UNCLAIMED.discard(self)
+            try:
+                with ExitStack() as cleanup:
+                    for descriptor in (self.scope, self.project, self.executable, self.pidfd):
+                        cleanup.callback(os.close, descriptor)
+                    if self._executable_verifier is not None:
+                        cleanup.callback(self._executable_verifier[1])
+                    self.connection.close()
+            finally:
+                with _UNCLAIMED_LOCK:
+                    _UNCLAIMED.discard(self)
 
 
 def collect_unclaimed_originals() -> None:

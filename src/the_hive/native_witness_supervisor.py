@@ -144,7 +144,10 @@ class NativeWitnessSupervisor:
         try:
             with connection, pin_native_mcp_requester(connection, uid=ingress.authority.uid) as peer:
                 with ExitStack() as lifetime:
-                    control, owner = lifetime.enter_context(ingress.launch(connection, peer))
+                    try:
+                        control, owner = lifetime.enter_context(ingress.launch(connection, peer))
+                    except OSError:
+                        return  # A failed child start must not retire existing MCP owners.
                     peer.revalidate(connection)
                     self.add_owner(control, owner=owner, authority=ingress.authority)
                     self._owners[owner.pid].held.callback(lifetime.pop_all().close)
