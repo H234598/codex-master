@@ -229,8 +229,16 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
         return {"status": "started"}
 
     monkeypatch.setattr(server, "_start_admitted_native_codex_assignment", effect)
+    identity = tmp_path.stat()
+    target = server._NativeCodexAssignmentTarget(
+        "agent-one", "account-key", "gpt-primary", (identity.st_dev, identity.st_ino),
+        server.WorktreeBinding(
+            "repo:1:2", tmp_path, tmp_path / "common.git",
+            identity.st_dev, identity.st_ino, 1,
+        ),
+    )
     result = _invoke(control, admission, native_start=server._NativeCodexAssignmentStart(
-        cwd=tmp_path, prompt="Bound canary", reasoning_effort="high",
+        target=target, prompt="Bound canary", reasoning_effort="high",
     ))
     if case != "match":
         assert result == {"allowed": False, "reason_code": "pool_execution_unavailable"}
@@ -238,6 +246,6 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
     else:
         assert result == {"status": "started"}
         assert starts == [("dispatch-one", "lease-one", {
-            "cwd": tmp_path, "prompt": "Bound canary", "reasoning_effort": "high",
+            "target": target, "prompt": "Bound canary", "reasoning_effort": "high",
             "agent_class": "spezialistin",
         })]

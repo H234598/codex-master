@@ -401,6 +401,7 @@ if TYPE_CHECKING:
     from the_hive.admin_contracts import AdminPrincipalV1
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
+    from the_hive.dynamic_pool import DynamicPoolInventoryV1
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
 
 
@@ -14669,6 +14670,7 @@ def _start_agent_unlocked(
     name: str | None = None,
     replacement_reservation_id: str | None = None,
     confirm_home_refresh: bool = False,
+    native_target: _NativeCodexAssignmentTarget | None = None,
 ) -> dict[str, Any]:
     if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
@@ -14701,6 +14703,8 @@ def _start_agent_unlocked(
         and descriptor.runner is RunnerKind.CODEX_CLI
         and _managed_codex_runner_candidate(runner)
     )
+    if native_target is not None and not managed_fleet_home:
+        raise AgentError("native_assignment_target_unavailable")
     if managed_codex:
         managed_home = _managed_codex_home(cfg["home"])
         _require_managed_codex_daemon_free(managed_home)
@@ -14729,6 +14733,11 @@ def _start_agent_unlocked(
                 managed_home_stat,
                 "agent_class_materialization_invalid",
             )
+            if native_target is not None and (
+                not native_target.matches_descriptor(descriptor)
+                or not native_target.matches_home(managed_home_stat)
+            ):
+                raise AgentError("native_assignment_home_changed")
     if (
         agent_class == "teamleiterin"
         and descriptor is not None
@@ -14786,6 +14795,8 @@ def _start_agent_unlocked(
         expected_worktree_binding = resources.native_start_binding(
             native_admission.repo_id, start_cwd
         )
+        if native_target is not None and expected_worktree_binding != native_target.worktree:
+            raise AgentError("native_assignment_worktree_changed")
         if (
             not isinstance(lease, Mapping)
             or native_admission.lease_context.expected_state != "claimed"
@@ -45676,11 +45687,30 @@ def _server_lease_binding_matches(
 _POOL_PRODUCER_START = contextvars.ContextVar("pool-producer-admitted-start", default=None)
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeCodexAssignmentTarget:
+    agent_id: str
+    account_key: str
+    model_id: str
+    home_identity: tuple[int, int]
+    worktree: WorktreeBinding
+
+    def matches_descriptor(self, descriptor: AgentDescriptor) -> bool:
+        return (
+            descriptor.agent_id == self.agent_id
+            and descriptor.account_id == self.account_key
+            and descriptor.model == self.model_id
+        )
+
+    def matches_home(self, observed: os.stat_result) -> bool:
+        return (observed.st_dev, observed.st_ino) == self.home_identity
+
+
 def _start_admitted_native_codex_assignment(
     admission: AdmissionRecord,
     fresh_lease: Mapping[str, object],
     *,
-    cwd: Path,
+    target: _NativeCodexAssignmentTarget,
     prompt: str,
     reasoning_effort: str,
     agent_class: str,
@@ -45698,6 +45728,10 @@ def _start_admitted_native_codex_assignment(
         or admission.lease_context.expected_state != "claimed"
         or admission.lease_context.lease_id is None
         or not _server_lease_binding_matches(admission, fresh_lease)
+        or type(target) is not _NativeCodexAssignmentTarget
+        or (
+            target.agent_id, target.account_key, target.model_id
+        ) != (admission.resource.agent_id, admission.resource.account_key, admission.resource.model_id)
     ):
         raise AgentError("native_assignment_not_admitted")
     agent = admission.resource.agent_id
@@ -45708,12 +45742,24 @@ def _start_admitted_native_codex_assignment(
         or descriptor.runner is not RunnerKind.CODEX_CLI
         or descriptor.provider not in {Provider.OPENAI_CHATGPT, Provider.OPENAI_API}
         or descriptor.home != AGENT_POOL_ROOT / agent
+        or not target.matches_descriptor(descriptor)
     ):
         raise AgentError("native_assignment_target_unavailable")
+    pool = admission.resource.account_pool_binding
+    if (
+        pool is None or pool.account_id != target.account_key
+        or pool.authority_provider != "openai"
+        or pool.runtime_provider != descriptor.provider.value
+    ):
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    home = _managed_codex_home(descriptor.home)
+    if not target.matches_home(home.lstat()):
+        raise AgentError("native_assignment_home_changed")
     return _start_agent_unlocked(
-        agent, str(cwd), prompt, lease=dict(fresh_lease),
+        agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
         model=admission.resource.model_id,
         model_reasoning_effort=reasoning_effort, agent_class=agent_class,
+        native_target=target,
     )
 
 
@@ -46274,7 +46320,7 @@ def _build_server_hive_assignment_execution_bridge(
 
 @dataclass(frozen=True, slots=True)
 class _NativeCodexAssignmentStart:
-    cwd: Path
+    target: _NativeCodexAssignmentTarget
     prompt: str
     reasoning_effort: str
     agent_class: str | None = None
@@ -46285,9 +46331,96 @@ class _NativeCodexAssignmentStart:
         if self.agent_class is None:
             raise AgentError("native_assignment_class_unbound")
         return _start_admitted_native_codex_assignment(
-            admission, fresh_lease, cwd=self.cwd, prompt=self.prompt,
+            admission, fresh_lease, target=self.target, prompt=self.prompt,
             reasoning_effort=self.reasoning_effort, agent_class=self.agent_class,
         )
+
+
+def _prepare_native_codex_assignment_start(
+    *, repo_id: str, agent: str, cwd: Path, prompt: str, reasoning_effort: str,
+) -> tuple[str, _NativeCodexAssignmentStart, DynamicPoolInventoryV1]:
+    """Resolve the existing enforced-pilot target before any assignment write."""
+    from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+    from the_hive.hive.dispatch import _PILOT_QUEENS, _PILOT_REPOSITORIES
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    role = master_tool_access_status() if requester else {}
+    if role.get("authorized") is not True or role.get("principal_class") != "koenigin":
+        raise AgentError("native_assignment_queen_required")
+    try:
+        registrar = current_native_owner().registrar
+    except RuntimeError as exc:
+        raise AgentError("native_codex_payload_unavailable") from exc
+    if registrar is None or registrar.codex_payload is None:
+        raise AgentError("native_codex_payload_unavailable")
+    resources = _RESOURCE_GATE_RUNTIME.get()
+    if not isinstance(resources, ResourceGateRuntime) or resources.hive_runtime is None:
+        raise AgentError("native_start_project_owner_unavailable")
+    queens = tuple(
+        p.principal_id for p in resources.hive_runtime.principals.list()
+        if p.class_id == "koenigin" and p.state == "active" and p.repo_id == repo_id
+    )
+    if repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS:
+        raise AgentError("native_assignment_queen_project_unbound")
+    if not isinstance(cwd, Path) or not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise AgentError("native_assignment_worktree_changed")
+    inventory = current_agent_inventory()
+    descriptor = inventory.agents.get(agent)
+    if (
+        descriptor is None or not descriptor.enabled or descriptor.agent_id != agent
+        or descriptor.runner is not RunnerKind.CODEX_CLI
+        or descriptor.provider is not Provider.OPENAI_CHATGPT
+        or not descriptor.account_id or descriptor.home != AGENT_POOL_ROOT / agent
+    ):
+        raise AgentError("native_assignment_target_unavailable")
+    model_family = gpt_model_family(descriptor.model)
+    if model_family not in {"luna", "sol"}:
+        raise AgentError("native_assignment_model_unavailable")
+    agent_base_args(descriptor.model, reasoning_effort, agent_class="spezialistin")
+    normalized_prompt = bounded_text(prompt, field="prompt", max_chars=MAX_SEND_TEXT, required=True)
+    if normalized_prompt is None:
+        raise AgentError("native_assignment_start_invalid")
+    home = _managed_codex_home(descriptor.home)
+    observed = home.lstat()
+    _fleet_private_directory_stat(observed, "native_assignment_home_changed")
+    _require_managed_codex_daemon_free(home)
+    if agent_auth_status(agent, snapshot=inventory).get("authenticated") is not True:
+        raise AgentError("native_assignment_auth_unavailable")
+    now = _dt.datetime.now(_dt.timezone.utc)
+    evidence = read_usage_evidence_v2(clock=lambda: now)
+    if current_account_quota(evidence, account_id=descriptor.account_id, now=now) is None:
+        raise AgentError("native_assignment_quota_unavailable")
+    authorities = tuple(
+        item for item in evidence.pool_authorities if item.account_id == descriptor.account_id
+    )
+    if len(authorities) != 1:
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    authority = authorities[0]
+    if (
+        authority.provider != "openai" or not authority.hive_available
+        or model_family not in authority.allowed_model_families
+        or "binding" not in authority.allowed_lifecycles
+        or not (
+            REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+            <= REASONING_RANK.get(reasoning_effort, -1)
+            <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+        )
+    ):
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    _require_model_runner_admission(agent, descriptor.model, descriptor=descriptor, evidence=evidence)
+    worktree = resources.native_start_binding(repo_id, cwd)
+    target = _NativeCodexAssignmentTarget(
+        agent, descriptor.account_id, descriptor.model,
+        (observed.st_dev, observed.st_ino), worktree,
+    )
+    return queens[0], _NativeCodexAssignmentStart(
+        target=target, prompt=normalized_prompt, reasoning_effort=reasoning_effort,
+    ), DynamicPoolInventoryV1({
+        agent: DynamicPoolInventoryEntryV1(
+            descriptor.account_id, authority.pool_id, authority.provider, descriptor.provider.value,
+        )
+    })
 
 
 def dispatch_server_hive_assignment(
@@ -46363,8 +46496,8 @@ def dispatch_server_hive_assignment(
         if (
             type(native_start) is not _NativeCodexAssignmentStart
             or native_start.agent_class is not None
-            or not isinstance(native_start.cwd, Path)
-            or not native_start.cwd.is_absolute()
+            or type(native_start.target) is not _NativeCodexAssignmentTarget
+            or type(native_start.target.worktree) is not WorktreeBinding
             or not isinstance(native_start.reasoning_effort, str)
             or native_start.reasoning_effort not in REASONING_RANK
             or not isinstance(native_start.prompt, str)
