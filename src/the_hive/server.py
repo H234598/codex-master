@@ -1442,6 +1442,7 @@ _RESOURCE_GATE_RUNTIME_TYPED_G5: contextvars.ContextVar[
     tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None
 ] = contextvars.ContextVar("codex_master_resource_gate_typed_g5", default=None)
 _NATIVE_LAUNCH_INPUTS = contextvars.ContextVar("native-launch-inputs", default=None)
+_UNBOUND_SUPERVISED_MCP = contextvars.ContextVar("unbound-supervised-mcp", default=False)
 
 
 @contextlib.contextmanager
@@ -3889,6 +3890,16 @@ def managed_home_in_process_ancestry(
 
 
 def master_tool_access_status() -> dict[str, Any]:
+    if _UNBOUND_SUPERVISED_MCP.get():
+        # The registrar attests new native processes, not the incoming MCP
+        # requester. The root supervisor is not that requester's ancestor.
+        return {
+            "authorized": False,
+            "role": "non_teamleader",
+            "principal_class": None,
+            "visible_tool_count": 0,
+            "raw_output": "not_returned",
+        }
     context = codex_home_context()
     principal_class: str | None = None
     ancestry_managed = managed_home_in_process_ancestry()
@@ -42723,8 +42734,10 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False,
         raise RuntimeError("native_witness_registration_requires_regular_mcp")
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
+    unbound = native_registrar is not None or _UNBOUND_SUPERVISED_MCP.get()
+    requester_context = _UNBOUND_SUPERVISED_MCP.set(unbound)
     try:
-        if not autonomous_runtime_surface:
+        if not autonomous_runtime_surface and not unbound:
             try:
                 admin_socket_created = _connect_masterjet_admin_socket()
             except AgentError:
@@ -42733,6 +42746,7 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False,
         with native_owner_scope(registrar=native_registrar):
             return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
     finally:
+        _UNBOUND_SUPERVISED_MCP.reset(requester_context)
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
 

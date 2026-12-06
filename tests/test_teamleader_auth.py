@@ -51,6 +51,50 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                 self.assertNotIn(str(codex_home), stored)
                 self.assertNotIn(str(home), stored)
 
+    def test_root_supervised_mcp_without_requester_binding_cannot_inherit_a_role(self) -> None:
+        from unittest.mock import Mock
+
+        from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
+
+        registrar = NativeLaunchRegistrar(
+            NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
+        )
+        home = server.active_codex_home_path()
+        digest = server.teamleader_principal_digest(home)
+        for home_context, record in (
+            ({"home_kind": "main_home"}, {"class": "koenigin", "agent_id": None}),
+            (
+                {"home_kind": "managed_agent_home", "matched_agent": "q1"},
+                {"class": "teamleiterin", "agent_id": "q1"},
+            ),
+        ):
+            def check_surface(*, autonomous_runtime_surface):
+                self.assertFalse(autonomous_runtime_surface)
+                status = server.master_tool_access_status()
+                self.assertFalse(status["authorized"])
+                self.assertIsNone(status["principal_class"])
+                self.assertEqual(status["visible_tool_count"], 0)
+                listed = server.handle_rpc(
+                    {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+                    enforce_master_role=True,
+                )
+                self.assertEqual([tool["name"] for tool in listed["result"]["tools"]],
+                                 ["runtime_status"])
+                return 0
+
+            with (
+                self.subTest(role=record["class"]),
+                patch.object(server, "codex_home_context", return_value=home_context),
+                patch.object(server, "managed_home_in_process_ancestry", return_value=False),
+                patch.object(server, "read_hive_principals", return_value={digest: record}),
+                patch.object(server, "_connect_masterjet_admin_socket", return_value=False) as admin,
+                patch.object(server, "_serve_mcp_impl", side_effect=check_surface),
+            ):
+                self.assertTrue(server.master_tool_access_status()["authorized"])
+                self.assertEqual(server.serve_mcp(native_registrar=registrar), 0)
+                admin.assert_not_called()
+                self.assertTrue(server.master_tool_access_status()["authorized"])
+
     def test_legacy_registry_migration_keeps_only_current_default_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
