@@ -273,6 +273,36 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.owner._native_targets, {})
         self.capacity.assert_not_called()
 
+    def test_interrupt_and_delivery_are_distinct_effects_on_the_same_thread(self):
+        interrupt = self.target | {"operation": "interrupt", "agent_path": "/root/worker"}
+        deliver = interrupt | {"operation": "deliver"}
+        self.view.update(original_tool="multi_agent_v1__send_input",
+                         original_input={"target": deliver["thread_id"], "interrupt": True})
+        self.registry["reservations"].append({
+            "kind": "native_original", "thread_id": deliver["thread_id"], "instance": "c" * 64,
+            "parent_session_id": self.lease.session_id, "phase": "committed",
+            "target_binding": self.server._native_effect_target_binding(deliver),
+        })
+        initial_registry = copy.deepcopy(self.registry)
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return self.message(1, "preflight")
+            if count in (1, 3, 5):
+                return self.message(count + 1, "reserve", target=interrupt if count == 1 else deliver)
+            return self.message(count + 1, "commit", target=interrupt if count == 2 else deliver,
+                                reservation=self.replies[-1]["reservation"])
+
+        self.run_owner(messages, collect=False)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["preflight", "reserve", "commit", "reserve", "commit"])
+        self.assertEqual(self.resume_producer.call_count, 4)
+        self.assertEqual(self.registry, initial_registry)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
+
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
                          and hasattr(socket, "SO_PASSCRED"),
                          "requires Linux pidfd and Unix credential support")

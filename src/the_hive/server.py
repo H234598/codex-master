@@ -6957,7 +6957,8 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
             return row
         return None
 
-    if invoking_thread != root_thread and committed_child(invoking_thread) is None:
+    caller = committed_child(invoking_thread) if invoking_thread != root_thread else None
+    if invoking_thread != root_thread and caller is None:
         raise AgentError("native_early_effect_caller_unbound")
     if operation == "checkpoint":
         if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
@@ -6983,6 +6984,38 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
         if (thread in {root_thread, invoking_thread}
                 or (tool not in NATIVE_SPAWN_TOOL_NAMES and not _native_early_effect_is_load(tool))):
             raise AgentError("native_early_effect_eviction_unbound")
+    elif operation in {"deliver", "interrupt"}:
+        reference = arguments.get("target")
+        path = target["agent_path"]
+        if type(reference) is not str or not reference.strip() or not reference.isprintable():
+            raise AgentError("native_early_effect_recipient_unbound")
+        if _native_tool_name_matches(tool, "send_input"):
+            try:
+                matches = str(uuid.UUID(reference)) == thread
+            except ValueError:
+                matches = False
+            if not matches or (operation == "interrupt" and arguments.get("interrupt") is not True):
+                raise AgentError("native_early_effect_recipient_unbound")
+        elif operation == "deliver" and NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) == "target":
+            try:
+                matches = str(uuid.UUID(reference)) == thread
+            except ValueError:
+                if reference.startswith("/"):
+                    matches = path == reference
+                elif type(path) is str and (prefix := path.removesuffix("/" + reference)) != path:
+                    # The child's bound path must resolve relative to the bound caller path.
+                    matches = (prefix == "/root" if caller is None else
+                               caller.get("target_binding") == _native_effect_target_binding(
+                                   {"thread_id": invoking_thread, "agent_path": prefix}))
+                else:
+                    matches = False
+            if not matches:
+                raise AgentError("native_early_effect_recipient_unbound")
+            if (thread == root_thread and path == "/root"
+                    and tool in {"send_message", "collaborationsend_message", "collaboration__send_message"}):
+                return
+        else:
+            raise AgentError("native_early_effect_recipient_unbound")
     else:
         raise AgentError("native_early_effect_operation")
     row = committed_child(thread)

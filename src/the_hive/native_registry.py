@@ -54,7 +54,7 @@ NATIVE_AGENT_LOAD_TARGET_FIELDS = {
 }
 
 
-NATIVE_EARLY_EFFECT_OPERATIONS = frozenset({"checkpoint", "evict"})
+NATIVE_EARLY_EFFECT_OPERATIONS = frozenset({"checkpoint", "evict", "deliver", "interrupt"})
 
 
 def native_agent_load_hook_denial(payload: Mapping[str, object]) -> dict[str, object]:
