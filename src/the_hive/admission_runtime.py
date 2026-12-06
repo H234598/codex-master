@@ -426,7 +426,7 @@ class ServerAdmissionRuntime:
         admission and exclusively reserves each effect. An ambiguous failure
         keeps its reservations and original handles until kernel family end.
         """
-        from the_hive.native_original import NativeOriginal
+        from the_hive.native_original import NativeOriginal, native_original_hello_reply
         from the_hive.worktree_lifecycle import UseLease
         from the_hive.server import ResourceGateRuntime, _RESOURCE_GATE_RUNTIME
         from the_hive.native_owner_dispatch import current_native_owner
@@ -616,6 +616,9 @@ class ServerAdmissionRuntime:
                     # run() has exited, including validation and error paths.
                     completed()
         try:
+            registrar = getattr(dispatcher, "registrar", None)
+            hello_reply = native_original_hello_reply(
+                instance, hook_manifest=registrar.hook_manifest if registrar is not None else None)
             worker = Thread(target=run, name="hive-native-original", daemon=True)
             loan.bind_worker(worker)
             # Root must bind this exact, still-held original before it can
@@ -625,8 +628,7 @@ class ServerAdmissionRuntime:
             hello = original.read(initial_timeout=5.0)
             if hello != {"version": 2, "sequence": 0, "phase": "hello"}:
                 raise AdmissionRuntimeError("native_original_hello")
-            original.write({"version": 2, "sequence": 0, "instance": instance,
-                            "allowed": True, "phase": "hello"})
+            original.write(hello_reply)
         except BaseException:
             original.connection.close()
             try:

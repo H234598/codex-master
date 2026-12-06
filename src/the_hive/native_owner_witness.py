@@ -576,6 +576,7 @@ class NativeLaunchRegistrar:
     supervisor: NativeWitnessProcess
     open_channel: Callable[[], socket.socket]
     codex_payload: NativeCodexPayload | None = None
+    hook_manifest: str | None = None
 
     def confirm(self, original: object) -> None:
         from the_hive.native_original import NativeOriginal

@@ -303,5 +303,6 @@ def serve_protected_mcp_child(
                 if peer_home and Path(peer_home).is_absolute():
                     os.environ["CODEX_HOME"] = peer_home
             requester = (proof, connection)
-        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory, payload),
+        return serve_mcp(native_registrar=NativeLaunchRegistrar(
+            supervisor, factory, codex_payload=payload, hook_manifest=manifest_digest),
                          native_requester=requester)

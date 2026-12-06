@@ -13,6 +13,7 @@ import errno
 from hashlib import sha256
 import json
 import os
+import re
 import select
 import socket
 import stat
@@ -50,6 +51,17 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
     if len(raw) > 65536:
         raise NativeBindingError("native_reply_size")
     return raw
+
+
+def native_original_hello_reply(instance: str, *, hook_manifest: str | None) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "version": 2, "sequence": 0, "instance": instance, "allowed": True, "phase": "hello",
+    }
+    if hook_manifest is not None:
+        if type(hook_manifest) is not str or not re.fullmatch(r"sha256:[a-f0-9]{64}", hook_manifest):
+            raise NativeBindingError("native_hook_manifest_binding")
+        result["hook_manifest"] = hook_manifest
+    return result
 
 
 class NativeOriginal:

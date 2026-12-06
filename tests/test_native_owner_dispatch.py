@@ -1192,6 +1192,18 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
     connection.close.assert_called_once()
 
 
+def test_native_hello_binds_the_supervisor_manifest_without_granting_a_hook_exception():
+    from the_hive.native_original import NativeBindingError, native_original_hello_reply
+
+    manifest = "sha256:" + "a" * 64
+    hello = native_original_hello_reply("b" * 64, hook_manifest=manifest)
+    assert hello == {"version": 2, "sequence": 0, "instance": "b" * 64,
+                     "allowed": True, "phase": "hello", "hook_manifest": manifest}
+    assert "hook_manifest" not in native_original_hello_reply("b" * 64, hook_manifest=None)
+    with pytest.raises(NativeBindingError, match="native_hook_manifest_binding"):
+        native_original_hello_reply("b" * 64, hook_manifest="sha256:unsigned-other-release")
+
+
 def test_supervised_mcp_startup_carries_the_fixed_registrar_to_nested_launcher(monkeypatch):
     from the_hive.native_owner_dispatch import current_native_owner
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
