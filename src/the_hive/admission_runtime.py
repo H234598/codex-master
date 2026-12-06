@@ -809,6 +809,17 @@ class ServerAdmissionRuntime:
                             and (view["original_tool"] not in NATIVE_SPAWN_TOOL_NAMES
                                  or target["thread_id"] in {key[0], root_thread})):
                         raise NativeBindingError("native_spawn_original_unbound")
+                    if target["operation"] == "resume":
+                        args = view["original_input"]
+                        selected = args.get("id") if type(args) is dict else None
+                        try:
+                            requested_thread = str(uuid.UUID(selected)) if type(selected) is str else None
+                        except ValueError:
+                            requested_thread = None
+                        if (view["original_tool"] not in {"resume_agent", "multi_agent_v1__resume_agent"}
+                                or requested_thread != target["thread_id"]
+                                or target["thread_id"] in {key[0], root_thread}):
+                            raise NativeBindingError("native_resume_original_unbound")
                     path = target["agent_path"]
                     if path is not None and (type(path) is not str or len(path) > 4096
                             or not path.startswith("/") or any(ord(char) < 32 for char in path)

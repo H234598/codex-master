@@ -692,6 +692,35 @@ class OwnerTransitions(unittest.TestCase):
             project.rmdir()
             moved.rename(project)
 
+    def test_native_resume_cannot_use_another_committed_child_or_tool(self):
+        instance = "c" * 64
+        different = self.target | {"thread_id": str(uuid.uuid4())}
+        for child in (self.target, different):
+            ticket = self.server._reserve_original_native_effect(
+                self.original, self.lease, child, self.view, instance
+            )
+            self.server._commit_original_native_effect(
+                self.original, self.lease, child, instance, ticket
+            )
+        before = copy.deepcopy(self.registry)
+        for tool, target, args in (
+            ("resume_agent", different, {"id": self.target["thread_id"]}),
+            ("spawn_agent", self.target, {"id": self.target["thread_id"]}),
+            ("resume_agent", self.target, {"target": self.target["thread_id"]}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.view.update(original_tool=tool, original_input=args)
+                self.replies.clear()
+                wires = iter([
+                    self.message(1, "preflight"),
+                    self.message(2, "reserve", target=target | {"operation": "resume"}),
+                ])
+                self.run_owner(lambda: next(wires), collect=False)
+                self.assertEqual([reply["phase"] for reply in self.replies], ["preflight"])
+                self.assertEqual(self.registry, before)
+                self.assertEqual(self.owner._native_targets, {})
+                self.resume_producer.assert_not_called()
+
     def test_native_resume_with_changed_producer_is_denied_before_reservation(self):
         first = self.server._reserve_original_native_effect(
             self.original, self.lease, self.target, self.view, "c" * 64
@@ -700,6 +729,8 @@ class OwnerTransitions(unittest.TestCase):
             self.original, self.lease, self.target, "c" * 64, first
         )
         target = {**self.target, "operation": "resume"}
+        self.view.update(original_tool="multi_agent_v1__resume_agent",
+                         original_input={"id": target["thread_id"]})
         self.resume_producer.side_effect = RuntimeError("fixture producer changed")
         messages = iter([
             self.message(1, "preflight"),
