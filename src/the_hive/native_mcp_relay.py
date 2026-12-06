@@ -51,14 +51,17 @@ def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int =
     blocking = (os.get_blocking(in_fd), os.get_blocking(out_fd))
     timeout = connection.gettimeout()
     upstream, downstream = bytearray(), bytearray()
-    input_eof = write_closed = peer_eof = False
+    input_eof = write_closed = peer_eof = peer_failed = False
     try:
         os.set_blocking(in_fd, False)
         os.set_blocking(out_fd, False)
         connection.setblocking(False)
         while not (write_closed and peer_eof and not downstream):
             if input_eof and not upstream and not write_closed:
-                connection.shutdown(socket.SHUT_WR)
+                try:
+                    connection.shutdown(socket.SHUT_WR)
+                except (BrokenPipeError, ConnectionResetError):
+                    peer_failed = True
                 write_closed = True
                 if peer_eof and not downstream:
                     break
@@ -72,31 +75,47 @@ def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int =
                 events |= select.POLLIN
             if upstream:
                 events |= select.POLLOUT
-            if events:
+            # Keep observing a write-half-open socket for a later full close.
+            # Once closed, wait for downstream capacity before draining it again.
+            if events or not write_closed:
                 poll.register(channel, events)
             for fd, status in poll.poll():
-                if status & (select.POLLERR | select.POLLNVAL):
+                if status & select.POLLNVAL or (fd != channel and status & select.POLLERR):
                     raise NativeBindingError("native_mcp_relay_io")
                 try:
                     if fd == in_fd:
-                        block = os.read(in_fd, _BUFFER_BYTES - len(upstream))
-                        input_eof = not block
-                        upstream.extend(block)
+                        if not input_eof:
+                            block = os.read(in_fd, _BUFFER_BYTES - len(upstream))
+                            input_eof = not block
+                            upstream.extend(block)
                     elif fd == out_fd:
                         del downstream[:os.write(out_fd, downstream)]
                     else:
-                        if status & select.POLLHUP:
+                        terminal = status & (select.POLLHUP | select.POLLERR)
+                        if terminal:
                             input_eof = write_closed = True
                             upstream.clear()
+                            peer_failed |= bool(status & select.POLLERR)
                         if (not peer_eof and len(downstream) < _BUFFER_BYTES
-                                and status & (select.POLLIN | select.POLLHUP)):
-                            block = connection.recv(_BUFFER_BYTES - len(downstream))
+                                and (status & select.POLLIN or terminal)):
+                            try:
+                                block = connection.recv(_BUFFER_BYTES - len(downstream))
+                            except ConnectionResetError:
+                                block = b""
+                                peer_failed = input_eof = write_closed = True
+                                upstream.clear()
                             peer_eof = not block
                             downstream.extend(block)
                         if upstream and status & select.POLLOUT:
-                            del upstream[:connection.send(upstream)]
+                            try:
+                                del upstream[:connection.send(upstream)]
+                            except (BrokenPipeError, ConnectionResetError):
+                                peer_failed = input_eof = write_closed = True
+                                upstream.clear()
                 except BlockingIOError:
                     continue
+        if peer_failed:
+            raise NativeBindingError("native_mcp_relay_io")
     finally:
         connection.settimeout(timeout)
         os.set_blocking(in_fd, blocking[0])
