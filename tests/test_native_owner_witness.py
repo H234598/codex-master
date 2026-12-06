@@ -246,3 +246,82 @@ def test_public_registration_refuses_a_callback_in_place_of_held_kernel_scope():
             register_witnessed_launch(
                 server, registry=registry, owner=owner, held_scope=lambda _candidate: True)
         assert client.recv(1) == b""
+
+
+@pytest.mark.parametrize("operation", ["two_channels", "extra_descriptor", "wrong_requester"])
+def test_supervisor_control_issues_fresh_one_shot_registration_channels(operation):
+    from the_hive.native_owner_witness import (
+        _request_registration_channel, open_registration_control_pair,
+        offer_registration_channel,
+    )
+
+    with ExitStack() as cleanup:
+        supervisor = _pin(cleanup, os.getpid())
+        child_side, root_side = open_registration_control_pair()
+        cleanup.enter_context(child_side)
+        cleanup.enter_context(root_side)
+        if operation != "two_channels":
+            expected = supervisor
+            if operation == "wrong_requester":
+                worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(10)"])
+                cleanup.callback(worker.wait)
+                cleanup.callback(worker.terminate)
+                expected = _pin(cleanup, worker.pid)
+            rights = ([(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [supervisor.pidfd]))]
+                      if operation == "extra_descriptor" else [])
+            child_side.sendmsg([b"reg2" + b"x" * 16], rights)
+            with pytest.raises(NativeBindingError, match="native_witness_control_binding"):
+                offer_registration_channel(root_side, owner=expected)
+            assert root_side.fileno() == -1
+            return
+        roots = []
+        failures = []
+        def offer():
+            try:
+                for _ in range(2):
+                    roots.append(offer_registration_channel(root_side, owner=supervisor))
+            except BaseException as exc:
+                failures.append(exc)
+        responder = threading.Thread(target=offer)
+        responder.start()
+        first = cleanup.enter_context(_request_registration_channel(child_side, supervisor))
+        second = cleanup.enter_context(_request_registration_channel(child_side, supervisor))
+        responder.join(4)
+        assert not responder.is_alive() and not failures and len(roots) == 2
+        for upstream, downstream, marker in zip(roots, (first, second), (b"one", b"two"), strict=True):
+            cleanup.enter_context(upstream)
+            assert not os.get_inheritable(downstream.fileno())
+            assert upstream.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 1
+            upstream.settimeout(4)
+            downstream.sendall(marker)
+            assert upstream.recv(len(marker)) == marker
+
+
+def test_supervised_owner_rejects_a_stale_control_reply():
+    from the_hive.native_owner_witness import (
+        _request_registration_channel, open_registration_control_pair,
+    )
+
+    with ExitStack() as cleanup:
+        supervisor = _pin(cleanup, os.getpid())
+        child_side, root_side = open_registration_control_pair()
+        cleanup.enter_context(child_side)
+        cleanup.enter_context(root_side)
+        left, right = socket.socketpair()
+        cleanup.enter_context(left)
+        cleanup.enter_context(right)
+        root_side.settimeout(4)
+        def replay():
+            current = root_side.recv(20)
+            assert current[:4] == b"reg2" and len(current) == 20
+            stale_token = bytes([current[4] ^ 1]) + current[5:]
+            root_side.sendmsg(
+                [b"ack2" + stale_token],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [right.fileno()]))],
+            )
+        sender = threading.Thread(target=replay)
+        sender.start()
+        with pytest.raises(NativeBindingError, match="native_witness_control_binding"):
+            _request_registration_channel(child_side, supervisor)
+        sender.join(4)
+        assert not sender.is_alive() and child_side.fileno() == -1

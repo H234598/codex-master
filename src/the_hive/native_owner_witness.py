@@ -345,3 +345,168 @@ class NativeLaunchRegistrar:
         finally:
             for fd in received:
                 os.close(fd)
+
+
+_CONTROL_FRAME = struct.Struct("!4s16s")
+
+
+def open_registration_control_pair() -> tuple[socket.socket, socket.socket]:
+    """The root supervisor creates this pair before handing one end to its child."""
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        for connection in (left, right):
+            connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    except BaseException:
+        left.close()
+        right.close()
+        raise
+    return left, right
+
+
+def _control_socket(connection: socket.socket) -> None:
+    if (connection.family != socket.AF_UNIX
+            or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
+            or not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)):
+        raise NativeBindingError("native_witness_control_binding")
+
+
+def _control_remaining(deadline: float) -> float:
+    seconds = deadline - time.monotonic()
+    if seconds <= 0:
+        raise TimeoutError
+    return seconds
+
+
+def _read_control(connection: socket.socket, sender: NativeWitnessProcess, *, deadline: float,
+                  fd_count: int, received: list[int]) -> tuple[bytes, bytes]:
+    connection.settimeout(_control_remaining(deadline))
+    packet, ancillary, flags, _ = connection.recvmsg(
+        _CONTROL_FRAME.size + 1, _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
+    observed = []
+    rights_messages = 0
+    unexpected = False
+    for level, kind, value in ancillary:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            rights = array.array("i")
+            rights.frombytes(value[:len(value) - len(value) % _FD_BYTES])
+            received.extend(rights)
+            rights_messages += 1
+            unexpected |= len(value) != _FD_BYTES
+        elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
+            observed.append(value)
+        else:
+            unexpected = True
+    if (len(packet) != _CONTROL_FRAME.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+            or observed != [sender.record] or unexpected or len(received) != fd_count
+            or rights_messages != fd_count):
+        raise NativeBindingError("native_witness_control_binding")
+    _live_identity(sender.pidfd, sender.pid)
+    return _CONTROL_FRAME.unpack(packet)
+
+
+def _write_control(connection: socket.socket, phase: bytes, nonce: bytes, *, deadline: float,
+                   descriptor: int | None = None) -> None:
+    connection.settimeout(_control_remaining(deadline))
+    control = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+                _RECORD.pack(os.getpid(), os.getuid(), os.getgid()))]
+    if descriptor is not None:
+        control.append((socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [descriptor])))
+    if connection.sendmsg([_CONTROL_FRAME.pack(phase, nonce)], control,
+                          socket.MSG_NOSIGNAL) != _CONTROL_FRAME.size:
+        raise NativeBindingError("native_witness_control_binding")
+
+
+def offer_registration_channel(control: socket.socket, *, owner: NativeWitnessProcess,
+                               ) -> socket.socket:
+    """Issue a fresh one-shot registration channel to the supervised owner.
+
+    Issuance itself grants no registration. The returned supervisor endpoint
+    still requires a HeldNativeG5Scope and the existing owner checks.
+    """
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    received: list[int] = []
+    try:
+        _control_socket(control)
+        phase, nonce = _read_control(control, owner, deadline=deadline, fd_count=0,
+                                     received=received)
+        if phase != b"reg2":
+            raise NativeBindingError("native_witness_control_binding")
+        parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            with child:
+                parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                _write_control(control, b"ack2", nonce, deadline=deadline, descriptor=child.fileno())
+        except BaseException:
+            parent.close()
+            raise
+        return parent
+    except (OSError, ValueError, struct.error) as exc:
+        control.close()
+        raise NativeBindingError("native_witness_control_io") from exc
+    except BaseException:
+        control.close()
+        raise
+    finally:
+        for descriptor in received:
+            os.close(descriptor)
+
+
+def _request_registration_channel(control: socket.socket, supervisor: NativeWitnessProcess,
+                                  ) -> socket.socket:
+    received: list[int] = []
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    try:
+        _control_socket(control)
+        _live_identity(supervisor.pidfd, supervisor.pid)
+        if control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                               _RECORD.size) != supervisor.record:
+            raise NativeBindingError("native_witness_control_supervisor")
+        nonce = os.urandom(16)
+        _write_control(control, b"reg2", nonce, deadline=deadline)
+        if _read_control(control, supervisor, deadline=deadline, fd_count=1,
+                         received=received) != (b"ack2", nonce):
+            raise NativeBindingError("native_witness_control_binding")
+        stream = socket.socket(fileno=received[0])
+        received.clear()  # The socket now owns this descriptor.
+        try:
+            if (stream.family != socket.AF_UNIX
+                    or stream.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_STREAM
+                    or stream.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                         _RECORD.size) != supervisor.record):
+                raise NativeBindingError("native_witness_control_supervisor")
+        except BaseException:
+            stream.close()
+            raise
+        return stream
+    except (OSError, ValueError, struct.error) as exc:
+        control.close()
+        raise NativeBindingError("native_witness_control_io") from exc
+    except BaseException:
+        control.close()
+        raise
+    finally:
+        for descriptor in received:
+            os.close(descriptor)
+
+
+class NativeRegistrationChannelFactory:
+    """Use only the control endpoint inherited from the real root supervisor."""
+
+    def __init__(self, control: socket.socket, *, supervisor: NativeWitnessProcess) -> None:
+        try:
+            _control_socket(control)
+            _live_identity(supervisor.pidfd, supervisor.pid)
+            if (supervisor.uid != 0
+                    or control.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                           _RECORD.size) != supervisor.record):
+                raise NativeBindingError("native_witness_control_supervisor")
+        except BaseException:
+            control.close()
+            raise
+        self._control = control
+        self._supervisor = supervisor
+        self._lock = Lock()
+
+    def __call__(self) -> socket.socket:
+        with self._lock:
+            return _request_registration_channel(self._control, self._supervisor)

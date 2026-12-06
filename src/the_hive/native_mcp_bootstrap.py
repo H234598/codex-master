@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
 import ctypes
 import errno
 from hashlib import sha256
@@ -235,7 +234,7 @@ def serve_protected_mcp_child(
     *, image: Path, private_origin: Path, manifest_digest: str,
     uid: int, gid: int, groups: tuple[int, ...],
     supervisor_credentials: tuple[int, int, int], supervisor_pidfd: int,
-    registration_channel_factory: Callable[[], socket.socket], registration_fds: tuple[int, ...],
+    registration_control_fd: int,
 ) -> int:
     """Enter the regular MCP server in the already forked root-supervised child.
 
@@ -243,20 +242,25 @@ def serve_protected_mcp_child(
     factory. There is deliberately no command-line or tool-input entry here.
     """
     if (os.geteuid() != 0 or not sys.flags.isolated or supervisor_credentials[1] != 0
-            or supervisor_pidfd < 3 or any(fd < 3 for fd in registration_fds)
+            or supervisor_pidfd < 3 or registration_control_fd < 3
+            or supervisor_pidfd == registration_control_fd
             or any(name == "the_hive" or name.startswith("the_hive.") for name in sys.modules)):
         raise NativeMcpBootstrapError("native_mcp_supervised_entry")
     verify_protected_mcp_view(image, private_origin, uid, manifest_digest)
-    _close_unrelated_fds({0, 1, 2, supervisor_pidfd, *registration_fds})
+    _close_unrelated_fds({0, 1, 2, supervisor_pidfd, registration_control_fd})
     drop_supervised_owner(uid, gid, groups)
     sys.dont_write_bytecode = True
     sys.path.insert(0, str(image / "src"))
     from the_hive.runtime_layout import RuntimeLayout
-    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
+    from the_hive.native_owner_witness import (
+        NativeLaunchRegistrar, NativeRegistrationChannelFactory, NativeWitnessProcess,
+    )
 
     if RuntimeLayout.from_runtime_root(image).manifest_digest != manifest_digest:
         raise NativeMcpBootstrapError("native_mcp_runtime_pin")
     from the_hive.server import serve_mcp
 
     supervisor = NativeWitnessProcess(*supervisor_credentials, supervisor_pidfd)
-    return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, registration_channel_factory))
+    with socket.socket(fileno=registration_control_fd) as control:
+        factory = NativeRegistrationChannelFactory(control, supervisor=supervisor)
+        return serve_mcp(native_registrar=NativeLaunchRegistrar(supervisor, factory))
