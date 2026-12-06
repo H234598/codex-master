@@ -1161,6 +1161,42 @@ class NativeBeeHookTest(unittest.TestCase):
                     )
                     self.assertNotIn("SECRET", state_text)
 
+    def test_managed_v1_recipient_hook_is_only_a_precise_denial(self) -> None:
+        caller = "00000000-0000-4000-8000-000000000001"
+        recipient = "00000000-0000-4000-8000-000000000002"
+        payload = {
+            "hook_event_name": "PreToolUse",
+            "session_id": caller,
+            "tool_name": "multi_agent_v1__send_input",
+            "hive_managed_recipient_review": "v1",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            state = Path(tmpdir) / "state"
+            registry = self.seed_completed_native_agent(state, "existing")
+            before = registry.read_bytes()
+            for args, reason in (
+                ({"target": recipient, "message": "SECRET", "interrupt": True},
+                 "native_delivery_target_unbound"),
+                ({"target": recipient, "items": [{"type": "text", "text": "SECRET"}]},
+                 "native_delivery_target_unbound"),
+                ({"target": recipient, "message": "SECRET", "interrupt": "true"},
+                 "invalid_pretooluse_input"),
+                ({"target": caller, "message": "SECRET"}, "invalid_pretooluse_input"),
+                ({"target": "invalid", "message": "SECRET"}, "invalid_pretooluse_input"),
+                ({"target": recipient, "message": ""}, "invalid_pretooluse_input"),
+                ({"target": recipient, "message": "SECRET", "items": [{}]}, "invalid_pretooluse_input"),
+            ):
+                with self.subTest(reason=reason, args=args):
+                    result = self.run_hook(json.dumps(payload | {"tool_input": args}), state_root=state)
+                    self.assertEqual(result.returncode, 0)
+                    self.assertEqual(result.stderr, "")
+                    decision = json.loads(result.stdout)["hookSpecificOutput"]
+                    self.assertEqual(decision["permissionDecision"], "deny")
+                    self.assertEqual(decision["permissionDecisionReason"].split()[0],
+                                     f"error_code={reason}")
+                    self.assertNotIn("SECRET", result.stdout)
+                    self.assertEqual(registry.read_bytes(), before)
+
     def test_legacy_agent_loads_reject_unbound_effective_targets(self) -> None:
         cases = (
             ("resume_agent", {"id": "agent_1"}),

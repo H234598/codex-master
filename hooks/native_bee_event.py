@@ -7,6 +7,7 @@ import os
 import re
 import sys
 from pathlib import Path
+from uuid import UUID
 
 
 MAX_STDIN_BYTES = 65537
@@ -139,6 +140,33 @@ def _deny_pretool(result: dict[str, object]) -> None:
     )
 
 
+def _managed_v1_recipient_denial(payload: dict[str, object]) -> dict[str, object]:
+    # The marker selects a refusal to hand back to the original runtime. It
+    # never confers admission, even if a caller fabricates it.
+    invalid = {"error_code": "invalid_pretooluse_input", "reason_codes": ["invalid_input"]}
+    args = payload.get("tool_input")
+    session = payload.get("session_id")
+    if type(args) is not dict or type(session) is not str:
+        return invalid
+    target = args.get("target")
+    try:
+        if type(target) is not str or UUID(session) == UUID(target):
+            return invalid
+    except ValueError:
+        return invalid
+    if "interrupt" in args and type(args["interrupt"]) is not bool:
+        return invalid
+    message, items = args.get("message"), args.get("items")
+    if not ((type(message) is str and message.strip() and items is None)
+            or (message is None and type(items) is list and items
+                and all(type(item) is dict for item in items))):
+        return invalid
+    return {
+        "error_code": "native_delivery_target_unbound",
+        "reason_codes": ["native_delivery_target_unbound"],
+    }
+
+
 def main() -> int:
     payload = _read_payload()
     if payload is None:
@@ -149,6 +177,10 @@ def main() -> int:
         tool = payload.get("tool_name")
         if isinstance(tool, str) and tool in NATIVE_AGENT_LOAD_TARGET_FIELDS:
             _deny_pretool(native_agent_load_hook_denial(payload))
+            return 0
+        if (tool in ("send_input", "multi_agent_v1__send_input")
+                and payload.get("hive_managed_recipient_review") == "v1"):
+            _deny_pretool(_managed_v1_recipient_denial(payload))
             return 0
         if not _resume_association_is_known(payload):
             _deny_pretool(
