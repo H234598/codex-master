@@ -15231,9 +15231,15 @@ def _start_agent_unlocked(
                 "inode": runner_target.inode,
                 "scope_unit": g5_scope.unit_name,
             }
+        if native_target is not None:
+            data["native_assignment_id"] = native_admission.dispatch_id
         try:
             write_meta(agent, data)
             _start_g5_warmup(g5_runtime)
+            if native_target is not None:
+                _record_started_native_assignment(
+                    agent, data, effective_model, reasoning_effort, agent_class,
+                )
         except Exception:
             _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
             close_runner_execution_fd(agent)
@@ -20065,6 +20071,21 @@ def wait_agent(
     }
 
 
+def _assignment_for_native_session(
+    meta: Mapping[str, object], latest: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    native_id = meta.get("native_assignment_id")
+    if not isinstance(native_id, str) or not native_id or latest is None:
+        return latest
+    if latest.get("assignment_id") == native_id:
+        return latest
+    started_at = parse_utc_timestamp(meta.get("started_at_utc"))
+    created_at = parse_utc_timestamp(latest.get("created_at_utc"))
+    if started_at is not None and created_at is not None and created_at > started_at:
+        return latest
+    return None
+
+
 def status_agent(
     agent: str,
     *,
@@ -20261,8 +20282,8 @@ def status_agent(
         raw_log_identity[1] if raw_log_identity is not None else None
     )
     raw_log_info = raw_log_metadata(raw_log_path, expected_stat=raw_log_expected_stat)
-    latest_assignment = latest_assignment_summary(
-        agent, initialize_state=initialize_state
+    latest_assignment = _assignment_for_native_session(
+        meta, latest_assignment_summary(agent, initialize_state=initialize_state),
     )
     auth = agent_auth_status(agent)
     pane_is_managed = running and identity_guard["ok"]
@@ -23200,6 +23221,24 @@ def sanitize_assignment_record(record: dict[str, Any]) -> dict[str, Any]:
     sanitized["prompt_output"] = "not_returned"
     sanitized["response_output"] = "not_returned"
     return sanitized
+
+
+def _record_started_native_assignment(
+    agent: str, meta: Mapping[str, object], model: str, reasoning: str | None,
+    agent_class: str | None,
+) -> None:
+    record_assignment({
+        "assignment_id": meta["native_assignment_id"],
+        "created_at_utc": meta["started_at_utc"],
+        "agent": agent,
+        "role": agent_class,
+        "model": model,
+        "model_reasoning_effort": reasoning,
+        "write_policy": "explicit_paths_only",
+        "submitted": True,
+        "prompt_output": "not_returned",
+        "response_output": "not_returned",
+    })
 
 
 def record_assignment(record: dict[str, Any]) -> None:

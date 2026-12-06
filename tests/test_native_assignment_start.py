@@ -507,3 +507,32 @@ def test_native_start_preparation_reads_only_the_bound_queens_home(
     finally:
         server._RESOURCE_GATE_RUNTIME.reset(owner)
         server._SUPERVISED_MCP_REQUESTER.reset(requester)
+
+
+def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(monkeypatch):
+    start_time = "2026-12-06T18:55:00+00:00"
+    previous = {"assignment_id": "older", "created_at_utc": "2026-12-06T18:53:00+00:00"}
+    current = {"native_assignment_id": "dispatch-new", "started_at_utc": start_time}
+    seen = Mock()
+    monkeypatch.setattr(server, "record_assignment", seen)
+    server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
+    row = seen.call_args.args[0]
+    assert row["assignment_id"] == "dispatch-new"
+    assert row["created_at_utc"] == current["started_at_utc"]
+    assert row["model_reasoning_effort"] == "low"
+    assert server._assignment_for_native_session(current, previous) is None
+    assert server._assignment_for_native_session(current, row) == row
+    assert server._assignment_for_native_session({}, previous) == previous
+    later = previous | {"created_at_utc": "2026-12-06T18:56:00+00:00"}
+    assert server._assignment_for_native_session(current, later) == later
+
+    monkeypatch.setattr(server, "canonical_agent_id", lambda agent: agent)
+    monkeypatch.setattr(server, "_headless_descriptor", lambda _agent: None)
+    monkeypatch.setattr(server, "wait_terminal_status", lambda *_args: "activity_observed")
+    status = Mock(return_value={"last_assignment": server._assignment_for_native_session(current, previous)})
+    monkeypatch.setattr(server, "status_agent", status)
+    assert server.wait_agent("a1", timeout_seconds=0)["assignment_id"] is None
+    status.return_value = {"last_assignment": server._assignment_for_native_session(current, row)}
+    result = server.wait_agent("a1", timeout_seconds=0)
+    assert result["assignment_id"] == "dispatch-new"
+    assert result["result_tool"] == "agent_assignment_report"
