@@ -72,6 +72,9 @@ def prepare_protected_mcp_launcher(
             or not environment.keys() <= _ENVIRONMENT_KEYS
             or any(not isinstance(value, str) or "\0" in value for value in environment.values())):
         raise NativeBindingError("native_mcp_worker_target")
+    if native_codex is not None:
+        # The worker must be able to reopen the same pinned path after UID/GID drop.
+        native_codex.checked_stat(search_gids=frozenset((gid, *groups)))
     child_environment = {**environment, "PATH": "/usr/bin:/bin", "LC_ALL": "C"}
     verify_protected_mcp_view(image, private_origin, uid, manifest_digest)
     manifest_bytes = (image / ".the-hive-runtime-manifest.json").read_bytes()

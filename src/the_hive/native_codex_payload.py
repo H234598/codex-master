@@ -22,7 +22,7 @@ def _payload_identity(status: os.stat_result) -> tuple[int, ...]:
             status.st_nlink, status.st_size, status.st_mtime_ns, status.st_ctime_ns)
 
 
-def _protected_path(path: Path, sha256: str) -> os.stat_result:
+def _protected_path(path: Path, sha256: str, *, search_gids: frozenset[int] | None = None) -> os.stat_result:
     if not path.is_absolute() or ".." in path.parts or not re.fullmatch(r"[a-f0-9]{64}", sha256):
         raise NativeBindingError("native_codex_payload_binding")
     try:
@@ -31,6 +31,10 @@ def _protected_path(path: Path, sha256: str) -> os.stat_result:
             if (not stat.S_ISDIR(status.st_mode) or status.st_uid != 0
                     or status.st_mode & 0o022):
                 raise NativeBindingError("native_codex_payload_directory")
+            if search_gids is not None:
+                search_bit = stat.S_IXGRP if status.st_gid in search_gids else stat.S_IXOTH
+                if not status.st_mode & search_bit:
+                    raise NativeBindingError("native_codex_payload_directory")
         observed = path.lstat()
         if (not stat.S_ISREG(observed.st_mode) or observed.st_uid != 0
                 or observed.st_nlink != 1 or stat.S_IMODE(observed.st_mode) != 0o111):
@@ -48,9 +52,9 @@ class NativeCodexPayload:
     identity: tuple[int, ...]
     cache_proof: CodexSystemCacheProof | None = None
 
-    def checked_stat(self) -> os.stat_result:
+    def checked_stat(self, *, search_gids: frozenset[int] | None = None) -> os.stat_result:
         try:
-            observed = _protected_path(self.path, self.sha256)
+            observed = _protected_path(self.path, self.sha256, search_gids=search_gids)
             held = os.fstat(self.reader)
             if (_payload_identity(observed) != self.identity
                     or _payload_identity(held) != self.identity):
