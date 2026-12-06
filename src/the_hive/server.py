@@ -1456,13 +1456,14 @@ class ResourceEvidenceOperatorViewV2:
 
 
 def _adopt_original_native_source(original, native_owner, admission, *, lease, resources,
-                                 lifecycle, reference_id, producer=None, auth_sha256=None):
+                                 lifecycle, reference_id, producer=None, auth_sha256=None, write_roots=None):
     """Return a rejected handoff on its caller; adopted inputs use the dispatcher."""
     try:
         native_owner.adopt_native_original(
             original, admission, lease=lease, resources=resources,
             lifecycle=lifecycle, reference_id=reference_id, producer=producer,
             **({"auth_sha256": auth_sha256} if auth_sha256 is not None else {}),
+            **({"write_roots": write_roots} if write_roots is not None else {}),
         )
     except BaseException:
         with native_owner._lock:
@@ -15191,8 +15192,10 @@ def _start_agent_unlocked(
                             lifecycle=tracked_worktree_use[0],
                             producer=(run_id, producer_tmpdir),
                             reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}",
-                            **({"auth_sha256": native_target.auth_sha256}
-                               if native_target is not None else {}),
+                            **({
+                                "auth_sha256": native_target.auth_sha256,
+                                "write_roots": native_target.write_roots,
+                            } if native_target is not None else {}),
                         )
                     finally:
                         os.close(project_fd)
@@ -46666,6 +46669,7 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
     from the_hive.hive.control_plane_store import HiveControlPlaneStore
     from the_hive.hive.state import HiveStateError
     from the_hive.hive.types import DispatchPriority
+    from the_hive.native_original import NativeBindingError, native_write_roots_payload
     from the_hive.selection import SelectionBand, SelectionResult
 
     details = args.get("native_assignment")
@@ -46702,6 +46706,10 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
             roots = _native_assignment_write_roots(
                 cwd, paths, project_identity=(target.worktree.device, target.worktree.inode),
             )
+            try:
+                native_write_roots_payload(roots)
+            except NativeBindingError as exc:
+                raise AgentError("native_assignment_write_roots_unrepresentable") from exc
             target = dataclass_replace(target, write_roots=roots)
             start = dataclass_replace(start, target=target)
             _native_assignment_scope_args(

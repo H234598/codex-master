@@ -439,7 +439,8 @@ class ServerAdmissionRuntime:
                               *, lease: object, resources: object,
                               lifecycle: object, reference_id: str,
                               producer: tuple[str, Path] | None = None,
-                              auth_sha256: str | None = None) -> None:
+                              auth_sha256: str | None = None,
+                              write_roots: tuple[tuple[str, int, int], ...] | None = None) -> None:
         """Retain originals acquired by the actual G5 launch inside execute().
 
         The source does not issue a context. This runtime revalidates its own
@@ -639,7 +640,7 @@ class ServerAdmissionRuntime:
             registrar = getattr(dispatcher, "registrar", None)
             hello_reply = native_original_hello_reply(
                 instance, hook_manifest=registrar.hook_manifest if registrar is not None else None,
-                auth_sha256=auth_sha256,
+                auth_sha256=auth_sha256, write_roots=write_roots,
             )
             worker = Thread(target=run, name="hive-native-original", daemon=True)
             loan.bind_worker(worker)

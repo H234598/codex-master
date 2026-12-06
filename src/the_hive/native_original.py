@@ -54,8 +54,38 @@ def encode_native_frame(message: dict[str, Any]) -> bytes:
     return raw
 
 
+def native_write_roots_payload(
+    roots: tuple[tuple[str, int, int], ...],
+) -> list[dict[str, str | int]]:
+    from pathlib import PurePosixPath
+
+    if type(roots) is not tuple or not 1 <= len(roots) <= 256:
+        raise NativeBindingError("native_write_root_binding")
+    seen: set[str] = set()
+    result: list[dict[str, str | int]] = []
+    for entry in roots:
+        if type(entry) is not tuple or len(entry) != 3:
+            raise NativeBindingError("native_write_root_binding")
+        path, device, inode = entry
+        if (
+            type(path) is not str or not 1 < len(path) <= 4096 or not path.isprintable()
+            or not path.startswith("/") or path.startswith("//") or path in seen
+            or ".." in PurePosixPath(path).parts or PurePosixPath(path).as_posix() != path
+            or type(device) is not int or not 0 <= device < 2**64
+            or type(inode) is not int or not 0 < inode < 2**64
+        ):
+            raise NativeBindingError("native_write_root_binding")
+        seen.add(path)
+        result.append({"path": path, "device": device, "inode": inode, "kind": "directory"})
+    # Preserve headroom for the bounded authenticated hello fields.
+    if len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode()) > 60_000:
+        raise NativeBindingError("native_write_root_binding")
+    return result
+
+
 def native_original_hello_reply(
     instance: str, *, hook_manifest: str | None, auth_sha256: str | None = None,
+    write_roots: tuple[tuple[str, int, int], ...] | None = None,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "version": 2, "sequence": 0, "instance": instance, "allowed": True, "phase": "hello",
@@ -69,6 +99,10 @@ def native_original_hello_reply(
                 or not re.fullmatch(r"[a-f0-9]{64}", auth_sha256)):
             raise NativeBindingError("native_auth_binding")
         result["auth_sha256"] = auth_sha256
+    if write_roots is not None:
+        if auth_sha256 is None:
+            raise NativeBindingError("native_write_root_binding")
+        result["write_roots"] = native_write_roots_payload(write_roots)
     return result
 
 
