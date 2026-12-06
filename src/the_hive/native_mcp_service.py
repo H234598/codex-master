@@ -20,6 +20,7 @@ from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, _G5_CONTROLLERS, _open_witness_cgroup, _read_kernel_membership,
+    require_native_mcp_peer_pidfd,
 )
 from the_hive.native_witness_supervisor import NativeWitnessSupervisor
 
@@ -67,6 +68,7 @@ def serve_native_mcp_supervisor(
     if os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
     scope = _managed_g5_slice(uid)
+    require_native_mcp_peer_pidfd()
     account = pwd.getpwuid(uid)
     if account.pw_uid != uid or account.pw_gid <= 0 or not Path(account.pw_dir).is_absolute():
         raise NativeBindingError("native_mcp_service_account")

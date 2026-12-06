@@ -15,6 +15,36 @@ class NativeMcpServiceTests(unittest.TestCase):
                 manifest_digest="sha256:" + "0" * 64, uid=os.geteuid(),
             )
 
+    def test_missing_peer_pidfd_stops_service_before_opening_endpoints(self):
+        import errno
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        left, right = MagicMock(), MagicMock()
+        left.__enter__.return_value = left
+        right.__enter__.return_value = right
+        left.getsockopt.side_effect = OSError(errno.ENOPROTOOPT, "missing socket option")
+        with (
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
+            patch.object(native_mcp_service.socket, "socketpair", return_value=(left, right)),
+            patch.object(native_mcp_service.pwd, "getpwuid",
+                         return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator")),
+            patch.object(native_mcp_service, "_open_witness_cgroup",
+                         side_effect=AssertionError("service reached cgroup setup")) as cgroup,
+            patch.object(native_mcp_service, "_root_service_listener") as listener,
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_peer_pidfd_unavailable"):
+                native_mcp_service.serve_native_mcp_supervisor(
+                    image=Path("/not-used"), private_origin=Path("/not-used"),
+                    manifest_digest="sha256:" + "0" * 64, uid=1000,
+                )
+            cgroup.assert_not_called()
+            listener.assert_not_called()
+
     def test_g5_slice_is_derived_from_the_managed_systemd_identity(self):
         from the_hive.native_mcp_service import _managed_g5_slice
         from the_hive.native_original import NativeBindingError

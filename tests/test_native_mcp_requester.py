@@ -86,3 +86,21 @@ class NativeMcpRequesterTests(unittest.TestCase):
             with self.assertRaises(NativeBindingError):
                 with witness.pin_native_mcp_requester(first, uid=os.geteuid()):
                     self.fail("datagram socket was accepted")
+
+
+    def test_linux_6_9_pidfs_name_is_bound_to_the_actual_inode_and_pid(self):
+        from unittest.mock import patch
+
+        pid = os.getpid()
+        descriptor = os.pidfd_open(pid)
+        try:
+            fs = os.fstat(descriptor)
+            with patch.object(witness.os, "readlink", return_value=f"pidfd:[{fs.st_ino}]"):
+                self.assertEqual(witness._live_identity(descriptor, pid), (fs.st_dev, fs.st_ino))
+                with self.assertRaisesRegex(NativeBindingError, "native_witness_pidfd"):
+                    witness._live_identity(descriptor, pid + 1)
+            with patch.object(witness.os, "readlink", return_value=f"pidfd:[{fs.st_ino + 1}]"):
+                with self.assertRaisesRegex(NativeBindingError, "native_witness_pidfd"):
+                    witness._live_identity(descriptor, pid)
+        finally:
+            os.close(descriptor)

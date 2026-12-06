@@ -269,7 +269,10 @@ def test_private_witness_verifies_repeated_fresh_challenges_and_denies_an_altern
     group = raw[3:-1].decode("ascii")
     with ExitStack() as cleanup:
         owner = _pin(cleanup, os.getpid())
-        scope_fd = os.open("/sys/fs/cgroup" + group, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            scope_fd = os.open("/sys/fs/cgroup" + group, os.O_RDONLY | os.O_DIRECTORY)
+        except FileNotFoundError:
+            pytest.skip("process scope does not resolve in this mount namespace")
         actual = os.open("/proc/self/exe", os.O_RDONLY)
         different = os.open("/bin/sh", os.O_RDONLY)
         for descriptor in (scope_fd, actual, different):

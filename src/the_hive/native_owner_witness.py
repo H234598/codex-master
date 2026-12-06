@@ -42,14 +42,19 @@ class NativeWitnessProcess:
 
 
 def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
-    if expected_pid <= 0 or os.readlink(f"/proc/self/fd/{pidfd}") != "anon_inode:[pidfd]":
+    if expected_pid <= 0:
+        raise NativeBindingError("native_witness_pidfd")
+    descriptor_name = os.readlink(f"/proc/self/fd/{pidfd}")
+    status = os.fstat(pidfd)
+    # Linux 6.9 used the pidfs inode in the link name before restoring the
+    # historical anon_inode spelling. Both still need matching pidfd metadata.
+    if descriptor_name not in ("anon_inode:[pidfd]", f"pidfd:[{status.st_ino}]"):
         raise NativeBindingError("native_witness_pidfd")
     # Read pidfd metadata only, never inspect a caller-selected process path.
     with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii") as info:
         pid = next((line[4:].strip() for line in info if line.startswith("Pid:")), None)
     if pid != str(expected_pid):
         raise NativeBindingError("native_witness_pidfd")
-    status = os.fstat(pidfd)
     poller = select.poll()
     poller.register(pidfd, select.POLLIN)
     if poller.poll(0):
@@ -61,6 +66,26 @@ def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
 # SO_PEERPIDFD refers to the original peer even if its numeric PID is reused.
 _SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77)
 _PEER_FD = struct.Struct("=i")
+
+
+@contextmanager
+def _hold_socket_peer_pidfd(connection: socket.socket) -> Iterator[int]:
+    (pidfd,) = _PEER_FD.unpack(connection.getsockopt(socket.SOL_SOCKET, _SO_PEERPIDFD, _PEER_FD.size))
+    try:
+        os.set_inheritable(pidfd, False)
+        yield pidfd
+    finally:
+        os.close(pidfd)
+
+
+def require_native_mcp_peer_pidfd() -> None:
+    """Check the real kernel option before advertising the protected service."""
+    try:
+        first, second = socket.socketpair()
+        with first, second, _hold_socket_peer_pidfd(first) as pidfd:
+            _live_identity(pidfd, os.getpid())
+    except (OSError, struct.error, NativeBindingError) as exc:
+        raise NativeBindingError("native_mcp_peer_pidfd_unavailable") from exc
 
 
 def _mcp_connection_identity(connection: socket.socket) -> tuple[int, int]:
@@ -100,10 +125,7 @@ def pin_native_mcp_requester(connection: socket.socket, *, uid: int) -> Iterator
                 socket.SOL_SOCKET, socket.SO_PEERCRED, _RECORD.size))
             if pid <= 0 or caller_uid != uid:
                 raise NativeBindingError("native_mcp_requester_credentials")
-            (pidfd,) = _PEER_FD.unpack(connection.getsockopt(
-                socket.SOL_SOCKET, _SO_PEERPIDFD, _PEER_FD.size))
-            held.callback(os.close, pidfd)
-            os.set_inheritable(pidfd, False)
+            pidfd = held.enter_context(_hold_socket_peer_pidfd(connection))
             peer = NativeMcpRequester(NativeWitnessProcess(pid, caller_uid, gid, pidfd),
                                       _mcp_connection_identity(connection))
             peer.revalidate(connection)
