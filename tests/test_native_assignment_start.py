@@ -63,7 +63,7 @@ def test_native_assignment_runs_only_under_the_exact_claimed_lease(
     )
     try:
         start = server._start_admitted_native_codex_assignment
-        args = dict(cwd=tmp_path, prompt="Bound canary", reasoning_effort="low",
+        args = dict(cwd=tmp_path, prompt="Bound canary", reasoning_effort="high",
                     agent_class="spezialistin")
         if case != "match":
             with pytest.raises(server.AgentError):
@@ -73,7 +73,7 @@ def test_native_assignment_runs_only_under_the_exact_claimed_lease(
             assert start(pending, fresh_lease, **args)["status"] == "started"
             launcher.assert_called_once_with(
                 "a1", str(tmp_path), "Bound canary", lease=fresh_lease,
-                model="gpt-6-sol", model_reasoning_effort="low",
+                model="gpt-6-sol", model_reasoning_effort="high",
                 agent_class="spezialistin",
             )
     finally:

@@ -333,7 +333,7 @@ from the_hive.agent_resolver import (
     validate_canonical_agent_tuple,
 )
 from the_hive.hive.admission import create_assignment_admission
-from the_hive.hive.authority import AuthorityEngine, DelegationGrant
+from the_hive.hive.authority import SPECIALIST_EXECUTION_CAPABILITY, AuthorityEngine, DelegationGrant
 from the_hive.hive.cli import add_hive_cli_parsers, run_hive_cli
 from the_hive.hive.dispatch import (
     AssignmentIntent,
@@ -46338,6 +46338,8 @@ def dispatch_server_hive_assignment(
         raise AgentError("invalid_hive_work_control_plane")
     if not callable(pool_authority_reader):
         raise AgentError("invalid_pool_authority_reader")
+    if native_start is not None:
+        authority_capability = SPECIALIST_EXECUTION_CAPABILITY
     bridge = _build_server_hive_assignment_execution_bridge(
         workpackage=workpackage,
         intent=intent,

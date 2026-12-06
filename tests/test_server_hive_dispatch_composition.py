@@ -217,10 +217,11 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
     )
     control = HiveControlPlaneStore(HiveStateStore(tmp_path / "hive-state"))
     control.initialize_task9(now=NOW)
-    monkeypatch.setattr(
-        server, "_build_server_hive_assignment_execution_bridge",
-        lambda **_kwargs: _AdmissionBridgeSimulation(admission),
-    )
+    def bridge(**kwargs):
+        assert kwargs["authority_capability"] == "hive.task.execute"
+        return _AdmissionBridgeSimulation(admission)
+
+    monkeypatch.setattr(server, "_build_server_hive_assignment_execution_bridge", bridge)
     starts = []
 
     def effect(admission, lease, **options):
@@ -229,7 +230,7 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
 
     monkeypatch.setattr(server, "_start_admitted_native_codex_assignment", effect)
     result = _invoke(control, admission, native_start=server._NativeCodexAssignmentStart(
-        cwd=tmp_path, prompt="Bound canary", reasoning_effort="low",
+        cwd=tmp_path, prompt="Bound canary", reasoning_effort="high",
     ))
     if case != "match":
         assert result == {"allowed": False, "reason_code": "pool_execution_unavailable"}
@@ -237,6 +238,6 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
     else:
         assert result == {"status": "started"}
         assert starts == [("dispatch-one", "lease-one", {
-            "cwd": tmp_path, "prompt": "Bound canary", "reasoning_effort": "low",
+            "cwd": tmp_path, "prompt": "Bound canary", "reasoning_effort": "high",
             "agent_class": "spezialistin",
         })]
