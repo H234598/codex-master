@@ -2463,7 +2463,12 @@ def run_resource_monitor(
                     else:
                         prior_generation = evidence.generation
                         published_thermal_policy = snapshot_policy
-        sleep(max(0.0, (next_deadline_ns - now_monotonic_ns) / _ONE_SECOND_NS))
+        # Publication counts against the current slot, not the next sample.
+        try:
+            after_publish_ns = _require_positive_int(clocks.monotonic_ns())
+        except (ResourceSnapshotError, Exception):
+            _monitor_unavailable()
+        sleep(max(0.0, (next_deadline_ns - after_publish_ns) / _ONE_SECOND_NS))
         next_deadline_ns += _ONE_SECOND_NS
 
 
