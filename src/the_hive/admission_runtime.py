@@ -618,6 +618,9 @@ class ServerAdmissionRuntime:
         try:
             worker = Thread(target=run, name="hive-native-original", daemon=True)
             loan.bind_worker(worker)
+            # Root must bind this exact, still-held original before it can
+            # reach the managed client's bootstrap on the control descriptor.
+            dispatcher.confirm_native_launch(original)
             original.release_exec()
             hello = original.read(initial_timeout=5.0)
             if hello != {"version": 2, "sequence": 0, "phase": "hello"}:

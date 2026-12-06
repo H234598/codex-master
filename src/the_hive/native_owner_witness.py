@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
@@ -11,7 +12,6 @@ import socket
 import struct
 from threading import Lock
 import time
-from typing import Iterator
 
 from the_hive.native_original import NativeBindingError
 
@@ -82,6 +82,21 @@ def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProces
     return bytes(payload)
 
 
+def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
+                     deadline: float) -> None:
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    connection.settimeout(remaining)
+    sent = connection.sendmsg([process.record], [
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [process.pidfd])),
+        (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
+         _RECORD.pack(os.getpid(), os.getuid(), os.getgid())),
+    ], socket.MSG_NOSIGNAL)
+    if sent != _RECORD.size:
+        raise NativeBindingError("native_witness_response_size")
+
+
 def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessProcess,
                          owner: NativeWitnessProcess) -> None:
     """Reply for one supervisor-held pair only and close the one-shot channel.
@@ -105,17 +120,7 @@ def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessP
                     != _live_identity(owner.pidfd, owner.pid)):
                 raise NativeBindingError("native_witness_owner")
             _live_identity(requester.pidfd, requester.pid)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError
-            connection.settimeout(remaining)
-            sent = connection.sendmsg([owner.record], [
-                (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner.pidfd])),
-                (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
-                 _RECORD.pack(os.getpid(), os.getuid(), os.getgid())),
-            ], socket.MSG_NOSIGNAL)
-            if sent != _RECORD.size:
-                raise NativeBindingError("native_witness_response_size")
+            _send_pin_record(connection, owner, deadline)
     except (OSError, ValueError, struct.error) as exc:
         raise NativeBindingError("native_witness_io") from exc
     finally:
@@ -191,3 +196,80 @@ class NativeWitnessRegistry:
                 reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner)
             finally:
                 pair.use.release()
+
+@contextmanager
+def register_witnessed_launch(connection: socket.socket, *, registry: NativeWitnessRegistry,
+                              owner: NativeWitnessProcess,
+                              verify_held_requester: Callable[[NativeWitnessProcess], bool],
+                              ) -> Iterator[NativeWitnessProcess]:
+    """Accept from the root supervisor's dedicated control channel only.
+
+    The owner already belongs to that supervisor. The mandatory verifier
+    must independently confirm the requester's still-held G5 scope before
+    an acknowledgement. The public witness socket never calls this path.
+    """
+    received: list[int] = []
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    try:
+        with ExitStack() as launch:
+            try:
+                with connection:
+                    _live_identity(owner.pidfd, owner.pid)
+                    if not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED):
+                        raise NativeBindingError("native_witness_registration_credentials")
+                    raw = _receive_pin_query(connection, owner, deadline, received)
+                    requester = NativeWitnessProcess(*_RECORD.unpack(raw), received[0])
+                    _live_identity(requester.pidfd, requester.pid)
+                    if verify_held_requester(requester) is not True:
+                        raise NativeBindingError("native_witness_registration_scope")
+                    launch.enter_context(registry.supervise(requester=requester, owner=owner))
+                    _send_pin_record(connection, requester, deadline)
+            except (OSError, ValueError, struct.error) as exc:
+                raise NativeBindingError("native_witness_registration_io") from exc
+            yield requester
+    finally:
+        for fd in received:
+            os.close(fd)
+
+
+@dataclass(frozen=True)
+class NativeLaunchRegistrar:
+    """Root-supervised channel factory, never populated from user tool input."""
+
+    supervisor: NativeWitnessProcess
+    open_channel: Callable[[], socket.socket]
+
+    def confirm(self, original: object) -> None:
+        from the_hive.native_original import NativeOriginal
+
+        if type(original) is not NativeOriginal or not original._claimed or original._closed:
+            raise NativeBindingError("native_witness_original_unavailable")
+        if self.supervisor.uid != 0:
+            raise NativeBindingError("native_witness_not_root")
+        received: list[int] = []
+        deadline = time.monotonic() + _DEADLINE_SECONDS
+        try:
+            record = original.connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                   _RECORD.size)
+            requester = NativeWitnessProcess(*_RECORD.unpack(record), original.pidfd)
+            if requester.pid != original.pid or requester.uid != os.getuid():
+                raise NativeBindingError("native_witness_original_peer")
+            expected = _live_identity(requester.pidfd, requester.pid)
+            _live_identity(self.supervisor.pidfd, self.supervisor.pid)
+            with self.open_channel() as connection:
+                if connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                         _RECORD.size) != self.supervisor.record:
+                    raise NativeBindingError("native_witness_supervisor_peer")
+                connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                _send_pin_record(connection, requester, deadline)
+                receipt = _receive_pin_query(connection, self.supervisor, deadline, received)
+                if (receipt != requester.record
+                        or _live_identity(received[0], requester.pid) != expected
+                        or _live_identity(requester.pidfd, requester.pid) != expected):
+                    raise NativeBindingError("native_witness_registration_mismatch")
+                _live_identity(self.supervisor.pidfd, self.supervisor.pid)
+        except (OSError, ValueError, struct.error) as exc:
+            raise NativeBindingError("native_witness_registration_io") from exc
+        finally:
+            for fd in received:
+                os.close(fd)

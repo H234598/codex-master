@@ -30,7 +30,7 @@ from the_hive.hive.lifecycle_owner import (
 )
 from the_hive.hive.repositories import StorageAccess
 from the_hive.hive.state import HiveStateError, _LIFECYCLE_AGENT_LOCK_HELD
-from the_hive.native_owner_dispatch import native_owner_scope, owner_input
+from the_hive.native_owner_dispatch import NativeOwnerDispatch, native_owner_scope, owner_input
 from the_hive.native_original import NativeOriginal, NativeBindingError
 from the_hive.worktree_lifecycle import UseLease, WorktreeBinding
 
@@ -300,7 +300,7 @@ def test_memory_protocol_fixture_preserves_original_stream():
         assert owner_input(stream) is stream
 
 
-@pytest.mark.parametrize("failure", [None, "handshake", "worker", "start", "cancel"])
+@pytest.mark.parametrize("failure", [None, "handshake", "worker", "start", "cancel", "witness"])
 @pytest.mark.parametrize("pool_available", [True, False])
 def test_adoption_uses_actual_borrow_and_dispatcher_return(
     held_worktree, monkeypatch, failure, pool_available
@@ -343,9 +343,14 @@ def test_adoption_uses_actual_borrow_and_dispatcher_return(
             device=scope_stat.st_dev, inode=scope_stat.st_ino,
             control_group="/fixture-only"))
         original.control_group = "/fixture-only"
-        original.release_exec = Mock(
-            side_effect=lambda: lifecycle.bind_native_admission.assert_called_once()
-        )
+        confirm = Mock()
+        if failure != "witness":
+            monkeypatch.setattr(NativeOwnerDispatch, "confirm_native_launch",
+                                lambda _owner, candidate: confirm(candidate), raising=False)
+        def release_exec():
+            lifecycle.bind_native_admission.assert_called_once()
+            confirm.assert_called_once_with(original)
+        original.release_exec = Mock(side_effect=release_exec)
         original.read = Mock(return_value={"version": 2, "sequence": 0, "phase": "hello"})
         original.write = Mock()
         original.wait_family_end = Mock()
@@ -407,6 +412,14 @@ def test_adoption_uses_actual_borrow_and_dispatcher_return(
                             original, owner, admission, lease=lease, resources=resources,
                             lifecycle=lifecycle, reference_id=reference_id
                         )
+                elif failure == "witness":
+                    with pytest.raises(RuntimeError, match="native_witness_registration_unavailable"):
+                        server._adopt_original_native_source(
+                            original, owner, admission, lease=lease, resources=resources,
+                            lifecycle=lifecycle, reference_id=reference_id
+                        )
+                    original.release_exec.assert_not_called()
+                    original.read.assert_not_called()
                 elif failure in {"handshake", "start", "cancel"}:
                     with pytest.raises((RuntimeError, KeyboardInterrupt)):
                         server._adopt_original_native_source(
@@ -1173,3 +1186,27 @@ def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path,
         assert owner._native_targets == {}
         assert len(connection.sendall.call_args.args[0]) == 65536
     connection.close.assert_called_once()
+
+
+def test_supervised_mcp_startup_carries_the_fixed_registrar_to_nested_launcher(monkeypatch):
+    from the_hive.native_owner_dispatch import current_native_owner
+    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
+
+    registrar = NativeLaunchRegistrar(
+        NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
+    )
+    monkeypatch.setattr(server, "_connect_masterjet_admin_socket", Mock(return_value=False))
+    monkeypatch.setattr(server, "_disconnect_masterjet_admin_socket", Mock())
+    def observe(*, autonomous_runtime_surface):
+        assert not autonomous_runtime_surface
+        assert current_native_owner().registrar is registrar
+        with native_owner_scope() as nested:
+            assert nested.registrar is registrar
+        with pytest.raises(RuntimeError, match="native_witness_registration_rebound"):
+            with native_owner_scope(registrar=replace(registrar)):
+                pytest.fail("nested scope changed the registrar")
+        return 0
+    monkeypatch.setattr(server, "_serve_mcp_impl", observe)
+    assert server.serve_mcp(native_registrar=registrar) == 0
+    with pytest.raises(RuntimeError, match="native_witness_registration_requires_regular_mcp"):
+        server.serve_mcp(autonomous_runtime_surface=True, native_registrar=registrar)

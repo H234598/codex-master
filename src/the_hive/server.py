@@ -396,6 +396,7 @@ if TYPE_CHECKING:
     from the_hive.admin_contracts import AdminPrincipalV1
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
+    from the_hive.native_owner_witness import NativeLaunchRegistrar
 
 
 STATE_ROOT = Path(
@@ -42714,9 +42715,12 @@ def _sterile_runtime_surface_response(
     return rpc_error(message_id, -32000, "teamleader authorization required")
 
 
-def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
-    """Serve MCP with a startup inventory scoped to this server lifetime."""
+def serve_mcp(*, autonomous_runtime_surface: bool = False,
+              native_registrar: NativeLaunchRegistrar | None = None) -> int:
+    """Serve MCP with startup inventory and optional supervisor-held registrar."""
 
+    if native_registrar is not None and autonomous_runtime_surface:
+        raise RuntimeError("native_witness_registration_requires_regular_mcp")
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
     try:
@@ -42726,7 +42730,7 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
             except AgentError:
                 pass
         from the_hive.native_owner_dispatch import native_owner_scope
-        with native_owner_scope():
+        with native_owner_scope(registrar=native_registrar):
             return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
     finally:
         _disconnect_masterjet_admin_socket(admin_socket_created)

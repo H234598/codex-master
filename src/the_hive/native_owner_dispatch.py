@@ -11,13 +11,23 @@ import os
 from queue import Empty, SimpleQueue
 import select
 import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from the_hive.native_owner_witness import NativeLaunchRegistrar
 
 
 _OWNER = ContextVar("native-owner-dispatch", default=None)
 
 
 class NativeOwnerDispatch:
-    def __init__(self):
+    def __init__(self, *, registrar: NativeLaunchRegistrar | None = None):
+        if registrar is not None:
+            from the_hive.native_owner_witness import NativeLaunchRegistrar
+
+            if type(registrar) is not NativeLaunchRegistrar:
+                raise RuntimeError("native_witness_registration_invalid")
+        self.registrar = registrar
         self.pid = os.getpid()
         self.thread = threading.current_thread()
         self.reader, self.writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
@@ -29,6 +39,12 @@ class NativeOwnerDispatch:
     def check_owner(self):
         if self.pid != os.getpid() or self.thread is not threading.current_thread():
             raise RuntimeError("native_return_dispatch_owner_mismatch")
+
+    def confirm_native_launch(self, original: object) -> None:
+        self.check_owner()
+        if self.registrar is None:
+            raise RuntimeError("native_witness_registration_unavailable")
+        self.registrar.confirm(original)
 
     def register(self, callback):
         self.check_owner()
@@ -161,13 +177,15 @@ def owner_input(stream):
 
 
 @contextmanager
-def native_owner_scope():
+def native_owner_scope(*, registrar: NativeLaunchRegistrar | None = None):
     owner = _OWNER.get()
     if owner is not None:
         owner.check_owner()
+        if registrar is not None and registrar is not owner.registrar:
+            raise RuntimeError("native_witness_registration_rebound")
         yield owner
         return
-    owner = NativeOwnerDispatch()
+    owner = NativeOwnerDispatch(registrar=registrar)
     token = _OWNER.set(owner)
     try:
         yield owner

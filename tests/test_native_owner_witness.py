@@ -145,3 +145,52 @@ def test_supervisor_selects_only_a_live_registered_requester_and_retires_the_pai
                     pytest.fail("live pairing was replaced")
             verify_request(True)
         verify_request(False)
+
+
+@pytest.mark.parametrize("authorized", [True, False])
+def test_root_registration_checks_held_candidate_and_registers_before_ack(authorized):
+    from the_hive.native_owner_witness import NativeWitnessRegistry, register_witnessed_launch
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        registry = NativeWitnessRegistry()
+        client, server = socket.socketpair()
+        cleanup.enter_context(client)
+        cleanup.enter_context(server)
+        server.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        client.settimeout(4)
+        control, peer = socket.socketpair()
+        cleanup.enter_context(control)
+        cleanup.enter_context(peer)
+        peer.settimeout(4)
+        control.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        for connection in (client, peer):
+            connection.sendmsg(
+                [owner.record],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [owner.pidfd]))],
+            )
+        def scope_check(candidate):
+            assert candidate.record == owner.record
+            assert _identity(candidate.pidfd) == _identity(owner.pidfd)
+            return authorized
+        launch = register_witnessed_launch(
+            server, registry=registry, owner=owner, verify_held_requester=scope_check)
+        if not authorized:
+            with pytest.raises(NativeBindingError, match="native_witness_registration_scope"):
+                with launch:
+                    pytest.fail("unattested launch produced a registration")
+            assert client.recv(1) == b""
+            with pytest.raises(NativeBindingError, match="native_witness_unregistered"):
+                registry.answer(control)
+            return
+        with launch:
+            for connection in (client, peer):
+                if connection is peer:
+                    registry.answer(control)
+                raw, cmsgs, _, _ = connection.recvmsg(_RECORD.size, socket.CMSG_SPACE(4))
+                assert raw == owner.record
+                [(level, kind, value)] = cmsgs
+                assert (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS)
+                [fd] = array.array("i", value)
+                cleanup.callback(os.close, fd)
+                assert _identity(fd) == _identity(owner.pidfd)
