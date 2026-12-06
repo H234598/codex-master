@@ -105,14 +105,17 @@ def test_native_assignment_runs_only_under_the_exact_claimed_lease(
     )
     try:
         start = server._start_admitted_native_codex_assignment
+        enter_effect = Mock()
         args = dict(target=target, prompt="Bound canary", reasoning_effort="high",
-                    agent_class="spezialistin")
+                    agent_class="spezialistin", enter_effect=enter_effect)
         if case != "match":
             with pytest.raises(server.AgentError):
                 start(pending, fresh_lease, **args)
             launcher.assert_not_called()
+            enter_effect.assert_not_called()
         else:
             assert start(pending, fresh_lease, **args)["status"] == "started"
+            enter_effect.assert_called_once_with()
             launcher.assert_called_once_with(
                 "a1", str(tree), "Bound canary", lease=fresh_lease,
                 model="gpt-6-sol", model_reasoning_effort="high",
@@ -246,8 +249,8 @@ def test_existing_write_tool_routes_only_an_explicit_native_assignment(monkeypat
     route.assert_called_once()
 
 
-@pytest.mark.parametrize("escape", [False, True])
-def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeypatch, tmp_path, escape):
+@pytest.mark.parametrize("outcome", ["escape", "started", "before_callback", "denied", "replaced_lease", "after_callback"])
+def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeypatch, tmp_path, outcome):
     from the_hive.dynamic_pool import AccountPoolBindingV1, DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
     from the_hive.hive.admission import create_assignment_admission
     from the_hive.hive.work_dispatcher import HiveWorkDispatcher
@@ -302,11 +305,38 @@ def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeyp
     monkeypatch.setattr(server, "agent_config", lambda _agent: {"session": "fixture"})
     monkeypatch.setattr(server, "tmux_alive", lambda _session: False)
     monkeypatch.setattr(server, "agent_home_process_summary", lambda _agent: {"process_count": 0})
-    monkeypatch.setattr(server, "agent_lease_status", lambda *_args, **_kw: {"state": "unclaimed"})
+    fresh_lease = {
+        "state": "held", "held_by_this_server": True, "lease_id": "claim-one",
+    }
+    lease_now = Mock(side_effect=lambda *_args, **_kw: (
+        (fresh_lease | {"lease_id": "claim-other"}) if claimed and outcome == "replaced_lease"
+        else fresh_lease if claimed else {"state": "unclaimed"}
+    ))
+    monkeypatch.setattr(server, "agent_lease_status", lease_now)
+    release = Mock()
+    monkeypatch.setattr(server, "_release_agent_unlocked", release)
     monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda _operation: None)
     monkeypatch.setattr(server, "require_resource_capacity_preflight", lambda **_kw: None)
-    claim = Mock(return_value={"status": "claimed", "lease": {"lease_id": "claim-one"}})
+    claimed = False
+
+    def claim_one(_agent):
+        nonlocal claimed
+        claimed = True
+        return {"status": "claimed", "lease": fresh_lease}
+
+    claim = Mock(side_effect=claim_one)
     monkeypatch.setattr(server, "_claim_agent_unlocked", claim)
+    def native_effect(*_args, **options):
+        # Stand in for the real start after admission validation.
+        if options.get("enter_effect") is not None:
+            options["enter_effect"]()
+        if outcome == "after_callback":
+            raise RuntimeError("simulated launch failure")
+        return {"status": "started", "lease": "private-value"}
+
+    launch = Mock(side_effect=native_effect)
+    monkeypatch.setattr(server, "_start_admitted_native_codex_assignment", launch)
+
     def build_bridge(**payload):
         work, intent, grant = payload["workpackage"], payload["intent"], payload["grant"]
         assert work.dispatch_id == intent.dispatch_id == grant.dispatch_id
@@ -333,7 +363,16 @@ def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeyp
             )
             assert record.resource.agent_id == target.agent_id
             assert record.lease_context == LeaseBinding("claimed", "claim-one")
-            return {"result": {"status": "started", "lease": "private-value"}}
+            if outcome in {"before_callback", "replaced_lease"}:
+                raise RuntimeError("simulated admission denial")
+            if outcome == "denied":
+                return {"result": {"allowed": False, "reason_code": "simulated_denial"}}
+            for phase in (
+                AdmissionState.RESERVED, AdmissionState.REVALIDATING,
+                AdmissionState.ADMITTED, AdmissionState.EXECUTING,
+            ):
+                record = record.advance(phase, now=grant.issued_at_utc)
+            return {"result": hive_assignment_callback(record, fresh_lease)}
 
         return SimpleNamespace(
             base_admission_id=lambda: payload["admission_id"],
@@ -345,20 +384,37 @@ def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeyp
     monkeypatch.setattr(server, "_build_server_hive_assignment_execution_bridge", forwarded)
     request = {
         "agent": "a1", "task": "Canary", "scope": ["src"],
-        "write_paths": ["../outside" if escape else "src"], "reasoning_effort": "high",
+        "write_paths": ["../outside" if outcome == "escape" else "src"], "reasoning_effort": "high",
         "native_assignment": {"repo_id": "codex-master", "cwd": str(cwd)},
     }
     token = server._RESOURCE_GATE_RUNTIME.set(runtime)
     try:
-        if escape:
+        if outcome == "escape":
             with pytest.raises(server.AgentError, match="native_assignment_scope_denied"):
                 server._execute_native_write_assignment("a1", request)
             claim.assert_not_called()
             forwarded.assert_not_called()
+            release.assert_not_called()
             assert authority.public_grants() == ()
+        elif outcome in {"before_callback", "replaced_lease"}:
+            with pytest.raises(RuntimeError, match="simulated admission denial"):
+                server._execute_native_write_assignment("a1", request)
+            claim.assert_called_once_with("a1")
+            launch.assert_not_called()
+            if outcome == "before_callback":
+                release.assert_called_once_with("a1")
+            else:
+                release.assert_not_called()
         else:
             result = server._execute_native_write_assignment("a1", request)
-            assert result["status"] == "started" and "lease" not in result
+            assert result["status"] == ("started" if outcome == "started" else "not_started")
+            assert "lease" not in result
+            if outcome == "denied":
+                launch.assert_not_called()
+                release.assert_called_once_with("a1")
+            else:
+                launch.assert_called_once()
+                release.assert_not_called()
             claim.assert_called_once_with("a1")
             forwarded.assert_called_once()
             from the_hive.hive.control_plane_store import HiveControlPlaneStore

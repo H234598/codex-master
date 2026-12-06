@@ -45830,6 +45830,7 @@ def _start_admitted_native_codex_assignment(
     prompt: str,
     reasoning_effort: str,
     agent_class: str,
+    enter_effect: Callable[[], None] | None = None,
 ) -> Mapping[str, object]:
     """Execute a prepared assignment without resolving a different start target."""
     from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
@@ -45872,6 +45873,8 @@ def _start_admitted_native_codex_assignment(
     if not target.matches_home(home.lstat()):
         raise AgentError("native_assignment_home_changed")
     target.require_matching_auth(home)
+    if enter_effect is not None:
+        enter_effect()
     return _start_agent_unlocked(
         agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
         model=admission.resource.model_id,
@@ -46441,6 +46444,7 @@ class _NativeCodexAssignmentStart:
     prompt: str
     reasoning_effort: str
     agent_class: str | None = None
+    enter_effect: Callable[[], None] | None = None
 
     def execute(
         self, admission: AdmissionRecord, fresh_lease: Mapping[str, object]
@@ -46450,6 +46454,7 @@ class _NativeCodexAssignmentStart:
         return _start_admitted_native_codex_assignment(
             admission, fresh_lease, target=self.target, prompt=self.prompt,
             reasoning_effort=self.reasoning_effort, agent_class=self.agent_class,
+            enter_effect=self.enter_effect,
         )
 
 
@@ -46539,6 +46544,31 @@ def _prepare_native_codex_assignment_start(
             descriptor.account_id, authority.pool_id, authority.provider, descriptor.provider.value,
         )
     })
+
+
+@contextlib.contextmanager
+def _native_assignment_claim(agent: str):
+    # Caller holds the agent lifecycle lock through the dispatch.
+    claim = _claim_agent_unlocked(agent)
+    lease_id = claim["lease"].get("lease_id")
+    if claim["status"] not in {"claimed", "claimed_expired"} or not lease_id:
+        raise AgentError("native_assignment_lease_unavailable")
+    binding = LeaseBinding("claimed", lease_id)
+    effect_entered = False
+
+    def enter_effect() -> None:
+        nonlocal effect_entered
+        effect_entered = True
+
+    try:
+        yield binding, enter_effect
+    finally:
+        if not effect_entered:
+            current = agent_lease_status(agent, initialize_state=False)
+            if (current.get("state") == "held"
+                    and current.get("held_by_this_server") is True
+                    and current.get("lease_id") == lease_id):
+                _release_agent_unlocked(agent)
 
 
 def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
@@ -46651,22 +46681,18 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
                 "authority_verified": True, "repository_verified": True, "scope_verified": True,
                 "lease_available": True, "selection_band": "none",
             }
-            claim = _claim_agent_unlocked(agent)
-            lease = claim["lease"]
-            if claim["status"] not in {"claimed", "claimed_expired"} or not lease.get("lease_id"):
-                raise AgentError("native_assignment_lease_unavailable")
-            # A dispatch can fail after handing off an original. Its existing
-            # lifecycle/cleanup owner, not this request, then decides when to release.
-            result = dispatch_server_hive_assignment(
-                control_plane=control, queen_id=queen, workpackage=workpackage,
-                intent=intent, grant=grant, selection=selection, dynamic_inventory=inventory,
-                planner_input=planner, authority_engine=hive.authority,
-                repository_registry=hive.repositories, admission_id=f"admission-{token}",
-                lease_context=LeaseBinding("claimed", lease["lease_id"]), budget_key="standard",
-                expected_usage_micro=0, priority=AdmissionPriority(priority.value, "explicit-native-assignment"),
-                pool_authority_reader=read_usage_evidence_v2, now=now,
-                completion_journal=completion, native_start=start,
-            )
+            with _native_assignment_claim(agent) as (binding, enter_effect):
+                result = dispatch_server_hive_assignment(
+                    control_plane=control, queen_id=queen, workpackage=workpackage,
+                    intent=intent, grant=grant, selection=selection, dynamic_inventory=inventory,
+                    planner_input=planner, authority_engine=hive.authority,
+                    repository_registry=hive.repositories, admission_id=f"admission-{token}",
+                    lease_context=binding, budget_key="standard",
+                    expected_usage_micro=0, priority=AdmissionPriority(priority.value, "explicit-native-assignment"),
+                    pool_authority_reader=read_usage_evidence_v2, now=now,
+                    completion_journal=completion,
+                    native_start=dataclass_replace(start, enter_effect=enter_effect),
+                )
     effect = result.get("result")
     return {
         "status": "started" if isinstance(effect, Mapping) and effect.get("status") == "started" else "not_started",

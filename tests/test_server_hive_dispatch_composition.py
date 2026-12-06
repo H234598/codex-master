@@ -248,5 +248,5 @@ def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
         assert result == {"status": "started"}
         assert starts == [("dispatch-one", "lease-one", {
             "target": target, "prompt": "Bound canary", "reasoning_effort": "high",
-            "agent_class": "spezialistin",
+            "agent_class": "spezialistin", "enter_effect": None,
         })]
