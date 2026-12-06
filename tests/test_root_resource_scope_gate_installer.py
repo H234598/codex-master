@@ -405,11 +405,13 @@ def test_root_consumer_rejects_gate_path_rebind_after_read(
         _read_fixture_gate(fixture)
 
 
-def _publish(consumer: dict[str, object], directory: Path, gate: bytes) -> str:
+def _publish(
+    consumer: dict[str, object], directory: Path, gate: bytes, **options: object,
+) -> str:
     descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         return consumer["_publish_gate"](
-            descriptor, gate, hashlib.sha256(gate).hexdigest()
+            descriptor, gate, hashlib.sha256(gate).hexdigest(), **options
         )
     finally:
         os.close(descriptor)
@@ -583,3 +585,141 @@ def test_isolated_root_script_does_not_import_user_pythonpath_before_denial(
     assert json.loads(result.stdout) == {"error": "root_required"}
     assert result.stderr == ""
     assert not marker.exists()
+
+
+def test_root_publisher_replaces_only_the_explicitly_pinned_installed_gate(
+    tmp_path: Path,
+) -> None:
+    consumer = _consumer()
+    directory = tmp_path / "libexec"
+    directory.mkdir(mode=0o755)
+    name = "the-hive-resource-scope-gate"
+    target = directory / name
+    old = b"previously approved gate\n"
+    new = b"next approved gate\n"
+    old_digest = hashlib.sha256(old).hexdigest()
+    assert _publish(consumer, directory, old) == "installed"
+    old_inode = target.stat().st_ino
+    with pytest.raises(consumer["GateInstallError"], match="gate_target_untrusted"):
+        _publish(consumer, directory, new)
+    assert target.read_bytes() == old
+    assert target.stat().st_ino == old_inode
+
+    with pytest.raises(consumer["GateInstallError"], match="gate_predecessor_mismatch"):
+        _publish(consumer, directory, new, expected_installed_sha256="b" * 64)
+    assert list(directory.iterdir()) == [target]
+    assert target.read_bytes() == old
+
+    assert _publish(
+        consumer, directory, new, expected_installed_sha256=old_digest
+    ) == "upgraded"
+    rollback = directory / f".{name}.retained.{old_digest}"
+    assert rollback.read_bytes() == old
+    assert rollback.stat().st_ino == old_inode
+    assert target.read_bytes() == new
+    assert all(not path.is_symlink() and path.stat().st_nlink == 1
+               for path in (target, rollback))
+    assert _publish(
+        consumer, directory, new, expected_installed_sha256=old_digest
+    ) == "already_installed"
+
+
+def test_pinned_replacement_recovers_after_exchange_before_retention(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    consumer = _consumer()
+    directory = tmp_path / "libexec"
+    directory.mkdir(mode=0o755)
+    name = "the-hive-resource-scope-gate"
+    target = directory / name
+    old, new = b"old gate\n", b"new gate\n"
+    pin = hashlib.sha256(old).hexdigest()
+    assert _publish(consumer, directory, old) == "installed"
+    old_inode = target.stat().st_ino
+    stage = directory / f".{name}.{hashlib.sha256(new).hexdigest()}.stage"
+    retained = directory / f".{name}.retained.{pin}"
+
+    def fail_archive(*args: object) -> None:
+        raise OSError("injected archive failure")
+
+    with monkeypatch.context() as patch:
+        patch.setitem(consumer, "_rename_noreplace", fail_archive)
+        with pytest.raises(consumer["GateInstallError"], match="gate_publish_failed"):
+            _publish(consumer, directory, new, expected_installed_sha256=pin)
+    assert target.read_bytes() == new
+    assert stage.read_bytes() == old
+    assert stage.stat().st_ino == old_inode
+    assert not retained.exists()
+    assert _publish(consumer, directory, new, expected_installed_sha256=pin) == "already_installed"
+    assert not stage.exists()
+    assert retained.stat().st_ino == old_inode
+
+
+def test_identical_gate_bytes_in_new_release_need_no_exchange(tmp_path: Path) -> None:
+    consumer = _consumer()
+    directory = tmp_path / "libexec"
+    directory.mkdir(mode=0o755)
+    target = directory / "the-hive-resource-scope-gate"
+    gate = b"unchanged gate\n"
+    pin = hashlib.sha256(gate).hexdigest()
+
+    with pytest.raises(consumer["GateInstallError"], match="gate_predecessor_mismatch"):
+        _publish(consumer, directory, gate, expected_installed_sha256=pin)
+    assert _publish(consumer, directory, gate) == "installed"
+    old_inode = target.stat().st_ino
+    assert _publish(consumer, directory, gate, expected_installed_sha256=pin) == "already_installed"
+    assert target.stat().st_ino == old_inode
+    assert list(directory.iterdir()) == [target]
+
+
+def test_pinned_replacement_refuses_untrusted_retention_before_exchange(tmp_path: Path) -> None:
+    consumer = _consumer()
+    directory = tmp_path / "libexec"
+    directory.mkdir(mode=0o755)
+    name = "the-hive-resource-scope-gate"
+    target = directory / name
+    old, new = b"old gate\n", b"new gate\n"
+    pin = hashlib.sha256(old).hexdigest()
+    assert _publish(consumer, directory, old) == "installed"
+    old_inode = target.stat().st_ino
+    retained = directory / f".{name}.retained.{pin}"
+    retained.symlink_to(target)
+    with pytest.raises(consumer["GateInstallError"], match="gate_retained_untrusted"):
+        _publish(consumer, directory, new, expected_installed_sha256=pin)
+    assert target.read_bytes() == old
+    assert target.stat().st_ino == old_inode
+    assert retained.is_symlink()
+    assert set(directory.iterdir()) == {target, retained}
+
+
+def test_pinned_replacement_restores_entry_that_raced_exchange(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    consumer = _consumer()
+    directory = tmp_path / "libexec"
+    directory.mkdir(mode=0o755)
+    name = "the-hive-resource-scope-gate"
+    target = directory / name
+    old, new, foreign = b"old gate\n", b"new gate\n", b"foreign gate\n"
+    pin = hashlib.sha256(old).hexdigest()
+    assert _publish(consumer, directory, old) == "installed"
+    displaced = directory / "foreign-writer-original"
+    original_exchange = consumer["_rename_exchange"]
+    foreign_inode = None
+
+    def race_once(directory_fd: int, source: str, dest: str) -> None:
+        nonlocal foreign_inode
+        if foreign_inode is None:
+            target.rename(displaced)
+            target.write_bytes(foreign)
+            target.chmod(0o755)
+            foreign_inode = target.stat().st_ino
+        original_exchange(directory_fd, source, dest)
+
+    monkeypatch.setitem(consumer, "_rename_exchange", race_once)
+    with pytest.raises(consumer["GateInstallError"], match="gate_upgrade_race"):
+        _publish(consumer, directory, new, expected_installed_sha256=pin)
+    assert target.read_bytes() == foreign
+    assert target.stat().st_ino == foreign_inode
+    assert displaced.read_bytes() == old
+    assert not (directory / f".{name}.retained.{pin}").exists()

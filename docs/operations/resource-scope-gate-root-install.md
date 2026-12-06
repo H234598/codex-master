@@ -8,7 +8,7 @@ priority: hoch
 
 Das Resource-Scope-Gate wird unter `/usr/libexec/the-hive-resource-scope-gate` ausgeführt. Die Installation dorthin erfordert Root-Rechte. Der eigenständige Consumer `scripts/install-the-hive-resource-scope-gate` ist dafür vorgesehen. Er verwendet ausschließlich die Python-Standardbibliothek und importiert weder das Hive-Paket noch Module aus dem Home-Verzeichnis der Benutzerin.
 
-Der bisherige Befehl `the-hive-mcp install-resource-scope-gate` ist absichtlich geschlossen. Er meldet `resource_scope_gate_root_consumer_required` und verändert keine Datei. Er darf nicht als erfolgreicher Installationsnachweis verwendet werden. Das neue Skript ist der einzige vorgesehene Publisher. Es akzeptiert nur `--uid`, `--generation` und `--manifest-sha256`; Zielpfad und Gate-Dateiname sind fest im Skript vorgegeben.
+Der bisherige Befehl `the-hive-mcp install-resource-scope-gate` ist absichtlich geschlossen. Er meldet `resource_scope_gate_root_consumer_required` und verändert keine Datei. Er darf nicht als erfolgreicher Installationsnachweis verwendet werden. Das eigenständige Skript ist der einzige vorgesehene Publisher. Es verlangt `--uid`, `--generation` und `--manifest-sha256` und akzeptiert bei einem geplanten Wechsel optional `--expected-installed-sha256`. Zielpfad und Gate-Dateiname sind fest im Skript vorgegeben.
 
 Diese Anleitung beschreibt den geprüften Installationsvertrag. Sie ist keine Freigabe für eine Root-Ausführung. Für eine spätere Ausführung müssen die Platzhalterwerte vorab aus einem eingefrorenen, unabhängig geprüften Releasepaket übernommen werden. Die tatsächliche Root-gegen-User-Release-Attestierung und ein vollständiger G5-Lauf bleiben gesonderte offene Gates.
 
@@ -52,7 +52,7 @@ Der folgende Ablauf ist eine Vorlage. Er wurde in dieser Arbeit nicht mit Root-R
 1. Die Operatorin prüft, dass das Paket dem unabhängig geprüften Source-Commit entspricht und dass Consumer- und Gate-Hash mit den separat dokumentierten Pins übereinstimmen.
 2. Sie kopiert ausschließlich das geprüfte Consumer-Skript in eine root-eigene Stagingdatei innerhalb des zuvor neu erzeugten Verzeichnisses mit Modus `0700`.
 3. Sie prüft an der Stagingdatei Eigentümer, Modus, Linkzahl und SHA-256. Die Datei muss root-eigen, regulär, mit Modus `0755` und genau einem Link sein.
-4. Sie führt das geprüfte Staging-Skript mit leerer Python-Umgebung und isoliertem Python-Modus aus. Es werden ausschließlich UID, Generation und Manifest-Digest übergeben.
+4. Sie führt das geprüfte Staging-Skript mit leerer Python-Umgebung und isoliertem Python-Modus aus. Für eine Erstinstallation übergibt sie ausschließlich UID, Generation und Manifest-Digest. Für einen freigegebenen Wechsel ergänzt sie den unabhängig geprüften Vorgänger-Pin gemäß dem folgenden Abschnitt.
 5. Sie prüft das JSON-Ergebnis und anschließend Eigentümer, Modus, Linkzahl und Hash des festen Zieles. Ein Fehler oder ein unklarer Stagingzustand wird als nicht installiert behandelt.
 
 Beispielvorlage, die vor Einsatz mit konkreten unabhängig geprüften Werten vervollständigt werden muss:
@@ -80,7 +80,13 @@ actual_gate_sha=$(/usr/bin/sha256sum /usr/libexec/the-hive-resource-scope-gate |
 test "$actual_gate_sha" = "APPROVED_GATE_SHA256"
 ```
 
-Die Vorlage ist nicht ausführbar, solange die benannten Platzhalter nicht ersetzt und mit dem unabhängigen Paketbeleg verglichen wurden. Das Stagingverzeichnis wird pro Lauf neu unter dem geprüften Root-Verzeichnis `/run` erzeugt; ein vorhandener Pfad wird nicht übernommen. Die Hash- und Metadatenprüfungen müssen vor dem Start des Consumers erfolgreich sein. Der Gate-Hash wird zusätzlich nach erfolgreicher Veröffentlichung mit dem unabhängigen Paketpin verglichen. Es darf keine zusätzliche Option für Zielpfad, Quelle oder Überschreiben ergänzt werden.
+Die Vorlage ist nicht ausführbar, solange die benannten Platzhalter nicht ersetzt und mit dem unabhängigen Paketbeleg verglichen wurden. Das Stagingverzeichnis wird pro Lauf neu unter dem geprüften Root-Verzeichnis `/run` erzeugt; ein vorhandener Pfad wird nicht übernommen. Die Hash- und Metadatenprüfungen müssen vor dem Start des Consumers erfolgreich sein. Der Gate-Hash wird zusätzlich nach erfolgreicher Veröffentlichung mit dem unabhängigen Paketpin verglichen. Es gibt keine Option für einen anderen Zielpfad, eine andere Quelle oder ein pauschales Überschreiben.
+
+## Wechsel von einem belegten Vorgänger
+
+Für einen freigegebenen Wechsel muss der SHA-256 des bisherigen Gates aus einem unabhängig geprüften Vorgängerpaket stammen und exakt zur vorhandenen root-eigenen Datei passen. Der Hash der gerade gefundenen Datei allein reicht als Freigabe nicht aus. Die Operatorin ergänzt `--expected-installed-sha256 APPROVED_PREDECESSOR_SHA256` zum Aufruf und prüft nach `upgraded` sowohl das aktive neue Gate als auch den erhaltenen Vorgänger. Dieser liegt unter `/usr/libexec/.the-hive-resource-scope-gate.retained.<Vorgänger-SHA-256>`, bleibt root-eigen und behält seinen Inode. Ein fehlender oder abweichender Vorgänger und ein bereits belegter Archivname verhindern einen neuen Wechsel.
+
+Sind die Gates beider Releasegenerationen bytegleich und stimmt der Vorgänger-Pin, bestätigt der Consumer die bestehende Datei mit `already_installed`, ohne sie auszutauschen oder zu archivieren. Bei veränderten Gate-Bytes tauscht der Consumer die geprüfte Stage und das fest gebundene Ziel atomar aus. Unterbricht ein Fehler die anschließende Archivierung, kann das neue Gate bereits aktiv sein. Die Operatorin prüft dann den aktiven Hash und den Stagingzustand. Ein erneuter Aufruf mit denselben Release- und Vorgänger-Pins kann die geprüfte Stagingdatei archivieren, ohne das laufende Gate erneut zu wechseln. Die erhaltene Datei ist ein Prüfnachweis und keine Anweisung zur manuellen Rückkopie.
 
 ## Fehler und Wiederaufnahme
 
