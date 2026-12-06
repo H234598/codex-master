@@ -592,3 +592,38 @@ def test_native_exact_file_pin_does_not_accept_directory_or_hardlink(tmp_path):
     file.mkdir()
     with pytest.raises(server.AgentError, match="native_assignment_write_roots_changed"):
         server._native_assignment_scope_args(project, ("owned.txt",), legacy, roots=pins)
+
+
+def test_native_report_keeps_output_emitted_during_process_release(monkeypatch):
+    landed = datetime(2026, 12, 6, 18, 0, tzinfo=timezone.utc)
+    output_time = landed + timedelta(milliseconds=100)
+    seen = []
+
+    class Clock(datetime):
+        @classmethod
+        def now(cls, _tz):
+            return landed if not seen else landed + timedelta(seconds=2)
+
+    def release(*_args, **_options):
+        seen.append(output_time.isoformat())
+        return "original"
+
+    monkeypatch.setattr(server._dt, "datetime", Clock)
+    gate = SimpleNamespace(release_native_scope=release)
+    original, started_at = server._release_timed_native_scope(
+        gate, object(), executable=1, project=2, argv=("codex",), environment={},
+    )
+    assert original == "original"
+    assert started_at == landed.isoformat()
+    record = Mock()
+    monkeypatch.setattr(server, "record_assignment", record)
+    meta = {"native_assignment_id": "dispatch-early", "started_at_utc": started_at}
+    server._record_started_native_assignment("a1", meta, "gpt-6-luna", "low", "spezialistin")
+    monkeypatch.setattr(server, "canonical_agent_id", lambda agent: agent)
+    monkeypatch.setattr(server, "list_assignments", lambda *_args: {"records": [record.call_args.args[0]]})
+    monkeypatch.setattr(server, "status_agent", lambda *_args, **_kw: {
+        "started_at_utc": started_at, "raw_log_updated_at_utc": seen[0],
+    })
+    monkeypatch.setattr(server.time, "time", lambda: (landed + timedelta(seconds=3)).timestamp())
+    monkeypatch.setattr(server, "safe_tail", lambda *_args: {"output": "early output", "source": "log"})
+    assert server.assignment_report("a1", "dispatch-early", 3, 100, "log")["report_status"] == "excerpt_available"

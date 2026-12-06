@@ -14471,6 +14471,18 @@ class _G5StartNotStarted(AgentCapacityError):
     """Internal preflight denial raised before any G5 scope side effect."""
 
 
+def _release_timed_native_scope(
+    adapter: Any, scope: PreparedAgentScope, *,
+    executable: int, project: int, argv: tuple[str, ...], environment: dict[str, str],
+) -> tuple[Any, str]:
+    # A short assignment can write before the launcher returns to record it.
+    started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    original = adapter.release_native_scope(
+        scope, executable=executable, project=project, argv=argv, environment=environment,
+    )
+    return original, started_at
+
+
 def _g5_start_scope(
     session: str, runner_target: RunnerExecutionTargetV1, *, held_native: bool = False
 ) -> tuple[ResourceGateRuntime, PreparedAgentScope]:
@@ -15136,6 +15148,7 @@ def _start_agent_unlocked(
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
+            native_started_at_utc = None
             if not managed_codex:
                 close_runner_execution_fd(agent)
             tmux_prefix = (_native_tmux_prefix(g5_scope.socket_name, str(producer_tmpdir))
@@ -15191,9 +15204,11 @@ def _start_agent_unlocked(
                             native_target.require_matching_write_roots(
                                 native_admission.scope.paths, project_fd=project_fd,
                             )
-                        original = g5_runtime.cgroup_adapter.release_native_scope(
-                            g5_scope, executable=runner_target.fd, project=project_fd,
-                            argv=(str(execution_path), *argv), environment=environment)
+                        original, native_started_at_utc = _release_timed_native_scope(
+                            g5_runtime.cgroup_adapter, g5_scope,
+                            executable=runner_target.fd, project=project_fd,
+                            argv=(str(execution_path), *argv), environment=environment,
+                        )
                         _adopt_original_native_source(
                             original, native_owner, native_admission,
                             lease=tracked_worktree_use[1], resources=g5_runtime,
@@ -15262,7 +15277,7 @@ def _start_agent_unlocked(
             "model": effective_model,
             "model_reasoning_effort": reasoning_effort,
             "agent_class": agent_class,
-            "started_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "started_at_utc": native_started_at_utc or _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "run_id": run_id,
             "raw_log": str(raw_log),
             "raw_log_policy": "local_only_bounded_not_returned_by_default",
