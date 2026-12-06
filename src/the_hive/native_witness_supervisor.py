@@ -14,7 +14,7 @@ from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
     NativeWitnessRegistry, _live_identity, offer_registration_channel, pin_native_mcp_requester,
-    register_transferred_g5_launch,
+    register_transferred_g5_launch, verify_registered_executable,
 )
 
 _WINDOW_SECONDS = 5.0
@@ -35,6 +35,7 @@ class _Owner:
 class _Registration:
     owner: _Owner
     scope: HeldNativeG5Scope
+    connection: socket.socket
     held: ExitStack
 
 
@@ -154,6 +155,7 @@ class NativeWitnessSupervisor:
         if self._registrations.get(item.scope.requester.pid) is item:
             del self._registrations[item.scope.requester.pid]
             self._selector.unregister(item.scope.requester.pidfd)
+            self._selector.unregister(item.connection)
             item.held.close()
 
     def _discard_pending(self, owner: _Owner) -> None:
@@ -207,8 +209,13 @@ class NativeWitnessSupervisor:
                 scope = held.enter_context(register_transferred_g5_launch(
                     connection, registry=self._registry, owner=owner.process,
                     authority=owner.authority))
-                item = _Registration(owner, scope, ExitStack())
+                item = _Registration(owner, scope, connection, ExitStack())
                 self._selector.register(scope.requester.pidfd, selectors.EVENT_READ, ("end", item))
+                try:
+                    self._selector.register(connection, selectors.EVENT_READ, ("verify", item))
+                except BaseException:
+                    self._selector.unregister(scope.requester.pidfd)
+                    raise
                 item.held = held.pop_all()
                 self._registrations[scope.requester.pid] = item
         except NativeBindingError:
@@ -266,6 +273,13 @@ class NativeWitnessSupervisor:
                 self._accept_witness()
             elif kind == "mcp_ingress" and self._mcp_ingress is not None:
                 self._accept_mcp(self._mcp_ingress)
+            elif (kind == "verify"
+                  and self._registrations.get(target.scope.requester.pid) is target):
+                try:
+                    verify_registered_executable(target.connection, owner=target.owner.process,
+                                                 scope=target.scope)
+                except NativeBindingError:
+                    self._retire(target)
             elif kind == "witness" and target in self._witnesses:
                 if self._witnesses[target] <= time.monotonic():
                     self._close_witness(target)

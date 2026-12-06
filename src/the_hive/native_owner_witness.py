@@ -19,7 +19,7 @@ from the_hive.native_original import NativeBindingError
 
 _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
-_CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(2 * _FD_BYTES)
+_CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(3 * _FD_BYTES)
 _DEADLINE_SECONDS = 5.0
 
 
@@ -142,12 +142,12 @@ def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProces
 
 def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
                      deadline: float, *, held_group: bytes = b"",
-                     scope_fd: int | None = None) -> None:
+                     scope_fd: int | None = None, executable_fd: int | None = None) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
     connection.settimeout(remaining)
-    descriptors = [process.pidfd] if scope_fd is None else [process.pidfd, scope_fd]
+    descriptors = [fd for fd in (process.pidfd, scope_fd, executable_fd) if fd is not None]
     sent = connection.sendmsg([process.record, held_group], [
         (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors)),
         (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
@@ -296,6 +296,20 @@ class HeldNativeG5Scope:
     requester: NativeWitnessProcess
     control_group: str
     scope: int
+    executable: int | None = None
+
+    def verify_executable(self, executable: int) -> None:
+        """Bind the held launcher file to the supervised process's current image."""
+        self.verify(self.requester)
+        try:
+            expected = os.fstat(executable)
+            actual = os.stat(f"/proc/{self.requester.pid}/exe")
+            if (not stat.S_ISREG(expected.st_mode)
+                    or (expected.st_dev, expected.st_ino) != (actual.st_dev, actual.st_ino)):
+                raise NativeBindingError("native_witness_original_executable")
+        except OSError as exc:
+            raise NativeBindingError("native_witness_original_executable") from exc
+        self.verify(self.requester)
 
     def verify(self, candidate: NativeWitnessProcess) -> bool:
         try:
@@ -413,29 +427,97 @@ def register_transferred_g5_launch(
     try:
         with ExitStack() as launch:
             try:
-                with connection:
-                    if type(authority) is not DelegatedNativeG5Slice:
-                        raise NativeBindingError("native_witness_g5_scope_unavailable")
-                    _live_identity(owner.pidfd, owner.pid)
-                    if not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED):
-                        raise NativeBindingError("native_witness_registration_credentials")
-                    if authority.registration_frame_size > 4096:
-                        raise NativeBindingError("native_witness_g5_scope_path")
-                    raw = _receive_pin_query(
-                        connection, owner, deadline, received,
-                        record_size=authority.registration_frame_size, descriptor_count=2)
-                    requester = NativeWitnessProcess(*_RECORD.unpack_from(raw), received[0])
-                    group = raw[_RECORD.size:].decode("ascii")
-                    held = authority.bind(owner, requester, group, received[1])
-                    _live_identity(owner.pidfd, owner.pid)
-                    launch.enter_context(registry.supervise(requester=requester, owner=owner))
-                    _send_pin_record(connection, requester, deadline)
+                # The protected MCP uses this same private channel for the
+                # original's subsequent executable checks. Nothing public can
+                # select the registered PID, scope or executable descriptor.
+                launch.enter_context(connection)
+                if type(authority) is not DelegatedNativeG5Slice:
+                    raise NativeBindingError("native_witness_g5_scope_unavailable")
+                _live_identity(owner.pidfd, owner.pid)
+                if not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED):
+                    raise NativeBindingError("native_witness_registration_credentials")
+                if authority.registration_frame_size > 4096:
+                    raise NativeBindingError("native_witness_g5_scope_path")
+                raw = _receive_pin_query(
+                    connection, owner, deadline, received,
+                    record_size=authority.registration_frame_size, descriptor_count=3)
+                requester = NativeWitnessProcess(*_RECORD.unpack_from(raw), received[0])
+                group = raw[_RECORD.size:].decode("ascii")
+                held = authority.bind(owner, requester, group, received[1])
+                if not stat.S_ISREG(os.fstat(received[2]).st_mode):
+                    raise NativeBindingError("native_witness_original_executable")
+                held = replace(held, executable=received[2])
+                _live_identity(owner.pidfd, owner.pid)
+                launch.enter_context(registry.supervise(requester=requester, owner=owner))
+                _send_pin_record(connection, requester, deadline)
             except (OSError, ValueError, struct.error) as exc:
                 raise NativeBindingError("native_witness_registration_io") from exc
             yield held
     finally:
         for fd in received:
             os.close(fd)
+
+
+_VERIFY_NONCE_SIZE = 16
+
+
+def verify_registered_executable(connection: socket.socket, *, owner: NativeWitnessProcess,
+                                 scope: HeldNativeG5Scope) -> None:
+    """Revalidate only this already registered launch and echo its fresh challenge."""
+    received: list[int] = []
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    try:
+        nonce = _receive_pin_query(connection, owner, deadline, received,
+                                   record_size=_VERIFY_NONCE_SIZE, descriptor_count=0)
+        _live_identity(owner.pidfd, owner.pid)
+        if scope.executable is None:
+            raise NativeBindingError("native_witness_original_executable")
+        scope.verify_executable(scope.executable)
+        _live_identity(owner.pidfd, owner.pid)
+        connection.settimeout(_control_remaining(deadline))
+        connection.sendall(nonce)
+    except (OSError, ValueError, struct.error) as exc:
+        raise NativeBindingError("native_witness_executable_verification") from exc
+    finally:
+        for fd in received:
+            os.close(fd)
+
+
+class NativeExecutableVerifier:
+    """Private, exact peer-bound client. Failure never falls back to local inspection."""
+
+    def __init__(self, connection: socket.socket, supervisor: NativeWitnessProcess) -> None:
+        self._connection = connection
+        self._supervisor = supervisor
+        self._lock = Lock()
+
+    def __call__(self) -> None:
+        with self._lock:
+            received: list[int] = []
+            deadline = time.monotonic() + _DEADLINE_SECONDS
+            try:
+                _live_identity(self._supervisor.pidfd, self._supervisor.pid)
+                nonce = os.urandom(_VERIFY_NONCE_SIZE)
+                self._connection.settimeout(_control_remaining(deadline))
+                self._connection.sendall(nonce)
+                reply = _receive_pin_query(self._connection, self._supervisor, deadline,
+                                           received, record_size=_VERIFY_NONCE_SIZE,
+                                           descriptor_count=0)
+                if reply != nonce:
+                    raise NativeBindingError("native_witness_executable_reply")
+                _live_identity(self._supervisor.pidfd, self._supervisor.pid)
+            except (OSError, ValueError, struct.error) as exc:
+                self.close()
+                raise NativeBindingError("native_witness_executable_verification") from exc
+            except NativeBindingError:
+                self.close()
+                raise
+            finally:
+                for fd in received:
+                    os.close(fd)
+
+    def close(self) -> None:
+        self._connection.close()
 
 
 def register_witnessed_launch(connection: socket.socket, *, registry: NativeWitnessRegistry,
@@ -507,7 +589,8 @@ class NativeLaunchRegistrar:
                 raise NativeBindingError("native_witness_original_peer")
             expected = _live_identity(requester.pidfd, requester.pid)
             _live_identity(self.supervisor.pidfd, self.supervisor.pid)
-            with self.open_channel() as connection:
+            with ExitStack() as lifetime:
+                connection = lifetime.enter_context(self.open_channel())
                 if connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                          _RECORD.size) != self.supervisor.record:
                     raise NativeBindingError("native_witness_supervisor_peer")
@@ -516,13 +599,16 @@ class NativeLaunchRegistrar:
                 if not 0 < len(group) <= 4096 - _RECORD.size:
                     raise NativeBindingError("native_witness_g5_scope_path")
                 _send_pin_record(connection, requester, deadline, held_group=group,
-                                 scope_fd=original.scope)
+                                 scope_fd=original.scope, executable_fd=original.executable)
                 receipt = _receive_pin_query(connection, self.supervisor, deadline, received)
                 if (receipt != requester.record
                         or _live_identity(received[0], requester.pid) != expected
                         or _live_identity(requester.pidfd, requester.pid) != expected):
                     raise NativeBindingError("native_witness_registration_mismatch")
                 _live_identity(self.supervisor.pidfd, self.supervisor.pid)
+                verifier = NativeExecutableVerifier(connection, self.supervisor)
+                original.bind_executable_verifier(verifier, verifier.close)
+                lifetime.pop_all()
         except (OSError, ValueError, struct.error) as exc:
             raise NativeBindingError("native_witness_registration_io") from exc
         finally:

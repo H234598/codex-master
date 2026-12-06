@@ -196,7 +196,7 @@ def test_root_registration_checks_held_candidate_and_registers_before_ack(author
                 assert _identity(fd) == _identity(owner.pidfd)
 
 
-@pytest.mark.parametrize("case", ["exact", "different_directory", "different_process",
+@pytest.mark.parametrize("case", ["exact", "wrong_executable", "different_directory", "different_process",
                                  "not_member", "noncanonical_path"])
 def test_witness_checks_original_pidfd_and_current_kernel_g5_membership(case):
     from pathlib import Path
@@ -228,6 +228,14 @@ def test_witness_checks_original_pidfd_and_current_kernel_g5_membership(case):
         held = HeldNativeG5Scope(requester, control_group, directory)
         if case == "exact":
             assert held.verify(candidate) is True
+            executable = os.open("/proc/self/exe", os.O_RDONLY)
+            cleanup.callback(os.close, executable)
+            held.verify_executable(executable)
+        elif case == "wrong_executable":
+            executable = os.open("/bin/sh", os.O_RDONLY)
+            cleanup.callback(os.close, executable)
+            with pytest.raises(NativeBindingError, match="native_witness_original_executable"):
+                held.verify_executable(executable)
         else:
             with pytest.raises(NativeBindingError, match="native_witness_g5_"):
                 held.verify(candidate)
@@ -246,6 +254,55 @@ def test_public_registration_refuses_a_callback_in_place_of_held_kernel_scope():
             register_witnessed_launch(
                 server, registry=registry, owner=owner, held_scope=lambda _candidate: True)
         assert client.recv(1) == b""
+
+
+def test_private_witness_verifies_repeated_fresh_challenges_and_denies_an_alternate_executable():
+    from dataclasses import replace
+    from pathlib import Path
+    from the_hive.native_owner_witness import (
+        HeldNativeG5Scope, NativeExecutableVerifier, verify_registered_executable,
+    )
+
+    raw = Path("/proc/self/cgroup").read_bytes()
+    if not raw.startswith(b"0::/") or raw.count(b"\n") != 1 or raw == b"0::/\n":
+        pytest.skip("needs a non-root cgroup v2 scope")
+    group = raw[3:-1].decode("ascii")
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        scope_fd = os.open("/sys/fs/cgroup" + group, os.O_RDONLY | os.O_DIRECTORY)
+        actual = os.open("/proc/self/exe", os.O_RDONLY)
+        different = os.open("/bin/sh", os.O_RDONLY)
+        for descriptor in (scope_fd, actual, different):
+            cleanup.callback(os.close, descriptor)
+        client, server = socket.socketpair()
+        cleanup.enter_context(client)
+        cleanup.enter_context(server)
+        for endpoint in (client, server):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        scope = HeldNativeG5Scope(owner, group, scope_fd, actual)
+        denied = []
+
+        def replies():
+            with server:
+                verify_registered_executable(server, owner=owner, scope=scope)
+                verify_registered_executable(server, owner=owner, scope=scope)
+                try:
+                    verify_registered_executable(server, owner=owner,
+                                                 scope=replace(scope, executable=different))
+                except NativeBindingError as exc:
+                    denied.append(str(exc))
+
+        worker = threading.Thread(target=replies)
+        worker.start()
+        verify = NativeExecutableVerifier(client, owner)
+        verify()
+        verify()
+        with pytest.raises(NativeBindingError):
+            verify()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
+        assert denied == ["native_witness_original_executable"]
+        assert client.fileno() == -1
 
 
 @pytest.mark.parametrize("operation", ["two_channels", "extra_descriptor", "wrong_requester"])
@@ -348,7 +405,10 @@ def test_transferred_held_scope_must_fit_the_root_approved_slice(case):
         # specifically from the root policy, not from frame sizing.
         assert len("/outside_.slice") == len("/approved.slice")
         scope_fd = cleanup.enter_context(open(os.devnull, "rb")).fileno()
-        rights = [owner.pidfd] if case == "missing_scope_fd" else [owner.pidfd, scope_fd]
+        executable = os.open("/proc/self/exe", os.O_RDONLY)
+        cleanup.callback(os.close, executable)
+        rights = ([owner.pidfd, executable] if case == "missing_scope_fd"
+                  else [owner.pidfd, scope_fd, executable])
         left.sendmsg([owner.record + path.encode("ascii")], [
             (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights)),
         ])

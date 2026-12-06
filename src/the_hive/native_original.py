@@ -18,6 +18,7 @@ import socket
 import stat
 import struct
 import time
+from collections.abc import Callable
 from typing import Any
 from threading import RLock
 
@@ -65,6 +66,7 @@ class NativeOriginal:
         self._claimed = False
         self._systemd_retired = False
         self._state_lock = RLock()
+        self._executable_verifier: tuple[Callable[[], None], Callable[[], None]] | None = None
 
     @classmethod
     def receive(cls, connection: socket.socket, *, executable: int,
@@ -124,13 +126,23 @@ class NativeOriginal:
     def release_exec(self) -> None:
         self.connection.sendall(b"exec\n")
 
+    def bind_executable_verifier(self, check: Callable[[], None], close: Callable[[], None]) -> None:
+        with self._state_lock:
+            if self._closed or not self._claimed or self._executable_verifier is not None:
+                raise NativeBindingError("native_original_executable_verifier")
+            self._executable_verifier = check, close
+
     def verify_running(self) -> None:
         if self._closed or select.select([self.pidfd], [], [], 0)[0]:
             raise NativeBindingError("native_original_exited")
-        held = os.fstat(self.executable)
-        actual = os.stat(f"/proc/{self.pid}/exe")
-        if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
-            raise NativeBindingError("native_original_elf")
+        verifier = self._executable_verifier
+        if verifier is None:
+            held = os.fstat(self.executable)
+            actual = os.stat(f"/proc/{self.pid}/exe")
+            if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
+                raise NativeBindingError("native_original_elf")
+        else:
+            verifier[0]()
         with open(f"/proc/{self.pid}/cgroup", "rb") as source:
             if source.read(4097) != b"0::" + self.control_group.encode("ascii") + b"\n":
                 raise NativeBindingError("native_original_scope")
@@ -263,6 +275,8 @@ class NativeOriginal:
                 raise NativeBindingError("native_family_end_unproven")
             self._closed = True
             self.connection.close()
+            if self._executable_verifier is not None:
+                self._executable_verifier[1]()
             for descriptor in (self.pidfd, self.executable, self.project, self.scope):
                 os.close(descriptor)
             with _UNCLAIMED_LOCK:
