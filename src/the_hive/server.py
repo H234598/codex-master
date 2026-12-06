@@ -3897,9 +3897,10 @@ def managed_home_in_process_ancestry(
     return None
 
 
-def _supervised_mcp_home(
+def read_supervised_mcp_requester_home(
     proof: NativeMcpRequester, connection: Socket,
-) -> tuple[Path, bool] | None:
+) -> Path | None:
+    """Resolve the live peer's effective Codex home, without granting a role."""
     from the_hive.native_original import NativeBindingError
     from the_hive.native_owner_witness import NativeMcpRequester
 
@@ -3912,12 +3913,29 @@ def _supervised_mcp_home(
             return None
         raw_home = caller.get("CODEX_HOME")
         if raw_home:
-            peer_home = Path(raw_home)
+            candidate = Path(raw_home)
         else:
             peer_base = caller.get("HOME") or pwd.getpwuid(proof.process.uid).pw_dir
-            peer_home = Path(peer_base) / ".codex"
+            candidate = Path(peer_base) / ".codex"
+        proof.revalidate(connection)
+        if candidate.is_absolute():
+            return candidate
+    except (NativeBindingError, OSError, KeyError):
+        pass
+    return None
+
+
+def _supervised_mcp_home(
+    proof: NativeMcpRequester, connection: Socket,
+) -> tuple[Path, bool] | None:
+    from the_hive.native_original import NativeBindingError
+
+    peer_home = read_supervised_mcp_requester_home(proof, connection)
+    if peer_home is None:
+        return None
+    try:
         active_home = active_codex_home_path()
-        if not peer_home.is_absolute() or normalized_compare_path(peer_home) != active_home:
+        if normalized_compare_path(peer_home) != active_home:
             return None
         ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid)
         proof.revalidate(connection)

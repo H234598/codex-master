@@ -276,7 +276,7 @@ def serve_protected_mcp_child(
 
     if RuntimeLayout.from_runtime_root(image).manifest_digest != manifest_digest:
         raise NativeMcpBootstrapError("native_mcp_runtime_pin")
-    from the_hive.server import read_proc_environ, serve_mcp
+    from the_hive.server import read_supervised_mcp_requester_home, serve_mcp
 
     supervisor = NativeWitnessProcess(*supervisor_credentials, supervisor_pidfd)
     with ExitStack() as held:
@@ -297,11 +297,9 @@ def serve_protected_mcp_child(
             if "CODEX_HOME" not in os.environ:
                 # Preserve the selected home only after dropping privileges.
                 # The actual role gate still checks live peer and ancestry per request.
-                peer_environment = read_proc_environ(Path("/proc") / str(proof.process.pid))
-                peer_home = peer_environment.get("CODEX_HOME") if peer_environment is not None else None
-                proof.revalidate(connection)
-                if peer_home and Path(peer_home).is_absolute():
-                    os.environ["CODEX_HOME"] = peer_home
+                peer_home = read_supervised_mcp_requester_home(proof, connection)
+                if peer_home is not None:
+                    os.environ["CODEX_HOME"] = str(peer_home)
             requester = (proof, connection)
         return serve_mcp(native_registrar=NativeLaunchRegistrar(
             supervisor, factory, codex_payload=payload, hook_manifest=manifest_digest),

@@ -96,3 +96,49 @@ def test_protected_view_rejects_writable_or_unattested_runtime_image(tmp_path, m
         reason = "readonly" if bad == "writable" else "content"
         with pytest.raises(bootstrap.NativeMcpBootstrapError, match="native_mcp_image_" + reason):
             bootstrap.verify_protected_mcp_view(image, source, os.getuid(), pin)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="needs a real nonprivileged MCP requester")
+def test_bootstrap_uses_home_fallback_of_the_bound_requester(tmp_path, monkeypatch):
+    import socket
+    from types import SimpleNamespace
+    from unittest.mock import patch
+
+    from the_hive import server
+    from the_hive.native_owner_witness import open_registration_control_pair
+    from the_hive.runtime_layout import RuntimeLayout
+
+    uid, gid = os.getuid(), os.getgid()
+    manifest = "sha256:" + "a" * 64
+    flags = SimpleNamespace(isolated=True)
+    child_sys = SimpleNamespace(flags=flags, path=[], modules={}, dont_write_bytecode=False)
+    monkeypatch.setattr(bootstrap, "sys", child_sys)
+    monkeypatch.setattr(bootstrap, "verify_protected_mcp_view", Mock())
+    monkeypatch.setattr(bootstrap, "_close_unrelated_fds", Mock())
+    root_view = Mock(return_value=0)
+    monkeypatch.setattr(bootstrap.os, "geteuid", root_view)
+    monkeypatch.setattr(bootstrap, "drop_supervised_owner",
+                        Mock(side_effect=lambda *_: setattr(root_view, "return_value", uid)))
+    first, second = socket.socketpair()
+    control, control_peer = open_registration_control_pair()
+    supervisor = os.pidfd_open(os.getpid())
+    profile = tmp_path / "requester-home"
+    try:
+        with (
+            first, second, control, control_peer,
+            patch.dict(os.environ, {}, clear=True),
+            patch.object(RuntimeLayout, "from_runtime_root",
+                         return_value=SimpleNamespace(manifest_digest=manifest)),
+            patch("the_hive.native_owner_witness.NativeRegistrationChannelFactory"),
+        patch.object(server, "read_proc_environ", return_value={"HOME": str(profile)}),
+            patch.object(server, "serve_mcp", side_effect=lambda **_: os.environ.get("CODEX_HOME")),
+        ):
+            selected = bootstrap.serve_protected_mcp_child(
+                image=tmp_path, private_origin=tmp_path / "hidden", manifest_digest=manifest,
+                uid=uid, gid=gid, groups=(), supervisor_credentials=(os.getpid(), 0, 0),
+                supervisor_pidfd=supervisor, registration_control_fd=control.detach(),
+                requester_connection_fd=first.detach(),
+            )
+            assert selected == str(profile / ".codex")
+    finally:
+        os.close(supervisor)
