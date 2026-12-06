@@ -253,6 +253,11 @@ def native_codex_payload_digest(fd: int) -> str:
         raise CodexSystemCacheError() from exc
 
 
+def require_vendor_codex_payload(fd: int) -> None:
+    """Verify the exact stock payload for which a managed replacement is supported."""
+    _require(native_codex_payload_digest(fd) == _NATIVE_X64_0174_SHA256)
+
+
 def codex_system_cache_state(
     home_id: str, cache_digest: str | None, native_digest: str | None,
     *, proof: CodexSystemCacheProof | None = None,

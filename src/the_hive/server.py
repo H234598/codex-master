@@ -247,6 +247,7 @@ from the_hive.fleet_codex_system_cache import (
     codex_system_cache_digest,
     codex_system_cache_state,
     native_codex_payload_digest,
+    require_vendor_codex_payload,
 )
 from the_hive.fleet_inplace import (
     CodexCommonUpdate,
@@ -10292,6 +10293,33 @@ def _managed_codex_native_path(
     return native, _managed_codex_native_snapshot(native)
 
 
+def _require_managed_codex_replacement_source(configured: Path, protected_path: Path) -> None:
+    """A Root-selected runner may replace only the known stock configuration."""
+    if configured == protected_path:
+        return  # The protected handle is checked separately before execution.
+    error = "managed_codex_replacement_unqualified"
+    try:
+        configured_snapshot = configured.lstat()
+        native = (
+            _managed_codex_native_from_launcher(configured)
+            if stat_module.S_ISLNK(configured_snapshot.st_mode) or configured.name == "codex.js"
+            else configured
+        )
+        expected = _managed_codex_native_snapshot(native)
+        fd = os.open(native, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not source_identity_with_snapshot_matches(os.fstat(fd), expected):
+                raise AgentError(error)
+            require_vendor_codex_payload(fd)
+            if (not source_identity_with_snapshot_matches(native.lstat(), expected)
+                    or not source_identity_with_snapshot_matches(configured.lstat(), configured_snapshot)):
+                raise AgentError(error)
+        finally:
+            os.close(fd)
+    except (CodexSystemCacheError, OSError) as exc:
+        raise AgentError(error) from exc
+
+
 _RUNTIME_CLASS_MARKDOWN_RE = re.compile(r"AGENTS\.class-[a-z0-9][a-z0-9_-]{0,63}\.md\Z")
 _FLEET_AGENT_MARKER_BASE_FIELDS = frozenset(
     {
@@ -14884,7 +14912,7 @@ def _start_agent_unlocked(
 
         if managed_codex:
             _require_managed_codex_daemon_free(managed_home)
-            _managed_codex_configured_binary(
+            configured = _managed_codex_configured_binary(
                 agent,
                 managed_home,
                 runner,
@@ -14892,6 +14920,7 @@ def _start_agent_unlocked(
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
             execution_path = protected_payload.path
+            _require_managed_codex_replacement_source(configured, execution_path)
             from the_hive.native_original import NativeBindingError
 
             try:
