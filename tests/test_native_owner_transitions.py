@@ -495,32 +495,37 @@ class OwnerTransitions(unittest.TestCase):
             "instance": original._instance, "allowed": True, "phase": "hello"})
 
         replies = []
+        sent = []
         failures = []
+        resume_target = self.target | {"operation": "resume"}
+
+        def exchange(request):
+            sent.append(request)
+            producer_socket.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            frame = bytearray()
+            while not frame.endswith(b"\n"):
+                part = producer_socket.recv(1)
+                if not part:
+                    raise EOFError("owner closed before a bound v2 reply")
+                frame.extend(part)
+            reply = json.loads(frame)
+            replies.append(reply)
+            return reply
 
         def producer_exchange():
             try:
-                requests = [self.root_bind(), self.message(2, "preflight"),
-                            self.message(3, "reserve", target=self.target)]
-                for request in requests:
-                    raw = json.dumps(request, separators=(",", ":")).encode() + b"\n"
-                    producer_socket.sendall(raw)
-                    frame = bytearray()
-                    while not frame.endswith(b"\n"):
-                        part = producer_socket.recv(1)
-                        if not part:
-                            raise EOFError("owner closed before a v2 reply")
-                        frame.extend(part)
-                    replies.append(json.loads(frame))
-                commit = self.message(4, "commit", target=self.target,
-                                     reservation=replies[-1]["reservation"])
-                producer_socket.sendall(json.dumps(commit, separators=(",", ":")).encode() + b"\n")
-                frame = bytearray()
-                while not frame.endswith(b"\n"):
-                    part = producer_socket.recv(1)
-                    if not part:
-                        raise EOFError("owner closed before v2 commit reply")
-                    frame.extend(part)
-                replies.append(json.loads(frame))
+                exchange(self.root_bind())
+                exchange(self.message(2, "preflight"))
+                spawn = exchange(self.message(3, "reserve", target=self.target))["reservation"]
+                exchange(self.message(4, "commit", target=self.target, reservation=spawn))
+
+                preflight = self.message(5, "preflight", call="resume-call")
+                preflight["view"].update(original_tool="multi_agent_v1__resume_agent",
+                                         original_input={"id": resume_target["thread_id"]})
+                exchange(preflight)
+                reserve = preflight | {"sequence": 6, "phase": "reserve", "target": resume_target}
+                resumed = exchange(reserve)["reservation"]
+                exchange(reserve | {"sequence": 7, "phase": "commit", "reservation": resumed})
                 producer_socket.shutdown(socket.SHUT_WR)
             except BaseException as error:
                 failures.append(error)
@@ -543,16 +548,16 @@ class OwnerTransitions(unittest.TestCase):
         self.assertFalse(producer.is_alive(), "v2 producer fixture did not finish")
         self.assertEqual(failures, [], (read_failures, [reply["phase"] for reply in replies]))
         self.assertEqual([reply["phase"] for reply in replies],
-                         ["bind_root", "preflight", "reserve", "commit"])
+                         ["bind_root", "preflight", "reserve", "commit",
+                          "preflight", "reserve", "commit"])
         self.assertTrue(all(reply["allowed"] is True for reply in replies))
-        self.assertEqual([reply["request"] for reply in replies],
-                         [self.root_bind(), self.message(2, "preflight"),
-                          self.message(3, "reserve", target=self.target),
-                          self.message(4, "commit", target=self.target,
-                                       reservation=replies[-1]["reservation"])])
+        self.assertEqual([reply["request"] for reply in replies], sent)
         self.assertEqual(replies[2]["reservation"], replies[3]["reservation"])
-        self.assertEqual([write["reservations"][0]["phase"] for write in self.writes[:2]],
-                         ["reserved", "committed"])
+        self.assertEqual(replies[5]["reservation"], replies[6]["reservation"])
+        self.assertNotEqual(replies[2]["reservation"], replies[5]["reservation"])
+        self.resume_producer.assert_called_once_with()
+        self.assertEqual([write["reservations"][0]["phase"] for write in self.writes[:4]],
+                         ["reserved", "committed", "reserved", "committed"])
         self.assertEqual(self.registry["reservations"], [])
         self.assertEqual(self.active, [])
 
