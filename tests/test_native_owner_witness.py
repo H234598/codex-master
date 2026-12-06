@@ -325,3 +325,39 @@ def test_supervised_owner_rejects_a_stale_control_reply():
             _request_registration_channel(child_side, supervisor)
         sender.join(4)
         assert not sender.is_alive() and child_side.fileno() == -1
+
+
+@pytest.mark.parametrize("case", ["missing_scope_fd", "foreign_slice", "not_scope_directory"])
+def test_transferred_held_scope_must_fit_the_root_approved_slice(case):
+    from the_hive.native_owner_witness import (
+        DelegatedNativeG5Slice, NativeWitnessRegistry, register_transferred_g5_launch,
+    )
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        left, right = socket.socketpair()
+        cleanup.enter_context(left)
+        cleanup.enter_context(right)
+        right.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        directory = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY)
+        cleanup.callback(os.close, directory)
+        authority = DelegatedNativeG5Slice(owner.uid, "/approved.slice", directory)
+        path = ("/outside_.slice" if case == "foreign_slice" else authority.control_group)
+        path = path + "/the-hive-resource-" + "0" * 32 + ".scope"
+        # Keep the unexpected slice path the same length so rejection is
+        # specifically from the root policy, not from frame sizing.
+        assert len("/outside_.slice") == len("/approved.slice")
+        scope_fd = cleanup.enter_context(open(os.devnull, "rb")).fileno()
+        rights = [owner.pidfd] if case == "missing_scope_fd" else [owner.pidfd, scope_fd]
+        left.sendmsg([owner.record + path.encode("ascii")], [
+            (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", rights)),
+        ])
+        with pytest.raises(NativeBindingError, match="native_witness_(request_binding|g5_scope_)"):
+            with register_transferred_g5_launch(
+                right, registry=NativeWitnessRegistry(), owner=owner, authority=authority
+            ):
+                pytest.fail("unattested scope was registered")
+        try:
+            assert left.recv(1) == b""
+        except ConnectionResetError:
+            pass

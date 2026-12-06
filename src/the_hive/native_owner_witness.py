@@ -7,8 +7,10 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 import os
+import re
 import select
 import socket
+import stat
 import struct
 from threading import Lock
 import time
@@ -52,15 +54,16 @@ def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
 
 
 def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
-                       deadline: float, received: list[int]) -> bytes:
+                       deadline: float, received: list[int], *,
+                       record_size: int = _RECORD.size, descriptor_count: int = 1) -> bytes:
     payload = bytearray()
-    while len(payload) < _RECORD.size:
+    while len(payload) < record_size:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
             raise TimeoutError
         connection.settimeout(remaining)
         chunk, ancillary, flags, _ = connection.recvmsg(
-            _RECORD.size + 1 - len(payload), _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
+            record_size + 1 - len(payload), _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
         observed = []
         unexpected = False
         for level, kind, value in ancillary:
@@ -68,32 +71,34 @@ def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProces
                 rights = array.array("i")
                 rights.frombytes(value[:len(value) - len(value) % _FD_BYTES])
                 received.extend(rights)
-                unexpected |= bool(payload) or len(value) != _FD_BYTES
+                unexpected |= bool(payload) or len(value) != descriptor_count * _FD_BYTES
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
                 observed.append(value)
             else:
                 unexpected = True
         if (not chunk or unexpected or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                or observed != [requester.record] or len(received) != 1):
+                or observed != [requester.record] or len(received) != descriptor_count):
             raise NativeBindingError("native_witness_request_binding")
         payload.extend(chunk)
-    if len(payload) != _RECORD.size:
+    if len(payload) != record_size:
         raise NativeBindingError("native_witness_request_size")
     return bytes(payload)
 
 
 def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
-                     deadline: float) -> None:
+                     deadline: float, *, held_group: bytes = b"",
+                     scope_fd: int | None = None) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
     connection.settimeout(remaining)
-    sent = connection.sendmsg([process.record], [
-        (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [process.pidfd])),
+    descriptors = [process.pidfd] if scope_fd is None else [process.pidfd, scope_fd]
+    sent = connection.sendmsg([process.record, held_group], [
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors)),
         (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
          _RECORD.pack(os.getpid(), os.getuid(), os.getgid())),
     ], socket.MSG_NOSIGNAL)
-    if sent != _RECORD.size:
+    if sent != _RECORD.size + len(held_group):
         raise NativeBindingError("native_witness_response_size")
 
 
@@ -259,6 +264,106 @@ class HeldNativeG5Scope:
         return True
 
 
+
+_G5_SCOPE_NAME = re.compile(r"the-hive-resource-[0-9a-f]{32}\.scope")
+_G5_SCOPE_NAME_SIZE = len("the-hive-resource-" + "0" * 32 + ".scope")
+_G5_CONTROLLERS = {b"cpu", b"cpuset", b"io", b"memory", b"pids"}
+
+
+@contextmanager
+def _open_witness_cgroup(path: str) -> Iterator[int]:
+    parts = path.split("/")
+    if len(parts) < 2 or parts[0] != "" or any(part in {"", ".", ".."} for part in parts[1:]):
+        raise NativeBindingError("native_witness_g5_scope_path")
+    with ExitStack() as descriptors:
+        directory = os.open(_CGROUP_ROOT, _DIRECTORY_FD_FLAGS)
+        descriptors.callback(os.close, directory)
+        for part in parts[1:]:
+            directory = os.open(part, _DIRECTORY_FD_FLAGS, dir_fd=directory)
+            descriptors.callback(os.close, directory)
+        yield directory
+
+
+@dataclass(frozen=True)
+class DelegatedNativeG5Slice:
+    """Root-pinned directory of the existing delegated G5 slice for one UID."""
+
+    uid: int
+    control_group: str
+    directory: int
+
+    @property
+    def registration_frame_size(self) -> int:
+        return _RECORD.size + len(self.control_group.encode("ascii")) + 1 + _G5_SCOPE_NAME_SIZE
+
+    def bind(self, owner: NativeWitnessProcess, requester: NativeWitnessProcess,
+             path: str, scope: int) -> HeldNativeG5Scope:
+        parent, _, name = path.rpartition("/")
+        if (self.uid != owner.uid or self.uid != requester.uid or self.uid <= 0
+                or parent != self.control_group or not _G5_SCOPE_NAME.fullmatch(name)):
+            raise NativeBindingError("native_witness_g5_scope_slice")
+        status = os.fstat(scope)
+        if not stat.S_ISDIR(status.st_mode):
+            raise NativeBindingError("native_witness_g5_scope_descriptor")
+        with _open_witness_cgroup(self.control_group) as directory:
+            if not os.path.samestat(os.fstat(self.directory), os.fstat(directory)):
+                raise NativeBindingError("native_witness_g5_scope_slice_identity")
+            # Verify the actual child through the already checked slice fd.
+            child = os.open(name, _DIRECTORY_FD_FLAGS, dir_fd=directory)
+            try:
+                if not os.path.samestat(status, os.fstat(child)):
+                    raise NativeBindingError("native_witness_g5_scope_identity")
+                if not _G5_CONTROLLERS <= set(
+                    _read_kernel_membership(child, "cgroup.controllers", 4096).split()
+                ):
+                    raise NativeBindingError("native_witness_g5_scope_controllers")
+            finally:
+                os.close(child)
+        held = HeldNativeG5Scope(requester, path, scope)
+        held.verify(requester)
+        return held
+
+
+@contextmanager
+def register_transferred_g5_launch(
+    connection: socket.socket, *, registry: NativeWitnessRegistry,
+    owner: NativeWitnessProcess, authority: DelegatedNativeG5Slice,
+) -> Iterator[HeldNativeG5Scope]:
+    """Bind the existing G5 launch handles from the protected MCP peer.
+
+    Root supplies the approved slice independently. The public witness socket
+    has no registration operation; only the private launch channel enters here.
+    """
+    received: list[int] = []
+    deadline = time.monotonic() + _DEADLINE_SECONDS
+    try:
+        with ExitStack() as launch:
+            try:
+                with connection:
+                    if type(authority) is not DelegatedNativeG5Slice:
+                        raise NativeBindingError("native_witness_g5_scope_unavailable")
+                    _live_identity(owner.pidfd, owner.pid)
+                    if not connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED):
+                        raise NativeBindingError("native_witness_registration_credentials")
+                    if authority.registration_frame_size > 4096:
+                        raise NativeBindingError("native_witness_g5_scope_path")
+                    raw = _receive_pin_query(
+                        connection, owner, deadline, received,
+                        record_size=authority.registration_frame_size, descriptor_count=2)
+                    requester = NativeWitnessProcess(*_RECORD.unpack_from(raw), received[0])
+                    group = raw[_RECORD.size:].decode("ascii")
+                    held = authority.bind(owner, requester, group, received[1])
+                    _live_identity(owner.pidfd, owner.pid)
+                    launch.enter_context(registry.supervise(requester=requester, owner=owner))
+                    _send_pin_record(connection, requester, deadline)
+            except (OSError, ValueError, struct.error) as exc:
+                raise NativeBindingError("native_witness_registration_io") from exc
+            yield held
+    finally:
+        for fd in received:
+            os.close(fd)
+
+
 def register_witnessed_launch(connection: socket.socket, *, registry: NativeWitnessRegistry,
                               owner: NativeWitnessProcess, held_scope: HeldNativeG5Scope,
                               ) -> AbstractContextManager[NativeWitnessProcess]:
@@ -333,7 +438,11 @@ class NativeLaunchRegistrar:
                                          _RECORD.size) != self.supervisor.record:
                     raise NativeBindingError("native_witness_supervisor_peer")
                 connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-                _send_pin_record(connection, requester, deadline)
+                group = original.control_group.encode("ascii")
+                if not 0 < len(group) <= 4096 - _RECORD.size:
+                    raise NativeBindingError("native_witness_g5_scope_path")
+                _send_pin_record(connection, requester, deadline, held_group=group,
+                                 scope_fd=original.scope)
                 receipt = _receive_pin_query(connection, self.supervisor, deadline, received)
                 if (receipt != requester.record
                         or _live_identity(received[0], requester.pid) != expected
