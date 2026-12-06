@@ -583,29 +583,58 @@ def _service_tier_for_agent(agent: str) -> str:
     return "flex" if tier == "flex" else "default"
 
 
-def _native_assignment_scope_args(
-    cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str],
-) -> list[str]:
-    """Translate the admitted write scope without widening a filesystem grant."""
-    grants: list[str] = []
+def _native_assignment_write_roots(
+    cwd: Path, declared_paths: tuple[str, ...], *,
+    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+) -> tuple[tuple[str, int, int], ...]:
+    """Resolve approved directories relative to one opened, verified worktree."""
+    import errno
+
     if not declared_paths:
         raise AgentError("native_assignment_filesystem_scope_missing")
-    for raw in declared_paths:
-        relative = PurePosixPath(raw)
-        if (
-            not raw or not raw.isprintable() or relative.is_absolute()
-            or ".." in relative.parts or relative.as_posix() != raw
-        ):
-            raise AgentError("native_assignment_filesystem_path_invalid")
-        target = cwd
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    roots: list[tuple[str, int, int]] = []
+    try:
+        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
         try:
-            for part in relative.parts:
-                target = target / part
-                if not stat_module.S_ISDIR(target.lstat().st_mode):
-                    raise AgentError("native_assignment_filesystem_directory_required")
-        except OSError as exc:
-            raise AgentError("native_assignment_filesystem_path_unavailable") from exc
-        grants.append(f'{json.dumps(str(target), ensure_ascii=False)}="write"')
+            base = os.fstat(fd)
+            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
+                raise AgentError("native_assignment_worktree_changed")
+            for raw in declared_paths:
+                relative = PurePosixPath(raw)
+                if (
+                    not raw or not raw.isprintable() or relative.is_absolute()
+                    or ".." in relative.parts or relative.as_posix() != raw
+                ):
+                    raise AgentError("native_assignment_filesystem_path_invalid")
+                current = os.dup(fd)
+                try:
+                    for part in relative.parts:
+                        child = os.open(part, flags, dir_fd=current)
+                        os.close(current)
+                        current = child
+                    opened = os.fstat(current)
+                    roots.append((str(cwd / relative), opened.st_dev, opened.st_ino))
+                finally:
+                    os.close(current)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+            raise AgentError("native_assignment_filesystem_directory_required") from exc
+        raise AgentError("native_assignment_filesystem_path_unavailable") from exc
+    return tuple(dict.fromkeys(roots))
+
+
+def _native_assignment_scope_args(
+    cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str], *,
+    roots: tuple[tuple[str, int, int], ...] | None = None,
+) -> list[str]:
+    """Translate the admitted write scope without widening a filesystem grant."""
+    observed = _native_assignment_write_roots(cwd, declared_paths)
+    if roots is not None and roots != observed:
+        raise AgentError("native_assignment_write_roots_changed")
+    grants = [f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _ in observed]
     suffix = ["--yolo", "-s", "danger-full-access", "--search"]
     if legacy_args[-len(suffix):] != suffix:
         raise AgentError("native_assignment_filesystem_argv_unrecognized")
@@ -14848,12 +14877,14 @@ def _start_agent_unlocked(
     if native_target is not None:
         if native_admission.scope.mode != "write":
             raise AgentError("native_assignment_filesystem_scope_missing")
+        native_target.require_matching_write_roots(native_admission.scope.paths)
         scoped_native_args = _native_assignment_scope_args(
             start_cwd, native_admission.scope.paths,
             agent_base_args(
                 model, model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
                 agent_class=agent_class, service_tier=service_tier,
             ),
+            roots=native_target.write_roots,
         )
     if ollama_descriptor is None:
         require_agent_service_tier_transport(agent, service_tier)
@@ -15147,6 +15178,10 @@ def _start_agent_unlocked(
                         if producer_tmpdir is not None:
                             directory = str(producer_tmpdir)
                             environment.update(TMPDIR=directory, TMP=directory, TEMP=directory)
+                        if native_target is not None:
+                            native_target.require_matching_write_roots(
+                                native_admission.scope.paths, project_fd=project_fd,
+                            )
                         original = g5_runtime.cgroup_adapter.release_native_scope(
                             g5_scope, executable=runner_target.fd, project=project_fd,
                             argv=(str(execution_path), *argv), environment=environment)
@@ -45827,6 +45862,7 @@ class _NativeCodexAssignmentTarget:
     home_identity: tuple[int, int]
     worktree: WorktreeBinding
     auth_sha256: str
+    write_roots: tuple[tuple[str, int, int], ...] = ()
 
     def matches_descriptor(self, descriptor: AgentDescriptor) -> bool:
         return (
@@ -45843,6 +45879,16 @@ class _NativeCodexAssignmentTarget:
             self.auth_sha256, _native_codex_auth_sha256(home, self.account_key)
         ):
             raise AgentError("native_assignment_auth_changed")
+
+    def require_matching_write_roots(
+        self, paths: tuple[str, ...], *, project_fd: int | None = None,
+    ) -> None:
+        observed = _native_assignment_write_roots(
+            self.worktree.canonical_source_path, paths,
+            project_fd=project_fd, project_identity=(self.worktree.device, self.worktree.inode),
+        )
+        if not self.write_roots or self.write_roots != observed:
+            raise AgentError("native_assignment_write_roots_changed")
 
 
 def _native_codex_auth_sha256(home: Path, account_key: str) -> str:
@@ -46653,8 +46699,14 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
             # Validate the approved paths before the first durable assignment or lease.
             if not scope_check(list(scope), list(paths), cwd)["allowed"]:
                 raise AgentError("native_assignment_scope_denied")
+            roots = _native_assignment_write_roots(
+                cwd, paths, project_identity=(target.worktree.device, target.worktree.inode),
+            )
+            target = dataclass_replace(target, write_roots=roots)
+            start = dataclass_replace(start, target=target)
             _native_assignment_scope_args(
                 cwd, paths, agent_base_args(target.model_id, reasoning, agent_class="spezialistin"),
+                roots=roots,
             )
             hive.repositories.scope_digest(repo_id, "write", paths)
             process_count = agent_home_process_summary(agent).get("process_count")

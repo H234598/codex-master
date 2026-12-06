@@ -536,3 +536,33 @@ def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(
     result = server.wait_agent("a1", timeout_seconds=0)
     assert result["assignment_id"] == "dispatch-new"
     assert result["result_tool"] == "agent_assignment_report"
+
+
+def test_native_write_root_binding_denies_replacement_at_each_recheck(tmp_path):
+    project = tmp_path / "project"
+    owned = project / "src" / "generated"
+    owned.mkdir(parents=True)
+    project_stat = project.stat()
+    target = server._NativeCodexAssignmentTarget(
+        "a1", "account-one", "gpt-6-luna", (4, 9),
+        server.WorktreeBinding(
+            "repo:1:2", project, tmp_path / "common.git",
+            project_stat.st_dev, project_stat.st_ino, 1,
+        ),
+        "a" * 64,
+    )
+    captured = server._native_assignment_write_roots(project, ("src/generated",))
+    expected = owned.stat()
+    assert captured == ((str(owned), expected.st_dev, expected.st_ino),)
+    bound = replace(target, write_roots=captured)
+    bound.require_matching_write_roots(("src/generated",))
+
+    owned.rename(owned.with_name("previous"))
+    owned.mkdir()
+    with pytest.raises(server.AgentError, match="native_assignment_write_roots_changed"):
+        bound.require_matching_write_roots(("src/generated",))
+
+    owned.rmdir()
+    owned.symlink_to(project / "src" / "previous", target_is_directory=True)
+    with pytest.raises(server.AgentError, match="native_assignment_filesystem_directory_required"):
+        bound.require_matching_write_roots(("src/generated",))
