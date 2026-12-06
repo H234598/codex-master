@@ -31,6 +31,7 @@ _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _GENERATION = re.compile(r"^[0-9a-f]{40}$")
 _UID = re.compile(r"^[1-9][0-9]*$")
 _RENAME_NOREPLACE = 1
+_RENAME_EXCHANGE = 2
 
 
 class GateInstallError(RuntimeError):
@@ -510,11 +511,11 @@ def _write_all(fd: int, raw: bytes) -> None:
         view = view[written:]
 
 
-def _rename_noreplace(directory_fd: int, source: str, target: str) -> None:
+def _rename_gate(directory_fd: int, source: str, target: str, flag: int, error_code: str) -> None:
     try:
         renameat2 = ctypes.CDLL(None, use_errno=True).renameat2
     except (AttributeError, OSError) as exc:
-        raise _fail("atomic_noreplace_unavailable") from exc
+        raise _fail(error_code) from exc
     renameat2.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
     renameat2.restype = ctypes.c_int
     result = renameat2(
@@ -522,13 +523,63 @@ def _rename_noreplace(directory_fd: int, source: str, target: str) -> None:
         os.fsencode(source),
         directory_fd,
         os.fsencode(target),
-        _RENAME_NOREPLACE,
+        flag,
     )
     if result != 0:
         error = ctypes.get_errno()
         if error == errno.EEXIST:
             raise _fail("gate_target_race")
-        raise _fail("atomic_noreplace_unavailable") from OSError(error, os.strerror(error))
+        raise _fail(error_code) from OSError(error, os.strerror(error))
+
+
+def _rename_noreplace(directory_fd: int, source: str, target: str) -> None:
+    _rename_gate(directory_fd, source, target, _RENAME_NOREPLACE, "atomic_noreplace_unavailable")
+
+
+def _rename_exchange(directory_fd: int, source: str, target: str) -> None:
+    _rename_gate(directory_fd, source, target, _RENAME_EXCHANGE, "atomic_exchange_unavailable")
+
+
+def _read_published_gate(
+    directory_fd: int, name: str, error: str
+) -> tuple[bytes, os.stat_result] | None:
+    try:
+        os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    return _read_regular_at(
+        directory_fd, name, uid=os.geteuid(), mode=0o755, maximum=_MAX_GATE_BYTES, error=error
+    )
+
+
+def _is_pinned_gate(entry: tuple[bytes, os.stat_result] | None, digest: str) -> bool:
+    return entry is not None and hashlib.sha256(entry[0]).hexdigest() == digest
+
+
+def _exchange_pinned_gate(
+    directory_fd: int, stage: str, retained: str,
+    previous: tuple[bytes, os.stat_result], candidate: tuple[bytes, os.stat_result],
+) -> None:
+    def matches(name: str, expected: tuple[bytes, os.stat_result]) -> bool:
+        entry = _read_published_gate(directory_fd, name, "gate_upgrade_race")
+        return entry is not None and entry[0] == expected[0] and _identity(entry[1]) == _identity(expected[1])
+
+    if not matches(stage, candidate) or not matches(_GATE_NAME, previous):
+        raise _fail("gate_upgrade_race")
+    _rename_exchange(directory_fd, stage, _GATE_NAME)
+    try:
+        if not matches(_GATE_NAME, candidate) or not matches(stage, previous):
+            raise _fail("gate_upgrade_race")
+    except GateInstallError:
+        # Return the exchanged entry to its original name only while the live
+        # entry is still our candidate. Do not overwrite another owner's gate.
+        if matches(_GATE_NAME, candidate):
+            _rename_exchange(directory_fd, stage, _GATE_NAME)
+            os.fsync(directory_fd)
+        raise
+    os.fsync(directory_fd)
+    _rename_noreplace(directory_fd, stage, retained)
+    os.fsync(directory_fd)
 
 
 def _publish_gate(
@@ -537,9 +588,12 @@ def _publish_gate(
     digest: str,
     *,
     verify_source: Callable[[], None] | None = None,
+    expected_installed_sha256: str | None = None,
 ) -> str:
     if not isinstance(raw, bytes) or not raw or _DIGEST.fullmatch(digest) is None:
         raise _fail("gate_publish_unavailable")
+    if expected_installed_sha256 is not None and _DIGEST.fullmatch(expected_installed_sha256) is None:
+        raise _fail("gate_predecessor_mismatch")
     directory = os.fstat(directory_fd)
     if (
         not stat.S_ISDIR(directory.st_mode)
@@ -576,7 +630,31 @@ def _publish_gate(
                 info = None
             else:
                 raise
-        if installed is not None:
+        previous = None
+        retained = None
+        if expected_installed_sha256 is not None:
+            if installed == raw and expected_installed_sha256 == digest:
+                os.fsync(directory_fd)
+                return "already_installed"
+            retained = f".{_GATE_NAME}.retained.{expected_installed_sha256}"
+            archive = _read_published_gate(directory_fd, retained, "gate_retained_untrusted")
+            if installed == raw:
+                # Recovery after an exchange whose archive step did not finish.
+                pending = _read_published_gate(directory_fd, stage_name, "gate_stage_untrusted")
+                if archive is None and _is_pinned_gate(pending, expected_installed_sha256):
+                    _rename_noreplace(directory_fd, stage_name, retained)
+                elif pending is not None or not _is_pinned_gate(archive, expected_installed_sha256):
+                    raise _fail("gate_retained_untrusted")
+                os.fsync(directory_fd)
+                return "already_installed"
+            if installed is None or info is None or not _is_pinned_gate(
+                (installed, info), expected_installed_sha256
+            ):
+                raise _fail("gate_predecessor_mismatch")
+            if archive is not None:
+                raise _fail("gate_retained_untrusted")
+            previous = (installed, info)
+        elif installed is not None:
             if installed != raw or info is None or info.st_nlink != 1:
                 raise _fail("gate_target_untrusted")
             os.fsync(directory_fd)
@@ -635,6 +713,9 @@ def _publish_gate(
 
         if verify_source is not None:
             verify_source()
+        if previous is not None and retained is not None and stage_info is not None:
+            _exchange_pinned_gate(directory_fd, stage_name, retained, previous, (raw, stage_info))
+            return "upgraded"
         try:
             _rename_noreplace(directory_fd, stage_name, _GATE_NAME)
         except GateInstallError as exc:
@@ -673,7 +754,9 @@ def _publish_gate(
             fcntl.flock(directory_fd, fcntl.LOCK_UN)
 
 
-def _install_for_uid(uid: int, generation: str, manifest_sha256: str) -> str:
+def _install_for_uid(
+    uid: int, generation: str, manifest_sha256: str, *, expected_installed_sha256: str | None = None
+) -> str:
     if os.geteuid() != 0:
         raise _fail("root_required")
     if type(uid) is not int or uid <= 0:
@@ -714,6 +797,10 @@ def _install_for_uid(uid: int, generation: str, manifest_sha256: str) -> str:
                     lock_fd=lock_fd,
                     uid=uid,
                 ),
+                **(
+                    {"expected_installed_sha256": expected_installed_sha256}
+                    if expected_installed_sha256 is not None else {}
+                ),
             )
         finally:
             if target_fd >= 0:
@@ -740,9 +827,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--uid", required=True, type=_parse_uid)
     parser.add_argument("--generation", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--expected-installed-sha256")
     args = parser.parse_args(argv)
     try:
-        status = _install_for_uid(args.uid, args.generation, args.manifest_sha256)
+        status = _install_for_uid(
+            args.uid, args.generation, args.manifest_sha256,
+            **(
+                {"expected_installed_sha256": args.expected_installed_sha256}
+                if args.expected_installed_sha256 is not None else {}
+            ),
+        )
     except GateInstallError as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 1
