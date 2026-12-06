@@ -2,6 +2,7 @@
 
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import tomllib
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -160,6 +161,43 @@ def test_native_launcher_rechecks_bound_worktree_before_touching_home(monkeypatc
             server._start_agent_unlocked("a1", cwd=str(cwd), model="gpt-6-sol", native_target=target)
     finally:
         server._RESOURCE_GATE_RUNTIME.reset(token)
+
+
+def test_native_scoped_argv_cannot_inherit_full_access(tmp_path):
+    cwd = tmp_path / "worktree"
+    allowed = cwd / 'with space and "quotes".dir'
+    allowed.mkdir(parents=True)
+    argv = server._native_assignment_scope_args(
+        cwd, ("with space and \"quotes\".dir",),
+        ["--no-daemon", "--model", "gpt-6-luna", "--yolo", "-s", "danger-full-access", "--search"],
+    )
+    assert argv[:3] == ["--no-daemon", "--model", "gpt-6-luna"]
+    assert "--yolo" not in argv and "danger-full-access" not in argv
+    settings = {}
+    for index, value in enumerate(argv):
+        if value == "-c":
+            settings.update(tomllib.loads(argv[index + 1]))
+    profile = settings["permissions"][settings["default_permissions"]]
+    assert profile["extends"] == ":read-only"
+    assert profile["filesystem"] == {str(allowed): "write"}
+    assert settings["approval_policy"] == "never"
+
+
+@pytest.mark.parametrize("kind", ["escape", "symlink", "single_file"])
+def test_native_scope_does_not_turn_an_unsupported_path_into_a_directory_grant(tmp_path, kind):
+    cwd = tmp_path / "worktree"
+    cwd.mkdir()
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    if kind == "symlink":
+        (cwd / "leaf").symlink_to(foreign, target_is_directory=True)
+    elif kind == "single_file":
+        (cwd / "leaf").write_text("exact file")
+    requested = "../foreign" if kind == "escape" else "leaf"
+    with pytest.raises(server.AgentError):
+        server._native_assignment_scope_args(
+            cwd, (requested,), ["--no-daemon", "--yolo", "-s", "danger-full-access", "--search"],
+        )
 
 
 @pytest.mark.parametrize("case", ["match", "direct", "borrowed_quota"])

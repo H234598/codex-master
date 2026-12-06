@@ -583,6 +583,43 @@ def _service_tier_for_agent(agent: str) -> str:
     return "flex" if tier == "flex" else "default"
 
 
+def _native_assignment_scope_args(
+    cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str],
+) -> list[str]:
+    """Translate the admitted write scope without widening a filesystem grant."""
+    grants: list[str] = []
+    if not declared_paths:
+        raise AgentError("native_assignment_filesystem_scope_missing")
+    for raw in declared_paths:
+        relative = PurePosixPath(raw)
+        if (
+            not raw or not raw.isprintable() or relative.is_absolute()
+            or ".." in relative.parts or relative.as_posix() != raw
+        ):
+            raise AgentError("native_assignment_filesystem_path_invalid")
+        target = cwd
+        try:
+            for part in relative.parts:
+                target = target / part
+                if not stat_module.S_ISDIR(target.lstat().st_mode):
+                    raise AgentError("native_assignment_filesystem_directory_required")
+        except OSError as exc:
+            raise AgentError("native_assignment_filesystem_path_unavailable") from exc
+        grants.append(f'{json.dumps(str(target), ensure_ascii=False)}="write"')
+    suffix = ["--yolo", "-s", "danger-full-access", "--search"]
+    if legacy_args[-len(suffix):] != suffix:
+        raise AgentError("native_assignment_filesystem_argv_unrecognized")
+    permissions = 'permissions={hive-assignment={extends=":read-only",filesystem={'
+    permissions += ",".join(dict.fromkeys(grants)) + "}}}"
+    return [
+        *legacy_args[:-len(suffix)], "--search",
+        "-c", 'approval_policy="never"',
+        "-c", 'default_permissions="hive-assignment"',
+        "-c", permissions,
+        "-c", "features.use_legacy_landlock=false",
+    ]
+
+
 def require_agent_service_tier_transport(agent: str, service_tier: str) -> None:
     if service_tier != "flex":
         return
@@ -14806,6 +14843,17 @@ def _start_agent_unlocked(
         _require_agent_lease_binding(agent, lease)
 
     service_tier = _service_tier_for_agent(agent)
+    scoped_native_args = None
+    if native_target is not None:
+        if native_admission.scope.mode != "write":
+            raise AgentError("native_assignment_filesystem_scope_missing")
+        scoped_native_args = _native_assignment_scope_args(
+            start_cwd, native_admission.scope.paths,
+            agent_base_args(
+                model, model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+                agent_class=agent_class, service_tier=service_tier,
+            ),
+        )
     if ollama_descriptor is None:
         require_agent_service_tier_transport(agent, service_tier)
 
@@ -14920,7 +14968,7 @@ def _start_agent_unlocked(
             if ollama_descriptor is not None
             else model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
         )
-        routed_args = (
+        routed_args = scoped_native_args if scoped_native_args is not None else (
             ["--no-daemon", "--yolo", "-s", "danger-full-access"]
             if ollama_descriptor is not None
             else agent_base_args(
