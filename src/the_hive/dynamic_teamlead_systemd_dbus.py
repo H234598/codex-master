@@ -49,7 +49,8 @@ class _DBusSystemdJobConnection:
 
     Composition authenticates the unique Manager owner and keeps one
     dispatcher running the default GLib context. The orchestrator uses a
-    separate thread and closes the adapter before stopping the dispatcher.
+    separate thread. Composition can await close_and_wait off the dispatcher
+    before shutting down the loop.
     """
 
     def __init__(self, bus: BusConnection, owner: str, mcs_pair: str) -> None:
@@ -71,6 +72,9 @@ class _DBusSystemdJobConnection:
         self._phase = "new"
         self._deadline = 0.0
         self._ready = Event()
+        self._close_requested = Event()
+        self._cleanup_done = Event()
+        self._cleanup_ok = False
         self._failure: _Failure | None = None
         self._on_job: Callable[[_JobRemoved], None] | None = None
         self._filter_installed = False
@@ -175,29 +179,23 @@ class _DBusSystemdJobConnection:
         on_reply: _Reply,
         on_failure: _Failure,
     ) -> None:
-        def state(reply: Message) -> None:
-            (value,) = reply.get_args_list()
-            if type(value) is not dbus.String or value.variant_level != 1:
-                self._finish()
-                return
-            state_value = str(value)
-            self._finish(lambda: on_reply(state_value))
+        def state(value: str) -> None:
+            self._finish(lambda: on_reply(value))
 
-        def get_property(reply: Message) -> None:
-            (path,) = reply.get_args_list()
-            if not str(path).startswith("/org/freedesktop/systemd1/unit/"):
+        def get_properties(reply: Message) -> None:
+            (object_path,) = reply.get_args_list()
+            path = str(object_path)
+            if not path.startswith("/org/freedesktop/systemd1/unit/"):
                 self._finish()
                 return
-            self._send_message(
-                self._owner,
-                str(path),
-                _PROPERTIES,
-                "Get",
-                "ss",
-                (_SYSTEMD + ".Unit", "ActiveState"),
-                "v",
-                state,
-            )
+
+            def identified(identity: str) -> None:
+                if identity != self._unit:
+                    self._finish()
+                    return
+                self._unit_property(path, "ActiveState", state)
+
+            self._unit_property(path, "Id", identified)
 
         def read() -> None:
             if unit != self._unit:
@@ -205,17 +203,63 @@ class _DBusSystemdJobConnection:
                 return
             self._remove_job_match()
             self._phase = "active"
-            self._manager_call("GetUnit", "s", (self._unit,), "o", get_property)
+            self._manager_call("GetUnit", "s", (self._unit,), "o", get_properties)
 
         self._submit(owner, deadline, "between", on_failure, read)
 
+    def _unit_property(
+        self, path: str, name: str, on_value: Callable[[str], None]
+    ) -> None:
+        def decode(reply: Message) -> None:
+            (value,) = reply.get_args_list()
+            if type(value) is not dbus.String or value.variant_level != 1:
+                self._finish()
+                return
+            on_value(str(value))
+
+        self._send_message(
+            self._owner,
+            path,
+            _PROPERTIES,
+            "Get",
+            "ss",
+            (_SYSTEMD + ".Unit", name),
+            "v",
+            decode,
+        )
+
     def close(self) -> None:
         """Invalidate dispatch immediately and arrange cleanup on the dispatcher."""
-        with self._lock:
-            self._finish()
+        self._close_requested.set()
+        if self._lock.acquire(blocking=False):
+            try:
+                self._finish()
+            finally:
+                self._lock.release()
+        else:
+            self._enqueue(self._finish)
+
+    def close_and_wait(self, deadline: float) -> bool:
+        """Invalidate the adapter and report cleanup by an absolute deadline.
+
+        A false result means cleanup failed or its completion is unconfirmed.
+        Closing releases reply delivery, never a request already sent.
+        """
+        if GLib.MainContext.default().is_owner() or not isfinite(deadline):
+            raise ValueError(_INVALID)
+        self.close()
+        if not self._cleanup_done.wait(
+            min(max(0, deadline - monotonic()), TIMEOUT_MAX)
+        ):
+            return False
+        return self._cleanup_ok
 
     def _usable(self, phase: str) -> bool:
-        return self._phase == phase and monotonic() < self._deadline
+        return (
+            self._phase == phase
+            and not self._close_requested.is_set()
+            and monotonic() < self._deadline
+        )
 
     def _submit(
         self,
@@ -348,6 +392,7 @@ class _DBusSystemdJobConnection:
                 self._pending = None
                 if (
                     self._phase == "closed"
+                    or self._close_requested.is_set()
                     or monotonic() >= self._deadline
                     or response.get_type() != MESSAGE_TYPE_METHOD_RETURN
                     or response.get_sender() != destination
@@ -365,6 +410,7 @@ class _DBusSystemdJobConnection:
         remaining = self._deadline - monotonic()
         if (
             self._phase == "closed"
+            or self._close_requested.is_set()
             or remaining <= 0
             or not self._bus.get_is_connected()
         ):
@@ -389,7 +435,7 @@ class _DBusSystemdJobConnection:
         return HANDLER_RESULT_NOT_YET_HANDLED
 
     def _receive_signal(self, message: Message) -> None:
-        if self._phase == "closed":
+        if self._phase == "closed" or self._close_requested.is_set():
             return
         sender = message.get_sender()
         interface = message.get_interface()
@@ -445,31 +491,48 @@ class _DBusSystemdJobConnection:
         self._failure = None
         self._on_job = None
 
-        def cleanup() -> None:
+        def cleanup() -> bool:
+            self._cleanup_ok = self._release_resources()
+            self._cleanup_done.set()
             try:
-                if self._pending is not None:
-                    _, pending = self._pending
-                    self._pending = None
-                    pending.cancel()
-                if self._timer is not None:
-                    GLib.source_remove(self._timer)
-                    self._timer = None
-                if self._filter_installed:
-                    self._bus.remove_message_filter(self._filter)
-                    self._filter_installed = False
+                if (
+                    self._cleanup_ok
+                    and completed is not None
+                    and not self._close_requested.is_set()
+                    and monotonic() < self._deadline
+                ):
+                    completed()
+                elif failure is not None:
+                    failure()
             except Exception:
-                cleaned = False
-            else:
-                cleaned = True
-            try:
-                # The connection owns both match rules and the subscription.
-                self._bus.close()
-            except Exception:
-                cleaned = False
-            if cleaned and completed is not None and monotonic() < self._deadline:
-                completed()
-            elif failure is not None:
-                failure()
+                pass
+            return GLib.SOURCE_REMOVE
 
-        # libdbus is still dispatching when terminal evidence is received.
-        self._enqueue(cleanup)
+        # libdbus can still be dispatching. Teardown runs in the next idle
+        # callback and never holds the lock used to authorize sends.
+        GLib.idle_add(cleanup)
+
+    def _release_resources(self) -> bool:
+        cleaned = True
+
+        def release(action: Callable[[], object]) -> None:
+            nonlocal cleaned
+            try:
+                action()
+            except Exception:
+                cleaned = False
+
+        if self._pending is not None:
+            _, pending = self._pending
+            self._pending = None
+            release(pending.cancel)
+        if self._timer is not None:
+            timer = self._timer
+            self._timer = None
+            release(lambda: GLib.source_remove(timer))
+        if self._filter_installed:
+            self._filter_installed = False
+            release(lambda: self._bus.remove_message_filter(self._filter))
+        # The connection owns both match rules and the subscription.
+        release(self._bus.close)
+        return cleaned

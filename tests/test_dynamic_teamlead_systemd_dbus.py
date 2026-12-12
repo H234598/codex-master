@@ -153,6 +153,10 @@ def test_private_manager_waits_for_subscription_and_accepts_job_before_reply(
         request = manager.expect(MANAGER_PATH, MANAGER, "GetUnit", "s", UNIT)
         manager.reply(request, "o", UNIT_PATH)
         request = manager.expect(
+            UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "Id"
+        )
+        manager.reply(request, "v", dbus.String(UNIT, variant_level=1))
+        request = manager.expect(
             UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "ActiveState"
         )
         manager.reply(request, "v", dbus.String("active", variant_level=1))
@@ -193,6 +197,10 @@ def test_private_manager_rejects_wrong_active_state_wire_type(
         active = worker.submit(operations.unit_is_active, UNIT)
         request = manager.expect(MANAGER_PATH, MANAGER, "GetUnit", "s", UNIT)
         manager.reply(request, "o", UNIT_PATH)
+        request = manager.expect(
+            UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "Id"
+        )
+        manager.reply(request, "v", dbus.String(UNIT, variant_level=1))
         request = manager.expect(
             UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "ActiveState"
         )
@@ -326,3 +334,121 @@ def test_job_receiver_never_waits_on_glib_dispatcher(private_manager):
     assert isinstance(rejected.get(timeout=2), ValueError)
     assert manager.calls.empty()
     adapter.close()
+
+
+def test_authenticated_manager_cannot_substitute_another_active_unit(private_manager):
+    manager = private_manager
+    adapter = connection(manager)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    other_path = "/org/freedesktop/systemd1/unit/other_2eservice"
+    with ThreadPoolExecutor() as worker:
+        finish_job(manager, worker, operations)
+        active = worker.submit(operations.unit_is_active, UNIT)
+        request = manager.expect(MANAGER_PATH, MANAGER, "GetUnit", "s", UNIT)
+        manager.reply(request, "o", other_path)
+        # This other Unit exists and is active, but its canonical Id differs.
+        request = manager.calls.get(timeout=2)
+        assert request.get_path() == other_path
+        assert request.get_interface() == PROPERTIES
+        assert request.get_member() == "Get"
+        assert request.get_signature() == "ss"
+        interface, property_name = request.get_args_list()
+        assert interface == SYSTEMD + ".Unit"
+        properties = {"Id": "other.service", "ActiveState": "active"}
+        manager.reply(
+            request, "v", dbus.String(properties[property_name], variant_level=1)
+        )
+        with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
+            active.result(timeout=2)
+    assert property_name == "Id"
+    assert manager.calls.empty()
+
+
+def test_close_barrier_has_deadline_and_tears_down_pending_reply(private_manager):
+    manager = private_manager
+    adapter = connection(manager)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    held = Event()
+    release = Event()
+
+    def hold_dispatcher():
+        held.set()
+        release.wait(2)
+
+    with ThreadPoolExecutor() as worker:
+        start = worker.submit(operations.start_unit, UNIT, "fail")
+        request = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        GLib.idle_add(hold_dispatcher)
+        try:
+            assert held.wait(2)
+            assert adapter.close_and_wait(monotonic() + 0.05) is False
+            assert manager.client.get_is_connected()
+            manager.reply(request)
+        finally:
+            release.set()
+        assert adapter.close_and_wait(monotonic() + 2) is True
+        assert not manager.client.get_is_connected()
+        with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
+            start.result(timeout=2)
+    assert manager.calls.empty()
+
+
+def test_cleanup_failure_still_detaches_filter_and_closes_bus(
+    private_manager, monkeypatch
+):
+    manager = private_manager
+    adapter = connection(manager)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    remove_source = GLib.source_remove
+    remove_filter = manager.client.remove_message_filter
+    detached = Event()
+
+    def remove_source_then_report_error(source):
+        assert remove_source(source)
+        raise RuntimeError("timer cleanup error")
+
+    def record_filter_removal(handler):
+        remove_filter(handler)
+        detached.set()
+
+    monkeypatch.setattr(GLib, "source_remove", remove_source_then_report_error)
+    monkeypatch.setattr(manager.client, "remove_message_filter", record_filter_removal)
+    with ThreadPoolExecutor() as worker:
+        start = worker.submit(operations.start_unit, UNIT, "fail")
+        manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        assert adapter.close_and_wait(monotonic() + 2) is False
+        assert detached.is_set()
+        assert not manager.client.get_is_connected()
+        with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
+            start.result(timeout=2)
+    assert manager.calls.empty()
+
+
+def test_close_barrier_respects_deadline_during_cleanup(private_manager, monkeypatch):
+    manager = private_manager
+    adapter = connection(manager)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    remove_filter = manager.client.remove_message_filter
+    cleaning = Event()
+    release = Event()
+
+    def hold_cleanup(handler):
+        cleaning.set()
+        release.wait(2)
+        remove_filter(handler)
+
+    monkeypatch.setattr(manager.client, "remove_message_filter", hold_cleanup)
+    with ThreadPoolExecutor(max_workers=2) as worker:
+        start = worker.submit(operations.start_unit, UNIT, "fail")
+        manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        adapter.close()
+        try:
+            assert cleaning.wait(2)
+            deadline = monotonic() + 0.05
+            waiting = worker.submit(adapter.close_and_wait, deadline)
+            assert waiting.result(timeout=0.5) is False
+        finally:
+            release.set()
+        assert adapter.close_and_wait(monotonic() + 2) is True
+        with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
+            start.result(timeout=2)
