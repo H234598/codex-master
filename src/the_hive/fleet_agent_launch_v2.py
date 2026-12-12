@@ -28,8 +28,8 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 )
 from the_hive.fleet_home_broker_protocol import AgentStartClaim, ChpbMessageKind
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
+from the_hive.fleet_home_broker_system import SOCKET_PATH
 
-_BROKER_ACTIVATION_PATH = "/run/the-hive-home-broker.sock"
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
 _CREDENTIALS = struct.Struct("=iII")
@@ -46,14 +46,14 @@ def _lease_broker_claim(
     _remaining_agent_start_ns(deadline_ns)
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
         connection.settimeout(min(_remaining_agent_start_ns(deadline_ns) / 1e9, 60))
-        connection.connect(_BROKER_ACTIVATION_PATH)
+        connection.connect(SOCKET_PATH)
         connection.setblocking(True)
         credentials = connection.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
         )
         if (
             connection.get_inheritable()
-            or connection.getpeername() != _BROKER_ACTIVATION_PATH
+            or connection.getpeername() != SOCKET_PATH
             or _CREDENTIALS.unpack(credentials) != _SYSTEMD_ACTIVATION_CREDENTIALS
         ):
             raise LauncherError("agent start activation socket is unavailable")

@@ -16,6 +16,7 @@ from the_hive.fleet_home_broker_protocol import (
     ChpbMessageKind,
     validate_chpb_message,
 )
+from the_hive.fleet_home_broker_system import SOCKET_PATH
 
 
 _LABEL = b"system_u:system_r:the_hive_home_broker_t:s0\0"
@@ -41,7 +42,7 @@ def test_prepared_launch_checks_activation_owner_before_single_claim(
             assert 0 < seconds <= 2
 
         def connect(self, target):
-            assert target == "/run/the-hive-home-broker.sock"
+            assert target == SOCKET_PATH == "/run/the-hive-home-broker/broker.sock"
             seen.append("connected")
 
         def setblocking(self, flag):
@@ -51,7 +52,7 @@ def test_prepared_launch_checks_activation_owner_before_single_claim(
             return False
 
         def getpeername(self):
-            return "/run/the-hive-home-broker.sock"
+            return SOCKET_PATH
 
         def getsockopt(self, level, option, _length):
             assert (level, option) == (socket.SOL_SOCKET, socket.SO_PEERCRED)
