@@ -3345,12 +3345,17 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
-def _publish_v1_native_completion(
-    proof: _RootNativeCanaryProof,
-    approval: _activation_journal._V1ActivationBinding,
-    profile: ProfileBinding,
-) -> None:
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootNativeCompletion:
+    proof: _RootNativeCanaryProof
+    receipt: _activation_journal._V1ActivationConsumption
+    profile: ProfileBinding
+
+
+def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     """Publish the completed turn and resume to the installed unit's journal."""
+    proof, receipt, profile = completion.proof, completion.receipt, completion.profile
+    approval = receipt.binding
     native = proof.native
     observed = native.catalog_observed_at
     now = datetime.now(UTC)
@@ -3375,6 +3380,8 @@ def _publish_v1_native_completion(
             encode_control_release_v2(approval.release)
         ).hexdigest(),
         "preparation_sha256": approval.preparation_sha256,
+        "approved_journal_sha256": receipt.approved_sha256,
+        "consumed_journal_sha256": receipt.consumed_sha256,
         "account_id": profile.profile_id,
         "credential_binding_sha256": sha256(
             profile.credential_binding_id.encode("ascii")
@@ -5868,7 +5875,7 @@ def _run_installed_v1_activation(
     inputs: dict,
     participants: tuple[RootHostParticipantBinding, ...],
     cancelled: Event,
-) -> _RootNativeCanaryProof:
+) -> _RootNativeCompletion:
     deadline = inputs["deadline_ns"]
     _pid1_now(deadline)
     release = service._release
@@ -6051,8 +6058,7 @@ def _run_installed_v1_activation(
             deadline_ns=deadline,
             start_guard=partial(_installed_v1_start_effect, service, cancelled),
         )
-    _publish_v1_native_completion(proof, approval, profile)
-    return proof
+    return _RootNativeCompletion(proof, receipt, profile)
 
 
 def run_installed_control2(
@@ -6089,7 +6095,7 @@ def run_installed_control2(
             host, generation, release, _control2_only=True
         )
         cleanup.callback(service.close)
-        stopping = False
+        stopping = closed_after_activation = False
         cancelled = Event()
 
         def stop(*_args: object) -> bool:
@@ -6111,6 +6117,13 @@ def run_installed_control2(
                 _fail("service_disconnected")
             return None
 
+        def close_after_activation() -> bool:
+            nonlocal closed_after_activation
+            if not stopping:
+                closed_after_activation = True
+                stop()
+            return GLib.SOURCE_REMOVE
+
         with ThreadPoolExecutor(max_workers=1) as workers:
             activation = workers.submit(
                 _run_installed_v1_activation,
@@ -6120,7 +6133,9 @@ def run_installed_control2(
                 participants,
                 cancelled,
             )
-            activation.add_done_callback(lambda _finished: GLib.idle_add(stop))
+            activation.add_done_callback(
+                lambda _finished: GLib.idle_add(close_after_activation)
+            )
             try:
                 service.run()
                 if not stopping:
@@ -6129,7 +6144,11 @@ def run_installed_control2(
                 with host._lock:
                     cancelled.set()
                 service.close()
-            return activation.result()
+            completion = activation.result()
+            if not closed_after_activation:
+                _fail("control2_native_completion_interrupted")
+    _publish_v1_native_completion(completion)
+    return completion.proof
 
 
 __all__ = (

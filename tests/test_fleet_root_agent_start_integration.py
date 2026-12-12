@@ -614,7 +614,8 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         )
 
 
-def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnect):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
     inputs.update(
         schema_version=1,
@@ -622,6 +623,21 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
         deadline_ns=monotonic_ns() + 2_000_000_000,
     )
     marker = object()
+    completion = SimpleNamespace(proof=marker)
+    listener_closed = Event()
+    activation_started = Event()
+    published = []
+
+    @contextmanager
+    def listener_scope():
+        try:
+            yield marker
+        finally:
+            listener_closed.set()
+
+    def publish(result):
+        assert listener_closed.is_set()
+        published.append(result)
 
     class Process:
         def read_enforcing(self):
@@ -646,7 +662,10 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
             self.loop = GLib.MainLoop()
 
         def run(self):
-            self.loop.run()
+            if disconnect:
+                assert activation_started.wait(1)
+            else:
+                self.loop.run()
 
         def close(self):
             self.loop.quit()
@@ -659,22 +678,32 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
         assert len(participants) == len(RootHostParticipant)
         assert system_bus.current_thread() is not system_bus.main_thread()
         assert not GLib.MainContext.default().is_owner() and not cancelled.is_set()
-        return marker
+        activation_started.set()
+        return completion
 
     monkeypatch.setattr(system_bus.os, "geteuid", lambda: 0)
     monkeypatch.setattr(system_bus.os, "getegid", lambda: 0)
     monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
     monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", Process)
     monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
-    monkeypatch.setattr(
-        system_bus, "lease_agent_start_listener", lambda: nullcontext(marker)
-    )
+    monkeypatch.setattr(system_bus, "lease_agent_start_listener", listener_scope)
+    monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
+    if disconnect:
+        monkeypatch.setattr(GLib, "idle_add", lambda *_args: None)
     monkeypatch.setattr(
         system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
     )
     monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
     manifest = system_bus.encode_control_release_v2(SPEC)
-    assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
+    if disconnect:
+        with pytest.raises(system_bus.RootSystemBusError, match="service_disconnected"):
+            system_bus.run_installed_control2(manifest, SPEC.payload_version)
+        assert listener_closed.is_set() and not published
+    else:
+        assert (
+            system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
+        )
+        assert published == [completion]
 
 
 def test_native_boot_bus_leaves_disconnect_cleanup_with_its_owner(monkeypatch):
@@ -1271,6 +1300,10 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         "tl-" + "7" * 32,
         "b" * 64,
     )
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    object.__setattr__(receipt, "binding", activation)
+    object.__setattr__(receipt, "approved_sha256", "d" * 64)
+    object.__setattr__(receipt, "consumed_sha256", "e" * 64)
     binding = "hmac-sha256:" + "c" * 64
     profile = system_bus.ProfileBinding("GPT1", binding)
     observed = datetime.now(UTC) - timedelta(
@@ -1286,15 +1319,16 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         if drift == "no-resume"
         else ("4" if drift == "same-invocation" else "5") * 32,
     )
+    completion = system_bus._RootNativeCompletion(proof, receipt, profile)
     if drift is not None:
         with pytest.raises(
             system_bus.RootSystemBusError, match="control2_native_completion_invalid"
         ):
-            system_bus._publish_v1_native_completion(proof, activation, profile)
+            system_bus._publish_v1_native_completion(completion)
         assert capsys.readouterr().out == ""
         return
 
-    system_bus._publish_v1_native_completion(proof, activation, profile)
+    system_bus._publish_v1_native_completion(completion)
     line = capsys.readouterr().out
     prefix, _, encoded = line.partition(" ")
     assert prefix == "HIVE_V1_NATIVE_COMPLETION"
@@ -1306,6 +1340,8 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
             system_bus.encode_control_release_v2(SPEC)
         ).hexdigest(),
         "preparation_sha256": activation.preparation_sha256,
+        "approved_journal_sha256": receipt.approved_sha256,
+        "consumed_journal_sha256": receipt.consumed_sha256,
         "account_id": "GPT1",
         "credential_binding_sha256": sha256(binding.encode("ascii")).hexdigest(),
         "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
