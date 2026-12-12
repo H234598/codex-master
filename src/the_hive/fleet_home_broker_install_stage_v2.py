@@ -92,6 +92,12 @@ def _control_release_host_assets(
         or not prepared.publish_ready
     ):
         raise _InstallStageError("stage_preparation_required")
+    return _project_control_release_host_assets(prepared._tree, canary_mcs_pair)
+
+
+def _project_control_release_host_assets(
+    tree: _StageTree, canary_mcs_pair: str
+) -> tuple[_ControlReleaseHostAsset, ...]:
     try:
         agent = agent_unit_name_for_mcs(canary_mcs_pair)
     except ValueError:
@@ -114,7 +120,7 @@ def _control_release_host_assets(
     try:
         for path, target in source_targets.items():
             *parent, name = path.split("/")
-            member = prepared._tree[tuple(parent)][name]
+            member = tree[tuple(parent)][name]
             expected_mode = (_CANARY_HELPER_MODES | _CANARY_SYSTEMD_MODES)[path]
             if (
                 type(member) is not ReleasePayloadSourceV2
@@ -198,6 +204,12 @@ def _attest_control_release_host_assets(
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Verify installed assets from the pinned filesystem view of the owner."""
     assets = _control_release_host_assets(prepared, canary_mcs_pair=canary_mcs_pair)
+    return _attest_host_asset_projection(root_fd, assets)
+
+
+def _attest_host_asset_projection(
+    root_fd: int, assets: tuple[_ControlReleaseHostAsset, ...]
+) -> tuple[_ControlReleaseHostAssetPin, ...]:
     owner = (0, 0)
     try:
         root = os.fstat(root_fd)
@@ -667,7 +679,9 @@ def _read_generation_file(
         return raw
 
 
-def _require_published_generation(parent: int, digest: str, owner: _Identity) -> None:
+def _require_published_generation(
+    parent: int, digest: str, owner: _Identity
+) -> tuple[ControlReleaseSpecV2, _StageTree]:
     with _open_at(parent, digest, _DIRECTORY_FLAGS) as directory:
         info = os.fstat(directory)
         _require_directory(directory, owner, _identity(info), _PUBLISHED_DIRECTORY_MODE)
@@ -727,6 +741,56 @@ def _require_published_generation(parent: int, digest: str, owner: _Identity) ->
             _PUBLISHED_DIRECTORY_MODE,
             device=info.st_dev,
         )
+        return release, tree
+
+
+def attest_active_control_release_v2(
+    base_fd: int,
+    base_identity: _Identity,
+    system_root_fd: int,
+    expected_manifest_sha256: str,
+    *,
+    canary_mcs_pair: str,
+) -> tuple[ControlReleaseSpecV2, tuple[_ControlReleaseHostAssetPin, ...]]:
+    """Rebuild the Boot evidence from the approved digest and the live PID1 view."""
+    owner = (0, 0)
+    if (
+        (os.geteuid(), os.getegid()) != owner
+        or type(expected_manifest_sha256) is not str
+        or _GENERATION_DIGEST.fullmatch(expected_manifest_sha256) is None
+    ):
+        raise _InstallStageError("stage_pointer_unverified")
+    try:
+        mode = stat.S_IMODE(os.fstat(base_fd).st_mode)
+        if mode not in (0o555, _PUBLISHED_DIRECTORY_MODE):
+            raise _InstallStageError("stage_pointer_unverified")
+        _require_directory(base_fd, owner, base_identity, mode)
+        pointer = _read_pointer_at(base_fd, _CURRENT_POINTER, owner)
+        if pointer is None or pointer[0] != expected_manifest_sha256:
+            raise _InstallStageError("stage_pointer_precondition_failed")
+        with _open_at(base_fd, "generations", _DIRECTORY_FLAGS) as generations:
+            generation_root = _identity(os.fstat(generations))
+            _require_directory(
+                generations, owner, generation_root, _PUBLISHED_DIRECTORY_MODE
+            )
+            if generation_root[0] != base_identity[0]:
+                raise _InstallStageError("stage_pointer_unverified")
+            release, tree = _require_published_generation(
+                generations, expected_manifest_sha256, owner
+            )
+            assets = _project_control_release_host_assets(tree, canary_mcs_pair)
+            pins = _attest_host_asset_projection(system_root_fd, assets)
+            if (
+                _read_pointer_at(base_fd, _CURRENT_POINTER, owner) != pointer
+                or _identity(
+                    os.stat("generations", dir_fd=base_fd, follow_symlinks=False)
+                )
+                != generation_root
+            ):
+                raise _InstallStageError("stage_pointer_precondition_failed")
+    except OSError:
+        raise _InstallStageError("stage_pointer_unverified") from None
+    return release, pins
 
 
 def _switch_active_generation(

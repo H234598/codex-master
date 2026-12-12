@@ -43,6 +43,45 @@ def test_namespace_witness_must_be_the_unique_boot_stdout_record(output):
         boot._namespace_cookie(output, BOOT_ID, INVOCATION_ID)
 
 
+@pytest.mark.parametrize("drift", (None, "missing_asset", "drop_in", "active"))
+def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
+    names = (boot._SOCKET_UNIT, boot._NAMESPACE_UNIT, boot._RELAY_UNIT)
+    pins = tuple(
+        boot._ControlReleaseHostAssetPin(
+            "/usr/lib/systemd/system/" + name, (13, index), 0o644, "a" * 64
+        )
+        for index, name in enumerate(names, 1)
+    )
+    manager_calls = []
+
+    def show(_deadline, action, _properties, separator, name):
+        assert action == "show" and separator == "--"
+        manager_calls.append(name)
+        return (
+            f"Id={name}\n"
+            "LoadState=loaded\n"
+            f"ActiveState={'active' if drift == 'active' else 'inactive'}\n"
+            f"SubState={'running' if drift == 'active' else 'dead'}\n"
+            "InvocationID=\n"
+            f"FragmentPath=/usr/lib/systemd/system/{name}\n"
+            f"DropInPaths={'/etc/systemd/system/foreign.conf' if drift == 'drop_in' else ''}\n"
+            "Job=\n"
+        ).encode("ascii")
+
+    monkeypatch.setattr(boot.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot, "_systemctl", show)
+    deadline = monotonic_ns() + 10**9
+    if drift is None:
+        units = boot.qualify_openai_canary_boot_units(pins, deadline_ns=deadline)
+        assert tuple(unit.name for unit in units) == names == tuple(manager_calls)
+    else:
+        with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_"):
+            boot.qualify_openai_canary_boot_units(
+                pins[1:] if drift == "missing_asset" else pins, deadline_ns=deadline
+            )
+        assert manager_calls == ([] if drift == "missing_asset" else [names[0]])
+
+
 def test_cleanup_targets_the_owned_inode_after_rename_or_collision(tmp_path):
     staged = tmp_path / ".prepared"
     destination = tmp_path / "v1-openai-relay.json"

@@ -18,6 +18,7 @@ from the_hive.fleet_agent_launch_service_v2 import (
 )
 from the_hive.fleet_agent_stdio_v2 import _require_directory
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
+from the_hive.fleet_home_broker_install_stage_v2 import _ControlReleaseHostAssetPin
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.fleet_home_broker_system import DIRECTORY_PATH
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
@@ -129,6 +130,40 @@ def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitS
         return _BootUnitState(active, substate, invocation, bool(fields["Job"]))
     except ValueError:
         raise CanaryProxyError("relay_boot_unit_unverified") from None
+
+
+def qualify_openai_canary_boot_units(
+    installed_assets: tuple[_ControlReleaseHostAssetPin, ...], *, deadline_ns: int
+) -> tuple[OpenAICanaryInstalledUnit, ...]:
+    """Bind the attested relay files to the manager's three inactive units."""
+    if (
+        os.geteuid() != 0
+        or type(installed_assets) is not tuple
+        or any(
+            type(asset) is not _ControlReleaseHostAssetPin for asset in installed_assets
+        )
+    ):
+        raise CanaryProxyError("relay_boot_unit_unverified")
+    units = tuple(
+        OpenAICanaryInstalledUnit(name, f"/usr/lib/systemd/system/{name}", ())
+        for name in (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+    )
+    expected = frozenset(unit.fragment for unit in units)
+    retained = tuple(asset for asset in installed_assets if asset.target in expected)
+    if (
+        len(retained) != len(expected)
+        or frozenset(asset.target for asset in retained) != expected
+        or any(asset.mode != 0o644 for asset in retained)
+    ):
+        raise CanaryProxyError("relay_boot_unit_unverified")
+    for unit in units:
+        initial = _unit_state(unit, deadline_ns)
+        if (initial.active, initial.substate) != (
+            "inactive",
+            "dead",
+        ) or initial.job_present:
+            raise CanaryProxyError("relay_boot_unit_not_inactive")
+    return units
 
 
 def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
