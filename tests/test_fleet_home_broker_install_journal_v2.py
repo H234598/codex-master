@@ -404,3 +404,42 @@ def test_actual_process_exit_after_durable_replace_leaves_no_reissuable_token(
         owner, BINDING, consumed=True
     )
     _assert_restarted_process_denied(root, owner, approved)
+
+
+def test_activation_receipt_claim_is_exact_one_shot_and_nontransferable(prepared_install):
+    root, owner, _path, approved = prepared_install
+    receipt = _consume(root, owner, approved)
+    assert journal._claim_activation_receipt(receipt) is receipt.binding
+    with pytest.raises(journal._InstallActivationError) as caught:
+        journal._claim_activation_receipt(receipt)
+    assert caught.value.code == "install_activation_receipt_invalid"
+    with pytest.raises(TypeError):
+        copy.copy(receipt)
+    with pytest.raises(TypeError):
+        copy.deepcopy(receipt)
+
+
+def _claim_in_fork(receipt, outcomes):
+    try:
+        journal._claim_activation_receipt(receipt)
+        outcomes.put("issued")
+    except journal._InstallActivationError as exc:
+        outcomes.put(exc.code)
+
+
+def test_activation_receipt_from_parent_process_is_denied_in_fork(prepared_install):
+    root, owner, _path, approved = prepared_install
+    receipt = _consume(root, owner, approved)
+    context = multiprocessing.get_context("fork")
+    with closing(context.Queue()) as outcomes:
+        process = context.Process(target=_claim_in_fork, args=(receipt, outcomes))
+        process.start()
+        try:
+            assert outcomes.get(timeout=5) == "install_activation_receipt_invalid"
+            process.join(5)
+            assert process.exitcode == 0
+        finally:
+            if process.is_alive():
+                process.kill()
+                process.join()
+            process.close()

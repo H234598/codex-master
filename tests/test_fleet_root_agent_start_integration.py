@@ -28,6 +28,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 import pytest
 
+from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive import fleet_home_broker_seqpacket as seqpacket
 from the_hive import fleet_root_system_bus as system_bus
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
@@ -615,6 +616,38 @@ def _assert_unclaimed_rejections(private_bus, broker, gateway):
     gateway.send_message(no_reply)
     _assert_no_legacy_wire(gateway)
     assert broker._control2.claimed is False
+
+
+def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
+    root = tmp_path / "private-install-journal"
+    root.mkdir(mode=0o700)
+    lock = root / ".hive-state.lock"
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    owner = activation_journal._InstallJournalOwner(
+        os.geteuid(),
+        (root.stat().st_dev, root.stat().st_ino),
+        (lock.stat().st_dev, lock.stat().st_ino),
+    )
+    binding = activation_journal._V1ActivationBinding(
+        activation_id=permit.activation_id,
+        boot_id=permit.boot_id,
+        release=permit.release,
+        host_generation=permit.host_generation,
+        registry_generation=snapshot.generation,
+        registry_sha256=sha256(registry_raw).hexdigest(),
+        principal_id=permit.canary_principal_id,
+    )
+    approved = activation_journal._activation_journal_bytes(
+        owner, binding, consumed=False
+    )
+    journal_path = root / activation_journal._JOURNAL
+    journal_path.write_bytes(approved)
+    journal_path.chmod(0o600)
+    store = activation_journal._V2InstallActivationJournal(root, owner=owner)
+    return store.consume(
+        binding, expected_approved_sha256=sha256(approved).hexdigest()
+    )
 
 
 @pytest.mark.parametrize(
@@ -1212,6 +1245,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         permit = replace(
                             permit, expires_at_ns=monotonic_ns() + 500_000_000
                         )
+                    activation_receipt = _private_activation_receipt(
+                        tmp_path, permit, snapshot, _fleet_bytes(snapshot)
+                    )
                     if outcome == "pool-control2-late-host-loss":
                         commit_reply = (
                             system_bus.HomeBrokerControlService._commit_control2_reply
@@ -1290,7 +1326,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(
                                 replace(permit, release=replace(SPEC)),
-                                _ACTIVATION_ID,
+                                activation_receipt,
                                 attempt,
                             )
                         with pytest.raises(dbus.DBusException) as absent:
@@ -1351,7 +1387,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             system_bus, "_require_control2_bus", pause_after_filter
                         )
                         arm = pool.submit(
-                            broker._arm_control2, permit, _ACTIVATION_ID, attempt
+                            broker._arm_control2, permit, activation_receipt, attempt
                         )
                         try:
                             assert arming.wait(3)
@@ -1367,7 +1403,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         _assert_unclaimed_rejections(private_bus, broker, gateway)
                     else:
                         completion = broker._arm_control2(
-                            permit, _ACTIVATION_ID, attempt
+                            permit, activation_receipt, attempt
                         )
                     if outcome in fresh_control2:
                         if outcome == "pool-control2-close-fresh":

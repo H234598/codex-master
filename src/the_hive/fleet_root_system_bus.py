@@ -34,6 +34,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive import fleet_home_broker_install_journal_v2 as _activation_journal
 from the_hive.dynamic_teamlead import (
     DynamicTeamleadRequest,
     ProfileBinding,
@@ -2818,6 +2819,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._lock = Lock()
         self._used = False
         self._closed = False
+        self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
 
@@ -3016,6 +3018,17 @@ class _RootAgentStartAttempt(_NonTransferable):
         with self._source.lease_current_selection(deadline_ns=deadline_ns):
             binding = self._source.read_current_binding(deadline_ns=deadline_ns)
             self._require_binding(binding, self._pin.release)
+            activation = self._activation_binding
+            if activation is not None:
+                registry_bytes = self._source._registry_bytes
+                if (
+                    type(registry_bytes) is not bytes
+                    or activation.registry_generation != binding.snapshot_generation
+                    or activation.registry_sha256 != sha256(registry_bytes).hexdigest()
+                    or activation.principal_id != binding.logical_principal_id
+                    or activation.release is not self._pin.release
+                ):
+                    _fail("control2_activation_selection_mismatch")
             mcs_pair = binding.identity.mcs_pair
             with (
                 self._observer.lease_start_unit(
@@ -3859,7 +3872,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def _arm_control2(
         self,
         permit: _Control2GatewayInvocationPermit,
-        activation_id: str,
+        activation_receipt: object,
         attempt: _RootAgentStartAttempt,
     ) -> Event:
         """Arm one externally prepared attempt; retain borrowed inputs until done."""
@@ -3871,12 +3884,23 @@ class HomeBrokerControlService(dbus.service.Object):
             or attempt._observer._host is not self._host
             or attempt._activity is not None
             or type(permit) is not _Control2GatewayInvocationPermit
-            or type(activation_id) is not str
-            or activation_id != permit.activation_id
             or permit.admission
             != RootHostParticipantBinding(
                 RootHostParticipant.SYSTEM_BUS_ADMISSION, self._generation
             )
+        ):
+            _fail("control2_ingress_invalid")
+        # Check receipt fields before the atomic claim so malformed/unrelated
+        # invocation arguments cannot spend a valid activation receipt.
+        if type(activation_receipt) is not _activation_journal._V1ActivationConsumption:
+            _fail("control2_ingress_invalid")
+        activation = activation_receipt.binding
+        if (
+            activation.activation_id != permit.activation_id
+            or activation.boot_id != permit.boot_id
+            or activation.release is not permit.release
+            or activation.host_generation != permit.host_generation
+            or activation.principal_id != permit.canary_principal_id
         ):
             _fail("control2_ingress_invalid")
         deadline_ns = _control2_permit_deadline(
@@ -3884,7 +3908,16 @@ class HomeBrokerControlService(dbus.service.Object):
         )
         _require_control2_admission(self._host, permit)
         _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
+        try:
+            claimed_binding = _activation_journal._claim_activation_receipt(
+                activation_receipt
+            )
+        except _activation_journal._InstallActivationError:
+            _fail("control2_ingress_invalid")
+        if claimed_binding is not activation:
+            _fail("control2_ingress_invalid")
         ingress = _Control2Ingress(permit, attempt, deadline_ns)
+        attempt._activation_binding = claimed_binding
         with self._host._lock:
             if (
                 not self._active

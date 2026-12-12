@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from threading import Lock
 
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
@@ -21,6 +22,8 @@ _JOURNAL = PurePosixPath("install-journal-v2.json")
 _MAX_JOURNAL_BYTES = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
+_ISSUED_RECEIPTS: dict[int, tuple[object, int]] = {}
+_RECEIPT_LOCK = Lock()
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -65,6 +68,24 @@ class _V1ActivationConsumption:
 
     def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("activation consumption receipt is non-transferable")
+
+    def __copy__(self) -> object:
+        raise TypeError("activation consumption receipt is non-transferable")
+
+    def __deepcopy__(self, _memo: object) -> object:
+        raise TypeError("activation consumption receipt is non-transferable")
+
+
+def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
+    """Atomically claim an issued, same-process receipt exactly once."""
+    if type(receipt) is not _V1ActivationConsumption:
+        raise _InstallActivationError("install_activation_receipt_invalid")
+    with _RECEIPT_LOCK:
+        issued = _ISSUED_RECEIPTS.get(id(receipt))
+        if issued is None or issued[0] is not receipt or issued[1] != os.getpid():
+            raise _InstallActivationError("install_activation_receipt_invalid")
+        del _ISSUED_RECEIPTS[id(receipt)]
+    return receipt.binding
 
 
 def _valid_identity(identity: object) -> bool:
@@ -209,4 +230,6 @@ class _V2InstallActivationJournal:
         object.__setattr__(receipt, "binding", binding)
         object.__setattr__(receipt, "approved_sha256", expected_approved_sha256)
         object.__setattr__(receipt, "consumed_sha256", sha256(consumed).hexdigest())
+        with _RECEIPT_LOCK:
+            _ISSUED_RECEIPTS[id(receipt)] = (receipt, os.getpid())
         return receipt
