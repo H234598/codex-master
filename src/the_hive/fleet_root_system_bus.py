@@ -1564,9 +1564,9 @@ def _qualify_pid1_unit_view(
     pid1_root_fd: int,
     host: FleetRootRuntimeHost,
     runner_units: RootHostParticipantBinding,
+    release: ControlReleaseSpecV2,
     release_manifest: bytes,
     expected_manifest_sha256: str,
-    expected_payload_version: str,
     systemd_units_payload: bytes,
     mcs_pair: str,
     approved_host_drop_ins: tuple[_Pid1UnitFileSpec, ...],
@@ -1584,7 +1584,8 @@ def _qualify_pid1_unit_view(
     _pid1_now(deadline_ns)
     generation = _pid1_runner_binding(host, runner_units)
     if (
-        type(release_manifest) is not bytes
+        type(release) is not ControlReleaseSpecV2
+        or type(release_manifest) is not bytes
         or not 0 < len(release_manifest) <= MAX_CHPB_MESSAGE_BYTES
         or type(expected_manifest_sha256) is not str
         or _UNIT_FILE_SHA256.fullmatch(expected_manifest_sha256) is None
@@ -1592,7 +1593,9 @@ def _qualify_pid1_unit_view(
     ):
         _fail("pid1_unit_view_manifest_invalid")
     try:
-        release = decode_control_release_v2(release_manifest, expected_payload_version)
+        confirmed = decode_control_release_v2(release_manifest, release.payload_version)
+        if confirmed != release:
+            _fail("pid1_unit_view_release_invalid")
         members = verify_systemd_units_payload(release, systemd_units_payload)
     except ControlReleaseV2Error:
         _fail("pid1_unit_view_release_invalid")

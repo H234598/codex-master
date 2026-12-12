@@ -5976,6 +5976,7 @@ def _owner_view_manifest(release):
 
     raw = encode_control_release_v2(release)
     return {
+        "release": release,
         "release_manifest": raw,
         "expected_manifest_sha256": hashlib.sha256(raw).hexdigest(),
     }
@@ -6016,7 +6017,6 @@ def owner_unit_view_inputs(pid1_unit_pin_files, tmp_path):
             "host": files.observer._host,
             "runner_units": files.observer._runner_units,
             **_owner_view_manifest(release),
-            "expected_payload_version": release.payload_version,
             "systemd_units_payload": raw_archive,
             "mcs_pair": PID1_AGENT_MCS,
             "approved_host_drop_ins": host_drop_ins,
@@ -6037,7 +6037,7 @@ def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
     files, _, release, inputs = owner_unit_view_inputs
     view = _issue_owner_unit_view(inputs)
     assert type(view) is system_bus._Pid1UnitViewAttestation
-    assert type(view.release) is type(release) and view.release == release
+    assert view.release is release
     assert view.runner_units is inputs["runner_units"]
     assert view.boot_id == _PID1_UNIT_TEST_BOOT
     assert view.file_identities == tuple(
@@ -6059,6 +6059,7 @@ def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
         "manifest_bound",
         "manifest_encoding",
         "payload_version",
+        "release_object_drift",
         "wrong_role_digest",
         "archive_shape",
         "mcs",
@@ -6079,7 +6080,18 @@ def test_owner_unit_view_denies_unpinned_or_unapproved_inputs_before_open(
     host_drop_ins = inputs["approved_host_drop_ins"]
     changes = {
         "manifest_sha": {"expected_manifest_sha256": "0" * 64},
-        "payload_version": {"expected_payload_version": "wrong-version"},
+        "payload_version": {
+            "release": replace(release, payload_version="wrong-version")
+        },
+        "release_object_drift": {
+            "release": replace(
+                release,
+                payloads=(
+                    *release.payloads[:-1],
+                    replace(release.payloads[-1], sha256="0" * 64),
+                ),
+            ),
+        },
         "mcs": {"mcs_pair": "c01,c3"},
         "runner_role": {
             "runner_units": RootHostParticipantBinding(
