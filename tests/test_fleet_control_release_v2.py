@@ -638,6 +638,38 @@ def test_offline_build_produces_four_canonical_bundles_and_manifest():
             verified[0].mode = 0o600
 
 
+def test_host_asset_install_checks_all_existing_files_before_publishing(tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    root = tmp_path / "host"
+    target_dir = root / "usr" / "libexec"
+    target_dir.mkdir(parents=True, mode=0o755)
+    member = stage.ReleasePayloadSourceV2("helper", 0o555, b"verified contents")
+    assets = tuple(
+        stage._ControlReleaseHostAsset(f"/usr/libexec/{name}", member)
+        for name in ("agent", "broker")
+    )
+    agent, broker = (target_dir / name for name in ("agent", "broker"))
+    broker.write_bytes(b"foreign contents!")
+    broker.chmod(0o555)
+    owner = (os.geteuid(), os.getegid())
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with pytest.raises(stage._InstallStageError):
+            stage._install_host_asset_projection(root_fd, assets, owner)
+        assert not agent.exists()
+        assert broker.read_bytes() == b"foreign contents!"
+
+        broker.unlink()
+        (installed,) = stage._install_host_asset_projection(root_fd, assets[:1], owner)
+        result = stage._install_host_asset_projection(root_fd, assets, owner)
+        assert result[0] == installed
+        assert stage._install_host_asset_projection(root_fd, assets, owner) == result
+        assert set(target_dir.iterdir()) == {agent, broker}
+    finally:
+        os.close(root_fd)
+
+
 def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
     from the_hive import fleet_home_broker_install_stage_v2 as stage
 

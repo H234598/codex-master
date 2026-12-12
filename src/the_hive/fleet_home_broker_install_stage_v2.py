@@ -145,13 +145,7 @@ def _read_host_asset_pin(
             child_fd = lease.enter_context(
                 _open_at(parent_fd, component, _DIRECTORY_FLAGS)
             )
-            directory = os.fstat(child_fd)
-            if (
-                not stat.S_ISDIR(directory.st_mode)
-                or (directory.st_uid, directory.st_gid) != owner
-                or directory.st_mode & 0o022
-            ):
-                raise _InstallStageError("release_host_assets_unverified")
+            directory = _require_host_asset_directory(child_fd, owner)
             paths.append((parent_fd, component, directory))
             parent_fd = child_fd
         with _open_at(parent_fd, name, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK) as fd:
@@ -207,19 +201,103 @@ def _attest_control_release_host_assets(
     return _attest_host_asset_projection(root_fd, assets)
 
 
+def install_control_release_v2_host_assets(
+    root_fd: int,
+    prepared: _PreparedControlReleaseGeneration,
+    *,
+    canary_mcs_pair: str,
+) -> tuple[_ControlReleaseHostAssetPin, ...]:
+    """Install the first release's verified files into the installer's PID1 view.
+
+    The exclusive installer prepares the fixed parent directories beforehand.
+    An interrupted install can recheck and reuse already published files.
+    """
+    owner = (0, 0)
+    if (os.geteuid(), os.getegid()) != owner:
+        raise _InstallStageError("release_host_assets_unverified")
+    assets = _control_release_host_assets(prepared, canary_mcs_pair=canary_mcs_pair)
+    return _install_host_asset_projection(root_fd, assets, owner)
+
+
+def _install_host_asset_projection(
+    root_fd: int, assets: tuple[_ControlReleaseHostAsset, ...], owner: _Identity
+) -> tuple[_ControlReleaseHostAssetPin, ...]:
+    filesystem = LocalFleetHomeV2Filesystem()
+    try:
+        _require_host_asset_directory(root_fd, owner)
+        with ExitStack() as lease:
+            missing = []
+            pins = {}
+            for asset in assets:
+                *directories, name = asset.target.removeprefix("/").split("/")
+                parent = root_fd
+                for component in directories:
+                    parent = lease.enter_context(
+                        _open_at(parent, component, _DIRECTORY_FLAGS)
+                    )
+                    _require_host_asset_directory(parent, owner)
+                try:
+                    os.stat(name, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    missing.append((asset, parent, name))
+                else:
+                    pin = _read_host_asset_pin(root_fd, asset, owner)
+                    pins[pin.target] = pin.identity
+
+            for asset, parent, name in missing:
+                member = asset.member
+                temporary = ".the-hive-v2-" + token_hex(16)
+                with filesystem.lease_written_file_at(
+                    parent, temporary, member.data, member.mode, *owner
+                ) as staged:
+                    identity = _identity(_require_file(staged, owner, member))
+                    try:
+                        named = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
+                        if _identity(named) != identity:
+                            raise _InstallStageError("release_host_assets_unverified")
+                        filesystem.rename_noreplace_at(parent, temporary, name)
+                    finally:
+                        try:
+                            remains = os.stat(
+                                temporary, dir_fd=parent, follow_symlinks=False
+                            )
+                        except FileNotFoundError:
+                            pass
+                        else:
+                            if _identity(remains) == identity:
+                                os.unlink(temporary, dir_fd=parent)
+                    os.fsync(parent)
+                    pins[asset.target] = identity
+
+            result = tuple(
+                _read_host_asset_pin(root_fd, asset, owner) for asset in assets
+            )
+            if any(pins[pin.target] != pin.identity for pin in result):
+                raise _InstallStageError("release_host_assets_unverified")
+            return result
+    except (OSError, FleetHomeV2CutoverError):
+        raise _InstallStageError("release_host_assets_unverified") from None
+
+
+def _require_host_asset_directory(descriptor: int, owner: _Identity) -> os.stat_result:
+    directory = os.fstat(descriptor)
+    if (
+        not stat.S_ISDIR(directory.st_mode)
+        or (directory.st_uid, directory.st_gid) != owner
+        or directory.st_mode & 0o022
+    ):
+        raise _InstallStageError("release_host_assets_unverified")
+    return directory
+
+
 def _attest_host_asset_projection(
     root_fd: int, assets: tuple[_ControlReleaseHostAsset, ...]
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     owner = (0, 0)
     try:
-        root = os.fstat(root_fd)
-        if (
-            (os.geteuid(), os.getegid()) != owner
-            or not stat.S_ISDIR(root.st_mode)
-            or (root.st_uid, root.st_gid) != owner
-            or root.st_mode & 0o022
-        ):
+        if (os.geteuid(), os.getegid()) != owner:
             raise _InstallStageError("release_host_assets_unverified")
+        _require_host_asset_directory(root_fd, owner)
         return tuple(_read_host_asset_pin(root_fd, asset, owner) for asset in assets)
     except OSError:
         raise _InstallStageError("release_host_assets_unverified") from None
