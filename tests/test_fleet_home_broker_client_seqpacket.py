@@ -1,6 +1,6 @@
 from array import array
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 import copy
 from functools import wraps
@@ -208,7 +208,7 @@ def test_agent_start_concrete_client_denies_bad_rights_or_truncation(
         os.close(source)
 
 
-@pytest.mark.parametrize("field", ["pid", "uid", "gid", "security_label"])
+@pytest.mark.parametrize("field", ["uid", "gid", "security_label"])
 @_on_agent_start_worker
 def test_agent_start_concrete_client_rejects_foreign_numeric_or_full_label(
     tmp_path, field
@@ -216,8 +216,9 @@ def test_agent_start_concrete_client_rejects_foreign_numeric_or_full_label(
     source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
 
-    def verify(*_args, **_kwargs):
-        pytest.fail("foreign packet was passed to the trusted verifier")
+    def verify(_responder, _pidfd, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        return True
 
     responder = _local_agent_start_responder()
     value = getattr(responder, field)
@@ -243,7 +244,7 @@ def test_agent_start_concrete_client_rejects_foreign_numeric_or_full_label(
 
 @pytest.mark.parametrize("decision", [False, 1, KeyboardInterrupt()])
 @_on_agent_start_worker
-def test_agent_start_concrete_client_requires_verifier_and_releases_both_fds(
+def test_agent_start_rejects_negative_verifier_before_claim_and_closes_pidfd(
     tmp_path,
     decision,
 ):
@@ -261,7 +262,13 @@ def test_agent_start_concrete_client_requires_verifier_and_releases_both_fds(
         return decision
 
     try:
-        with left, right, _reply_to_claim(right, b"reply", [source]):
+        with left, right:
+            for option in (socket.SO_PASSCRED, socket.SO_PASSSEC, 76):
+                left.setsockopt(socket.SOL_SOCKET, option, 1)
+            right.sendmsg(
+                [b"queued response"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [source]))],
+            )
             baseline = len(os.listdir("/proc/self/fd"))
             transport = _agent_transport(
                 left,
@@ -275,6 +282,8 @@ def test_agent_start_concrete_client_requires_verifier_and_releases_both_fds(
             )
             with pytest.raises(error), transport.lease_frame(AGENT_CLAIM):
                 pytest.fail("a negative verifier decision entered the lease")
+            with pytest.raises(BlockingIOError):
+                right.recv(4096, socket.MSG_DONTWAIT)
             (pidfd,) = seen
             with pytest.raises(OSError):
                 os.fstat(pidfd)
@@ -312,40 +321,111 @@ def test_agent_start_concrete_client_rejects_an_authenticated_replay(tmp_path):
         os.close(source)
 
 
-@_on_agent_start_worker
-def test_agent_start_concrete_client_rejects_reply_from_exited_native_sender(
-    tmp_path,
-    monkeypatch,
-):
-    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
-    script = """
+_NATIVE_RESPONSE_SENDER = """
 import socket, sys
 from array import array
 with socket.socket(fileno=int(sys.argv[1])) as conn:
-    assert conn.recv(4096)
-    conn.sendmsg([b"reply"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [int(sys.argv[2])]))])
+    mode = sys.argv[3]
+    if mode.startswith("reply"):
+        assert conn.recv(4096)
+        conn.sendmsg([b"reply"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [int(sys.argv[2])]))])
+    if mode in {"hold", "reply-hold"}:
+        sys.stdin.buffer.read(1)
 """
+
+
+@contextmanager
+def _native_responder(connection, source_fd, mode):
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _NATIVE_RESPONSE_SENDER,
+            str(connection.fileno()),
+            str(source_fd),
+            mode,
+        ],
+        pass_fds=(connection.fileno(), source_fd),
+        stdin=subprocess.PIPE,
+    )
     try:
-        with (
-            left,
-            right,
-            subprocess.Popen(
-                [sys.executable, "-c", script, str(right.fileno()), str(source)],
-                pass_fds=(right.fileno(), source),
-            ) as child,
-        ):
-            right.close()
+        yield child
+    finally:
+        child.stdin.close()
+        try:
+            child.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.wait()
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "expected-child",
+        "foreign-child",
+        "expired-before",
+        "exit-during-verifier",
+        "exit-after-packet",
+    ],
+)
+@_on_agent_start_worker
+def test_agent_start_preclaim_pidfd_pins_exact_native_responder(
+    tmp_path,
+    monkeypatch,
+    outcome,
+):
+    mode = {
+        "expected-child": "reply-hold",
+        "foreign-child": "hold",
+        "expired-before": "exit",
+        "exit-during-verifier": "hold",
+        "exit-after-packet": "reply-exit",
+    }[outcome]
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right, ExitStack() as children:
+            # Prove a pre-enabled option on the borrowed socket is actively disabled.
+            left.setsockopt(socket.SOL_SOCKET, 76, 1)
+            child = children.enter_context(_native_responder(right, source, mode))
+            if outcome == "foreign-child":
+                foreign = children.enter_context(
+                    _native_responder(right, source, "reply-hold")
+                )
+                assert foreign.pid != child.pid
+            if outcome == "expired-before":
+                assert child.wait(timeout=2) == 0
+            elif outcome != "exit-during-verifier":
+                right.close()
+
             baseline = len(os.listdir("/proc/self/fd"))
+            seen = []
             wait_io = client_seqpacket._wait_agent_start_io
 
             def wait_for_exit(connection, event, deadline):
-                if event == client_seqpacket.select.POLLIN:
+                if (
+                    outcome == "exit-after-packet"
+                    and event == client_seqpacket.select.POLLIN
+                ):
                     assert child.wait(timeout=2) == 0
                 return wait_io(connection, event, deadline)
 
-            def verify(*_args, **_kwargs):
-                pytest.fail("an exited sender reached the Root verifier")
+            def verify(responder, pidfd, *, deadline_ns):
+                assert outcome != "expired-before"
+                assert responder.pid == child.pid and monotonic_ns() < deadline_ns
+                assert not os.get_inheritable(pidfd)
+                assert left.getsockopt(socket.SOL_SOCKET, 76) == 0
+                expected_line = f"Pid:\t{child.pid}".encode()
+                assert (
+                    expected_line
+                    in Path(f"/proc/self/fdinfo/{pidfd}").read_bytes().splitlines()
+                )
+                seen.append(pidfd)
+                if outcome == "exit-during-verifier":
+                    child.terminate()
+                    assert child.wait(timeout=2) < 0
+                return True
 
             monkeypatch.setattr(client_seqpacket, "_wait_agent_start_io", wait_for_exit)
             transport = _agent_transport(
@@ -354,8 +434,35 @@ with socket.socket(fileno=int(sys.argv[1])) as conn:
                 verify_responder=verify,
                 deadline_ns=monotonic_ns() + 2_000_000_000,
             )
-            with pytest.raises(BrokerClientError), transport.lease_frame(AGENT_CLAIM):
-                pytest.fail("an exited sender entered the lease")
+            if outcome == "expected-child":
+                with transport.lease_frame(AGENT_CLAIM) as frame:
+                    (home_fd,) = frame.cmsgs[0].fds
+                    assert frame.payload == b"reply"
+                    assert os.fstat(home_fd).st_ino == os.fstat(source).st_ino
+                    assert os.fstat(seen[0])
+                with pytest.raises(OSError):
+                    os.fstat(home_fd)
+            else:
+                reason = {
+                    "foreign-child": "identity drifted",
+                    "expired-before": "pidfd is unavailable",
+                    "exit-during-verifier": "responder is not live",
+                    "exit-after-packet": "responder is not live",
+                }[outcome]
+                with (
+                    pytest.raises(BrokerClientError, match=reason),
+                    transport.lease_frame(AGENT_CLAIM),
+                ):
+                    pytest.fail("an unauthenticated sender entered the lease")
+            if outcome in {"expired-before", "exit-during-verifier"}:
+                with pytest.raises(BlockingIOError):
+                    right.recv(1, socket.MSG_DONTWAIT)
+            if outcome == "expired-before":
+                assert not seen
+            else:
+                (pidfd,) = seen
+                with pytest.raises(OSError):
+                    os.fstat(pidfd)
             assert len(os.listdir("/proc/self/fd")) == baseline
     finally:
         os.close(source)
@@ -367,7 +474,6 @@ with socket.socket(fileno=int(sys.argv[1])) as conn:
         ("duplicate", "ancillary data is invalid"),
         ("wrong-level", "ancillary data is invalid"),
         ("alias", "descriptor is invalid"),
-        ("wrong-pid", "pidfd does not match"),
     ],
 )
 @_on_agent_start_worker
@@ -378,65 +484,52 @@ def test_agent_start_concrete_client_rejects_malformed_kernel_evidence(
     reason,
 ):
     responder = _local_agent_start_responder()
-    with subprocess.Popen(
-        [sys.executable, "-c", "import time; time.sleep(10)"]
-    ) as child:
-        try:
-            home_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            pidfd = home_fd if case == "alias" else os.pidfd_open(child.pid)
-            control = [
-                (
-                    socket.SOL_SOCKET,
-                    socket.SCM_CREDENTIALS,
-                    client_seqpacket._UCRED.pack(
-                        responder.pid, responder.uid, responder.gid
-                    ),
-                ),
-                (socket.SOL_SOCKET, 3, responder.security_label),
-                (socket.SOL_SOCKET, 4, array("i", [pidfd]).tobytes()),
-                (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [home_fd]).tobytes()),
-            ]
-            if case == "duplicate":
-                control.append(control[2])
-            if case == "wrong-level":
-                control.append((1234, 3, b"unrecognized"))
-            connection = SimpleNamespace(
-                sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
-                recvmsg=lambda *_args: (b"payload", control, 0, None),
-            )
-            monkeypatch.setattr(
-                client_seqpacket,
-                "_require_connected_agent_start_socket",
-                lambda _connection: None,
-            )
-            monkeypatch.setattr(
-                client_seqpacket,
-                "_enable_agent_start_authentication",
-                lambda _connection: (4, 3),
-            )
-            monkeypatch.setattr(
-                client_seqpacket, "_wait_agent_start_io", lambda *_args: None
-            )
-
-            def verify(*_args, **_kwargs):
-                pytest.fail("invalid kernel evidence reached the Root verifier")
-
-            transport = _agent_transport(
-                connection,
-                responder=responder,
-                verify_responder=verify,
-                deadline_ns=monotonic_ns() + 2_000_000_000,
-            )
-            with (
-                pytest.raises(BrokerClientError, match=reason),
-                transport.lease_frame(AGENT_CLAIM),
-            ):
-                pytest.fail("invalid kernel evidence entered the frame lease")
-            for fd in {pidfd, home_fd}:
-                with pytest.raises(OSError):
-                    os.fstat(fd)
-        finally:
-            child.terminate()
+    pidfd = os.pidfd_open(responder.pid)
+    home_fd = (
+        pidfd
+        if case == "alias"
+        else os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    )
+    control = [
+        (
+            socket.SOL_SOCKET,
+            socket.SCM_CREDENTIALS,
+            client_seqpacket._UCRED.pack(responder.pid, responder.uid, responder.gid),
+        ),
+        (socket.SOL_SOCKET, 3, responder.security_label),
+        (socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [home_fd]).tobytes()),
+    ]
+    if case == "duplicate":
+        control.append(control[2])
+    if case == "wrong-level":
+        control.append((1234, 3, b"unrecognized"))
+    connection = SimpleNamespace(
+        sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
+        recvmsg=lambda *_args: (b"payload", control, 0, None),
+    )
+    monkeypatch.setattr(
+        client_seqpacket,
+        "_require_connected_agent_start_socket",
+        lambda _connection: None,
+    )
+    monkeypatch.setattr(
+        client_seqpacket, "_enable_agent_start_authentication", lambda _connection: 3
+    )
+    monkeypatch.setattr(client_seqpacket, "_wait_agent_start_io", lambda *_args: None)
+    monkeypatch.setattr(client_seqpacket.os, "pidfd_open", lambda *_args: pidfd)
+    transport = _agent_transport(
+        connection,
+        responder=responder,
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+    )
+    with (
+        pytest.raises(BrokerClientError, match=reason),
+        transport.lease_frame(AGENT_CLAIM),
+    ):
+        pytest.fail("invalid kernel evidence entered the frame lease")
+    for fd in {pidfd, home_fd}:
+        with pytest.raises(OSError):
+            os.fstat(fd)
 
 
 @_on_agent_start_worker
@@ -511,15 +604,20 @@ def test_agent_start_concrete_client_closes_known_rights_if_response_expires(
                 deadline_ns=monotonic_ns() + 2_000_000_000,
             )
             check_deadline = client_seqpacket._remaining_agent_start_ns
-            checks = 0
+            capture_rights = client_seqpacket._owned_agent_start_rights
+            seen_response = False
+
+            def capture(received):
+                nonlocal seen_response
+                seen_response = True
+                return capture_rights(received)
 
             def expired(deadline):
-                nonlocal checks
-                checks += 1
-                if checks == 2:
+                if seen_response:
                     raise TimeoutError("expired after recvmsg")
                 return check_deadline(deadline)
 
+            monkeypatch.setattr(client_seqpacket, "_owned_agent_start_rights", capture)
             monkeypatch.setattr(client_seqpacket, "_remaining_agent_start_ns", expired)
             with pytest.raises(TimeoutError), transport.lease_frame(AGENT_CLAIM):
                 pytest.fail("the expired lease was exposed")
@@ -533,7 +631,6 @@ def test_agent_start_duplicate_and_partial_fds_close_after_response_interruption
     monkeypatch,
 ):
     rights = array("i", [40, 40, 41]).tobytes() + b"x"
-    pidfds = array("i", [41, 42]).tobytes() + b"x"
     events = []
     connection = SimpleNamespace(
         sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
@@ -541,7 +638,6 @@ def test_agent_start_duplicate_and_partial_fds_close_after_response_interruption
             b"payload",
             [
                 (socket.SOL_SOCKET, socket.SCM_RIGHTS, rights),
-                (socket.SOL_SOCKET, 4, pidfds),
             ],
             socket.MSG_CTRUNC,
             None,
@@ -565,15 +661,25 @@ def test_agent_start_duplicate_and_partial_fds_close_after_response_interruption
     monkeypatch.setattr(
         client_seqpacket,
         "_enable_agent_start_authentication",
-        lambda _connection: (4, 3),
+        lambda _connection: 3,
     )
     monkeypatch.setattr(client_seqpacket, "_wait_agent_start_io", lambda *_args: None)
     monkeypatch.setattr(
         client_seqpacket, "_authenticate_agent_start_frame", interrupted
     )
-    monkeypatch.setattr(client_seqpacket, "os", SimpleNamespace(close=close))
+    monkeypatch.setattr(
+        client_seqpacket, "_require_live_responder_pidfd", lambda *_args: None
+    )
+    monkeypatch.setattr(
+        client_seqpacket,
+        "os",
+        SimpleNamespace(
+            close=close, pidfd_open=lambda *_args: 42, get_inheritable=lambda _fd: False
+        ),
+    )
     transport = _agent_transport(
         connection,
+        verify_responder=lambda *_args, **_kwargs: True,
         deadline_ns=monotonic_ns() + 2_000_000_000,
     )
     with pytest.raises(KeyboardInterrupt) as caught, transport.lease_frame(AGENT_CLAIM):
@@ -608,7 +714,7 @@ def test_agent_start_concrete_client_never_retries_unconfirmed_claim_send(
     monkeypatch.setattr(
         client_seqpacket,
         "_enable_agent_start_authentication",
-        lambda _connection: (4, 3),
+        lambda _connection: 3,
     )
     transport = _agent_transport(
         connection,

@@ -135,9 +135,9 @@ class AgentStartResponderIdentity:
 class AgentStartResponderVerifier(Protocol):
     """Verify the prepared Root unit, invocation, release and proc label.
 
-    Work on the exact live packet sender's borrowed pidfd, with independently
-    verified inputs. Never close or retain the pidfd. The packet body is not
-    part of this authority decision.
+    Qualify the independently expected broker under its live borrowed pidfd
+    before the Claim. Include the prepared process start identity. Borrow only
+    for the call and leave ownership with the exchange.
     """
 
     def __call__(
@@ -181,18 +181,22 @@ def _linux_socket_number(name: str, x86_64_uapi: int) -> int:
     raise BrokerClientError("agent start packet authentication is unsupported")
 
 
-def _enable_agent_start_authentication(connection: socket.socket) -> tuple[int, int]:
+def _enable_agent_start_authentication(connection: socket.socket) -> int:
     # Linux x86_64 UAPI socket constants for CPython builds without the exports.
     pass_pidfd = _linux_socket_number("SO_PASSPIDFD", 76)
-    scm_pidfd = _linux_socket_number("SCM_PIDFD", 4)
     scm_security = _linux_socket_number("SCM_SECURITY", 3)
-    if len({socket.SCM_RIGHTS, socket.SCM_CREDENTIALS, scm_pidfd, scm_security}) != 4:
+    if len({socket.SCM_RIGHTS, socket.SCM_CREDENTIALS, scm_security}) != 3:
         raise BrokerClientError("agent start packet authentication is unsupported")
-    for option in (socket.SO_PASSCRED, socket.SO_PASSSEC, pass_pidfd):
-        connection.setsockopt(socket.SOL_SOCKET, option, 1)
-        if connection.getsockopt(socket.SOL_SOCKET, option) != 1:
+    # Keep pidfd ownership local. Python's recvmsg error cleanup owns SCM_RIGHTS.
+    for option, value in (
+        (pass_pidfd, 0),
+        (socket.SO_PASSCRED, 1),
+        (socket.SO_PASSSEC, 1),
+    ):
+        connection.setsockopt(socket.SOL_SOCKET, option, value)
+        if connection.getsockopt(socket.SOL_SOCKET, option) != value:
             raise BrokerClientError("agent start packet authentication is unavailable")
-    return scm_pidfd, scm_security
+    return scm_security
 
 
 def _raw_fds(data: bytes) -> tuple[int, ...]:
@@ -200,7 +204,7 @@ def _raw_fds(data: bytes) -> tuple[int, ...]:
     return tuple(fd for (fd,) in _RIGHTS_INT.iter_unpack(data[:complete_bytes]))
 
 
-def _owned_agent_start_fds(received: object, scm_pidfd: int) -> tuple[int, ...]:
+def _owned_agent_start_rights(received: object) -> tuple[int, ...]:
     if (
         type(received) is not tuple
         or len(received) < 2
@@ -213,15 +217,14 @@ def _owned_agent_start_fds(received: object, scm_pidfd: int) -> tuple[int, ...]:
             for item in received[1]
             if type(item) is tuple and len(item) == 3
             if type(item[0]) is int and type(item[1]) is int and type(item[2]) is bytes
-            if item[0] == socket.SOL_SOCKET
-            and item[1] in (socket.SCM_RIGHTS, scm_pidfd)
+            if item[0] == socket.SOL_SOCKET and item[1] == socket.SCM_RIGHTS
             for fd in _raw_fds(item[2])
             if fd >= 0
         )
     )
 
 
-def _require_live_packet_pidfd(pidfd: int, expected_pid: int) -> None:
+def _require_live_responder_pidfd(pidfd: int, expected_pid: int) -> None:
     poller = select.poll()
     poller.register(pidfd, select.POLLIN)
     if poller.poll(0):
@@ -240,8 +243,7 @@ def _require_live_packet_pidfd(pidfd: int, expected_pid: int) -> None:
 def _authenticate_agent_start_frame(
     received: object,
     expected: AgentStartResponderIdentity,
-    verify_responder: AgentStartResponderVerifier,
-    scm_pidfd: int,
+    pidfd: int,
     scm_security: int,
     deadline_ns: int,
 ) -> AgentStartFrame:
@@ -256,7 +258,7 @@ def _authenticate_agent_start_frame(
         or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
     ):
         raise BrokerClientError("agent start response is invalid or truncated")
-    required = {socket.SCM_CREDENTIALS, scm_pidfd, scm_security, socket.SCM_RIGHTS}
+    required = {socket.SCM_CREDENTIALS, scm_security, socket.SCM_RIGHTS}
     data_by_type: dict[int, bytes] = {}
     for item in ancillary:
         if type(item) is not tuple or len(item) != 3:
@@ -283,22 +285,13 @@ def _authenticate_agent_start_frame(
         or label != expected.security_label
     ):
         raise BrokerClientError("agent start response responder identity drifted")
-    home_data, pid_data = data_by_type[socket.SCM_RIGHTS], data_by_type[scm_pidfd]
-    if len(home_data) != _RIGHTS_INT.size or len(pid_data) != _RIGHTS_INT.size:
+    home_data = data_by_type[socket.SCM_RIGHTS]
+    if len(home_data) != _RIGHTS_INT.size:
         raise BrokerClientError("agent start response descriptor count is invalid")
-    (home_fd,), (pidfd,) = _RIGHTS_INT.unpack(home_data), _RIGHTS_INT.unpack(pid_data)
-    if (
-        home_fd == pidfd
-        or min(home_fd, pidfd) < 0
-        or os.get_inheritable(home_fd)
-        or os.get_inheritable(pidfd)
-    ):
+    (home_fd,) = _RIGHTS_INT.unpack(home_data)
+    if home_fd == pidfd or home_fd < 0 or os.get_inheritable(home_fd):
         raise BrokerClientError("agent start response descriptor is invalid")
-    _require_live_packet_pidfd(pidfd, expected.pid)
-    _remaining_agent_start_ns(deadline_ns)
-    if verify_responder(expected, pidfd, deadline_ns=deadline_ns) is not True:
-        raise BrokerClientError("agent start response Root verification failed")
-    _require_live_packet_pidfd(pidfd, expected.pid)
+    _require_live_responder_pidfd(pidfd, expected.pid)
     _remaining_agent_start_ns(deadline_ns)
     rights = AgentStartCmsg(socket.SOL_SOCKET, socket.SCM_RIGHTS, (home_fd,))
     return AgentStartFrame(payload, (rights,), False, False)
@@ -326,8 +319,10 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
     """Use one independently confirmed socket and authenticate its reply sender.
 
     The caller confirms the exact connected endpoint before construction,
-    keeps it open through the exchange, and closes it afterwards. Enter on
-    a cooperative non-main worker. Both received FDs are owned through exit.
+    keeps it exclusively through the exchange, and closes it afterwards. The
+    caller establishes that the broker and agent lack CAP_SYS_ADMIN and any
+    authority to forge PID credentials in the relevant namespaces. Enter on a
+    cooperative non-main worker. The transport owns its pidfd and Home rights.
     """
 
     def __init__(
@@ -360,8 +355,8 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
                 "agent start connection has already exchanged a claim"
             )
         received = None
-        owned_fds = None
-        scm_pidfd = 0
+        owned_rights = None
+        pidfd = None
         failure = None
         try:
             if type(claim) is not AgentStartClaim:
@@ -373,14 +368,35 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
             except (ValueError, OSError) as exc:
                 raise BrokerClientError("agent start connection is invalid") from exc
             try:
-                scm_pidfd, scm_security = _enable_agent_start_authentication(
-                    self._connection
-                )
+                scm_security = _enable_agent_start_authentication(self._connection)
             except OSError as exc:
                 raise BrokerClientError(
                     "agent start packet authentication is unavailable"
                 ) from exc
+            try:
+                pidfd = os.pidfd_open(self._responder.pid, 0)
+                if os.get_inheritable(pidfd):
+                    raise BrokerClientError(
+                        "agent start responder pidfd is inheritable"
+                    )
+                _require_live_responder_pidfd(pidfd, self._responder.pid)
+            except (AttributeError, OSError) as exc:
+                raise BrokerClientError(
+                    "agent start responder pidfd is unavailable"
+                ) from exc
             _wait_agent_start_io(self._connection, select.POLLOUT, self._deadline_ns)
+            _remaining_agent_start_ns(self._deadline_ns)
+            if (
+                self._verify_responder(
+                    self._responder, pidfd, deadline_ns=self._deadline_ns
+                )
+                is not True
+            ):
+                raise BrokerClientError(
+                    "agent start Root responder verification failed"
+                )
+            _require_live_responder_pidfd(pidfd, self._responder.pid)
+            _remaining_agent_start_ns(self._deadline_ns)
             sent = self._connection.sendmsg(
                 [payload], [], socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
             )
@@ -391,16 +407,16 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
                 MAX_CHPB_MESSAGE_BYTES + 1,
                 socket.CMSG_SPACE(_UCRED.size)
                 + socket.CMSG_SPACE(len(self._responder.security_label))
-                + 2 * socket.CMSG_SPACE(_RIGHTS_INT.size),
+                + socket.CMSG_SPACE(_RIGHTS_INT.size),
                 socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
             )
-            owned_fds = _owned_agent_start_fds(received, scm_pidfd)
+            owned_rights = _owned_agent_start_rights(received)
             _remaining_agent_start_ns(self._deadline_ns)
+            _require_live_responder_pidfd(pidfd, self._responder.pid)
             yield _authenticate_agent_start_frame(
                 received,
                 self._responder,
-                self._verify_responder,
-                scm_pidfd,
+                pidfd,
                 scm_security,
                 self._deadline_ns,
             )
@@ -408,9 +424,11 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
             failure = exc
             raise
         finally:
-            if owned_fds is None:
-                owned_fds = _owned_agent_start_fds(received, scm_pidfd)
-            _close_agent_start_fds(owned_fds, failure)
+            if owned_rights is None:
+                owned_rights = _owned_agent_start_rights(received)
+            if pidfd is not None and pidfd not in owned_rights:
+                owned_rights += (pidfd,)
+            _close_agent_start_fds(owned_rights, failure)
 
     def fstat(self, fd: int) -> FdStat:
         observed = os.fstat(fd)
