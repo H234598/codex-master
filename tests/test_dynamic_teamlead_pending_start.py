@@ -26,6 +26,7 @@ UNIT = r"the-hive-agent@c1\x2cc9.service"
 PRIOR = "a" * 32
 INVOCATION = "b" * 32
 HOME = DirectoryIdentity(10, 20, 0o40700)
+PRINCIPAL_ID = "tl-" + "a" * 32
 
 
 class Operations:
@@ -72,16 +73,18 @@ def case():
         "the-hive-agent@.service",
         "/usr/libexec/the-hive-agent-launcher",
     )
-    broker = BrokerIdentity("tl-a", 5, "c1,c9", "slot", 6, "b" * 64, "c" * 64, 7)
-    binding = PendingStartBinding(release, 8, "tl-a", broker, HOME, "d" * 64, 111, 112)
+    broker = BrokerIdentity(PRINCIPAL_ID, 5, "c1,c9", "slot", 6, "b" * 64, "c" * 64, 7)
+    binding = PendingStartBinding(
+        release, 8, PRINCIPAL_ID, broker, HOME, "d" * 64, 0, 0
+    )
     return (
         binding,
         Pid1PreStart(UNIT, "inactive", PRIOR, 10),
-        Pid1PostStart(UNIT, INVOCATION, 30, 40, 50, 31),
+        Pid1PostStart(UNIT, INVOCATION, 30, 40, 50, 31, 61184, 61185),
         AgentStartPeerObservation(
             101,
-            111,
-            112,
+            61184,
+            61185,
             200,
             30,
             40,
@@ -148,7 +151,7 @@ def test_claim_moves_live_fd_to_sender_during_start(prior, case, io):
     assert result.binding == case[0]
     assert result.unit_name == UNIT
     assert result.principal == PrincipalBinding(
-        "tl-a", 5, 50, 30, 40, INVOCATION, "c1,c9", 7
+        PRINCIPAL_ID, 5, 50, 30, 40, INVOCATION, "c1,c9", 7
     )
     record.abort()
     record.disconnect()
@@ -170,7 +173,18 @@ def test_claim_without_submitted_start_consumes_record(case, io):
 
 @pytest.mark.parametrize(
     "delta",
-    ["release", "snapshot", "logical", "fence", "policy", "mcs", "preparation", "home"],
+    [
+        "release",
+        "release_payload",
+        "snapshot",
+        "logical",
+        "fence",
+        "policy",
+        "mcs",
+        "preparation",
+        "home",
+        "backing_owner",
+    ],
 )
 def test_claim_binding_drift_is_terminal(delta, case, io):
     binding = case[0]
@@ -189,7 +203,11 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
             ),
         ),
         "snapshot": replace(binding, snapshot_generation=9),
-        "logical": replace(binding, logical_principal_id="tl-b"),
+        "logical": replace(
+            binding,
+            logical_principal_id="tl-" + "b" * 32,
+            identity=replace(binding.identity, agent_id="tl-" + "b" * 32),
+        ),
         "fence": replace(binding, identity=replace(binding.identity, fencing_epoch=8)),
         "policy": replace(
             binding, identity=replace(binding.identity, policy_generation=8)
@@ -197,6 +215,7 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
         "mcs": replace(binding, identity=replace(binding.identity, mcs_pair="c2,c9")),
         "preparation": replace(binding, preparation_ref="e" * 64),
         "home": replace(binding, home=replace(binding.home, ino=21)),
+        "backing_owner": replace(binding, backing_uid=65534),
     }[delta]
     record = prepare(case, io)
     submit(record, io)
@@ -222,7 +241,7 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
         ("selinux_context", "system_u:system_r:the_hive_agent_t:s0:c2,c9"),
     ],
 )
-def test_peer_must_match_independent_pid1_and_pinned_creds(field, value, case, io):
+def test_peer_must_match_independent_pid1_observation(field, value, case, io):
     record = prepare(case, io)
     submit(record, io)
     with pytest.raises(PendingStartError):
@@ -449,4 +468,72 @@ def test_prepare_can_expire_during_fstat(case, io):
     operations.before_stat = advance_clock
     with pytest.raises(PendingStartError):
         prepare(case, io)
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("runtime_id", [61201, 62101])
+def test_same_preparation_accepts_independently_observed_dynamic_identity(
+    runtime_id, case, io
+):
+    record = prepare(case, io)
+    submit(record, io)
+    post = replace(case[2], agent_uid=runtime_id, agent_gid=runtime_id)
+    peer = replace(case[3], uid=runtime_id, gid=runtime_id)
+    assert claim(record, case, post=post, peer=peer).home_fd == io[1]
+
+
+@pytest.mark.parametrize("field", ["agent_uid", "agent_gid"])
+@pytest.mark.parametrize("bad_id", [0, -1, True, 2**32 - 1])
+def test_independent_post_start_posix_id_has_strict_bounds(field, bad_id, case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    post = replace(case[2], **{field: bad_id})
+    peer_field = "uid" if field == "agent_uid" else "gid"
+    peer = replace(case[3], **{peer_field: int(bad_id)})
+    with pytest.raises(PendingStartError):
+        claim(record, case, post=post, peer=peer)
+    assert_closed_once(io)
+
+
+def test_peer_cannot_choose_its_own_dynamic_uid(case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    post = replace(case[2], agent_uid=61201, agent_gid=61201)
+    peer = replace(case[3], uid=62101, gid=61201)
+    with pytest.raises(PendingStartError):
+        claim(record, case, post=post, peer=peer)
+    assert_closed_once(io)
+
+
+def test_nobody_owned_home_is_pinned_independently_of_the_runtime_ids(case, io):
+    binding = replace(case[0], backing_uid=65534, backing_gid=65534)
+    io[0].stat = replace(io[0].stat, uid=65534, gid=65534)
+    record = prepare(case, io, binding=binding)
+    submit(record, io)
+    result = claim(record, case, binding=binding)
+    assert result.home_fd == io[1]
+    assert result.binding == binding
+
+
+@pytest.mark.parametrize("field", ["uid", "gid"])
+def test_nobody_owned_home_rejects_even_root_owner_drift(field, case, io):
+    binding = replace(case[0], backing_uid=65534, backing_gid=65534)
+    io[0].stat = replace(io[0].stat, uid=65534, gid=65534)
+    record = prepare(case, io, binding=binding)
+    submit(record, io)
+    io[0].stat = replace(io[0].stat, **{field: 0})
+    with pytest.raises(PendingStartError):
+        claim(record, case, binding=binding)
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("legacy_id", ["tl-a", "g01", "tl-" + "0" * 31 + "g"])
+def test_prepare_rejects_legacy_or_noncanonical_logical_id(legacy_id, case, io):
+    binding = replace(
+        case[0],
+        logical_principal_id=legacy_id,
+        identity=replace(case[0].identity, agent_id=legacy_id),
+    )
+    with pytest.raises(PendingStartError):
+        prepare(case, io, binding=binding)
     assert_closed_once(io)

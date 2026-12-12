@@ -17,7 +17,6 @@ from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     FdStat,
     _validate_directory_identity,
-    _validate_fd_stat,
 )
 from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_GENERATION,
@@ -28,6 +27,11 @@ from the_hive.fleet_home_broker_protocol import (
     validate_principal_binding,
 )
 
+from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE
+
+
+_MAX_POSIX_ID = 2**32 - 2
+
 
 class PendingStartError(ValueError):
     """The record could not be prepared, advanced, claimed or cleaned up."""
@@ -37,8 +41,9 @@ class PendingStartError(ValueError):
 class PendingStartBinding:
     """Trusted start selection and reference to its pre-opened Home preparation.
 
-    The preparation owner issues the reference and binds it to this Home and
-    selection. The composition supplies the current trusted binding at claim.
+    The preparation owner issues the reference and pins the authorized Home
+    backing owner and selection. The composition supplies the current trusted
+    binding at claim.
     It cannot be obtained by substituting the new principal into an old WAL
     transaction or HomeAttestation.
     """
@@ -49,8 +54,8 @@ class PendingStartBinding:
     identity: BrokerIdentity
     home: DirectoryIdentity
     preparation_ref: str
-    agent_uid: int
-    agent_gid: int
+    backing_uid: int
+    backing_gid: int
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -73,9 +78,10 @@ class Pid1PostStart:
 
     started_at_ns is the observed start of this invocation in the same
     monotonic clock domain, not the unit's transition to active or job success.
-    The observer must bind the unit generation and cgroup identity to that
-    invocation. The separate peer observation must come from the claimant's
-    pidfd-associated process, credentials and security label.
+    The observer must bind the unit generation, cgroup identity and assigned
+    runtime UID/GID to that invocation using an independent trusted source.
+    The separate peer observation comes from the claimant's pidfd-associated
+    process, credentials and security label.
     """
 
     unit_name: str
@@ -84,6 +90,8 @@ class Pid1PostStart:
     cgroup_ino: int
     unit_generation: int
     started_at_ns: int
+    agent_uid: int
+    agent_gid: int
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -130,13 +138,24 @@ def _clock(operations: PendingStartOperations) -> int:
 
 
 def _require_home(
-    operations: PendingStartOperations, fd: int, expected: DirectoryIdentity
+    operations: PendingStartOperations, fd: int, binding: PendingStartBinding
 ) -> None:
     try:
-        observed = _validate_fd_stat(operations.fstat(fd))
+        observed = operations.fstat(fd)
+        if type(observed) is not FdStat:
+            raise PendingStartError("pending_start_home_stat_invalid")
+        directory = _validate_directory_identity(
+            DirectoryIdentity(observed.dev, observed.ino, observed.mode)
+        )
     except Exception:
         raise PendingStartError("pending_start_home_unverified") from None
-    if DirectoryIdentity(observed.dev, observed.ino, observed.mode) != expected:
+    if (
+        directory != binding.home
+        or type(observed.uid) is not int
+        or observed.uid != binding.backing_uid
+        or type(observed.gid) is not int
+        or observed.gid != binding.backing_gid
+    ):
         raise PendingStartError("pending_start_home_changed")
 
 
@@ -154,10 +173,11 @@ def _prepare_unit(binding: PendingStartBinding, pre: Pid1PreStart) -> str:
         or type(binding.release) is not ControlReleaseSpecV2
         or type(binding.identity) is not BrokerIdentity
         or type(binding.logical_principal_id) is not str
+        or _RUNTIME_PRINCIPAL_ID_RE.fullmatch(binding.logical_principal_id) is None
         or binding.logical_principal_id != binding.identity.agent_id
         or not _is_bounded(binding.snapshot_generation, 1, MAX_CHPB_GENERATION)
-        or not _is_bounded(binding.agent_uid, 1, 2**32 - 2)
-        or not _is_bounded(binding.agent_gid, 1, 2**32 - 2)
+        or not _is_bounded(binding.backing_uid, 0, _MAX_POSIX_ID)
+        or not _is_bounded(binding.backing_gid, 0, _MAX_POSIX_ID)
     ):
         raise PendingStartError("pending_start_binding_invalid")
     try:
@@ -204,8 +224,7 @@ def _principal_for(
 
 def _require_peer(
     peer: AgentStartPeerObservation,
-    binding: PendingStartBinding,
-    unit_name: str,
+    post: Pid1PostStart,
     principal: PrincipalBinding,
 ) -> None:
     if (
@@ -213,9 +232,9 @@ def _require_peer(
         or not _is_bounded(peer.pid, 1, 2**31 - 1)
         or not _is_bounded(peer.start_time, 1, 2**64 - 1)
         or type(peer.uid) is not int
-        or peer.uid != binding.agent_uid
+        or peer.uid != post.agent_uid
         or type(peer.gid) is not int
-        or peer.gid != binding.agent_gid
+        or peer.gid != post.agent_gid
         or type(peer.cgroup_dev) is not int
         or peer.cgroup_dev != principal.cgroup_dev
         or type(peer.cgroup_ino) is not int
@@ -223,7 +242,7 @@ def _require_peer(
         or type(peer.service_generation) is not int
         or peer.service_generation != principal.unit_generation
         or type(peer.unit_name) is not str
-        or peer.unit_name != unit_name
+        or peer.unit_name != post.unit_name
         or type(peer.invocation_id) is not str
         or peer.invocation_id != principal.invocation_id
         or type(peer.mcs_pair) is not str
@@ -262,7 +281,7 @@ class PendingStart:
             now = _clock(operations)
             if not pre.observed_at_ns <= now < deadline_ns:
                 raise PendingStartError("pending_start_prepare_timing_invalid")
-            _require_home(operations, home_fd, binding.home)
+            _require_home(operations, home_fd, binding)
             prepared_at_ns = _clock(operations)
             if not now <= prepared_at_ns < deadline_ns:
                 raise PendingStartError("pending_start_prepare_timing_invalid")
@@ -370,6 +389,8 @@ class PendingStart:
                 type(post) is not Pid1PostStart
                 or type(post.unit_name) is not str
                 or post.unit_name != self._unit_name
+                or not _is_bounded(post.agent_uid, 1, _MAX_POSIX_ID)
+                or not _is_bounded(post.agent_gid, 1, _MAX_POSIX_ID)
                 or not _is_timestamp(post.started_at_ns)
                 or not submitted_at_ns < post.started_at_ns <= now
             ):
@@ -377,8 +398,8 @@ class PendingStart:
             principal = _principal_for(self._binding, post)
             if principal.invocation_id in ("0" * 32, self._pre.prior_invocation_id):
                 raise PendingStartError("pending_start_invocation_stale")
-            _require_peer(peer, self._binding, self._unit_name, principal)
-            _require_home(self._operations, fd, self._binding.home)
+            _require_peer(peer, post, principal)
+            _require_home(self._operations, fd, self._binding)
             result = ClaimedStart(self._binding, self._unit_name, principal, fd)
             if _clock(self._operations) >= self._deadline_ns:
                 raise PendingStartError("pending_start_expired")
