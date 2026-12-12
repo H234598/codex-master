@@ -1,0 +1,104 @@
+module the_hive_home_broker 2.0;
+
+require {
+    type init_t;
+    attribute domain;
+    attribute file_type;
+    attribute exec_type;
+    attribute mcs_constrained_type;
+    role system_r;
+    class process transition;
+    class process2 nnp_transition;
+    class file { append create entrypoint execute getattr map open read rename setattr unlink write };
+    class dir { add_name create getattr open read remove_name rename rmdir search setattr write };
+    class sock_file { create getattr setattr unlink write };
+    class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
+    class fd use;
+}
+
+type the_hive_home_broker_t;
+typeattribute the_hive_home_broker_t domain;
+type the_hive_home_broker_exec_t;
+typeattribute the_hive_home_broker_exec_t exec_type;
+typeattribute the_hive_home_broker_exec_t file_type;
+type the_hive_home_broker_package_t;
+typeattribute the_hive_home_broker_package_t file_type;
+type the_hive_home_broker_config_t;
+typeattribute the_hive_home_broker_config_t file_type;
+type the_hive_home_broker_state_t;
+typeattribute the_hive_home_broker_state_t file_type;
+type the_hive_home_broker_runtime_t;
+typeattribute the_hive_home_broker_runtime_t file_type;
+type the_hive_home_broker_socket_t;
+typeattribute the_hive_home_broker_socket_t file_type;
+type the_hive_home_broker_stdio_t;
+typeattribute the_hive_home_broker_stdio_t file_type;
+
+# Control2 already pins this domain. Gateway transport policy is separate.
+type the_hive_control_t;
+typeattribute the_hive_control_t domain;
+
+type the_hive_agent_t;
+typeattribute the_hive_agent_t domain;
+typeattribute the_hive_agent_t mcs_constrained_type;
+type the_hive_agent_exec_t;
+typeattribute the_hive_agent_exec_t exec_type;
+typeattribute the_hive_agent_exec_t file_type;
+type the_hive_agent_home_t;
+typeattribute the_hive_agent_home_t file_type;
+
+type the_hive_v1_openai_relay_t;
+typeattribute the_hive_v1_openai_relay_t domain;
+type the_hive_v1_openai_relay_exec_t;
+typeattribute the_hive_v1_openai_relay_exec_t exec_type;
+typeattribute the_hive_v1_openai_relay_exec_t file_type;
+
+role system_r types { the_hive_home_broker_t the_hive_agent_t the_hive_v1_openai_relay_t the_hive_control_t };
+
+type_transition init_t the_hive_home_broker_exec_t:process the_hive_home_broker_t;
+type_transition init_t the_hive_agent_exec_t:process the_hive_agent_t;
+type_transition init_t the_hive_v1_openai_relay_exec_t:process the_hive_v1_openai_relay_t;
+allow init_t the_hive_home_broker_t:process transition;
+allow init_t the_hive_agent_t:process transition;
+allow init_t the_hive_v1_openai_relay_t:process transition;
+allow init_t the_hive_home_broker_t:process2 nnp_transition;
+allow init_t the_hive_agent_t:process2 nnp_transition;
+allow init_t the_hive_v1_openai_relay_t:process2 nnp_transition;
+allow init_t the_hive_home_broker_exec_t:file { execute getattr map open read };
+allow init_t the_hive_agent_exec_t:file { execute getattr map open read };
+allow init_t the_hive_v1_openai_relay_exec_t:file { execute getattr map open read };
+allow the_hive_home_broker_t the_hive_home_broker_exec_t:file entrypoint;
+allow the_hive_agent_t the_hive_agent_exec_t:file entrypoint;
+allow the_hive_v1_openai_relay_t the_hive_v1_openai_relay_exec_t:file entrypoint;
+
+allow the_hive_home_broker_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_home_broker_t the_hive_home_broker_package_t:file { getattr map open read };
+allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
+allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };
+allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create getattr open read rename setattr unlink write };
+
+# The prepare owner adds the exact MCS categories after attesting the Home.
+allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };
+allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr map open read rename setattr unlink write };
+allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
+
+# Linux mediates UNIX SEQPACKET through the unix_stream_socket class.
+# The path-label rules do not authorize a connectto to every init_t socket.
+type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
+allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr remove_name search write };
+allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
+allow the_hive_home_broker_t init_t:fd use;
+allow the_hive_home_broker_t init_t:unix_stream_socket { accept getattr getopt read setopt shutdown write };
+allow the_hive_agent_t the_hive_home_broker_runtime_t:dir search;
+allow the_hive_agent_t the_hive_home_broker_socket_t:sock_file write;
+allow the_hive_agent_t self:unix_stream_socket { connect create getattr getopt read setopt shutdown write };
+allow the_hive_agent_t the_hive_home_broker_t:fd use;
+
+# The stdio listener is created by the broker, so connectto is to that domain.
+type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_stdio_t "v1-stdio.sock";
+allow the_hive_home_broker_t the_hive_home_broker_runtime_t:dir { add_name getattr open remove_name search write };
+allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink };
+allow the_hive_home_broker_t self:unix_stream_socket { accept bind create getattr getopt listen read setopt shutdown write };
+allow the_hive_agent_t the_hive_home_broker_stdio_t:sock_file write;
+allow the_hive_agent_t the_hive_home_broker_t:unix_stream_socket connectto;

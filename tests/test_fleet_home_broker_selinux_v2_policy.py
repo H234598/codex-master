@@ -1,0 +1,104 @@
+from pathlib import Path
+import re
+import shutil
+import subprocess
+
+import pytest
+
+
+ROOT = Path(__file__).parents[1]
+POLICY = ROOT / "systemd/v2/selinux/the_hive_home_broker"
+AGENT = "the_hive_agent_t"
+BROKER = "the_hive_home_broker_t"
+RELAY = "the_hive_v1_openai_relay_t"
+RUNTIME = "the_hive_home_broker_runtime_t"
+CHPB = "the_hive_home_broker_socket_t"
+STDIO = "the_hive_home_broker_stdio_t"
+HOME = "the_hive_agent_home_t"
+
+
+def _rules() -> set[tuple[str, str, str, str]]:
+    policy = POLICY.with_suffix(".te").read_text()
+    rules = set()
+    for line in policy.splitlines():
+        if line.startswith("allow "):
+            match = re.fullmatch(r"allow (\w+) (\w+):(\w+) (.*);", line)
+            assert match is not None, line
+            origin, target, kind, permissions = match.groups()
+            rules.update(
+                (origin, target, kind, name)
+                for name in permissions.strip("{} ").split()
+            )
+    return rules
+
+
+def test_v2_socket_boundaries() -> None:
+    rules = _rules()
+    policy = POLICY.with_suffix(".te").read_text()
+    assert f'type_transition init_t {RUNTIME}:sock_file {CHPB} "broker.sock";' in policy
+    assert (
+        f'type_transition {BROKER} {RUNTIME}:sock_file {STDIO} "v1-stdio.sock";'
+        in policy
+    )
+    assert {rule for rule in rules if rule[0] == AGENT and rule[2] == "sock_file"} == {
+        (AGENT, CHPB, "sock_file", "write"),
+        (AGENT, STDIO, "sock_file", "write"),
+    }
+    assert {rule for rule in rules if rule[0] == AGENT and rule[3] == "connectto"} == {
+        (AGENT, BROKER, "unix_stream_socket", "connectto"),
+    }
+    assert (BROKER, "init_t", "unix_stream_socket", "accept") in rules
+    assert (AGENT, BROKER, "fd", "use") in rules
+
+
+def test_v2_home_and_relay_boundaries() -> None:
+    rules = _rules()
+    policy = POLICY.with_suffix(".te").read_text()
+    assert f"typeattribute {AGENT} mcs_constrained_type;" in policy
+    assert f"typeattribute {BROKER} mcs_constrained_type;" not in policy
+    assert {rule for rule in rules if rule[:2] == (BROKER, HOME)} == {
+        (BROKER, HOME, "dir", "getattr"),
+        (BROKER, HOME, "dir", "search"),
+    }
+    assert (AGENT, HOME, "file", "write") in rules
+    assert {rule for rule in rules if rule[0] == RELAY} == {
+        (RELAY, "the_hive_v1_openai_relay_exec_t", "file", "entrypoint"),
+    }
+    assert not {
+        rule for rule in rules if rule[2] in {"capability", "filesystem", "tcp_socket"}
+    }
+
+
+def test_v2_exact_file_contexts() -> None:
+    contexts = POLICY.with_suffix(".fc").read_text()
+    assert r"/run/the-hive-home-broker/broker\.sock -s " in contexts
+    assert r"/run/the-hive-home-broker/v1-stdio\.sock -s " in contexts
+    assert "/run/the-hive-home-broker -d " in contexts
+    assert "/usr/libexec/the-hive-v1-openai-relay -- " in contexts
+    assert "the-hive-home-broker\\.sock" not in contexts
+    assert "/run/the-hive-agent/home" not in contexts
+
+    (home_rule,) = (
+        line.split()[0] for line in contexts.splitlines() if f":{HOME}:" in line
+    )
+    for allowed in ("c0,c1", "c9,c1023/config.toml", "c100,c1000/sessions/item"):
+        assert re.fullmatch(home_rule, f"/var/lib/private/the-hive-agent-{allowed}")
+    for denied in ("c00,c1", "c2,c1024", "c2,c3.extra", "c2,c3x/sessions/item"):
+        assert not re.fullmatch(home_rule, f"/var/lib/private/the-hive-agent-{denied}")
+
+
+def test_v2_module_and_file_contexts_package(tmp_path: Path) -> None:
+    checkmodule = shutil.which("checkmodule")
+    package = shutil.which("semodule_package")
+    if checkmodule is None or package is None:
+        pytest.skip("Fedora SELinux module compiler tools are unavailable")
+
+    mod = tmp_path / POLICY.with_suffix(".mod").name
+    pp = tmp_path / POLICY.with_suffix(".pp").name
+    subprocess.run(
+        [checkmodule, "-M", "-m", "-o", mod, POLICY.with_suffix(".te")], check=True
+    )
+    subprocess.run(
+        [package, "-o", pp, "-m", mod, "-f", POLICY.with_suffix(".fc")], check=True
+    )
+    assert pp.stat().st_size > mod.stat().st_size
