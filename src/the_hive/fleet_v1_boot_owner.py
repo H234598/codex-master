@@ -1,0 +1,295 @@
+"""Prepare one installed v1 activation in the privileged install owner."""
+
+from dataclasses import asdict, replace
+from datetime import UTC, datetime
+from hashlib import file_digest, sha256
+import os
+import stat
+
+from the_hive import fleet_home_broker_install_journal_v2 as journal
+from the_hive import fleet_root_system_bus as root
+from the_hive.dynamic_teamlead import ProfileBinding
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketPeer,
+    require_gateway_socket_peer,
+)
+from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.fleet_home_broker_install_stage_v2 import (
+    _ControlReleaseHostAsset,
+    _attest_active_control_release_with_systemd_archive,
+    _read_host_asset_pin,
+)
+from the_hive.fleet_openai_canary_boot import (
+    OpenAICanaryInstalledUnit,
+    qualify_openai_canary_boot_units,
+    qualify_v1_gateway_boot_units,
+)
+from the_hive.fleet_v1_boot_preparation import (
+    encode_v1_boot_preparation,
+    v1_boot_inputs_sha256,
+)
+from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
+
+
+def prepare_installed_v1_boot(
+    *,
+    host: root.FleetRootRuntimeHost,
+    owner: journal._InstallJournalOwner,
+    expected_manifest_sha256: str,
+    activation_id: str,
+    pending: PendingStartBinding,
+    home_parent: root.DirectoryIdentity,
+    profile: ProfileBinding,
+    usage: UsageEvidenceV2,
+    queen_mcp_peer: GatewaySocketPeer,
+    broker_group: int,
+    vendor_drop_in: _ControlReleaseHostAsset | None,
+    deadline_ns: int,
+) -> tuple[journal._V1ActivationBinding, str, bytes]:
+    """Qualify the owner's evidence and return exact bytes for independent approval.
+
+    The Home and Queen owners supply their qualified binding and peer. The
+    installed state, active release, PID1 view and fresh quota are rechecked
+    here. The caller retains the install lease and rollback witness through
+    approval and publication.
+    """
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or type(host) is not root.FleetRootRuntimeHost
+        or type(pending) is not PendingStartBinding
+        or type(profile) is not ProfileBinding
+        or profile.profile_id != "GPT1"
+        or type(broker_group) is not int
+        or not 0 < broker_group < 2**32 - 1
+    ):
+        root._fail("control2_boot_activation_invalid")
+    started = root._pid1_now(deadline_ns)
+    wall_time = datetime.now(UTC)
+    quota = current_account_quota(usage, account_id="GPT1", now=wall_time)
+    if (
+        quota is None
+        or deadline_ns - started
+        >= (quota.expires_at - wall_time).total_seconds() * 10**9
+    ):
+        root._fail("control2_boot_activation_invalid")
+    initial = host.snapshot()
+    if (
+        not initial.reconciled
+        or initial.admission_stopped
+        or initial.host_generation != 1
+        or initial.active_principals_or_agents
+        or initial.active_leases_or_reservations
+        or initial.pending_registry_or_broker_transactions
+        or initial.pending_recoveries
+    ):
+        root._fail("control2_boot_activation_invalid")
+    with host._lock:
+        participants = host._bindings
+    runner = next(
+        item
+        for item in participants
+        if item.participant is root.RootHostParticipant.RUNNER_UNITS
+    )
+
+    journal._V2InstallActivationJournal(root._V1_BOOT_STATE_ROOT, owner=owner)
+    registry = root.RootFleetV2RegistryStore(
+        root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity
+    )
+    with registry._lease_current_snapshot() as snapshot:
+        raw_registry = registry._read_bytes()
+        if (
+            root._decode_pool_snapshot(raw_registry) != snapshot
+            or pending.snapshot_generation != snapshot.generation
+        ):
+            root._fail("control2_activation_selection_mismatch")
+        registry._state._verify_held_existing_locks()
+    require_gateway_socket_peer(queen_mcp_peer)
+    executable = root._validate_executable_pin(pending.executable)
+    if (
+        pending.identity.agent_id != pending.logical_principal_id
+        or pending.identity.executable_fingerprint != executable.fingerprint
+        or (pending.backing_uid, pending.backing_gid) != (65534, 65534)
+        or pending.home.dev != home_parent.dev
+    ):
+        root._fail("control2_boot_activation_invalid")
+
+    process = root._NativePid1ProcessOperations()
+    unit_name = root.agent_unit_name_for_mcs(pending.identity.mcs_pair)
+    with (
+        process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS) as pid1_root,
+        process._lease(
+            root._openat2,
+            pid1_root,
+            "usr/lib/the-hive-home-broker",
+            root._DIRECTORY_FLAGS,
+        ) as installed,
+        process.lease_pidfd(queen_mcp_peer.pid) as peer,
+        root._RootAgentStartAttempt._lease_native_system_bus() as bus,
+        root._lease_installed_v1_home_parent(pid1_root, pending, home_parent),
+    ):
+        info = os.fstat(installed)
+        release, installed_assets, archive = (
+            _attest_active_control_release_with_systemd_archive(
+                installed,
+                (info.st_dev, info.st_ino),
+                pid1_root,
+                expected_manifest_sha256,
+                canary_mcs_pair=pending.identity.mcs_pair,
+            )
+        )
+        boot = root._read_pid1_unit_boot_id(pid1_root)
+        if (
+            release != pending.release
+            or boot != root._control2_boot_id()
+            or executable.path == release.launcher_path
+            or root.pidfs_identity(peer)
+            != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode)
+        ):
+            root._fail("control2_boot_activation_invalid")
+        with (
+            process.lease_proc_root() as proc_root,
+            process.lease_proc_pid(proc_root, queen_mcp_peer.pid) as proc,
+        ):
+            credentials = process.read_pid1_start_proc(proc)
+            if (credentials.effective_uid, credentials.effective_gid) != (
+                queen_mcp_peer.uid,
+                queen_mcp_peer.gid,
+            ):
+                root._fail("control2_boot_activation_invalid")
+        root._require_control2_pidfd(peer, queen_mcp_peer.pid)
+        with process._lease(
+            root._openat2,
+            pid1_root,
+            executable.path[1:],
+            root._FILE_FLAGS | os.O_NONBLOCK,
+        ) as fd:
+            before = os.fstat(fd)
+            mode = stat.S_IMODE(before.st_mode)
+            if (
+                not stat.S_ISREG(before.st_mode)
+                or mode not in (0o555, 0o755)
+                or (before.st_uid, before.st_gid, before.st_nlink) != (0, 0, 1)
+            ):
+                root._fail("control2_boot_activation_invalid")
+            with os.fdopen(fd, "rb", closefd=False) as executable_file:
+                fingerprint = file_digest(executable_file, "sha256").hexdigest()
+            after = os.fstat(fd)
+            if fingerprint != executable.fingerprint or (
+                before.st_ctime_ns,
+                before.st_size,
+            ) != (after.st_ctime_ns, after.st_size):
+                root._fail("control2_boot_activation_invalid")
+
+        if (
+            vendor_drop_in is not None
+            and vendor_drop_in.target != root._FEDORA_SERVICE_DROP_IN
+        ):
+            root._fail("control2_boot_activation_invalid")
+        vendor = (
+            _read_host_asset_pin(pid1_root, vendor_drop_in, (0, 0))
+            if vendor_drop_in is not None
+            else None
+        )
+        manager = root._Pid1BootManager(
+            root._Pid1StartObserver(
+                bus, str(bus.get_name_owner(root._SYSTEMD_NAME)), host, runner
+            )
+        )
+        relay = qualify_openai_canary_boot_units(
+            installed_assets,
+            service_drop_in=vendor,
+            deadline_ns=deadline_ns,
+            manager=manager,
+        )
+        gateway = qualify_v1_gateway_boot_units(
+            installed_assets,
+            service_drop_in=vendor,
+            deadline_ns=deadline_ns,
+            manager=manager,
+        )
+        fragment = root._PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+        instance_drop_in = (
+            f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
+        )
+        pins = {asset.target: asset for asset in installed_assets}
+        if vendor is not None:
+            pins[vendor.target] = vendor
+        drop_ins = ((vendor.target,) if vendor is not None else ()) + (
+            instance_drop_in,
+        )
+        agent = manager.unit_state(
+            OpenAICanaryInstalledUnit(unit_name, fragment, drop_ins), deadline_ns
+        )
+        if (agent.active, agent.substate) != ("inactive", "dead") or agent.job_present:
+            root._fail("control2_boot_activation_invalid")
+        view = root._qualify_pid1_unit_view(
+            pid1_root_fd=pid1_root,
+            host=host,
+            runner_units=runner,
+            release=release,
+            release_manifest=root.encode_control_release_v2(release),
+            expected_manifest_sha256=expected_manifest_sha256,
+            systemd_units_payload=archive,
+            mcs_pair=pending.identity.mcs_pair,
+            approved_host_drop_ins=tuple(
+                root._Pid1UnitFileSpec(path, pins[path].mode, pins[path].sha256, "host")
+                for path in drop_ins
+            ),
+            observed_fragment_path=fragment,
+            observed_drop_in_paths=drop_ins,
+            deadline_ns=deadline_ns,
+        )
+        if view.boot_id != boot or view.file_identities != tuple(
+            pins[path].identity for path in (fragment, *drop_ins)
+        ):
+            root._fail("control2_boot_activation_invalid")
+
+        binding = journal._V1ActivationBinding(
+            activation_id,
+            boot,
+            release,
+            initial.host_generation,
+            snapshot.generation,
+            sha256(raw_registry).hexdigest(),
+            pending.logical_principal_id,
+        )
+        plan = root._read_approved_v1_pool_plan(
+            registry, binding, profile, deadline_ns=deadline_ns
+        )
+        if (
+            pending.codex_selection
+            != root.AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
+            or host.snapshot() != initial
+        ):
+            root._fail("control2_boot_activation_invalid")
+        paths = {
+            fragment,
+            root._CONTROL2_GATEWAY_HELPER,
+            *drop_ins,
+            *(unit.fragment for unit in (*relay, *gateway)),
+        }
+        inputs = {
+            "schema_version": 1,
+            "participants": {
+                item.participant.value: item.generation for item in participants
+            },
+            "deadline_ns": deadline_ns,
+            "state_root_identity": owner.root_identity,
+            "state_lock_identity": owner.lock_identity,
+            "broker_group": broker_group,
+            "credential_binding_id": profile.credential_binding_id,
+            "mcp_peer": asdict(queen_mcp_peer),
+            "home_parent": asdict(home_parent),
+            "home": asdict(pending.home),
+            "identity": asdict(pending.identity),
+            "preparation_ref": pending.preparation_ref,
+            "executable_path": executable.path,
+            "executable_mode": mode,
+            "files": [asdict(pins[path]) for path in sorted(paths)],
+        }
+        root._installed_boot_participants(inputs)
+        completed = replace(binding, preparation_sha256=v1_boot_inputs_sha256(inputs))
+        approved = sha256(
+            journal._activation_journal_bytes(owner, completed, consumed=False)
+        ).hexdigest()
+        return completed, approved, encode_v1_boot_preparation(approved, inputs)

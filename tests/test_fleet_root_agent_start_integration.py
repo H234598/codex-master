@@ -33,6 +33,7 @@ from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive import fleet_home_broker_seqpacket as seqpacket
 from the_hive import fleet_openai_canary_boot as boot_scope
 from the_hive import fleet_root_system_bus as system_bus
+from the_hive import fleet_v1_boot_owner as boot_owner
 from the_hive import fleet_v1_boot_preparation as boot_preparation
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
 from the_hive.fleet_home_broker_client import (
@@ -579,6 +580,36 @@ def test_installed_boot_preparation_is_bound_to_the_independent_journal(monkeypa
             Event(),
         )
     assert not service._host.snapshot().reconciled
+
+
+def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatch):
+    from the_hive.usage_snapshot import UsageEvidenceV2
+
+    monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
+
+    def reject_state(*_args, **_kwargs):
+        pytest.fail("the owner opened Root state without fresh GPT1 quota")
+
+    monkeypatch.setattr(activation_journal, "_V2InstallActivationJournal", reject_state)
+    pending = object.__new__(PendingStartBinding)
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+    ):
+        boot_owner.prepare_installed_v1_boot(
+            host=reconciled_host(),
+            owner=object(),
+            expected_manifest_sha256="a" * 64,
+            activation_id="b" * 32,
+            pending=pending,
+            home_parent=object(),
+            profile=profile_binding(profile_id="GPT1"),
+            usage=UsageEvidenceV2((), "unavailable", None, None),
+            queen_mcp_peer=object(),
+            broker_group=17,
+            vendor_drop_in=None,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
 
 
 def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):

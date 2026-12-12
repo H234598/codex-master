@@ -839,6 +839,24 @@ def attest_active_control_release_v2(
     canary_mcs_pair: str,
 ) -> tuple[ControlReleaseSpecV2, tuple[_ControlReleaseHostAssetPin, ...]]:
     """Rebuild the Boot evidence from the approved digest and the live PID1 view."""
+    release, pins, _ = _attest_active_control_release_with_systemd_archive(
+        base_fd,
+        base_identity,
+        system_root_fd,
+        expected_manifest_sha256,
+        canary_mcs_pair=canary_mcs_pair,
+    )
+    return release, pins
+
+
+def _attest_active_control_release_with_systemd_archive(
+    base_fd: int,
+    base_identity: _Identity,
+    system_root_fd: int,
+    expected_manifest_sha256: str,
+    *,
+    canary_mcs_pair: str,
+) -> tuple[ControlReleaseSpecV2, tuple[_ControlReleaseHostAssetPin, ...], bytes]:
     owner = (0, 0)
     if (
         (os.geteuid(), os.getegid()) != owner
@@ -876,7 +894,9 @@ def attest_active_control_release_v2(
                 raise _InstallStageError("stage_pointer_precondition_failed")
     except OSError:
         raise _InstallStageError("stage_pointer_unverified") from None
-    return release, pins
+    systemd_archive = tree[()][ReleaseRoleArchiveV2("systemd_units", b"").filename]
+    assert systemd_archive is not None
+    return release, pins, systemd_archive.data
 
 
 def _switch_active_generation(
