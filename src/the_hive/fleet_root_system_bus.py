@@ -1657,6 +1657,11 @@ class _Pid1UnitReference:
         """Borrow the same PIDFD used to establish this invocation."""
         return self._observer._lease_referenced_post_start(self)
 
+    def wait_for_completed_invocation(
+        self, post: Pid1PostStart, pidfd: int, cancelled: Event
+    ) -> None:
+        self._observer._wait_for_referenced_completion(self, post, pidfd, cancelled)
+
 
 class _Pid1StartObserver:
     """Read the exact unit through the caller's authenticated private connection.
@@ -2325,6 +2330,54 @@ class _Pid1StartObserver:
             or result != "success"
         ):
             _fail("pid1_prior_invocation_incomplete")
+
+    def _wait_for_referenced_completion(
+        self,
+        reference: _Pid1UnitReference,
+        post: Pid1PostStart,
+        pidfd: int,
+        cancelled: Event,
+    ) -> None:
+        with self._read_bound_reference(reference) as deadline_ns:
+            if (
+                type(post) is not Pid1PostStart
+                or post.unit_name != reference.pre_start.unit_name
+                or post.invocation_id == reference.pre_start.prior_invocation_id
+                or not _pid1_fd_valid(pidfd)
+            ):
+                _fail("pid1_invocation_completion_invalid")
+            poller = select.poll()
+            poller.register(pidfd, select.POLLIN)
+            while not cancelled.is_set():
+                remaining = deadline_ns - _pid1_now(deadline_ns)
+                events = poller.poll(min(50, (remaining + 999_999) // 1_000_000))
+                if events:
+                    if not events[0][1] & select.POLLIN:
+                        _fail("pid1_invocation_completion_invalid")
+                    break
+            while not cancelled.is_set():
+                path = self._get_unit(post.unit_name, deadline_ns)
+                invocation = _pid1_invocation(
+                    self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+                    allow_empty=False,
+                )
+                if path != reference._path or invocation != post.invocation_id:
+                    _fail("pid1_unit_drift")
+                state = self._property(
+                    path, _UNIT_INTERFACE, "ActiveState", deadline_ns
+                )
+                if type(state) is not dbus.String:
+                    _fail("pid1_invocation_completion_invalid")
+                if state == "inactive":
+                    self._require_completed_invocation(path, deadline_ns)
+                    self._check_released_unit_files(path, reference._pin, deadline_ns)
+                    self._finish_read(reference._generation, deadline_ns)
+                    return
+                if state not in ("active", "deactivating"):
+                    _fail("pid1_invocation_completion_invalid")
+                remaining = deadline_ns - _pid1_now(deadline_ns)
+                cancelled.wait(min(0.05, remaining / 10**9))
+            _fail("pid1_invocation_completion_cancelled")
 
     @contextmanager
     def _lease_referenced_post_start(
@@ -3546,6 +3599,10 @@ class _RootAgentStartAttempt(_NonTransferable):
                                     cancelled=self._stdio_cancelled,
                                 )
                             self._check_started_stdio(stream, pidfd)
+                            stream.shutdown(socket.SHUT_WR)
+                            reference.wait_for_completed_invocation(
+                                post, pidfd, self._stdio_cancelled
+                            )
                             canary_proof = _RootNativeCanaryProof(
                                 native, post.invocation_id
                             )

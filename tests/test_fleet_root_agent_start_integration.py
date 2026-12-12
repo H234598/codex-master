@@ -983,8 +983,8 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     attempt._closed = False
     attempt._deadline_ns = monotonic_ns() + 2_000_000_000
     job_confirmed = Event()
-    stream = object()
     calls = []
+    stream = SimpleNamespace(shutdown=lambda how: calls.append(("shutdown", how)))
     selection = AgentStartCodexSelection("gpt-6-sol", "low")
     native_proof = system_bus.NativeCodexCanaryProof(
         "gpt-6-sol", "low", True, True, "thread-owned-by-first-start"
@@ -1061,8 +1061,18 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         lambda *_args, **_kwargs: SimpleNamespace(close_and_wait=lambda _: True),
     )
     pending = SimpleNamespace(unit_name="the-hive-agent@c1,c9.service")
+
+    def wait_for_completed_invocation(observed, pidfd, cancelled):
+        assert (
+            observed is post and pidfd == 25 and cancelled is attempt._stdio_cancelled
+        )
+        calls.append("manager confirms exit")
+
+    reference = SimpleNamespace(
+        wait_for_completed_invocation=wait_for_completed_invocation
+    )
     if failure is None:
-        proof = attempt._run_prepared(object(), pending, "c1,c9", object())
+        proof = attempt._run_prepared(reference, pending, "c1,c9", object())
         assert proof.native is native_proof
         assert proof.invocation_id == post.invocation_id
         effect = (
@@ -1074,10 +1084,12 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
             "agent validated",
             *effect,
             "agent validated",
+            ("shutdown", socket.SHUT_WR),
+            "manager confirms exit",
         ]
     else:
         with pytest.raises(RuntimeError):
-            attempt._run_prepared(object(), pending, "c1,c9", object())
+            attempt._run_prepared(reference, pending, "c1,c9", object())
         assert not calls
 
 

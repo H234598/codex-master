@@ -3846,6 +3846,38 @@ def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocat
     assert connection.close_calls == 1
 
 
+def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        connection.fields[unit, "InvocationID"] = dbus.ByteArray(INVOCATION)
+        post = reference.read_post_start()
+        connection.fields.update(
+            {
+                (unit, "SubState"): dbus.String("dead"),
+                (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+                (service, "MainPID"): dbus.UInt32(0),
+                (service, "Result"): dbus.String("success"),
+            }
+        )
+        cancelled = Event()
+        readable, writable = os.pipe2(os.O_CLOEXEC)
+        try:
+            os.write(writable, b"exit")
+            reference.wait_for_completed_invocation(post, readable, cancelled)
+            connection.fields[unit, "InvocationID"] = dbus.ByteArray(b"\x02" * 16)
+            with pytest.raises(RootSystemBusError, match="pid1_unit_drift"):
+                reference.wait_for_completed_invocation(post, readable, cancelled)
+        finally:
+            os.close(writable)
+            os.close(readable)
+    assert connection.close_calls == 1
+
+
 @pytest.mark.parametrize(
     ("property_name", "drift"),
     [
