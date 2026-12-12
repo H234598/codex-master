@@ -255,6 +255,8 @@ def test_v2_dynamic_agent_uses_mcs_bound_home_and_has_no_network_or_activation_g
     assert set(unit) == {"Unit", "Service"}
     assert set(unit["Unit"]) == {"Description"}
     assert unit["Service"] == _parse_unit(AGENT_UNIT)["Service"] | {
+        "ExecStart": ["/usr/libexec/the-hive-agent-launcher %I"],
+        "Slice": ["system.slice"],
         "SupplementaryGroups": [BROKER_GROUP],
         "StateDirectory": ["the-hive-agent-%I"],
         "StateDirectoryMode": ["0700"],
@@ -373,8 +375,14 @@ def test_v2_openai_network_overlay_matches_the_scoped_relay():
     }
     assert drop_in["Service"] == {
         "PrivateNetwork": ["yes"],
+        "LoadCredential": [
+            "v1-agent-start:/run/the-hive-home-broker/v1-agent-start.json",
+            "the-hive-v1-ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        ],
         "RestrictAddressFamilies": ["", "AF_UNIX AF_INET"],
         "SocketBindDeny": ["any"],
+        "IPAddressDeny": ["any"],
+        "IPAddressAllow": ["127.0.0.1/32"],
         "BindReadOnlyPaths": [
             "/etc/the-hive/home-broker/openai-gpt1-requirements.toml:"
             "/etc/codex/requirements.toml"

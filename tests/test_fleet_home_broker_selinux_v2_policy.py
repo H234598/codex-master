@@ -117,6 +117,17 @@ def test_v2_relay_reads_only_its_typed_runtime_credential() -> None:
     assert not {rule for rule in rules if rule[:3] == (RELAY, "init_var_run_t", "file")}
     assert (RELAY, "kernel_t", "unix_dgram_socket", "sendto") in rules
     assert (RELAY, "bin_t", "file", "execute_no_trans") not in rules
+    ca_bundle = "the_hive_v1_ca_bundle_t"
+    assert (
+        f'type_transition init_t var_run_t:file {ca_bundle} "the-hive-v1-ca-bundle.pem";'
+        in policy
+    )
+    assert {
+        rule for rule in rules if rule[0] == AGENT and rule[1] in (ca_bundle, "cert_t")
+    } == {
+        (AGENT, ca_bundle, "file", permission)
+        for permission in ("getattr", "open", "read")
+    }
 
 
 def test_v2_relay_inherits_a_separate_tcp_listener() -> None:
@@ -130,11 +141,25 @@ def test_v2_relay_inherits_a_separate_tcp_listener() -> None:
     assert (RELAY, "self", "tcp_socket", "connect") in rules
     assert (RELAY, "self", "tcp_socket", "shutdown") in rules
     assert {rule for rule in rules if rule[2:] == ("tcp_socket", "name_connect")} == {
-        (RELAY, "http_port_t", "tcp_socket", "name_connect")
+        (RELAY, "http_port_t", "tcp_socket", "name_connect"),
+        (AGENT, "ephemeral_port_t", "tcp_socket", "name_connect"),
     }
     assert not {rule for rule in rules if rule[2] == "capability"}
     assert {rule for rule in rules if rule[0] == AGENT and rule[2] == "tcp_socket"} == {
-        (AGENT, "self", "tcp_socket", permission) for permission in ("create", "getopt")
+        (AGENT, "ephemeral_port_t", "tcp_socket", "name_connect"),
+        *(
+            (AGENT, "self", "tcp_socket", permission)
+            for permission in (
+                "connect",
+                "create",
+                "getattr",
+                "getopt",
+                "read",
+                "setopt",
+                "shutdown",
+                "write",
+            )
+        ),
     }
 
 
