@@ -5,8 +5,10 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
+import json
 import os
 import re
+from secrets import token_hex
 import stat
 from zipfile import ZipFile
 
@@ -16,6 +18,7 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadMemberV2,
     ReleasePayloadSourceV2,
     ReleaseRoleArchiveV2,
+    decode_control_release_v2,
     encode_control_release_v2,
     verify_control_release_payload_v2,
 )
@@ -32,6 +35,8 @@ _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_SIZE = 64 * 1024
 _STAGE_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", re.ASCII)
+_GENERATION_DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
+_CURRENT_POINTER = "current-v2"
 _PREPARATION = object()
 _Identity = tuple[int, int]
 _StageTree = dict[tuple[str, ...], dict[str, ReleasePayloadSourceV2 | None]]
@@ -428,3 +433,155 @@ def publish_control_release_v2_generation(
         generations_identity,
         owner=(0, 0),
     )
+
+
+def _read_pointer_at(
+    parent: int, name: str, owner: _Identity
+) -> tuple[str, _Identity] | None:
+    try:
+        before = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if (
+        not stat.S_ISLNK(before.st_mode)
+        or (before.st_uid, before.st_gid) != owner
+        or before.st_nlink != 1
+    ):
+        raise _InstallStageError("stage_pointer_unverified")
+    target = os.readlink(name, dir_fd=parent)
+    prefix, slash, digest = target.partition("/")
+    after = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    if (
+        prefix != "generations"
+        or slash != "/"
+        or _GENERATION_DIGEST.fullmatch(digest) is None
+        or _identity(before) != _identity(after)
+        or before.st_ctime_ns != after.st_ctime_ns
+    ):
+        raise _InstallStageError("stage_pointer_unverified")
+    return digest, _identity(before)
+
+
+def _require_generation_manifest(parent: int, digest: str, owner: _Identity) -> None:
+    with _open_at(parent, digest, _DIRECTORY_FLAGS) as directory:
+        info = os.fstat(directory)
+        _require_directory(directory, owner, _identity(info), _PUBLISHED_DIRECTORY_MODE)
+        if info.st_dev != os.fstat(parent).st_dev:
+            raise _InstallStageError("stage_pointer_unverified")
+        flags = _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
+        with _open_at(directory, _MANIFEST_NAME, flags) as fd:
+            before = os.fstat(fd)
+            if not 0 < before.st_size <= 16 * 1024:
+                raise _InstallStageError("stage_pointer_unverified")
+            raw = os.pread(fd, before.st_size + 1, 0)
+            entry = ReleasePayloadSourceV2(_MANIFEST_NAME, 0o644, raw)
+            after = _require_file(fd, owner, entry)
+            if (
+                before.st_ctime_ns != after.st_ctime_ns
+                or sha256(raw).hexdigest() != digest
+            ):
+                raise _InstallStageError("stage_pointer_unverified")
+            try:
+                version = json.loads(raw)["payload_version"]
+                decode_control_release_v2(raw, version)
+            except (ValueError, KeyError, TypeError, RecursionError):
+                raise _InstallStageError("stage_pointer_unverified") from None
+
+
+def _switch_active_generation(
+    base: int,
+    base_identity: _Identity,
+    expected_current: str | None,
+    incoming: str | None,
+    *,
+    owner: _Identity,
+) -> None:
+    if (
+        (os.geteuid(), os.getegid()) != owner
+        or (
+            incoming is not None
+            and (
+                type(incoming) is not str
+                or _GENERATION_DIGEST.fullmatch(incoming) is None
+            )
+        )
+        or (
+            expected_current is not None
+            and (
+                type(expected_current) is not str
+                or _GENERATION_DIGEST.fullmatch(expected_current) is None
+            )
+        )
+        or incoming == expected_current
+    ):
+        raise _InstallStageError("stage_pointer_unverified")
+    _require_directory(base, owner, base_identity, _PUBLISHED_DIRECTORY_MODE)
+    previous = _read_pointer_at(base, _CURRENT_POINTER, owner)
+    if (previous[0] if previous is not None else None) != expected_current:
+        raise _InstallStageError("stage_pointer_precondition_failed")
+    with _open_at(base, "generations", _DIRECTORY_FLAGS) as generations:
+        _require_directory(
+            generations,
+            owner,
+            _identity(os.fstat(generations)),
+            _PUBLISHED_DIRECTORY_MODE,
+        )
+        if incoming is not None:
+            _require_generation_manifest(generations, incoming, owner)
+        if expected_current is not None:
+            _require_generation_manifest(generations, expected_current, owner)
+        filesystem = LocalFleetHomeV2Filesystem()
+        temporary = "current-v2.next-" + token_hex(16)
+        if incoming is None:
+            if _read_pointer_at(base, _CURRENT_POINTER, owner) != previous:
+                raise _InstallStageError("stage_pointer_precondition_failed")
+            filesystem.rename_noreplace_at(base, _CURRENT_POINTER, temporary)
+            os.fsync(base)
+            if (
+                _read_pointer_at(base, _CURRENT_POINTER, owner) is not None
+                or _read_pointer_at(base, temporary, owner) != previous
+            ):
+                raise _InstallStageError("stage_pointer_switch_unconfirmed")
+            os.unlink(temporary, dir_fd=base)
+            os.fsync(base)
+            return
+        os.symlink(f"generations/{incoming}", temporary, dir_fd=base)
+        staged = _read_pointer_at(base, temporary, owner)
+        if staged is None or staged[0] != incoming:
+            raise _InstallStageError("stage_pointer_unverified")
+        if _read_pointer_at(base, _CURRENT_POINTER, owner) != previous:
+            raise _InstallStageError("stage_pointer_precondition_failed")
+        if previous is None:
+            filesystem.rename_noreplace_at(base, temporary, _CURRENT_POINTER)
+        else:
+            filesystem.exchange_at(base, temporary, _CURRENT_POINTER)
+        os.fsync(base)
+        if (
+            _read_pointer_at(base, _CURRENT_POINTER, owner) != staged
+            or _read_pointer_at(base, temporary, owner) != previous
+        ):
+            raise _InstallStageError("stage_pointer_switch_unconfirmed")
+        if previous is not None:
+            os.unlink(temporary, dir_fd=base)
+            os.fsync(base)
+
+
+def switch_control_release_v2_generation(
+    base_fd: int,
+    base_identity: _Identity,
+    expected_current: str | None,
+    incoming: str | None,
+) -> None:
+    """Switch or restore the active pointer under the exclusive install lock.
+
+    The install owner independently qualifies both immutable generations and
+    persists the intended transition first. It reconciles the pointer and any
+    staged name if publication raises after beginning the transition.
+    An absent incoming generation restores the uninstalled pointer state.
+    """
+    try:
+        _switch_active_generation(
+            base_fd, base_identity, expected_current, incoming, owner=(0, 0)
+        )
+    except (OSError, FleetHomeV2CutoverError):
+        raise _InstallStageError("stage_pointer_switch_unconfirmed") from None

@@ -123,13 +123,56 @@ def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
         os.close(generations_fd)
         os.close(parent_fd)
     assert not (base / "current-v2").exists()
-    (base / "current-v2").symlink_to(f"generations/{digest}")
     bootstrap = runpy.run_path(str(_BOOTSTRAP))
     descriptor = os.open(base, os.O_DIRECTORY | os.O_CLOEXEC)
     try:
+        pointer_base = stage._identity(os.fstat(descriptor))
+        stage._switch_active_generation(
+            descriptor, pointer_base, None, digest, owner=owner
+        )
         assert _verify(bootstrap, base, descriptor).manifest_sha256 == digest
+        stage._switch_active_generation(
+            descriptor, pointer_base, digest, None, owner=owner
+        )
+        assert not (base / "current-v2").is_symlink()
+        assert target.is_dir()
     finally:
         os.close(descriptor)
+
+
+def test_current_pointer_compares_predecessor_and_rolls_back(tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    bootstrap = runpy.run_path(str(_BOOTSTRAP))
+    owner = (os.geteuid(), os.getegid())
+    with _generation(tmp_path) as (base, old, descriptor, _):
+        entries = _release_sources()
+        entries["python_runtime"] += (("src/the_hive/next.py", 0o644, b"# changed\n"),)
+        next_release = _offline_build(entries)
+        digest = _digest(next_release.manifest)
+        next_dir = base / "generations" / digest
+        _write(next_dir / _MANIFEST, next_release.manifest)
+        for bundle in next_release.bundles:
+            _write(next_dir / bundle.filename, bundle.raw)
+        for path, mode, data in entries["python_runtime"]:
+            _write(next_dir / path, data, mode)
+        for directory in (
+            next_dir,
+            *(path for path in next_dir.rglob("*") if path.is_dir()),
+        ):
+            directory.chmod(0o755)
+        pin = stage._identity(os.fstat(descriptor))
+        with pytest.raises(
+            stage._InstallStageError, match="stage_pointer_precondition_failed"
+        ):
+            stage._switch_active_generation(descriptor, pin, None, digest, owner=owner)
+        assert _verify(bootstrap, base, descriptor).manifest_sha256 == old.name
+        stage._switch_active_generation(descriptor, pin, old.name, digest, owner=owner)
+        assert _verify(bootstrap, base, descriptor).manifest_sha256 == digest
+        stage._switch_active_generation(descriptor, pin, digest, old.name, owner=owner)
+        assert _verify(bootstrap, base, descriptor).manifest_sha256 == old.name
+        assert next_dir.is_dir() and old.is_dir()
+        assert not list(base.glob("current-v2.next-*"))
 
 
 def test_v2_bootstrap_verifies_approved_extracted_tree_without_importing_it(tmp_path):
