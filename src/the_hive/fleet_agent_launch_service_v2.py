@@ -60,6 +60,7 @@ class AgentLauncherPreparationV2:
     executable: AgentStartExecutablePin
     executable_mode: int
     deadline_ns: int
+    staged_auth_sha256: str
 
 
 def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> bytes:
@@ -69,6 +70,7 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
         (prepared.activation_id, _INVOCATION),
         (prepared.boot_id, _BOOT_ID),
         (prepared.release_sha256, _DIGEST),
+        (prepared.staged_auth_sha256, _DIGEST),
     ):
         if type(value) is not str or pattern.fullmatch(value) is None:
             raise LauncherError("agent launch preparation invalid")
@@ -105,6 +107,7 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
         "executable_sha256": executable.fingerprint,
         "executable_mode": prepared.executable_mode,
         "deadline_ns": prepared.deadline_ns,
+        "staged_auth_sha256": prepared.staged_auth_sha256,
     }
     raw = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
@@ -132,6 +135,7 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
             ),
             executable_mode=fields["executable_mode"],
             deadline_ns=fields["deadline_ns"],
+            staged_auth_sha256=fields["staged_auth_sha256"],
         )
         if raw == encode_agent_launcher_preparation(prepared):
             return prepared
@@ -284,7 +288,9 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
 
         launch_prepared_v1(
             expected,
-            pins=_AgentStartLocalPins(uid, gid, prepared.executable_mode),
+            pins=_AgentStartLocalPins(
+                uid, gid, prepared.executable_mode, prepared.staged_auth_sha256
+            ),
             responder=responder,
             verify_responder=verify_responder,
             deadline_ns=prepared.deadline_ns,

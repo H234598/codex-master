@@ -30,6 +30,7 @@ def prepared():
         executable=AgentStartExecutablePin("/usr/local/bin/codex-native", "b" * 64),
         executable_mode=0o755,
         deadline_ns=monotonic_ns() + 10_000_000_000,
+        staged_auth_sha256="e" * 64,
     )
 
 
@@ -42,6 +43,7 @@ def prepared():
         {"broker_pid": True},
         {"executable_path": "/proc/self/fd/3"},
         {"raw_home_path": "/var/tmp"},
+        {"staged_auth_sha256": "unapproved"},
     ),
 )
 def test_launcher_preparation_closes_unapproved_scope(prepared, changes):
@@ -117,6 +119,7 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
         assert expected.executable == prepared.executable
         assert expected.home_directory.ino == home.stat().st_ino
         assert options["pins"].uid == uid and options["pins"].gid == gid
+        assert options["pins"].staged_auth_sha256 == prepared.staged_auth_sha256
         assert options["responder"].pid == prepared.broker_pid
         assert options["responder"].security_label == (
             b"system_u:system_r:the_hive_home_broker_t:s0:c1,c9\0"

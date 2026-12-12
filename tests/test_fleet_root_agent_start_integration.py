@@ -607,6 +607,7 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
             home_parent=object(),
             profile=profile_binding(profile_id="GPT1"),
             usage=UsageEvidenceV2((), "unavailable", None, None),
+            staged_auth=object(),
             queen_mcp_peer=object(),
             broker_group=17,
             vendor_drop_in=None,
@@ -965,6 +966,7 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         principal,
         replace(relay, **changes.get(drift, {})),
         0o755,
+        "f" * 64,
     )
     opened = []
     sentinel = object()
@@ -1319,7 +1321,7 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         if drift == "no-resume"
         else ("4" if drift == "same-invocation" else "5") * 32,
     )
-    completion = system_bus._RootNativeCompletion(proof, receipt, profile)
+    completion = system_bus._RootNativeCompletion(proof, receipt, profile, "f" * 64)
     if drift is not None:
         with pytest.raises(
             system_bus.RootSystemBusError, match="control2_native_completion_invalid"
@@ -1343,6 +1345,7 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         "approved_journal_sha256": receipt.approved_sha256,
         "consumed_journal_sha256": receipt.consumed_sha256,
         "account_id": "GPT1",
+        "backend_account_sha256": "f" * 64,
         "credential_binding_sha256": sha256(binding.encode("ascii")).hexdigest(),
         "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
         "turn_invocation_id": "5" * 32,
@@ -1535,6 +1538,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
             runtime_directory=directory,
             broker_group=17,
             native_executable_mode=0o755,
+            staged_auth_sha256="f" * 64,
             deadline_ns=deadline,
         )
         if not prep_matches:

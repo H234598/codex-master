@@ -1075,11 +1075,18 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                     "_binding_and_fd",
                     reassign_borrowed_descriptor,
                 )
+                staged = authority.materialize_v1_canary_auth(
+                    entry, expected.binding_id, stage_fd, identity
+                )
+                assert staged.profile == expected
+                assert staged.home == identity
                 assert (
-                    authority.materialize_v1_canary_auth(
-                        entry, expected.binding_id, stage_fd, identity
-                    )
-                    == expected
+                    staged.auth_sha256
+                    == hashlib.sha256(projected.read_bytes()).hexdigest()
+                )
+                assert (
+                    staged.account_sha256
+                    == hashlib.sha256(b"fixture-backend-first").hexdigest()
                 )
         finally:
             os.dup2(original_fd, stage_fd)

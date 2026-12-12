@@ -3336,6 +3336,7 @@ class _RootV1StdioHandoff:
     logical_principal_id: str
     openai_relay: OpenAICanaryRelayBinding | None = None
     native_executable_mode: int | None = None
+    staged_auth_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3350,6 +3351,7 @@ class _RootNativeCompletion:
     proof: _RootNativeCanaryProof
     receipt: _activation_journal._V1ActivationConsumption
     profile: ProfileBinding
+    backend_account_sha256: str
 
 
 def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
@@ -3370,6 +3372,8 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
         or not now - timedelta(minutes=15) < observed <= now
         or proof.turn_invocation_id is None
         or proof.turn_invocation_id == proof.invocation_id
+        or type(completion.backend_account_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(completion.backend_account_sha256) is None
     ):
         _fail("control2_native_completion_invalid")
     record = {
@@ -3383,6 +3387,7 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
         "approved_journal_sha256": receipt.approved_sha256,
         "consumed_journal_sha256": receipt.consumed_sha256,
         "account_id": profile.profile_id,
+        "backend_account_sha256": completion.backend_account_sha256,
         "credential_binding_sha256": sha256(
             profile.credential_binding_id.encode("ascii")
         ).hexdigest(),
@@ -3741,6 +3746,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or relay.deadline_ns != self._deadline_ns
                 or type(stdio.native_executable_mode) is not int
                 or stdio.native_executable_mode not in (0o555, 0o755)
+                or type(stdio.staged_auth_sha256) is not str
+                or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
                 or relay.release_manifest_sha256
                 != sha256(encode_control_release_v2(approval.release)).hexdigest()
             ):
@@ -3807,6 +3814,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 binding.executable,
                 stdio.native_executable_mode,
                 deadline,
+                stdio.staged_auth_sha256,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -5640,6 +5648,7 @@ def _run_prepared_v1_boot_activation(
     runtime_directory: DirectoryIdentity,
     broker_group: int,
     native_executable_mode: int,
+    staged_auth_sha256: str,
     deadline_ns: int,
     start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> _RootNativeCanaryProof:
@@ -5729,6 +5738,7 @@ def _run_prepared_v1_boot_activation(
                     prepared.logical_principal_id,
                     relay,
                     native_executable_mode,
+                    staged_auth_sha256,
                 ),
             )
             return _run_approved_v1_control2_gateway(
@@ -5754,6 +5764,8 @@ _V1_BOOT_FIELDS = frozenset(
         "state_lock_identity",
         "broker_group",
         "credential_binding_id",
+        "staged_auth_sha256",
+        "backend_account_sha256",
         "mcp_peer",
         "home_parent",
         "home",
@@ -5764,6 +5776,13 @@ _V1_BOOT_FIELDS = frozenset(
         "files",
     )
 )
+
+
+def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
+    return all(
+        type(digest) is str and _UNIT_FILE_SHA256.fullmatch(digest) is not None
+        for digest in (auth_sha256, account_sha256)
+    )
 
 
 def _installed_boot_participants(
@@ -5900,6 +5919,10 @@ def _run_installed_v1_activation(
         _V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity
     )
     profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+    staged_auth_sha256 = inputs["staged_auth_sha256"]
+    backend_account_sha256 = inputs["backend_account_sha256"]
+    if not _valid_v1_auth_digests(staged_auth_sha256, backend_account_sha256):
+        _fail("control2_boot_activation_invalid")
     plan = _read_approved_v1_pool_plan(
         registry, approval, profile, deadline_ns=deadline
     )
@@ -6055,10 +6078,11 @@ def _run_installed_v1_activation(
             ),
             broker_group=broker_group,
             native_executable_mode=executable_mode,
+            staged_auth_sha256=staged_auth_sha256,
             deadline_ns=deadline,
             start_guard=partial(_installed_v1_start_effect, service, cancelled),
         )
-    return _RootNativeCompletion(proof, receipt, profile)
+    return _RootNativeCompletion(proof, receipt, profile, backend_account_sha256)
 
 
 def run_installed_control2(

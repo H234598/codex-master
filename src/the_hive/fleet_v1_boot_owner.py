@@ -14,6 +14,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.codex_usage_credential_authority import _StagedV1CanaryAuth
 from the_hive.fleet_agent_launcher import _check_v2_program
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
@@ -42,6 +43,7 @@ def prepare_installed_v1_boot(
     home_parent: root.DirectoryIdentity,
     profile: ProfileBinding,
     usage: UsageEvidenceV2,
+    staged_auth: _StagedV1CanaryAuth,
     queen_mcp_peer: GatewaySocketPeer,
     broker_group: int,
     vendor_drop_in: _ControlReleaseHostAsset | None,
@@ -72,6 +74,16 @@ def prepare_installed_v1_boot(
         quota is None
         or deadline_ns - started
         >= (quota.expires_at - wall_time).total_seconds() * 10**9
+    ):
+        root._fail("control2_boot_activation_invalid")
+    if (
+        type(staged_auth) is not _StagedV1CanaryAuth
+        or staged_auth.home != pending.home
+        or staged_auth.profile.profile_id != profile.profile_id
+        or staged_auth.profile.binding_id != profile.credential_binding_id
+        or not root._valid_v1_auth_digests(
+            staged_auth.auth_sha256, staged_auth.account_sha256
+        )
     ):
         root._fail("control2_boot_activation_invalid")
     initial = host.snapshot()
@@ -269,6 +281,8 @@ def prepare_installed_v1_boot(
             "state_lock_identity": owner.lock_identity,
             "broker_group": broker_group,
             "credential_binding_id": profile.credential_binding_id,
+            "staged_auth_sha256": staged_auth.auth_sha256,
+            "backend_account_sha256": staged_auth.account_sha256,
             "mcp_peer": asdict(queen_mcp_peer),
             "home_parent": asdict(home_parent),
             "home": asdict(pending.home),

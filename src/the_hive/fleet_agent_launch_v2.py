@@ -12,6 +12,9 @@ from typing import NoReturn
 from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
+    _check_v2_home,
+    _check_v2_staged_auth,
+    _lease_v2_path,
     _prepare_agent_start_launch,
 )
 from the_hive.fleet_home_broker_client import (
@@ -26,7 +29,11 @@ from the_hive.fleet_home_broker_client_seqpacket import (
     _require_live_responder_pidfd,
     _validate_responder,
 )
-from the_hive.fleet_home_broker_protocol import AgentStartClaim, ChpbMessageKind
+from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
+    ChpbMessageKind,
+    agent_start_home_path_for_mcs,
+)
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
 from the_hive.fleet_home_broker_system import SOCKET_PATH
 from the_hive.fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
@@ -201,6 +208,13 @@ def exec_attested_agent_start(
                 environment["SSL_CERT_FILE"] = (
                     f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
                 )
+                with _lease_v2_path(
+                    agent_start_home_path_for_mcs(expected.mcs_pair),
+                    {executable},
+                    program=False,
+                ) as home:
+                    _check_v2_home(home, home, expected.home_directory, pins)
+                    _check_v2_staged_auth(home, pins)
             with _replace_stdio(channel):
                 finish_verification()
                 os.execve(executable, argv, environment)

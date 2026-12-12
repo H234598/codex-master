@@ -13,6 +13,7 @@ import stat
 import struct
 from typing import Protocol
 
+from the_hive.codex_usage_credential_authority import MAX_AUTH_BYTES
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
     AttestedAgentStart,
@@ -334,11 +335,12 @@ def prepare_agent_launch(
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _AgentStartLocalPins:
-    """Independent UID, GID and package mode for the verified local expectation."""
+    """Independent ownership, package mode and staged credential pins."""
 
     uid: int
     gid: int
     executable_mode: int
+    staged_auth_sha256: str | None = None
 
     def __repr__(self) -> str:
         return "<AgentStartLocalPins redacted>"
@@ -509,6 +511,39 @@ def _program_stat(observed: os.stat_result) -> tuple[int, ...]:
         observed.st_ctime_ns,
         observed.st_nlink,
     )
+
+
+def _check_v2_staged_auth(home_fd: int, pins: _AgentStartLocalPins) -> None:
+    digest = pins.staged_auth_sha256
+    if type(digest) is not str or _SHA256.fullmatch(digest) is None:
+        _fail("agent start staged auth pin is invalid")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    candidate = os.open("auth.json", flags, dir_fd=home_fd)
+    try:
+        status = os.fstat(candidate)
+        if (
+            status.st_mode != (stat.S_IFREG | 0o600)
+            or (status.st_uid, status.st_gid) != (pins.uid, pins.gid)
+            or status.st_nlink != 1
+            or not 1 <= status.st_size <= MAX_AUTH_BYTES
+        ):
+            _fail("agent start staged auth is untrusted")
+        data = os.pread(candidate, MAX_AUTH_BYTES + 1, 0)
+        identity = _program_stat(status)
+        if (
+            len(data) != status.st_size
+            or sha256(data).hexdigest() != digest
+            or _program_stat(os.fstat(candidate)) != identity
+        ):
+            _fail("agent start staged auth pin drifted")
+        current = os.open("auth.json", flags, dir_fd=home_fd)
+        try:
+            if _program_stat(os.fstat(current)) != identity:
+                _fail("agent start staged auth pin drifted")
+        finally:
+            os.close(current)
+    finally:
+        os.close(candidate)
 
 
 def _check_v2_program(fd: int, executable: AgentStartExecutablePin, mode: int) -> None:

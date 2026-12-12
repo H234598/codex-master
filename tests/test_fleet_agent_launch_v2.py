@@ -1,4 +1,5 @@
 from contextlib import contextmanager, nullcontext
+from hashlib import sha256
 import os
 import socket
 import subprocess
@@ -10,10 +11,11 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive import fleet_agent_launch_v2 as native
-from the_hive.fleet_agent_launcher import LauncherError
+from the_hive.fleet_agent_launcher import LauncherError, _AgentStartLocalPins
 from the_hive.fleet_home_broker_client_seqpacket import AgentStartResponderIdentity
 from the_hive.fleet_home_broker_protocol import (
     ChpbMessageKind,
+    DirectoryIdentity,
     validate_chpb_message,
 )
 from the_hive.fleet_home_broker_system import SOCKET_PATH
@@ -206,16 +208,32 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
 
 
 @pytest.mark.parametrize(
-    "relay, scope_available", [(False, True), (True, True), (True, False)]
+    "relay, scope_available, auth_matches",
+    [(False, True, True), (True, True, True), (True, False, True), (True, True, False)],
 )
 def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
-    monkeypatch, relay, scope_available
+    monkeypatch, tmp_path, relay, scope_available, auth_matches
 ):
     owner_fds = []
     executable_fds = []
     argv = ("/unused/path", "--no-daemon")
     environment = (("HOME", "/bound/home"),)
-    expected = SimpleNamespace(unit_name=r"the-hive-agent@c1\x2cc9.service")
+    home = tmp_path / "agent"
+    home.mkdir(mode=0o700)
+    home_stat = home.stat()
+    expected = SimpleNamespace(
+        unit_name=r"the-hive-agent@c1\x2cc9.service",
+        mcs_pair="c1,c9",
+        home_directory=DirectoryIdentity(
+            home_stat.st_dev, home_stat.st_ino, home_stat.st_mode
+        ),
+    )
+    credential = home / "auth.json"
+    credential.write_bytes(b"bounded fixture access")
+    credential.chmod(0o600)
+    pins = _AgentStartLocalPins(
+        os.getuid(), os.getgid(), 0o755, sha256(credential.read_bytes()).hexdigest()
+    )
     proxy = "http://127.0.0.1:39777"
     env_for_exec = {"HOME": "/bound/home", "SQLITE_TMPDIR": "/bound/home"}
     if relay:
@@ -269,6 +287,17 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         with left, right:
             yield left, lambda: checked.append(True)
 
+    @contextmanager
+    def launch_home(path, _reserved, *, program):
+        assert path.endswith("the-hive-agent-c1,c9") and not program
+        fd = os.open(home, os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            if not auth_matches:
+                credential.write_bytes(b"changing the staged access denies exec")
+            yield fd
+        finally:
+            os.close(fd)
+
     def execve(fd, passed_argv, passed_environment):
         assert checked == [True]
         owner_fds.append(fd)
@@ -279,6 +308,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         raise OSError("private failure")
 
     monkeypatch.setattr(native, "_prepare_agent_start_launch", prepare)
+    monkeypatch.setattr(native, "_lease_v2_path", launch_home)
     monkeypatch.setattr(native, "_lease_root_stdio", stdio)
     monkeypatch.setattr(native, "_replace_stdio", lambda _: nullcontext())
     monkeypatch.setattr(native, "receive_v1_proxy_permission", lambda *_: proxy)
@@ -290,7 +320,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         native.exec_attested_agent_start(
             expected,
             attested(),
-            pins=None,
+            pins=pins,
             responder=_RESPONDER,
             verify_responder=lambda *_args, **_kwargs: True,
             deadline_ns=monotonic_ns() + 2_000_000_000,
@@ -298,8 +328,9 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         )
     assert caught.value.__suppress_context__
     assert scoped_ports == ([39777] if relay else [])
-    assert len(owner_fds) == int(scope_available)
-    if scope_available:
+    reaches_exec = scope_available and auth_matches
+    assert len(owner_fds) == int(reaches_exec)
+    if reaches_exec:
         with pytest.raises(OSError):
             os.fstat(owner_fds[0])
 

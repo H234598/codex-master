@@ -59,6 +59,16 @@ class ProfileCredentialBinding:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class _StagedV1CanaryAuth:
+    """The owner-attested access-only auth already written into this Home."""
+
+    profile: ProfileCredentialBinding
+    home: DirectoryIdentity
+    auth_sha256: str
+    account_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _OpenAIProfileQualificationInput:
     """One immutable mapping confirmed by the operator's trusted owner."""
 
@@ -593,7 +603,7 @@ class CodexUsageCredentialAuthority:
         expected_binding: str,
         home_fd: int,
         home_identity: DirectoryIdentity,
-    ) -> ProfileCredentialBinding:
+    ) -> _StagedV1CanaryAuth:
         """Stage GPT1 access without refresh authority in the caller's exclusive Home stage."""
         _validate_openai_profile_batch((qualification,))
         expected_binding = _binding_id(expected_binding)
@@ -692,7 +702,14 @@ class CodexUsageCredentialAuthority:
                             _fail("credential_stage_unverified")
                     finally:
                         os.close(readback)
-                return ProfileCredentialBinding(qualification.profile_id, binding)
+                return _StagedV1CanaryAuth(
+                    ProfileCredentialBinding(qualification.profile_id, binding),
+                    home_identity,
+                    hashlib.sha256(projected).hexdigest(),
+                    hashlib.sha256(
+                        qualification.expected_backend_account_id.encode("ascii")
+                    ).hexdigest(),
+                )
             except (OSError, FleetHomeV2CutoverError):
                 _fail("credential_stage_unverified")
             finally:
