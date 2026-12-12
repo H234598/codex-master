@@ -136,7 +136,9 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                 NativeCodexReadbackError, match="native_codex_canary_turn_unconfirmed"
             ) as caught:
                 proof_canary_model_turn(*arguments, **options)
-            assert caught.value.stage == "canary_turn"
+            assert caught.value.stage == (
+                "canary_turn_submit" if drift == "revoked" else "canary_turn"
+            )
         if drift == "revoked":
             channel.shutdown(socket.SHUT_WR)
         future.result(3)

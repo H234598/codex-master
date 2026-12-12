@@ -378,30 +378,40 @@ def _run_fixed_canary_turn(
 ) -> None:
     request_id = token_hex(16)
     challenge = "HIVE_READY_" + token_hex(8)
-    exchange.send_authorized(
-        {
-            "id": request_id,
-            "method": "turn/start",
-            "params": {
-                "threadId": thread_id,
-                "model": selected.model,
-                "effort": selected.reasoning,
-                "input": [
-                    {
-                        "type": "text",
-                        "text": f"Reply with exactly {challenge}. Do not use any tools.",
-                        "text_elements": [],
-                    }
-                ],
+    try:
+        exchange.send_authorized(
+            {
+                "id": request_id,
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "model": selected.model,
+                    "effort": selected.reasoning,
+                    "input": [
+                        {
+                            "type": "text",
+                            "text": f"Reply with exactly {challenge}. Do not use any tools.",
+                            "text_elements": [],
+                        }
+                    ],
+                },
             },
-        },
-        authorize_turn,
-    )
-    pending: list[dict[str, object]] = []
-    reply = exchange.response(request_id, pending=pending).get("turn")
-    turn_id = reply.get("id") if type(reply) is dict else None
-    if type(turn_id) is not str or not 1 <= len(turn_id) <= 128:
-        _readback_error()
+            authorize_turn,
+        )
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError(
+            "native_codex_canary_turn_unconfirmed", stage="canary_turn_submit"
+        ) from None
+    try:
+        pending: list[dict[str, object]] = []
+        reply = exchange.response(request_id, pending=pending).get("turn")
+        turn_id = reply.get("id") if type(reply) is dict else None
+        if type(turn_id) is not str or not 1 <= len(turn_id) <= 128:
+            _readback_error()
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError(
+            "native_codex_canary_turn_unconfirmed", stage="canary_turn_reply"
+        ) from None
     started = matched = meter_visible = False
     for event in chain(
         pending, (exchange.message() for _ in range(_MAX_CANARY_EVENTS))
@@ -504,7 +514,9 @@ def proof_canary_model_turn(
             return NativeCodexCanaryProof(
                 selection.model, selection.reasoning, True, True, thread_id
             )
-    except (OSError, ValueError, RecursionError, struct.error):
+    except (OSError, ValueError, RecursionError, struct.error) as error:
+        if type(error) is NativeCodexReadbackError and error.stage is not None:
+            stage = error.stage
         raise NativeCodexReadbackError(
             "native_codex_canary_turn_unconfirmed", stage=stage
         ) from None

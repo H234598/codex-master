@@ -11,6 +11,7 @@ import select
 import socket
 import ssl
 import struct
+import sys
 from threading import Event
 from time import monotonic_ns
 from typing import Final, Literal
@@ -551,6 +552,7 @@ def relay_openai_canary_connection(
 def _run_relay_worker(
     listener: socket.socket, poller: select.poll, deadline_ns: int, cancelled: Event
 ) -> None:
+    reported = False
     try:
         while True:
             try:
@@ -571,9 +573,27 @@ def _run_relay_worker(
                     cancelled=cancelled,
                     resolve=resolve_openai_canary_ipv4,
                 )
-            except CanaryProxyError:
-                # This connection is terminal. A subsequent accept is independent.
-                continue
+            except CanaryProxyError as error:
+                # Record one bounded result per worker without exposing request data.
+                if not reported:
+                    reported = True
+                    reason = str(error)
+                    if reason not in {
+                        "closed",
+                        "client_hello_invalid",
+                        "connect_invalid",
+                        "transport_unavailable",
+                        "upstream_unavailable",
+                    }:
+                        reason = "connection_rejected"
+                    try:
+                        print(
+                            f"HIVE_V1_RELAY_CONNECTION {reason}",
+                            file=sys.stderr,
+                            flush=True,
+                        )
+                    except OSError:
+                        pass
     finally:
         cancelled.set()
 
