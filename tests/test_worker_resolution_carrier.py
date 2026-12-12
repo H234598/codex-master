@@ -45,21 +45,21 @@ def _central_selection(*, leadership: bool = False):
                 "teamleiterin",
                 "persistent",
                 ("persistent",),
-                ("terra",),
-                "xhigh",
-                "xhigh",
+                ("sol",),
+                "low",
+                "low",
                 ("read",),
-                ("gpt-5.6-terra",),
+                ("gpt-6-sol",),
             ),
         )
-        models = (ModelPolicy("gpt-5.6-terra", "terra", 30, ("xhigh",), ("read",)),)
+        models = (ModelPolicy("gpt-6-sol", "sol", 30, ("low",), ("read",)),)
         request = ResolutionRequest(
             "read",
             "simple",
             requested_class="teamleiterin",
             requested_lifecycle="persistent",
-            requested_model="gpt-5.6-terra",
-            requested_reasoning="xhigh",
+            requested_model="gpt-6-sol",
+            requested_reasoning="low",
         )
     else:
         classes = (
@@ -237,8 +237,9 @@ def _bound_reservation(*, principal_id: str = "dw-" + "7" * 32):
 def test_resolution_decision_digest_is_complete_stable_and_strict() -> None:
     decision, _offer = _central_selection()
 
+    assert decision.reasoning == "low"
     assert canonical_resolution_decision_digest(decision) == (
-        "sha256:ccac64b2e7a8035190991375a7c8d40729e4acd3cb2e6a6f931a44c1cc91a529"
+        "sha256:fabe3dd4272b07db5a6eefcf79b462825b4c1e289b4a8ccda328f5ac34405265"
     )
     with pytest.raises(ValueError):
         canonical_resolution_decision_digest(replace(decision, fallback=1))
