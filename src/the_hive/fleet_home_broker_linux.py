@@ -504,7 +504,7 @@ def attest_peer_principal(
 def _acquire_agent_start_fd(
     value: object, owned_fds: tuple[int, ...]
 ) -> tuple[int, tuple[int, ...]]:
-    if type(value) is not int or value < 0 or value in owned_fds:
+    if type(value) is not int or not 0 <= value <= 2**31 - 1 or value in owned_fds:
         raise LinuxBoundaryError("agent start fd ownership is invalid")
     return value, owned_fds + (value,)
 
@@ -566,19 +566,13 @@ def _validate_agent_start_peer_observation(
         raise LinuxBoundaryError("agent start peer observation drifted")
 
 
-@contextmanager
-def _observe_agent_start_peer(
-    operations: LinuxOperations,
+def _validate_agent_start_peer_inputs(
     peer_pid: int,
     peer_uid: int,
     peer_gid: int,
     expected_mcs_pair: str,
     selinux_context: str,
-    *,
-    expected_main: PidfdIdentity | None = None,
-) -> Iterator[AgentStartPeerObservation]:
-    """Keep observation FDs owned until the caller has checked its binding."""
-
+) -> str:
     try:
         expected_unit_name = agent_unit_name_for_mcs(expected_mcs_pair)
     except Exception as exc:
@@ -592,11 +586,40 @@ def _observe_agent_start_peer(
     _positive_integer(peer_pid, "peer pid")
     _strict_integer(peer_uid, "peer uid", 0, 2**32 - 1)
     _strict_integer(peer_gid, "peer gid", 0, 2**32 - 1)
+    return expected_unit_name
+
+
+@contextmanager
+def _observe_agent_start_peer(
+    operations: LinuxOperations,
+    peer_pid: int,
+    peer_uid: int,
+    peer_gid: int,
+    expected_mcs_pair: str,
+    selinux_context: str,
+    *,
+    connected_peer: tuple[PidfdIdentity, int] | None = None,
+) -> Iterator[AgentStartPeerObservation]:
+    """Keep observation FDs owned until the caller has checked its binding."""
+
+    if connected_peer is None:
+        expected_unit_name = _validate_agent_start_peer_inputs(
+            peer_pid, peer_uid, peer_gid, expected_mcs_pair, selinux_context
+        )
     owned_fds: tuple[int, ...] = ()
     try:
-        pidfd, owned_fds = _acquire_agent_start_fd(
-            operations.pidfd_open(peer_pid, 0), owned_fds
-        )
+        if connected_peer is None:
+            expected_main = None
+            pidfd, owned_fds = _acquire_agent_start_fd(
+                operations.pidfd_open(peer_pid, 0), owned_fds
+            )
+        else:
+            expected_main, peer_pidfd = connected_peer
+            pidfd, owned_fds = _acquire_agent_start_fd(peer_pidfd, owned_fds)
+            expected_unit_name = _validate_agent_start_peer_inputs(
+                peer_pid, peer_uid, peer_gid, expected_mcs_pair, selinux_context
+            )
+            _validate_pidfd_identity(expected_main, peer_pid)
         identity = _pidfd_guard(operations, pidfd, peer_pid, None, None, expected_main)
         proc_fd, owned_fds = _acquire_agent_start_fd(
             operations.open_pinned_proc_pid(pidfd, peer_pid, identity), owned_fds
@@ -754,13 +777,15 @@ def observe_pre_envelope_agent_start_peer(
     expected_mcs_pair: str,
     expected_main: PidfdIdentity,
     selinux_context: str,
+    *,
+    peer_pidfd: int,
 ) -> AgentStartPeerObservation:
-    """Read a peer against a trusted logical MCS and independent main identity.
+    """Consume the transferred socket-bound pidfd and check the trusted binding.
 
-    The producer must independently establish the socket-to-process binding.
+    The producer owns the socket and supplies its close-on-exec peer pidfd.
+    This function owns the pidfd even if the remaining arguments fail validation.
     """
 
-    _validate_pidfd_identity(expected_main, peer_pid)
     with _observe_agent_start_peer(
         operations,
         peer_pid,
@@ -768,7 +793,7 @@ def observe_pre_envelope_agent_start_peer(
         peer_gid,
         expected_mcs_pair,
         selinux_context,
-        expected_main=expected_main,
+        connected_peer=(expected_main, peer_pidfd),
     ) as observation:
         return observation
 

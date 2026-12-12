@@ -893,6 +893,7 @@ def test_pre_envelope_observation_matches_the_independently_pinned_main_process(
         "c0,c1",
         EXPECTED_PID_IDENTITY,
         EXPECTED_SELINUX_CONTEXT,
+        peer_pidfd=PID_FD,
     )
 
     assert observation == AgentStartPeerObservation(
@@ -913,6 +914,9 @@ def test_pre_envelope_observation_matches_the_independently_pinned_main_process(
         ("close", PROC_FD),
         ("close", PID_FD),
     ]
+    assert operations.calls[0] == (
+        "pidfd_reuse_check", PID_FD, PEER_PID, None, None, EXPECTED_PID_IDENTITY
+    )
 
 
 @pytest.mark.parametrize(
@@ -924,7 +928,7 @@ def test_pre_envelope_observation_matches_the_independently_pinned_main_process(
         ("c0,c1", PidfdIdentity(PEER_PID + 1, PID_START_TIME)),
     ],
 )
-def test_pre_envelope_reader_rejects_invalid_expectations_before_linux_access(
+def test_pre_envelope_reader_closes_transferred_fd_for_invalid_expectations(
     mcs,
     expected_main,
 ):
@@ -939,9 +943,10 @@ def test_pre_envelope_reader_rejects_invalid_expectations_before_linux_access(
             mcs,
             expected_main,
             EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
         )
 
-    assert operations.calls == []
+    assert operations.calls == [("close", PID_FD)]
 
 
 @pytest.mark.parametrize(
@@ -987,6 +992,7 @@ def test_pre_envelope_reader_closes_owned_fds_once_on_drift(
             "c0,c1",
             EXPECTED_PID_IDENTITY,
             EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
         )
 
     assert (
@@ -1065,7 +1071,7 @@ def test_agent_start_observation_closes_owned_fds_when_interrupted_at_yield(
             1001,
             "c0,c1",
             EXPECTED_SELINUX_CONTEXT,
-            expected_main=EXPECTED_PID_IDENTITY,
+            connected_peer=(EXPECTED_PID_IDENTITY, PID_FD),
         ):
             raise interruption
 
@@ -1097,6 +1103,7 @@ def test_agent_start_observation_attempts_all_closes_when_a_close_is_interrupted
             "c0,c1",
             EXPECTED_PID_IDENTITY,
             EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
         )
 
     assert caught.value is interruption
@@ -1105,6 +1112,67 @@ def test_agent_start_observation_attempts_all_closes_when_a_close_is_interrupted
         ("close", PROC_FD),
         ("close", PID_FD),
     ]
+
+
+@pytest.mark.parametrize("peer_pidfd", [None, False, -1, 2**31, "73"])
+def test_pre_envelope_reader_denies_invalid_fd_without_reopening_by_pid(peer_pidfd):
+    operations = FakeOperations()
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=peer_pidfd,
+        )
+
+    assert operations.calls == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "credentials", "expected_closes"),
+    [
+        (
+            {"pid_identity": PidfdIdentity(PEER_PID + 1, PID_START_TIME)},
+            (PEER_PID, 1000, 1001),
+            (PID_FD,),
+        ),
+        ({}, (PEER_PID, True, 1001), (PID_FD,)),
+        ({"proc_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PID_FD,)),
+        ({"cgroup_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PROC_FD, PID_FD)),
+        (
+            {"operation_errors": {"open_proc_cgroup": OSError("read failed")}},
+            (PEER_PID, 1000, 1001),
+            (PROC_FD, PID_FD),
+        ),
+    ],
+)
+def test_pre_envelope_reader_closes_only_owned_fds_on_partial_failure(
+    changes,
+    credentials,
+    expected_closes,
+):
+    operations = FakeOperations(**changes)
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            *credentials,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
+        )
+
+    assert (
+        tuple(call[1] for call in operations.calls if call[0] == "close")
+        == expected_closes
+    )
+    assert not any(call[0] == "pidfd_open" for call in operations.calls)
 
 
 @pytest.mark.parametrize(
