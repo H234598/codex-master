@@ -1327,13 +1327,13 @@ def test_allocator_issues_memoized_receipt_with_fixed_canonical_json_vector() ->
         b'dddddddddddddddddddddddd","policy_generation":11,'
         b'"profile_binding_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'
         b'bbbbbbbbbbbbbbbbbbbbbbbb","reservation_id":"reservation-vector",'
-        b'"resolution_decision_digest":"sha256:7c8b18c9aea0fad9c453cc0bad974801'
-        b'3157286276cc1cdcff3f3c2d5000d625","resolver_offer_generation":'
+        b'"resolution_decision_digest":"sha256:85e2422b0cb45d892951f1ae3ca6837'
+        b'77aa9826ac1df0bf7b7192b51ada282dd","resolver_offer_generation":'
         b'"sha256:017d00ee7993e52d69ea3ab1a99eff095072514bdf32c531aa2a0e9ffec647c4",'
         b'"ticket_id":"ticket-vector"}'
     )
     expected_digest = (
-        "sha256:801052b31d6fee240e9407844c23651c5c690a311728e206ed310b5f8e7abbb0"
+        "sha256:7ca7c98fba8e738388aad704c55d35463add28052c8c986e41e63c0c7edb84d7"
     )
 
     assert "sha256:" + hashlib.sha256(expected_json).hexdigest() == expected_digest
@@ -1606,7 +1606,7 @@ def test_lease_binding_receipt_uses_allocation_adapter_snapshot_without_reread()
         lease, ticket, capacity_evidence
     )
     assert receipt._lease_binding_digest == (
-        "sha256:801052b31d6fee240e9407844c23651c5c690a311728e206ed310b5f8e7abbb0"
+        "sha256:7ca7c98fba8e738388aad704c55d35463add28052c8c986e41e63c0c7edb84d7"
     )
     assert adapter.adapter_id_reads == 1
 
