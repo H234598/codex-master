@@ -2584,13 +2584,18 @@ class _Pid1BootManager:
         self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int
     ) -> None:
         observer = self._observer
-        before = self.unit_state(unit, deadline_ns)
-        if start and (
-            (before.active, before.substate) != ("inactive", "dead")
-            or before.job_present
-        ):
-            raise _BootStartNotSubmitted("control2_boot_unit_occupied")
+        try:
+            before = self.unit_state(unit, deadline_ns)
+        except BaseException as error:
+            if start:
+                raise _BootStartNotSubmitted("control2_boot_unit_unverified") from error
+            raise
         if start:
+            if (before.active, before.substate) != (
+                "inactive",
+                "dead",
+            ) or before.job_present:
+                raise _BootStartNotSubmitted("control2_boot_unit_occupied")
             job = self._submit_start(unit.name, deadline_ns)
         else:
             job = observer._read(
@@ -2614,17 +2619,29 @@ class _Pid1BootManager:
 
     def _submit_start(self, unit: str, deadline_ns: int) -> object:
         observer = self._observer
-        request = MethodCallMessage(
-            observer._owner, _SYSTEMD_PATH, _SYSTEMD_MANAGER, "StartUnit"
-        )
-        request.append(unit, "fail", signature="ss")
-        replies = []
-        with self._start_guard():
-            remaining = deadline_ns - _pid1_now(deadline_ns)
-            pending = observer._connection.send_message_with_reply(
-                request, replies.append, timeout_s=min(remaining / 10**9, 2_147_483)
+        submission_possible = False
+        try:
+            request = MethodCallMessage(
+                observer._owner, _SYSTEMD_PATH, _SYSTEMD_MANAGER, "StartUnit"
             )
-            serial = request.get_serial()
+            request.append(unit, "fail", signature="ss")
+            replies = []
+            with self._start_guard():
+                remaining = deadline_ns - _pid1_now(deadline_ns)
+                submit = observer._connection.send_message_with_reply
+                handle = replies.append
+                timeout = min(remaining / 10**9, 2_147_483)
+                submission_possible = True
+                pending = submit(request, handle, timeout_s=timeout)
+                serial = request.get_serial()
+        except _BootStartNotSubmitted:
+            raise
+        except BaseException as error:
+            if not submission_possible:
+                raise _BootStartNotSubmitted(
+                    "control2_boot_start_not_submitted"
+                ) from error
+            raise
         if type(serial) is not int or serial <= 0:
             pending.cancel()
             _fail("control2_boot_job_unverified")

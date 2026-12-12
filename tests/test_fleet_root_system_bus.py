@@ -3925,7 +3925,9 @@ def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_jo
     manager = system_bus._Pid1BootManager(observer)
     monkeypatch.setattr(manager, "_submit_start", submit)
     fields["NeedDaemonReload"] = dbus.Boolean(True)
-    with pytest.raises(RootSystemBusError, match="control2_boot_unit_unverified"):
+    with pytest.raises(
+        system_bus._BootStartNotSubmitted, match="control2_boot_unit_unverified"
+    ):
         manager.change_unit(unit, True, PID1_DEADLINE)
     assert not jobs
     fields["NeedDaemonReload"] = dbus.Boolean(False)

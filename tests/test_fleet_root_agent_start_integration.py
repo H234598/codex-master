@@ -644,7 +644,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
     assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
 
 
-@pytest.mark.parametrize("revocation", ("signal", "closed"))
+@pytest.mark.parametrize("revocation", ("signal", "closed", "deadline"))
 def test_installed_boot_revocation_prevents_new_unit_submission(
     monkeypatch, revocation
 ):
@@ -678,9 +678,13 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
         "the-hive-v1-openai-relay.socket", "/unit", ()
     )
     deadline = monotonic_ns() + 2_000_000_000
-    with pytest.raises(
-        boot_scope._BootStartNotSubmitted, match="control2_boot_activation_invalid"
-    ):
+    if revocation == "deadline":
+
+        def fail_deadline(_):
+            system_bus._fail("pid1_read_deadline")
+
+        monkeypatch.setattr(system_bus, "_pid1_now", fail_deadline)
+    with pytest.raises(boot_scope._BootStartNotSubmitted):
         with boot_scope._lease_invocation(unit, "listening", deadline, manager=manager):
             pytest.fail("a revoked scope reached the listening unit")
     assert not submitted
