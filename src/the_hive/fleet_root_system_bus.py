@@ -46,6 +46,7 @@ from the_hive.fleet_agent_stdio_v2 import (
 )
 from the_hive import fleet_home_broker_install_journal_v2 as _activation_journal
 from the_hive.dynamic_teamlead import (
+    DynamicTeamleadPlan,
     DynamicTeamleadRequest,
     ProfileBinding,
     prepare_dynamic_teamlead,
@@ -2660,6 +2661,54 @@ def _qualify_control2_requester(
         raise
     except Exception:
         _fail("control2_requester_invalid")
+
+
+def _read_approved_v1_pool_plan(
+    registry: RootFleetV2RegistryStore,
+    activation: _activation_journal._V1ActivationBinding,
+    profile: ProfileBinding,
+    *,
+    deadline_ns: int,
+) -> DynamicTeamleadPlan:
+    """Resolve the approved v1 principal against the current protected Pool."""
+    _pid1_now(deadline_ns)
+    if (
+        type(registry) is not RootFleetV2RegistryStore
+        or type(activation) is not _activation_journal._V1ActivationBinding
+        or type(profile) is not ProfileBinding
+        or profile.profile_id != "GPT1"
+    ):
+        _fail("control2_activation_selection_mismatch")
+    with registry._lease_current_snapshot() as snapshot:
+        raw = registry._read_bytes()
+        if (
+            snapshot.generation != activation.registry_generation
+            or sha256(raw).hexdigest() != activation.registry_sha256
+            or _decode_pool_snapshot(raw) != snapshot
+        ):
+            _fail("control2_activation_selection_mismatch")
+        principal = next(
+            (
+                item
+                for item in snapshot.runtime_principals
+                if type(item) is FleetRuntimePrincipalV2
+                and item.principal_id == activation.principal_id
+            ),
+            None,
+        )
+        if principal is None:
+            _fail("control2_activation_selection_mismatch")
+        requested = DynamicTeamleadRequest(
+            principal.principal_id,
+            principal.account_id,
+            snapshot.generation,
+            "gpt-6-sol",
+            "low",
+        )
+        plan = prepare_dynamic_teamlead(snapshot, requested, profile)
+        registry._state._verify_held_existing_locks()
+        _pid1_now(deadline_ns)
+        return plan
 
 
 class _RootAgentStartSource(Protocol):

@@ -626,6 +626,44 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         assert not opened
 
 
+@pytest.mark.parametrize("drift", (None, "bytes", "generation", "principal", "profile"))
+def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift):
+    snapshot = registry_snapshot()
+    (principal,) = snapshot.runtime_principals
+    principal = replace(principal, profile_id="GPT1", reasoning="low")
+    snapshot = replace(snapshot, runtime_principals=(principal,))
+    raw = _fleet_bytes(snapshot)
+    root = tmp_path / "pool-state"
+    root.mkdir(mode=0o700)
+    _write_private_fixture(root / ".hive-state.lock")
+    _write_private_fixture(root / "registry.json", raw)
+    store = _root_store(root)
+    activation = activation_journal._V1ActivationBinding(
+        "a" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        snapshot.generation + (drift == "generation"),
+        "b" * 64 if drift == "bytes" else sha256(raw).hexdigest(),
+        "tl-" + "7" * 32 if drift == "principal" else principal.principal_id,
+    )
+    profile = profile_binding(profile_id="GPT1_API" if drift == "profile" else "GPT1")
+    deadline = monotonic_ns() + 10**9
+    if drift is None:
+        plan = system_bus._read_approved_v1_pool_plan(
+            store, activation, profile, deadline_ns=deadline
+        )
+        assert plan.principal == principal
+        assert plan.profile_binding is profile
+        assert (plan.request.model, plan.request.reasoning) == ("gpt-6-sol", "low")
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            system_bus._read_approved_v1_pool_plan(
+                store, activation, profile, deadline_ns=deadline
+            )
+        assert caught.value.code == "control2_activation_selection_mismatch"
+
+
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
