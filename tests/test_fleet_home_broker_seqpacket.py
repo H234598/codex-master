@@ -1,11 +1,14 @@
 import ast
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from inspect import unwrap
 import socket
 from pathlib import Path
 from types import SimpleNamespace
 
 import struct
+import sys
 from typing import get_type_hints
 
 import pytest
@@ -2674,9 +2677,13 @@ def test_agent_start_peer_reattestation_binds_so_peercred_and_peersec():
 
 
 class RecordingPreEnvelopeOperations(RecordingOperations):
-    def acquire_peer_pidfd(self) -> int:
+    @contextmanager
+    def acquire_peer_pidfd(self):
         self.events.append(("acquire_peer_pidfd",))
-        return PID_FD
+        try:
+            yield PID_FD
+        finally:
+            self.events.append(("release_peer_pidfd", PID_FD))
 
 
 @pytest.mark.parametrize("peer_pid", [PEER_PID, PEER_PID + 1], ids=["main", "sibling"])
@@ -2712,6 +2719,7 @@ def test_pre_envelope_seqpacket_accepts_only_the_pinned_main_process(peer_pid):
     assert (observation.uid, observation.gid) == (1000, 1001)
     assert observation.unit_name == unit_name
     assert events.count(("acquire_peer_pidfd",)) == 1
+    assert events.count(("release_peer_pidfd", PID_FD)) == 1
     assert ("pidfd_open", PEER_PID, 0) not in events
     assert ("pidfd_reuse_check", PID_FD, PEER_PID, None, None) in events
 
@@ -2841,11 +2849,10 @@ def test_connected_pre_envelope_reader_uses_only_supported_peer_pidfd_option(
     assert events.count(("getsockopt", socket.SOL_SOCKET, expected_option, None)) == 1
     assert events.count(("get_inheritable", PID_FD)) == 1
     assert ("pidfd_open", PEER_PID, 0) not in events
-    assert ("adapter_close", PID_FD) not in events
-    assert [event for event in events if event[0] == "close"] == [
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
         ("close", CGROUP_FD),
         ("close", PROC_FD),
-        ("close", PID_FD),
+        ("adapter_close", PID_FD),
     ]
 
 
@@ -2914,6 +2921,114 @@ def test_connected_pre_envelope_does_not_transfer_an_unqualified_pidfd(
     assert all(
         event[0] not in {"pidfd_open", "pidfd_reuse_check", "close"} for event in events
     )
+
+
+@pytest.mark.parametrize(
+    ("stage", "close_fails"), [("fd_recorded", False), ("observer_entry", True)]
+)
+def test_connected_pre_envelope_closes_socket_pidfd_on_interruption(
+    monkeypatch,
+    stage,
+    close_fails,
+):
+    events = []
+    connection = RecordingConnectedSocket(events)
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    monkeypatch.setattr(seqpacket.socket, "SO_PEERPIDFD", 77, raising=False)
+    monkeypatch.setattr(seqpacket, "sys", SimpleNamespace(platform="linux"))
+
+    def close(fd):
+        events.append(("adapter_close", fd))
+        if close_fails:
+            raise OSError("close reporting failure")
+
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=lambda fd: events.append(("get_inheritable", fd)) or False,
+            close=close,
+        ),
+    )
+    acquire = unwrap(seqpacket._ConnectedSeqpacketSocketOptions.acquire_peer_pidfd)
+    observe = seqpacket.observe_pre_envelope_agent_start_peer
+    interruption = KeyboardInterrupt()
+
+    def interrupt(frame, event, _arg):
+        if stage == "fd_recorded":
+            if (
+                frame.f_code is acquire.__code__
+                and event == "line"
+                and frame.f_locals.get("fd") == PID_FD
+            ):
+                raise interruption
+        elif frame.f_code is observe.__code__ and event == "call":
+            assert frame.f_locals["peer_pidfd"] == PID_FD
+            raise interruption
+        return interrupt
+
+    previous_trace = sys.gettrace()
+    with pytest.raises(KeyboardInterrupt) as caught:
+        sys.settrace(interrupt)
+        try:
+            seqpacket.reattest_connected_pre_envelope_agent_start_peer(
+                connection,
+                RecordingEnforcementOperations(events),
+                _connected_pre_envelope_operations(events),
+                "c0,c1",
+                PidfdIdentity(PEER_PID, START_TIME),
+            )
+        finally:
+            sys.settrace(previous_trace)
+
+    assert caught.value is interruption
+    assert (("get_inheritable", PID_FD) in events) == (stage == "observer_entry")
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
+        ("adapter_close", PID_FD)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "linux_closes"),
+    [
+        ("open_pinned_proc_pid", []),
+        ("open_proc_cgroup", [("close", PROC_FD)]),
+    ],
+)
+def test_connected_pre_envelope_keeps_socket_ownership_when_linux_returns_an_alias(
+    monkeypatch,
+    operation,
+    linux_closes,
+):
+    events = []
+    connection = RecordingConnectedSocket(events)
+    operations = _connected_pre_envelope_operations(events)
+    monkeypatch.setattr(operations, operation, lambda *_args: PID_FD)
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    monkeypatch.setattr(seqpacket.socket, "SO_PEERPIDFD", 77, raising=False)
+    monkeypatch.setattr(seqpacket, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=lambda _fd: False,
+            close=lambda fd: events.append(("adapter_close", fd)),
+        ),
+    )
+
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_connected_pre_envelope_agent_start_peer(
+            connection,
+            RecordingEnforcementOperations(events),
+            operations,
+            "c0,c1",
+            PidfdIdentity(PEER_PID, START_TIME),
+        )
+
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
+        *linux_closes,
+        ("adapter_close", PID_FD),
+    ]
 
 
 @pytest.mark.parametrize(

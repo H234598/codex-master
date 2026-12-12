@@ -501,12 +501,22 @@ def attest_peer_principal(
     return snapshot
 
 
-def _acquire_agent_start_fd(
-    value: object, owned_fds: tuple[int, ...]
-) -> tuple[int, tuple[int, ...]]:
-    if type(value) is not int or not 0 <= value <= 2**31 - 1 or value in owned_fds:
+def _validate_agent_start_fd(value: object) -> int:
+    if type(value) is not int or not 0 <= value <= 2**31 - 1:
         raise LinuxBoundaryError("agent start fd ownership is invalid")
-    return value, owned_fds + (value,)
+    return value
+
+
+def _acquire_agent_start_fd(
+    value: object,
+    owned_fds: tuple[int, ...],
+    *,
+    borrowed_fd: int | None = None,
+) -> tuple[int, tuple[int, ...]]:
+    fd = _validate_agent_start_fd(value)
+    if fd in owned_fds or fd == borrowed_fd:
+        raise LinuxBoundaryError("agent start fd ownership is invalid")
+    return fd, owned_fds + (fd,)
 
 
 def _close_agent_start_fds(
@@ -610,23 +620,28 @@ def _observe_agent_start_peer(
     try:
         if connected_peer is None:
             expected_main = None
+            borrowed_pidfd = None
             pidfd, owned_fds = _acquire_agent_start_fd(
                 operations.pidfd_open(peer_pid, 0), owned_fds
             )
         else:
             expected_main, peer_pidfd = connected_peer
-            pidfd, owned_fds = _acquire_agent_start_fd(peer_pidfd, owned_fds)
+            pidfd = borrowed_pidfd = _validate_agent_start_fd(peer_pidfd)
             expected_unit_name = _validate_agent_start_peer_inputs(
                 peer_pid, peer_uid, peer_gid, expected_mcs_pair, selinux_context
             )
             _validate_pidfd_identity(expected_main, peer_pid)
         identity = _pidfd_guard(operations, pidfd, peer_pid, None, None, expected_main)
         proc_fd, owned_fds = _acquire_agent_start_fd(
-            operations.open_pinned_proc_pid(pidfd, peer_pid, identity), owned_fds
+            operations.open_pinned_proc_pid(pidfd, peer_pid, identity),
+            owned_fds,
+            borrowed_fd=borrowed_pidfd,
         )
         identity = _pidfd_guard(operations, pidfd, peer_pid, proc_fd, None, identity)
         cgroup_fd, owned_fds = _acquire_agent_start_fd(
-            operations.open_proc_cgroup(pidfd, proc_fd, identity), owned_fds
+            operations.open_proc_cgroup(pidfd, proc_fd, identity),
+            owned_fds,
+            borrowed_fd=borrowed_pidfd,
         )
         identity = _pidfd_guard(
             operations, pidfd, peer_pid, proc_fd, cgroup_fd, identity
@@ -780,10 +795,10 @@ def observe_pre_envelope_agent_start_peer(
     *,
     peer_pidfd: int,
 ) -> AgentStartPeerObservation:
-    """Consume the transferred socket-bound pidfd and check the trusted binding.
+    """Observe the trusted binding through a borrowed socket-bound pidfd.
 
-    The producer owns the socket and supplies its close-on-exec peer pidfd.
-    This function owns the pidfd even if the remaining arguments fail validation.
+    The producer owns the close-on-exec pidfd throughout the call and closes it
+    after this function returns or raises.
     """
 
     with _observe_agent_start_peer(

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, contextmanager
 from enum import Enum
 from hashlib import sha256
 import os
@@ -9,7 +10,7 @@ import platform
 import socket
 import struct
 import sys
-from typing import Protocol
+from typing import Iterator, Protocol
 
 from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
 from the_hive.fleet_home_broker_linux import (
@@ -107,8 +108,8 @@ class SeqpacketPeerOperations(Protocol):
 
 
 class PreEnvelopeSeqpacketPeerOperations(SeqpacketPeerOperations, Protocol):
-    def acquire_peer_pidfd(self) -> int:
-        """Transfer ownership of the socket-bound, close-on-exec peer pidfd."""
+    def acquire_peer_pidfd(self) -> AbstractContextManager[int]:
+        """Lend a socket-bound, close-on-exec peer pidfd for the context lifetime."""
         ...
 
 
@@ -174,20 +175,32 @@ class _ConnectedSeqpacketSocketOptions:
             socket.SOL_SOCKET, socket.SO_PEERSEC, _MAX_SO_PEERSEC_BYTES
         )
 
-    def acquire_peer_pidfd(self) -> int:
-        fd = self._connection.getsockopt(socket.SOL_SOCKET, _peer_pidfd_socket_option())
-        if type(fd) is not int or not 0 <= fd <= 2**31 - 1:
-            raise ValueError
+    @contextmanager
+    def acquire_peer_pidfd(self) -> Iterator[int]:
+        fd = None
+        failure = None
         try:
+            fd = self._connection.getsockopt(
+                socket.SOL_SOCKET, _peer_pidfd_socket_option()
+            )
+            if type(fd) is not int or not 0 <= fd <= 2**31 - 1:
+                raise ValueError
             if os.get_inheritable(fd) is not False:
                 raise ValueError
+            yield fd
         except BaseException as exc:
-            try:
-                os.close(fd)
-            except BaseException:
-                BaseException.add_note(exc, "seqpacket peer pidfd cleanup failed")
+            failure = exc
             raise
-        return fd
+        finally:
+            if type(fd) is int and 0 <= fd <= 2**31 - 1:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "seqpacket peer pidfd cleanup failed"
+                    )
 
 
 def _credentials(value: object) -> tuple[int, int, int]:
@@ -469,16 +482,17 @@ def reattest_pre_envelope_agent_start_peer(
             operations, expected_mcs_pair
         )
         _validate_pidfd_identity(expected_main, pid)
-        return observe_pre_envelope_agent_start_peer(
-            linux_operations,
-            pid,
-            uid,
-            gid,
-            expected_mcs_pair,
-            expected_main,
-            selinux_context,
-            peer_pidfd=operations.acquire_peer_pidfd(),
-        )
+        with operations.acquire_peer_pidfd() as peer_pidfd:
+            return observe_pre_envelope_agent_start_peer(
+                linux_operations,
+                pid,
+                uid,
+                gid,
+                expected_mcs_pair,
+                expected_main,
+                selinux_context,
+                peer_pidfd=peer_pidfd,
+            )
     except Exception:
         raise SeqpacketPeerError("agent start peer attestation failed") from None
 

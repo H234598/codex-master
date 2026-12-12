@@ -912,7 +912,6 @@ def test_pre_envelope_observation_matches_the_independently_pinned_main_process(
     assert [call for call in operations.calls if call[0] == "close"] == [
         ("close", CGROUP_FD),
         ("close", PROC_FD),
-        ("close", PID_FD),
     ]
     assert operations.calls[0] == (
         "pidfd_reuse_check", PID_FD, PEER_PID, None, None, EXPECTED_PID_IDENTITY
@@ -928,7 +927,7 @@ def test_pre_envelope_observation_matches_the_independently_pinned_main_process(
         ("c0,c1", PidfdIdentity(PEER_PID + 1, PID_START_TIME)),
     ],
 )
-def test_pre_envelope_reader_closes_transferred_fd_for_invalid_expectations(
+def test_pre_envelope_reader_leaves_borrowed_fd_open_for_invalid_expectations(
     mcs,
     expected_main,
 ):
@@ -946,24 +945,24 @@ def test_pre_envelope_reader_closes_transferred_fd_for_invalid_expectations(
             peer_pidfd=PID_FD,
         )
 
-    assert operations.calls == [("close", PID_FD)]
+    assert operations.calls == []
 
 
 @pytest.mark.parametrize(
     ("unit_name", "observed_mcs", "observed_start", "expected_closes"),
     [
-        (r"the-hive-agent@c0\x2cc1.service", "c0,c1", PID_START_TIME + 1, (PID_FD,)),
+        (r"the-hive-agent@c0\x2cc1.service", "c0,c1", PID_START_TIME + 1, ()),
         (
             r"the-hive-agent@c0\x2cc1.service",
             "c0,c2",
             PID_START_TIME,
-            (CGROUP_FD, PROC_FD, PID_FD),
+            (CGROUP_FD, PROC_FD),
         ),
         (
             r"the-hive-agent@c0\x2cc2.service",
             "c0,c1",
             PID_START_TIME,
-            (CGROUP_FD, PROC_FD, PID_FD),
+            (CGROUP_FD, PROC_FD),
         ),
     ],
     ids=("same-pid-new-start", "mcs-drift", "unit-drift"),
@@ -1079,7 +1078,6 @@ def test_agent_start_observation_closes_owned_fds_when_interrupted_at_yield(
     assert [call for call in operations.calls if call[0] == "close"] == [
         ("close", CGROUP_FD),
         ("close", PROC_FD),
-        ("close", PID_FD),
     ]
 
 
@@ -1095,15 +1093,13 @@ def test_agent_start_observation_attempts_all_closes_when_a_close_is_interrupted
     )
 
     with pytest.raises(KeyboardInterrupt) as caught:
-        linux.observe_pre_envelope_agent_start_peer(
+        observe_agent_start_peer(
             operations,
             PEER_PID,
             1000,
             1001,
-            "c0,c1",
-            EXPECTED_PID_IDENTITY,
+            agent_start_envelope(),
             EXPECTED_SELINUX_CONTEXT,
-            peer_pidfd=PID_FD,
         )
 
     assert caught.value is interruption
@@ -1139,15 +1135,15 @@ def test_pre_envelope_reader_denies_invalid_fd_without_reopening_by_pid(peer_pid
         (
             {"pid_identity": PidfdIdentity(PEER_PID + 1, PID_START_TIME)},
             (PEER_PID, 1000, 1001),
-            (PID_FD,),
+            (),
         ),
-        ({}, (PEER_PID, True, 1001), (PID_FD,)),
-        ({"proc_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PID_FD,)),
-        ({"cgroup_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PROC_FD, PID_FD)),
+        ({}, (PEER_PID, True, 1001), ()),
+        ({"proc_fd_value": PID_FD}, (PEER_PID, 1000, 1001), ()),
+        ({"cgroup_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PROC_FD,)),
         (
             {"operation_errors": {"open_proc_cgroup": OSError("read failed")}},
             (PEER_PID, 1000, 1001),
-            (PROC_FD, PID_FD),
+            (PROC_FD,),
         ),
     ],
 )
