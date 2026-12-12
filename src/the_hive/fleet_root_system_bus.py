@@ -9,6 +9,7 @@ import ctypes
 from functools import partial
 from hashlib import sha256
 import os
+from pathlib import Path
 import platform
 from posixpath import normpath
 import re
@@ -54,7 +55,10 @@ from the_hive.dynamic_teamlead import (
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
 from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
-from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketPeer,
+    require_gateway_socket_peer,
+)
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
     RootDynamicTeamleadRunnerBindingEvidence,
@@ -97,21 +101,25 @@ from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_home_broker_install_stage_v2 import _ControlReleaseHostAssetPin
 from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     FdStat,
     LinuxOperations,
     PidfdIdentity,
+    _validate_directory_identity,
 )
 from the_hive.fleet_home_broker_system import (
     BrokerStartReceipt,
     BrokerSystemBoundary,
     BrokerSystemError,
+    DIRECTORY_PATH,
     build_broker_system_plan,
 )
 from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
     AgentStartEnvelope,
+    AgentStartExecutablePin,
     BindingExpectation,
     DirectoryIdentity,
     MAX_CHPB_DEVICE,
@@ -122,6 +130,8 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_OBJECT_FIELDS,
     PrincipalBinding,
     _validate_agent_start_release,
+    _validate_executable_pin,
+    agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
     validate_agent_start_codex_selection,
 )
@@ -151,10 +161,13 @@ from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _BootSystemdOperations,
     _BootUnitState,
+    _FEDORA_SERVICE_DROP_IN,
     lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
     lease_v1_gateway_client_binding,
+    qualify_openai_canary_boot_units,
+    qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
@@ -170,6 +183,7 @@ from the_hive.fleet_root_runtime_host import (
     _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
+from the_hive.fleet_v1_boot_preparation import read_v1_boot_preparation
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
 from the_hive.hive.state import _ExistingReadContext
 
@@ -5598,7 +5612,299 @@ def _run_prepared_v1_boot_activation(
             )
 
 
-def run_installed_control2(manifest: bytes, payload_version: str) -> None:
+_V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
+_V1_BOOT_FIELDS = frozenset(
+    (
+        "schema_version",
+        "participants",
+        "deadline_ns",
+        "state_root_identity",
+        "state_lock_identity",
+        "broker_group",
+        "credential_binding_id",
+        "mcp_peer",
+        "home_parent",
+        "home",
+        "identity",
+        "preparation_ref",
+        "executable_path",
+        "executable_mode",
+        "files",
+    )
+)
+
+
+def _installed_boot_participants(
+    inputs: dict,
+) -> tuple[RootHostParticipantBinding, ...]:
+    if (
+        set(inputs) != _V1_BOOT_FIELDS
+        or type(inputs["schema_version"]) is not int
+        or inputs["schema_version"] != 1
+        or type(inputs["participants"]) is not dict
+    ):
+        _fail("control2_boot_activation_invalid")
+    bindings = inputs["participants"]
+    if set(bindings) != {participant.value for participant in RootHostParticipant}:
+        _fail("control2_boot_activation_invalid")
+    participants = tuple(
+        RootHostParticipantBinding(participant, bindings[participant.value])
+        for participant in RootHostParticipant
+    )
+    generation = participants[0].generation
+    if (
+        any(
+            type(item.generation) is not int
+            or not 1 <= item.generation <= MAX_CHPB_GENERATION
+            or item.generation != generation
+            for item in participants
+        )
+        or inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000
+    ):
+        _fail("control2_boot_activation_invalid")
+    return participants
+
+
+def _installed_v1_file_pins(inputs: dict) -> dict[str, _ControlReleaseHostAssetPin]:
+    records = inputs["files"]
+    if type(records) is not list or not 0 < len(records) <= MAX_CHPB_OBJECT_FIELDS:
+        _fail("control2_boot_activation_invalid")
+    pins = {}
+    for raw in records:
+        pin = _ControlReleaseHostAssetPin(
+            target=raw["target"],
+            identity=tuple(raw["identity"]),
+            mode=raw["mode"],
+            sha256=raw["sha256"],
+        )
+        if (
+            set(raw) != {"target", "identity", "mode", "sha256"}
+            or not _valid_pid1_unit_view_file_identities((pin.identity,), 1)
+            or pin.target in pins
+        ):
+            _fail("control2_boot_activation_invalid")
+        _validate_pid1_unit_file_spec(
+            _Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host")
+        )
+        pins[pin.target] = pin
+    return pins
+
+
+def _run_installed_v1_activation(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    approved_sha256: str,
+    inputs_sha256: str,
+    inputs: dict,
+    participants: tuple[RootHostParticipantBinding, ...],
+    cancelled: Event,
+) -> _RootNativeCanaryProof:
+    deadline = inputs["deadline_ns"]
+    _pid1_now(deadline)
+    release = service._release
+    boot_id = _control2_boot_id()
+    owner = _activation_journal._InstallJournalOwner(
+        0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"])
+    )
+    journal = _activation_journal._V2InstallActivationJournal(
+        _V1_BOOT_STATE_ROOT, owner=owner
+    )
+    approval = journal.read_approved_binding(
+        release, boot_id=boot_id, expected_approved_sha256=approved_sha256
+    )
+    if (
+        cancelled.is_set()
+        or approval.preparation_sha256 != inputs_sha256
+        or approval.host_generation != 1
+    ):
+        _fail("control2_boot_activation_invalid")
+
+    registry = RootFleetV2RegistryStore(
+        _V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity
+    )
+    profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+    plan = _read_approved_v1_pool_plan(
+        registry, approval, profile, deadline_ns=deadline
+    )
+    identity = BrokerIdentity(**inputs["identity"])
+    unit_name = agent_unit_name_for_mcs(identity.mcs_pair)
+    executable = _validate_executable_pin(
+        AgentStartExecutablePin(
+            inputs["executable_path"], identity.executable_fingerprint
+        )
+    )
+    executable_mode = inputs["executable_mode"]
+    broker_group = inputs["broker_group"]
+    peer = GatewaySocketPeer(**inputs["mcp_peer"])
+    require_gateway_socket_peer(peer)
+    if (
+        identity.agent_id != approval.principal_id
+        or type(executable_mode) is not int
+        or executable_mode not in (0o555, 0o755)
+        or type(broker_group) is not int
+        or not 0 < broker_group < 2**32 - 1
+        or type(inputs["preparation_ref"]) is not str
+        or _UNIT_FILE_SHA256.fullmatch(inputs["preparation_ref"]) is None
+    ):
+        _fail("control2_boot_activation_invalid")
+    home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
+    home_parent = _validate_directory_identity(
+        DirectoryIdentity(**inputs["home_parent"])
+    )
+    binding = PendingStartBinding(
+        release,
+        approval.registry_generation,
+        approval.principal_id,
+        identity,
+        home,
+        inputs["preparation_ref"],
+        65534,
+        65534,
+        executable,
+        AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
+    )
+    pins = _installed_v1_file_pins(inputs)
+    runner = next(
+        item
+        for item in participants
+        if item.participant is RootHostParticipant.RUNNER_UNITS
+    )
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+        _lease_control2_requester_pidfd(peer.pid) as peer_fd,
+        _NativePid1ProcessOperations().lease_system_root() as root_fd,
+        ExitStack() as cleanup,
+    ):
+        if pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode):
+            _fail("control2_boot_activation_invalid")
+        manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
+        observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
+        manager = _Pid1BootManager(observer)
+        vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
+        relay = qualify_openai_canary_boot_units(
+            tuple(pins.values()),
+            service_drop_in=vendor,
+            deadline_ns=deadline,
+            manager=manager,
+        )
+        gateway = qualify_v1_gateway_boot_units(
+            tuple(pins.values()),
+            service_drop_in=vendor,
+            deadline_ns=deadline,
+            manager=manager,
+        )
+        fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+        canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
+        drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
+            canary_drop_in,
+        )
+        if set(pins) != {
+            fragment,
+            _CONTROL2_GATEWAY_HELPER,
+            *drop_ins,
+            *(unit.fragment for unit in (*relay, *gateway)),
+        }:
+            _fail("control2_boot_activation_invalid")
+
+        def verify_file(
+            path: str, origin: Literal["release", "host"]
+        ) -> _Pid1UnitFileSpec:
+            pin = pins[path]
+            spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
+            if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
+                _fail("control2_boot_activation_invalid")
+            return spec
+
+        agent_fragment = verify_file(fragment, "release")
+        agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
+        helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
+        for unit in (*relay, *gateway):
+            verify_file(unit.fragment, "release")
+        agent_profile = _Pid1UnitFileProfile(
+            unit_name,
+            next(
+                role.sha256 for role in release.payloads if role.role == "systemd_units"
+            ),
+            agent_fragment,
+            agent_drop_ins,
+        )
+        _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
+        agent_view = _Pid1UnitViewAttestation(
+            boot_id,
+            release,
+            runner,
+            agent_profile,
+            tuple(pins[path].identity for path in (fragment, *drop_ins)),
+        )
+        agent_state = manager.unit_state(
+            OpenAICanaryInstalledUnit(unit_name, fragment, drop_ins), deadline
+        )
+        if (agent_state.active, agent_state.substate) != (
+            "inactive",
+            "dead",
+        ) or agent_state.job_present:
+            _fail("control2_boot_activation_invalid")
+
+        parent_fd = _openat2(root_fd, "var/lib/private", _DIRECTORY_FLAGS)
+        cleanup.callback(os.close, parent_fd)
+        current_parent = os.fstat(parent_fd)
+        home_fd = _openat2(
+            parent_fd,
+            agent_start_home_path_for_mcs(identity.mcs_pair).rsplit("/", 1)[-1],
+            _DIRECTORY_FLAGS,
+        )
+        cleanup.callback(os.close, home_fd)
+        current_home = os.fstat(home_fd)
+        runtime = os.stat(DIRECTORY_PATH, follow_symlinks=False)
+        if (
+            DirectoryIdentity(
+                current_parent.st_dev, current_parent.st_ino, current_parent.st_mode
+            )
+            != home_parent
+            or (current_parent.st_uid, current_parent.st_gid) != (0, 0)
+            or DirectoryIdentity(
+                current_home.st_dev, current_home.st_ino, current_home.st_mode
+            )
+            != home
+            or (current_home.st_uid, current_home.st_gid) != (65534, 65534)
+            or runtime.st_mode != stat.S_IFDIR | 0o750
+            or (runtime.st_uid, runtime.st_gid) != (0, broker_group)
+            or cancelled.is_set()
+        ):
+            _fail("control2_boot_activation_invalid")
+        source = _RootRegistryAgentStartSource(
+            registry, plan.request, profile, binding, parent_fd, home_parent
+        )
+        service._host.reconcile(participants)
+        _pid1_now(deadline)
+        _require_control2_pidfd(peer_fd, peer.pid)
+        if cancelled.is_set():
+            _fail("control2_boot_activation_invalid")
+        receipt = journal.consume(approval, expected_approved_sha256=approved_sha256)
+        return _run_prepared_v1_boot_activation(
+            service,
+            source,
+            receipt,
+            listener,
+            preparation_sha256=inputs_sha256,
+            pid1_owner=manager_owner,
+            agent_view=agent_view,
+            relay_units=relay,
+            gateway_units=gateway,
+            gateway_helper=helper,
+            mcp_peer=peer,
+            runtime_directory=DirectoryIdentity(
+                runtime.st_dev, runtime.st_ino, runtime.st_mode
+            ),
+            broker_group=broker_group,
+            native_executable_mode=executable_mode,
+            deadline_ns=deadline,
+        )
+
+
+def run_installed_control2(
+    manifest: bytes, payload_version: str
+) -> _RootNativeCanaryProof | None:
     """Run the verified broker endpoint with admission initially closed."""
     process = _NativePid1ProcessOperations()
     if (
@@ -5619,16 +5925,24 @@ def run_installed_control2(manifest: bytes, payload_version: str) -> None:
             _fail("service_invocation_invalid")
     release = decode_control_release_v2(manifest, payload_version)
     host = FleetRootRuntimeHost()
-    with lease_agent_start_listener(), ExitStack() as cleanup:
-        # The exact Boot owner must reconcile the unopened host and arm a
-        # permitted operation. Owning the socket and bus confers no authority.
-        service = HomeBrokerControlService(host, 1, release, _control2_only=True)
+    with process.lease_system_root() as root_fd:
+        preparation = read_v1_boot_preparation(root_fd)
+    participants = (
+        _installed_boot_participants(preparation[2]) if preparation is not None else ()
+    )
+    generation = participants[0].generation if participants else 1
+    with lease_agent_start_listener() as listener, ExitStack() as cleanup:
+        service = HomeBrokerControlService(
+            host, generation, release, _control2_only=True
+        )
         cleanup.callback(service.close)
         stopping = False
+        cancelled = Event()
 
         def stop(*_args: object) -> bool:
             nonlocal stopping
             stopping = True
+            cancelled.set()
             service.close()
             return GLib.SOURCE_REMOVE
 
@@ -5637,9 +5951,30 @@ def run_installed_control2(manifest: bytes, payload_version: str) -> None:
             cleanup.callback(source.destroy)
             source.set_callback(stop)
             source.attach()
-        service.run()
-        if not stopping:
-            _fail("service_disconnected")
+        if preparation is None:
+            service.run()
+            if not stopping:
+                _fail("service_disconnected")
+            return None
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            activation = workers.submit(
+                _run_installed_v1_activation,
+                service,
+                listener,
+                *preparation,
+                participants,
+                cancelled,
+            )
+            activation.add_done_callback(lambda _finished: GLib.idle_add(stop))
+            try:
+                service.run()
+                if not stopping:
+                    _fail("service_disconnected")
+            finally:
+                cancelled.set()
+                service.close()
+            return activation.result()
 
 
 __all__ = (

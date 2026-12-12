@@ -32,6 +32,7 @@ from the_hive import fleet_agent_stdio_v2 as root_stdio
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive import fleet_home_broker_seqpacket as seqpacket
 from the_hive import fleet_root_system_bus as system_bus
+from the_hive import fleet_v1_boot_preparation as boot_preparation
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
@@ -503,6 +504,143 @@ def _on_dispatch(callback, *args, **kwargs):
 
     GLib.idle_add(run)
     return future.result(timeout=3)
+
+
+def test_installed_boot_preparation_is_bound_to_the_independent_journal(monkeypatch):
+    inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+        state_root_identity=[1, 21],
+        state_lock_identity=[1, 22],
+    )
+    approved_sha = "b" * 64
+    raw = boot_preparation.encode_v1_boot_preparation(approved_sha, inputs)
+    expected_approved_sha, preparation_sha, read_inputs = boot_preparation._decode(raw)
+    assert expected_approved_sha == approved_sha and read_inputs == inputs
+    with pytest.raises(boot_preparation.V1BootPreparationError):
+        boot_preparation._decode(raw + b"\n")
+    assert preparation_sha != boot_preparation.v1_boot_inputs_sha256(
+        {**inputs, "broker_group": 22}
+    )
+    participants = system_bus._installed_boot_participants(read_inputs)
+    assert tuple(item.participant for item in participants) == tuple(
+        RootHostParticipant
+    )
+    with pytest.raises(system_bus.RootSystemBusError):
+        system_bus._installed_boot_participants(
+            {**inputs, "participants": {"runner_units": 7}}
+        )
+
+    boot_id = "00000000-0000-0000-0000-000000000001"
+    binding = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        boot_id,
+        SPEC,
+        1,
+        7,
+        "c" * 64,
+        teamlead_request(reasoning="low").agent_id,
+        preparation_sha256="d" * 64,
+    )
+
+    class Journal:
+        def __init__(self, path, *, owner):
+            assert path == system_bus._V1_BOOT_STATE_ROOT
+            assert owner.root_identity == (1, 21) and owner.lock_identity == (1, 22)
+
+        def read_approved_binding(self, release, *, boot_id, expected_approved_sha256):
+            assert (
+                release is SPEC
+                and boot_id == binding.boot_id
+                and expected_approved_sha256 == approved_sha
+            )
+            return binding
+
+    def reject_registry(*_args, **_kw):
+        pytest.fail("the unmatched preparation reached the Registry")
+
+    monkeypatch.setattr(activation_journal, "_V2InstallActivationJournal", Journal)
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: boot_id)
+    monkeypatch.setattr(system_bus, "RootFleetV2RegistryStore", reject_registry)
+    service = SimpleNamespace(_release=SPEC, _host=system_bus.FleetRootRuntimeHost())
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+    ):
+        system_bus._run_installed_v1_activation(
+            service,
+            object(),
+            approved_sha,
+            preparation_sha,
+            read_inputs,
+            participants,
+            Event(),
+        )
+    assert not service._host.snapshot().reconciled
+
+
+def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
+    inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+    )
+    marker = object()
+
+    class Process:
+        def read_enforcing(self):
+            return True
+
+        def lease_proc_root(self):
+            return nullcontext(1)
+
+        def lease_proc_pid(self, *_args):
+            return nullcontext(2)
+
+        def lease_system_root(self):
+            return nullcontext(3)
+
+        def read_proc_label(self, *_args):
+            return b"system_u:system_r:the_hive_home_broker_t:s0"
+
+    class Broker:
+        def __init__(self, host, generation, release, *, _control2_only):
+            assert generation == 7 and release == SPEC and _control2_only
+            assert not host.snapshot().reconciled
+            self.loop = GLib.MainLoop()
+
+        def run(self):
+            self.loop.run()
+
+        def close(self):
+            self.loop.quit()
+
+    def activate(
+        service, listener, approved_sha, inputs_sha, data, participants, cancelled
+    ):
+        assert isinstance(service, Broker) and listener is marker
+        assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
+        assert len(participants) == len(RootHostParticipant)
+        assert system_bus.current_thread() is not system_bus.main_thread()
+        assert not GLib.MainContext.default().is_owner() and not cancelled.is_set()
+        return marker
+
+    monkeypatch.setattr(system_bus.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(system_bus.os, "getegid", lambda: 0)
+    monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", Process)
+    monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
+    monkeypatch.setattr(
+        system_bus, "lease_agent_start_listener", lambda: nullcontext(marker)
+    )
+    monkeypatch.setattr(
+        system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
+    )
+    monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
+    manifest = system_bus.encode_control_release_v2(SPEC)
+    assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
 
 
 @pytest.mark.parametrize("loss", ("successor", "disconnect"))

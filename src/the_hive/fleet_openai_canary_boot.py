@@ -208,6 +208,7 @@ def qualify_openai_canary_boot_units(
     *,
     service_drop_in: _ControlReleaseHostAssetPin | None = None,
     deadline_ns: int,
+    manager: _BootSystemdOperations | None = None,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     """Bind the attested relay files to the manager's three inactive units."""
     return _qualify_boot_units(
@@ -215,6 +216,7 @@ def qualify_openai_canary_boot_units(
         installed_assets,
         service_drop_in=service_drop_in,
         deadline_ns=deadline_ns,
+        manager=manager,
     )
 
 
@@ -223,6 +225,7 @@ def qualify_v1_gateway_boot_units(
     *,
     service_drop_in: _ControlReleaseHostAssetPin | None = None,
     deadline_ns: int,
+    manager: _BootSystemdOperations | None = None,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     """Bind the approved Gateway and its socket to the manager's idle units."""
     return _qualify_boot_units(
@@ -230,6 +233,7 @@ def qualify_v1_gateway_boot_units(
         installed_assets,
         service_drop_in=service_drop_in,
         deadline_ns=deadline_ns,
+        manager=manager,
     )
 
 
@@ -239,6 +243,7 @@ def _qualify_boot_units(
     *,
     service_drop_in: _ControlReleaseHostAssetPin | None,
     deadline_ns: int,
+    manager: _BootSystemdOperations | None = None,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     if (
         os.geteuid() != 0
@@ -276,7 +281,7 @@ def _qualify_boot_units(
     ):
         raise CanaryProxyError("relay_boot_unit_unverified")
     for unit in units:
-        initial = _unit_state(unit, deadline_ns)
+        initial = _read_unit_state(unit, deadline_ns, manager)
         if (initial.active, initial.substate) != (
             "inactive",
             "dead",
