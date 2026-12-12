@@ -2,7 +2,7 @@
 
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
-from hashlib import file_digest, sha256
+from hashlib import sha256
 import os
 import stat
 
@@ -14,6 +14,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.fleet_agent_launcher import _check_v2_program
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
     _attest_active_control_release_with_systemd_archive,
@@ -50,8 +51,9 @@ def prepare_installed_v1_boot(
 
     The Home and Queen owners supply their qualified binding and peer. The
     installed state, active release, PID1 view and fresh quota are rechecked
-    here. The caller retains the install lease and rollback witness through
-    approval and publication.
+    here. PID1 may load the installed unit definitions to expose their paths.
+    The caller retains the install lease and rollback witness through approval
+    and publication.
     """
     if (
         (os.geteuid(), os.getegid()) != (0, 0)
@@ -165,20 +167,9 @@ def prepare_installed_v1_boot(
         ) as fd:
             before = os.fstat(fd)
             mode = stat.S_IMODE(before.st_mode)
-            if (
-                not stat.S_ISREG(before.st_mode)
-                or mode not in (0o555, 0o755)
-                or (before.st_uid, before.st_gid, before.st_nlink) != (0, 0, 1)
-            ):
+            if mode not in (0o555, 0o755) or before.st_nlink != 1:
                 root._fail("control2_boot_activation_invalid")
-            with os.fdopen(fd, "rb", closefd=False) as executable_file:
-                fingerprint = file_digest(executable_file, "sha256").hexdigest()
-            after = os.fstat(fd)
-            if fingerprint != executable.fingerprint or (
-                before.st_ctime_ns,
-                before.st_size,
-            ) != (after.st_ctime_ns, after.st_size):
-                root._fail("control2_boot_activation_invalid")
+            _check_v2_program(fd, executable, mode)
 
         if (
             vendor_drop_in is not None
@@ -292,4 +283,6 @@ def prepare_installed_v1_boot(
         approved = sha256(
             journal._activation_journal_bytes(owner, completed, consumed=False)
         ).hexdigest()
+        root._require_control2_pidfd(peer, queen_mcp_peer.pid)
+        root._pid1_now(deadline_ns)
         return completed, approved, encode_v1_boot_preparation(approved, inputs)

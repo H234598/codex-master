@@ -34,6 +34,7 @@ from the_hive.fleet_home_broker_protocol import (
     TransactionBinding,
     TransactionStatus,
     agent_start_home_path_for_mcs,
+    AgentStartExecutablePin,
     validate_agent_start_codex_selection,
     validate_chpb_message,
     validate_principal_binding,
@@ -510,7 +511,7 @@ def _program_stat(observed: os.stat_result) -> tuple[int, ...]:
     )
 
 
-def _check_v2_program(fd: int, expected: AgentStartExpectation, mode: int) -> None:
+def _check_v2_program(fd: int, executable: AgentStartExecutablePin, mode: int) -> None:
     before = os.fstat(fd)
     if (
         not stat.S_ISREG(before.st_mode)
@@ -561,7 +562,7 @@ def _check_v2_program(fd: int, expected: AgentStartExpectation, mode: int) -> No
         digest.update(data)
     if (
         _program_stat(os.fstat(fd)) != _program_stat(before)
-        or digest.hexdigest() != expected.executable.fingerprint
+        or digest.hexdigest() != executable.fingerprint
     ):
         _fail("agent start executable pin drifted")
 
@@ -588,7 +589,9 @@ def _prepare_agent_start_launch(
             with _lease_v2_path(
                 expected.executable.path, reserved, program=True
             ) as executable_fd:
-                _check_v2_program(executable_fd, expected, pins.executable_mode)
+                _check_v2_program(
+                    executable_fd, expected.executable, pins.executable_mode
+                )
                 _check_v2_home(attested.fd, home_fd, expected.home_directory, pins)
                 selection = validate_agent_start_codex_selection(
                     envelope.codex_selection
