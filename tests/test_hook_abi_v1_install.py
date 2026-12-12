@@ -382,7 +382,7 @@ def test_committed_root_rebind_requires_same_objects_and_contents(
 
 @pytest.mark.parametrize("drift", [
     None, "archive", "inventory", "marker", "manifest", "filesystem", "published",
-    "stage", "prior_boot_stage", "unexpected_stage",
+    "stage", "prior_boot_stage", "unexpected_stage", "non_boolean_stage",
 ])
 def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_tmp_path, monkeypatch, drift):
     first_home, parent, _, first_pin = _fixture(safe_tmp_path, "e" * 40)
@@ -430,36 +430,53 @@ def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_
     if drift == "filesystem":
         arguments["expected_filesystem"] = (fs[0], fs[1], 257)
     arguments["expected_observation_sha256"] = observed["observation_sha256"]
-    if drift in ("stage", "prior_boot_stage", "unexpected_stage"):
+    if drift in ("stage", "prior_boot_stage", "unexpected_stage", "non_boolean_stage"):
         stage = parent / (".root-hook-abi-upgrade-v1.stage-" + committed["transaction_id"])
         stage_contents = dict(committed)
         if drift == "prior_boot_stage":
             stage_contents = GATE["_rebound_root_marker"](committed, current_device, current_device + 2)
         if drift == "unexpected_stage":
             stage_contents["expected_root_state_sha256"] = "0" * 64
+        if drift == "non_boolean_stage":
+            stage_contents["old_target"] = dict(stage_contents["old_target"], present=1)
         _put(stage, GATE["_canonical"](stage_contents))
     if drift not in (None, "published", "stage", "prior_boot_stage"):
         with pytest.raises(GATE["GateError"]):
             recover(home, os.getuid(), **arguments)
         assert marker.read_bytes() == before
     else:
+        sync = os.fsync
+        parent_inode = parent.stat().st_ino
+        interrupted = []
+
+        def fail_first_parent_sync_after_replace(fd):
+            if os.fstat(fd).st_ino == parent_inode and marker.read_bytes() != before:
+                interrupted.append(True)
+                raise OSError("simulated loss after rename and before parent fsync")
+            return sync(fd)
+
         if drift == "published":
-            write = GATE["_write_upgrade_state"]
-
-            def interrupted(*args, **kwargs):
-                write(*args, **kwargs)
-                raise GATE["GateError"]("interrupted_after_replace")
-
-            with monkeypatch.context() as failed_readback:
-                failed_readback.setitem(recover.__globals__, "_write_upgrade_state", interrupted)
-                with pytest.raises(GATE["GateError"], match="interrupted_after_replace"):
+            with monkeypatch.context() as failed_sync:
+                failed_sync.setattr(os, "fsync", fail_first_parent_sync_after_replace)
+                with pytest.raises(GATE["GateError"], match="hook_abi_gate_upgrade_durability_unknown"):
                     recover(home, os.getuid(), **arguments)
+            assert interrupted and marker.read_bytes() != before
         else:
             result = recover(home, os.getuid(), **arguments)
             assert result["status"] == "root_boot_recovered"
             assert result["mutation_performed"]
         marker_inode = marker.stat().st_ino
-        retried = recover(home, os.getuid(), **arguments)
+        parent_synced = []
+
+        def record_parent_sync(fd):
+            if os.fstat(fd).st_ino == parent_inode:
+                parent_synced.append(True)
+            return sync(fd)
+
+        with monkeypatch.context() as observe_sync:
+            observe_sync.setattr(os, "fsync", record_parent_sync)
+            retried = recover(home, os.getuid(), **arguments)
+        assert parent_synced
         assert retried["status"] == "root_boot_already_recovered"
         assert not retried["mutation_performed"]
         assert marker.stat().st_ino == marker_inode

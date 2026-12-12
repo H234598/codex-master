@@ -1326,7 +1326,8 @@ def recover_committed_root_state(
             _need(
                 not published and isinstance(staged, dict) and staged_raw == _canonical(staged)
                 and isinstance(staged.get("parent"), dict) and "dev" in staged["parent"]
-                and _rebound_root_marker(staged, staged["parent"]["dev"], device) == rebound,
+                and _canonical(_rebound_root_marker(staged, staged["parent"]["dev"], device))
+                == _canonical(rebound),
                 "hook_abi_gate_rebind_stage_untrusted",
             )
         pinned = (observed_marker_sha256, rebound, stage if staged_state is not None else None)
