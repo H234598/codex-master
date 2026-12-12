@@ -1,10 +1,13 @@
 import ast
+from contextlib import contextmanager
 from dataclasses import fields, replace
+import dis
 import importlib
 import inspect
 import json
 from pathlib import Path
 import socket
+import sys
 from types import SimpleNamespace
 from typing import get_type_hints
 
@@ -16,6 +19,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     AttestHomeRequest,
     B2aRecoveryPhase,
     BindingExpectation,
@@ -187,31 +191,69 @@ class FakeOperations:
 
 class FakeAgentStartOperations:
     def __init__(
-        self, frame, *, stat=EXPECTED_STAT, fstat_error=None, close_error=None
+        self,
+        frame,
+        *,
+        stat=EXPECTED_STAT,
+        fstat_error=None,
+        close_error=None,
+        enter_error=None,
+        owned_fds=None,
     ):
         self.frame = frame
         self.stat = stat
         self.fstat_error = fstat_error
         self.close_error = close_error
+        self.enter_error = enter_error
+        self.owned_fds = (
+            tuple(
+                dict.fromkeys(
+                    fd
+                    for cmsg in frame.cmsgs
+                    for fd in cmsg.fds
+                    if type(fd) is int and 0 <= fd <= 2**31 - 1
+                )
+            )
+            if owned_fds is None
+            else owned_fds
+        )
         self.received = []
         self.fstat_calls = []
         self.closed = []
+        self.leased = False
 
-    def receive_frame(self, claim):
+    @contextmanager
+    def lease_frame(self, claim):
+        assert not self.received
         self.received.append(claim)
-        return self.frame
+        self.leased = True
+        failure = None
+        try:
+            if self.enter_error is not None:
+                raise self.enter_error
+            yield self.frame
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            first_close_error = None
+            for fd in self.owned_fds:
+                self.closed.append(fd)
+                if self.close_error is not None:
+                    if failure is not None:
+                        BaseException.add_note(failure, "transport close failed")
+                    elif first_close_error is None:
+                        first_close_error = self.close_error
+            self.leased = False
+            if first_close_error is not None:
+                raise first_close_error
 
     def fstat(self, fd):
+        assert self.leased and fd in self.owned_fds
         self.fstat_calls.append(fd)
         if self.fstat_error is not None:
             raise self.fstat_error
         return self.stat
-
-    def close(self, fd):
-        self.closed.append(fd)
-        if self.close_error is not None:
-            raise self.close_error
-
 
 def frame(reply=REPLY, fds=(0,)):
     return client.ScmFrame(encode_chpb_message(reply), tuple(fds))
@@ -307,7 +349,7 @@ def agent_start_envelope():
         EXPECTED,
         "the-hive-agent@c1\\x2cc2.service",
         identity,
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "f" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "f" * 64),
         AgentStartEnvironmentProjection(
             (
                 ("CODEX_HOME", CANONICAL_AGENT_HOME),
@@ -315,7 +357,20 @@ def agent_start_envelope():
                 ("HOME", CANONICAL_AGENT_HOME),
             )
         ),
-        ATTESTATION,
+        AgentStartHomePreparation(DIRECTORY, "a" * 64),
+    )
+
+
+def agent_start_expectation():
+    return client.AgentStartExpectation(
+        agent_start_release(),
+        r"the-hive-agent@c1\x2cc2.service",
+        "c1,c2",
+        "d" * 32,
+        17,
+        29,
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "f" * 64),
+        DIRECTORY,
     )
 
 
@@ -931,7 +986,6 @@ def test_client_source_has_no_forbidden_transport_or_integration_surface():
         "sendmsg",
         "proc",
         "server",
-        "launcher",
         "v1",
         "compat",
         "fallback",
@@ -945,28 +999,186 @@ def test_client_source_has_no_forbidden_transport_or_integration_surface():
         if isinstance(node, ast.Import):
             assert all(
                 alias.name.split(".")[0] not in forbidden_modules
+                and "launcher" not in alias.name
                 for alias in node.names
             )
         elif isinstance(node, ast.ImportFrom):
-            assert (
-                node.module is None
-                or node.module.split(".")[0] not in forbidden_modules
+            assert node.module is None or (
+                node.module.split(".")[0] not in forbidden_modules
+                and "launcher" not in node.module
             )
+            assert all("launcher" not in alias.name for alias in node.names)
 
 
-def test_agent_start_client_returns_one_attested_fd_without_closing_success():
+def test_agent_start_client_borrows_one_attested_fd_until_the_caller_exits():
     claim = agent_start_claim()
     envelope = agent_start_envelope()
-    operations = FakeAgentStartOperations(agent_start_frame(envelope))
+    operations = FakeAgentStartOperations(
+        agent_start_frame(envelope),
+        stat=FdStat(DIRECTORY.dev, DIRECTORY.ino, DIRECTORY.mode, 65534, 65534),
+    )
 
-    result = client.receive_attested_agent_start(claim, envelope, operations)
+    with client.receive_attested_agent_start(
+        claim, agent_start_expectation(), operations
+    ) as result:
+        assert type(result) is client.AttestedAgentStart
+        assert result.fd == 61
+        assert result.envelope == envelope
+        assert operations.leased
+        assert operations.closed == []
 
-    assert type(result) is client.AttestedAgentStart
-    assert result.fd == 61
-    assert result.envelope == envelope
     assert operations.received == [claim]
     assert operations.fstat_calls == [61]
-    assert operations.closed == []
+    assert not operations.leased
+    assert operations.closed == [61]
+
+
+@pytest.mark.parametrize("close_error", [None, OSError("close reporting failure")])
+def test_agent_start_client_closes_fd_on_fstat_interruption(close_error):
+    interruption = KeyboardInterrupt()
+    operations = FakeAgentStartOperations(
+        agent_start_frame(), fstat_error=interruption, close_error=close_error
+    )
+
+    with (
+        pytest.raises(KeyboardInterrupt) as caught,
+        client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received a result after interrupted validation")
+
+    assert caught.value is interruption
+    assert operations.closed == [61]
+
+
+def test_agent_start_frame_owner_closes_fd_when_client_frame_adoption_is_interrupted():
+    frame_ = agent_start_frame()
+    operations = FakeAgentStartOperations(frame_)
+    observer = client.receive_attested_agent_start
+    observer_code = inspect.unwrap(observer).__code__
+    frame_stores = {
+        instruction.offset
+        for instruction in dis.get_instructions(observer_code)
+        if instruction.opname == "STORE_FAST" and instruction.argval == "frame"
+    }
+    assert frame_stores
+    expected = agent_start_expectation()
+    interruption = KeyboardInterrupt()
+
+    def interrupt_at_store(code, offset):
+        if code is observer_code and offset in frame_stores and operations.received:
+            raise interruption
+
+    def interrupt(frame, event, _arg):
+        if frame.f_code is observer_code:
+            if event == "call":
+                frame.f_trace_opcodes = True
+            elif event == "opcode":
+                interrupt_at_store(frame.f_code, frame.f_lasti)
+        return interrupt
+
+    calling_frame = sys._getframe()
+
+    @contextmanager
+    def instrument_adoption():
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is not None:
+            tool_id = next(
+                index for index in range(6) if monitoring.get_tool(index) is None
+            )
+            event = monitoring.events.INSTRUCTION
+            monitoring.use_tool_id(tool_id, "agent-start-frame-adoption-test")
+            try:
+                monitoring.register_callback(tool_id, event, interrupt_at_store)
+                monitoring.set_local_events(tool_id, observer_code, event)
+                yield
+            finally:
+                monitoring.set_local_events(tool_id, observer_code, 0)
+                monitoring.register_callback(tool_id, event, None)
+                monitoring.free_tool_id(tool_id)
+            return
+
+        previous_trace = sys.gettrace()
+        previous_opcode_tracing = calling_frame.f_trace_opcodes
+        calling_frame.f_trace_opcodes = True
+        sys.settrace(interrupt)
+        try:
+            yield
+        finally:
+            sys.settrace(previous_trace)
+            calling_frame.f_trace_opcodes = previous_opcode_tracing
+
+    with (
+        pytest.raises(KeyboardInterrupt) as caught,
+        instrument_adoption(),
+        observer(agent_start_claim(), expected, operations),
+    ):
+        pytest.fail("the caller received a result after interrupted adoption")
+
+    assert caught.value is interruption
+    assert operations.fstat_calls == []
+    assert operations.closed == [61]
+
+
+def test_agent_start_frame_owner_closes_received_fds_when_lease_entry_fails():
+    interruption = KeyboardInterrupt()
+    operations = FakeAgentStartOperations(
+        None,
+        owned_fds=(61, 62),
+        enter_error=interruption,
+        close_error=OSError("close reporting failure"),
+    )
+
+    with (
+        pytest.raises(KeyboardInterrupt) as caught,
+        client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received a result after the lease failed to open")
+
+    assert caught.value is interruption
+    assert operations.fstat_calls == []
+    assert operations.closed == [61, 62]
+
+
+@pytest.mark.parametrize("failure", [OSError("consumer failed"), KeyboardInterrupt()])
+def test_agent_start_consumer_unwind_survives_transport_close_failure(failure):
+    operations = FakeAgentStartOperations(
+        agent_start_frame(), close_error=OSError("close reporting failure")
+    )
+
+    with pytest.raises(type(failure)) as caught:
+        with client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ) as result:
+            assert operations.leased
+            assert result.fd == 61
+            raise failure
+
+    assert caught.value is failure
+    assert not operations.leased
+    assert operations.closed == [61]
+
+
+def test_agent_start_malformed_frame_leaves_all_received_fds_to_transport_owner():
+    operations = FakeAgentStartOperations(
+        agent_start_frame(control_truncated=True),
+        owned_fds=(61, 62),
+        close_error=OSError("close reporting failure"),
+    )
+
+    with (
+        pytest.raises(client.BrokerClientError, match="agent start frame is truncated"),
+        client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received a result from a truncated frame")
+
+    assert operations.fstat_calls == []
+    assert operations.closed == [61, 62]
 
 
 def test_agent_start_client_rejects_injected_frame_drift_and_closes_each_fd_once(
@@ -1011,6 +1223,7 @@ def test_agent_start_client_rejects_injected_frame_drift_and_closes_each_fd_once
         (agent_start_frame(envelope, (agent_start_cmsg((61, 62)),)), (61, 62)),
         (agent_start_frame(envelope, (agent_start_cmsg((-1,)),)), ()),
         (agent_start_frame(envelope, (agent_start_cmsg((True,)),)), ()),
+        (agent_start_frame(envelope, (agent_start_cmsg((2**31,)),)), ()),
         (
             agent_start_frame(
                 envelope,
@@ -1032,8 +1245,13 @@ def test_agent_start_client_rejects_injected_frame_drift_and_closes_each_fd_once
     monkeypatch.setattr(client, "decode_chpb_message", record_decode)
     for frame_, expected_closed in cases:
         operations = FakeAgentStartOperations(frame_)
-        with pytest.raises(client.BrokerClientError):
-            client.receive_attested_agent_start(claim, envelope, operations)
+        with (
+            pytest.raises(client.BrokerClientError),
+            client.receive_attested_agent_start(
+                claim, agent_start_expectation(), operations
+            ),
+        ):
+            pytest.fail("the caller received a result from malformed ancillary data")
         assert operations.closed == list(expected_closed)
         assert operations.received == [claim]
         assert operations.fstat_calls == []
@@ -1041,35 +1259,176 @@ def test_agent_start_client_rejects_injected_frame_drift_and_closes_each_fd_once
 
 
 @pytest.mark.parametrize(
-    "changes",
-    (
-        {"request_id": OTHER_ID},
-        {"snapshot_generation": 14},
-        {"identity": replace(agent_start_envelope().identity, slot_snapshot="slot-2")},
-    ),
+    "changed_binding",
+    [
+        "claim",
+        "release",
+        "invocation",
+        "cgroup_dev",
+        "cgroup_ino",
+        "unit_mcs",
+        "executable",
+        "executable_digest",
+        "home",
+    ],
 )
-def test_agent_start_client_rejects_envelope_binding_drift(changes):
-    operations = FakeAgentStartOperations(agent_start_frame())
-    expected = replace(agent_start_envelope(), **changes)
+def test_agent_start_client_rejects_valid_envelopes_with_wrong_local_binding(
+    changed_binding,
+):
+    envelope = agent_start_envelope()
+    changes = {
+        "claim": {"request_id": OTHER_ID},
+        "release": {
+            "release": replace(
+                envelope.release,
+                payloads=(
+                    ReleasePayloadDigestV2("python_runtime", "9" * 64),
+                    *envelope.release.payloads[1:],
+                ),
+            )
+        },
+        "invocation": {"principal": replace(PRINCIPAL, invocation_id="e" * 32)},
+        "cgroup_dev": {"principal": replace(PRINCIPAL, cgroup_dev=18)},
+        "cgroup_ino": {"principal": replace(PRINCIPAL, cgroup_ino=30)},
+        "unit_mcs": {
+            "principal": replace(PRINCIPAL, mcs_pair="c1,c3"),
+            "identity": replace(envelope.identity, mcs_pair="c1,c3"),
+            "unit_name": r"the-hive-agent@c1\x2cc3.service",
+        },
+        "executable": {
+            "executable": replace(
+                envelope.executable, path="/usr/libexec/the-hive/other-entry"
+            )
+        },
+        "executable_digest": {
+            "identity": replace(envelope.identity, executable_fingerprint="e" * 64),
+            "executable": replace(envelope.executable, fingerprint="e" * 64),
+        },
+        "home": {
+            "home_preparation": replace(
+                envelope.home_preparation, directory=replace(DIRECTORY, ino=32)
+            )
+        },
+    }[changed_binding]
+    operations = FakeAgentStartOperations(
+        agent_start_frame(replace(envelope, **changes))
+    )
 
-    with pytest.raises(client.BrokerClientError):
-        client.receive_attested_agent_start(agent_start_claim(), expected, operations)
+    with (
+        pytest.raises(client.BrokerClientError),
+        client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received an envelope with a different local binding")
 
     assert operations.closed == [61]
     assert operations.fstat_calls == []
 
 
-def test_agent_start_client_rejects_fd_stat_drift_and_close_errors_are_fail_closed():
+def test_agent_start_client_accepts_server_preparation_and_fresh_generation():
+    envelope = agent_start_envelope()
+    envelope = replace(
+        envelope,
+        snapshot_generation=14,
+        identity=replace(envelope.identity, slot_snapshot="slot-2"),
+        home_preparation=replace(envelope.home_preparation, preparation_ref="2" * 64),
+    )
+    operations = FakeAgentStartOperations(agent_start_frame(envelope))
+
+    with client.receive_attested_agent_start(
+        agent_start_claim(), agent_start_expectation(), operations
+    ) as result:
+        assert result.envelope == envelope
+        assert operations.closed == []
+
+    assert operations.closed == [61]
+
+
+@pytest.mark.parametrize("kind", ["ordinary_reply", "malformed_bytes", "bootstrap"])
+def test_agent_start_client_rejects_unqualified_root_payload_and_closes_fd(kind):
+    frame_ = agent_start_frame()
+    if kind == "ordinary_reply":
+        payload = encode_chpb_message(REPLY)
+    elif kind == "bootstrap":
+        payload = frame_.payload.replace(
+            b"/usr/libexec/the-hive/codex-entry",
+            b"/usr/libexec/the-hive-agent-launcher",
+        )
+    else:
+        payload = b"invalid"
+    operations = FakeAgentStartOperations(replace(frame_, payload=payload))
+
+    with (
+        pytest.raises(client.BrokerClientError),
+        client.receive_attested_agent_start(
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received a result from an unqualified root payload")
+
+    assert operations.closed == [61]
+    assert operations.fstat_calls == []
+
+
+@pytest.mark.parametrize(
+    "invalid", ["claim", "envelope_as_expectation", "unit", "mcs", "executable", "home"]
+)
+def test_agent_start_client_rejects_invalid_local_expectation_before_receiving(invalid):
+    claim = agent_start_claim()
+    expected = agent_start_expectation()
+    if invalid == "claim":
+        claim = replace(claim, request_id="A" * 32)
+    elif invalid == "envelope_as_expectation":
+        expected = agent_start_envelope()
+    else:
+        changes = {
+            "unit": {"unit_name": "wrong.service"},
+            "mcs": {"mcs_pair": "c2,c1"},
+            "executable": {
+                "executable": replace(
+                    expected.executable, path=expected.release.launcher_path
+                )
+            },
+            "home": {"home_directory": replace(DIRECTORY, mode=0o100700)},
+        }[invalid]
+        expected = replace(expected, **changes)
+    operations = FakeAgentStartOperations(agent_start_frame())
+
+    with (
+        pytest.raises(client.BrokerClientError),
+        client.receive_attested_agent_start(claim, expected, operations),
+    ):
+        pytest.fail("the caller received a result for an invalid local expectation")
+
+    assert operations.received == []
+    assert operations.closed == []
+
+
+@pytest.mark.parametrize(
+    "stat",
+    [
+        FdStat(DIRECTORY.dev + 1, DIRECTORY.ino, DIRECTORY.mode, 0, 0),
+        FdStat(DIRECTORY.dev, DIRECTORY.ino + 1, DIRECTORY.mode, 0, 0),
+        FdStat(DIRECTORY.dev, DIRECTORY.ino, 0o100700, 0, 0),
+    ],
+)
+def test_agent_start_client_rejects_fd_stat_drift_and_close_errors_are_fail_closed(
+    stat,
+):
     operations = FakeAgentStartOperations(
         agent_start_frame(),
-        stat=FdStat(DIRECTORY.dev + 1, DIRECTORY.ino, DIRECTORY.mode, 0, 0),
+        stat=stat,
         close_error=OSError("close failed"),
     )
 
-    with pytest.raises(client.BrokerClientError):
+    with (
+        pytest.raises(client.BrokerClientError),
         client.receive_attested_agent_start(
-            agent_start_claim(), agent_start_envelope(), operations
-        )
+            agent_start_claim(), agent_start_expectation(), operations
+        ),
+    ):
+        pytest.fail("the caller received a descriptor that does not match the Home pin")
 
     assert operations.fstat_calls == [61]
     assert operations.closed == [61]

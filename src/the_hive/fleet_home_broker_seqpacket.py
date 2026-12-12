@@ -2,20 +2,27 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, contextmanager
 from enum import Enum
 from hashlib import sha256
+import os
+import platform
 import socket
 import struct
-from typing import Protocol
+import sys
+from typing import Iterator, Protocol
 
 from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
 from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     LinuxOperations,
     PeerSnapshot,
+    PidfdIdentity,
     _attest_peer_principal_with_identity,
     _observe_peer_snapshot_with_identity,
+    _validate_pidfd_identity,
     observe_agent_start_peer,
+    observe_pre_envelope_agent_start_peer,
 )
 from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvelope,
@@ -25,6 +32,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     PrincipalBinding,
     QueryTransactionRequest,
+    _mcs,
     decode_chpb_message,
     validate_principal_binding,
     validate_chpb_message,
@@ -99,6 +107,12 @@ class SeqpacketPeerOperations(Protocol):
     def peer_security_context(self) -> bytes: ...
 
 
+class PreEnvelopeSeqpacketPeerOperations(SeqpacketPeerOperations, Protocol):
+    def acquire_peer_pidfd(self) -> AbstractContextManager[int]:
+        """Lend a socket-bound, close-on-exec peer pidfd for the context lifetime."""
+        ...
+
+
 class _SeqpacketEnforcementOperations(Protocol):
     def selinux_enforcing(self) -> bool: ...
 
@@ -107,6 +121,22 @@ _MAX_UINT32 = 2**32 - 1
 # Linux SO_PEERSEC recommends an initial buffer of NAME_MAX bytes.
 _MAX_SO_PEERSEC_BYTES = 255
 _PEER_CREDENTIALS = struct.Struct("3i")
+# Linux x86_64 UAPI asm-generic/socket.h when CPython lacks the export.
+_LINUX_X86_64_SO_PEERPIDFD = 77
+
+
+def _peer_pidfd_socket_option() -> int:
+    if sys.platform != "linux":
+        raise ValueError
+    try:
+        option = socket.SO_PEERPIDFD
+    except AttributeError:
+        if platform.machine() != "x86_64":
+            raise ValueError from None
+        option = _LINUX_X86_64_SO_PEERPIDFD
+    if type(option) is not int or not 1 <= option <= 2**31 - 1:
+        raise ValueError
+    return option
 
 
 class _ConnectedSeqpacketSocketOptions:
@@ -144,6 +174,33 @@ class _ConnectedSeqpacketSocketOptions:
         return self._connection.getsockopt(
             socket.SOL_SOCKET, socket.SO_PEERSEC, _MAX_SO_PEERSEC_BYTES
         )
+
+    @contextmanager
+    def acquire_peer_pidfd(self) -> Iterator[int]:
+        fd = None
+        failure = None
+        try:
+            fd = self._connection.getsockopt(
+                socket.SOL_SOCKET, _peer_pidfd_socket_option()
+            )
+            if type(fd) is not int or not 0 <= fd <= 2**31 - 1:
+                raise ValueError
+            if os.get_inheritable(fd) is not False:
+                raise ValueError
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if type(fd) is int and 0 <= fd <= 2**31 - 1:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "seqpacket peer pidfd cleanup failed"
+                    )
 
 
 def _credentials(value: object) -> tuple[int, int, int]:
@@ -371,6 +428,24 @@ def reattest_seqpacket_peer(
         raise SeqpacketPeerError("seqpacket peer attestation failed") from None
 
 
+def _read_agent_start_socket_evidence(
+    operations: SeqpacketPeerOperations, expected_mcs_pair: str
+) -> tuple[int, int, int, str]:
+    family = operations.socket_family()
+    if type(family) is not socket.AddressFamily or family is not socket.AF_UNIX:
+        raise ValueError
+    kind = operations.socket_type()
+    if type(kind) is not socket.SocketKind or kind is not socket.SOCK_SEQPACKET:
+        raise ValueError
+    pid, uid, gid = _credentials(operations.peer_credentials())
+    if operations.selinux_enforcing() is not True:
+        raise ValueError
+    selinux_context = _agent_start_security_context(
+        operations.peer_security_context(), expected_mcs_pair
+    )
+    return pid, uid, gid, selinux_context
+
+
 def reattest_agent_start_peer(
     operations: SeqpacketPeerOperations,
     linux_operations: LinuxOperations,
@@ -382,24 +457,61 @@ def reattest_agent_start_peer(
         if type(expected) is not AgentStartEnvelope:
             raise ValueError
         validate_chpb_message(expected)
-        family = operations.socket_family()
-        if type(family) is not socket.AddressFamily or family is not socket.AF_UNIX:
-            raise ValueError
-        kind = operations.socket_type()
-        if type(kind) is not socket.SocketKind or kind is not socket.SOCK_SEQPACKET:
-            raise ValueError
-        pid, uid, gid = _credentials(operations.peer_credentials())
-        if operations.selinux_enforcing() is not True:
-            raise ValueError
-        selinux_context = _agent_start_security_context(
-            operations.peer_security_context(), expected.principal.mcs_pair
+        pid, uid, gid, selinux_context = _read_agent_start_socket_evidence(
+            operations, expected.principal.mcs_pair
         )
-        observation = observe_agent_start_peer(
+        return observe_agent_start_peer(
             linux_operations, pid, uid, gid, expected, selinux_context
         )
-        return observation
     except Exception:
         raise SeqpacketPeerError("agent start peer attestation failed") from None
+
+
+def reattest_pre_envelope_agent_start_peer(
+    operations: PreEnvelopeSeqpacketPeerOperations,
+    linux_operations: LinuxOperations,
+    expected_mcs_pair: str,
+    expected_main: PidfdIdentity,
+) -> AgentStartPeerObservation:
+    """Read socket-bound peer evidence using the trusted MCS and main identity."""
+
+    try:
+        _mcs(expected_mcs_pair)
+        _validate_pidfd_identity(expected_main)
+        pid, uid, gid, selinux_context = _read_agent_start_socket_evidence(
+            operations, expected_mcs_pair
+        )
+        _validate_pidfd_identity(expected_main, pid)
+        with operations.acquire_peer_pidfd() as peer_pidfd:
+            return observe_pre_envelope_agent_start_peer(
+                linux_operations,
+                pid,
+                uid,
+                gid,
+                expected_mcs_pair,
+                expected_main,
+                selinux_context,
+                peer_pidfd=peer_pidfd,
+            )
+    except Exception:
+        raise SeqpacketPeerError("agent start peer attestation failed") from None
+
+
+def reattest_connected_pre_envelope_agent_start_peer(
+    connection: socket.socket,
+    enforcement_operations: _SeqpacketEnforcementOperations,
+    linux_operations: LinuxOperations,
+    expected_mcs_pair: str,
+    expected_main: PidfdIdentity,
+) -> AgentStartPeerObservation:
+    """Read peer evidence using the pidfd exported by the connected socket."""
+
+    return reattest_pre_envelope_agent_start_peer(
+        _ConnectedSeqpacketSocketOptions(connection, enforcement_operations),
+        linux_operations,
+        expected_mcs_pair,
+        expected_main,
+    )
 
 
 __all__ = (
@@ -411,8 +523,11 @@ __all__ = (
     "SeqpacketRouteError",
     "SeqpacketPeerError",
     "SeqpacketPeerOperations",
+    "PreEnvelopeSeqpacketPeerOperations",
     "admit_connected_seqpacket_peer",
     "receive_admitted_seqpacket_request",
     "reattest_agent_start_peer",
+    "reattest_pre_envelope_agent_start_peer",
+    "reattest_connected_pre_envelope_agent_start_peer",
     "reattest_seqpacket_peer",
 )

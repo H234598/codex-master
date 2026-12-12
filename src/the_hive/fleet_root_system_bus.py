@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import ctypes
+from functools import partial
 import os
 import platform
 import re
 import select
-from threading import Lock
-from typing import Callable, Protocol
+from threading import Lock, current_thread, main_thread
+from time import monotonic_ns
+from typing import Callable, Iterator, Protocol, TypeGuard
 
 import dbus
 import dbus.service
+from dbus.lowlevel import MESSAGE_TYPE_METHOD_RETURN, Message, MethodCallMessage
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -34,12 +38,14 @@ from the_hive.dynamic_teamlead_a3_runtime_provider import (
     build_root_owned_dynamic_teamlead_start_port,
     validate_dynamic_teamlead_a3_runtime_context,
 )
+from the_hive.dynamic_teamlead_pending_start import Pid1PostStart, Pid1PreStart
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
 from the_hive.fleet_home_broker_client import AttestedHome
 from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_home_broker_linux import PidfdIdentity
 from the_hive.fleet_home_broker_system import (
     BrokerStartReceipt,
     BrokerSystemBoundary,
@@ -55,6 +61,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     MAX_CHPB_OBJECT_FIELDS,
     PrincipalBinding,
+    agent_unit_name_for_mcs,
 )
 from the_hive.fleet_home_broker_runtime import (
     BrokerReleaseSpec,
@@ -89,6 +96,7 @@ _SYSTEMD_PATH = "/org/freedesktop/systemd1"
 _SYSTEMD_MANAGER = "org.freedesktop.systemd1.Manager"
 _PROPERTIES = "org.freedesktop.DBus.Properties"
 _UNIT_INTERFACE = "org.freedesktop.systemd1.Unit"
+_SERVICE_INTERFACE = "org.freedesktop.systemd1.Service"
 _UINT32_MAX = 2**32 - 1
 _RESOLVE = 0x08 | 0x04 | 0x02
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
@@ -511,11 +519,13 @@ def _read_bounded(fd: int) -> bytes:
 
 
 def _read_at(parent_fd: int, name: str) -> bytes:
-    fd = _openat2(parent_fd, name, _FILE_FLAGS)
+    fd = None
     try:
+        fd = _openat2(parent_fd, name, _FILE_FLAGS)
         return _read_bounded(fd)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _strict_text(value: object, code: str) -> str:
@@ -780,7 +790,11 @@ def _parse_stat(value: bytes) -> int:
 
 
 def _parse_status(value: bytes) -> int:
-    lines = [line for line in value.splitlines() if line.startswith(b"Gid:")]
+    return _parse_effective_id(value, b"Gid:")
+
+
+def _parse_effective_id(value: bytes, field: bytes) -> int:
+    lines = [line for line in value.splitlines() if line.startswith(field)]
     if len(lines) != 1:
         _fail("proc_binding_invalid")
     fields = lines[0].split()
@@ -803,17 +817,18 @@ def _parse_cgroup(value: bytes) -> str:
         _fail("cgroup_binding_invalid")
 
 
-class _LinuxPeerOperations:
-    """Concrete pidfd/proc/cgroup/systemd/SELinux observations."""
+@dataclass(frozen=True, slots=True)
+class _Pid1StartProcObservation:
+    start_time: int
+    effective_uid: int
+    effective_gid: int
+    cgroup_path: str
 
-    __slots__ = ("_manager", "_system_bus")
 
-    def __init__(self, system_bus: dbus.bus.BusConnection) -> None:
-        self._system_bus = system_bus
-        self._manager = dbus.Interface(
-            system_bus.get_object(_SYSTEMD_NAME, _SYSTEMD_PATH),
-            _SYSTEMD_MANAGER,
-        )
+class _LinuxProcessOperations:
+    """Descriptor-relative process and cgroup observations."""
+
+    __slots__ = ()
 
     def pidfd_open(self, pid: int) -> int:
         try:
@@ -842,16 +857,15 @@ class _LinuxPeerOperations:
     def open_proc_pid(self, proc_root: int, pid: int) -> int:
         return _openat2(proc_root, str(pid), _DIRECTORY_FLAGS)
 
-    def read_proc(self, proc_fd: int) -> _ProcObservation:
+    def read_pid1_start_proc(self, proc_fd: int) -> _Pid1StartProcObservation:
         stat = _read_at(proc_fd, "stat")
         status = _read_at(proc_fd, "status")
         cgroup = _read_at(proc_fd, "cgroup")
-        label = _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
-        return _ProcObservation(
+        return _Pid1StartProcObservation(
             _parse_stat(stat),
-            _parse_status(status),
+            _parse_effective_id(status, b"Uid:"),
+            _parse_effective_id(status, b"Gid:"),
             _parse_cgroup(cgroup),
-            label,
         )
 
     def open_cgroup(self, cgroup_root: int, path: str) -> int:
@@ -868,6 +882,34 @@ class _LinuxPeerOperations:
         except OSError:
             _fail("cgroup_binding_invalid")
         return stat_result.st_dev, stat_result.st_ino
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+
+class _LinuxPeerOperations(_LinuxProcessOperations):
+    """Concrete pidfd/proc/cgroup/systemd/SELinux observations."""
+
+    __slots__ = ("_manager", "_system_bus")
+
+    def __init__(self, system_bus: dbus.bus.BusConnection) -> None:
+        self._system_bus = system_bus
+        self._manager = dbus.Interface(
+            system_bus.get_object(_SYSTEMD_NAME, _SYSTEMD_PATH),
+            _SYSTEMD_MANAGER,
+        )
+
+    def read_proc(self, proc_fd: int) -> _ProcObservation:
+        stat = _read_at(proc_fd, "stat")
+        status = _read_at(proc_fd, "status")
+        cgroup = _read_at(proc_fd, "cgroup")
+        label = _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
+        return _ProcObservation(
+            _parse_stat(stat),
+            _parse_status(status),
+            _parse_cgroup(cgroup),
+            label,
+        )
 
     def read_unit(self, pidfd: int) -> _UnitObservation:
         try:
@@ -919,8 +961,504 @@ class _LinuxPeerOperations:
         finally:
             os.close(own)
 
-    def close(self, fd: int) -> None:
-        os.close(fd)
+
+class _Pid1ReadConnection(Protocol):
+    def send_message_with_reply_and_block(
+        self, message: MethodCallMessage, timeout: float
+    ) -> Message: ...
+
+
+class _Pid1ProcessOperations(Protocol):
+    """Own each leased descriptor through context exit and preserve any unwind."""
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]: ...
+    def require_alive(self, pidfd: int) -> None: ...
+    def lease_proc_root(self) -> AbstractContextManager[int]: ...
+    def lease_proc_pid(
+        self, proc_root: int, pid: int
+    ) -> AbstractContextManager[int]: ...
+    def read_pid1_start_proc(self, proc_fd: int) -> _Pid1StartProcObservation: ...
+    def lease_cgroup_root(self) -> AbstractContextManager[int]: ...
+    def lease_cgroup(
+        self, cgroup_root: int, path: str
+    ) -> AbstractContextManager[int]: ...
+    def cgroup_identity(self, cgroup_fd: int) -> tuple[int, int]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1ServiceObservation:
+    object_path: str
+    invocation_id: str
+    main_pid: int
+    control_group: str
+    started_at_ns: int
+
+
+_PID1_UNIQUE_NAME = re.compile(r":[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
+_PID1_UNIT_PATH_PREFIX = _SYSTEMD_PATH + "/unit/"
+
+
+def _pid1_now(deadline_ns: int) -> int:
+    now = monotonic_ns()
+    if (
+        type(deadline_ns) is not int
+        or not 0 <= now < deadline_ns <= MAX_CHPB_GENERATION
+    ):
+        _fail("pid1_read_deadline")
+    return now
+
+
+def _pid1_invocation(value: object, *, allow_empty: bool) -> str | None:
+    if type(value) is dbus.ByteArray:
+        if len(value) not in (0, 16):
+            _fail("pid1_invocation_invalid")
+    elif type(value) is dbus.Array and str(value.signature) == "y":
+        if len(value) not in (0, 16) or any(
+            type(byte) is not dbus.Byte for byte in value
+        ):
+            _fail("pid1_invocation_invalid")
+    else:
+        _fail("pid1_invocation_invalid")
+    if not value and allow_empty:
+        return None
+    invocation = bytes(value)
+    if not invocation or invocation == b"\0" * 16:
+        _fail("pid1_invocation_invalid")
+    return invocation.hex()
+
+
+def _validate_pid1_main_proc(value: object, group: str) -> _Pid1StartProcObservation:
+    if (
+        type(value) is not _Pid1StartProcObservation
+        or type(value.start_time) is not int
+        or not 1 <= value.start_time <= MAX_CHPB_GENERATION
+        or type(value.effective_uid) is not int
+        or not 1 <= value.effective_uid < _UINT32_MAX
+        or type(value.effective_gid) is not int
+        or not 1 <= value.effective_gid < _UINT32_MAX
+        or type(value.cgroup_path) is not str
+        or value.cgroup_path != group
+    ):
+        _fail("pid1_main_process_invalid")
+    return value
+
+
+def _validate_pid1_cgroup_identity(value: object) -> tuple[int, int]:
+    if (
+        type(value) is not tuple
+        or len(value) != 2
+        or type(value[0]) is not int
+        or not 0 <= value[0] <= MAX_CHPB_DEVICE
+        or type(value[1]) is not int
+        or not 1 <= value[1] <= MAX_CHPB_INODE
+    ):
+        _fail("pid1_cgroup_invalid")
+    return value
+
+
+def _pid1_fd_valid(fd: object) -> TypeGuard[int]:
+    return type(fd) is int and 0 <= fd <= 2**31 - 1
+
+
+class _NativePid1ProcessOperations(_LinuxProcessOperations):
+    """Own native acquisitions on the observation worker."""
+
+    __slots__ = ("_owned",)
+
+    def __init__(self) -> None:
+        self._owned: set[int] = set()
+
+    @contextmanager
+    def _lease(self, acquire: Callable[..., int], *args: object) -> Iterator[int]:
+        fd = None
+        previous_fds = frozenset(self._owned)
+        failure = None
+        try:
+            fd = acquire(*args)
+            if not _pid1_fd_valid(fd) or fd in previous_fds:
+                _fail("pid1_fd_invalid")
+            self._owned.add(fd)
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if _pid1_fd_valid(fd) and fd not in previous_fds:
+                try:
+                    self.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "PID 1 observation fd cleanup failed"
+                    )
+                finally:
+                    self._owned.discard(fd)
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.pidfd_open, pid)
+
+    def lease_proc_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_root)
+
+    def lease_proc_pid(self, proc_root: int, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_pid, proc_root, pid)
+
+    def lease_cgroup_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup_root)
+
+    def lease_cgroup(self, cgroup_root: int, path: str) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup, cgroup_root, path)
+
+
+@contextmanager
+def _borrow_pid1_fd(
+    deadline_ns: int, borrowed: set[int], lease: AbstractContextManager[int]
+) -> Iterator[int]:
+    _pid1_now(deadline_ns)
+    with lease as fd:
+        _pid1_now(deadline_ns)
+        if not _pid1_fd_valid(fd) or fd in borrowed:
+            _fail("pid1_fd_invalid")
+        try:
+            borrowed.add(fd)
+            yield fd
+        finally:
+            borrowed.discard(fd)
+
+
+class _Pid1StartObserver:
+    """Read the exact unit through the caller's authenticated private connection.
+
+    The caller pins the systemd owner's unique name and supplies a deadline in
+    the local monotonic clock domain. Use a dedicated observation worker and
+    cancel it cooperatively by deadline so a start job can wait for the agent.
+    """
+
+    def __init__(
+        self,
+        connection: _Pid1ReadConnection,
+        pid1_owner: str,
+        host: FleetRootRuntimeHost,
+        runner_units: RootHostParticipantBinding,
+        *,
+        process: _Pid1ProcessOperations | None = None,
+    ) -> None:
+        if (
+            type(pid1_owner) is not str
+            or len(pid1_owner) > 255
+            or _PID1_UNIQUE_NAME.fullmatch(pid1_owner) is None
+        ):
+            _fail("pid1_owner_invalid")
+        self._connection = connection
+        self._owner = pid1_owner
+        self._host = host
+        self._runner_units = runner_units
+        self._process = _NativePid1ProcessOperations() if process is None else process
+
+    def _read(
+        self,
+        target: str,
+        path: str,
+        interface: str,
+        method: str,
+        signature: str,
+        reply_signature: str,
+        args: tuple[object, ...],
+        deadline_ns: int,
+    ) -> object:
+        remaining_ns = deadline_ns - _pid1_now(deadline_ns)
+        try:
+            request = MethodCallMessage(
+                destination=target, path=path, interface=interface, method=method
+            )
+            request.append(*args, signature=signature)
+            reply = self._connection.send_message_with_reply_and_block(
+                request, min(remaining_ns / 10**9, 2_147_483)
+            )
+            if (
+                reply.get_sender() != target
+                or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+                or reply.get_signature() != reply_signature
+            ):
+                _fail("pid1_reply_invalid")
+            values = reply.get_args_list(byte_arrays=True)
+        except RootSystemBusError:
+            raise
+        except Exception:
+            _fail("pid1_read_failed")
+        finally:
+            # Release message-owned copies even if an exception retains this frame.
+            request = None
+            reply = None
+        expected_count = 3 if reply_signature == "osay" else 1
+        if type(values) is not list or len(values) != expected_count:
+            _fail("pid1_reply_invalid")
+        return tuple(values) if expected_count == 3 else values[0]
+
+    def _check_owner(self, deadline_ns: int) -> None:
+        owner = self._read(
+            _DBUS_NAME,
+            _DBUS_PATH,
+            _DBUS_INTERFACE,
+            "GetNameOwner",
+            "s",
+            "s",
+            (_SYSTEMD_NAME,),
+            deadline_ns,
+        )
+        if type(owner) is not dbus.String or owner != self._owner:
+            _fail("pid1_owner_invalid")
+        credentials = self._read(
+            _DBUS_NAME,
+            _DBUS_PATH,
+            _DBUS_INTERFACE,
+            "GetConnectionCredentials",
+            "s",
+            "a{sv}",
+            (self._owner,),
+            deadline_ns,
+        )
+        if (
+            type(credentials) is not dbus.Dictionary
+            or str(credentials.signature) != "sv"
+            or len(credentials) > MAX_CHPB_OBJECT_FIELDS
+        ):
+            _fail("pid1_owner_invalid")
+        pid, uid = credentials.get("ProcessID"), credentials.get("UnixUserID")
+        if (
+            type(pid) is not dbus.UInt32
+            or pid != 1
+            or type(uid) is not dbus.UInt32
+            or uid != 0
+        ):
+            _fail("pid1_owner_invalid")
+
+    def _runner_binding(self) -> tuple[int, int]:
+        binding = self._runner_units
+        if (
+            type(self._host) is not FleetRootRuntimeHost
+            or type(binding) is not RootHostParticipantBinding
+            or binding.participant is not RootHostParticipant.RUNNER_UNITS
+            or type(binding.generation) is not int
+            or not 1 <= binding.generation <= MAX_CHPB_GENERATION
+        ):
+            _fail("pid1_runner_binding_invalid")
+        state = self._host.snapshot()
+        if (
+            state.reconciled is not True
+            or state.participant_generation != binding.generation
+        ):
+            _fail("pid1_runner_binding_invalid")
+        return state.host_generation, state.participant_generation
+
+    def _start_read(
+        self, mcs_pair: str, deadline_ns: int
+    ) -> tuple[str, tuple[int, int]]:
+        if (
+            type(self._process) is _NativePid1ProcessOperations
+            and current_thread() is main_thread()
+        ):
+            _fail("pid1_observation_thread_invalid")
+        _pid1_now(deadline_ns)
+        try:
+            unit = agent_unit_name_for_mcs(mcs_pair)
+        except ValueError:
+            _fail("pid1_unit_invalid")
+        generation = self._runner_binding()
+        self._check_owner(deadline_ns)
+        return unit, generation
+
+    def _finish_read(self, generation: tuple[int, int], deadline_ns: int) -> None:
+        self._check_owner(deadline_ns)
+        if self._runner_binding() != generation:
+            _fail("pid1_runner_binding_invalid")
+
+    def _property(
+        self, path: str, interface: str, name: str, deadline_ns: int
+    ) -> object:
+        return self._read(
+            self._owner,
+            path,
+            _PROPERTIES,
+            "Get",
+            "ss",
+            "v",
+            (interface, name),
+            deadline_ns,
+        )
+
+    def _get_unit(self, unit: str, deadline_ns: int) -> str:
+        path = self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "GetUnit",
+            "s",
+            "o",
+            (unit,),
+            deadline_ns,
+        )
+        if type(path) is not dbus.ObjectPath or not path.startswith(
+            _PID1_UNIT_PATH_PREFIX
+        ):
+            _fail("pid1_unit_invalid")
+        suffix = path.removeprefix(_PID1_UNIT_PATH_PREFIX)
+        if not suffix or "/" in suffix or len(path) > MAX_CHPB_MESSAGE_BYTES:
+            _fail("pid1_unit_invalid")
+        name = self._property(str(path), _UNIT_INTERFACE, "Id", deadline_ns)
+        if type(name) is not dbus.String or name != unit:
+            _fail("pid1_unit_invalid")
+        return str(path)
+
+    def _pre_unit(self, unit: str, deadline_ns: int) -> tuple[str, str | None]:
+        path = self._get_unit(unit, deadline_ns)
+        load_state = self._property(path, _UNIT_INTERFACE, "LoadState", deadline_ns)
+        state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
+        if (
+            type(load_state) is not dbus.String
+            or load_state != "loaded"
+            or type(state) is not dbus.String
+            or state != "inactive"
+        ):
+            _fail("pid1_pre_state_invalid")
+        invocation = _pid1_invocation(
+            self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+            allow_empty=True,
+        )
+        return path, invocation
+
+    def read_pre_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PreStart:
+        unit, generation = self._start_read(mcs_pair, deadline_ns)
+        first = self._pre_unit(unit, deadline_ns)
+        if self._pre_unit(unit, deadline_ns) != first:
+            _fail("pid1_unit_drift")
+        self._finish_read(generation, deadline_ns)
+        return Pid1PreStart(unit, "inactive", first[1], _pid1_now(deadline_ns))
+
+    def _service(self, unit: str, deadline_ns: int) -> _Pid1ServiceObservation:
+        path = self._get_unit(unit, deadline_ns)
+        invocation = _pid1_invocation(
+            self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+            allow_empty=False,
+        )
+        pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
+        group = self._property(path, _SERVICE_INTERFACE, "ControlGroup", deadline_ns)
+        start = self._property(
+            path, _SERVICE_INTERFACE, "ExecMainStartTimestampMonotonic", deadline_ns
+        )
+        if (
+            invocation is None
+            or type(pid) is not dbus.UInt32
+            or not 1 <= pid <= 2**31 - 1
+            or type(group) is not dbus.String
+            or group.endswith("/")
+            or type(start) is not dbus.UInt64
+            or not 1 <= start <= MAX_CHPB_GENERATION // 1000
+        ):
+            _fail("pid1_service_invalid")
+        return _Pid1ServiceObservation(
+            path, invocation, int(pid), _canonical_cgroup(str(group)), int(start) * 1000
+        )
+
+    def _check_pidfd_unit(
+        self, pidfd: int, unit: str, first: _Pid1ServiceObservation, deadline_ns: int
+    ) -> None:
+        # An integer with signature h lets libdbus take its own close-on-exec copy.
+        reply = self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "GetUnitByPIDFD",
+            "h",
+            "osay",
+            (pidfd,),
+            deadline_ns,
+        )
+        if (
+            type(reply) is not tuple
+            or len(reply) != 3
+            or type(reply[0]) is not dbus.ObjectPath
+            or reply[0] != first.object_path
+            or type(reply[1]) is not dbus.String
+            or reply[1] != unit
+            or _pid1_invocation(reply[2], allow_empty=False) != first.invocation_id
+        ):
+            _fail("pid1_main_unit_drift")
+
+    def _checked_main_process(
+        self,
+        unit: str,
+        first: _Pid1ServiceObservation,
+        pidfd: int,
+        deadline_ns: int,
+        borrow_fd: Callable[[AbstractContextManager[int]], AbstractContextManager[int]],
+    ) -> tuple[_Pid1StartProcObservation, tuple[int, int]]:
+        process = self._process
+        with (
+            borrow_fd(process.lease_proc_root()) as proc_root,
+            borrow_fd(process.lease_proc_pid(proc_root, first.main_pid)) as proc_fd,
+            borrow_fd(process.lease_cgroup_root()) as cgroup_root,
+        ):
+            process.require_alive(pidfd)
+            proc = _validate_pid1_main_proc(
+                process.read_pid1_start_proc(proc_fd), first.control_group
+            )
+            with borrow_fd(
+                process.lease_cgroup(cgroup_root, first.control_group)
+            ) as cgroup:
+                cgroup_id = _validate_pid1_cgroup_identity(
+                    process.cgroup_identity(cgroup)
+                )
+                self._check_pidfd_unit(pidfd, unit, first, deadline_ns)
+                process.require_alive(pidfd)
+                if self._service(unit, deadline_ns) != first:
+                    _fail("pid1_service_drift")
+                self._check_pidfd_unit(pidfd, unit, first, deadline_ns)
+                proc_again = _validate_pid1_main_proc(
+                    process.read_pid1_start_proc(proc_fd), first.control_group
+                )
+                if proc_again != proc:
+                    _fail("pid1_main_process_drift")
+                with borrow_fd(
+                    process.lease_cgroup(cgroup_root, first.control_group)
+                ) as reopened:
+                    current_id = _validate_pid1_cgroup_identity(
+                        process.cgroup_identity(reopened)
+                    )
+                    if current_id != cgroup_id:
+                        _fail("pid1_cgroup_drift")
+        return proc, cgroup_id
+
+    def read_post_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PostStart:
+        unit, generation = self._start_read(mcs_pair, deadline_ns)
+        first = self._service(unit, deadline_ns)
+        process = self._process
+        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
+        try:
+            with borrow_fd(process.lease_pidfd(first.main_pid)) as pidfd:
+                process.require_alive(pidfd)
+                proc, cgroup_id = self._checked_main_process(
+                    unit, first, pidfd, deadline_ns, borrow_fd
+                )
+                self._finish_read(generation, deadline_ns)
+                process.require_alive(pidfd)
+                if first.started_at_ns > _pid1_now(deadline_ns):
+                    _fail("pid1_start_time_invalid")
+                return Pid1PostStart(
+                    unit,
+                    first.invocation_id,
+                    *cgroup_id,
+                    generation[1],
+                    first.started_at_ns,
+                    proc.effective_uid,
+                    proc.effective_gid,
+                    PidfdIdentity(first.main_pid, proc.start_time),
+                )
+        except RootSystemBusError:
+            raise
+        except Exception:
+            _fail("pid1_observation_failed")
 
 
 class TrustedPrincipalGrantConsumer:
