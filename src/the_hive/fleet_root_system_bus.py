@@ -6,11 +6,13 @@ from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass
 import ctypes
 from functools import partial
+from hashlib import sha256
 import os
 import platform
 from posixpath import normpath
 import re
 import select
+import stat
 from threading import Lock, current_thread, main_thread
 from time import monotonic_ns
 from typing import Callable, Iterator, Literal, Protocol, TypeGuard
@@ -1132,14 +1134,58 @@ def _borrow_pid1_fd(
             borrowed.discard(fd)
 
 
+_PRODUCT_UNIT_DIRECTORY = "/usr/lib/systemd/system/"
+_HOST_UNIT_DIRECTORIES = (
+    _PRODUCT_UNIT_DIRECTORY,
+    "/usr/local/lib/systemd/system/",
+    "/etc/systemd/system/",
+    "/run/systemd/system/",
+)
+_UNIT_FILE_SHA256 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitFileSpec:
+    path: str
+    mode: int
+    sha256: str
+    source: Literal["release", "host"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitFileProfile:
+    """Expected files from the Root release and host-input verifier.
+
+    The role digest is the hash of the untouched release ZIP. File digests and
+    the ordered host drop-ins are independently verified input to this profile.
+    """
+
+    unit_name: str
+    systemd_units_archive_sha256: str
+    fragment: _Pid1UnitFileSpec
+    drop_ins: tuple[_Pid1UnitFileSpec, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1VerifiedUnitFiles:
+    observer: _Pid1StartObserver
+    release: ControlReleaseSpecV2
+    profile: _Pid1UnitFileProfile
+    generation: tuple[int, int]
+    root_fd: int
+    root_identity: tuple[int, int, int]
+    file_identities: tuple[tuple[int, ...], ...]
+
+
 @dataclass(frozen=True, slots=True)
 class _Pid1UnitReleasePin:
-    """Exact unit file paths supplied by the verifier of the release's systemd payload."""
+    """Exact unit file paths and their verified filesystem binding."""
 
     release: ControlReleaseSpecV2
     unit_name: str
     fragment_path: str
     drop_in_paths: tuple[str, ...]
+    _verified_files: _Pid1VerifiedUnitFiles | None = None
 
 
 def _pid1_unit_file_path(path: object) -> bool:
@@ -1151,6 +1197,140 @@ def _pid1_unit_file_path(path: object) -> bool:
         and normpath(path) == path
         and all(character >= " " and character != "\x7f" for character in path)
     )
+
+
+def _validate_pid1_unit_file_spec(spec: object) -> None:
+    if (
+        type(spec) is not _Pid1UnitFileSpec
+        or not _pid1_unit_file_path(spec.path)
+        or type(spec.mode) is not int
+        or not 0 <= spec.mode <= 0o777
+        or spec.mode & 0o022
+        or type(spec.sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(spec.sha256) is None
+        or type(spec.source) is not str
+        or spec.source not in ("release", "host")
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+
+
+def _validate_pid1_unit_file_profile(
+    release: ControlReleaseSpecV2, unit: str, profile: _Pid1UnitFileProfile
+) -> None:
+    _validate_agent_start_release(release)
+    role = next(entry for entry in release.payloads if entry.role == "systemd_units")
+    if (
+        type(profile) is not _Pid1UnitFileProfile
+        or type(profile.unit_name) is not str
+        or profile.unit_name != unit
+        or type(profile.systemd_units_archive_sha256) is not str
+        or profile.systemd_units_archive_sha256 != role.sha256
+        or type(profile.drop_ins) is not tuple
+        or len(profile.drop_ins) > MAX_CHPB_OBJECT_FIELDS
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+    _validate_pid1_unit_file_spec(profile.fragment)
+    if (
+        profile.fragment.source != "release"
+        or profile.fragment.path
+        != _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+    seen = set()
+    for spec in profile.drop_ins:
+        _validate_pid1_unit_file_spec(spec)
+        directories = (
+            (_PRODUCT_UNIT_DIRECTORY,)
+            if spec.source == "release"
+            else _HOST_UNIT_DIRECTORIES
+        )
+        parent, name = spec.path.rsplit("/", 1)
+        if (
+            spec.path in seen
+            or not any(parent.startswith(directory) for directory in directories)
+            or not parent.endswith(".d")
+            or not name.endswith(".conf")
+        ):
+            _fail("pid1_unit_file_profile_invalid")
+        seen.add(spec.path)
+
+
+def _pid1_unit_root_identity(root_fd: int) -> tuple[int, int, int]:
+    if not _pid1_fd_valid(root_fd):
+        _fail("pid1_unit_root_invalid")
+    state = os.fstat(root_fd)
+    if (
+        not stat.S_ISDIR(state.st_mode)
+        or state.st_uid != 0
+        or state.st_gid != 0
+        or state.st_mode & 0o022
+    ):
+        _fail("pid1_unit_root_invalid")
+    return state.st_dev, state.st_ino, state.st_mode
+
+
+@contextmanager
+def _lease_pid1_unit_file(root_fd: int, path: str, flags: int) -> Iterator[int]:
+    fd = None
+    failure = None
+    try:
+        fd = _openat2(root_fd, path.removeprefix("/"), flags)
+        if not _pid1_fd_valid(fd) or fd == root_fd:
+            _fail("pid1_unit_file_fd_invalid")
+        yield fd
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if _pid1_fd_valid(fd) and fd != root_fd:
+            try:
+                os.close(fd)
+            except BaseException:
+                if failure is None:
+                    raise
+                BaseException.add_note(
+                    failure, "PID1 unit file descriptor close failed"
+                )
+
+
+def _pid1_unit_file_identity(
+    state: os.stat_result, spec: _Pid1UnitFileSpec
+) -> tuple[int, ...]:
+    if (
+        not stat.S_ISREG(state.st_mode)
+        or stat.S_IMODE(state.st_mode) != spec.mode
+        or state.st_uid != 0
+        or state.st_gid != 0
+        or state.st_nlink != 1
+        or not 0 <= state.st_size <= MAX_CHPB_MESSAGE_BYTES
+    ):
+        _fail("pid1_unit_file_invalid")
+    return (
+        state.st_dev,
+        state.st_ino,
+        state.st_mode,
+        state.st_uid,
+        state.st_gid,
+        state.st_nlink,
+        state.st_size,
+        state.st_mtime_ns,
+        state.st_ctime_ns,
+    )
+
+
+def _read_pid1_unit_file(root_fd: int, spec: _Pid1UnitFileSpec) -> tuple[int, ...]:
+    # Avoid waiting on a replaced FIFO while checking the actual file type.
+    with _lease_pid1_unit_file(root_fd, spec.path, _FILE_FLAGS | os.O_NONBLOCK) as fd:
+        before = os.fstat(fd)
+        identity = _pid1_unit_file_identity(before, spec)
+        content = _read_bounded(fd)
+        if (
+            len(content) != before.st_size
+            or sha256(content).hexdigest() != spec.sha256
+            or _pid1_unit_file_identity(os.fstat(fd), spec) != identity
+        ):
+            _fail("pid1_unit_file_drift")
+        return identity
 
 
 @dataclass(frozen=True, slots=True)
@@ -1387,6 +1567,103 @@ class _Pid1StartObserver:
         self._finish_read(generation, deadline_ns)
         return Pid1PreStart(unit, "inactive", first[1], _pid1_now(deadline_ns))
 
+    def _observe_unit_files(
+        self,
+        root_fd: int,
+        profile: _Pid1UnitFileProfile,
+        generation: tuple[int, int],
+        deadline_ns: int,
+        *,
+        expected_root: tuple[int, int, int] | None = None,
+    ) -> tuple[tuple[int, int, int], tuple[tuple[int, ...], ...]]:
+        try:
+            root_identity = _pid1_unit_root_identity(root_fd)
+            if expected_root is not None and root_identity != expected_root:
+                _fail("pid1_unit_root_drift")
+            specs = (profile.fragment, *profile.drop_ins)
+            files = []
+            for spec in specs:
+                _pid1_now(deadline_ns)
+                files.append(_read_pid1_unit_file(root_fd, spec))
+            # Reopen the whole expected path set after the content reads.
+            for spec, identity in zip(specs, files, strict=True):
+                _pid1_now(deadline_ns)
+                with _lease_pid1_unit_file(
+                    root_fd, spec.path, os.O_PATH | os.O_CLOEXEC
+                ) as path_fd:
+                    if _pid1_unit_file_identity(os.fstat(path_fd), spec) != identity:
+                        _fail("pid1_unit_file_drift")
+            if _pid1_unit_root_identity(root_fd) != root_identity:
+                _fail("pid1_unit_root_drift")
+        except RootSystemBusError:
+            raise
+        except Exception:
+            _fail("pid1_unit_file_read_failed")
+        if self._runner_binding() != generation:
+            _fail("pid1_runner_binding_invalid")
+        _pid1_now(deadline_ns)
+        return root_identity, tuple(files)
+
+    def qualify_unit_release_pin(
+        self,
+        root_fd: int,
+        release: ControlReleaseSpecV2,
+        profile: _Pid1UnitFileProfile,
+        mcs_pair: str,
+        *,
+        deadline_ns: int,
+    ) -> _Pid1UnitReleasePin:
+        """Borrow the trusted authority's root directory until observation ends."""
+        self._require_observation_thread()
+        _pid1_now(deadline_ns)
+        try:
+            unit = agent_unit_name_for_mcs(mcs_pair)
+            _validate_pid1_unit_file_profile(release, unit, profile)
+        except ValueError:
+            _fail("pid1_unit_file_profile_invalid")
+        generation = self._runner_binding()
+        root_identity, identities = self._observe_unit_files(
+            root_fd, profile, generation, deadline_ns
+        )
+        files = _Pid1VerifiedUnitFiles(
+            self, release, profile, generation, root_fd, root_identity, identities
+        )
+        return _Pid1UnitReleasePin(
+            release,
+            unit,
+            profile.fragment.path,
+            tuple(spec.path for spec in profile.drop_ins),
+            files,
+        )
+
+    def _recheck_unit_release_pin(
+        self, pin: _Pid1UnitReleasePin, deadline_ns: int
+    ) -> None:
+        files = pin._verified_files
+        if files is None and type(self._process) is not _NativePid1ProcessOperations:
+            # The existing injected observer fixtures supply metadata-only pins.
+            return
+        if (
+            type(files) is not _Pid1VerifiedUnitFiles
+            or files.observer is not self
+            or files.release is not pin.release
+            or files.profile.unit_name != pin.unit_name
+            or files.profile.fragment.path != pin.fragment_path
+            or tuple(spec.path for spec in files.profile.drop_ins) != pin.drop_in_paths
+        ):
+            _fail("pid1_unit_file_pin_invalid")
+        if self._runner_binding() != files.generation:
+            _fail("pid1_runner_binding_invalid")
+        _, identities = self._observe_unit_files(
+            files.root_fd,
+            files.profile,
+            files.generation,
+            deadline_ns,
+            expected_root=files.root_identity,
+        )
+        if identities != files.file_identities:
+            _fail("pid1_unit_file_drift")
+
     def _check_released_unit_files(
         self, path: str, pin: _Pid1UnitReleasePin, deadline_ns: int
     ) -> None:
@@ -1407,6 +1684,7 @@ class _Pid1StartObserver:
             or bool(reload_needed)
         ):
             _fail("pid1_unit_release_drift")
+        self._recheck_unit_release_pin(pin, deadline_ns)
 
     def _unit_reference_call(
         self, method: Literal["RefUnit", "UnrefUnit"], unit: str, deadline_ns: int
@@ -1487,6 +1765,7 @@ class _Pid1StartObserver:
             except ValueError:
                 _fail("pid1_unit_release_invalid")
             unit, generation = self._start_read(mcs_pair, deadline_ns)
+            self._recheck_unit_release_pin(pin, deadline_ns)
             self._unit_reference_call("RefUnit", unit, deadline_ns)
             referenced_unit = unit
             first_path = None
