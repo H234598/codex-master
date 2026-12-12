@@ -1904,8 +1904,22 @@ def _legacy_inventory() -> InventorySnapshot:
     return snapshot
 
 
+def _current_published_inventory() -> InventorySnapshot | None:
+    with _ACTIVE_AGENT_INVENTORY_LOCK:
+        snapshot = _ACTIVE_AGENT_INVENTORY
+        fingerprint = _ACTIVE_AGENT_INVENTORY_FINGERPRINT
+    if snapshot is not None and (
+        snapshot is _POOL_ONLY_AGENT_INVENTORY
+        or fingerprint == _agent_config_fingerprint()
+    ):
+        # A pool-only V2 inventory does not depend on static agent settings.
+        return snapshot
+    return None
+
+
 def current_agent_inventory() -> InventorySnapshot:
-    return published_agent_inventory()[0]
+    snapshot = _current_published_inventory()
+    return snapshot if snapshot is not None else _legacy_inventory()
 
 
 def merge_agent_inventories(*snapshots: InventorySnapshot) -> InventorySnapshot:
@@ -1936,14 +1950,8 @@ def merge_agent_inventories(*snapshots: InventorySnapshot) -> InventorySnapshot:
 def published_agent_inventory() -> tuple[InventorySnapshot, bool]:
     """Return one inventory snapshot and whether it was explicitly published."""
 
-    with _ACTIVE_AGENT_INVENTORY_LOCK:
-        snapshot = _ACTIVE_AGENT_INVENTORY
-        fingerprint = _ACTIVE_AGENT_INVENTORY_FINGERPRINT
-    if snapshot is not None and (
-        snapshot is _POOL_ONLY_AGENT_INVENTORY
-        or fingerprint == _agent_config_fingerprint()
-    ):
-        # A pool-only V2 inventory does not depend on static agent settings.
+    snapshot = _current_published_inventory()
+    if snapshot is not None:
         return snapshot, True
     return _legacy_inventory(), False
 
