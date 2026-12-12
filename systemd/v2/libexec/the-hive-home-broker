@@ -1,0 +1,28 @@
+#!/usr/bin/python3 -ISB
+
+import runpy
+import site
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        return 64
+    try:
+        bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
+        generation = bootstrap["verify_active_generation"]()
+        sys.path.insert(0, generation.import_root)
+        # Import operating-system D-Bus and GLib bindings without running
+        # site startup hooks or consulting the user's Python configuration.
+        sys.path.extend(site.getsitepackages())
+        from the_hive.fleet_root_system_bus import run_installed_control2
+
+        run_installed_control2(generation.manifest, generation.payload_version)
+        return 0
+    except Exception:
+        sys.stderr.write("the-hive V2 home broker unavailable\n")
+        return 78
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

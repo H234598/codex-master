@@ -13,6 +13,7 @@ import platform
 from posixpath import normpath
 import re
 import select
+import signal
 import socket
 import stat
 from threading import Event, Lock, Thread, current_thread, main_thread
@@ -125,6 +126,7 @@ from the_hive.fleet_home_broker_runtime import (
 )
 from the_hive.fleet_home_broker_seqpacket import (
     _SeqpacketEnforcementOperations,
+    lease_agent_start_listener,
     serve_connected_agent_start_once,
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
@@ -4666,6 +4668,50 @@ class HomeBrokerControlService(dbus.service.Object):
         ):
             _fail("sender_invalid")
         self._handle_start(sender)
+
+
+def run_installed_control2(manifest: bytes, payload_version: str) -> None:
+    """Run the verified broker endpoint with admission initially closed."""
+    process = _NativePid1ProcessOperations()
+    if (
+        os.geteuid() != 0
+        or os.getegid() != 0
+        or "DBUS_SYSTEM_BUS_ADDRESS" in os.environ
+        or process.read_enforcing() is not True
+    ):
+        _fail("service_invocation_invalid")
+    with (
+        process.lease_proc_root() as proc_root,
+        process.lease_proc_pid(proc_root, os.getpid()) as self_proc,
+    ):
+        if (
+            process.read_proc_label(self_proc)
+            != b"system_u:system_r:the_hive_home_broker_t:s0"
+        ):
+            _fail("service_invocation_invalid")
+    release = decode_control_release_v2(manifest, payload_version)
+    host = FleetRootRuntimeHost()
+    with lease_agent_start_listener(), ExitStack() as cleanup:
+        # The exact Boot owner must reconcile the unopened host and arm a
+        # permitted operation. Owning the socket and bus confers no authority.
+        service = HomeBrokerControlService(host, 1, release, _control2_only=True)
+        cleanup.callback(service.close)
+        stopping = False
+
+        def stop(*_args: object) -> bool:
+            nonlocal stopping
+            stopping = True
+            service.close()
+            return GLib.SOURCE_REMOVE
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            source = GLib.unix_signal_source_new(signum)
+            cleanup.callback(source.destroy)
+            source.set_callback(stop)
+            source.attach()
+        service.run()
+        if not stopping:
+            _fail("service_disconnected")
 
 
 __all__ = (
