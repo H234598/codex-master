@@ -154,6 +154,7 @@ from the_hive.fleet_home_broker_seqpacket import (
 from the_hive.fleet_home_broker_transport import BrokerPeer
 from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
+    NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
     verify_canary_resume,
@@ -3343,7 +3344,11 @@ class _RootNativeCanaryProof:
 
 
 def _report_control2_failure(error: Exception) -> None:
-    code = error.code if type(error) is RootSystemBusError else type(error).__name__
+    code = type(error).__name__
+    if type(error) is RootSystemBusError:
+        code = error.code
+    elif type(error) is NativeCodexReadbackError and error.stage is not None:
+        code = error.stage
     if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
         try:
             print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)

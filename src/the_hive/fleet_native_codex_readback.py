@@ -29,6 +29,10 @@ _MAX_CANARY_EVENTS = 512
 class NativeCodexReadbackError(ValueError):
     """The claimed agent did not complete its bounded native readiness probe."""
 
+    def __init__(self, message: str, *, stage: str | None = None) -> None:
+        super().__init__(message)
+        self.stage = stage
+
 
 @dataclass(frozen=True, slots=True)
 class NativeCodexReadback:
@@ -470,14 +474,18 @@ def proof_canary_model_turn(
     authorize_turn: Callable[[], AbstractContextManager[None]],
 ) -> NativeCodexCanaryProof:
     """Use once on the privately authorized v1 agent after systemd readiness."""
+    stage = "canary_prepare"
     try:
         selection = validate_agent_start_codex_selection(selected)
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         if selection.reasoning != "low":
             _readback_error()
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            stage = "canary_initialize"
             _initialize(exchange, experimental=True)
+            stage = "canary_model_list"
             _require_visible_model(exchange, selection.model)
+            stage = "canary_thread_start"
             ticket = token_hex(16)
             exchange.send(
                 {
@@ -491,12 +499,15 @@ def proof_canary_model_turn(
                 }
             )
             thread_id = _canary_thread_id(exchange.response(ticket), selection)
+            stage = "canary_turn"
             _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
                 selection.model, selection.reasoning, True, True, thread_id
             )
     except (OSError, ValueError, RecursionError, struct.error):
-        raise NativeCodexReadbackError("native_codex_canary_turn_unconfirmed") from None
+        raise NativeCodexReadbackError(
+            "native_codex_canary_turn_unconfirmed", stage=stage
+        ) from None
 
 
 def verify_canary_resume(
