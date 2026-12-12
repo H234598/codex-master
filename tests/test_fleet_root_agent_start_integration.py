@@ -546,6 +546,9 @@ def test_control2_revokes_admission_before_first_attempt(
             private_bus.process.wait(timeout=5)
         assert observed.wait(3)
         assert not broker._active and not host.snapshot().reconciled
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert not broker._bus.get_is_connected()
     finally:
         if successor is not None:
             successor.close()

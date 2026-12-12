@@ -4474,9 +4474,11 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _name_owner_changed(self, _name, old_owner, new_owner) -> None:
         unique = self._bus.get_unique_name()
-        if str(old_owner) == unique and (
-            not str(new_owner) or (self._control2_only and str(new_owner) != unique)
-        ):
+        if str(old_owner) != unique or str(new_owner) == unique:
+            return
+        if self._control2_only:
+            self.close()
+        elif not str(new_owner):
             self._lose_participant()
 
     def _lose_participant(self) -> None:
