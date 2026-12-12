@@ -380,6 +380,159 @@ def test_committed_root_rebind_requires_same_objects_and_contents(
     assert {path: path.read_bytes() for path in protected_bytes} == protected_bytes
 
 
+@pytest.mark.parametrize("drift", [
+    None, "archive", "inventory", "marker", "manifest", "filesystem", "published",
+    "stage", "prior_boot_stage", "unexpected_stage", "non_boolean_stage",
+])
+def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_tmp_path, monkeypatch, drift):
+    first_home, parent, _, first_pin = _fixture(safe_tmp_path, "e" * 40)
+    assert _install(first_home, parent, first_pin, "e" * 40) == "installed"
+    old_home, _, old_generation, old_pin = _fixture(safe_tmp_path / "old")
+    assert _install(old_home, parent, old_pin) == "upgraded"
+    next_id = "c" * 40
+    home, _, next_generation, pin = _fixture(safe_tmp_path / "next", next_id)
+    assert _install(home, parent, pin, next_id) == "upgraded"
+    shutil.copytree(old_generation, next_generation.parent / GENERATION)
+    pointer = next_generation.parent.parent / ".the-hive-release-pointers.json"
+    pointers = json.loads(pointer.read_bytes())
+    pointers["previous"] = {"generation": GENERATION, "manifest_digest": old_pin}
+    _put(pointer, GATE["_canonical"](pointers))
+
+    marker = parent / ".root-hook-abi-upgrade-v1.json"
+    committed = json.loads(marker.read_bytes())
+    current_device = parent.stat().st_dev
+    old_device = current_device + 1
+    _put(marker, GATE["_canonical"](GATE["_rebound_root_marker"](committed, current_device, old_device)))
+    before = marker.read_bytes()
+    fs = ("e9c2a623-2572-4cad-8162-760bac1b2f3b", "/root", 256)
+    recover = GATE["recover_committed_root_state"]
+    monkeypatch.setitem(recover.__globals__, "_root_filesystem", lambda _parent: fs)
+    arguments = dict(
+        parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid(),
+        expected_marker_sha256=_sha(before), expected_filesystem=fs,
+        expected_previous_device=old_device, previous_generation=GENERATION,
+        previous_manifest_digest=old_pin,
+    )
+    observed = recover(home, os.getuid(), **arguments)
+    assert observed["status"] == "root_boot_recovery_observed"
+    assert not observed["mutation_performed"]
+    assert marker.read_bytes() == before
+    protected = {p: p.read_bytes() for p in parent.rglob("*") if p.is_file() and p != marker}
+    if drift == "archive":
+        _put(parent / committed["backup_name"] / "launcher", b"changed", mode=0o755)
+    if drift == "inventory":
+        other = next(p for p in parent.glob(".v1.previous-*") if p.name != committed["backup_name"])
+        _put(other / "launcher", b"changed", mode=0o755)
+    if drift == "marker":
+        arguments["expected_marker_sha256"] = "0" * 64
+    if drift == "manifest":
+        arguments["previous_manifest_digest"] = "sha256:" + "0" * 64
+    if drift == "filesystem":
+        arguments["expected_filesystem"] = (fs[0], fs[1], 257)
+    arguments["expected_observation_sha256"] = observed["observation_sha256"]
+    if drift in ("stage", "prior_boot_stage", "unexpected_stage", "non_boolean_stage"):
+        stage = parent / (".root-hook-abi-upgrade-v1.stage-" + committed["transaction_id"])
+        stage_contents = dict(committed)
+        if drift == "prior_boot_stage":
+            stage_contents = GATE["_rebound_root_marker"](committed, current_device, current_device + 2)
+        if drift == "unexpected_stage":
+            stage_contents["expected_root_state_sha256"] = "0" * 64
+        if drift == "non_boolean_stage":
+            stage_contents["old_target"] = dict(stage_contents["old_target"], present=1)
+        _put(stage, GATE["_canonical"](stage_contents))
+    if drift not in (None, "published", "stage", "prior_boot_stage"):
+        with pytest.raises(GATE["GateError"]):
+            recover(home, os.getuid(), **arguments)
+        assert marker.read_bytes() == before
+    else:
+        _assert_recovery_retries_safely(recover, home, arguments, monkeypatch, parent, marker, before, committed, drift)
+        assert {p: p.read_bytes() for p in protected} == protected
+        if drift in ("stage", "prior_boot_stage"):
+            assert not stage.exists()
+
+
+def _assert_recovery_retries_safely(
+    recover, home, arguments, monkeypatch, parent, marker, before, committed, drift,
+):
+    sync = os.fsync
+    parent_inode = parent.stat().st_ino
+    interrupted = []
+
+    def fail_first_parent_sync_after_replace(fd):
+        if os.fstat(fd).st_ino == parent_inode and marker.read_bytes() != before:
+            interrupted.append(True)
+            raise OSError("simulated loss after rename and before parent fsync")
+        return sync(fd)
+
+    if drift == "published":
+        with monkeypatch.context() as failed_sync:
+            failed_sync.setattr(os, "fsync", fail_first_parent_sync_after_replace)
+            with pytest.raises(GATE["GateError"], match="hook_abi_gate_upgrade_durability_unknown"):
+                recover(home, os.getuid(), **arguments)
+        assert interrupted and marker.read_bytes() != before
+    else:
+        result = recover(home, os.getuid(), **arguments)
+        assert result["status"] == "root_boot_recovered"
+        assert result["mutation_performed"]
+    marker_inode = marker.stat().st_ino
+    parent_synced = []
+
+    def record_parent_sync(fd):
+        if os.fstat(fd).st_ino == parent_inode:
+            parent_synced.append(True)
+        return sync(fd)
+
+    with monkeypatch.context() as observe_sync:
+        observe_sync.setattr(os, "fsync", record_parent_sync)
+        retried = recover(home, os.getuid(), **arguments)
+    assert parent_synced
+    assert retried["status"] == "root_boot_already_recovered"
+    assert not retried["mutation_performed"]
+    assert marker.stat().st_ino == marker_inode
+    after = json.loads(marker.read_bytes())
+    assert after == committed
+    assert GATE["_inspect_root_state"](
+        parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid(),
+    )["status"] == "complete"
+
+
+@pytest.mark.parametrize("approved", [None, "d" * 64])
+def test_root_boot_recovery_cli_keeps_observation_and_apply_distinct(monkeypatch, capsys, approved):
+    main = GATE["main"]
+    marker, old_pin = "a" * 64, "sha256:" + "b" * 64
+    uuid = "e9c2a623-2572-4cad-8162-760bac1b2f3b"
+    calls = []
+
+    def recover(home, uid, **arguments):
+        calls.append(arguments)
+        assert home == Path("/home/operator") and uid == 1000
+        return {"status": "observed" if approved is None else "recovered"}
+
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    monkeypatch.setattr(os, "getegid", lambda: 0)
+    monkeypatch.setattr(main.__globals__["pwd"], "getpwuid", lambda _uid: SimpleNamespace(pw_dir="/home/operator"))
+    monkeypatch.setitem(main.__globals__, "recover_committed_root_state", recover)
+    argv = [
+        "the-hive-hook-abi-v1-install", "--recover-committed-root-state", "--uid", "1000",
+        "--expected-root-boot-marker-sha256", marker, "--expected-root-filesystem-uuid", uuid,
+        "--expected-root-filesystem-root", "/root", "--expected-root-subvolume-id", "256",
+        "--expected-root-previous-device", "44", "--expected-root-previous-generation", GENERATION,
+        "--expected-root-previous-manifest-sha256", old_pin,
+    ]
+    if approved is not None:
+        argv.extend(("--expected-recovery-observation-sha256", approved))
+    monkeypatch.setattr(sys, "argv", argv)
+    assert main() == 0
+    assert json.loads(capsys.readouterr().out)["status"] == (
+        "observed" if approved is None else "recovered"
+    )
+    assert calls == [{
+        "expected_marker_sha256": marker, "expected_filesystem": (uuid, "/root", 256),
+        "expected_previous_device": 44, "previous_generation": GENERATION,
+        "previous_manifest_digest": old_pin, "expected_observation_sha256": approved,
+    }]
+
+
 def test_root_rebind_cli_binds_the_snapshot_and_operator(monkeypatch, capsys):
     main = GATE["main"]
     prior = {"parent": {"dev": 44}}
