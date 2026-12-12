@@ -1,7 +1,10 @@
 """Bounded native Codex readiness probe on the authorized v1 Stdio stream."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 import json
+from itertools import chain
 import os
 from secrets import token_hex
 import select
@@ -20,6 +23,7 @@ from the_hive.fleet_home_broker_protocol import (
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_FRAME_BYTES = 64 * 1024
 _MAX_NOTIFICATIONS = 32
+_MAX_CANARY_EVENTS = 512
 
 
 class NativeCodexReadbackError(ValueError):
@@ -31,6 +35,14 @@ class NativeCodexReadback:
     model: str
     reasoning: str
     ephemeral: bool
+
+
+@dataclass(frozen=True, slots=True)
+class NativeCodexCanaryProof:
+    model: str
+    reasoning: str
+    catalog_visible: bool
+    meter_visible: bool
 
 
 def _readback_error() -> NoReturn:
@@ -145,16 +157,22 @@ class _NativeReadbackExchange:
                 self.receive(min(16384, _MAX_FRAME_BYTES - len(self._buffer)))
             )
 
-    def response(self, request_id: str) -> dict[str, object]:
+    def message(self) -> dict[str, object]:
+        message = json.loads(
+            self._line(), object_pairs_hook=_object, parse_constant=_invalid_constant
+        )
+        if type(message) is not dict or message.get("jsonrpc", "2.0") != "2.0":
+            _readback_error()
+        return message
+
+    def response(
+        self, request_id: str, *, pending: list[dict[str, object]] | None = None
+    ) -> dict[str, object]:
         for _ in range(_MAX_NOTIFICATIONS + 1):
-            message = json.loads(
-                self._line(),
-                object_pairs_hook=_object,
-                parse_constant=_invalid_constant,
-            )
-            if type(message) is not dict or message.get("jsonrpc", "2.0") != "2.0":
-                _readback_error()
+            message = self.message()
             if "id" not in message and type(message.get("method")) is str:
+                if pending is not None:
+                    pending.append(message)
                 continue
             if (
                 type(message.get("id")) is not str
@@ -167,6 +185,53 @@ class _NativeReadbackExchange:
             self._remaining()
             return message["result"]
         _readback_error()
+
+
+@contextmanager
+def _lease_exchange(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    deadline_ns: int,
+    cancelled: Event,
+) -> Iterator[_NativeReadbackExchange]:
+    if (
+        type(channel) is not socket.socket
+        or channel.family != socket.AF_UNIX
+        or channel.type != socket.SOCK_STREAM
+        or channel.get_inheritable()
+        or type(credentials) is not tuple
+        or len(credentials) != 3
+        or type(credentials[0]) is not int
+        or not 1 <= credentials[0] < 2**31
+        or any(
+            type(value) is not int or not 1 <= value < 2**32 - 1
+            for value in credentials[1:]
+        )
+        or type(deadline_ns) is not int
+        or type(cancelled) is not Event
+        or channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
+        != _CREDENTIALS.pack(*credentials)
+    ):
+        _readback_error()
+    exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled)
+    previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
+    try:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        yield exchange
+    finally:
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, previous)
+
+
+def _initialize(
+    exchange: _NativeReadbackExchange, *, experimental: bool = False
+) -> None:
+    request_id = token_hex(16)
+    params = {"clientInfo": {"name": "the-hive", "version": "2"}}
+    if experimental:
+        params["capabilities"] = {"experimentalApi": True}
+    exchange.send({"id": request_id, "method": "initialize", "params": params})
+    exchange.response(request_id)
+    exchange.send({"method": "initialized"})
 
 
 def proof_readback(
@@ -186,50 +251,17 @@ def proof_readback(
     try:
         selection = validate_agent_start_codex_selection(selected)
         workspace = agent_start_home_path_for_mcs(mcs_pair)
-        if (
-            type(channel) is not socket.socket
-            or channel.family != socket.AF_UNIX
-            or channel.type != socket.SOCK_STREAM
-            or channel.get_inheritable()
-            or type(credentials) is not tuple
-            or len(credentials) != 3
-            or type(credentials[0]) is not int
-            or not 1 <= credentials[0] < 2**31
-            or any(
-                type(value) is not int or not 1 <= value < 2**32 - 1
-                for value in credentials[1:]
-            )
-            or type(deadline_ns) is not int
-            or type(cancelled) is not Event
-            or channel.getsockopt(
-                socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
-            )
-            != _CREDENTIALS.pack(*credentials)
-        ):
-            _readback_error()
-        exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled)
-        previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
-        try:
-            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            initialize_id = token_hex(16)
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            _initialize(exchange)
+            request_id = token_hex(16)
             exchange.send(
                 {
-                    "id": initialize_id,
-                    "method": "initialize",
-                    "params": {"clientInfo": {"name": "the-hive", "version": "2"}},
-                }
-            )
-            exchange.response(initialize_id)
-            exchange.send({"method": "initialized"})
-            thread_id = token_hex(16)
-            exchange.send(
-                {
-                    "id": thread_id,
+                    "id": request_id,
                     "method": "thread/start",
                     "params": {"cwd": workspace, "ephemeral": True},
                 }
             )
-            response = exchange.response(thread_id)
+            response = exchange.response(request_id)
             thread = response.get("thread")
             if (
                 response.get("model") != selection.model
@@ -239,7 +271,191 @@ def proof_readback(
             ):
                 _readback_error()
             return NativeCodexReadback(selection.model, selection.reasoning, True)
-        finally:
-            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, previous)
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_readback_unconfirmed") from None
+
+
+def _require_visible_model(exchange: _NativeReadbackExchange, model: str) -> None:
+    params: dict[str, object] = {
+        "limit": 20,
+        "includeHidden": False,
+        "modelProvider": "openai",
+    }
+    seen_cursors = set()
+    for _page in range(3):
+        request_id = token_hex(16)
+        exchange.send({"id": request_id, "method": "model/list", "params": params})
+        listed = exchange.response(request_id)
+        data = listed.get("data")
+        if type(data) is not list:
+            _readback_error()
+        if any(
+            type(item) is dict
+            and item.get("model") == model
+            and item.get("hidden") is False
+            for item in data
+        ):
+            return
+        cursor = listed.get("nextCursor")
+        if (
+            type(cursor) is not str
+            or not 1 <= len(cursor) <= 1024
+            or cursor in seen_cursors
+        ):
+            break
+        seen_cursors.add(cursor)
+        params["cursor"] = cursor
+    _readback_error()
+
+
+def _run_fixed_canary_turn(
+    exchange: _NativeReadbackExchange,
+    thread_id: str,
+    selected: AgentStartCodexSelection,
+) -> None:
+    request_id = token_hex(16)
+    challenge = "HIVE_READY_" + token_hex(8)
+    exchange.send(
+        {
+            "id": request_id,
+            "method": "turn/start",
+            "params": {
+                "threadId": thread_id,
+                "model": selected.model,
+                "effort": selected.reasoning,
+                "input": [
+                    {
+                        "type": "text",
+                        "text": f"Reply with exactly {challenge}. Do not use any tools.",
+                        "text_elements": [],
+                    }
+                ],
+            },
+        }
+    )
+    pending: list[dict[str, object]] = []
+    reply = exchange.response(request_id, pending=pending).get("turn")
+    turn_id = reply.get("id") if type(reply) is dict else None
+    if type(turn_id) is not str or not 1 <= len(turn_id) <= 128:
+        _readback_error()
+    started = matched = meter_visible = False
+    for event in chain(
+        pending, (exchange.message() for _ in range(_MAX_CANARY_EVENTS))
+    ):
+        method, params = event.get("method"), event.get("params")
+        if "id" in event or type(method) is not str or type(params) is not dict:
+            _readback_error()
+        if method == "account/rateLimits/updated" and started:
+            limits = params.get("rateLimits")
+            if type(limits) is dict and limits.get("limitId") == "codex":
+                if limits.get("rateLimitReachedType") not in (None, False):
+                    _readback_error()
+                for name in ("primary", "secondary"):
+                    window = limits.get(name)
+                    percent = (
+                        window.get("usedPercent") if type(window) is dict else None
+                    )
+                    if type(percent) in (float, int) and 0 <= percent <= 100:
+                        if percent == 100:
+                            _readback_error()
+                        meter_visible = True
+        if params.get("threadId") != thread_id:
+            continue
+        if method in {"turn/started", "turn/completed"}:
+            turn = params.get("turn")
+            if type(turn) is not dict or turn.get("id") != turn_id:
+                _readback_error()
+            if method == "turn/started":
+                if started:
+                    _readback_error()
+                started = True
+                continue
+            if (
+                started
+                and matched
+                and meter_visible
+                and turn.get("status") == "completed"
+            ):
+                exchange._remaining()
+                return
+            _readback_error()
+        if params.get("turnId") != turn_id:
+            continue
+        if method in {"model/rerouted", "error"}:
+            _readback_error()
+        if method in {"item/started", "item/completed"}:
+            item = params.get("item")
+            if type(item) is not dict or item.get("type") not in {
+                "userMessage",
+                "agentMessage",
+                "reasoning",
+                "plan",
+            }:
+                _readback_error()
+            if method == "item/completed" and item["type"] == "agentMessage":
+                if not started or matched or item.get("text") != challenge:
+                    _readback_error()
+                matched = True
+    _readback_error()
+
+
+def proof_canary_model_turn(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    selected: AgentStartCodexSelection,
+    mcs_pair: str,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+) -> NativeCodexCanaryProof:
+    """Use once on the privately authorized v1 agent after systemd readiness."""
+    try:
+        selection = validate_agent_start_codex_selection(selected)
+        workspace = agent_start_home_path_for_mcs(mcs_pair)
+        if selection.reasoning != "low":
+            _readback_error()
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            _initialize(exchange, experimental=True)
+            _require_visible_model(exchange, selection.model)
+            ticket = token_hex(16)
+            exchange.send(
+                {
+                    "id": ticket,
+                    "method": "thread/start",
+                    "params": {
+                        "cwd": workspace,
+                        "ephemeral": True,
+                        "model": selection.model,
+                        "modelProvider": "openai",
+                        "allowProviderModelFallback": False,
+                        "approvalPolicy": "never",
+                        "sandbox": "read-only",
+                        "config": {
+                            "features.apps": False,
+                            "features.hooks": False,
+                            "features.plugins": False,
+                            "features.shell_tool": False,
+                            "mcp_servers": {},
+                            "web_search": "disabled",
+                        },
+                    },
+                }
+            )
+            ready = exchange.response(ticket)
+            thread = ready.get("thread")
+            thread_id = thread.get("id") if type(thread) is dict else None
+            if (
+                type(thread_id) is not str
+                or not 1 <= len(thread_id) <= 128
+                or thread.get("ephemeral") is not True
+                or ready.get("model") != selection.model
+                or ready.get("modelProvider") != "openai"
+                or ready.get("reasoningEffort") != selection.reasoning
+            ):
+                _readback_error()
+            _run_fixed_canary_turn(exchange, thread_id, selection)
+            return NativeCodexCanaryProof(
+                selection.model, selection.reasoning, True, True
+            )
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError("native_codex_canary_turn_unconfirmed") from None
