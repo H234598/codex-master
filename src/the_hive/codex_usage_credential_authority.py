@@ -14,6 +14,7 @@ from typing import NoReturn
 
 from the_hive.fleet_home_broker_protocol import MAX_CHPB_GENERATION
 from the_hive.fleet_home_broker_runtime import CredentialProjection
+from the_hive.fleet_registry import MAX_ACCOUNTS, _ACCOUNT_ID_RE as _FLEET_ACCOUNT_ID_RE
 
 
 MAX_AUTH_BYTES = 1024 * 1024
@@ -50,6 +51,16 @@ class ProfileCredentialBinding:
 
     def __str__(self) -> str:
         return repr(self)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _OpenAIProfileQualificationInput:
+    """One immutable mapping confirmed by the operator's trusted owner."""
+
+    fleet_account_ref: str
+    profile_id: str
+    expected_backend_account_id: str
+    active_canary: bool
 
 
 def _fail(code: str) -> NoReturn:
@@ -236,6 +247,59 @@ def validate_openai_auth_json(
     return canonical
 
 
+def _validate_openai_profile_batch(
+    entries: tuple[_OpenAIProfileQualificationInput, ...],
+) -> None:
+    if type(entries) is not tuple or not 1 <= len(entries) <= MAX_ACCOUNTS:
+        _fail("invalid_credential_qualification")
+
+    fleet_refs: set[str] = set()
+    profile_ids: set[str] = set()
+    backend_ids: set[str] = set()
+    has_active_canary = False
+    for entry in entries:
+        if (
+            type(entry) is not _OpenAIProfileQualificationInput
+            or type(entry.fleet_account_ref) is not str
+            or _FLEET_ACCOUNT_ID_RE.fullmatch(entry.fleet_account_ref) is None
+            or type(entry.expected_backend_account_id) is not str
+            or _ACCOUNT_ID_RE.fullmatch(entry.expected_backend_account_id) is None
+            or type(entry.active_canary) is not bool
+        ):
+            _fail("invalid_credential_qualification")
+        profile_id = _profile_id(entry.profile_id)
+        if (
+            entry.fleet_account_ref in fleet_refs
+            or profile_id in profile_ids
+            or entry.expected_backend_account_id in backend_ids
+            or (has_active_canary and entry.active_canary)
+        ):
+            _fail("ambiguous_credential_qualification")
+        fleet_refs.add(entry.fleet_account_ref)
+        profile_ids.add(profile_id)
+        backend_ids.add(entry.expected_backend_account_id)
+        has_active_canary = has_active_canary or entry.active_canary
+
+
+def _qualify_openai_profile_auth(
+    auth_bytes: bytes, entry: _OpenAIProfileQualificationInput
+) -> None:
+    # Parse the canonical result only for the extra batch requirements. The
+    # binding itself is still computed from the untouched FD-pinned bytes.
+    document = json.loads(
+        validate_openai_auth_json(
+            auth_bytes, expected_account_id=entry.expected_backend_account_id
+        )
+    )
+    if document.get("OPENAI_API_KEY") is not None:
+        _fail("credential_api_key_not_qualified")
+    if entry.active_canary and (
+        document["auth_mode"] != "chatgpt"
+        or not document["tokens"].get("refresh_token", "").strip()
+    ):
+        _fail("credential_canary_not_refreshable")
+
+
 class CodexUsageCredentialAuthority:
     """Bind and project one canonical profile from already-open trusted FDs."""
 
@@ -353,7 +417,12 @@ class CodexUsageCredentialAuthority:
             _fail("credential_layout_drifted")
         return value
 
-    def _binding_and_fd(self, profile_id: str) -> tuple[str, int]:
+    def _binding_and_fd(
+        self,
+        profile_id: str,
+        *,
+        qualification: _OpenAIProfileQualificationInput | None = None,
+    ) -> tuple[str, int]:
         profile_fd = None
         home_fd = None
         auth_fd = None
@@ -376,6 +445,8 @@ class CodexUsageCredentialAuthority:
             auth_bytes = os.pread(auth_fd, MAX_AUTH_BYTES + 1, 0)
             if len(auth_bytes) != auth_metadata[6]:
                 _fail("credential_layout_drifted")
+            if qualification is not None:
+                _qualify_openai_profile_auth(auth_bytes, qualification)
             key_bytes = self._read_key()
             profile_bytes = profile_id.encode("ascii")
             digest = hmac.new(
@@ -447,6 +518,30 @@ class CodexUsageCredentialAuthority:
             _close(auth_fd)
             _close(home_fd)
             _close(profile_fd)
+
+    def _qualify_openai_profile_batch(
+        self, entries: tuple[_OpenAIProfileQualificationInput, ...]
+    ) -> tuple[tuple[str, ProfileCredentialBinding], ...]:
+        """Qualify the owner's fixed mapping and return ordinary bindings only."""
+
+        if type(self) is not CodexUsageCredentialAuthority:
+            _fail("invalid_credential_qualification")
+        _validate_openai_profile_batch(entries)
+        with self._lock:
+            self._require_open()
+            results = []
+            for entry in entries:
+                binding_id, auth_fd = self._binding_and_fd(
+                    entry.profile_id, qualification=entry
+                )
+                _close(auth_fd)
+                results.append(
+                    (
+                        entry.fleet_account_ref,
+                        ProfileCredentialBinding(entry.profile_id, binding_id),
+                    )
+                )
+            return tuple(results)
 
     def attest(self, profile_id: str) -> ProfileCredentialBinding:
         with self._lock:
