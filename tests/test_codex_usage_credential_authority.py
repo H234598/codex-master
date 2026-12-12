@@ -973,6 +973,107 @@ def test_read_only_operator_batch_may_omit_active_canary(tmp_path):
         authority.close()
 
 
+def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
+    tmp_path, monkeypatch
+):
+    profiles_root, key_path, _ = _authority_layout(tmp_path)
+    source_document = json.loads(_openai_fixture("fixture-backend-first"))
+    source_document["last_refresh"] = "2026-12-12T20:20:00Z"
+    source_document["tokens"]["id_token"] = "fixture-id-token"
+    raw = json.dumps(source_document).encode()
+    source = _add_batch_profile(profiles_root, "GPT1", raw)
+    authority = _open_authority(profiles_root, key_path)
+    stage = tmp_path / "stage"
+    _private_directory(stage)
+    stage_fd = os.open(stage, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    metadata = os.fstat(stage_fd)
+    identity = authority_module.DirectoryIdentity(
+        metadata.st_dev, metadata.st_ino, metadata.st_mode
+    )
+    backing_id = authority_module._STATE_DIRECTORY_BACKING_ID
+    directory_metadata = authority_module._directory_metadata
+    write_file_at = authority_module.LocalFleetHomeV2Filesystem.write_file_at
+
+    def directory_with_test_backing_ids(value, uid, gid):
+        if (value.st_dev, value.st_ino) == (identity.dev, identity.ino):
+            assert (uid, gid) == (backing_id, backing_id)
+            return directory_metadata(value, metadata.st_uid, metadata.st_gid)
+        return directory_metadata(value, uid, gid)
+
+    def write_with_test_backing_ids(filesystem, parent, name, data, mode, uid, gid):
+        assert (uid, gid) == (backing_id, backing_id)
+        return write_file_at(
+            filesystem, parent, name, data, mode, metadata.st_uid, metadata.st_gid
+        )
+
+    monkeypatch.setattr(
+        authority_module, "_directory_metadata", directory_with_test_backing_ids
+    )
+    monkeypatch.setattr(
+        authority_module.LocalFleetHomeV2Filesystem,
+        "write_file_at",
+        write_with_test_backing_ids,
+    )
+    monkeypatch.setattr(authority_module.os, "geteuid", lambda: 0)
+    entry = _batch_entry("fleet-first", "GPT1", "fixture-backend-first", True)
+    expected = authority.attest("GPT1")
+    projected = stage / "auth.json"
+    try:
+        with pytest.raises(
+            CredentialAuthorityError, match="invalid_credential_qualification"
+        ):
+            authority.materialize_v1_canary_auth(
+                _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True),
+                expected.binding_id,
+                stage_fd,
+                identity,
+            )
+        with pytest.raises(
+            CredentialAuthorityError, match="credential_stage_unverified"
+        ):
+            authority.materialize_v1_canary_auth(
+                entry,
+                expected.binding_id,
+                stage_fd,
+                authority_module.DirectoryIdentity(
+                    metadata.st_dev, metadata.st_ino + 1, metadata.st_mode
+                ),
+            )
+        with pytest.raises(
+            CredentialAuthorityError, match="credential_binding_mismatch"
+        ):
+            authority.materialize_v1_canary_auth(
+                entry, "hmac-sha256:" + "0" * 64, stage_fd, identity
+            )
+        assert not projected.exists()
+
+        assert (
+            authority.materialize_v1_canary_auth(
+                entry, expected.binding_id, stage_fd, identity
+            )
+            == expected
+        )
+        projected_metadata = projected.stat()
+        assert projected_metadata.st_mode & 0o777 == 0o600
+        assert (projected_metadata.st_uid, projected_metadata.st_gid) == (
+            metadata.st_uid,
+            metadata.st_gid,
+        )
+        assert source.read_bytes() == raw
+        source_document["tokens"]["refresh_token"] = ""
+        assert json.loads(projected.read_bytes()) == source_document
+        with pytest.raises(
+            CredentialAuthorityError, match="credential_stage_unverified"
+        ):
+            authority.materialize_v1_canary_auth(
+                entry, expected.binding_id, stage_fd, identity
+            )
+        assert projected.stat().st_ino == projected_metadata.st_ino
+    finally:
+        os.close(stage_fd)
+        authority.close()
+
+
 def test_operator_requires_exact_credential_authority():
     class Subclass(CodexUsageCredentialAuthority):
         pass
