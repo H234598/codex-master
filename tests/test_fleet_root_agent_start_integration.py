@@ -10,6 +10,8 @@ from pathlib import Path
 from queue import Empty, Queue
 import select
 import socket
+import subprocess
+import sys
 from threading import Event, Thread
 from time import monotonic_ns
 from types import SimpleNamespace
@@ -82,6 +84,29 @@ _GID = os.getgid()
 _START_TICKS = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
 _CLAIM = AgentStartClaim("CHPB/2", ChpbMessageKind.AGENT_START_CLAIM, "d" * 32)
 _EXECUTABLE = AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64)
+_FOREIGN_CLIENT = """
+from array import array
+import os
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+    peer.settimeout(3)
+    peer.connect(chr(0) + sys.argv[1])
+    peer.sendall(bytes.fromhex(sys.argv[2]))
+    try:
+        data, control, flags, _ = peer.recvmsg(4096, socket.CMSG_SPACE(16), socket.MSG_CMSG_CLOEXEC)
+    except ConnectionResetError:
+        data, control, flags = b"", [], 0
+    for level, kind, payload in control:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            rights = array("i")
+            rights.frombytes(payload)
+            for fd in rights:
+                os.close(fd)
+    assert not data and not control and not flags & socket.MSG_CTRUNC
+    print("no reply")
+"""
 
 
 def _pidfd_key(fd):
@@ -373,11 +398,20 @@ def _assert_no_agent_start_reply(client):
     [
         "early-claim",
         "close-fresh",
+        "blocking-listener",
+        "kernel-blocking-listener",
+        "not-listening",
         "registry-loss-subscribe",
         "registry-loss-peer",
         "registry-loss-after-send-commit",
         "cancel-before-start",
         "close-before-packet",
+        "cancel-while-polling",
+        "cancel-during-accept",
+        "accept-unavailable",
+        "foreign-peer",
+        "empty-claim",
+        "malformed-claim",
         "name-loss",
         "binding-drift",
         "failed-job",
@@ -399,7 +433,65 @@ def test_private_root_owner_runs_one_prepared_attempt(
     observer = system_bus._Pid1StartObserver(
         observer_connection, manager.owner, host, runner_units, process=observer_process
     )
-    agent_end, broker_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    address = f"\0hive-private-agent-start-{os.urandom(12).hex()}"
+    listener.bind(address)
+    invalid_listener = outcome in {
+        "blocking-listener",
+        "kernel-blocking-listener",
+        "not-listening",
+    }
+    if outcome != "not-listening":
+        listener.listen(4)
+    if outcome != "blocking-listener":
+        listener.setblocking(False)
+    if outcome == "kernel-blocking-listener":
+        os.set_blocking(listener.fileno(), True)
+        assert not listener.getblocking()
+    agent_end = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    accepted = []
+    accepted_connection = Event()
+    release_accept = Event()
+    accept_attempts = []
+    native_accept = socket.socket.accept
+
+    def audit_accept(sock):
+        if sock is not listener:
+            return native_accept(sock)
+        accept_attempts.append(sock.fileno())
+        assert manager.started_us is not None
+        if outcome == "accept-unavailable":
+            raise BlockingIOError("readiness vanished before accept")
+        connection, peer = native_accept(sock)
+        assert not os.get_inheritable(connection.fileno())
+        accepted.append(connection)
+        accepted_connection.set()
+        if outcome == "cancel-during-accept":
+            assert release_accept.wait(3)
+        return connection, peer
+
+    monkeypatch.setattr(socket.socket, "accept", audit_accept)
+
+    listener_polled = Event()
+    if outcome == "cancel-while-polling":
+        native_poll = select.poll
+
+        class AuditPoll:
+            def __init__(self):
+                self.poller = native_poll()
+                self.listener_registered = False
+
+            def register(self, fd, events):
+                self.listener_registered |= fd is listener
+                self.poller.register(fd, events)
+
+            def poll(self, timeout):
+                result = self.poller.poll(timeout)
+                if self.listener_registered:
+                    listener_polled.set()
+                return result
+
+        monkeypatch.setattr(select, "poll", AuditPoll)
     root = tmp_path / "authority"
     root.mkdir(mode=0o700)
     parent = tmp_path / "prepared"
@@ -469,6 +561,24 @@ def test_private_root_owner_runs_one_prepared_attempt(
         "peer_security_context",
         observe_peer_label,
     )
+    peer_credentials = []
+    foreign_observed = Event()
+    release_foreign = Event()
+    if outcome == "foreign-peer":
+        native_credentials = seqpacket._ConnectedSeqpacketSocketOptions.peer_credentials
+
+        def audit_credentials(options):
+            credentials = native_credentials(options)
+            peer_credentials.append(credentials)
+            foreign_observed.set()
+            assert release_foreign.wait(3)
+            return credentials
+
+        monkeypatch.setattr(
+            seqpacket._ConnectedSeqpacketSocketOptions,
+            "peer_credentials",
+            audit_credentials,
+        )
     entered_send = Event()
     release_send = Event()
     if outcome == "registry-loss-after-send-commit":
@@ -556,6 +666,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         expected = AgentStartExpectation(
             SPEC, UNIT, MCS, INVOCATION.hex(), *_CGROUP, _EXECUTABLE, home
         )
+        agent_end.connect(address)
         operations = SeqpacketAgentStartClientOperations(
             agent_end, deadline_ns=deadline_ns
         )
@@ -567,13 +678,30 @@ def test_private_root_owner_runs_one_prepared_attempt(
         with pytest.raises(OSError):
             native_fstat(copy_fd)
 
-    with agent_end, ThreadPoolExecutor(max_workers=3) as pool:
+    before_dispatch = {"cancel-before-start", "registry-loss-subscribe"}
+    before_accept = before_dispatch | {"cancel-while-polling"}
+    before_post = before_accept | {
+        "close-before-packet",
+        "cancel-during-accept",
+        "accept-unavailable",
+    }
+    denies_claim = before_post | {
+        "foreign-peer",
+        "empty-claim",
+        "malformed-claim",
+        "name-loss",
+        "binding-drift",
+        "registry-loss-peer",
+    }
+    unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+    with listener, agent_end, ThreadPoolExecutor(max_workers=3) as pool:
         root_fd = os.open(root, os.O_DIRECTORY | os.O_CLOEXEC)
         attempt = None
         root_result = None
+        foreign = None
         try:
             with system_bus._RootAgentStartResources(
-                observer, manager.client, broker_end
+                observer, manager.client
             ) as resources:
                 pin = pool.submit(
                     observer.qualify_unit_release_pin,
@@ -592,6 +720,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     socket_process,
                     pending_operations,
                     deadline_ns=deadline_ns,
+                    listener=listener,
                 )
                 if outcome == "close-fresh":
                     begin_worker = Event()
@@ -601,85 +730,108 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         return attempt.run()
 
                     worker = pool.submit(delayed_run)
-                    assert attempt.run()[1] == "unavailable"
+                    assert attempt.run() == unavailable
                     attempt.close()
                     begin_worker.set()
-                    assert worker.result(timeout=3)[1] == "unavailable"
+                    assert worker.result(timeout=3) == unavailable
                     assert manager.observer.get_is_connected()
                     assert manager.client.get_is_connected()
-                    assert broker_end.fileno() >= 0
                     assert observer_connection.closes == 0 and not job_closes
+                elif invalid_listener:
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
                 else:
                     root_result = pool.submit(attempt.run)
                     subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
                     assert manager.reference_held
 
-                    if outcome in {
-                        "cancel-before-start",
-                        "name-loss",
-                        "binding-drift",
-                        "close-before-packet",
-                        "registry-loss-subscribe",
-                        "registry-loss-peer",
-                    }:
-                        if outcome != "close-before-packet":
-                            packet = encode_chpb_message(_CLAIM)
-                            assert agent_end.send(packet) == len(packet)
+                    packet = encode_chpb_message(_CLAIM)
+                    if outcome in before_dispatch:
+                        # Deliberately queue a peer before any positive StartUnit handoff.
+                        agent_end.connect(address)
+                        assert agent_end.send(packet) == len(packet)
+                        readable = select.poll()
+                        readable.register(listener, select.POLLIN)
+                        assert readable.poll(3_000) == [
+                            (listener.fileno(), select.POLLIN)
+                        ]
+                        assert not job_handoffs and not accept_attempts
                         if outcome == "cancel-before-start":
                             attempt.close()
-                        if outcome == "registry-loss-subscribe":
+                        else:
                             lose_registry()
                         manager.reply(subscribe)
-                        if outcome not in {
-                            "cancel-before-start",
-                            "registry-loss-subscribe",
-                        }:
-                            request = manager.expect(
-                                MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
-                            )
-                            assert request.get_serial() > 0
-                        if outcome == "close-before-packet":
-                            attempt.close()
-                        if outcome == "name-loss":
-                            assert binding_read.wait(3)
-                            host.mark_participant_lost(
-                                RootHostParticipantBinding(
-                                    RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
-                                )
-                            )
-                            attempt.close()
-                            release_binding.set()
-                        if outcome == "registry-loss-peer":
-                            _assert_no_agent_start_reply(agent_end)
-                        assert root_result.result(timeout=3) == (
-                            2,
-                            "unavailable",
-                            "dynamic_teamlead_runtime_unavailable",
-                        )
-                        assert len(job_handoffs) == (
-                            0
-                            if outcome
-                            in {"cancel-before-start", "registry-loss-subscribe"}
-                            else 1
-                        )
-                        if outcome not in {"binding-drift", "registry-loss-peer"}:
-                            assert not socket_process.socket_pidfds
-                        with pytest.raises(Empty):
-                            manager.calls.get_nowait()
-                        if outcome != "registry-loss-peer":
-                            _assert_no_agent_start_reply(agent_end)
                     else:
-                        agent = pool.submit(agent_client)
-                        readable = select.poll()
-                        readable.register(broker_end, select.POLLIN)
-                        assert readable.poll(3_000) == [
-                            (broker_end.fileno(), select.POLLIN)
-                        ]
-                        assert not job_handoffs
                         manager.reply(subscribe)
                         request = manager.expect(
                             MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
                         )
+                        assert request.get_serial() > 0
+                        assert job_handoffs == [request.get_serial()]
+
+                        if outcome == "cancel-while-polling":
+                            assert listener_polled.wait(3)
+                            attempt.close()
+                        elif outcome == "foreign-peer":
+                            foreign = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    _FOREIGN_CLIENT,
+                                    address[1:],
+                                    packet.hex(),
+                                ],
+                                stdout=subprocess.PIPE,
+                                text=True,
+                                close_fds=True,
+                            )
+                            assert foreign.pid != _PID
+                            assert foreign_observed.wait(3)
+                            assert peer_credentials == [(foreign.pid, _UID, _GID)]
+                            # Queue a valid claimant before the foreign peer is rejected.
+                            agent_end.connect(address)
+                            assert agent_end.send(packet) == len(packet)
+                            release_foreign.set()
+                            assert (
+                                foreign.communicate(timeout=3)[0].strip() == "no reply"
+                            )
+                            assert foreign.returncode == 0
+                        elif outcome in denies_claim:
+                            agent_end.connect(address)
+                            if outcome in {
+                                "close-before-packet",
+                                "cancel-during-accept",
+                            }:
+                                assert accepted_connection.wait(3)
+                                attempt.close()
+                                release_accept.set()
+                            elif outcome == "empty-claim":
+                                agent_end.shutdown(socket.SHUT_WR)
+                            elif outcome == "malformed-claim":
+                                assert agent_end.send(b"invalid") == len(b"invalid")
+                            else:
+                                assert agent_end.send(packet) == len(packet)
+                            if outcome == "name-loss":
+                                assert binding_read.wait(3)
+                                host.mark_participant_lost(
+                                    RootHostParticipantBinding(
+                                        RootHostParticipant.SYSTEM_BUS_ADMISSION,
+                                        GENERATION,
+                                    )
+                                )
+                                attempt.close()
+                                release_binding.set()
+                            if outcome != "accept-unavailable":
+                                _assert_no_agent_start_reply(agent_end)
+
+                    if outcome in denies_claim:
+                        assert root_result.result(timeout=3) == unavailable
+                        assert len(job_handoffs) == (
+                            0 if outcome in before_dispatch else 1
+                        )
+                        if outcome in before_post | {"foreign-peer", "name-loss"}:
+                            assert not socket_process.socket_pidfds
+                    else:
+                        agent = pool.submit(agent_client)
                         committed_loss = outcome == "registry-loss-after-send-commit"
                         if committed_loss:
                             assert entered_send.wait(3)
@@ -687,13 +839,11 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             attempt.close()
                             release_send.set()
                         agent.result(timeout=3)
-                        assert job_handoffs == [request.get_serial()]
                         assert manager.observe_methods.count("GetUnitByPIDFD") == 2
                         assert len(socket_process.socket_pidfds) == 1
                         assert not any(
                             call[0] == "pidfd_open" for call in socket_process.calls
                         )
-                        assert broker_end.fileno() == -1
                         assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
                         if not committed_loss:
                             assert not root_result.done() and manager.reference_held
@@ -707,28 +857,32 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         expected = (
                             (2, "started", "none")
                             if outcome == "early-claim"
-                            else (
-                                2,
-                                "unavailable",
-                                "dynamic_teamlead_runtime_unavailable",
-                            )
+                            else unavailable
                         )
                         assert root_result.result(timeout=3) == expected
-                        with pytest.raises(Empty):
-                            manager.calls.get_nowait()
 
-                    assert pool.submit(attempt.run).result(timeout=3) == (
-                        2,
-                        "unavailable",
-                        "dynamic_teamlead_runtime_unavailable",
-                    )
-            if outcome == "close-fresh":
+                    with pytest.raises(Empty):
+                        manager.calls.get_nowait()
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+            assert listener.fileno() >= 0 and listener.getsockname() == os.fsencode(
+                address
+            )
+            assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == (
+                0 if outcome == "not-listening" else 1
+            )
+            if outcome in before_dispatch | {"foreign-peer", "accept-unavailable"}:
+                queued = select.poll()
+                queued.register(listener, select.POLLIN)
+                assert queued.poll(0) == [(listener.fileno(), select.POLLIN)]
+            if outcome == "close-fresh" or invalid_listener:
                 assert observer_connection.closes == 1
                 assert not manager.observer.get_is_connected()
                 assert job_closes == [manager.job_sender]
                 assert not manager.client.get_is_connected()
-                assert broker_end.fileno() == -1
                 assert not source.binding_reads and not opened_home and not job_handoffs
+                assert not accept_attempts and not manager.observe_methods
+                with pytest.raises(Empty):
+                    manager.calls.get_nowait()
                 return
         finally:
             try:
@@ -736,20 +890,27 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     attempt.close()
                 release_binding.set()
                 release_send.set()
+                release_accept.set()
+                release_foreign.set()
+                if foreign is not None and foreign.poll() is None:
+                    foreign.kill()
+                    foreign.communicate(timeout=3)
                 if root_result is not None:
                     root_result.result(timeout=8)
             finally:
                 os.close(root_fd)
                 host.end_principal_or_agent(activity)
 
+    expected_accepts = 0 if outcome in before_accept else 1
+    assert len(accept_attempts) == expected_accepts
+    assert len(accepted) == (0 if outcome == "accept-unavailable" else expected_accepts)
+    assert all(connection.fileno() == -1 for connection in accepted)
     assert len(source.parent_closes) == 1
     assert len(closed_home) == 1 and set(closed_home) == opened_home
-    early_cancel = outcome in {
-        "cancel-before-start",
-        "close-before-packet",
-        "registry-loss-subscribe",
-    }
-    assert source.binding_reads == (1 if early_cancel else 2)
+    assert source.binding_reads == (1 if outcome in before_post else 2)
+    assert manager.observe_methods.count("GetUnitByPIDFD") == (
+        0 if outcome in before_post else 2
+    )
     assert observer_process.open_fds == set()
     assert (
         manager.observe_methods.count("RefUnit")
