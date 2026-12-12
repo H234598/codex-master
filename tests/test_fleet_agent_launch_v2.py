@@ -208,11 +208,17 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
 
 
 @pytest.mark.parametrize(
-    "relay, scope_available, auth_matches",
-    [(False, True, True), (True, True, True), (True, False, True), (True, True, False)],
+    "relay, scope_available, auth_matches, auth_is_protected",
+    [
+        (False, True, True, True),
+        (True, True, True, True),
+        (True, False, True, True),
+        (True, True, False, True),
+        (True, True, True, False),
+    ],
 )
 def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
-    monkeypatch, tmp_path, relay, scope_available, auth_matches
+    monkeypatch, tmp_path, relay, scope_available, auth_matches, auth_is_protected
 ):
     owner_fds = []
     executable_fds = []
@@ -230,7 +236,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
     )
     credential = home / "auth.json"
     credential.write_bytes(b"bounded fixture access")
-    credential.chmod(0o600)
+    credential.chmod(0o400)
     pins = _AgentStartLocalPins(
         os.getuid(), os.getgid(), 0o755, sha256(credential.read_bytes()).hexdigest()
     )
@@ -293,7 +299,9 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         fd = os.open(home, os.O_DIRECTORY | os.O_CLOEXEC)
         try:
             if not auth_matches:
+                credential.chmod(0o600)
                 credential.write_bytes(b"changing the staged access denies exec")
+                credential.chmod(0o400)
             yield fd
         finally:
             os.close(fd)
@@ -314,6 +322,16 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
     monkeypatch.setattr(native, "receive_v1_proxy_permission", lambda *_: proxy)
     monkeypatch.setattr(native, "_restrict_tcp_connect_only", restrict_port)
     monkeypatch.setattr(native.os, "execve", execve)
+
+    def auth_context(fd, key):
+        assert key == "security.selinux"
+        assert os.path.samestat(os.fstat(fd), credential.stat())
+        kind = (
+            "the_hive_v1_gpt1_auth_t" if auth_is_protected else "the_hive_agent_home_t"
+        )
+        return f"system_u:object_r:{kind}:s0:c1,c9\0".encode()
+
+    monkeypatch.setattr(native.os, "getxattr", auth_context)
     with pytest.raises(
         LauncherError, match="^agent start native exec failed$"
     ) as caught:
@@ -328,7 +346,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
         )
     assert caught.value.__suppress_context__
     assert scoped_ports == ([39777] if relay else [])
-    reaches_exec = scope_available and auth_matches
+    reaches_exec = scope_available and auth_matches and auth_is_protected
     assert len(owner_fds) == int(reaches_exec)
     if reaches_exec:
         with pytest.raises(OSError):

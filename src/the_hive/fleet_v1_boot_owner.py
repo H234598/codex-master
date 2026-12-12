@@ -79,6 +79,7 @@ def prepare_installed_v1_boot(
     if (
         type(staged_auth) is not _StagedV1CanaryAuth
         or staged_auth.home != pending.home
+        or staged_auth.mcs_pair != pending.identity.mcs_pair
         or staged_auth.profile.profile_id != profile.profile_id
         or staged_auth.profile.binding_id != profile.credential_binding_id
         or not root._valid_v1_auth_digests(

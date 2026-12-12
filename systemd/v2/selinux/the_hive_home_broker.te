@@ -85,6 +85,8 @@ typeattribute the_hive_v1_codex_exec_t file_type;
 typeattribute the_hive_v1_codex_exec_t exec_type;
 type the_hive_agent_home_t;
 typeattribute the_hive_agent_home_t file_type;
+type the_hive_v1_gpt1_auth_t;
+typeattribute the_hive_v1_gpt1_auth_t file_type;
 type the_hive_v1_agent_binding_source_t;
 typeattribute the_hive_v1_agent_binding_source_t file_type;
 type the_hive_v1_agent_binding_t;
@@ -173,6 +175,10 @@ allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create g
 # The prepare owner adds the exact MCS categories after attesting the Home.
 allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };
 allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr lock map open read rename setattr unlink write };
+# The credential owner labels only the access-only GPT1 file with the exact
+# agent MCS pair. Codex reopens its name after exec, so this domain must not
+# modify, relabel, unlink or replace the file.
+allow the_hive_agent_t the_hive_v1_gpt1_auth_t:file { getattr open read };
 # Codex creates temporary links to its argv[0] helper entry points in HOME.
 allow the_hive_agent_t the_hive_agent_home_t:lnk_file { create getattr read unlink };
 allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };

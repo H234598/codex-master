@@ -214,7 +214,7 @@ def exec_attested_agent_start(
                     program=False,
                 ) as home:
                     _check_v2_home(home, home, expected.home_directory, pins)
-                    _check_v2_staged_auth(home, pins)
+                    _check_v2_staged_auth(home, pins, expected.mcs_pair)
             with _replace_stdio(channel):
                 finish_verification()
                 os.execve(executable, argv, environment)

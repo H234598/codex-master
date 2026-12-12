@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import NoReturn
 
-from the_hive.fleet_home_broker_protocol import DirectoryIdentity, MAX_CHPB_GENERATION
+from the_hive.fleet_home_broker_protocol import (
+    DirectoryIdentity,
+    MAX_CHPB_GENERATION,
+    agent_unit_name_for_mcs,
+)
 from the_hive.fleet_home_broker_runtime import CredentialProjection
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2CutoverError,
@@ -64,6 +68,7 @@ class _StagedV1CanaryAuth:
 
     profile: ProfileCredentialBinding
     home: DirectoryIdentity
+    mcs_pair: str
     auth_sha256: str
     account_sha256: str
 
@@ -80,6 +85,17 @@ class _OpenAIProfileQualificationInput:
 
 def _fail(code: str) -> NoReturn:
     raise CredentialAuthorityError(code) from None
+
+
+def _v1_gpt1_auth_context(mcs_pair: str) -> bytes:
+    agent_unit_name_for_mcs(mcs_pair)
+    return f"system_u:object_r:the_hive_v1_gpt1_auth_t:s0:{mcs_pair}".encode("ascii")
+
+
+def _has_v1_gpt1_auth_context(descriptor: int, mcs_pair: str) -> bool:
+    return os.getxattr(descriptor, "security.selinux").rstrip(
+        b"\0"
+    ) == _v1_gpt1_auth_context(mcs_pair)
 
 
 def _fd(value: object) -> int:
@@ -603,6 +619,8 @@ class CodexUsageCredentialAuthority:
         expected_binding: str,
         home_fd: int,
         home_identity: DirectoryIdentity,
+        *,
+        mcs_pair: str,
     ) -> _StagedV1CanaryAuth:
         """Stage GPT1 access without refresh authority in the caller's exclusive Home stage."""
         _validate_openai_profile_batch((qualification,))
@@ -614,6 +632,10 @@ class CodexUsageCredentialAuthority:
             or qualification.active_canary is not True
             or type(home_identity) is not DirectoryIdentity
         ):
+            _fail("invalid_credential_qualification")
+        try:
+            auth_context = _v1_gpt1_auth_context(mcs_pair)
+        except ValueError:
             _fail("invalid_credential_qualification")
         home_fd = _fd(home_fd)
         with self._lock:
@@ -682,8 +704,10 @@ class CodexUsageCredentialAuthority:
                 ).encode("ascii")
                 filesystem = LocalFleetHomeV2Filesystem()
                 with filesystem.lease_written_file_at(
-                    stage_fd, "auth.json", projected, 0o600, backing_id, backing_id
+                    stage_fd, "auth.json", projected, 0o400, backing_id, backing_id
                 ) as written:
+                    os.setxattr(written, "security.selinux", auth_context + b"\0")
+                    os.fsync(written)
                     expected_file = filesystem.identity_from_stat(os.fstat(written))
                     filesystem.fsync_directory(stage_fd)
                     readback = os.open(
@@ -696,6 +720,7 @@ class CodexUsageCredentialAuthority:
                             filesystem.identity_from_stat(os.fstat(readback))
                             != expected_file
                             or os.pread(readback, len(projected) + 1, 0) != projected
+                            or not _has_v1_gpt1_auth_context(readback, mcs_pair)
                             or filesystem.identity_at(stage_fd, "auth.json")
                             != expected_file
                         ):
@@ -705,6 +730,7 @@ class CodexUsageCredentialAuthority:
                 return _StagedV1CanaryAuth(
                     ProfileCredentialBinding(qualification.profile_id, binding),
                     home_identity,
+                    mcs_pair,
                     hashlib.sha256(projected).hexdigest(),
                     hashlib.sha256(
                         qualification.expected_backend_account_id.encode("ascii")

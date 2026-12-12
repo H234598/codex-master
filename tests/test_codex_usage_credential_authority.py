@@ -1018,6 +1018,21 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     entry = _batch_entry("fleet-first", "GPT1", "fixture-backend-first", True)
     expected = authority.attest("GPT1")
     projected = stage / "auth.json"
+    mcs_pair = "c17,c83"
+    labels = {}
+
+    def test_auth_getxattr(fd, key):
+        assert key == "security.selinux"
+        status = os.fstat(fd)
+        return labels[(status.st_dev, status.st_ino)]
+
+    def test_auth_setxattr(fd, key, value):
+        assert key == "security.selinux"
+        status = os.fstat(fd)
+        labels[status.st_dev, status.st_ino] = value
+
+    monkeypatch.setattr(authority_module.os, "getxattr", test_auth_getxattr)
+    monkeypatch.setattr(authority_module.os, "setxattr", test_auth_setxattr)
     try:
         with pytest.raises(
             CredentialAuthorityError, match="invalid_credential_qualification"
@@ -1027,6 +1042,13 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                 expected.binding_id,
                 stage_fd,
                 identity,
+                mcs_pair=mcs_pair,
+            )
+        with pytest.raises(
+            CredentialAuthorityError, match="invalid_credential_qualification"
+        ):
+            authority.materialize_v1_canary_auth(
+                entry, expected.binding_id, stage_fd, identity, mcs_pair="s0"
             )
         with pytest.raises(
             CredentialAuthorityError, match="credential_stage_unverified"
@@ -1038,12 +1060,13 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                 authority_module.DirectoryIdentity(
                     metadata.st_dev, metadata.st_ino + 1, metadata.st_mode
                 ),
+                mcs_pair=mcs_pair,
             )
         with pytest.raises(
             CredentialAuthorityError, match="credential_binding_mismatch"
         ):
             authority.materialize_v1_canary_auth(
-                entry, "hmac-sha256:" + "0" * 64, stage_fd, identity
+                entry, "hmac-sha256:" + "0" * 64, stage_fd, identity, mcs_pair=mcs_pair
             )
         aliased = json.loads(raw)
         aliased["tokens"]["id_token"] = aliased["tokens"]["refresh_token"]
@@ -1052,7 +1075,11 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
             CredentialAuthorityError, match="credential_canary_refresh_token_aliased"
         ):
             authority.materialize_v1_canary_auth(
-                entry, authority.attest("GPT1").binding_id, stage_fd, identity
+                entry,
+                authority.attest("GPT1").binding_id,
+                stage_fd,
+                identity,
+                mcs_pair=mcs_pair,
             )
         source.write_bytes(raw)
         assert not projected.exists()
@@ -1076,10 +1103,11 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                     reassign_borrowed_descriptor,
                 )
                 staged = authority.materialize_v1_canary_auth(
-                    entry, expected.binding_id, stage_fd, identity
+                    entry, expected.binding_id, stage_fd, identity, mcs_pair=mcs_pair
                 )
                 assert staged.profile == expected
                 assert staged.home == identity
+                assert staged.mcs_pair == mcs_pair
                 assert (
                     staged.auth_sha256
                     == hashlib.sha256(projected.read_bytes()).hexdigest()
@@ -1094,7 +1122,10 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
             os.close(foreign_fd)
         assert not (foreign / "auth.json").exists()
         projected_metadata = projected.stat()
-        assert projected_metadata.st_mode & 0o777 == 0o600
+        assert projected_metadata.st_mode & 0o777 == 0o400
+        assert labels[projected_metadata.st_dev, projected_metadata.st_ino] == (
+            b"system_u:object_r:the_hive_v1_gpt1_auth_t:s0:c17,c83\0"
+        )
         assert (projected_metadata.st_uid, projected_metadata.st_gid) == (
             metadata.st_uid,
             metadata.st_gid,
@@ -1106,7 +1137,7 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
             CredentialAuthorityError, match="credential_stage_unverified"
         ):
             authority.materialize_v1_canary_auth(
-                entry, expected.binding_id, stage_fd, identity
+                entry, expected.binding_id, stage_fd, identity, mcs_pair=mcs_pair
             )
         assert projected.stat().st_ino == projected_metadata.st_ino
 
@@ -1129,7 +1160,7 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                 CredentialAuthorityError, match="credential_stage_unverified"
             ):
                 authority.materialize_v1_canary_auth(
-                    entry, expected.binding_id, stage_fd, identity
+                    entry, expected.binding_id, stage_fd, identity, mcs_pair=mcs_pair
                 )
         assert projected.read_bytes() == b"foreign fixture"
         assert json.loads(displaced.read_bytes()) == source_document

@@ -746,6 +746,8 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
             'model="gpt-6-sol"',
             "-c",
             f'model_reasoning_effort="{reasoning}"',
+            "-c",
+            'cli_auth_credentials_store="file"',
             "app-server",
             "--listen",
             "stdio://",
