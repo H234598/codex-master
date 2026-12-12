@@ -22045,28 +22045,39 @@ def ensure_assignment_session_model(
             agent_class=agent_class,
         )
     meta = read_meta(agent)
-    current_model = meta.get("model") or (
-        ollama_descriptor.model
-        if ollama_descriptor is not None
-        else DEFAULT_AGENT_MODEL
-    )
-    current_reasoning_effort = meta.get("model_reasoning_effort") or (
-        None
-        if ollama_descriptor is not None
-        else WRITE_AGENT_MODEL_EFFORT
-        if current_model == WRITE_AGENT_MODEL
-        else DEFAULT_AGENT_MODEL_EFFORT
-    )
     current_agent_class = meta.get("agent_class")
+    current_model = meta.get("model")
+    current_reasoning_effort = meta.get("model_reasoning_effort")
     if agent_class == "teamleiterin" or current_agent_class == "teamleiterin":
-        # A legacy teamlead assignment can only use its matching live session.
+        # A legacy teamlead assignment needs the exact stored live tuple.
         # Apply the start denial before acquiring capacity or stopping it.
         if (
             agent_class != current_agent_class
             or current_model != model
             or current_reasoning_effort != reasoning_effort
+            or any(
+                type(value) is not str
+                for value in (
+                    current_agent_class,
+                    current_model,
+                    current_reasoning_effort,
+                )
+            )
         ):
             _reject_legacy_teamlead_start_target("teamleiterin")
+    else:
+        current_model = current_model or (
+            ollama_descriptor.model
+            if ollama_descriptor is not None
+            else DEFAULT_AGENT_MODEL
+        )
+        current_reasoning_effort = current_reasoning_effort or (
+            None
+            if ollama_descriptor is not None
+            else WRITE_AGENT_MODEL_EFFORT
+            if current_model == WRITE_AGENT_MODEL
+            else DEFAULT_AGENT_MODEL_EFFORT
+        )
     if (
         current_model == model
         and current_reasoning_effort == reasoning_effort
@@ -22293,6 +22304,7 @@ def _assign_agent_unlocked(
     ollama_descriptor = _ollama_descriptor(agent)
     admission: dict[str, Any] | None = None
     if ollama_descriptor is not None:
+        _reject_legacy_teamlead_start_target(agent_class)
         auth_gate = {
             "authenticated": True,
             "provider": Provider.OLLAMA_LOCAL.value,
@@ -22421,11 +22433,17 @@ def _assign_agent_unlocked(
             requested_reasoning=requested_reasoning,
             authority_class=resolver_authority,
         )
+        if (
+            requested_target_class == "teamleiterin"
+            and selection.class_id != requested_target_class
+        ):
+            _reject_legacy_teamlead_start_target(requested_target_class)
         if selection.class_id == "teamleiterin":
             if auth_gate.get("authenticated") is not True:
                 _reject_legacy_teamlead_start_target(selection.class_id)
             if agent_class is None:
                 selection = dataclass_replace(selection, requested_class=None)
+            assignment_class = selection.class_id
         elif requested_reasoning is None:
             if active_meta is None:
                 active_meta = read_meta(agent)
@@ -22435,8 +22453,6 @@ def _assign_agent_unlocked(
                 active_meta.get("agent_class"),
                 active_meta.get("model_reasoning_effort"),
             )
-        if agent_class == "teamleiterin" or selection.class_id == "teamleiterin":
-            assignment_class = selection.class_id
         model = selection.model
         reasoning_effort = selection.reasoning
     subagent_admission = (

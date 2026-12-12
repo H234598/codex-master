@@ -23260,6 +23260,16 @@ google_accounts:
             ),
         ):
             with self.subTest(agent=descriptor.agent_id):
+                if requested_class == "teamleiterin":
+                    with self.assertRaisesRegex(
+                        AgentError, "^dynamic_teamlead_legacy_target_forbidden$"
+                    ):
+                        assign_with(
+                            descriptor,
+                            authority_class="arbeitsbiene",
+                            agent_class=requested_class,
+                        )
+                    continue
                 result = assign_with(
                     descriptor,
                     authority_class="arbeitsbiene",
@@ -39966,15 +39976,42 @@ google_accounts:
             (tl, "xhigh", queen, tl, "complex", "low", tl, "low", True),
             (tl, "high", queen, None, "complex", None, tl, "high", False),
             (tl, "medium", queen, None, "medium", None, tl, "medium", False),
+            (tl, None, queen, None, "medium", None, tl, "medium", True),
+            (tl, "", queen, None, "medium", None, tl, "medium", True),
+            (tl, " medium", queen, None, "medium", None, tl, "medium", True),
+            (tl, "missing-model", queen, None, "medium", None, tl, "medium", True),
             (tl, "low", queen, tl, "simple", "low", tl, "low", False),
             (tl, "xhigh", queen, None, "complex", "xhigh", tl, "xhigh", False),
             (tl, "xhigh", worker, None, "simple", None, worker, "low", True),
             (tl, "xhigh", tl, None, "simple", None, worker, "low", True),
             (tl, "high", worker, tl, "complex", "high", worker, "high", True),
+            (worker, "high", worker, tl, "complex", "high", worker, "high", True),
             (worker, "low", queen, tl, "simple", "low", tl, "low", True),
             (worker, "xhigh", worker, None, "simple", None, worker, "xhigh", False),
+            (worker, None, worker, None, "medium", None, worker, "medium", False),
+            (
+                worker,
+                "missing-model",
+                worker,
+                None,
+                "medium",
+                None,
+                worker,
+                "medium",
+                False,
+            ),
         ):
-            active_model = "gpt-6-sol" if active_class == tl else "gpt-6-luna"
+            forbidden_target = requested_class == tl and selected_class != tl
+            active_model = (
+                "gpt-6-sol" if active_class == tl or forbidden_target else "gpt-6-luna"
+            )
+            active_meta = {"agent_class": active_class}
+            if active_effort != "missing-model":
+                active_meta["model"] = active_model
+            if active_effort is not None:
+                active_meta["model_reasoning_effort"] = (
+                    "medium" if active_effort == "missing-model" else active_effort
+                )
             descriptor = SimpleNamespace(
                 agent_id="q1",
                 series_prefix="q",
@@ -40008,16 +40045,18 @@ google_accounts:
                         "label": "Q1",
                     },
                     "tmux_alive": True,
-                    "read_meta": {
-                        "agent_class": active_class,
-                        "model": active_model,
-                        "model_reasoning_effort": active_effort,
-                    },
+                    "read_meta": active_meta,
                     "_restart_assignment_session_after_capacity_probe": {
                         "status": "restarted"
                     },
                     "send_agent": {"status": "sent"},
                 }
+                if active_effort == "missing-model":
+                    # The compatibility fallback must not establish the model
+                    # even when its value matches the selected Teamlead model.
+                    stack.enter_context(
+                        patch.object(server_module, "DEFAULT_AGENT_MODEL", active_model)
+                    )
                 fakes = {
                     name: stack.enter_context(
                         patch.object(server_module, name, return_value=value)
@@ -40029,6 +40068,7 @@ google_accounts:
                     "_require_model_runner_admission",
                     "require_managed_tmux_session",
                     "run_tmux",
+                    "reserve_managed_replacement",
                     "start_agent",
                     "record_assignment",
                 ):
@@ -40086,30 +40126,35 @@ google_accounts:
                         result["selection"],
                     )
                     fakes["send_agent"].assert_called_once()
-                self.assertEqual(
-                    fakes["ensure_assignment_session_model"].call_args.kwargs[
-                        "reasoning_effort"
-                    ],
-                    selected_effort,
-                )
-                if tl in {selected_class, requested_class}:
+                if forbidden_target:
+                    fakes["ensure_assignment_session_model"].assert_not_called()
+                    fakes["require_managed_tmux_session"].assert_not_called()
+                else:
                     self.assertEqual(
                         fakes["ensure_assignment_session_model"].call_args.kwargs[
-                            "agent_class"
+                            "reasoning_effort"
                         ],
-                        selected_class,
+                        selected_effort,
                     )
-                else:
-                    self.assertIsNone(
-                        fakes["resolve_runtime_agent_selection"].call_args.kwargs[
-                            "requested_class"
-                        ]
-                    )
-                fakes["require_managed_tmux_session"].assert_called_once_with("q1")
+                    if selected_class == tl:
+                        self.assertEqual(
+                            fakes["ensure_assignment_session_model"].call_args.kwargs[
+                                "agent_class"
+                            ],
+                            selected_class,
+                        )
+                    else:
+                        self.assertIsNone(
+                            fakes["resolve_runtime_agent_selection"].call_args.kwargs[
+                                "requested_class"
+                            ]
+                        )
+                    fakes["require_managed_tmux_session"].assert_called_once_with("q1")
                 fakes[
                     "_restart_assignment_session_after_capacity_probe"
                 ].assert_not_called()
                 fakes["run_tmux"].assert_not_called()
+                fakes["reserve_managed_replacement"].assert_not_called()
                 fakes["start_agent"].assert_not_called()
 
     def test_agent_assign_keeps_fresh_lease_when_send_fails_after_model_switch(
