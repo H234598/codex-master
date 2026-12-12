@@ -214,6 +214,47 @@ class _V2InstallActivationJournal:
             _JOURNAL, max_bytes=_MAX_JOURNAL_BYTES
         )
 
+    def read_approved_binding(
+        self,
+        release: ControlReleaseSpecV2,
+        *,
+        boot_id: str,
+        expected_approved_sha256: str,
+    ) -> _V1ActivationBinding:
+        """Recover the approved selection for Boot without consuming it."""
+        try:
+            if (
+                type(boot_id) is not str
+                or _BOOT_ID.fullmatch(boot_id) is None
+                or type(expected_approved_sha256) is not str
+                or _SHA256.fullmatch(expected_approved_sha256) is None
+            ):
+                raise ValueError
+            with self._state.existing_pinned_locked(self._owner.lock_identity):
+                raw = self._read_bytes()
+                if sha256(raw).hexdigest() != expected_approved_sha256:
+                    raise ValueError
+                activation = json.loads(raw)["activation"]
+                binding = _V1ActivationBinding(
+                    activation["activation_id"],
+                    boot_id,
+                    release,
+                    activation["host_generation"],
+                    activation["registry_generation"],
+                    activation["registry_sha256"],
+                    activation["principal_id"],
+                )
+                if (
+                    _activation_journal_bytes(self._owner, binding, consumed=False)
+                    != raw
+                ):
+                    raise ValueError
+                return binding
+        except (OSError, KeyError, TypeError, ValueError, RecursionError):
+            raise _InstallActivationError(
+                "install_activation_approval_mismatch"
+            ) from None
+
     def consume(
         self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
     ) -> _V1ActivationConsumption:

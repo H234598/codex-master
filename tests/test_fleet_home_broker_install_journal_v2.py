@@ -162,6 +162,31 @@ def test_two_processes_contending_for_same_owner_pin_see_only_one_receipt(
                 worker.close()
 
 
+def test_boot_rereads_only_the_current_exact_approval_without_consuming(
+    prepared_install,
+):
+    root, owner, path, approved = prepared_install
+    store = journal._V2InstallActivationJournal(root, owner=owner)
+    pin = sha256(approved).hexdigest()
+    before = path.stat()
+    read = store.read_approved_binding
+    selection = read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=pin)
+    assert selection == BINDING and selection.release is SPEC
+    assert path.read_bytes() == approved and path.stat().st_ino == before.st_ino
+    for release, boot_id, digest in (
+        (replace(SPEC, payload_version="0.99"), BINDING.boot_id, pin),
+        (SPEC, "22345678-4321-1234-4321-123456789abc", pin),
+        (SPEC, BINDING.boot_id, "c" * 64),
+    ):
+        with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+            read(release, boot_id=boot_id, expected_approved_sha256=digest)
+
+    receipt = store.consume(selection, expected_approved_sha256=pin)
+    for digest in (pin, receipt.consumed_sha256):
+        with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+            read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=digest)
+
+
 @pytest.mark.parametrize(
     "change",
     [
