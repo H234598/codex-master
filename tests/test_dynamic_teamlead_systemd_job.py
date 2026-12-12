@@ -26,7 +26,6 @@ class Connection:
     def __init__(self):
         self.calls = []
         self.receiving = False
-        self.subscribe_behavior = lambda reply, failure: reply(None)
         self.start_behavior = self._start
         self.active_behavior = lambda reply, failure: reply("active")
         self.cleanup_error = None
@@ -45,12 +44,6 @@ class Connection:
             self.calls.append(("remove",))
             if self.cleanup_error:
                 raise self.cleanup_error
-
-    def subscribe(self, owner, deadline, reply, failure):
-        assert deadline == self.deadline
-        assert self.receiving
-        self.calls.append(("subscribe", owner))
-        self.subscribe_behavior(reply, failure)
 
     def start_unit(self, owner, unit, mode, deadline, reply, failure):
         assert deadline == self.deadline
@@ -98,7 +91,6 @@ def test_waits_for_matching_job_then_reads_exact_active_state(signal_first):
     assert adapter.unit_is_active(UNIT) is True
     assert bus.calls == [
         ("receiver", OWNER),
-        ("subscribe", OWNER),
         ("start", OWNER, UNIT, "fail"),
         ("remove",),
         ("active", OWNER, UNIT),
@@ -107,13 +99,8 @@ def test_waits_for_matching_job_then_reads_exact_active_state(signal_first):
 
 def test_replies_and_signals_can_be_delivered_from_an_independent_thread():
     bus = Connection()
-    subscribed = Event()
     started = Event()
     active_requested = Event()
-
-    def subscribe(reply, failure):
-        bus.confirm_subscription = reply
-        subscribed.set()
 
     def start(reply, failure):
         bus.confirm_start = reply
@@ -123,15 +110,11 @@ def test_replies_and_signals_can_be_delivered_from_an_independent_thread():
         bus.confirm_active = reply
         active_requested.set()
 
-    bus.subscribe_behavior = subscribe
     bus.start_behavior = start
     bus.active_behavior = active
     adapter = operations(bus)
     with ThreadPoolExecutor(max_workers=1) as executor:
         start_result = executor.submit(adapter.start_unit, UNIT, "fail")
-        assert subscribed.wait(1)
-        assert not started.is_set()
-        bus.confirm_subscription(None)
         assert started.wait(1)
         bus.confirm_start(JOB_PATH)
         assert not start_result.done()
@@ -256,21 +239,12 @@ def test_fails_closed_when_relevant_early_observations_exceed_buffer():
     assert bus.calls[-1] == ("remove",)
 
 
-@pytest.mark.parametrize("phase", ["subscribe", "start"])
-def test_missing_reply_times_out_and_removes_receiver(phase):
+def test_missing_reply_times_out_and_removes_receiver():
     bus = Connection()
-    setattr(bus, f"{phase}_behavior", lambda reply, failure: None)
+    bus.start_behavior = lambda reply, failure: None
     adapter = operations(bus, timeout=0.03)
     assert_rejected(lambda: adapter.start_unit(UNIT, "fail"))
-    assert (("start", OWNER, UNIT, "fail") in bus.calls) == (phase == "start")
-    assert bus.calls[-1] == ("remove",)
-
-
-def test_malformed_subscription_ack_never_issues_start():
-    bus = Connection()
-    bus.subscribe_behavior = lambda reply, failure: reply(False)
-    assert_rejected(lambda: operations(bus).start_unit(UNIT, "fail"))
-    assert bus.calls == [("receiver", OWNER), ("subscribe", OWNER), ("remove",)]
+    assert bus.calls[-2:] == [("start", OWNER, UNIT, "fail"), ("remove",)]
 
 
 @pytest.mark.parametrize(
@@ -300,11 +274,15 @@ def test_transport_failure_is_terminal_and_redacted(kind):
 def test_signal_before_start_dispatch_does_not_supply_job_evidence():
     bus = Connection()
 
-    def subscribe(reply, failure):
-        bus.on_job(JOB)
-        reply(None)
+    receiver = bus.job_receiver
 
-    bus.subscribe_behavior = subscribe
+    @contextmanager
+    def receiving(*args):
+        with receiver(*args):
+            bus.on_job(JOB)
+            yield
+
+    bus.job_receiver = receiving
     bus.start_behavior = lambda reply, failure: reply(JOB_PATH)
     assert_rejected(lambda: operations(bus, timeout=0.03).start_unit(UNIT, "fail"))
     assert bus.calls[-1] == ("remove",)

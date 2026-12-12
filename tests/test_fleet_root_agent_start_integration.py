@@ -1977,7 +1977,7 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
         "blocking-listener",
         "kernel-blocking-listener",
         "not-listening",
-        "registry-loss-subscribe",
+        "registry-loss-job-watch",
         "registry-loss-peer",
         "registry-loss-after-send-commit",
         "cancel-before-start",
@@ -2497,9 +2497,32 @@ def test_private_root_owner_runs_one_prepared_attempt(
     fresh_control2 = {"pool-control2-expire-fresh", "pool-control2-close-fresh"}
     before_dispatch = name_losses | {
         "cancel-before-start",
-        "registry-loss-subscribe",
+        "registry-loss-job-watch",
         "pool-control2-pidfd-before-start",
     }
+    job_watch_ready = Queue()
+    daemon_call = system_bus._DBusSystemdJobConnection._daemon_call
+
+    def hold_job_watch(connection, member, arg, reply_signature, reply):
+        if member == "AddMatch" and "member='JobRemoved'" in arg:
+            assert arg.endswith(f",arg2='{UNIT}'")
+
+            def installed(message):
+                def release():
+                    def finish_setup():
+                        if connection._usable("setup"):
+                            reply(message)
+
+                    connection._enqueue(finish_setup)
+
+                job_watch_ready.put(release)
+
+            return daemon_call(connection, member, arg, reply_signature, installed)
+        return daemon_call(connection, member, arg, reply_signature, reply)
+
+    monkeypatch.setattr(
+        system_bus._DBusSystemdJobConnection, "_daemon_call", hold_job_watch
+    )
     before_accept = before_dispatch | {"cancel-while-polling"} | revoked_before_gate
     before_post = before_accept | {
         "close-before-packet",
@@ -2869,7 +2892,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             )
                     else:
                         root_result = pool.submit(attempt.run)
-                    subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+                    release_job_watch = job_watch_ready.get(timeout=3)
                     assert manager.reference_held
                     if outcome == "pool-control2":
                         assert (
@@ -2918,9 +2941,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             gateway_exited.set()
                         else:
                             lose_registry()
-                        manager.reply(subscribe)
+                        release_job_watch()
                     else:
-                        manager.reply(subscribe)
+                        release_job_watch()
                         request = manager.expect(
                             MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
                         )

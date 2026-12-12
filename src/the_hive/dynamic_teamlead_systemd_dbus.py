@@ -81,7 +81,7 @@ class _DBusSystemdJobConnection:
         self._owner = owner
         self._job_match = (
             f"type='signal',sender='{owner}',path='{_MANAGER_PATH}',"
-            f"interface='{_MANAGER_INTERFACE}',member='JobRemoved'"
+            f"interface='{_MANAGER_INTERFACE}',member='JobRemoved',arg2='{self._unit}'"
         )
         self._bus = bus
         self._bus.set_exit_on_disconnect(False)
@@ -154,21 +154,6 @@ class _DBusSystemdJobConnection:
                 else:
                     self.close()
 
-    def subscribe(
-        self, owner: str, deadline: float, on_reply: _Reply, on_failure: _Failure
-    ) -> None:
-        def subscribed(_reply: Message) -> None:
-            self._phase = "subscribed"
-            on_reply(None)
-
-        self._submit(
-            owner,
-            deadline,
-            "receiver",
-            on_failure,
-            lambda: self._manager_call("Subscribe", "", (), "", subscribed),
-        )
-
     def start_unit(
         self,
         owner: str,
@@ -192,7 +177,9 @@ class _DBusSystemdJobConnection:
             self._phase = "started"
             self._manager_call("StartUnit", "ss", (self._unit, "fail"), "o", started)
 
-        self._submit(owner, deadline, "subscribed", on_failure, start)
+        # systemd tracks the StartUnit sender on its job and emits JobRemoved
+        # for that job on the bus without a manager-wide subscription.
+        self._submit(owner, deadline, "receiver", on_failure, start)
 
     def read_active_state(
         self,

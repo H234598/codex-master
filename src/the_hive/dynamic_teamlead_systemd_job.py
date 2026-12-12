@@ -52,8 +52,8 @@ class _SystemdJobConnection(Protocol):
     with wire signature uoss reaches on_job. Its sender, interface and path
     come from the bus envelope. The transport validates wire types before
     normalizing wrappers to exact Python builtins. Reply handlers receive
-    None for Subscribe, an object-path string for StartUnit, and the
-    org.freedesktop.systemd1.Unit ActiveState string for the exact fixed unit.
+    an object-path string for StartUnit and the org.freedesktop.systemd1.Unit
+    ActiveState string for the exact fixed unit.
     The transport rejects malformed wire signatures and foreign replies and
     reports failure without forwarding exceptions or error bodies. A start
     callback can report a rejected start once existing JobRemoved evidence
@@ -64,8 +64,7 @@ class _SystemdJobConnection(Protocol):
     work. Receiver setup is deadline-bound and installs the JobRemoved and
     owner/disconnect watches before entering. Exit removes those watches
     promptly even after expiry or partial setup. After receiver removal no
-    queued start may be sent. The connection owner manages the lifetime of
-    the manager subscription. The independent ActiveState lookup uses the
+    queued start may be sent. The independent ActiveState lookup uses the
     same connection and fails on owner loss or disconnect, including loss
     between the completed job and that lookup.
     """
@@ -77,10 +76,6 @@ class _SystemdJobConnection(Protocol):
         on_job: _JobObserver,
         on_failure: _Failure,
     ) -> AbstractContextManager[None]: ...
-
-    def subscribe(
-        self, owner: str, deadline: float, on_reply: _Reply, on_failure: _Failure
-    ) -> None: ...
 
     def start_unit(
         self,
@@ -154,23 +149,12 @@ class _StartObservation(_Observation):
         super().__init__(deadline)
         self._owner = owner
         self._unit = unit
-        self._subscribed = False
         self._request_sent = False
         self._job_id: int | None = None
         self._done = False
         self._early: list[tuple[int, bool]] = []
 
-    def subscribed(self, reply: object) -> None:
-        with self.condition:
-            if self.closed or self.failed:
-                return
-            self.failed = reply is not None or self._subscribed
-            self._subscribed = not self.failed
-            self.condition.notify_all()
-
     def begin_start(self) -> bool:
-        if not self.wait(lambda: self._subscribed):
-            return False
         with self.condition:
             if not self.pending():
                 return False
@@ -299,10 +283,6 @@ class _SystemdJobOperations:
             with self._connection.job_receiver(
                 self._owner, deadline, evidence.removed, evidence.fail
             ):
-                if evidence.pending():
-                    self._connection.subscribe(
-                        self._owner, deadline, evidence.subscribed, evidence.fail
-                    )
                 if evidence.begin_start():
                     self._connection.start_unit(
                         self._owner,

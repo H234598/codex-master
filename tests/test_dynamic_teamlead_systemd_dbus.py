@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from queue import Empty, Queue
 from secrets import token_hex
@@ -138,10 +139,6 @@ def connection(manager, **kwargs):
 
 def start_request(manager, worker, operations):
     start = worker.submit(operations.start_unit, UNIT, "fail")
-    subscribed = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
-    with pytest.raises(Empty):
-        manager.calls.get(timeout=0.05)
-    manager.reply(subscribed)
     request = manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
     return start, request
 
@@ -153,7 +150,7 @@ def finish_job(manager, worker, operations):
     assert start.result(timeout=2) is None
 
 
-def test_private_manager_waits_for_subscription_and_accepts_job_before_reply(
+def test_private_manager_accepts_job_before_reply_without_subscription(
     private_manager,
 ):
     manager = private_manager
@@ -254,7 +251,6 @@ def test_discarded_queued_start_never_reaches_manager(private_manager, reason):
     manager = private_manager
     adapter = connection(manager)
     deadline = monotonic() + (0.5 if reason == "deadline" else 3)
-    subscribed = Event()
     failed = Event()
     held_dispatcher = Event()
     release = Event()
@@ -269,10 +265,6 @@ def test_discarded_queued_start_never_reaches_manager(private_manager, reason):
             with adapter.job_receiver(
                 manager.owner, deadline, lambda _job: None, failed.set
             ):
-                adapter.subscribe(
-                    manager.owner, deadline, lambda _reply: subscribed.set(), failed.set
-                )
-                assert subscribed.wait(2)
                 GLib.idle_add(hold_dispatcher)
                 assert held_dispatcher.wait(2)
                 adapter.start_unit(
@@ -289,8 +281,6 @@ def test_discarded_queued_start_never_reaches_manager(private_manager, reason):
 
         result = worker.submit(queue_start)
         try:
-            request = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
-            manager.reply(request)
             result.result(timeout=2)
         finally:
             release.set()
@@ -300,7 +290,7 @@ def test_discarded_queued_start_never_reaches_manager(private_manager, reason):
     adapter.close()
 
 
-def test_malformed_subscribe_reply_prevents_start_and_closes_connection(
+def test_malformed_start_reply_closes_connection(
     private_manager,
 ):
     manager = private_manager
@@ -308,7 +298,7 @@ def test_malformed_subscribe_reply_prevents_start_and_closes_connection(
     operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        request = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        request = manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
         manager.reply(request, "s", "ignored")
         with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
             start.result(timeout=2)
@@ -316,13 +306,13 @@ def test_malformed_subscribe_reply_prevents_start_and_closes_connection(
     assert manager.calls.empty()
 
 
-def test_disconnect_rejects_pending_subscribe_before_deadline(private_manager):
+def test_disconnect_rejects_pending_start_before_deadline(private_manager):
     manager = private_manager
     adapter = connection(manager)
     operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
         manager.daemon.terminate()
         with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
             start.result(timeout=2)
@@ -389,13 +379,13 @@ def test_close_barrier_has_deadline_and_tears_down_pending_reply(private_manager
 
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        request = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        request = manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
         GLib.idle_add(hold_dispatcher)
         try:
             assert held.wait(2)
             assert adapter.close_and_wait(monotonic() + 0.05) is False
             assert manager.client.get_is_connected()
-            manager.reply(request)
+            manager.reply(request, "o", JOB_PATH)
         finally:
             release.set()
         assert adapter.close_and_wait(monotonic() + 2) is True
@@ -427,7 +417,7 @@ def test_cleanup_failure_still_detaches_filter_and_closes_bus(
     monkeypatch.setattr(manager.client, "remove_message_filter", record_filter_removal)
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
         assert adapter.close_and_wait(monotonic() + 2) is False
         assert detached.is_set()
         assert not manager.client.get_is_connected()
@@ -452,7 +442,7 @@ def test_close_barrier_respects_deadline_during_cleanup(private_manager, monkeyp
     monkeypatch.setattr(manager.client, "remove_message_filter", hold_cleanup)
     with ThreadPoolExecutor(max_workers=2) as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
         adapter.close()
         try:
             assert cleaning.wait(2)
@@ -507,9 +497,7 @@ def test_listener_gets_handoff_timestamp_before_start_reply_or_job(
     monkeypatch.setattr(manager.client, "send_message_with_reply", send)
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
         before = monotonic_ns()
-        manager.reply(subscribe)
         try:
             assert native_called.wait(2)
             with pytest.raises(PendingStartError, match="submission_timeout"):
@@ -546,17 +534,23 @@ def test_listener_gets_handoff_timestamp_before_start_reply_or_job(
 
 
 def test_pending_cancellation_before_handoff_prevents_start(
-    private_manager, bound_pending
+    private_manager, bound_pending, monkeypatch
 ):
     manager = private_manager
     record, _ = bound_pending
     adapter = connection(manager, pending_start=record)
     operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=2)
+    receiver = adapter.job_receiver
+
+    @contextmanager
+    def receiving(*args):
+        with receiver(*args):
+            record.abort()
+            yield
+
+    monkeypatch.setattr(adapter, "job_receiver", receiving)
     with ThreadPoolExecutor() as worker:
         start = worker.submit(operations.start_unit, UNIT, "fail")
-        subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
-        record.abort()
-        manager.reply(subscribe)
         with pytest.raises(ValueError):
             start.result(timeout=2)
         with pytest.raises(Empty):
