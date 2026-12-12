@@ -21,6 +21,7 @@ from .fleet_home_broker_protocol import (
 )
 from .fleet_registry import (
     AuthKind,
+    DYNAMIC_TEAMLEAD_REASONING_LEVELS,
     FleetAccountV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -189,14 +190,18 @@ def prepare_dynamic_teamlead(
     ):
         _fail(DynamicTeamleadCode.PROFILE_IDENTITY_MISMATCH)
     if (
-        selected.model != "gpt-6-sol"
-        or selected.reasoning != "xhigh"
+        type(selected.model) is not str
+        or selected.model != "gpt-6-sol"
+        or type(selected.reasoning) is not str
+        or selected.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
         or principal.class_id != "teamleiterin"
         or principal.lifecycle != "persistent"
         or principal.provider is not Provider.OPENAI_CHATGPT
         or principal.runner is not RunnerKind.CODEX_CLI
-        or principal.model != "gpt-6-sol"
-        or principal.reasoning != "xhigh"
+        or type(principal.model) is not str
+        or principal.model != selected.model
+        or type(principal.reasoning) is not str
+        or principal.reasoning != selected.reasoning
     ):
         _fail(DynamicTeamleadCode.INVALID_CLASS_SELECTION)
     if principal.enabled is not True:

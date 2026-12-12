@@ -22563,8 +22563,9 @@ google_accounts:
                     "class": "teamleiterin",
                     "lifecycle": "persistent",
                     "model": "gpt-6-sol",
-                    "reasoning": "xhigh",
+                    "reasoning": reasoning,
                 }
+                for reasoning in ("low", "medium", "high", "xhigh")
             ],
         )
         self.assertTrue(
@@ -23260,6 +23261,16 @@ google_accounts:
             ),
         ):
             with self.subTest(agent=descriptor.agent_id):
+                if requested_class == "teamleiterin":
+                    with self.assertRaisesRegex(
+                        AgentError, "^dynamic_teamlead_legacy_target_forbidden$"
+                    ):
+                        assign_with(
+                            descriptor,
+                            authority_class="arbeitsbiene",
+                            agent_class=requested_class,
+                        )
+                    continue
                 result = assign_with(
                     descriptor,
                     authority_class="arbeitsbiene",
@@ -39074,7 +39085,7 @@ google_accounts:
                     server_module,
                     "read_meta",
                     return_value={
-                        "model": "gpt-5.6-terra",
+                        "model": "gpt-6-sol",
                         "model_reasoning_effort": "xhigh",
                         "agent_class": "arbeitsbiene",
                         "cwd": str(home),
@@ -39095,6 +39106,11 @@ google_accounts:
                     "run_tmux",
                     return_value=subprocess.CompletedProcess(["tmux"], 0, "", ""),
                 ),
+                patch.object(
+                    server_module,
+                    "_hold_server_lifecycle_inputs",
+                    return_value=contextlib.nullcontext(),
+                ),
                 patch.object(server_module, "complete_managed_replacement"),
                 patch.object(
                     server_module, "start_agent", return_value={"status": "started"}
@@ -39102,14 +39118,14 @@ google_accounts:
             ):
                 result = ensure_assignment_session_model(
                     "a",
-                    model="gpt-5.6-terra",
+                    model="gpt-6-sol",
                     reasoning_effort="xhigh",
                     lease=lease,
-                    agent_class="teamleiterin",
+                    agent_class="spezialistin",
                 )
 
         self.assertEqual(result["status"], "restarted")
-        self.assertEqual(start.call_args.kwargs["agent_class"], "teamleiterin")
+        self.assertEqual(start.call_args.kwargs["agent_class"], "spezialistin")
 
     def test_assignment_same_class_model_and_effort_is_unchanged(self) -> None:
         lease = {"state": "held", "holder": "test", "held_by_this_server": True}
@@ -39138,7 +39154,7 @@ google_accounts:
                     server_module,
                     "read_meta",
                     return_value={
-                        "model": "gpt-5.6-terra",
+                        "model": "gpt-6-sol",
                         "model_reasoning_effort": "xhigh",
                         "agent_class": "arbeitsbiene",
                         "cwd": str(home),
@@ -39149,7 +39165,7 @@ google_accounts:
             ):
                 result = ensure_assignment_session_model(
                     "a",
-                    model="gpt-5.6-terra",
+                    model="gpt-6-sol",
                     reasoning_effort="xhigh",
                     lease=lease,
                     agent_class="arbeitsbiene",
@@ -39927,6 +39943,220 @@ google_accounts:
         run_tmux.assert_not_called()
         start_agent.assert_not_called()
         require_capacity.assert_not_called()
+
+    def test_assignment_applies_task_effort_to_an_authorized_existing_teamlead(self):
+        # The runtime catalog changes independently. Exercise the actual resolver
+        # and argument validator against a private catalog with the approved range.
+        catalog_path = (
+            Path(__file__).resolve().parents[1] / "examples/codex-agent-classes.json"
+        )
+        catalog_document = json.loads(catalog_path.read_bytes())
+        teamlead = next(
+            row
+            for row in catalog_document["classes"]
+            if row["class_id"] == "teamleiterin"
+        )
+        teamlead["min_reasoning"] = "low"
+        class_catalog = server_module.load_agent_class_catalog_snapshot_bytes(
+            json.dumps(catalog_document).encode()
+        ).classes
+        lease = {"state": "held", "held_by_this_server": True}
+        tl, queen, worker = "teamleiterin", "koenigin", "arbeitsbiene"
+        for (
+            active_class,
+            active_effort,
+            authority,
+            requested_class,
+            complexity,
+            requested_effort,
+            selected_class,
+            selected_effort,
+            denied,
+        ) in (
+            (tl, "xhigh", queen, None, "simple", None, tl, "low", True),
+            (tl, "xhigh", queen, tl, "complex", "low", tl, "low", True),
+            (tl, "high", queen, None, "complex", None, tl, "high", False),
+            (tl, "medium", queen, None, "medium", None, tl, "medium", False),
+            (tl, None, queen, None, "medium", None, tl, "medium", True),
+            (tl, "", queen, None, "medium", None, tl, "medium", True),
+            (tl, " medium", queen, None, "medium", None, tl, "medium", True),
+            (tl, "missing-model", queen, None, "medium", None, tl, "medium", True),
+            (tl, "low", queen, tl, "simple", "low", tl, "low", False),
+            (tl, "xhigh", queen, None, "complex", "xhigh", tl, "xhigh", False),
+            (tl, "xhigh", worker, None, "simple", None, worker, "low", True),
+            (tl, "xhigh", tl, None, "simple", None, worker, "low", True),
+            (tl, "high", worker, tl, "complex", "high", worker, "high", True),
+            (worker, "high", worker, tl, "complex", "high", worker, "high", True),
+            (worker, "low", queen, tl, "simple", "low", tl, "low", True),
+            (worker, "xhigh", worker, None, "simple", None, worker, "xhigh", False),
+            (worker, None, worker, None, "medium", None, worker, "medium", False),
+            (
+                worker,
+                "missing-model",
+                worker,
+                None,
+                "medium",
+                None,
+                worker,
+                "medium",
+                False,
+            ),
+        ):
+            forbidden_target = requested_class == tl and selected_class != tl
+            active_model = (
+                "gpt-6-sol" if active_class == tl or forbidden_target else "gpt-6-luna"
+            )
+            active_meta = {"agent_class": active_class}
+            if active_effort != "missing-model":
+                active_meta["model"] = active_model
+            if active_effort is not None:
+                active_meta["model_reasoning_effort"] = (
+                    "medium" if active_effort == "missing-model" else active_effort
+                )
+            descriptor = SimpleNamespace(
+                agent_id="q1",
+                series_prefix="q",
+                skill_profile="teamleiterin",
+                model=active_model,
+            )
+            inventory = SimpleNamespace(agents={"q1": descriptor}, agent_ids=("q1",))
+            with (
+                self.subTest(
+                    active=active_class,
+                    effort=active_effort,
+                    authority=authority,
+                    complexity=complexity,
+                    requested_effort=requested_effort,
+                ),
+                contextlib.ExitStack() as stack,
+            ):
+                fake_returns = {
+                    "current_agent_inventory": inventory,
+                    "_resource_gate_composer_scope": contextlib.nullcontext(),
+                    "_optional_agent_owner_prefix": contextlib.nullcontext(),
+                    "agent_lifecycle_lock": contextlib.nullcontext(),
+                    "_headless_descriptor": None,
+                    "_ollama_descriptor": None,
+                    "require_authenticated_agent_for_mutation": {"authenticated": True},
+                    "load_agent_class_catalog": class_catalog,
+                    "available_model_ids_for_routing": {"gpt-6-luna", "gpt-6-sol"},
+                    "agent_config": {
+                        "session": "q1-tmux",
+                        "home": Path("/tmp/home"),
+                        "label": "Q1",
+                    },
+                    "tmux_alive": True,
+                    "read_meta": active_meta,
+                    "_restart_assignment_session_after_capacity_probe": {
+                        "status": "restarted"
+                    },
+                    "send_agent": {"status": "sent"},
+                }
+                if active_effort == "missing-model":
+                    # The compatibility fallback must not establish the model
+                    # even when its value matches the selected Teamlead model.
+                    stack.enter_context(
+                        patch.object(server_module, "DEFAULT_AGENT_MODEL", active_model)
+                    )
+                fakes = {
+                    name: stack.enter_context(
+                        patch.object(server_module, name, return_value=value)
+                    )
+                    for name, value in fake_returns.items()
+                }
+                for name in (
+                    "ensure_agent_not_blocked_by_codex_usage",
+                    "_require_model_runner_admission",
+                    "require_managed_tmux_session",
+                    "run_tmux",
+                    "reserve_managed_replacement",
+                    "start_agent",
+                    "record_assignment",
+                ):
+                    fakes[name] = stack.enter_context(patch.object(server_module, name))
+                fakes["resolve_runtime_agent_selection"] = stack.enter_context(
+                    patch.object(
+                        server_module,
+                        "resolve_runtime_agent_selection",
+                        wraps=server_module.resolve_runtime_agent_selection,
+                    )
+                )
+                fakes["ensure_assignment_session_model"] = stack.enter_context(
+                    patch.object(
+                        server_module,
+                        "ensure_assignment_session_model",
+                        side_effect=ensure_assignment_session_model,
+                    )
+                )
+                options = dict(
+                    role="arbeitsbiene",
+                    task="Update a bounded source file.",
+                    scope=["src"],
+                    write_paths=["src/example.py"],
+                    lease=lease,
+                    complexity=complexity,
+                    authority_class=authority,
+                    agent_class=requested_class,
+                    requested_reasoning=requested_effort,
+                    task_phase="atomic_fix",
+                    fully_specified=True,
+                    reversible=True,
+                    low_risk=True,
+                    root_cause_known=True,
+                )
+                if requested_class == tl and authority == worker:
+                    options["requested_model"] = "gpt-6-sol"
+                if denied:
+                    with self.assertRaisesRegex(
+                        AgentError, "^dynamic_teamlead_legacy_target_forbidden$"
+                    ):
+                        assign_agent("q1", **options)
+                    fakes["send_agent"].assert_not_called()
+                    fakes["record_assignment"].assert_not_called()
+                else:
+                    result = assign_agent("q1", **options)
+                    self.assertEqual(result["model_switch"]["status"], "unchanged")
+                    self.assertEqual(result["model_reasoning_effort"], selected_effort)
+                    self.assertEqual(result["selection"]["class"], selected_class)
+                    self.assertEqual(result["selection"]["reasoning"], selected_effort)
+                    self.assertEqual(
+                        result["selection"]["requested"]["class"], requested_class
+                    )
+                    self.assertEqual(
+                        fakes["record_assignment"].call_args.args[0]["selection"],
+                        result["selection"],
+                    )
+                    fakes["send_agent"].assert_called_once()
+                if forbidden_target:
+                    fakes["ensure_assignment_session_model"].assert_not_called()
+                    fakes["require_managed_tmux_session"].assert_not_called()
+                else:
+                    self.assertEqual(
+                        fakes["ensure_assignment_session_model"].call_args.kwargs[
+                            "reasoning_effort"
+                        ],
+                        selected_effort,
+                    )
+                    if selected_class == tl:
+                        self.assertEqual(
+                            fakes["ensure_assignment_session_model"].call_args.kwargs[
+                                "agent_class"
+                            ],
+                            selected_class,
+                        )
+                    else:
+                        self.assertIsNone(
+                            fakes["resolve_runtime_agent_selection"].call_args.kwargs[
+                                "requested_class"
+                            ]
+                        )
+                    fakes["require_managed_tmux_session"].assert_called_once_with("q1")
+                fakes[
+                    "_restart_assignment_session_after_capacity_probe"
+                ].assert_not_called()
+                fakes["run_tmux"].assert_not_called()
+                fakes["reserve_managed_replacement"].assert_not_called()
+                fakes["start_agent"].assert_not_called()
 
     def test_agent_assign_keeps_fresh_lease_when_send_fails_after_model_switch(
         self,

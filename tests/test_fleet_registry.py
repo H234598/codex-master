@@ -315,6 +315,29 @@ def test_v2_fixture_round_trips_and_derives_count() -> None:
     assert normalize_fleet_document(fleet_document(snapshot)) == snapshot
 
 
+@pytest.mark.parametrize("reasoning", ["low", "medium", "high", "xhigh"])
+def test_v2_sol_teamlead_effort_roundtrips(reasoning: str) -> None:
+    document = valid_runtime_principal_document()
+    document["runtime_principals"][0].update(  # type: ignore[index]
+        model="gpt-6-sol", reasoning=reasoning
+    )
+    snapshot = normalize_fleet_document(document)
+
+    assert snapshot.runtime_principals[0].reasoning == reasoning
+    assert normalize_fleet_document(fleet_document(snapshot)) == snapshot
+
+
+@pytest.mark.parametrize("reasoning", ["max", "ultra", "unsupported"])
+def test_v2_rejects_sol_teamlead_effort_outside_class(reasoning: str) -> None:
+    document = valid_runtime_principal_document()
+    document["runtime_principals"][0].update(  # type: ignore[index]
+        model="gpt-6-sol", reasoning=reasoning
+    )
+
+    with pytest.raises(FleetValidationError, match="invalid_runtime_principal"):
+        normalize_fleet_document(document)
+
+
 def test_v2_requires_runtime_principals_root_field() -> None:
     document = load_fixture("fleet-registry-v2.json")
     document.pop("runtime_principals")
