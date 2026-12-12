@@ -58,14 +58,35 @@ _ROOT_HELPER_MODES = {
     "systemd/libexec/the-hive-home-broker": 0o755,
     "systemd/libexec/the_hive_bootstrap.py": 0o644,
 }
+_CANARY_HELPER_MODES = {
+    **_ROOT_HELPER_MODES,
+    "systemd/libexec/the-hive-v1-openai-relay": 0o755,
+}
 _SELINUX_POLICY_MODES = {
     f"systemd/selinux/the_hive_home_broker.{extension}": 0o644
     for extension in ("fc", "pp", "te")
 }
 _SYSTEMD_UNIT_MODES = dict.fromkeys(_SYSTEMD_UNIT_PATHS, _SYSTEMD_UNIT_MODE)
+_CANARY_SYSTEMD_MODES = {
+    **_SYSTEMD_UNIT_MODES,
+    **dict.fromkeys(
+        (
+            "systemd/system/the-hive-v1-openai-relay.socket",
+            "systemd/system/the-hive-v1-openai-relay.service",
+            "systemd/openai-canary/agent.conf",
+            "systemd/openai-canary/openai-gpt1-requirements.toml",
+            "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
+        ),
+        _SYSTEMD_UNIT_MODE,
+    ),
+}
 _FIXED_ROLE_MODES = {
-    "root_helpers": _ROOT_HELPER_MODES,
+    "root_helpers": _CANARY_HELPER_MODES,
     "selinux_policy": _SELINUX_POLICY_MODES,
+    "systemd_units": _CANARY_SYSTEMD_MODES,
+}
+_BASE_ROLE_MODES = {
+    "root_helpers": _ROOT_HELPER_MODES,
     "systemd_units": _SYSTEMD_UNIT_MODES,
 }
 _REQUIRED_RUNTIME_PATHS = frozenset(
@@ -363,7 +384,10 @@ def _approved_role(
             _invalid()
         members[member.relative_path] = member
     if role in _FIXED_ROLE_MODES:
-        if members.keys() != _FIXED_ROLE_MODES[role].keys():
+        if (
+            members.keys() != _FIXED_ROLE_MODES[role].keys()
+            and members.keys() != _BASE_ROLE_MODES.get(role, {}).keys()
+        ):
             _invalid()
     else:
         if not _REQUIRED_RUNTIME_PATHS.issubset(members):
@@ -574,11 +598,41 @@ def verify_control_release_payload_v2(
 def verify_systemd_units_payload(
     spec: ControlReleaseSpecV2, raw: bytes
 ) -> tuple[SystemdUnitMemberV2, ...]:
-    """Verify an archive of the V2 unit members without extracting it."""
+    """Verify the whole role and return the three units tracked by PID 1."""
+    if type(raw) is not bytes:
+        _invalid()
+    # The canonical trailer's member count selects between the two known
+    # layouts. The verifier still checks every entry and both ZIP headers.
+    modes = (
+        _CANARY_SYSTEMD_MODES
+        if len(raw) >= 22
+        and int.from_bytes(raw[-12:-10], "little") == len(_CANARY_SYSTEMD_MODES)
+        else _SYSTEMD_UNIT_MODES
+    )
     return tuple(
         SystemdUnitMemberV2(member.relative_path, member.sha256, member.mode)
-        for member in _verify_archive(spec, "systemd_units", raw, _SYSTEMD_UNIT_MODES)
+        for member in _verify_archive(spec, "systemd_units", raw, modes)
+        if member.relative_path in _SYSTEMD_UNIT_MODES
     )
+
+
+def verify_openai_canary_release_roles(
+    spec: ControlReleaseSpecV2,
+    root_helpers: bytes,
+    systemd_units: bytes,
+    approved_root_helpers: tuple[ReleasePayloadMemberV2, ...],
+    approved_systemd_units: tuple[ReleasePayloadMemberV2, ...],
+) -> None:
+    """Require the complete network profile before preparing its activation."""
+    helpers = _approved_role("root_helpers", approved_root_helpers)
+    units = _approved_role("systemd_units", approved_systemd_units)
+    if (
+        helpers.keys() != _CANARY_HELPER_MODES.keys()
+        or units.keys() != _CANARY_SYSTEMD_MODES.keys()
+    ):
+        _invalid()
+    _verify_archive(spec, "root_helpers", root_helpers, _CANARY_HELPER_MODES, helpers)
+    _verify_archive(spec, "systemd_units", systemd_units, _CANARY_SYSTEMD_MODES, units)
 
 
 __all__ = [
@@ -594,5 +648,6 @@ __all__ = [
     "decode_control_release_v2",
     "encode_control_release_v2",
     "verify_control_release_payload_v2",
+    "verify_openai_canary_release_roles",
     "verify_systemd_units_payload",
 ]

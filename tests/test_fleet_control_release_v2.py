@@ -638,6 +638,62 @@ def test_offline_build_produces_four_canonical_bundles_and_manifest():
             verified[0].mode = 0o600
 
 
+def test_complete_canary_profiles_are_bound_to_the_same_systemd_role():
+    base = _release_sources()
+    sources = _release_sources()
+    sources["root_helpers"] += (
+        ("systemd/libexec/the-hive-v1-openai-relay", 0o755, b"relay test helper"),
+    )
+    sources["systemd_units"] += tuple(
+        (path, 0o644, path.encode("ascii"))
+        for path in (
+            "systemd/system/the-hive-v1-openai-relay.socket",
+            "systemd/system/the-hive-v1-openai-relay.service",
+            "systemd/openai-canary/agent.conf",
+            "systemd/openai-canary/openai-gpt1-requirements.toml",
+            "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
+        )
+    )
+    approved = _approved_members(sources)
+    built = _offline_build(sources, approved)
+    raw = {bundle.role: bundle.raw for bundle in built.bundles}
+    old = _offline_build(base)
+    old_raw = {bundle.role: bundle.raw for bundle in old.bundles}
+    verify = fleet_control_release_v2.verify_openai_canary_release_roles
+    verify(
+        built.spec,
+        raw["root_helpers"],
+        raw["systemd_units"],
+        approved["root_helpers"],
+        approved["systemd_units"],
+    )
+    assert fleet_control_release_v2.verify_systemd_units_payload(
+        old.spec, old_raw["systemd_units"]
+    ) == fleet_control_release_v2.verify_systemd_units_payload(
+        built.spec, raw["systemd_units"]
+    )
+    with pytest.raises(ControlReleaseV2Error):
+        verify(
+            built.spec,
+            old_raw["root_helpers"],
+            raw["systemd_units"],
+            approved["root_helpers"],
+            approved["systemd_units"],
+        )
+    old_approval = _approved_members(base)
+    with pytest.raises(ControlReleaseV2Error):
+        verify(
+            old.spec,
+            old_raw["root_helpers"],
+            old_raw["systemd_units"],
+            old_approval["root_helpers"],
+            old_approval["systemd_units"],
+        )
+    sources["systemd_units"] = sources["systemd_units"][:-1]
+    with pytest.raises(ControlReleaseV2Error):
+        _offline_build(sources)
+
+
 @pytest.mark.parametrize(
     ("role", "path", "mode"),
     [
