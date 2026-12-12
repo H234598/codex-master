@@ -2892,6 +2892,16 @@ class Pid1ReadConnection:
         self.before_call = lambda _method, _args: None
         self.reply_overrides = {}
         self.replies = []
+        self.reference = False
+        self.close_calls = 0
+        self.require_reference = False
+        self.close_error = None
+
+    def close(self):
+        self.close_calls += 1
+        self.reference = False
+        if self.close_error is not None:
+            raise self.close_error
 
     def send_message_with_reply_and_block(self, request, timeout):
         value = self._read_scripted(
@@ -2910,11 +2920,15 @@ class Pid1ReadConnection:
             "GetUnit": "o",
             "Get": "v",
             "GetUnitByPIDFD": "osay",
+            "RefUnit": "",
+            "UnrefUnit": "",
         }[request.method]
         reply = Pid1RawReply(
             request.target,
             response_signature,
-            value if request.method == "GetUnitByPIDFD" else (value,),
+            value
+            if request.method in {"GetUnitByPIDFD", "RefUnit", "UnrefUnit"}
+            else (value,),
         )
         for field, altered in self.reply_overrides.get(request.method, {}).items():
             setattr(reply, field, altered)
@@ -2952,8 +2966,17 @@ class Pid1ReadConnection:
             "/org/freedesktop/systemd1",
             "org.freedesktop.systemd1.Manager",
         )
-        if method == "GetUnit":
+        if method in {"RefUnit", "UnrefUnit", "GetUnit"}:
             assert signature == "s" and args == (PID1_AGENT_UNIT,)
+            if method == "RefUnit":
+                assert not self.reference
+                self.reference = True
+                return ()
+            if method == "UnrefUnit":
+                assert self.reference
+                self.reference = False
+                return ()
+            assert not self.require_reference or self.reference
             return self.path
         assert method == "GetUnitByPIDFD" and signature == "h"
         assert args == (10,)
@@ -3258,6 +3281,229 @@ def test_pid1_prestart_reads_inactive_unit_and_normalizes_prior_invocation(
     assert process.calls == []
     assert [call[3] for call in connection.calls].count("GetUnit") == 2
     assert [call[3] for call in connection.calls].count("GetConnectionCredentials") == 2
+
+
+PID1_FRAGMENT = "/usr/lib/systemd/system/the-hive-agent@.service"
+PID1_DROP_INS = (
+    "/usr/lib/systemd/system/service.d/10-timeout-abort.conf",
+    "/usr/lib/systemd/system/the-hive-agent@.service.d/20-agent.conf",
+)
+
+
+@pytest.fixture
+def pid1_reference_inputs(pid1_start_observer_inputs):
+    from test_fleet_control_release_v2 import SPEC
+
+    connection, _, _, _ = pid1_start_observer_inputs
+    connection.require_reference = True
+    connection.fields.update(
+        {
+            ("org.freedesktop.systemd1.Unit", "InvocationID"): dbus.ByteArray(b""),
+            ("org.freedesktop.systemd1.Unit", "FragmentPath"): dbus.String(
+                PID1_FRAGMENT
+            ),
+            ("org.freedesktop.systemd1.Unit", "DropInPaths"): dbus.Array(
+                list(map(dbus.String, PID1_DROP_INS)), signature="s"
+            ),
+            ("org.freedesktop.systemd1.Unit", "NeedDaemonReload"): dbus.Boolean(False),
+        }
+    )
+    return _pid1_start_observer(pid1_start_observer_inputs), connection, SPEC
+
+
+def _pid1_reference_pin(release):
+    return system_bus._Pid1UnitReleasePin(
+        release, PID1_AGENT_UNIT, PID1_FRAGMENT, PID1_DROP_INS
+    )
+
+
+def test_pid1_unit_reference_stays_open_across_pre_and_post_until_terminal(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        assert connection.reference
+        assert connection.close_calls == 0
+        assert reference.pre_start.prior_invocation_id is None
+        assert reference.release == release
+        connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+            dbus.ByteArray(INVOCATION)
+        )
+        post = reference.read_post_start()
+        assert post.invocation_id == INVOCATION.hex()
+        assert connection.reference
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+
+    assert not connection.reference
+    assert connection.close_calls == 1
+    assert [call[3] for call in connection.calls].count("RefUnit") == 1
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    with pytest.raises(RootSystemBusError):
+        reference.read_post_start()
+    with pytest.raises(RootSystemBusError):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("reference must be single-use")
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize(
+    ("property_name", "drift"),
+    [
+        (
+            "DropInPaths",
+            dbus.Array(list(map(dbus.String, reversed(PID1_DROP_INS))), signature="s"),
+        ),
+        ("NeedDaemonReload", dbus.Boolean(True)),
+        ("FragmentPath", dbus.String(PID1_FRAGMENT + ".other")),
+        ("InvocationID", dbus.ByteArray(INVOCATION)),
+        ("ActiveState", dbus.String("active")),
+    ],
+)
+def test_pid1_unit_reference_rejects_pre_drift_and_releases(
+    pid1_reference_inputs, property_name, drift
+):
+    observer, connection, release = pid1_reference_inputs
+    connection.fields["org.freedesktop.systemd1.Unit", property_name] = drift
+    with pytest.raises(RootSystemBusError):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("invalid unit was yielded")
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "bad_value"),
+    [
+        ("RefUnit", "sender", ":1.9"),
+        ("RefUnit", "signature", "s"),
+        ("RefUnit", "message_type", 3),
+        ("UnrefUnit", "signature", "v"),
+    ],
+)
+def test_pid1_unit_reference_rejects_raw_method_reply_drift_before_decode(
+    pid1_reference_inputs, method, field, bad_value
+):
+    observer, connection, release = pid1_reference_inputs
+    connection.reply_overrides[method] = {field: bad_value}
+
+    def lease():
+        return observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        )
+
+    if method == "RefUnit":
+        with pytest.raises(RootSystemBusError, match="pid1_reply_invalid"):
+            with lease():
+                pytest.fail("invalid RefUnit was treated as confirmed")
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+    else:
+        with lease():
+            assert connection.reference
+    assert not next(
+        reply for name, reply in connection.replies if name == method
+    ).decoded
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+def test_pid1_unit_reference_denies_owner_change_after_ref_and_releases(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+
+    def change_owner(method, _args):
+        if method == "RefUnit":
+            connection.owner = dbus.String(":1.9")
+
+    connection.before_call = change_owner
+    with pytest.raises(RootSystemBusError, match="pid1_owner_invalid"):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("changed owner was accepted")
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+
+
+def test_pid1_unit_reference_rechecks_release_after_start_and_poison_on_drift(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    invocation = ("org.freedesktop.systemd1.Unit", "InvocationID")
+    reload_needed = ("org.freedesktop.systemd1.Unit", "NeedDaemonReload")
+
+    def change_release_after_proc_check(method, _args):
+        if method == "GetUnitByPIDFD":
+            connection.fields[reload_needed] = dbus.Boolean(True)
+
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        connection.fields[invocation] = dbus.ByteArray(INVOCATION)
+        connection.before_call = change_release_after_proc_check
+        with pytest.raises(RootSystemBusError, match="pid1_unit_release_drift"):
+            reference.read_post_start()
+        connection.fields[reload_needed] = dbus.Boolean(False)
+        with pytest.raises(RootSystemBusError, match="pid1_reference_inactive"):
+            reference.read_post_start()
+    assert not observer._process.open_fds
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("ended", ["expired", "interrupted"])
+def test_pid1_unit_reference_cleanup_uses_owned_close_and_preserves_unwind(
+    pid1_reference_inputs, monkeypatch, ended
+):
+    observer, connection, release = pid1_reference_inputs
+
+    def lease():
+        return observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        )
+
+    if ended == "expired":
+        with lease():
+            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_DEADLINE)
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+    else:
+        connection.close_error = OSError("close outcome unknown")
+        original = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt) as caught:
+            with lease():
+                raise original
+        assert caught.value is original
+        assert caught.value.__notes__ == ["PID1 reference connection close failed"]
+        assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unit_name": r"the-hive-agent@c1,c3.service"},
+        {"fragment_path": "/usr/lib/../other.service"},
+        {"drop_in_paths": (PID1_DROP_INS[0],) * 2},
+        {"release": object()},
+    ],
+)
+def test_pid1_unit_reference_rejects_bad_release_pin_before_any_message(
+    pid1_reference_inputs, change
+):
+    observer, connection, release = pid1_reference_inputs
+    pin = replace(_pid1_reference_pin(release), **change)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_release_invalid"):
+        with observer.lease_start_unit(PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE):
+            pytest.fail("malformed release pin entered")
+    assert not connection.calls
+    assert connection.close_calls == 1
 
 
 def test_pid1_poststart_binds_running_main_pid_to_unit_credentials_and_monotonic_start(
