@@ -2857,6 +2857,360 @@ class Pid1RawReply:
         return list(self.args)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "foreign",
+        "wrong-bus",
+        "wrong-server",
+        "payload",
+        "wrong-release",
+        "wrong-boot",
+        "wrong-purpose",
+        "wrong-groups",
+        "wrong-uid",
+        "wrong-gid",
+        "wrong-start",
+        "wrong-invocation",
+        "wrong-label",
+        "proc-label",
+        "permissive",
+        "expired",
+        "daemon-reply",
+        "gateway-lost",
+        "host-lost",
+        "wrong-role",
+        "missing-pidfd",
+        "foreign-pidfd",
+        "gateway-drift",
+        "host-drift",
+        "proc-label-drift",
+    ],
+)
+def test_control2_requester_qualifies_real_private_bus_sender(
+    private_bus, monkeypatch, change
+):
+    from queue import Queue
+    from time import monotonic_ns
+    from dbus.mainloop.glib import DBusGMainLoop
+    from test_fleet_control_release_v2 import SPEC
+
+    server = dbus.bus.BusConnection(private_bus.address, mainloop=DBusGMainLoop())
+    gateway = dbus.bus.BusConnection(private_bus.address)
+    foreign = dbus.bus.BusConnection(private_bus.address)
+    reader = dbus.bus.BusConnection(private_bus.address)
+    wrong_bus = PrivateBus() if change in {"wrong-bus", "wrong-server"} else None
+    other_server = None
+    if change == "wrong-bus":
+        reader.close()
+        reader = dbus.bus.BusConnection(wrong_bus.address)
+    elif change == "wrong-server":
+        other_server = dbus.bus.BusConnection(wrong_bus.address)
+        assert other_server.get_unique_name() == server.get_unique_name()
+    messages = Queue()
+    loop = GLib.MainLoop()
+    host = reconciled_host()
+    uid, gid, pid = os.geteuid(), os.getegid(), os.getpid()
+    groups = tuple(sorted(set(os.getgroups()) | {gid}))
+    label = b"system_u:system_r:the_hive_control_t:s0"
+    instance = dbus.Interface(
+        server.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus"),
+        "org.freedesktop.DBus",
+    ).GetId()
+    unit = "the-hive-control-gateway.service"
+    invocation = INVOCATION.hex()
+    path = "/org/freedesktop/systemd1/unit/control"
+    group = f"/system.slice/{unit}"
+    start = monotonic_ns() // 1000
+    ticks = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
+    boot = "a22fb58f-71d3-4f2f-90aa-1b04985da898"
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: boot)
+    credentials = system_bus._BusCredentials(pid, uid, groups, label)
+    service = system_bus._Pid1ServiceObservation(
+        path, invocation, pid, group, start * 1000
+    )
+    proc = system_bus._Pid1StartProcObservation(ticks, uid, gid, group)
+    admission = RootHostParticipantBinding(
+        RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
+    )
+    deadline = monotonic_ns() + 8_000_000_000
+    observed_uids = []
+    checked_pidfds = []
+    observed_proc_labels = []
+    leased_pidfds = []
+    closed_pidfds = []
+    native_lease = system_bus._lease_control2_daemon_pidfd
+
+    @contextmanager
+    def track_daemon_pidfd(value, expected_pid):
+        accepted = None
+        try:
+            with native_lease(value, expected_pid) as fd:
+                accepted = fd
+                assert not os.get_inheritable(fd)
+                leased_pidfds.append(fd)
+                yield fd
+        finally:
+            if accepted is not None:
+                with pytest.raises(OSError):
+                    os.fstat(accepted)
+                closed_pidfds.append(accepted)
+
+    monkeypatch.setattr(system_bus, "_lease_control2_daemon_pidfd", track_daemon_pidfd)
+    with system_bus._NativePid1ProcessOperations().lease_pidfd(pid) as expected_pidfd:
+        info = os.fstat(expected_pidfd)
+        pidfd_key = (info.st_dev, info.st_ino)
+
+    class Reader:
+        def send_message_with_reply_and_block(self, request, timeout):
+            method = request.get_member()
+            (target, args) = (
+                request.get_destination(),
+                request.get_args_list(byte_arrays=True),
+            )
+            if args == ["org.freedesktop.systemd1"]:
+                return Pid1RawReply(target, "s", (dbus.String(PID1_OWNER),))
+            if args == [PID1_OWNER] and method == "GetConnectionCredentials":
+                return Pid1RawReply(
+                    target,
+                    "a{sv}",
+                    (
+                        dbus.Dictionary(
+                            {"ProcessID": dbus.UInt32(1), "UnixUserID": dbus.UInt32(0)},
+                            signature="sv",
+                        ),
+                    ),
+                )
+            if target == PID1_OWNER:
+                if method == "GetUnit":
+                    assert args == [unit]
+                    return Pid1RawReply(target, "o", (dbus.ObjectPath(path),))
+                if method == "GetUnitByPIDFD":
+                    assert request.get_signature() == "h"
+                    fd = args[0].take()
+                    try:
+                        identity = os.fstat(fd)
+                        assert (identity.st_dev, identity.st_ino) == pidfd_key
+                        checked_pidfds.append((identity.st_dev, identity.st_ino))
+                    finally:
+                        os.close(fd)
+                    return Pid1RawReply(
+                        target,
+                        "osay",
+                        (
+                            dbus.ObjectPath(path),
+                            dbus.String(unit),
+                            dbus.ByteArray(INVOCATION),
+                        ),
+                    )
+                assert method == "Get"
+                value = {
+                    "Id": dbus.String(unit, variant_level=1),
+                    "InvocationID": dbus.ByteArray(INVOCATION, variant_level=1),
+                    "MainPID": dbus.UInt32(pid, variant_level=1),
+                    "ControlGroup": dbus.String(group, variant_level=1),
+                    "ExecMainStartTimestampMonotonic": dbus.UInt64(
+                        start, variant_level=1
+                    ),
+                }[args[1]]
+                return Pid1RawReply(target, "v", (value,))
+
+            reply = reader.send_message_with_reply_and_block(request, timeout)
+            if method == "GetConnectionCredentials":
+                assert args == [gateway.get_unique_name()]
+                (raw,) = reply.get_args_list(byte_arrays=True)
+                observed_uids.append((int(raw["ProcessID"]), int(raw["UnixUserID"])))
+                # The private daemon provides real PID/UID/group credentials. It
+                # cannot mint an Enforcing SELinux label for this fixture.
+                raw["LinuxSecurityLabel"] = dbus.ByteArray(
+                    label + b"\0", variant_level=1
+                )
+                if change == "missing-pidfd":
+                    raw.pop("ProcessFD", None)
+                if change == "foreign-pidfd":
+                    with system_bus._NativePid1ProcessOperations().lease_pidfd(
+                        private_bus.process.pid
+                    ) as unrelated_pidfd:
+                        raw["ProcessFD"] = dbus.types.UnixFd(unrelated_pidfd)
+                if len(observed_uids) == 2:
+                    if change == "gateway-drift":
+                        gateway.close()
+                    if change == "host-drift":
+                        host.mark_participant_lost(admission)
+                return Pid1RawReply(
+                    ":4.99" if change == "daemon-reply" else reply.get_sender(),
+                    reply.get_signature(),
+                    (raw,),
+                )
+            return reply
+
+    class Process(Pid1ProcessOperations):
+        def __init__(self):
+            super().__init__()
+            self.process_fields = [(ticks, uid, gid, group)] * 2
+            self.cgroup_identity_values = [(9, 10), (9, 10)]
+
+        def lease_pidfd(self, number):
+            pytest.fail(f"unexpected numeric PIDFD reopen for {number}")
+
+        def require_alive(self, fd):
+            if fd >= 0:
+                system_bus._LinuxProcessOperations.require_alive(self, fd)
+
+        def cgroup_identity(self, fd):
+            assert fd in self.open_fds
+            return self.cgroup_identity_values.pop(0)
+
+        def read_proc_label(self, fd):
+            assert fd in self.open_fds
+            observed_proc_labels.append(fd)
+            if change == "proc-label" or (
+                change == "proc-label-drift" and len(observed_proc_labels) == 2
+            ):
+                return label + b"-other"
+            return label
+
+        def read_enforcing(self):
+            return change != "permissive"
+
+    def capture(_connection, message):
+        if message.get_member() == system_bus.BUS_METHOD:
+            messages.put(message)
+            return dbus.lowlevel.HANDLER_RESULT_HANDLED
+        return dbus.lowlevel.HANDLER_RESULT_NOT_YET_HANDLED
+
+    try:
+        daemon = dbus.Interface(
+            gateway.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus"),
+            "org.freedesktop.DBus",
+        )
+        advertised = daemon.GetConnectionCredentials(gateway.get_unique_name())
+        process_fd_available = type(advertised.get("ProcessFD")) is dbus.types.UnixFd
+        del advertised
+        if not process_fd_available and change not in {
+            "missing-pidfd",
+            "foreign-pidfd",
+        }:
+            pytest.skip("private dbus-daemon does not supply ProcessFD")
+        assert (
+            server.request_name(BUS_NAME) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+        )
+        server.add_message_filter(capture)
+        observer = system_bus._Pid1StartObserver(
+            Reader(),
+            PID1_OWNER,
+            host,
+            RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION),
+            process=Process(),
+        )
+        permit = system_bus._Control2GatewayInvocationPermit(
+            release=SPEC,
+            boot_id=boot,
+            admission=admission,
+            host_generation=host.snapshot().host_generation,
+            bus_id=str(instance),
+            service_sender=server.get_unique_name(),
+            gateway_sender=gateway.get_unique_name(),
+            method=BUS_METHOD,
+            activation_id="1" * 32,
+            canary_principal_id="tl-" + "2" * 32,
+            role="koenigin",
+            helper_sha256="3" * 64,
+            unit_name=unit,
+            service=service,
+            process=proc,
+            cgroup_id=(9, 10),
+            credentials=credentials,
+            expires_at_ns=deadline,
+        )
+        alterations = {
+            "wrong-boot": {"boot_id": "b" + boot[1:]},
+            "wrong-purpose": {"method": "StopDynamicTeamlead"},
+            "wrong-role": {"role": "teamleiterin"},
+            "wrong-groups": {
+                "credentials": replace(credentials, groups=groups + (gid + 1_000_000,))
+            },
+            "wrong-uid": {"process": replace(proc, effective_uid=uid + 1)},
+            "wrong-gid": {"process": replace(proc, effective_gid=gid + 1)},
+            "wrong-start": {"process": replace(proc, start_time=ticks + 1)},
+            "wrong-invocation": {"service": replace(service, invocation_id="a" * 32)},
+            "wrong-label": {
+                "credentials": replace(credentials, security_label=label + b"-other")
+            },
+            "expired": {"expires_at_ns": 1},
+        }
+        permit = replace(permit, **alterations.get(change, {}))
+        dispatcher = Thread(target=loop.run, daemon=True)
+        dispatcher.start()
+        try:
+            caller = foreign if change == "foreign" else gateway
+            request = dbus.lowlevel.MethodCallMessage(
+                destination=BUS_NAME,
+                path=BUS_PATH,
+                interface=SPEC.system_bus_interface,
+                method=BUS_METHOD,
+            )
+            if change == "payload":
+                request.append("untrusted", signature="s")
+            caller.send_message(request)
+            message = messages.get(timeout=3)
+            assert message.get_sender() == caller.get_unique_name()
+            if change == "gateway-lost":
+                gateway.close()
+            if change == "host-lost":
+                host.mark_participant_lost(admission)
+
+            result = Queue()
+
+            def qualify():
+                try:
+                    result.put(
+                        system_bus._qualify_control2_requester(
+                            permit,
+                            server if other_server is None else other_server,
+                            message,
+                            observer,
+                            replace(SPEC) if change == "wrong-release" else SPEC,
+                            deadline_ns=deadline,
+                        )
+                    )
+                except BaseException as exc:
+                    result.put(exc)
+
+            worker = Thread(target=qualify)
+            worker.start()
+            worker.join(6)
+            assert not worker.is_alive()
+            outcome = result.get_nowait()
+            if change == "none":
+                assert type(outcome) is system_bus._Control2RequesterEvidence
+                assert outcome.permit is permit and checked_pidfds == [
+                    pidfd_key,
+                    pidfd_key,
+                ]
+                assert observed_uids == [(pid, uid), (pid, uid)]
+                assert len(observed_proc_labels) == 2
+                assert len(leased_pidfds) == 2
+                with pytest.raises(TypeError):
+                    copy.copy(outcome)
+            else:
+                assert isinstance(outcome, RootSystemBusError)
+                if change == "foreign-pidfd":
+                    assert outcome.code == "control2_requester_pidfd_invalid"
+            assert sorted(leased_pidfds) == sorted(closed_pidfds)
+            assert not observer._process.open_fds
+        finally:
+            loop.quit()
+            dispatcher.join(2)
+    finally:
+        for connection in (reader, foreign, gateway, server, other_server):
+            if connection is not None and connection.get_is_connected():
+                connection.close()
+        if wrong_bus is not None:
+            wrong_bus.close()
+
+
 class Pid1ReadConnection:
     def __init__(self) -> None:
         self.calls = []
