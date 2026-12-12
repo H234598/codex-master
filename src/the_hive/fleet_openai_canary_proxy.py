@@ -415,7 +415,9 @@ def resolve_openai_canary_ipv4(
                 if terminator >= 0:
                     if terminator == len(reply) - 1:
                         _remaining_ms(deadline_ns, cancelled)
-                        return _resolve_ipv4_reply(bytes(reply[:-1]))
+                        result = _resolve_ipv4_reply(bytes(reply[:-1]))
+                        _remaining_ms(deadline_ns, cancelled)
+                        return result
                     break
     except (OSError, ValueError, RecursionError, struct.error):
         raise CanaryProxyError("resolver_unavailable") from None

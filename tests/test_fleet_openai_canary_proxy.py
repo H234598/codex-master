@@ -189,6 +189,35 @@ def test_native_resolver_denies_invalid_reply(monkeypatch, tmp_path, reply):
             response.result(2)
 
 
+def test_native_resolver_rechecks_cancellation_after_parsing(monkeypatch, tmp_path):
+    cancelled = Event()
+    parse = proxy._resolve_ipv4_reply
+
+    def cancel_after_parse(reply):
+        parsed = parse(reply)
+        cancelled.set()
+        return parsed
+
+    monkeypatch.setattr(proxy, "_resolve_ipv4_reply", cancel_after_parse)
+    with _private_resolver(monkeypatch, tmp_path) as (listener, pool):
+        response = pool.submit(
+            proxy.resolve_openai_canary_ipv4,
+            "chatgpt.com",
+            monotonic_ns() + 2_000_000_000,
+            cancelled,
+        )
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            _read_dns_query(peer)
+            peer.sendall(
+                b'{"parameters":{"name":"chatgpt.com","flags":8388609,'
+                b'"addresses":[{"family":2,"address":[8,8,8,8]}]}}\0'
+            )
+        with pytest.raises(proxy.CanaryProxyError, match="resolver_unavailable"):
+            response.result(2)
+
+
 @contextmanager
 def _relay(monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
