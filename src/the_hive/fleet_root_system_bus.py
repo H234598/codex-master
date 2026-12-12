@@ -2084,7 +2084,12 @@ class _Pid1StartObserver:
 
     @contextmanager
     def lease_start_unit(
-        self, mcs_pair: str, pin: _Pid1UnitReleasePin, *, deadline_ns: int
+        self,
+        mcs_pair: str,
+        pin: _Pid1UnitReleasePin,
+        *,
+        deadline_ns: int,
+        prior_invocation_id: str | None = None,
     ) -> Iterator[_Pid1UnitReference]:
         """Own one private connection through preparation, observation and terminal close.
 
@@ -2112,6 +2117,15 @@ class _Pid1StartObserver:
                     or len(pin.drop_in_paths) > MAX_CHPB_OBJECT_FIELDS
                     or any(not _pid1_unit_file_path(path) for path in pin.drop_in_paths)
                     or len(set(pin.drop_in_paths)) != len(pin.drop_in_paths)
+                    or (
+                        prior_invocation_id is not None
+                        and (
+                            type(prior_invocation_id) is not str
+                            or re.fullmatch(r"[0-9a-f]{32}", prior_invocation_id)
+                            is None
+                            or prior_invocation_id == "0" * 32
+                        )
+                    )
                 ):
                     _fail("pid1_unit_release_invalid")
                 _validate_agent_start_release(pin.release)
@@ -2124,14 +2138,18 @@ class _Pid1StartObserver:
             first_path = None
             for _ in range(2):
                 path, invocation = self._pre_unit(unit, deadline_ns)
-                if invocation is not None:
+                if invocation != prior_invocation_id:
                     _fail("pid1_pre_state_invalid")
+                if prior_invocation_id is not None:
+                    self._require_completed_invocation(path, deadline_ns)
                 if first_path is not None and path != first_path:
                     _fail("pid1_unit_drift")
                 self._check_released_unit_files(path, pin, deadline_ns)
                 first_path = path
             self._finish_read(generation, deadline_ns)
-            pre = Pid1PreStart(unit, "inactive", None, _pid1_now(deadline_ns))
+            pre = Pid1PreStart(
+                unit, "inactive", prior_invocation_id, _pid1_now(deadline_ns)
+            )
             self._unit_reference = _Pid1UnitReference(
                 pre, pin, path, generation, deadline_ns, self
             )
@@ -2276,11 +2294,37 @@ class _Pid1StartObserver:
             path, invocation = self._pre_unit(
                 reference.pre_start.unit_name, deadline_ns
             )
-            if path != reference._path or invocation is not None:
+            if (
+                path != reference._path
+                or invocation != reference.pre_start.prior_invocation_id
+            ):
                 _fail("pid1_unit_drift")
+            if invocation is not None:
+                self._require_completed_invocation(path, deadline_ns)
             self._check_released_unit_files(path, reference._pin, deadline_ns)
             self._finish_read(reference._generation, deadline_ns)
             _pid1_now(deadline_ns)
+
+    def _require_completed_invocation(self, path: str, deadline_ns: int) -> None:
+        substate = self._property(path, _UNIT_INTERFACE, "SubState", deadline_ns)
+        main_pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
+        job = self._property(path, _UNIT_INTERFACE, "Job", deadline_ns)
+        result = self._property(path, _SERVICE_INTERFACE, "Result", deadline_ns)
+        if (
+            type(substate) is not dbus.String
+            or substate != "dead"
+            or type(main_pid) is not dbus.UInt32
+            or main_pid != 0
+            or type(job) is not dbus.Struct
+            or len(job) != 2
+            or type(job[0]) is not dbus.UInt32
+            or job[0] != 0
+            or type(job[1]) is not dbus.ObjectPath
+            or job[1] != "/"
+            or type(result) is not dbus.String
+            or result != "success"
+        ):
+            _fail("pid1_prior_invocation_incomplete")
 
     @contextmanager
     def _lease_referenced_post_start(
@@ -3024,6 +3068,12 @@ class _RootV1StdioHandoff:
     native_executable_mode: int | None = None
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootNativeCanaryProof:
+    native: NativeCodexCanaryProof
+    invocation_id: str
+
+
 class _RootAgentStartAttempt(_NonTransferable):
     """One private attempt for the Root service's authorized selection.
 
@@ -3047,7 +3097,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         deadline_ns: int,
         listener: socket.socket,
         stdio: _RootV1StdioHandoff | None = None,
-        resume_proof: NativeCodexCanaryProof | None = None,
+        resume_proof: _RootNativeCanaryProof | None = None,
     ) -> None:
         if (
             (
@@ -3059,7 +3109,8 @@ class _RootAgentStartAttempt(_NonTransferable):
             or (
                 resume_proof is not None
                 and (
-                    type(resume_proof) is not NativeCodexCanaryProof
+                    type(resume_proof) is not _RootNativeCanaryProof
+                    or type(resume_proof.native) is not NativeCodexCanaryProof
                     or type(stdio) is not _RootV1StdioHandoff
                     or stdio.openai_relay is None
                 )
@@ -3082,7 +3133,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._closed = False
         self._stdio = stdio
         self._stdio_cancelled = Event()
-        self._canary_proof: NativeCodexCanaryProof | None = None
+        self._canary_proof: _RootNativeCanaryProof | None = None
         self._resume_proof = resume_proof
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
@@ -3428,7 +3479,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         pending: PendingStart,
         mcs_pair: str,
         listener: _V1StdioListener | None,
-    ) -> NativeCodexCanaryProof | None:
+    ) -> _RootNativeCanaryProof | None:
         adapter = _DBusSystemdJobConnection(
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
         )
@@ -3468,7 +3519,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                             )
                             resume = self._resume_proof
                             if resume is None:
-                                canary_proof = proof_canary_model_turn(
+                                native = proof_canary_model_turn(
                                     stream,
                                     credentials,
                                     envelope.codex_selection,
@@ -3480,7 +3531,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                                     ),
                                 )
                             else:
-                                if (resume.model, resume.reasoning) != (
+                                native = resume.native
+                                if (native.model, native.reasoning) != (
                                     envelope.codex_selection.model,
                                     envelope.codex_selection.reasoning,
                                 ):
@@ -3488,13 +3540,15 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 verify_canary_resume(
                                     stream,
                                     credentials,
-                                    resume,
+                                    native,
                                     envelope.principal.mcs_pair,
                                     deadline_ns=self._deadline_ns,
                                     cancelled=self._stdio_cancelled,
                                 )
-                                canary_proof = resume
                             self._check_started_stdio(stream, pidfd)
+                            canary_proof = _RootNativeCanaryProof(
+                                native, post.invocation_id
+                            )
             finally:
                 try:
                     closed = adapter.close_and_wait(self._deadline_ns / 10**9)
@@ -3504,7 +3558,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 _fail("root_agent_start_job_cleanup_unconfirmed")
         return canary_proof
 
-    def _run(self) -> NativeCodexCanaryProof | None:
+    def _run(self) -> _RootNativeCanaryProof | None:
         deadline_ns = self._deadline_ns
         self._require_active()
         _pid1_now(deadline_ns)
@@ -3524,9 +3578,15 @@ class _RootAgentStartAttempt(_NonTransferable):
                 ):
                     _fail("control2_activation_selection_mismatch")
             mcs_pair = binding.identity.mcs_pair
+            resume = self._resume_proof
             with (
                 self._observer.lease_start_unit(
-                    mcs_pair, self._pin, deadline_ns=deadline_ns
+                    mcs_pair,
+                    self._pin,
+                    deadline_ns=deadline_ns,
+                    prior_invocation_id=resume.invocation_id
+                    if resume is not None
+                    else None,
                 ) as reference,
                 self._source.lease_home_parent(deadline_ns=deadline_ns) as (
                     parent_fd,

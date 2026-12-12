@@ -3797,6 +3797,55 @@ def test_pid1_unit_reference_stays_open_across_pre_and_post_until_terminal(
     assert connection.close_calls == 1
 
 
+@pytest.mark.parametrize("drift", [None, "invocation", "job", "main_pid", "result"])
+def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocation(
+    pid1_reference_inputs, drift
+):
+    observer, connection, release = pid1_reference_inputs
+    unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
+    connection.fields.update(
+        {
+            (unit, "InvocationID"): dbus.ByteArray(INVOCATION),
+            (unit, "SubState"): dbus.String("dead"),
+            (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+            (service, "MainPID"): dbus.UInt32(0),
+            (service, "Result"): dbus.String("success"),
+        }
+    )
+    reference = observer.lease_start_unit(
+        PID1_AGENT_MCS,
+        _pid1_reference_pin(release),
+        deadline_ns=PID1_DEADLINE,
+        prior_invocation_id=INVOCATION.hex(),
+    )
+    if drift is None:
+        with reference as current:
+            assert current.pre_start.prior_invocation_id == INVOCATION.hex()
+            current.require_pre_start_current()
+            connection.fields[unit, "InvocationID"] = dbus.ByteArray(b"\x02" * 16)
+            with pytest.raises(RootSystemBusError, match="pid1_unit_drift"):
+                current.require_pre_start_current()
+    else:
+        key, value = {
+            "invocation": ((unit, "InvocationID"), dbus.ByteArray(b"\x02" * 16)),
+            "job": (
+                (unit, "Job"),
+                dbus.Struct((dbus.UInt32(8), dbus.ObjectPath("/job/8"))),
+            ),
+            "main_pid": ((service, "MainPID"), dbus.UInt32(777)),
+            "result": ((service, "Result"), dbus.String("exit-code")),
+        }[drift]
+        connection.fields[key] = value
+        with pytest.raises(
+            RootSystemBusError,
+            match="pid1_pre_state_invalid|pid1_prior_invocation_incomplete",
+        ):
+            with reference:
+                pytest.fail("a previous or occupied invocation must be refused")
+    assert not connection.reference
+    assert connection.close_calls == 1
+
+
 @pytest.mark.parametrize(
     ("property_name", "drift"),
     [

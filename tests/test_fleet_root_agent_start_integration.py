@@ -986,10 +986,11 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     stream = object()
     calls = []
     selection = AgentStartCodexSelection("gpt-6-sol", "low")
+    native_proof = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, True, "thread-owned-by-first-start"
+    )
     attempt._resume_proof = (
-        system_bus.NativeCodexCanaryProof(
-            "gpt-6-sol", "low", True, True, "thread-owned-by-first-start"
-        )
+        system_bus._RootNativeCanaryProof(native_proof, "1" * 32)
         if phase == "resume"
         else None
     )
@@ -997,7 +998,10 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         codex_selection=selection, principal=SimpleNamespace(mcs_pair="c1,c9")
     )
     post = SimpleNamespace(
-        main_process=SimpleNamespace(pid=12), agent_uid=345, agent_gid=345
+        main_process=SimpleNamespace(pid=12),
+        agent_uid=345,
+        agent_gid=345,
+        invocation_id="2" * 32,
     )
 
     def run_job(*_args):
@@ -1025,9 +1029,10 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         assert calls == ["agent validated"]
         with authorize_turn():
             calls.append("one model turn")
+        return native_proof
 
     def resume(channel, credentials, proof, mcs_pair, **options):
-        assert phase == "resume" and proof is attempt._resume_proof
+        assert phase == "resume" and proof is native_proof
         assert channel is stream and credentials == (12, 345, 345)
         assert proof.thread_id == "thread-owned-by-first-start" and mcs_pair == "c1,c9"
         assert options["deadline_ns"] == attempt._deadline_ns
@@ -1058,7 +1063,8 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     pending = SimpleNamespace(unit_name="the-hive-agent@c1,c9.service")
     if failure is None:
         proof = attempt._run_prepared(object(), pending, "c1,c9", object())
-        assert proof is attempt._resume_proof
+        assert proof.native is native_proof
+        assert proof.invocation_id == post.invocation_id
         effect = (
             ["turn authorized", "one model turn"]
             if phase == "turn"
