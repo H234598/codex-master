@@ -17,6 +17,7 @@ import select
 import signal
 import socket
 import stat
+import sys
 from threading import Event, Lock, Thread, current_thread, main_thread
 from time import monotonic_ns, sleep
 from typing import Callable, Iterator, Literal, Protocol, TypeGuard
@@ -3341,6 +3342,15 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
+def _report_control2_failure(error: Exception) -> None:
+    code = error.code if type(error) is RootSystemBusError else type(error).__name__
+    if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
+        try:
+            print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+
 class _RootAgentStartAttempt(_NonTransferable):
     """One private attempt for the Root service's authorized selection.
 
@@ -3996,7 +4006,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                     _pid1_now(self._deadline_ns)
                     self._canary_proof = canary_proof
                     return _started_dynamic_teamlead_control2_result()
-        except Exception:
+        except Exception as error:
+            if self._activation_binding is not None:
+                _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
 
     def _resume_completed_canary(
@@ -5120,8 +5132,8 @@ class HomeBrokerControlService(dbus.service.Object):
                 ingress.require_live_locked(self._host)
             attempt._bind_control2(ingress, ingress.activity)
             result = attempt.run()
-        except Exception:
-            pass
+        except Exception as error:
+            _report_control2_failure(error)
         finally:
             GLib.idle_add(self._complete_control2, ingress, message, result)
 
