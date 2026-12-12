@@ -250,10 +250,11 @@ class _V1StdioListener:
     def _node_info(self) -> os.stat_result:
         return os.stat(_NODE_NAME, dir_fd=self._directory_fd, follow_symlinks=False)
 
-    def _check_node(self, info: os.stat_result, *, qualified: bool = True) -> None:
+    def _describe_node(
+        self, info: os.stat_result, *, qualified: bool = True
+    ) -> tuple[int, int]:
         if (
-            (info.st_dev, info.st_ino) != self._node
-            or not stat.S_ISSOCK(info.st_mode)
+            not stat.S_ISSOCK(info.st_mode)
             or info.st_nlink != 1
             or info.st_uid != self._owner_uid
             or (
@@ -262,19 +263,36 @@ class _V1StdioListener:
             )
         ):
             raise StdioBoundaryError("stdio_node_changed")
+        return info.st_dev, info.st_ino
+
+    def _check_node(self, info: os.stat_result, *, qualified: bool = True) -> None:
+        if self._describe_node(info, qualified=qualified) != self._node:
+            raise StdioBoundaryError("stdio_node_changed")
 
     def _close_listener(self) -> None:
-        self._listener.close()
-        if self._node is not None:
+        try:
             try:
+                # A successful bind may be interrupted before the first inode
+                # capture. Recover only from the same, still-current directory.
+                if (
+                    self._node is None
+                    and self._listener.fileno() >= 0
+                    and self._listener.getsockname()
+                    == os.path.join(self._directory_path, _NODE_NAME)
+                ):
+                    self._check_directory()
+                    self._node = self._describe_node(self._node_info(), qualified=False)
+            finally:
+                self._listener.close()
+            if self._node is not None:
                 # The root-controlled directory and exclusive owner serialize
                 # writers. An unrelated inode must be left alone.
                 self._check_node(self._node_info(), qualified=False)
                 os.unlink(_NODE_NAME, dir_fd=self._directory_fd)
-            except OSError:
-                raise StdioBoundaryError("stdio_node_cleanup_unconfirmed") from None
-            finally:
-                self._node = None
+        except (OSError, StdioBoundaryError):
+            raise StdioBoundaryError("stdio_node_cleanup_unconfirmed") from None
+        finally:
+            self._node = None
 
     @contextmanager
     def accept_once(self) -> Iterator[_AcceptedV1Stdio]:
@@ -377,13 +395,14 @@ def _lease_v1_stdio_listener(
                 pass
             else:
                 raise StdioBoundaryError("stdio_listener_in_use")
-            listener.bind(absolute_path)
-            owner._check_directory()
-            node = owner._node_info()
-            owner._node = (node.st_dev, node.st_ino)
             try:
+                listener.bind(absolute_path)
                 with _path_fd(_NODE_NAME, 0, dir_fd=directory_fd) as node_fd:
-                    owner._check_node(os.fstat(node_fd), qualified=False)
+                    owner._check_directory()
+                    owner._node = owner._describe_node(
+                        os.fstat(node_fd), qualified=False
+                    )
+                    owner._check_node(owner._node_info(), qualified=False)
                     alias = f"/proc/self/fd/{node_fd}"
                     os.chown(alias, -1, group_id)
                     os.chmod(alias, 0o660)

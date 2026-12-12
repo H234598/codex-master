@@ -67,14 +67,16 @@ def prepared(case, io, monkeypatch):
 
 
 @pytest.fixture
-def endpoint(tmp_path):
-    parent = tmp_path / "r"
-    parent.mkdir(mode=0o750)
+def endpoint(tmp_path_factory):
+    parent = tmp_path_factory.mktemp("u")
+    parent.chmod(0o750)
+    path = parent / "v1-stdio.sock"
+    if len(os.fsencode(path)) >= 108:
+        pytest.fail(
+            "Use a shorter pytest --basetemp in the project scratch for Unix sockets"
+        )
     info = parent.stat()
-    return (
-        parent / "v1-stdio.sock",
-        DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
-    )
+    return path, DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
 
 
 def _listener(endpoint, prepared, *, cancelled=None, seconds=2, enforcement=None):
@@ -300,6 +302,96 @@ def test_wrong_directory_metadata_and_accept_deadline_fail_closed(endpoint, prep
                 with pytest.raises(stdio.StdioBoundaryError):
                     with listener.accept_once():
                         pytest.fail("claim unexpectedly accepted")
+            assert not path.exists()
+
+        worker.submit(owner).result(3)
+
+
+@pytest.mark.parametrize("metadata", ["_check_directory", "_node_info"])
+def test_post_bind_metadata_failure_cleans_own_endpoint_for_retry(
+    endpoint, prepared, monkeypatch, metadata
+):
+    path, _ = endpoint
+    observe = getattr(stdio._V1StdioListener, metadata)
+    failed = False
+
+    def fail_after_bind(owner):
+        nonlocal failed
+        if not failed and path.is_socket():
+            failed = True
+            raise OSError("injected post-bind metadata failure")
+        return observe(owner)
+
+    monkeypatch.setattr(stdio._V1StdioListener, metadata, fail_after_bind)
+    with ThreadPoolExecutor(1) as worker:
+
+        def owner():
+            with pytest.raises(
+                stdio.StdioBoundaryError, match="stdio_listener_unavailable"
+            ):
+                with _listener(endpoint, prepared):
+                    pytest.fail("post-bind metadata failure did not stop setup")
+            assert failed
+            assert not path.exists()
+            with _listener(endpoint, prepared):
+                assert path.is_socket()
+            assert not path.exists()
+
+        worker.submit(owner).result(3)
+
+
+def test_post_bind_directory_replacement_preserves_foreign_endpoint(
+    endpoint, prepared, monkeypatch
+):
+    path, _ = endpoint
+    initial = path.parent
+    moved = initial.with_name(initial.name + "-old")
+    check_directory = stdio._V1StdioListener._check_directory
+    swapped = False
+
+    def replace_after_bind(owner):
+        nonlocal swapped
+        if not swapped and path.is_socket():
+            swapped = True
+            initial.rename(moved)
+            initial.mkdir(mode=0o750)
+            path.write_bytes(b"untouched replacement")
+        return check_directory(owner)
+
+    monkeypatch.setattr(stdio._V1StdioListener, "_check_directory", replace_after_bind)
+    with ThreadPoolExecutor(1) as worker:
+
+        def owner():
+            with pytest.raises(
+                stdio.StdioBoundaryError, match="stdio_node_cleanup_unconfirmed"
+            ):
+                with _listener(endpoint, prepared):
+                    pytest.fail("a replaced directory reached listen")
+
+        worker.submit(owner).result(3)
+    assert swapped
+    assert path.read_bytes() == b"untouched replacement"
+    assert (moved / path.name).is_socket()
+
+
+def test_interruption_after_kernel_bind_still_owns_endpoint_cleanup(
+    endpoint, prepared, monkeypatch
+):
+    path, _ = endpoint
+    kernel_bind = socket.socket.bind
+
+    def interrupt_after_bind(listener, address):
+        kernel_bind(listener, address)
+        if address == str(path):
+            raise KeyboardInterrupt
+
+    monkeypatch.setattr(socket.socket, "bind", interrupt_after_bind)
+    with ThreadPoolExecutor(1) as worker:
+
+        def owner():
+            with pytest.raises(KeyboardInterrupt):
+                with _listener(endpoint, prepared):
+                    pytest.fail("interrupted listener was published")
             assert not path.exists()
 
         worker.submit(owner).result(3)
