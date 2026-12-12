@@ -270,7 +270,7 @@ def test_root_control_module_never_constructs_transport_or_imports_root_service(
 
 
 @pytest.fixture
-def wire_control2():
+def wire_control2(request, tmp_path):
     import dbus
     from dbus.mainloop.glib import DBusGMainLoop
     from gi.repository import GLib
@@ -278,8 +278,40 @@ def wire_control2():
     import subprocess
     from threading import Event, Thread
 
+    configuration_args = ["--session"]
+    if getattr(request, "param", False):
+        import grp
+        import os
+        import pwd
+        from uuid import uuid4
+        from xml.etree import ElementTree as xml
+
+        source = (
+            Path(__file__).parents[1]
+            / "systemd/v2/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf"
+        )
+        deployment = xml.parse(source).getroot()
+        owner = deployment.find("./policy[@user='root']")
+        allowed = deployment.find("./policy[@group='the-hive-broker']")
+        assert owner is not None and allowed is not None
+        # Test the production rules on a private daemon with the fixture's
+        # existing local user and primary group.
+        owner.set("user", pwd.getpwuid(os.getuid()).pw_name)
+        allowed.set("group", grp.getgrgid(os.getgid()).gr_name)
+        fixture = xml.Element("busconfig")
+        xml.SubElement(fixture, "type").text = "session"
+        xml.SubElement(fixture, "listen").text = f"unix:abstract=hive-acl-{uuid4().hex}"
+        baseline = xml.SubElement(fixture, "policy", context="default")
+        xml.SubElement(baseline, "allow", send_destination="*")
+        xml.SubElement(baseline, "allow", receive_sender="*")
+        xml.SubElement(baseline, "deny", own="*")
+        fixture.extend(deployment)
+        config_path = tmp_path / "bus.conf"
+        xml.ElementTree(fixture).write(config_path)
+        configuration_args = [f"--config-file={config_path}"]
+
     daemon = subprocess.Popen(
-        ["dbus-daemon", "--session", "--nofork", "--print-address=1"],
+        ["dbus-daemon", *configuration_args, "--nofork", "--print-address=1"],
         stdout=subprocess.PIPE,
         text=True,
     )
@@ -449,6 +481,52 @@ def test_unused_connection_lease_cannot_be_used_after_exit(wire_control2):
     assert gateway.get_is_connected()
     assert control.start_dynamic_teamlead() == INVALID
     assert requests == []
+
+
+@pytest.mark.parametrize("wire_control2", [True], indirect=True)
+def test_v2_bus_policy_allows_exact_control2_to_unique_owner_only(wire_control2):
+    import os
+    import dbus
+    from dbus.lowlevel import MethodCallMessage
+    from time import monotonic_ns
+    from the_hive.dynamic_teamlead_root_ipc import lease_system_bus_start_control
+
+    root, gateway, _foreign, bus_id, replies, requests = wire_control2
+    destination = root.get_unique_name()
+    path = "/org/the_hive/HomeBrokerControl"
+    interface = "org.the_hive.HomeBrokerControl2"
+    for rejected in (
+        MethodCallMessage(destination, path, interface, "Introspect"),
+        MethodCallMessage(
+            destination, path, "org.the_hive.HomeBrokerControl", "StartDynamicTeamlead"
+        ),
+        MethodCallMessage(
+            destination, path + "/Other", interface, "StartDynamicTeamlead"
+        ),
+    ):
+        with pytest.raises(dbus.DBusException) as error:
+            gateway.send_message_with_reply_and_block(rejected, 2)
+        assert error.value.get_dbus_name() == "org.freedesktop.DBus.Error.AccessDenied"
+    with open(os.devnull, "rb") as descriptor:
+        rejected = MethodCallMessage(
+            destination, path, interface, "StartDynamicTeamlead"
+        )
+        rejected.append(descriptor.fileno(), signature="h")
+        with pytest.raises(dbus.DBusException) as error:
+            gateway.send_message_with_reply_and_block(rejected, 2)
+        assert error.value.get_dbus_name() == "org.freedesktop.DBus.Error.AccessDenied"
+    assert requests == []
+
+    replies.put(("uss", (dbus.UInt32(2), "started", "none"), "reply"))
+    with lease_system_bus_start_control(
+        gateway,
+        bus_id=bus_id,
+        gateway_owner=gateway.get_unique_name(),
+        root_owner=destination,
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+    ) as control:
+        assert control.start_dynamic_teamlead() == STARTED
+    assert len(requests) == 1 and requests[0][0] == destination
 
 
 def test_replacement_after_preflight_never_receives_start(wire_control2, monkeypatch):
