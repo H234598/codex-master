@@ -16,7 +16,9 @@ from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     FdStat,
+    PidfdIdentity,
     _validate_directory_identity,
+    _validate_pidfd_identity,
 )
 from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_GENERATION,
@@ -78,8 +80,9 @@ class Pid1PostStart:
 
     started_at_ns is the observed start of this invocation in the same
     monotonic clock domain, not the unit's transition to active or job success.
-    The observer must bind the unit generation, cgroup identity and assigned
-    runtime UID/GID to that invocation using an independent trusted source.
+    The observer must bind the unit generation, cgroup identity, assigned
+    runtime UID/GID and main process identity to that invocation using an
+    independent trusted source.
     The separate peer observation comes from the claimant's pidfd-associated
     process, credentials and security label.
     """
@@ -92,6 +95,7 @@ class Pid1PostStart:
     started_at_ns: int
     agent_uid: int
     agent_gid: int
+    main_process: PidfdIdentity
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -231,6 +235,8 @@ def _require_peer(
         type(peer) is not AgentStartPeerObservation
         or not _is_bounded(peer.pid, 1, 2**31 - 1)
         or not _is_bounded(peer.start_time, 1, 2**64 - 1)
+        or peer.pid != post.main_process.pid
+        or peer.start_time != post.main_process.start_time
         or type(peer.uid) is not int
         or peer.uid != post.agent_uid
         or type(peer.gid) is not int
@@ -395,6 +401,12 @@ class PendingStart:
                 or not submitted_at_ns < post.started_at_ns <= now
             ):
                 raise PendingStartError("pending_start_pid1_observation_invalid")
+            try:
+                _validate_pidfd_identity(post.main_process)
+            except ValueError:
+                raise PendingStartError(
+                    "pending_start_pid1_observation_invalid"
+                ) from None
             principal = _principal_for(self._binding, post)
             if principal.invocation_id in ("0" * 32, self._pre.prior_invocation_id):
                 raise PendingStartError("pending_start_invocation_stale")

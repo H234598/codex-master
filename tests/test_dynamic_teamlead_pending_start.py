@@ -18,7 +18,11 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadDigestV2,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
-from the_hive.fleet_home_broker_linux import AgentStartPeerObservation, FdStat
+from the_hive.fleet_home_broker_linux import (
+    AgentStartPeerObservation,
+    FdStat,
+    PidfdIdentity,
+)
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity, PrincipalBinding
 
 
@@ -80,7 +84,9 @@ def case():
     return (
         binding,
         Pid1PreStart(UNIT, "inactive", PRIOR, 10),
-        Pid1PostStart(UNIT, INVOCATION, 30, 40, 50, 31, 61184, 61185),
+        Pid1PostStart(
+            UNIT, INVOCATION, 30, 40, 50, 31, 61184, 61185, PidfdIdentity(101, 200)
+        ),
         AgentStartPeerObservation(
             101,
             61184,
@@ -233,6 +239,8 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
         ("uid", 0),
         ("gid", True),
         ("start_time", 0),
+        ("pid", 102),
+        ("start_time", 201),
         ("invocation_id", PRIOR),
         ("cgroup_dev", 99),
         ("cgroup_ino", 99),
@@ -244,8 +252,25 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
 def test_peer_must_match_independent_pid1_observation(field, value, case, io):
     record = prepare(case, io)
     submit(record, io)
+    if field in {"pid", "start_time"}:
+        io[0].before_stat = lambda: pytest.fail("claim reached Home FD verification")
     with pytest.raises(PendingStartError):
         claim(record, case, peer=replace(case[3], **{field: value}))
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize(
+    "main_process",
+    [None, (101, 200), PidfdIdentity(True, 200), PidfdIdentity(101, 2**64)],
+)
+def test_post_start_requires_valid_typed_main_process(main_process, case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    post = replace(case[2], main_process=main_process)
+
+    with pytest.raises(PendingStartError, match="pending_start_pid1_observation_invalid"):
+        claim(record, case, post=post)
+
     assert_closed_once(io)
 
 

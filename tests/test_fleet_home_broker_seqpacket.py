@@ -1422,6 +1422,7 @@ def test_public_surface_is_exact() -> None:
         "admit_connected_seqpacket_peer",
         "receive_admitted_seqpacket_request",
         "reattest_agent_start_peer",
+        "reattest_pre_envelope_agent_start_peer",
         "reattest_seqpacket_peer",
     )
 
@@ -2635,6 +2636,82 @@ def test_agent_start_peer_reattestation_binds_so_peercred_and_peersec():
     assert result.selinux_context == EXPECTED_LABEL[:-1].decode("utf-8")
     assert ("peer_credentials",) in events
     assert ("peer_security_context",) in events
+
+
+@pytest.mark.parametrize("peer_pid", [PEER_PID, PEER_PID + 1], ids=["main", "sibling"])
+def test_pre_envelope_seqpacket_accepts_only_the_pinned_main_process(peer_pid):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    events: list[tuple[object, ...]] = []
+    operations = RecordingOperations(events, credentials=(peer_pid, 1000, 1001))
+    linux_operations = RecordingLinuxOperations(
+        events,
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        pid_identity=PidfdIdentity(peer_pid, START_TIME),
+    )
+    expected_main = PidfdIdentity(PEER_PID, START_TIME)
+
+    if peer_pid != PEER_PID:
+        with pytest.raises(SeqpacketPeerError):
+            seqpacket.reattest_pre_envelope_agent_start_peer(
+                operations, linux_operations, "c0,c1", expected_main
+            )
+        assert not any(event[0] == "pidfd_open" for event in events)
+        return
+
+    observation = seqpacket.reattest_pre_envelope_agent_start_peer(
+        operations, linux_operations, "c0,c1", expected_main
+    )
+    assert (observation.pid, observation.start_time) == (PEER_PID, START_TIME)
+    assert (observation.uid, observation.gid) == (1000, 1001)
+    assert observation.unit_name == unit_name
+
+
+@pytest.mark.parametrize(
+    ("mcs", "expected_main"),
+    [
+        ("c01,c2", PidfdIdentity(PEER_PID, START_TIME)),
+        ("c0,c1", None),
+        ("c0,c1", PidfdIdentity(True, START_TIME)),
+        ("c0,c1", PidfdIdentity(PEER_PID, 0)),
+    ],
+)
+def test_pre_envelope_seqpacket_denies_invalid_expectations_before_effects(
+    mcs, expected_main
+):
+    events: list[tuple[object, ...]] = []
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_pre_envelope_agent_start_peer(
+            RecordingOperations(events),
+            RecordingLinuxOperations(events),
+            mcs,
+            expected_main,
+        )
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"family": socket.AF_INET},
+        {"kind": socket.SOCK_STREAM},
+        {"credentials": (PEER_PID, True, 1001)},
+        {"enforcing": False},
+        {"context": b"other_u:system_r:the_hive_agent_t:s0:c0,c1\0"},
+    ],
+)
+def test_pre_envelope_seqpacket_rejects_unqualified_socket_before_linux_access(changes):
+    events: list[tuple[object, ...]] = []
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_pre_envelope_agent_start_peer(
+            RecordingOperations(events, **changes),
+            RecordingLinuxOperations(events),
+            "c0,c1",
+            PidfdIdentity(PEER_PID, START_TIME),
+        )
+    assert not any(event[0] == "pidfd_open" for event in events)
 
 
 @pytest.mark.parametrize(

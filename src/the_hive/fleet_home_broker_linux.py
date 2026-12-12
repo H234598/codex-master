@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Iterator, Protocol
 
 from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvelope,
@@ -199,7 +200,9 @@ def _validate_principal(value: object) -> PrincipalBinding:
         raise LinuxBoundaryError("expected principal binding is invalid") from exc
 
 
-def _validate_pidfd_identity(value: object, expected_pid: int) -> PidfdIdentity:
+def _validate_pidfd_identity(
+    value: object, expected_pid: int | None = None
+) -> PidfdIdentity:
     if type(value) is not PidfdIdentity:
         raise LinuxBoundaryError("pidfd identity is invalid")
     _positive_integer(value.pid, "pidfd identity pid")
@@ -209,7 +212,7 @@ def _validate_pidfd_identity(value: object, expected_pid: int) -> PidfdIdentity:
         1,
         MAX_CHPB_GENERATION,
     )
-    if value.pid != expected_pid:
+    if expected_pid is not None and value.pid != expected_pid:
         raise LinuxBoundaryError("pidfd identity pid was reused or exited")
     return value
 
@@ -541,65 +544,44 @@ def _fail_agent_start_cleanup(
 
 
 def _validate_agent_start_peer_observation(
-    value: object,
-    peer_pid: int,
-    peer_uid: int,
-    peer_gid: int,
-    expected: AgentStartEnvelope,
-) -> AgentStartPeerObservation:
-    if type(value) is not AgentStartPeerObservation:
-        raise LinuxBoundaryError("agent start peer observation is invalid")
-    _positive_integer(peer_pid, "peer pid")
-    _strict_integer(peer_uid, "peer uid", 0, 2**32 - 1)
-    _strict_integer(peer_gid, "peer gid", 0, 2**32 - 1)
-    _positive_integer(value.pid, "observation pid")
-    _positive_integer(value.start_time, "observation start time")
-    _strict_integer(value.cgroup_dev, "observation cgroup dev", 0, MAX_CHPB_DEVICE)
-    _strict_integer(value.cgroup_ino, "observation cgroup ino", 1, MAX_CHPB_INODE)
-    _positive_integer(value.service_generation, "observation service generation")
-    _strict_text(value.unit_name, "observation unit name")
+    observation: AgentStartPeerObservation,
+    expected_unit_name: str,
+    expected_mcs_pair: str,
+) -> None:
+    _positive_integer(observation.service_generation, "observation service generation")
     try:
-        _digest(value.invocation_id, 32)
-        _mcs(value.mcs_pair)
+        _digest(observation.invocation_id, 32)
+        _mcs(observation.mcs_pair)
     except Exception as exc:
         raise LinuxBoundaryError("agent start peer fields are invalid") from exc
     if (
-        value.pid != peer_pid
-        or value.uid != peer_uid
-        or value.gid != peer_gid
-        or value.cgroup_dev != expected.principal.cgroup_dev
-        or value.cgroup_ino != expected.principal.cgroup_ino
-        or value.unit_name != agent_unit_name_for_mcs(expected.principal.mcs_pair)
-        or value.invocation_id != expected.principal.invocation_id
-        or value.service_generation != expected.principal.unit_generation
-        or value.mcs_pair != expected.principal.mcs_pair
-        or value.selinux_context
-        != f"system_u:system_r:the_hive_agent_t:s0:{expected.principal.mcs_pair}"
+        observation.unit_name != expected_unit_name
+        or observation.mcs_pair != expected_mcs_pair
     ):
         raise LinuxBoundaryError("agent start peer observation drifted")
-    return value
 
 
-def _observe_agent_start_peer_with_identity(
+@contextmanager
+def _observe_agent_start_peer(
     operations: LinuxOperations,
     peer_pid: int,
     peer_uid: int,
     peer_gid: int,
-    expected: AgentStartEnvelope,
+    expected_mcs_pair: str,
     selinux_context: str,
-) -> tuple[AgentStartPeerObservation, PidfdIdentity]:
-    """Read one envelope-bound peer using only injected Linux operations."""
+    *,
+    expected_main: PidfdIdentity | None = None,
+) -> Iterator[AgentStartPeerObservation]:
+    """Keep observation FDs owned until the caller has checked its binding."""
 
-    if type(expected) is not AgentStartEnvelope:
-        raise LinuxBoundaryError("agent start envelope is invalid")
     try:
-        validate_chpb_message(expected)
+        expected_unit_name = agent_unit_name_for_mcs(expected_mcs_pair)
     except Exception as exc:
-        raise LinuxBoundaryError("agent start envelope is invalid") from exc
+        raise LinuxBoundaryError("agent start expected MCS pair is invalid") from exc
     if (
         type(selinux_context) is not str
         or selinux_context
-        != f"system_u:system_r:the_hive_agent_t:s0:{expected.principal.mcs_pair}"
+        != f"system_u:system_r:the_hive_agent_t:s0:{expected_mcs_pair}"
     ):
         raise LinuxBoundaryError("agent start SELinux context is invalid")
     _positive_integer(peer_pid, "peer pid")
@@ -610,7 +592,7 @@ def _observe_agent_start_peer_with_identity(
         pidfd, owned_fds = _acquire_agent_start_fd(
             operations.pidfd_open(peer_pid, 0), owned_fds
         )
-        identity = _pidfd_guard(operations, pidfd, peer_pid, None, None, None)
+        identity = _pidfd_guard(operations, pidfd, peer_pid, None, None, expected_main)
         proc_fd, owned_fds = _acquire_agent_start_fd(
             operations.open_pinned_proc_pid(pidfd, peer_pid, identity), owned_fds
         )
@@ -708,8 +690,9 @@ def _observe_agent_start_peer_with_identity(
             selinux_context,
         )
         _validate_agent_start_peer_observation(
-            observation, peer_pid, peer_uid, peer_gid, expected
+            observation, expected_unit_name, expected_mcs_pair
         )
+        yield observation
     except LinuxBoundaryError as exc:
         _fail_agent_start_cleanup(operations, owned_fds, str(exc), exc)
     except Exception as exc:
@@ -720,7 +703,6 @@ def _observe_agent_start_peer_with_identity(
             exc,
         )
     _close_agent_start_fds(operations, owned_fds)
-    return observation, identity
 
 
 def observe_agent_start_peer(
@@ -733,10 +715,51 @@ def observe_agent_start_peer(
 ) -> AgentStartPeerObservation:
     """Return one fully validated, pidfd-bound V2 peer observation."""
 
-    observation, _ = _observe_agent_start_peer_with_identity(
-        operations, peer_pid, peer_uid, peer_gid, expected, selinux_context
-    )
-    return observation
+    if type(expected) is not AgentStartEnvelope:
+        raise LinuxBoundaryError("agent start envelope is invalid")
+    try:
+        validate_chpb_message(expected)
+    except Exception as exc:
+        raise LinuxBoundaryError("agent start envelope is invalid") from exc
+    principal = expected.principal
+    with _observe_agent_start_peer(
+        operations, peer_pid, peer_uid, peer_gid, principal.mcs_pair, selinux_context
+    ) as observation:
+        if (
+            observation.cgroup_dev != principal.cgroup_dev
+            or observation.cgroup_ino != principal.cgroup_ino
+            or observation.invocation_id != principal.invocation_id
+            or observation.service_generation != principal.unit_generation
+        ):
+            raise LinuxBoundaryError("agent start peer observation drifted")
+        return observation
+
+
+def observe_pre_envelope_agent_start_peer(
+    operations: LinuxOperations,
+    peer_pid: int,
+    peer_uid: int,
+    peer_gid: int,
+    expected_mcs_pair: str,
+    expected_main: PidfdIdentity,
+    selinux_context: str,
+) -> AgentStartPeerObservation:
+    """Read a peer against a trusted logical MCS and independent main identity.
+
+    The producer must independently establish the socket-to-process binding.
+    """
+
+    _validate_pidfd_identity(expected_main, peer_pid)
+    with _observe_agent_start_peer(
+        operations,
+        peer_pid,
+        peer_uid,
+        peer_gid,
+        expected_mcs_pair,
+        selinux_context,
+        expected_main=expected_main,
+    ) as observation:
+        return observation
 
 
 __all__ = [
@@ -750,4 +773,5 @@ __all__ = [
     "attest_peer_principal",
     "open_pinned_child_directory",
     "observe_agent_start_peer",
+    "observe_pre_envelope_agent_start_peer",
 ]

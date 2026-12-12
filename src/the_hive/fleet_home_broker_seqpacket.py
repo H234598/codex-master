@@ -13,9 +13,12 @@ from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     LinuxOperations,
     PeerSnapshot,
+    PidfdIdentity,
     _attest_peer_principal_with_identity,
     _observe_peer_snapshot_with_identity,
+    _validate_pidfd_identity,
     observe_agent_start_peer,
+    observe_pre_envelope_agent_start_peer,
 )
 from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvelope,
@@ -25,6 +28,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     PrincipalBinding,
     QueryTransactionRequest,
+    _mcs,
     decode_chpb_message,
     validate_principal_binding,
     validate_chpb_message,
@@ -371,6 +375,24 @@ def reattest_seqpacket_peer(
         raise SeqpacketPeerError("seqpacket peer attestation failed") from None
 
 
+def _read_agent_start_socket_evidence(
+    operations: SeqpacketPeerOperations, expected_mcs_pair: str
+) -> tuple[int, int, int, str]:
+    family = operations.socket_family()
+    if type(family) is not socket.AddressFamily or family is not socket.AF_UNIX:
+        raise ValueError
+    kind = operations.socket_type()
+    if type(kind) is not socket.SocketKind or kind is not socket.SOCK_SEQPACKET:
+        raise ValueError
+    pid, uid, gid = _credentials(operations.peer_credentials())
+    if operations.selinux_enforcing() is not True:
+        raise ValueError
+    selinux_context = _agent_start_security_context(
+        operations.peer_security_context(), expected_mcs_pair
+    )
+    return pid, uid, gid, selinux_context
+
+
 def reattest_agent_start_peer(
     operations: SeqpacketPeerOperations,
     linux_operations: LinuxOperations,
@@ -382,22 +404,42 @@ def reattest_agent_start_peer(
         if type(expected) is not AgentStartEnvelope:
             raise ValueError
         validate_chpb_message(expected)
-        family = operations.socket_family()
-        if type(family) is not socket.AddressFamily or family is not socket.AF_UNIX:
-            raise ValueError
-        kind = operations.socket_type()
-        if type(kind) is not socket.SocketKind or kind is not socket.SOCK_SEQPACKET:
-            raise ValueError
-        pid, uid, gid = _credentials(operations.peer_credentials())
-        if operations.selinux_enforcing() is not True:
-            raise ValueError
-        selinux_context = _agent_start_security_context(
-            operations.peer_security_context(), expected.principal.mcs_pair
+        pid, uid, gid, selinux_context = _read_agent_start_socket_evidence(
+            operations, expected.principal.mcs_pair
         )
-        observation = observe_agent_start_peer(
+        return observe_agent_start_peer(
             linux_operations, pid, uid, gid, expected, selinux_context
         )
-        return observation
+    except Exception:
+        raise SeqpacketPeerError("agent start peer attestation failed") from None
+
+
+def reattest_pre_envelope_agent_start_peer(
+    operations: SeqpacketPeerOperations,
+    linux_operations: LinuxOperations,
+    expected_mcs_pair: str,
+    expected_main: PidfdIdentity,
+) -> AgentStartPeerObservation:
+    """Read injected peer evidence using the trusted MCS and main process pin.
+
+    The operation producer must independently bind the socket to the process.
+    """
+
+    try:
+        _mcs(expected_mcs_pair)
+        _validate_pidfd_identity(expected_main)
+        pid, uid, gid, selinux_context = _read_agent_start_socket_evidence(
+            operations, expected_mcs_pair
+        )
+        return observe_pre_envelope_agent_start_peer(
+            linux_operations,
+            pid,
+            uid,
+            gid,
+            expected_mcs_pair,
+            expected_main,
+            selinux_context,
+        )
     except Exception:
         raise SeqpacketPeerError("agent start peer attestation failed") from None
 
@@ -414,5 +456,6 @@ __all__ = (
     "admit_connected_seqpacket_peer",
     "receive_admitted_seqpacket_request",
     "reattest_agent_start_peer",
+    "reattest_pre_envelope_agent_start_peer",
     "reattest_seqpacket_peer",
 )
