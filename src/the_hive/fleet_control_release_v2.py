@@ -60,6 +60,7 @@ _ROOT_HELPER_MODES = {
 }
 _CANARY_HELPER_MODES = {
     **_ROOT_HELPER_MODES,
+    "systemd/libexec/the-hive-control-gateway": 0o755,
     "systemd/libexec/the-hive-v1-openai-relay": 0o755,
 }
 _SELINUX_POLICY_MODES = {
@@ -71,6 +72,8 @@ _CANARY_SYSTEMD_MODES = {
     **_SYSTEMD_UNIT_MODES,
     **dict.fromkeys(
         (
+            "systemd/system/the-hive-control-gateway.service",
+            "systemd/system/the-hive-control-gateway.socket",
             "systemd/system/the-hive-v1-openai-relay.socket",
             "systemd/system/the-hive-v1-openai-relay.service",
             "systemd/system/the-hive-v1-openai-namespace.service",

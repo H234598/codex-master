@@ -1,0 +1,24 @@
+[Unit]
+Description=The Hive V2 Control Gateway
+After=the-hive-home-broker.service the-hive-control-gateway.socket
+Requires=the-hive-home-broker.service
+BindsTo=the-hive-control-gateway.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+DynamicUser=yes
+SupplementaryGroups=the-hive-broker
+Sockets=the-hive-control-gateway.socket
+LoadCredential=v1-control-gateway:/run/the-hive-home-broker/v1-control-gateway.json
+WorkingDirectory=/var/empty
+ExecStart=/usr/libexec/the-hive-control-gateway
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=

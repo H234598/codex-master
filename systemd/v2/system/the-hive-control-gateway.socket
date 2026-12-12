@@ -1,0 +1,15 @@
+[Unit]
+Description=The Hive V2 Control Gateway socket
+AssertPathIsDirectory=/run/the-hive-home-broker
+AssertPathIsSymbolicLink=!/run/the-hive-home-broker
+
+[Socket]
+ListenSequentialPacket=/run/the-hive-home-broker/control-gateway.sock
+SocketUser=root
+SocketGroup=the-hive-broker
+SocketMode=0660
+FileDescriptorName=the-hive-control-gateway.socket
+PassCredentials=yes
+Service=the-hive-control-gateway.service
+Accept=no
+RemoveOnStop=yes

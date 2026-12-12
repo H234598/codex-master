@@ -164,8 +164,8 @@ def _require_root_directory(fd: int) -> None:
         raise CanaryProxyError("relay_credential_unavailable")
 
 
-def _read_systemd_binding() -> bytes:
-    if os.environ.get("CREDENTIALS_DIRECTORY") != _CREDENTIALS:
+def _read_systemd_binding(*, unit: str = _UNIT, name: str = _CREDENTIAL) -> bytes:
+    if os.environ.get("CREDENTIALS_DIRECTORY") != f"/run/credentials/{unit}":
         raise CanaryProxyError("relay_credential_unavailable")
     with (
         _open("/", _DIRECTORY_FLAGS) as root,
@@ -175,13 +175,13 @@ def _read_systemd_binding() -> bytes:
         for parent in (root, run, credentials):
             _require_root_directory(parent)
         allowed_uids = {0, os.geteuid()}
-        with _open(_UNIT, _DIRECTORY_FLAGS, credentials) as directory:
+        with _open(unit, _DIRECTORY_FLAGS, credentials) as directory:
             if (
                 os.fstat(directory).st_uid not in allowed_uids
                 or not os.fstatvfs(directory).f_flag & os.ST_RDONLY
             ):
                 raise CanaryProxyError("relay_credential_unavailable")
-            with _open(_CREDENTIAL, _FILE_FLAGS, directory) as fd:
+            with _open(name, _FILE_FLAGS, directory) as fd:
                 info = os.fstat(fd)
                 if (
                     not stat.S_ISREG(info.st_mode)

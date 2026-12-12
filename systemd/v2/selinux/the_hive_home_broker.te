@@ -54,6 +54,15 @@ typeattribute the_hive_home_broker_stdio_t file_type;
 # Control2 already pins this domain. Gateway transport policy is separate.
 type the_hive_control_t;
 typeattribute the_hive_control_t domain;
+type the_hive_control_gateway_exec_t;
+typeattribute the_hive_control_gateway_exec_t exec_type;
+typeattribute the_hive_control_gateway_exec_t file_type;
+type the_hive_control_gateway_socket_t;
+typeattribute the_hive_control_gateway_socket_t file_type;
+type the_hive_control_gateway_binding_source_t;
+typeattribute the_hive_control_gateway_binding_source_t file_type;
+type the_hive_control_gateway_binding_t;
+typeattribute the_hive_control_gateway_binding_t file_type;
 
 type the_hive_agent_t;
 typeattribute the_hive_agent_t domain;
@@ -193,3 +202,41 @@ allow the_hive_agent_t the_hive_v1_agent_binding_t:file { getattr open read };
 # directory ioctl check. Limit extended permission to the unused command 0x0000.
 allow the_hive_agent_t the_hive_agent_home_t:dir ioctl;
 allowxperm the_hive_agent_t the_hive_agent_home_t:dir ioctl 0x0000;
+
+# The separate Gateway accepts a single kernel-bound MCP request and speaks Control2.
+type_transition init_t the_hive_control_gateway_exec_t:process the_hive_control_t;
+allow init_t the_hive_control_t:process transition;
+allow init_t the_hive_control_t:process2 nnp_transition;
+allow init_t the_hive_control_gateway_exec_t:file { execute getattr map open read };
+allow the_hive_control_t the_hive_control_gateway_exec_t:file { entrypoint getattr open read };
+allow the_hive_control_t bin_t:file { execute map };
+allow the_hive_control_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_control_t the_hive_home_broker_package_t:file { getattr open read };
+allow the_hive_control_t the_hive_home_broker_package_t:lnk_file { getattr read };
+
+type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_control_gateway_socket_t "control-gateway.sock";
+allow init_t the_hive_control_gateway_socket_t:sock_file { create getattr setattr unlink write };
+allow init_t the_hive_control_t:unix_stream_socket { bind create listen setopt };
+allow the_hive_control_t init_t:fd use;
+allow the_hive_control_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_control_t the_hive_home_broker_runtime_t:dir search;
+allow the_hive_control_t self:unix_stream_socket { accept connect create getattr getopt read setopt shutdown write };
+allow the_hive_control_t pidfs_t:filesystem getattr;
+allow the_hive_control_t tmpfs_t:filesystem getattr;
+
+type_transition init_t var_run_t:file the_hive_control_gateway_binding_t "v1-control-gateway";
+allow init_t the_hive_control_gateway_binding_source_t:file { getattr open read };
+allow init_t the_hive_control_gateway_binding_t:file { create getattr open read setattr unlink write };
+allow the_hive_control_t the_hive_control_gateway_binding_t:file { getattr open read };
+allow the_hive_control_t init_var_run_t:dir search;
+allow the_hive_control_t init_var_run_t:sock_file write;
+allow the_hive_control_t self:unix_dgram_socket { create getopt setopt write };
+allow the_hive_control_t kernel_t:unix_dgram_socket sendto;
+
+allow the_hive_control_t system_dbusd_var_run_t:dir search;
+allow the_hive_control_t system_dbusd_var_run_t:sock_file write;
+allow the_hive_control_t system_dbusd_t:unix_stream_socket connectto;
+allow the_hive_control_t system_dbusd_t:dbus send_msg;
+allow system_dbusd_t the_hive_control_t:dbus send_msg;
+allow the_hive_control_t the_hive_home_broker_t:dbus send_msg;
+allow the_hive_home_broker_t the_hive_control_t:dbus send_msg;

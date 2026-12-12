@@ -644,11 +644,14 @@ def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
     base = _release_sources()
     sources = _release_sources()
     sources["root_helpers"] += (
+        ("systemd/libexec/the-hive-control-gateway", 0o755, b"gateway test helper"),
         ("systemd/libexec/the-hive-v1-openai-relay", 0o755, b"relay test helper"),
     )
     sources["systemd_units"] += tuple(
         (path, 0o644, path.encode("ascii"))
         for path in (
+            "systemd/system/the-hive-control-gateway.service",
+            "systemd/system/the-hive-control-gateway.socket",
             "systemd/system/the-hive-v1-openai-relay.socket",
             "systemd/system/the-hive-v1-openai-relay.service",
             "systemd/system/the-hive-v1-openai-namespace.service",
