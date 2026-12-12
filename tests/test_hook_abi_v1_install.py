@@ -445,49 +445,55 @@ def test_root_boot_recovery_requires_reviewed_observation_and_release_pair(safe_
             recover(home, os.getuid(), **arguments)
         assert marker.read_bytes() == before
     else:
-        sync = os.fsync
-        parent_inode = parent.stat().st_ino
-        interrupted = []
-
-        def fail_first_parent_sync_after_replace(fd):
-            if os.fstat(fd).st_ino == parent_inode and marker.read_bytes() != before:
-                interrupted.append(True)
-                raise OSError("simulated loss after rename and before parent fsync")
-            return sync(fd)
-
-        if drift == "published":
-            with monkeypatch.context() as failed_sync:
-                failed_sync.setattr(os, "fsync", fail_first_parent_sync_after_replace)
-                with pytest.raises(GATE["GateError"], match="hook_abi_gate_upgrade_durability_unknown"):
-                    recover(home, os.getuid(), **arguments)
-            assert interrupted and marker.read_bytes() != before
-        else:
-            result = recover(home, os.getuid(), **arguments)
-            assert result["status"] == "root_boot_recovered"
-            assert result["mutation_performed"]
-        marker_inode = marker.stat().st_ino
-        parent_synced = []
-
-        def record_parent_sync(fd):
-            if os.fstat(fd).st_ino == parent_inode:
-                parent_synced.append(True)
-            return sync(fd)
-
-        with monkeypatch.context() as observe_sync:
-            observe_sync.setattr(os, "fsync", record_parent_sync)
-            retried = recover(home, os.getuid(), **arguments)
-        assert parent_synced
-        assert retried["status"] == "root_boot_already_recovered"
-        assert not retried["mutation_performed"]
-        assert marker.stat().st_ino == marker_inode
+        _assert_recovery_retries_safely(recover, home, arguments, monkeypatch, parent, marker, before, committed, drift)
         assert {p: p.read_bytes() for p in protected} == protected
         if drift in ("stage", "prior_boot_stage"):
             assert not stage.exists()
-        after = json.loads(marker.read_bytes())
-        assert after == committed
-        assert GATE["_inspect_root_state"](
-            parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid(),
-        )["status"] == "complete"
+
+
+def _assert_recovery_retries_safely(
+    recover, home, arguments, monkeypatch, parent, marker, before, committed, drift,
+):
+    sync = os.fsync
+    parent_inode = parent.stat().st_ino
+    interrupted = []
+
+    def fail_first_parent_sync_after_replace(fd):
+        if os.fstat(fd).st_ino == parent_inode and marker.read_bytes() != before:
+            interrupted.append(True)
+            raise OSError("simulated loss after rename and before parent fsync")
+        return sync(fd)
+
+    if drift == "published":
+        with monkeypatch.context() as failed_sync:
+            failed_sync.setattr(os, "fsync", fail_first_parent_sync_after_replace)
+            with pytest.raises(GATE["GateError"], match="hook_abi_gate_upgrade_durability_unknown"):
+                recover(home, os.getuid(), **arguments)
+        assert interrupted and marker.read_bytes() != before
+    else:
+        result = recover(home, os.getuid(), **arguments)
+        assert result["status"] == "root_boot_recovered"
+        assert result["mutation_performed"]
+    marker_inode = marker.stat().st_ino
+    parent_synced = []
+
+    def record_parent_sync(fd):
+        if os.fstat(fd).st_ino == parent_inode:
+            parent_synced.append(True)
+        return sync(fd)
+
+    with monkeypatch.context() as observe_sync:
+        observe_sync.setattr(os, "fsync", record_parent_sync)
+        retried = recover(home, os.getuid(), **arguments)
+    assert parent_synced
+    assert retried["status"] == "root_boot_already_recovered"
+    assert not retried["mutation_performed"]
+    assert marker.stat().st_ino == marker_inode
+    after = json.loads(marker.read_bytes())
+    assert after == committed
+    assert GATE["_inspect_root_state"](
+        parent_path=parent, root_uid=os.getuid(), root_gid=os.getgid(),
+    )["status"] == "complete"
 
 
 @pytest.mark.parametrize("approved", [None, "d" * 64])
