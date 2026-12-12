@@ -76,7 +76,12 @@ from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
     decode_control_release_v2,
+    encode_control_release_v2,
     verify_systemd_units_payload,
+)
+from the_hive.fleet_openai_canary_relay_service import (
+    OpenAICanaryRelayBinding,
+    encode_openai_canary_relay_binding,
 )
 from the_hive.fleet_home_broker_client import AttestedHome
 from the_hive.fleet_home_broker_client_seqpacket import (
@@ -2803,7 +2808,7 @@ class _RootV1StdioHandoff:
     directory: DirectoryIdentity
     group_id: int
     logical_principal_id: str
-    prepared_openai_namespace_cookie: int | None = None
+    openai_relay: OpenAICanaryRelayBinding | None = None
 
 
 class _RootAgentStartAttempt(_NonTransferable):
@@ -3040,15 +3045,25 @@ class _RootAgentStartAttempt(_NonTransferable):
             type(stdio) is not _RootV1StdioHandoff
             or type(stdio.logical_principal_id) is not str
             or stdio.logical_principal_id != binding.logical_principal_id
-            or (
-                stdio.prepared_openai_namespace_cookie is not None
-                and (
-                    type(stdio.prepared_openai_namespace_cookie) is not int
-                    or not 1 <= stdio.prepared_openai_namespace_cookie < 2**64
-                )
-            )
         ):
             _fail("root_agent_stdio_binding_invalid")
+        relay = stdio.openai_relay
+        if relay is not None:
+            approval = self._activation_binding
+            if (
+                type(approval) is not _activation_journal._V1ActivationBinding
+                or type(relay) is not OpenAICanaryRelayBinding
+                or type(self._source) is not _RootRegistryAgentStartSource
+                or self._source._profile.profile_id != "GPT1"
+                or approval.principal_id != binding.logical_principal_id
+                or relay.activation_id != approval.activation_id
+                or relay.boot_id != approval.boot_id
+                or relay.deadline_ns != self._deadline_ns
+                or relay.release_manifest_sha256
+                != sha256(encode_control_release_v2(approval.release)).hexdigest()
+            ):
+                _fail("root_agent_openai_scope_invalid")
+            encode_openai_canary_relay_binding(relay)
         return lease_v1_stdio_listener(
             stdio.directory,
             stdio.group_id,
@@ -3077,11 +3092,11 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
         self._require_active()
         credentials = post.main_process.pid, post.agent_uid, post.agent_gid
-        if stdio.prepared_openai_namespace_cookie is not None:
+        if stdio.openai_relay is not None:
             allow_prequalified_v1_proxy(
                 stream,
                 credentials,
-                stdio.prepared_openai_namespace_cookie,
+                stdio.openai_relay.agent_namespace_cookie,
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
             )

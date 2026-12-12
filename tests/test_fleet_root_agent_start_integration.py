@@ -554,6 +554,69 @@ def test_control2_revokes_admission_before_first_attempt(
         assert not worker.is_alive()
 
 
+@pytest.mark.parametrize(
+    "drift", (None, "approval", "profile", "activation", "boot", "release", "deadline")
+)
+def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
+    deadline = monotonic_ns() + 10_000_000_000
+    principal = "tl-" + "1" * 32
+    approval = activation_journal._V1ActivationBinding(
+        "a" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        GENERATION,
+        "b" * 64,
+        principal,
+    )
+    relay = system_bus.OpenAICanaryRelayBinding(
+        approval.activation_id,
+        approval.boot_id,
+        sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
+        17,
+        deadline,
+    )
+    changes = {
+        "activation": {"activation_id": "c" * 32},
+        "boot": {"boot_id": "00000000-0000-0000-0000-000000000002"},
+        "release": {"release_manifest_sha256": "d" * 64},
+        "deadline": {"deadline_ns": deadline - 1},
+    }
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._profile = profile_binding(
+        profile_id="GPT1_API" if drift == "profile" else "GPT1"
+    )
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    attempt._source = source
+    attempt._activation_binding = None if drift == "approval" else approval
+    attempt._deadline_ns = deadline
+    attempt._enforcement = object()
+    attempt._stdio_cancelled = Event()
+    attempt._stdio = system_bus._RootV1StdioHandoff(
+        DirectoryIdentity(1, 2, 0o40750),
+        17,
+        principal,
+        replace(relay, **changes.get(drift, {})),
+    )
+    opened = []
+    sentinel = object()
+
+    def open_stdio(*args, **kwargs):
+        opened.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
+    pending = SimpleNamespace(logical_principal_id=principal)
+    if drift is None:
+        assert attempt._lease_stdio(pending) is sentinel
+        assert len(opened) == 1
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            attempt._lease_stdio(pending)
+        assert caught.value.code == "root_agent_openai_scope_invalid"
+        assert not opened
+
+
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
     return system_bus._Control2GatewayInvocationPermit(
         release=SPEC,
