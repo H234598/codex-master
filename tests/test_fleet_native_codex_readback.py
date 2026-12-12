@@ -14,6 +14,7 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
+    verify_canary_resume,
 )
 
 
@@ -46,6 +47,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
             )
             thread = json.loads(reader.readline())
             assert thread["method"] == "thread/start"
+            assert thread["params"]["ephemeral"] is False
             assert thread["params"]["allowProviderModelFallback"] is False
             assert thread["params"]["config"]["features.shell_tool"] is False
             send(
@@ -54,7 +56,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                     "model": "gpt-6-sol",
                     "modelProvider": "openai",
                     "reasoningEffort": "low",
-                    "thread": {"ephemeral": True, "id": "one-thread"},
+                    "thread": {"ephemeral": False, "id": "one-thread"},
                 },
             )
             turn = json.loads(reader.readline())
@@ -109,7 +111,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
         if drift is None:
             assert proof_canary_model_turn(
                 *arguments, **options
-            ) == NativeCodexCanaryProof("gpt-6-sol", "low", True, True)
+            ) == NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "one-thread")
         else:
             with pytest.raises(
                 NativeCodexReadbackError, match="native_codex_canary_turn_unconfirmed"
@@ -117,6 +119,52 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                 proof_canary_model_turn(*arguments, **options)
         future.result(3)
         assert channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 0
+
+
+@pytest.mark.parametrize("reported_thread", ("one-thread", "wrong-thread"))
+def test_native_canary_resume_has_no_second_turn(kernel_credentials, reported_thread):
+    channel, peer = socket.socketpair()
+    proof = NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "one-thread")
+
+    def app_server():
+        with peer.makefile("rb") as reader:
+            peer.settimeout(3)
+            initialize = json.loads(reader.readline())
+            peer.sendall(
+                json.dumps({"id": initialize["id"], "result": {}}).encode() + b"\n"
+            )
+            assert json.loads(reader.readline())["method"] == "initialized"
+            request = json.loads(reader.readline())
+            assert request["method"] == "thread/resume"
+            assert request["params"]["threadId"] == proof.thread_id
+            assert request["params"]["excludeTurns"] is True
+            result = {
+                "model": proof.model,
+                "modelProvider": "openai",
+                "reasoningEffort": proof.reasoning,
+                "thread": {"ephemeral": False, "id": reported_thread},
+            }
+            peer.sendall(
+                json.dumps({"id": request["id"], "result": result}).encode() + b"\n"
+            )
+            assert reader.readline() == b""
+
+    with peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(app_server)
+        with channel:
+            arguments = (channel, kernel_credentials, proof, "c1,c9")
+            options = dict(
+                deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event()
+            )
+            if reported_thread == proof.thread_id:
+                verify_canary_resume(*arguments, **options)
+            else:
+                with pytest.raises(
+                    NativeCodexReadbackError, match="resume_unconfirmed"
+                ):
+                    verify_canary_resume(*arguments, **options)
+            channel.shutdown(socket.SHUT_WR)
+        future.result(3)
 
 
 @pytest.fixture

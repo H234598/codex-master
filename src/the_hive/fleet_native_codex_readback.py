@@ -2,7 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import json
 from itertools import chain
 import os
@@ -43,6 +43,7 @@ class NativeCodexCanaryProof:
     reasoning: str
     catalog_visible: bool
     meter_visible: bool
+    thread_id: str = field(repr=False)
 
 
 def _readback_error() -> NoReturn:
@@ -308,6 +309,43 @@ def _require_visible_model(exchange: _NativeReadbackExchange, model: str) -> Non
     _readback_error()
 
 
+def _canary_thread_parameters(
+    selection: AgentStartCodexSelection, workspace: str
+) -> dict[str, object]:
+    return {
+        "cwd": workspace,
+        "model": selection.model,
+        "modelProvider": "openai",
+        "approvalPolicy": "never",
+        "sandbox": "read-only",
+        "config": {
+            "features.apps": False,
+            "features.hooks": False,
+            "features.plugins": False,
+            "features.shell_tool": False,
+            "mcp_servers": {},
+            "web_search": "disabled",
+        },
+    }
+
+
+def _canary_thread_id(
+    response: dict[str, object], selection: AgentStartCodexSelection
+) -> str:
+    thread = response.get("thread")
+    thread_id = thread.get("id") if type(thread) is dict else None
+    if (
+        type(thread_id) is not str
+        or not 1 <= len(thread_id) <= 128
+        or thread.get("ephemeral") is not False
+        or response.get("model") != selection.model
+        or response.get("modelProvider") != "openai"
+        or response.get("reasoningEffort") != selection.reasoning
+    ):
+        _readback_error()
+    return thread_id
+
+
 def _run_fixed_canary_turn(
     exchange: _NativeReadbackExchange,
     thread_id: str,
@@ -423,39 +461,63 @@ def proof_canary_model_turn(
                     "id": ticket,
                     "method": "thread/start",
                     "params": {
-                        "cwd": workspace,
-                        "ephemeral": True,
-                        "model": selection.model,
-                        "modelProvider": "openai",
+                        **_canary_thread_parameters(selection, workspace),
+                        "ephemeral": False,
                         "allowProviderModelFallback": False,
-                        "approvalPolicy": "never",
-                        "sandbox": "read-only",
-                        "config": {
-                            "features.apps": False,
-                            "features.hooks": False,
-                            "features.plugins": False,
-                            "features.shell_tool": False,
-                            "mcp_servers": {},
-                            "web_search": "disabled",
-                        },
                     },
                 }
             )
-            ready = exchange.response(ticket)
-            thread = ready.get("thread")
-            thread_id = thread.get("id") if type(thread) is dict else None
-            if (
-                type(thread_id) is not str
-                or not 1 <= len(thread_id) <= 128
-                or thread.get("ephemeral") is not True
-                or ready.get("model") != selection.model
-                or ready.get("modelProvider") != "openai"
-                or ready.get("reasoningEffort") != selection.reasoning
-            ):
-                _readback_error()
+            thread_id = _canary_thread_id(exchange.response(ticket), selection)
             _run_fixed_canary_turn(exchange, thread_id, selection)
             return NativeCodexCanaryProof(
-                selection.model, selection.reasoning, True, True
+                selection.model, selection.reasoning, True, True, thread_id
             )
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_canary_turn_unconfirmed") from None
+
+
+def verify_canary_resume(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    proof: NativeCodexCanaryProof,
+    mcs_pair: str,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+) -> None:
+    """Reopen only the measured thread on the new authenticated Agent stream."""
+    try:
+        if (
+            type(proof) is not NativeCodexCanaryProof
+            or proof.catalog_visible is not True
+            or proof.meter_visible is not True
+            or proof.reasoning != "low"
+            or type(proof.thread_id) is not str
+            or not 1 <= len(proof.thread_id) <= 128
+        ):
+            _readback_error()
+        selection = validate_agent_start_codex_selection(
+            AgentStartCodexSelection(proof.model, proof.reasoning)
+        )
+        workspace = agent_start_home_path_for_mcs(mcs_pair)
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            _initialize(exchange, experimental=True)
+            ticket = token_hex(16)
+            exchange.send(
+                {
+                    "id": ticket,
+                    "method": "thread/resume",
+                    "params": {
+                        **_canary_thread_parameters(selection, workspace),
+                        "threadId": proof.thread_id,
+                        "excludeTurns": True,
+                    },
+                }
+            )
+            response = exchange.response(ticket)
+            if _canary_thread_id(response, selection) != proof.thread_id:
+                _readback_error()
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError(
+            "native_codex_canary_resume_unconfirmed"
+        ) from None

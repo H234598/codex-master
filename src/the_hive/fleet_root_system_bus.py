@@ -131,6 +131,7 @@ from the_hive.fleet_home_broker_seqpacket import (
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
 from the_hive.fleet_native_codex_readback import (
+    NativeCodexCanaryProof,
     proof_canary_model_turn,
     proof_readback,
 )
@@ -2880,6 +2881,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._closed = False
         self._stdio = stdio
         self._stdio_cancelled = Event()
+        self._canary_proof: NativeCodexCanaryProof | None = None
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
@@ -3209,10 +3211,11 @@ class _RootAgentStartAttempt(_NonTransferable):
         pending: PendingStart,
         mcs_pair: str,
         listener: _V1StdioListener | None,
-    ) -> None:
+    ) -> NativeCodexCanaryProof | None:
         adapter = _DBusSystemdJobConnection(
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
         )
+        canary_proof = None
         with ThreadPoolExecutor(max_workers=1) as jobs:
             try:
                 with self._lock:
@@ -3241,7 +3244,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                         self._check_started_stdio(stream, pidfd)
                         stdio = self._stdio
                         if stdio is not None and stdio.openai_relay is not None:
-                            proof_canary_model_turn(
+                            canary_proof = proof_canary_model_turn(
                                 stream,
                                 (post.main_process.pid, post.agent_uid, post.agent_gid),
                                 envelope.codex_selection,
@@ -3257,8 +3260,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                     closed = False
             if not closed:
                 _fail("root_agent_start_job_cleanup_unconfirmed")
+        return canary_proof
 
-    def _run(self) -> None:
+    def _run(self) -> NativeCodexCanaryProof | None:
         deadline_ns = self._deadline_ns
         self._require_active()
         _pid1_now(deadline_ns)
@@ -3300,7 +3304,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 self._require_active()
                 reference.require_pre_start_current()
                 self._source.verify_current_selection(deadline_ns=deadline_ns)
-                self._run_prepared(reference, pending, mcs_pair, stdio_listener)
+                return self._run_prepared(reference, pending, mcs_pair, stdio_listener)
 
     def run(self) -> tuple[int, str, str]:
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
@@ -3316,7 +3320,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._used = True
         try:
             try:
-                self._run()
+                canary_proof = self._run()
             finally:
                 try:
                     if not self._observer._reference_attempted:
@@ -3329,6 +3333,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                     return _unavailable_dynamic_teamlead_control2_result()
                 with self._effect_guard():
                     _pid1_now(self._deadline_ns)
+                    self._canary_proof = canary_proof
                     return _started_dynamic_teamlead_control2_result()
         except Exception:
             return _unavailable_dynamic_teamlead_control2_result()
