@@ -24523,13 +24523,14 @@ google_accounts:
                     "agent": "a1",
                     "prompt": "TASK",
                     "name": "Seraphina",
-                    "class": "teamleiterin",
+                    "class": "arbeitsbiene",
                     "confirm_home_refresh": True,
                 },
                 principal_class="koenigin",
             )
 
         self.assertEqual(start.call_args.kwargs["name"], "Seraphina")
+        self.assertEqual(start.call_args.kwargs["agent_class"], "arbeitsbiene")
         self.assertTrue(start.call_args.kwargs["confirm_home_refresh"])
 
     def test_start_reuses_existing_sufficient_effort_on_implicit_request(self) -> None:
