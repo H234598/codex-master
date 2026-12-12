@@ -11,3 +11,4 @@
 /usr/libexec/the-hive-v1-openai-relay -- system_u:object_r:the_hive_v1_openai_relay_exec_t:s0
 /usr/libexec/the_hive_bootstrap\.py -- system_u:object_r:the_hive_home_broker_package_t:s0
 /run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- system_u:object_r:the_hive_v1_openai_binding_t:s0
+/run/the-hive-home-broker/v1-agent-start\.json -- system_u:object_r:the_hive_v1_agent_binding_source_t:s0
