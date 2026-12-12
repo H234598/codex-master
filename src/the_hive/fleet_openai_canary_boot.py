@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+import ctypes
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -45,6 +46,12 @@ _CREDENTIAL_SOURCE = "v1-openai-relay.json"
 _AGENT_CREDENTIAL_SOURCE = "v1-agent-start.json"
 _GATEWAY_CREDENTIAL_SOURCE = "v1-control-gateway.json"
 _GATEWAY_CLIENT_SOURCE = "v1-control-client.json"
+_CREDENTIAL_SOURCE_TYPES = {
+    _CREDENTIAL_SOURCE: "the_hive_v1_openai_binding_source_t",
+    _AGENT_CREDENTIAL_SOURCE: "the_hive_v1_agent_binding_source_t",
+    _GATEWAY_CREDENTIAL_SOURCE: "the_hive_control_gateway_binding_source_t",
+    _GATEWAY_CLIENT_SOURCE: "the_hive_control_gateway_client_t",
+}
 _GATEWAY_UNIT = "the-hive-control-gateway.service"
 _GATEWAY_SOCKET_UNIT = "the-hive-control-gateway.socket"
 _FEDORA_SERVICE_DROP_IN = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
@@ -366,6 +373,24 @@ def _remove_credential(
     raise CanaryProxyError("relay_boot_credential_changed")
 
 
+def _label_boot_credential(descriptor: int, source_name: str) -> None:
+    """Set the fixed SELinux role on the inode before making it visible."""
+    try:
+        kind = _CREDENTIAL_SOURCE_TYPES[source_name]
+        context = f"system_u:object_r:{kind}:s0".encode("ascii")
+        selinux = ctypes.CDLL("libselinux.so.1", use_errno=True)
+        write_label = selinux.fsetfilecon
+        write_label.argtypes = (ctypes.c_int, ctypes.c_char_p)
+        write_label.restype = ctypes.c_int
+        if write_label(descriptor, context) != 0:
+            raise OSError
+        actual = os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+        if actual != context:
+            raise OSError
+    except (OSError, KeyError):
+        raise CanaryProxyError("relay_boot_credential_label_unverified") from None
+
+
 def lease_openai_canary_relay_credential(
     binding: OpenAICanaryRelayBinding, directory: DirectoryIdentity, group_id: int
 ) -> AbstractContextManager[None]:
@@ -483,6 +508,8 @@ def _lease_boot_credential(
         os.fsync(descriptor)
         if os.pread(descriptor, len(raw) + 1, 0) != raw:
             raise CanaryProxyError("relay_boot_credential_unavailable")
+        _label_boot_credential(descriptor, source_name)
+        os.fsync(descriptor)
         _require_directory(DIRECTORY_PATH, parent, directory, 0, group_id)
         LocalFleetHomeV2Filesystem().rename_noreplace_at(parent, staged, source_name)
         os.fsync(parent)

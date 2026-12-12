@@ -21,7 +21,7 @@ require {
     role system_r;
     class process transition;
     class process2 nnp_transition;
-    class file { append create entrypoint execute getattr map open read rename setattr unlink write };
+    class file { append create entrypoint execute getattr map open read relabelfrom relabelto rename setattr unlink write };
     class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
@@ -63,6 +63,8 @@ type the_hive_control_gateway_binding_source_t;
 typeattribute the_hive_control_gateway_binding_source_t file_type;
 type the_hive_control_gateway_binding_t;
 typeattribute the_hive_control_gateway_binding_t file_type;
+type the_hive_control_gateway_client_t;
+typeattribute the_hive_control_gateway_client_t file_type;
 
 type the_hive_agent_t;
 typeattribute the_hive_agent_t domain;
@@ -84,6 +86,8 @@ typeattribute the_hive_v1_openai_relay_exec_t exec_type;
 typeattribute the_hive_v1_openai_relay_exec_t file_type;
 type the_hive_v1_openai_binding_t;
 typeattribute the_hive_v1_openai_binding_t file_type;
+type the_hive_v1_openai_binding_source_t;
+typeattribute the_hive_v1_openai_binding_source_t file_type;
 
 role system_r types { the_hive_home_broker_t the_hive_agent_t the_hive_v1_openai_relay_t the_hive_control_t };
 
@@ -111,6 +115,13 @@ allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr r
 allow the_hive_home_broker_t security_t:file { getattr open read };
 allow the_hive_home_broker_t init_t:unix_stream_socket { getattr read write };
 allow the_hive_home_broker_t pidfs_t:filesystem getattr;
+allow the_hive_home_broker_t the_hive_home_broker_runtime_t:file { create getattr open read relabelfrom setattr unlink write };
+allow the_hive_home_broker_t {
+    the_hive_v1_openai_binding_source_t
+    the_hive_v1_agent_binding_source_t
+    the_hive_control_gateway_binding_source_t
+    the_hive_control_gateway_client_t
+}:file { getattr open read relabelto rename setattr unlink write };
 
 # The fixed Root endpoint registers only its separately labeled system-bus name.
 allow the_hive_home_broker_t system_dbusd_var_run_t:dir search;
@@ -173,6 +184,7 @@ allow the_hive_v1_openai_relay_t tmpfs_t:filesystem getattr;
 
 # Read the private systemd credential copy and send readiness to PID1.
 type_transition init_t var_run_t:file the_hive_v1_openai_binding_t "v1-openai-binding";
+allow init_t the_hive_v1_openai_binding_source_t:file { getattr open read };
 allow init_t the_hive_v1_openai_binding_t:file { create getattr open read setattr unlink write };
 allow the_hive_v1_openai_relay_t the_hive_v1_openai_binding_t:file { getattr open read };
 allow the_hive_v1_openai_relay_t init_var_run_t:dir search;
