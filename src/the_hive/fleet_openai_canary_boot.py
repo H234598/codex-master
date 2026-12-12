@@ -94,6 +94,10 @@ class _BootUnitState:
 
 
 class _BootSystemdOperations(Protocol):
+    def lease_unit(
+        self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
+    ) -> AbstractContextManager[None]: ...
+
     def unit_state(
         self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
     ) -> _BootUnitState: ...
@@ -485,38 +489,40 @@ def _lease_invocation(
     preparation: AbstractContextManager[None] | None = None,
     manager: _BootSystemdOperations | None = None,
 ) -> Iterator[_BootUnitState]:
-    state = _read_unit_state(unit, deadline_ns, manager)
-    if (state.active, state.substate) != ("inactive", "dead") or state.job_present:
-        raise CanaryProxyError("relay_boot_unit_occupied")
-    started = None
-    submission_possible = False
-    start_unconfirmed = False
-    try:
-        with nullcontext() if preparation is None else preparation:
-            submission_possible = True
-            try:
-                _change_unit(unit, True, deadline_ns, manager)
-            except CanaryProxyError:
-                start_unconfirmed = True
-                # Another systemctl connection cannot confirm acceptance of
-                # the original submission. The Boot approval stays spent.
-                raise CanaryProxyError("relay_boot_unit_start_unconfirmed") from None
-            except BaseException:
-                start_unconfirmed = True
-                raise
-            observed = _read_unit_state(unit, deadline_ns, manager)
-            if (
-                (observed.active, observed.substate) != ("active", substate)
-                or not observed.invocation
-                or observed.invocation in ("0" * 32, state.invocation)
-                or observed.job_present
-            ):
-                raise CanaryProxyError("relay_boot_unit_not_ready")
-            started = observed
-        yield started
-    finally:
-        if submission_possible:
-            _stop_invocation(unit, started, start_unconfirmed, manager=manager)
+    with nullcontext() if manager is None else manager.lease_unit(unit, deadline_ns):
+        state = _read_unit_state(unit, deadline_ns, manager)
+        if (state.active, state.substate) != ("inactive", "dead") or state.job_present:
+            raise CanaryProxyError("relay_boot_unit_occupied")
+        started = None
+        submission_possible = False
+        start_unconfirmed = False
+        try:
+            with nullcontext() if preparation is None else preparation:
+                submission_possible = True
+                try:
+                    _change_unit(unit, True, deadline_ns, manager)
+                except CanaryProxyError:
+                    start_unconfirmed = True
+                    # The Boot approval stays spent even if the request outcome is unknown.
+                    raise CanaryProxyError(
+                        "relay_boot_unit_start_unconfirmed"
+                    ) from None
+                except BaseException:
+                    start_unconfirmed = True
+                    raise
+                observed = _read_unit_state(unit, deadline_ns, manager)
+                if (
+                    (observed.active, observed.substate) != ("active", substate)
+                    or not observed.invocation
+                    or observed.invocation in ("0" * 32, state.invocation)
+                    or observed.job_present
+                ):
+                    raise CanaryProxyError("relay_boot_unit_not_ready")
+                started = observed
+            yield started
+        finally:
+            if submission_possible:
+                _stop_invocation(unit, started, start_unconfirmed, manager=manager)
 
 
 def _stop_invocation(

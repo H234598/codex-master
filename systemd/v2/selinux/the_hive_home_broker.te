@@ -19,9 +19,9 @@ require {
     attribute exec_type;
     attribute mcs_constrained_type;
     role system_r;
-    class process transition;
+    class process { getattr transition };
     class process2 nnp_transition;
-    class file { append create entrypoint execute getattr map open read relabelfrom relabelto rename setattr unlink write };
+    class file { append create entrypoint execute getattr ioctl map open read relabelfrom relabelto rename setattr unlink write };
     class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
@@ -137,9 +137,12 @@ allow system_dbusd_t the_hive_home_broker_t:dbus send_msg;
 # for its own systemd observations. It does not execute systemctl.
 allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:dir { getattr search };
 allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:file { getattr open read };
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:process getattr;
 allow the_hive_home_broker_t init_t:dbus send_msg;
 allow init_t the_hive_home_broker_t:dbus send_msg;
-allow init_t the_hive_v2_managed_unit_t:file { getattr map open read };
+allow init_t the_hive_v2_managed_unit_t:file { getattr ioctl map open read };
+# The service manager probes regular Unit files with TCGETS2 while reading.
+allowxperm init_t the_hive_v2_managed_unit_t:file ioctl 0x542a;
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:service { start status stop };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };

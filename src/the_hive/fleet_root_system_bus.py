@@ -2475,6 +2475,20 @@ class _Pid1BootManager:
     def __init__(self, observer: _Pid1StartObserver) -> None:
         self._observer = observer
 
+    @contextmanager
+    def lease_unit(
+        self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
+    ) -> Iterator[None]:
+        observer = self._observer
+        observer._check_owner(deadline_ns)
+        observer._unit_reference_call("RefUnit", unit.name, deadline_ns)
+        try:
+            yield
+        finally:
+            cleanup_deadline = monotonic_ns() + 10_000_000_000
+            observer._check_owner(cleanup_deadline)
+            observer._unit_reference_call("UnrefUnit", unit.name, cleanup_deadline)
+
     def unit_state(
         self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
     ) -> _BootUnitState:
