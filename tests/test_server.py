@@ -22563,8 +22563,9 @@ google_accounts:
                     "class": "teamleiterin",
                     "lifecycle": "persistent",
                     "model": "gpt-6-sol",
-                    "reasoning": "xhigh",
+                    "reasoning": reasoning,
                 }
+                for reasoning in ("low", "medium", "high", "xhigh")
             ],
         )
         self.assertTrue(
