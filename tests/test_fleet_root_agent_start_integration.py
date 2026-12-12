@@ -4,8 +4,10 @@ from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import fcntl
+import json
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -1152,7 +1154,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
     calls = []
     proof = system_bus._RootNativeCanaryProof(
-        system_bus.NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "thread"),
+        system_bus.NativeCodexCanaryProof(
+            "gpt-6-sol", "low", True, True, "thread", datetime.now(UTC)
+        ),
         "4" * 32,
         ("4" if completion == "same-invocation" else "5") * 32,
     )
@@ -1251,12 +1255,75 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     ]
 
 
+@pytest.mark.parametrize(
+    "drift", [None, "stale-catalog", "same-invocation", "no-resume", "meter"]
+)
+def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
+    capsys, drift
+):
+    activation = activation_journal._V1ActivationBinding(
+        _ACTIVATION_ID,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        4,
+        "a" * 64,
+        "tl-" + "7" * 32,
+        "b" * 64,
+    )
+    binding = "hmac-sha256:" + "c" * 64
+    profile = system_bus.ProfileBinding("GPT1", binding)
+    observed = datetime.now(UTC) - timedelta(
+        minutes=16 if drift == "stale-catalog" else 0
+    )
+    native = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, drift != "meter", "private-thread", observed
+    )
+    proof = system_bus._RootNativeCanaryProof(
+        native,
+        "4" * 32,
+        None
+        if drift == "no-resume"
+        else ("4" if drift == "same-invocation" else "5") * 32,
+    )
+    if drift is not None:
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="control2_native_completion_invalid"
+        ):
+            system_bus._publish_v1_native_completion(proof, activation, profile)
+        assert capsys.readouterr().out == ""
+        return
+
+    system_bus._publish_v1_native_completion(proof, activation, profile)
+    line = capsys.readouterr().out
+    prefix, _, encoded = line.partition(" ")
+    assert prefix == "HIVE_V1_NATIVE_COMPLETION"
+    assert json.loads(encoded) == {
+        "schema_version": 1,
+        "activation_id": activation.activation_id,
+        "boot_id": activation.boot_id,
+        "release_manifest_sha256": sha256(
+            system_bus.encode_control_release_v2(SPEC)
+        ).hexdigest(),
+        "preparation_sha256": activation.preparation_sha256,
+        "account_id": "GPT1",
+        "credential_binding_sha256": sha256(binding.encode("ascii")).hexdigest(),
+        "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+        "turn_invocation_id": "5" * 32,
+        "resume_invocation_id": "4" * 32,
+        "model": "gpt-6-sol",
+        "reasoning": "low",
+    }
+
+
 @pytest.mark.parametrize("failure", (None, "revoked", "reply", "serial", "cleanup"))
 def test_root_records_completion_only_for_the_queued_successful_reply(failure):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
     broker._host, broker._active, broker._closed = host, True, False
-    native = system_bus.NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "thread")
+    native = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, True, "thread", datetime.now(UTC)
+    )
     proof = system_bus._RootNativeCanaryProof(native, "4" * 32, "5" * 32)
     replies = []
 
@@ -1553,7 +1620,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     stream = SimpleNamespace(shutdown=lambda how: calls.append(("shutdown", how)))
     selection = AgentStartCodexSelection("gpt-6-sol", "low")
     native_proof = system_bus.NativeCodexCanaryProof(
-        "gpt-6-sol", "low", True, True, "thread-owned-by-first-start"
+        "gpt-6-sol", "low", True, True, "thread-owned-by-first-start", datetime.now(UTC)
     )
     attempt._resume_proof = (
         system_bus._RootNativeCanaryProof(native_proof, "1" * 32)

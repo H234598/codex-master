@@ -13,6 +13,7 @@ Environment=PATH=/usr/sbin:/usr/bin
 StateDirectory=codex-master-home-broker
 StateDirectoryMode=0700
 ExecStart=/usr/libexec/the-hive-home-broker
+StandardOutput=journal
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

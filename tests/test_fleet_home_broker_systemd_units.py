@@ -244,6 +244,7 @@ def test_v2_broker_inherits_the_socket_and_can_use_only_the_prepared_runtime_pat
         "Sockets": [SOCKET_UNIT.name],
         "SupplementaryGroups": [BROKER_GROUP],
         "ReadWritePaths": [DIRECTORY_PATH],
+        "StandardOutput": ["journal"],
     }
 
 

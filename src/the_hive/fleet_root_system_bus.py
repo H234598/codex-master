@@ -5,9 +5,11 @@ from __future__ import annotations
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace, field as dataclass_field
+from datetime import UTC, datetime, timedelta
 import ctypes
 from functools import partial
 from hashlib import sha256
+import json
 import os
 from pathlib import Path
 import platform
@@ -3343,6 +3345,50 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
+def _publish_v1_native_completion(
+    proof: _RootNativeCanaryProof,
+    approval: _activation_journal._V1ActivationBinding,
+    profile: ProfileBinding,
+) -> None:
+    """Publish the completed turn and resume to the installed unit's journal."""
+    native = proof.native
+    observed = native.catalog_observed_at
+    now = datetime.now(UTC)
+    if (
+        profile.profile_id != "GPT1"
+        or approval.preparation_sha256 is None
+        or (native.model, native.reasoning) != ("gpt-6-sol", "low")
+        or native.catalog_visible is not True
+        or native.meter_visible is not True
+        or type(observed) is not datetime
+        or observed.tzinfo is not UTC
+        or not now - timedelta(minutes=15) < observed <= now
+        or proof.turn_invocation_id is None
+        or proof.turn_invocation_id == proof.invocation_id
+    ):
+        _fail("control2_native_completion_invalid")
+    record = {
+        "schema_version": 1,
+        "activation_id": approval.activation_id,
+        "boot_id": approval.boot_id,
+        "release_manifest_sha256": sha256(
+            encode_control_release_v2(approval.release)
+        ).hexdigest(),
+        "preparation_sha256": approval.preparation_sha256,
+        "account_id": profile.profile_id,
+        "credential_binding_sha256": sha256(
+            profile.credential_binding_id.encode("ascii")
+        ).hexdigest(),
+        "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+        "turn_invocation_id": proof.turn_invocation_id,
+        "resume_invocation_id": proof.invocation_id,
+        "model": native.model,
+        "reasoning": native.reasoning,
+    }
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
+
+
 def _report_control2_failure(error: Exception) -> None:
     code = type(error).__name__
     if type(error) is RootSystemBusError:
@@ -5985,7 +6031,7 @@ def _run_installed_v1_activation(
         if cancelled.is_set():
             _fail("control2_boot_activation_invalid")
         receipt = journal.consume(approval, expected_approved_sha256=approved_sha256)
-        return _run_prepared_v1_boot_activation(
+        proof = _run_prepared_v1_boot_activation(
             service,
             source,
             receipt,
@@ -6005,6 +6051,8 @@ def _run_installed_v1_activation(
             deadline_ns=deadline,
             start_guard=partial(_installed_v1_start_effect, service, cancelled),
         )
+    _publish_v1_native_completion(proof, approval, profile)
+    return proof
 
 
 def run_installed_control2(

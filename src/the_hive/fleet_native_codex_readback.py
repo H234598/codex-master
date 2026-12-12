@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 import json
 from itertools import chain
 import os
@@ -48,6 +49,7 @@ class NativeCodexCanaryProof:
     catalog_visible: bool
     meter_visible: bool
     thread_id: str = field(repr=False)
+    catalog_observed_at: datetime
 
 
 def _readback_error() -> NoReturn:
@@ -494,6 +496,7 @@ def proof_canary_model_turn(
             stage = "canary_initialize"
             _initialize(exchange, experimental=True)
             stage = "canary_model_list"
+            catalog_observed_at = datetime.now(UTC)
             _require_visible_model(exchange, selection.model)
             stage = "canary_thread_start"
             ticket = token_hex(16)
@@ -512,7 +515,12 @@ def proof_canary_model_turn(
             stage = "canary_turn"
             _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
-                selection.model, selection.reasoning, True, True, thread_id
+                selection.model,
+                selection.reasoning,
+                True,
+                True,
+                thread_id,
+                catalog_observed_at,
             )
     except (OSError, ValueError, RecursionError, struct.error) as error:
         if type(error) is NativeCodexReadbackError and error.stage is not None:

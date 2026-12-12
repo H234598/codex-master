@@ -1,5 +1,6 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from datetime import UTC, datetime
 import json
 import os
 import socket
@@ -128,9 +129,12 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
         )
         arguments = (channel, kernel_credentials, _SELECTION, "c1,c9")
         if drift is None:
-            assert proof_canary_model_turn(
-                *arguments, **options
-            ) == NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "one-thread")
+            started_at = datetime.now(UTC)
+            proof = proof_canary_model_turn(*arguments, **options)
+            assert started_at <= proof.catalog_observed_at <= datetime.now(UTC)
+            assert proof == NativeCodexCanaryProof(
+                "gpt-6-sol", "low", True, True, "one-thread", proof.catalog_observed_at
+            )
         else:
             with pytest.raises(
                 NativeCodexReadbackError, match="native_codex_canary_turn_unconfirmed"
@@ -150,7 +154,9 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
 @pytest.mark.parametrize("reported_thread", ("one-thread", "wrong-thread"))
 def test_native_canary_resume_has_no_second_turn(kernel_credentials, reported_thread):
     channel, peer = socket.socketpair()
-    proof = NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "one-thread")
+    proof = NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, True, "one-thread", datetime.now(UTC)
+    )
 
     def app_server():
         with peer.makefile("rb") as reader:
