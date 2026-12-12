@@ -1,4 +1,4 @@
-"""Pure schema, manifest codec and systemd payload verification for control V2."""
+"""Pure manifest codec and deterministic role archives for control V2."""
 
 from __future__ import annotations
 
@@ -40,6 +40,37 @@ _SYSTEMD_UNIT_PATHS = (
 )
 _SYSTEMD_UNIT_MODE = 0o644
 _SYSTEMD_PAYLOAD_LIMIT = 1024 * 1024
+_ROLE_ARCHIVE_LIMIT = {
+    "python_runtime": 32 * _SYSTEMD_PAYLOAD_LIMIT,
+    "root_helpers": _SYSTEMD_PAYLOAD_LIMIT,
+    "selinux_policy": _SYSTEMD_PAYLOAD_LIMIT,
+    "systemd_units": _SYSTEMD_PAYLOAD_LIMIT,
+}
+_MAX_ROLE_MEMBERS = 1024
+_MAX_PATH_BYTES = 4095
+_MAX_PATH_COMPONENTS = 32
+_PATH_CHARACTERS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.@"
+)
+_ROOT_HELPER_MODES = {
+    "systemd/libexec/the-hive-agent-launcher": 0o755,
+    "systemd/libexec/the-hive-broker-verify": 0o755,
+    "systemd/libexec/the-hive-home-broker": 0o755,
+    "systemd/libexec/the_hive_bootstrap.py": 0o644,
+}
+_SELINUX_POLICY_MODES = {
+    f"systemd/selinux/the_hive_home_broker.{extension}": 0o644
+    for extension in ("fc", "pp", "te")
+}
+_SYSTEMD_UNIT_MODES = dict.fromkeys(_SYSTEMD_UNIT_PATHS, _SYSTEMD_UNIT_MODE)
+_FIXED_ROLE_MODES = {
+    "root_helpers": _ROOT_HELPER_MODES,
+    "selinux_policy": _SELINUX_POLICY_MODES,
+    "systemd_units": _SYSTEMD_UNIT_MODES,
+}
+_REQUIRED_RUNTIME_PATHS = frozenset(
+    {"bin/the-hive-home-broker", "src/the_hive/__init__.py"}
+)
 
 
 class ControlReleaseV2Error(ValueError):
@@ -238,48 +269,280 @@ class SystemdUnitMemberV2:
     mode: int
 
 
-def verify_systemd_units_payload(
-    spec: ControlReleaseSpecV2, raw: bytes
-) -> tuple[SystemdUnitMemberV2, ...]:
-    """Verify an archive of the V2 unit members without extracting it."""
+@dataclass(frozen=True, slots=True)
+class ReleasePayloadSourceV2:
+    """One regular file already qualified and read by the install owner."""
 
-    if type(spec) is not ControlReleaseSpecV2 or type(raw) is not bytes:
-        _invalid()
-    role = _validate_payloads(spec.payloads)[-1]
+    relative_path: str
+    mode: int
+    data: bytes
+
+
+@dataclass(frozen=True, slots=True)
+class ReleasePayloadMemberV2:
+    """One member of an independently approved role closure."""
+
+    relative_path: str
+    sha256: str
+    mode: int
+
+
+@dataclass(frozen=True, slots=True)
+class ReleaseRoleArchiveV2:
+    role: str
+    raw: bytes
+
+    @property
+    def filename(self) -> str:
+        return f"codex-master-control-v2-{self.role.replace('_', '-')}.zip"
+
+
+@dataclass(frozen=True, slots=True)
+class BuiltControlReleaseV2:
+    spec: ControlReleaseSpecV2
+    manifest: bytes
+    bundles: tuple[ReleaseRoleArchiveV2, ...]
+
+
+def _validate_member_mode(role: str, path: object, mode: object) -> None:
     if (
-        not 0 < len(raw) <= _SYSTEMD_PAYLOAD_LIMIT
-        or sha256(raw).hexdigest() != role.sha256
+        type(path) is not str
+        or not 1 <= len(path) <= _MAX_PATH_BYTES
+        or type(mode) is not int
     ):
         _invalid()
+    parts = path.split("/")
+    if len(parts) > _MAX_PATH_COMPONENTS or any(
+        not 1 <= len(part) <= 255
+        or part in {".", ".."}
+        or any(character not in _PATH_CHARACTERS for character in part)
+        for part in parts
+    ):
+        _invalid()
+    if role != "python_runtime":
+        if _FIXED_ROLE_MODES[role].get(path) != mode:
+            _invalid()
+        return
+    if len(parts) > 2 and parts[:2] == ["src", "the_hive"]:
+        if parts[-1].endswith(".py") and len(parts[-1]) > 3 and mode == 0o644:
+            return
+    elif len(parts) == 2 and parts[0] == "bin":
+        if (
+            parts[1].startswith("the-hive-")
+            and len(parts[1]) > len("the-hive-")
+            and "." not in parts[1]
+            and mode == 0o755
+        ):
+            return
+    _invalid()
+
+
+def _allow_empty_member(role: str, path: str) -> bool:
+    return role == "python_runtime" and path.startswith("src/the_hive/")
+
+
+def _path_key(path: str) -> bytes:
+    return path.encode("ascii")
+
+
+def _approved_role(
+    role: str, approved_members: tuple[ReleasePayloadMemberV2, ...]
+) -> dict[str, ReleasePayloadMemberV2]:
+    if (
+        type(approved_members) is not tuple
+        or not 1 <= len(approved_members) <= _MAX_ROLE_MEMBERS
+    ):
+        _invalid()
+    members = {}
+    for member in approved_members:
+        if type(member) is not ReleasePayloadMemberV2:
+            _invalid()
+        _validate_member_mode(role, member.relative_path, member.mode)
+        _validate_sha256(member.sha256)
+        if member.relative_path in members:
+            _invalid()
+        members[member.relative_path] = member
+    if role in _FIXED_ROLE_MODES:
+        if members.keys() != _FIXED_ROLE_MODES[role].keys():
+            _invalid()
+    else:
+        if not _REQUIRED_RUNTIME_PATHS.issubset(members):
+            _invalid()
+        for path in members:
+            parent = path.rpartition("/")[0]
+            while parent:
+                if parent in members:
+                    _invalid()
+                parent = parent.rpartition("/")[0]
+    return members
+
+
+def _write_regular_member(
+    archive: ZipFile, relative_path: str, mode: int, data: bytes
+) -> None:
+    entry = ZipInfo(relative_path, (1980, 1, 1, 0, 0, 0))
+    entry.create_system = 3
+    entry.external_attr = (0o100000 | mode) << 16
+    archive.writestr(entry, data, compress_type=ZIP_STORED)
+
+
+def _build_role_archive(
+    role: str,
+    sources: tuple[ReleasePayloadSourceV2, ...],
+    approved: dict[str, ReleasePayloadMemberV2],
+) -> bytes:
+    if type(sources) is not tuple or len(sources) != len(approved):
+        _invalid()
+    by_path = {}
+    total = 22  # End of central directory with no comment.
+    for source in sources:
+        if type(source) is not ReleasePayloadSourceV2 or type(source.data) is not bytes:
+            _invalid()
+        path, mode, data = source.relative_path, source.mode, source.data
+        _validate_member_mode(role, path, mode)
+        # Each stored member has a 30-byte local header, a 46-byte central
+        # header and its filename in both headers.
+        total += 76 + 2 * len(path) + len(data)
+        expected = approved.get(path)
+        if (
+            total > _ROLE_ARCHIVE_LIMIT[role]
+            or (not data and not _allow_empty_member(role, path))
+            or path in by_path
+            or expected is None
+            or expected.mode != mode
+            or expected.sha256 != sha256(data).hexdigest()
+        ):
+            _invalid()
+        by_path[path] = source
+
+    output = BytesIO()
+    with ZipFile(output, "w", allowZip64=False) as archive:
+        for path in sorted(by_path, key=_path_key):
+            source = by_path[path]
+            _write_regular_member(archive, path, source.mode, source.data)
+    raw = output.getvalue()
+    if len(raw) != total:
+        _invalid()
+    return raw
+
+
+def _role_mapping(values: object) -> dict:
+    if type(values) is not dict or len(values) != len(_PAYLOAD_ROLES):
+        _invalid()
+    copied = values.copy()
+    if any(type(role) is not str for role in copied) or set(copied) != set(
+        _PAYLOAD_ROLES
+    ):
+        _invalid()
+    return copied
+
+
+def build_control_release_v2(
+    payload_version: str,
+    sources: dict[str, tuple[ReleasePayloadSourceV2, ...]],
+    approved_members: dict[str, tuple[ReleasePayloadMemberV2, ...]],
+) -> BuiltControlReleaseV2:
+    """Build the four ZIP roles from owner-provided files and independent pins.
+
+    The install owner qualifies filesystem identity and the compiled SELinux
+    policy's provenance before supplying the corresponding bytes.
+    """
+    _validate_utf8_text(payload_version)
+    sources = _role_mapping(sources)
+    approved_members = _role_mapping(approved_members)
+    bundles = tuple(
+        ReleaseRoleArchiveV2(
+            role,
+            _build_role_archive(
+                role, sources[role], _approved_role(role, approved_members[role])
+            ),
+        )
+        for role in _PAYLOAD_ROLES
+    )
+    spec = ControlReleaseSpecV2(
+        _SCHEMA_VERSION,
+        payload_version,
+        tuple(
+            ReleasePayloadDigestV2(bundle.role, sha256(bundle.raw).hexdigest())
+            for bundle in bundles
+        ),
+        _BROKER_PROTOCOL,
+        _SYSTEM_BUS_INTERFACE,
+        _SYSTEM_BUS_METHOD,
+        _AGENT_UNIT_TEMPLATE,
+        _LAUNCHER_PATH,
+    )
+    return BuiltControlReleaseV2(spec, encode_control_release_v2(spec), bundles)
+
+
+def _require_zip_directory_shape(raw: bytes, paths: tuple[str, ...]) -> None:
+    # Bound zipfile's central-directory parsing by the independently expected
+    # member count and path lengths, even with a matching archive digest.
+    directory_size = sum(46 + len(path) for path in paths)
+    directory_offset = len(raw) - 22 - directory_size
+    if directory_offset < 0:
+        _invalid()
+    record_count = len(paths).to_bytes(2, "little")
+    trailer = (
+        b"PK\x05\x06"
+        + b"\0" * 4  # Single disk.
+        + record_count * 2
+        + directory_size.to_bytes(4, "little")
+        + directory_offset.to_bytes(4, "little")
+        + b"\0" * 2  # No comment.
+    )
+    if raw[-22:] != trailer or raw[-42:-38] == b"PK\x06\x07":
+        _invalid()
+
+
+def _verify_archive(
+    spec: ControlReleaseSpecV2,
+    role: str,
+    raw: bytes,
+    modes: dict[str, int],
+    approved: dict[str, ReleasePayloadMemberV2] | None = None,
+) -> tuple[ReleasePayloadMemberV2, ...]:
+    if type(spec) is not ControlReleaseSpecV2 or type(raw) is not bytes:
+        _invalid()
+    digest = _validate_payloads(spec.payloads)[_PAYLOAD_ROLES.index(role)].sha256
+    if (
+        not 0 < len(raw) <= _ROLE_ARCHIVE_LIMIT[role]
+        or sha256(raw).hexdigest() != digest
+    ):
+        _invalid()
+    paths = tuple(sorted(modes, key=_path_key))
+    _require_zip_directory_shape(raw, paths)
 
     canonical = BytesIO()
     members = []
+    total = 0
     try:
         with (
             ZipFile(BytesIO(raw), "r", allowZip64=False) as archive,
             ZipFile(canonical, "w", allowZip64=False) as rebuilt,
         ):
             entries = archive.infolist()
-            if tuple(entry.filename for entry in entries) != _SYSTEMD_UNIT_PATHS:
+            if tuple(entry.filename for entry in entries) != paths:
                 _invalid()
             for entry in entries:
+                path = entry.filename
+                mode = modes[path]
+                total += entry.file_size
+                minimum_size = 0 if _allow_empty_member(role, path) else 1
                 if (
                     entry.compress_type != ZIP_STORED
-                    or not 0 < entry.file_size == entry.compress_size <= len(raw)
+                    or not minimum_size <= entry.file_size == entry.compress_size
+                    or total > len(raw)
                 ):
                     _invalid()
                 data = archive.read(entry)
-                # Rebuilding checks both headers, including fields that
-                # zipfile's reader alone does not expose or compare.
-                regular = ZipInfo(entry.filename)
-                regular.create_system = 3
-                regular.external_attr = (0o100000 | _SYSTEMD_UNIT_MODE) << 16
-                rebuilt.writestr(regular, data, compress_type=ZIP_STORED)
-                members.append(
-                    SystemdUnitMemberV2(
-                        entry.filename, sha256(data).hexdigest(), _SYSTEMD_UNIT_MODE
-                    )
-                )
+                member = ReleasePayloadMemberV2(path, sha256(data).hexdigest(), mode)
+                if approved is not None and approved[path] != member:
+                    _invalid()
+                # Exact reconstruction also checks local headers and metadata
+                # that zipfile's reader alone does not expose or compare.
+                _write_regular_member(rebuilt, path, mode, data)
+                members.append(member)
     except ControlReleaseV2Error:
         raise
     except Exception:
@@ -290,12 +553,46 @@ def verify_systemd_units_payload(
     return tuple(members)
 
 
+def verify_control_release_payload_v2(
+    spec: ControlReleaseSpecV2,
+    role: str,
+    raw: bytes,
+    approved_members: tuple[ReleasePayloadMemberV2, ...],
+) -> tuple[ReleasePayloadMemberV2, ...]:
+    """Bind the raw ZIP to its manifest role and exact approved member pins."""
+    _validate_role(role)
+    approved = _approved_role(role, approved_members)
+    return _verify_archive(
+        spec,
+        role,
+        raw,
+        {path: member.mode for path, member in approved.items()},
+        approved,
+    )
+
+
+def verify_systemd_units_payload(
+    spec: ControlReleaseSpecV2, raw: bytes
+) -> tuple[SystemdUnitMemberV2, ...]:
+    """Verify an archive of the V2 unit members without extracting it."""
+    return tuple(
+        SystemdUnitMemberV2(member.relative_path, member.sha256, member.mode)
+        for member in _verify_archive(spec, "systemd_units", raw, _SYSTEMD_UNIT_MODES)
+    )
+
+
 __all__ = [
+    "BuiltControlReleaseV2",
     "ControlReleaseSpecV2",
     "ControlReleaseV2Error",
     "ReleasePayloadDigestV2",
+    "ReleasePayloadMemberV2",
+    "ReleasePayloadSourceV2",
+    "ReleaseRoleArchiveV2",
     "SystemdUnitMemberV2",
+    "build_control_release_v2",
     "decode_control_release_v2",
     "encode_control_release_v2",
+    "verify_control_release_payload_v2",
     "verify_systemd_units_payload",
 ]

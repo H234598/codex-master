@@ -531,3 +531,261 @@ def test_production_module_imports_only_pure_stdlib_and_has_no_io_surface() -> N
     assert forbidden_calls.isdisjoint(
         {"open", "read", "write", "read_bytes", "read_text", "Path", "connect"}
     )
+
+
+def _release_sources():
+    # Deliberately tiny synthetic fixture. The approved installed closure and
+    # compiler output are separate owner inputs.
+    return {
+        "python_runtime": (
+            ("src/the_hive/sub/package.py", 0o644, b"\n"),
+            ("src/the_hive/__init__.py", 0o644, b""),
+            ("bin/the-hive-home-broker", 0o755, b"#!/usr/bin/python3\n"),
+        ),
+        "root_helpers": (
+            ("systemd/libexec/the_hive_bootstrap.py", 0o644, b"# fixture\n"),
+            ("systemd/libexec/the-hive-home-broker", 0o755, b"fixture 1\n"),
+            ("systemd/libexec/the-hive-broker-verify", 0o755, b"fixture 2\n"),
+            ("systemd/libexec/the-hive-agent-launcher", 0o755, b"fixture 3\n"),
+        ),
+        "selinux_policy": (
+            ("systemd/selinux/the_hive_home_broker.te", 0o644, b"TE fixture\n"),
+            ("systemd/selinux/the_hive_home_broker.fc", 0o644, b"FC fixture\n"),
+            ("systemd/selinux/the_hive_home_broker.pp", 0o644, b"opaque PP fixture\n"),
+        ),
+        "systemd_units": tuple((path, 0o644, data) for path, data in UNIT_MEMBERS),
+    }
+
+
+def _producer_inputs(entries):
+    return {
+        role: tuple(
+            fleet_control_release_v2.ReleasePayloadSourceV2(*item) for item in members
+        )
+        for role, members in entries.items()
+    }
+
+
+def _approved_members(entries):
+    return {
+        role: tuple(
+            fleet_control_release_v2.ReleasePayloadMemberV2(
+                path, hashlib.sha256(data).hexdigest(), mode
+            )
+            for path, mode, data in members
+        )
+        for role, members in entries.items()
+    }
+
+
+def _offline_build(entries, approved=None):
+    if approved is None:
+        approved = _approved_members(entries)
+    return fleet_control_release_v2.build_control_release_v2(
+        "0.10.5", _producer_inputs(entries), approved
+    )
+
+
+def _reference_role_zip(entries):
+    output = BytesIO()
+    with ZipFile(output, "w", allowZip64=False) as archive:
+        for path, mode, data in sorted(entries):
+            member = ZipInfo(path, (1980, 1, 1, 0, 0, 0))
+            member.create_system = 3
+            member.external_attr = (0o100000 | mode) << 16
+            archive.writestr(member, data, compress_type=ZIP_STORED)
+    return output.getvalue()
+
+
+def test_offline_build_produces_four_canonical_bundles_and_manifest():
+    sources = _release_sources()
+    approved = _approved_members(sources)
+    built = _offline_build(sources, approved)
+    reversed_sources = {role: sources[role][::-1] for role in reversed(sources)}
+    reversed_approval = {role: approved[role][::-1] for role in reversed(approved)}
+    assert _offline_build(reversed_sources, reversed_approval) == built
+    assert tuple(item.role for item in built.bundles) == ROLES
+    assert tuple(item.filename for item in built.bundles) == (
+        "codex-master-control-v2-python-runtime.zip",
+        "codex-master-control-v2-root-helpers.zip",
+        "codex-master-control-v2-selinux-policy.zip",
+        "codex-master-control-v2-systemd-units.zip",
+    )
+    role_bytes = {item.role: item.raw for item in built.bundles}
+    assert role_bytes == {
+        role: _reference_role_zip(entries) for role, entries in sources.items()
+    }
+    assert built.manifest == encode_control_release_v2(_spec(role_bytes))
+    assert decode_control_release_v2(built.manifest, "0.10.5") == built.spec
+    assert role_bytes["systemd_units"] == _systemd_fixture()
+    assert (
+        fleet_control_release_v2.verify_systemd_units_payload(
+            built.spec, role_bytes["systemd_units"]
+        )[0].relative_path
+        == UNIT_MEMBERS[0][0]
+    )
+    for role, raw in role_bytes.items():
+        verified = fleet_control_release_v2.verify_control_release_payload_v2(
+            built.spec, role, raw, approved[role][::-1]
+        )
+        assert verified == tuple(
+            sorted(approved[role], key=lambda item: item.relative_path)
+        )
+        with pytest.raises(FrozenInstanceError):
+            verified[0].mode = 0o600
+
+
+@pytest.mark.parametrize(
+    ("role", "path", "mode"),
+    [
+        ("python_runtime", "/src/the_hive/escaped.py", 0o644),
+        ("python_runtime", "src/the_hive/../outside.py", 0o644),
+        ("python_runtime", "src//the_hive/another.py", 0o644),
+        ("python_runtime", "src/the_hive/./another.py", 0o644),
+        ("python_runtime", "src/the_hive/bad\\path.py", 0o644),
+        ("python_runtime", "src/the_hive/bad\x00.py", 0o644),
+        ("python_runtime", "src/the_hive/writable.py", 0o664),
+        ("python_runtime", "src/the_hive/executable.py", 0o755),
+        ("python_runtime", "src/the_hive/bytes.so", 0o644),
+        ("python_runtime", "src/the_hive_other/other.py", 0o644),
+        ("python_runtime", "bin/foreign", 0o755),
+        ("python_runtime", "bin/the-hive-demo.py", 0o755),
+        ("python_runtime", "bin/the-hive-demo", 0o4755),
+        ("root_helpers", "systemd/libexec/free-helper", 0o755),
+        ("root_helpers", "systemd/libexec/the_hive_bootstrap.py", 0o755),
+        ("selinux_policy", "systemd/selinux/wrong.pp", 0o644),
+        ("systemd_units", "systemd/system/replacement.service", 0o644),
+    ],
+)
+def test_builder_rejects_out_of_role_path_or_mode_even_if_input_and_approval_agree(
+    role, path, mode
+):
+    sources = _release_sources()
+    sources[role] += ((path, mode, b"fixture"),)
+    with pytest.raises(ControlReleaseV2Error):
+        _offline_build(sources)
+
+
+@pytest.mark.parametrize(
+    "change", ["duplicate", "extra", "missing", "content", "mode", "role"]
+)
+def test_builder_requires_exact_independent_role_membership(change):
+    original = _release_sources()
+    approved = _approved_members(original)
+    changed = dict(original)
+    first, *rest = changed["python_runtime"]
+    path, mode, data = first
+    if change == "duplicate":
+        changed["python_runtime"] += (first,)
+    elif change == "extra":
+        changed["python_runtime"] += (("src/the_hive/extra.py", 0o644, b"x"),)
+    elif change == "missing":
+        changed["python_runtime"] = tuple(rest)
+    elif change == "content":
+        changed["python_runtime"] = ((path, mode, data + b"x"), *rest)
+    elif change == "mode":
+        changed["python_runtime"] = ((path, 0o755, data), *rest)
+    elif change == "role":
+        changed["unknown"] = changed.pop("python_runtime")
+    with pytest.raises(ControlReleaseV2Error):
+        _offline_build(changed, approved)
+
+
+def test_required_role_files_cannot_disappear_from_both_inputs():
+    for role in ("root_helpers", "selinux_policy", "systemd_units"):
+        entries = _release_sources()
+        entries[role] = entries[role][1:]
+        with pytest.raises(ControlReleaseV2Error):
+            _offline_build(entries)
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["local_header", "order", "comment", "content", "extra", "missing", "role", "link"],
+)
+def test_generic_role_verifier_checks_canonical_bytes_and_external_approval(change):
+    sources = _release_sources()
+    approved = _approved_members(sources)
+    role = "python_runtime"
+    entries = sources[role]
+    raw = _reference_role_zip(entries)
+    if change == "local_header":
+        # Change only the local header version. zipfile still reads the file.
+        raw = raw[:4] + b"\x0a\x00" + raw[6:]
+    elif change == "content":
+        path, mode, data = entries[0]
+        raw = _reference_role_zip(((path, mode, data + b"x"), *entries[1:]))
+    elif change == "extra":
+        raw = _reference_role_zip((*entries, ("src/the_hive/extra.py", 0o644, b"x")))
+    elif change == "missing":
+        raw = _reference_role_zip(entries[:-1])
+    elif change == "role":
+        raw = _reference_role_zip(sources["root_helpers"])
+    else:
+        output = BytesIO()
+        with ZipFile(output, "w") as archive:
+            ordering = sorted(entries, reverse=change == "order")
+            for path, mode, data in ordering:
+                member = ZipInfo(path)
+                member.create_system = 3
+                member.external_attr = (
+                    (0o120000 if change == "link" else 0o100000) | mode
+                ) << 16
+                archive.writestr(member, data)
+            if change == "comment":
+                archive.comment = b"fixture"
+        raw = output.getvalue()
+    spec = _spec({**FIXTURES, role: raw})
+    with pytest.raises(ControlReleaseV2Error):
+        fleet_control_release_v2.verify_control_release_payload_v2(
+            spec, role, raw, approved[role]
+        )
+
+
+def test_builder_rejects_file_and_directory_collision_even_with_independent_pins():
+    sources = _release_sources()
+    sources["python_runtime"] += (
+        ("src/the_hive/__init__.py/child.py", 0o644, b"fixture"),
+    )
+    with pytest.raises(ControlReleaseV2Error):
+        _offline_build(sources)
+
+
+def test_reapproved_source_change_updates_only_its_role_and_manifest():
+    sources = _release_sources()
+    first = _offline_build(sources)
+    path, mode, _ = sources["root_helpers"][0]
+    sources["root_helpers"] = (
+        (path, mode, b"# changed fixture\n"),
+        *sources["root_helpers"][1:],
+    )
+    second = _offline_build(sources)
+    assert first.manifest != second.manifest
+    assert tuple(
+        old.role
+        for old, new in zip(first.bundles, second.bundles)
+        if old.raw != new.raw
+    ) == ("root_helpers",)
+
+
+def test_forced_directory_size_denied_before_the_zip_reader(monkeypatch):
+    entries = _release_sources()
+    role = "python_runtime"
+    canonical = _reference_role_zip(entries[role])
+    forged = (
+        canonical[:-10] + (len(canonical) - 22).to_bytes(4, "little") + canonical[-6:]
+    )
+    spec = _spec({**FIXTURES, role: forged})
+
+    def parser_must_not_see_the_archive(*_args, **_kwargs):
+        pytest.fail(
+            "the ZIP reader saw a central directory exceeding approved metadata"
+        )
+
+    monkeypatch.setattr(
+        fleet_control_release_v2, "ZipFile", parser_must_not_see_the_archive
+    )
+    with pytest.raises(ControlReleaseV2Error):
+        fleet_control_release_v2.verify_control_release_payload_v2(
+            spec, role, forged, _approved_members(entries)[role]
+        )
