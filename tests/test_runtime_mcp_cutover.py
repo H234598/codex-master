@@ -1100,7 +1100,7 @@ def test_doctor_client_binding_unavailable_keeps_safe_core_checks_without_state(
     inventory.assert_called_once_with()
     agent_configuration.assert_called_once_with("a1", inventory_snapshot)
     process_summary.assert_called_once_with("a1")
-    tmux_alive.assert_called_once_with("agent-session")
+    tmux_alive.assert_called_once_with("agent-session", snapshot=None)
     identity_guard.assert_called_once_with(False, agent_status, pane_process_id=None)
     startup_self_test.assert_not_called()
     assert checks["mcp_startup_self_test"] == {

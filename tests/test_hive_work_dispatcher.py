@@ -731,6 +731,8 @@ def test_dispatcher_waits_for_original_producer_after_releasing_start_locks(tmp_
     from the_hive import server
     from the_hive import admission_runtime
     from the_hive.headless_write_scope import ScopeBinding as WriteScope
+    from the_hive.hive.config import HiveConfig
+    from the_hive.hive.events import HiveEventStore
     from the_hive.producer_handle import ProducerHandle
     from the_hive.runtime_process import BoundedProcessResult, ProjectProducer
     from the_hive.worktree_lifecycle import ProcessIdentity, UseLease, WorktreeBinding
@@ -772,7 +774,18 @@ def test_dispatcher_waits_for_original_producer_after_releasing_start_locks(tmp_
     handle = ProducerHandle(producer, transport="pipes", rows=24, columns=80)
     producer.process_handle = handle
     lifecycle, loan, access, scope_owner, layout, journal = (object() for _ in range(6))
-    runtime = SimpleNamespace(repositories=object(), principals=object())
+    state = HiveStateStore(tmp_path / "state")
+    principals = PrincipalRegistry(state)
+    repositories = RepositoryRegistry([])
+    runtime = server.HiveRuntime(
+        config=HiveConfig(1, "enforced", (), (), {}, DIGEST),
+        classes={},
+        state=state,
+        principals=principals,
+        repositories=repositories,
+        authority=AuthorityEngine(AuthorityContext(principals, repositories, {})),
+        events=HiveEventStore(state),
+    )
 
     def require_binding(current_access, current_binding):
         assert current_access is access and current_binding is binding
@@ -832,15 +845,20 @@ def test_dispatcher_waits_for_original_producer_after_releasing_start_locks(tmp_
                 operations={"hive_assignment_callback": hive_assignment_callback},
                 lease_reader=lease,
             )
-            token = admission_runtime._EXECUTION.set((object(), admission))
+            owner = admission_runtime.ServerAdmissionRuntime(
+                {}, pool_authority_reader=pool_authority_reader
+            )
+            token = admission_runtime._EXECUTION.set((owner, admission))
             try:
-                return executor(admission, "hive_assignment_callback")
+                result = executor(admission, "hive_assignment_callback")
+                assert owner._principal_registry is runtime.principals
+                return result
             finally:
                 admission_runtime._EXECUTION.reset(token)
 
     monkeypatch.setattr(handle, "wait", wait)
     monkeypatch.setattr(handle, "write_scope_result", lambda: None)
-    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
+    control = HiveControlPlaneStore(state)
     control.initialize_task9(now=NOW)
     dispatcher = HiveWorkDispatcher(control, execution_port=Port())
     try:
