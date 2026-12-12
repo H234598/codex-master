@@ -22,6 +22,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     BindingExpectation,
     CHPB_PROTOCOL,
     ChpbMessageKind,
@@ -30,10 +31,6 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_INODE,
     DirectoryIdentity,
     PrincipalBinding,
-    HomeAttestation,
-    PolicyBinding,
-    TransactionBinding,
-    ChpbTransactionOperation,
 )
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
@@ -87,21 +84,6 @@ def snapshot(**changes):
 
 def agent_start_envelope():
     expected_principal = principal()
-    expected_policy = PolicyBinding(7, "a" * 64)
-    transaction_binding = TransactionBinding(
-        ChpbTransactionOperation.PROVISION,
-        "2" * 32,
-        "3" * 32,
-        expected_principal,
-        expected_policy,
-    )
-    attestation = HomeAttestation(
-        transaction_binding,
-        "/run/the-hive-agent/home",
-        DirectoryIdentity(0, 1, 0o40700),
-        "a" * 64,
-        expected_principal.mcs_pair,
-    )
     release = ControlReleaseSpecV2(
         2,
         "0.10.5",
@@ -137,7 +119,7 @@ def agent_start_envelope():
             "b" * 64,
             4,
         ),
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "b" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64),
         AgentStartEnvironmentProjection(
             (
                 ("CODEX_HOME", "/run/the-hive-agent/home"),
@@ -145,7 +127,7 @@ def agent_start_envelope():
                 ("HOME", "/run/the-hive-agent/home"),
             )
         ),
-        attestation,
+        AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
     )
 
 

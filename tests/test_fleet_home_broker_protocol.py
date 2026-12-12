@@ -9,6 +9,7 @@ from the_hive.fleet_home_broker_protocol import (
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     CANONICAL_AGENT_HOME,
     CHPB_PROTOCOL,
     MAX_CHPB_GENERATION,
@@ -232,20 +233,6 @@ def agent_start_envelope(**changes):
         "e" * 64,
         4,
     )
-    transaction_binding = TransactionBinding(
-        ChpbTransactionOperation.PROVISION,
-        T,
-        U,
-        principal_value,
-        policy(),
-    )
-    home_attestation = HomeAttestation(
-        transaction_binding,
-        CANONICAL_AGENT_HOME,
-        DirectoryIdentity(0, 1, 0o40700),
-        A,
-        "c0,c1",
-    )
     value = AgentStartEnvelope(
         CHPB_PROTOCOL,
         ChpbMessageKind.AGENT_START_ENVELOPE,
@@ -257,7 +244,7 @@ def agent_start_envelope(**changes):
         expected_value,
         "the-hive-agent@c0\\x2cc1.service",
         identity,
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "e" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "e" * 64),
         AgentStartEnvironmentProjection(
             (
                 ("CODEX_HOME", CANONICAL_AGENT_HOME),
@@ -265,7 +252,7 @@ def agent_start_envelope(**changes):
                 ("HOME", CANONICAL_AGENT_HOME),
             )
         ),
-        home_attestation,
+        AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
     )
     return dataclasses.replace(value, **changes)
 
@@ -656,7 +643,13 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
     )
     envelope = agent_start_envelope()
 
-    for value in (claim, envelope, envelope.executable, envelope.environment):
+    for value in (
+        claim,
+        envelope,
+        envelope.executable,
+        envelope.environment,
+        envelope.home_preparation,
+    ):
         klass = type(value)
         assert dataclasses.is_dataclass(value)
         assert klass.__dataclass_params__.frozen
@@ -681,7 +674,7 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
         "identity",
         "executable",
         "environment",
-        "attestation",
+        "home_preparation",
     )
 
 
@@ -694,8 +687,18 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     claim_raw = encode_chpb_message(claim)
     envelope_raw = encode_chpb_message(envelope)
 
-    assert b"[" not in claim_raw
-    assert type(json.loads(envelope_raw)["release"]) is str
+    assert json.loads(claim_raw) == {
+        "kind": "agent_start_claim",
+        "protocol": "CHPB/2",
+        "request_id": REQUEST_ID,
+    }
+    envelope_doc = json.loads(envelope_raw)
+    assert type(envelope_doc["release"]) is str
+    assert "attestation" not in envelope_doc
+    assert envelope_doc["home_preparation"] == {
+        "directory": {"dev": 0, "ino": 1, "mode": 0o40700},
+        "preparation_ref": "d" * 64,
+    }
     assert decode_chpb_message(claim_raw) == claim
     assert decode_chpb_message(envelope_raw) == envelope
     assert decode_chpb_message(envelope_raw).snapshot_generation == 13
@@ -704,6 +707,18 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
         json.loads(envelope_raw)["release"]
         == encode_control_release_v2(envelope.release).decode()
     )
+
+
+def test_agent_start_envelope_rejects_an_attestation_instead_of_home_preparation():
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    del document["home_preparation"]
+    document["attestation"] = dataclasses.asdict(attestation())
+    payload = (
+        json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    )
+
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(payload)
 
 
 @pytest.mark.parametrize(
@@ -739,7 +754,28 @@ def test_agent_start_claim_rejects_unknown_wire_fields():
         {"snapshot_generation": 0},
         {"snapshot_generation": True},
         {"unit_name": "codex-master-agent@c0-c1.service"},
-        {"executable": AgentStartExecutablePin("/tmp/agent", "e" * 64)},
+        {
+            "executable": AgentStartExecutablePin(
+                "/usr/libexec/the-hive-agent-launcher", "e" * 64
+            )
+        },
+        {"executable": AgentStartExecutablePin("/tmp/../agent", "e" * 64)},
+        {
+            "executable": AgentStartExecutablePin(
+                "/usr/libexec/the-hive/codex-entry", "f" * 64
+            )
+        },
+        {
+            "home_preparation": AgentStartHomePreparation(
+                DirectoryIdentity(0, 1, 0o40700), "d" * 63
+            )
+        },
+        {
+            "home_preparation": AgentStartHomePreparation(
+                DirectoryIdentity(0, 1, 0o40755), "d" * 64
+            )
+        },
+        {"home_preparation": attestation()},
         {
             "environment": AgentStartEnvironmentProjection(
                 (("OPENAI_API_KEY", "secret"),)

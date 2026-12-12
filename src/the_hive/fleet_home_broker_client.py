@@ -3,10 +3,12 @@
 from dataclasses import dataclass
 from typing import Protocol
 
-from the_hive.fleet_home_broker_linux import FdStat, _validate_fd_stat
+from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
+from the_hive.fleet_home_broker_linux import FdStat
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
     AgentStartEnvelope,
+    AgentStartExecutablePin,
     AttestHomeRequest,
     BrokerReply,
     BrokerResultCode,
@@ -14,14 +16,23 @@ from the_hive.fleet_home_broker_protocol import (
     CANONICAL_AGENT_HOME,
     ChpbMessageKind,
     DeprovisionHomeRequest,
+    DirectoryIdentity,
     GetTerminalResultRequest,
     HomeAttestation,
+    MAX_CHPB_DEVICE,
+    MAX_CHPB_INODE,
     PolicyBinding,
     PrincipalBinding,
     ProvisionHomeRequest,
     QueryTransactionRequest,
     ReplaceHomeRequest,
     TransactionStatus,
+    _digest,
+    _integer,
+    _validate_agent_start_release,
+    _validate_directory,
+    _validate_executable_pin,
+    agent_unit_name_for_mcs,
     decode_chpb_message,
     validate_chpb_message,
     validate_principal_binding,
@@ -51,6 +62,20 @@ class AgentStartFrame:
     cmsgs: tuple[AgentStartCmsg, ...]
     message_truncated: bool
     control_truncated: bool
+
+
+@dataclass(frozen=True, slots=True)
+class AgentStartExpectation:
+    """Local launch observations and package pins established before receiving."""
+
+    release: ControlReleaseSpecV2
+    unit_name: str
+    mcs_pair: str
+    invocation_id: str
+    cgroup_dev: int
+    cgroup_ino: int
+    executable: AgentStartExecutablePin
+    home_directory: DirectoryIdentity
 
 
 @dataclass(frozen=True, slots=True)
@@ -112,7 +137,7 @@ def _agent_start_cmsg_fds(value: object) -> tuple[int, ...]:
         if type(fds) not in (tuple, list):
             continue
         for fd in fds:
-            if type(fd) is int and fd >= 0 and fd not in result:
+            if type(fd) is int and 0 <= fd <= 2**31 - 1 and fd not in result:
                 result.append(fd)
     return tuple(result)
 
@@ -346,30 +371,54 @@ def receive_attested_home(
         raise BrokerClientError("invalid broker frame") from exc
 
 
+def _validate_agent_start_expectation(expected: object) -> None:
+    if type(expected) is not AgentStartExpectation:
+        raise BrokerClientError("agent start expectation has wrong type")
+    release = _validate_agent_start_release(expected.release)
+    if type(
+        expected.unit_name
+    ) is not str or expected.unit_name != agent_unit_name_for_mcs(expected.mcs_pair):
+        raise BrokerClientError("agent start expected unit is invalid")
+    _digest(expected.invocation_id, 32)
+    _integer(expected.cgroup_dev, 0, MAX_CHPB_DEVICE)
+    _integer(expected.cgroup_ino, 1, MAX_CHPB_INODE)
+    _validate_executable_pin(expected.executable)
+    if expected.executable.path == release.launcher_path:
+        raise BrokerClientError("agent start executable is the bootstrap launcher")
+    _validate_directory(expected.home_directory)
+
+
+def _close_agent_start_frame(
+    operations: AgentStartClientOperations, frame: object, failure: BaseException
+) -> None:
+    for fd in _agent_start_cmsg_fds(frame):
+        try:
+            operations.close(fd)
+        except BaseException:
+            BaseException.add_note(failure, "agent start fd cleanup failed")
+
+
 def receive_attested_agent_start(
     claim: AgentStartClaim,
-    expected: AgentStartEnvelope,
+    expected: AgentStartExpectation,
     operations: AgentStartClientOperations,
 ) -> AttestedAgentStart:
     try:
         if type(claim) is not AgentStartClaim:
             raise BrokerClientError("agent start claim has wrong type")
-        if type(expected) is not AgentStartEnvelope:
-            raise BrokerClientError("agent start envelope has wrong type")
         validate_chpb_message(claim)
-        validate_chpb_message(expected)
+        _validate_agent_start_expectation(expected)
     except Exception as exc:
         if isinstance(exc, BrokerClientError):
             raise
         raise BrokerClientError("agent start binding is invalid") from exc
 
+    frame = None
     try:
-        frame = operations.receive_frame(claim)
-    except Exception as exc:
-        raise BrokerClientError("agent start frame receive failed") from exc
-
-    cleanup_fds = _agent_start_cmsg_fds(frame)
-    try:
+        try:
+            frame = operations.receive_frame(claim)
+        except Exception as exc:
+            raise BrokerClientError("agent start frame receive failed") from exc
         if type(frame) is not AgentStartFrame:
             raise BrokerClientError("agent start frame has wrong type")
         if type(frame.payload) is not bytes or type(frame.cmsgs) is not tuple:
@@ -393,31 +442,43 @@ def receive_attested_agent_start(
             or type(cmsg.fds) is not tuple
         ):
             raise BrokerClientError("agent start ancillary descriptor is invalid")
-        if len(cmsg.fds) != 1 or type(cmsg.fds[0]) is not int or cmsg.fds[0] < 0:
+        if (
+            len(cmsg.fds) != 1
+            or type(cmsg.fds[0]) is not int
+            or not 0 <= cmsg.fds[0] <= 2**31 - 1
+        ):
             raise BrokerClientError("agent start frame does not contain one fd")
-        if len(cleanup_fds) != 1:
-            raise BrokerClientError("agent start frame fd identity is invalid")
         fd = cmsg.fds[0]
 
         envelope = decode_chpb_message(frame.payload)
         if type(envelope) is not AgentStartEnvelope:
             raise BrokerClientError("agent start frame has wrong payload")
-        if envelope != expected or envelope.request_id != claim.request_id:
+        principal = envelope.principal
+        if (
+            envelope.request_id != claim.request_id
+            or envelope.release != expected.release
+            or envelope.unit_name != expected.unit_name
+            or principal.mcs_pair != expected.mcs_pair
+            or principal.invocation_id != expected.invocation_id
+            or principal.cgroup_dev != expected.cgroup_dev
+            or principal.cgroup_ino != expected.cgroup_ino
+            or envelope.executable != expected.executable
+            or envelope.home_preparation.directory != expected.home_directory
+        ):
             raise BrokerClientError("agent start envelope binding drifted")
 
-        observed = _validate_fd_stat(operations.fstat(fd))
-        if (
-            observed.uid != 0
-            or observed.gid != 0
-            or observed.dev != envelope.attestation.directory.dev
-            or observed.ino != envelope.attestation.directory.ino
-            or observed.mode != envelope.attestation.directory.mode
-        ):
+        observed = operations.fstat(fd)
+        if type(observed) is not FdStat:
+            raise BrokerClientError("agent start fd stat is invalid")
+        observed_directory = _validate_directory(
+            DirectoryIdentity(observed.dev, observed.ino, observed.mode)
+        )
+        if observed_directory != expected.home_directory:
             raise BrokerClientError("agent start fd stat drifted")
         return AttestedAgentStart(fd, envelope)
-    except Exception as exc:
-        _close_all(operations, cleanup_fds)
-        if isinstance(exc, BrokerClientError):
+    except BaseException as exc:
+        _close_agent_start_frame(operations, frame, exc)
+        if not isinstance(exc, Exception) or isinstance(exc, BrokerClientError):
             raise
         raise BrokerClientError("invalid agent start frame") from exc
 
@@ -425,6 +486,7 @@ def receive_attested_agent_start(
 __all__ = [
     "AgentStartClientOperations",
     "AgentStartCmsg",
+    "AgentStartExpectation",
     "AgentStartFrame",
     "AttestedAgentStart",
     "AttestedHome",
