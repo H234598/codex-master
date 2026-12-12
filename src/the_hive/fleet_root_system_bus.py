@@ -1692,42 +1692,50 @@ class _Pid1StartObserver:
             _fail("pid1_reply_invalid")
         return values[0] if expected_count == 1 else tuple(values)
 
-    def _check_owner(self, deadline_ns: int) -> None:
-        owner = self._read(
+    def _read_daemon(
+        self,
+        method: str,
+        reply_signature: str,
+        args: tuple[str, ...],
+        deadline_ns: int,
+        *,
+        connection: _Pid1ReadConnection | None = None,
+    ) -> object:
+        return self._read(
             _DBUS_NAME,
             _DBUS_PATH,
             _DBUS_INTERFACE,
-            "GetNameOwner",
-            "s",
-            "s",
-            (_SYSTEMD_NAME,),
+            method,
+            "s" if args else "",
+            reply_signature,
+            args,
             deadline_ns,
+            connection=connection,
         )
-        if type(owner) is not dbus.String or owner != self._owner:
-            _fail("pid1_owner_invalid")
-        credentials = self._read(
-            _DBUS_NAME,
-            _DBUS_PATH,
-            _DBUS_INTERFACE,
-            "GetConnectionCredentials",
-            "s",
-            "a{sv}",
-            (self._owner,),
-            deadline_ns,
+
+    def _read_unix_identity(
+        self, sender: str, deadline_ns: int, *, invalid_code: str
+    ) -> tuple[int, int]:
+        pid = self._read_daemon(
+            "GetConnectionUnixProcessID", "u", (sender,), deadline_ns
         )
-        if (
-            type(credentials) is not dbus.Dictionary
-            or str(credentials.signature) != "sv"
-            or len(credentials) > MAX_CHPB_OBJECT_FIELDS
-        ):
-            _fail("pid1_owner_invalid")
-        pid, uid = credentials.get("ProcessID"), credentials.get("UnixUserID")
+        uid = self._read_daemon("GetConnectionUnixUser", "u", (sender,), deadline_ns)
         if (
             type(pid) is not dbus.UInt32
-            or pid != 1
+            or not 1 <= pid <= 2**31 - 1
             or type(uid) is not dbus.UInt32
-            or uid != 0
         ):
+            _fail(invalid_code)
+        return int(pid), int(uid)
+
+    def _check_owner(self, deadline_ns: int) -> None:
+        owner = self._read_daemon("GetNameOwner", "s", (_SYSTEMD_NAME,), deadline_ns)
+        if type(owner) is not dbus.String or owner != self._owner:
+            _fail("pid1_owner_invalid")
+        identity = self._read_unix_identity(
+            self._owner, deadline_ns, invalid_code="pid1_owner_invalid"
+        )
+        if identity != (1, 0):
             _fail("pid1_owner_invalid")
 
     def _runner_binding(self) -> tuple[int, int]:
@@ -2435,25 +2443,6 @@ def _control2_permit_deadline(
     return min(deadline_ns, permit.expires_at_ns)
 
 
-def _control2_daemon_read(
-    observer: _Pid1StartObserver,
-    method: str,
-    reply_signature: str,
-    args: tuple[str, ...],
-    deadline_ns: int,
-) -> object:
-    return observer._read(
-        _DBUS_NAME,
-        _DBUS_PATH,
-        _DBUS_INTERFACE,
-        method,
-        "s" if args else "",
-        reply_signature,
-        args,
-        deadline_ns,
-    )
-
-
 def _require_control2_bus(
     server: dbus.bus.BusConnection,
     observer: _Pid1StartObserver,
@@ -2465,17 +2454,7 @@ def _require_control2_bus(
         or server.get_unique_name() != permit.service_sender
     ):
         _fail("control2_requester_bus_invalid")
-    server_id = observer._read(
-        _DBUS_NAME,
-        _DBUS_PATH,
-        _DBUS_INTERFACE,
-        "GetId",
-        "",
-        "s",
-        (),
-        deadline_ns,
-        connection=server,
-    )
+    server_id = observer._read_daemon("GetId", "s", (), deadline_ns, connection=server)
     if type(server_id) is not dbus.String or server_id != permit.bus_id:
         _fail("control2_requester_bus_invalid")
     for method, argument, expected in (
@@ -2483,41 +2462,9 @@ def _require_control2_bus(
         ("GetNameOwner", (BUS_NAME,), permit.service_sender),
         ("GetNameOwner", (permit.gateway_sender,), permit.gateway_sender),
     ):
-        observed = _control2_daemon_read(observer, method, "s", argument, deadline_ns)
+        observed = observer._read_daemon(method, "s", argument, deadline_ns)
         if type(observed) is not dbus.String or observed != expected:
             _fail("control2_requester_bus_invalid")
-
-
-def _control2_unix_identity(
-    observer: _Pid1StartObserver, sender: str, deadline_ns: int
-) -> tuple[int, int]:
-    pid = _control2_daemon_read(
-        observer, "GetConnectionUnixProcessID", "u", (sender,), deadline_ns
-    )
-    uid = _control2_daemon_read(
-        observer, "GetConnectionUnixUser", "u", (sender,), deadline_ns
-    )
-    if (
-        type(pid) is not dbus.UInt32
-        or not 1 <= pid <= 2**31 - 1
-        or type(uid) is not dbus.UInt32
-    ):
-        _fail("control2_requester_credentials_invalid")
-    return int(pid), int(uid)
-
-
-def _require_control2_pid1_owner(
-    observer: _Pid1StartObserver, deadline_ns: int
-) -> None:
-    owner = _control2_daemon_read(
-        observer, "GetNameOwner", "s", (_SYSTEMD_NAME,), deadline_ns
-    )
-    if (
-        type(owner) is not dbus.String
-        or owner != observer._owner
-        or _control2_unix_identity(observer, observer._owner, deadline_ns) != (1, 0)
-    ):
-        _fail("pid1_owner_invalid")
 
 
 def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
@@ -2582,15 +2529,16 @@ def _qualify_control2_requester(
             if _control2_boot_id() != permit.boot_id:
                 _fail("control2_requester_boot_invalid")
             _require_control2_bus(server, observer, permit, deadline_ns)
-            _require_control2_pid1_owner(observer, deadline_ns)
+            observer._check_owner(deadline_ns)
             _require_control2_admission(observer._host, permit)
 
         def check_credentials() -> int:
-            pid, uid = _control2_unix_identity(
-                observer, permit.gateway_sender, deadline_ns
+            pid, uid = observer._read_unix_identity(
+                permit.gateway_sender,
+                deadline_ns,
+                invalid_code="control2_requester_credentials_invalid",
             )
-            label = _control2_daemon_read(
-                observer,
+            label = observer._read_daemon(
                 "GetConnectionSELinuxSecurityContext",
                 "ay",
                 (permit.gateway_sender,),

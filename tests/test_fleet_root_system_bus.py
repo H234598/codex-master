@@ -3259,10 +3259,8 @@ class Pid1ReadConnection:
     def __init__(self) -> None:
         self.calls = []
         self.owner = dbus.String(PID1_OWNER)
-        self.credentials = dbus.Dictionary(
-            {"ProcessID": dbus.UInt32(1), "UnixUserID": dbus.UInt32(0)},
-            signature="sv",
-        )
+        self.owner_pid = dbus.UInt32(1)
+        self.owner_uid = dbus.UInt32(0)
         self.path = dbus.ObjectPath(PID1_AGENT_PATH)
         self.pidfd_unit = (
             self.path,
@@ -3302,6 +3300,7 @@ class Pid1ReadConnection:
             raise self.close_error
 
     def send_message_with_reply_and_block(self, request, timeout):
+        assert request.method != "GetConnectionCredentials"
         value = self._read_scripted(
             request.target,
             request.path,
@@ -3314,7 +3313,8 @@ class Pid1ReadConnection:
         )
         response_signature = {
             "GetNameOwner": "s",
-            "GetConnectionCredentials": "a{sv}",
+            "GetConnectionUnixProcessID": "u",
+            "GetConnectionUnixUser": "u",
             "GetUnit": "o",
             "Get": "v",
             "GetUnitByPIDFD": "osay",
@@ -3340,7 +3340,11 @@ class Pid1ReadConnection:
         assert byte_arrays is True
         self.calls.append((target, path, interface, method, signature, args))
         self.before_call(method, args)
-        if method in {"GetNameOwner", "GetConnectionCredentials"}:
+        if method in {
+            "GetNameOwner",
+            "GetConnectionUnixProcessID",
+            "GetConnectionUnixUser",
+        }:
             assert (target, path, interface, signature) == (
                 "org.freedesktop.DBus",
                 "/org/freedesktop/DBus",
@@ -3351,7 +3355,11 @@ class Pid1ReadConnection:
                 assert args == ("org.freedesktop.systemd1",)
                 return self.owner
             assert args == (PID1_OWNER,)
-            return self.credentials
+            return (
+                self.owner_pid
+                if method == "GetConnectionUnixProcessID"
+                else self.owner_uid
+            )
         assert target == PID1_OWNER
         if method == "Get":
             assert (path, interface, signature) == (
@@ -3467,7 +3475,8 @@ def _pid1_start_observer(inputs):
     ("method", "field", "bad_value"),
     [
         ("GetNameOwner", "sender", ":1.19"),
-        ("GetConnectionCredentials", "signature", "v"),
+        ("GetConnectionUnixProcessID", "signature", "a{sv}"),
+        ("GetConnectionUnixUser", "signature", "h"),
         ("GetUnit", "signature", "s"),
         ("Get", "message_type", 3),
         ("Get", "sender", ":1.19"),
@@ -3677,8 +3686,11 @@ def test_pid1_prestart_reads_inactive_unit_and_normalizes_prior_invocation(
     assert observed.prior_invocation_id == (bytes(prior).hex() or None)
     assert observed.observed_at_ns == PID1_OBSERVED_AT
     assert process.calls == []
-    assert [call[3] for call in connection.calls].count("GetUnit") == 2
-    assert [call[3] for call in connection.calls].count("GetConnectionCredentials") == 2
+    methods = [call[3] for call in connection.calls]
+    assert methods.count("GetUnit") == 2
+    assert methods.count("GetNameOwner") == 2
+    assert methods.count("GetConnectionUnixProcessID") == 2
+    assert methods.count("GetConnectionUnixUser") == 2
 
 
 PID1_FRAGMENT = "/usr/lib/systemd/system/the-hive-agent@.service"
@@ -4526,6 +4538,8 @@ def test_pid1_poststart_binds_running_main_pid_to_unit_credentials_and_monotonic
         "owner",
         "pid",
         "uid",
+        "pid_type",
+        "uid_type",
         "owner_changed",
         "snapshot_changed",
     ],
@@ -4551,9 +4565,13 @@ def test_pid1_prestart_rejects_unqualified_unit_or_owner(
     elif mutation == "owner":
         connection.owner = dbus.String(":1.3")
     elif mutation == "pid":
-        connection.credentials["ProcessID"] = dbus.UInt32(2)
+        connection.owner_pid = dbus.UInt32(2)
     elif mutation == "uid":
-        connection.credentials["UnixUserID"] = dbus.UInt32(1000)
+        connection.owner_uid = dbus.UInt32(1000)
+    elif mutation == "pid_type":
+        connection.owner_pid = dbus.Int32(1)
+    elif mutation == "uid_type":
+        connection.owner_uid = dbus.Int32(0)
     else:
 
         def mutate(method, args):
@@ -4568,7 +4586,7 @@ def test_pid1_prestart_rejects_unqualified_unit_or_owner(
             if (
                 mutation == "snapshot_changed"
                 and args == (unit_interface, "InvocationID")
-                and len(connection.calls) > 7
+                and any(call[5] == args for call in connection.calls[:-1])
             ):
                 fields[(unit_interface, "InvocationID")] = dbus.ByteArray(b"\x22" * 16)
 
@@ -4581,7 +4599,8 @@ def test_pid1_prestart_rejects_unqualified_unit_or_owner(
     assert not process.calls
     assert {call[3] for call in connection.calls} <= {
         "GetNameOwner",
-        "GetConnectionCredentials",
+        "GetConnectionUnixProcessID",
+        "GetConnectionUnixUser",
         "GetUnit",
         "Get",
     }

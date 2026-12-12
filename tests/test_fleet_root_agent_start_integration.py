@@ -245,23 +245,20 @@ class _ObserverConnection:
         self.bus = manager.observer
         self.owner = manager.owner
         self.names = []
-        self.credentials_checks = 0
         self.closes = 0
         self.fail_close = False
 
     def send_message_with_reply_and_block(self, request, timeout):
-        if request.get_member() == "GetConnectionCredentials":
+        method = request.get_member()
+        assert method != "GetConnectionCredentials"
+        if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
             assert request.get_destination() == "org.freedesktop.DBus"
             assert request.get_signature() == "s"
             assert request.get_args_list() == [self.owner]
-            self.credentials_checks += 1
-            fake_credentials = dbus.Dictionary(
-                {"ProcessID": dbus.UInt32(1), "UnixUserID": dbus.UInt32(0)},
-                signature="sv",
-            )
-            return Pid1RawReply("org.freedesktop.DBus", "a{sv}", (fake_credentials,))
+            value = dbus.UInt32(1 if method == "GetConnectionUnixProcessID" else 0)
+            return Pid1RawReply("org.freedesktop.DBus", "u", (value,))
         reply = self.bus.send_message_with_reply_and_block(request, timeout)
-        if request.get_member() == "GetNameOwner":
+        if method == "GetNameOwner":
             assert request.get_args_list() == [SYSTEMD]
             self.names.append(tuple(map(str, reply.get_args_list())))
         return reply
