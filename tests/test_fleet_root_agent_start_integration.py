@@ -645,9 +645,7 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
     journal_path.write_bytes(approved)
     journal_path.chmod(0o600)
     store = activation_journal._V2InstallActivationJournal(root, owner=owner)
-    return store.consume(
-        binding, expected_approved_sha256=sha256(approved).hexdigest()
-    )
+    return store.consume(binding, expected_approved_sha256=sha256(approved).hexdigest())
 
 
 @pytest.mark.parametrize(
@@ -1323,6 +1321,14 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         _assert_no_legacy_wire(gateway)
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(permit, "2" * 32, attempt)
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                permit,
+                                object.__new__(
+                                    activation_journal._V1ActivationConsumption
+                                ),
+                                attempt,
+                            )
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(
                                 replace(permit, release=replace(SPEC)),

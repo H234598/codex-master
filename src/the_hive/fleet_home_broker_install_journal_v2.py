@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+from _thread import LockType
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -64,7 +65,7 @@ class _V1ActivationConsumption:
     approved_sha256: str
     consumed_sha256: str
     _issued_pid: int = field(init=False, repr=False, compare=False)
-    _claim_lock: object = field(init=False, repr=False, compare=False)
+    _claim_lock: LockType = field(init=False, repr=False, compare=False)
     _claimed: bool = field(init=False, repr=False, compare=False)
 
     def __reduce_ex__(self, _protocol: int) -> object:
@@ -88,9 +89,7 @@ def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
     guard = getattr(receipt, "_claim_lock", None)
     binding = getattr(receipt, "binding", None)
     if (
-        guard is None
-        or not callable(getattr(guard, "acquire", None))
-        or not callable(getattr(guard, "release", None))
+        type(guard) is not LockType
         or type(binding) is not _V1ActivationBinding
         or getattr(receipt, "_claimed", None) is not False
     ):

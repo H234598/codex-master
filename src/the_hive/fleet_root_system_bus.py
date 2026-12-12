@@ -3894,9 +3894,10 @@ class HomeBrokerControlService(dbus.service.Object):
         # invocation arguments cannot spend a valid activation receipt.
         if type(activation_receipt) is not _activation_journal._V1ActivationConsumption:
             _fail("control2_ingress_invalid")
-        activation = activation_receipt.binding
+        activation = getattr(activation_receipt, "binding", None)
         if (
-            activation.activation_id != permit.activation_id
+            type(activation) is not _activation_journal._V1ActivationBinding
+            or activation.activation_id != permit.activation_id
             or activation.boot_id != permit.boot_id
             or activation.release is not permit.release
             or activation.host_generation != permit.host_generation
