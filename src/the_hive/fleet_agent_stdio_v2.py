@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 import os
@@ -20,6 +20,7 @@ from the_hive.dynamic_teamlead_pending_start import (
 )
 from the_hive.fleet_home_broker_client_seqpacket import _require_live_responder_pidfd
 from the_hive.fleet_home_broker_linux import (
+    AgentStartPeerObservation,
     LinuxOperations,
     _validate_pidfd_identity,
     observe_pre_envelope_agent_start_peer,
@@ -109,7 +110,8 @@ class _AcceptedV1Stdio:
         envelope: AgentStartEnvelope,
         post: Pid1PostStart,
         expected_pidfd: int,
-        linux_operations: LinuxOperations,
+        linux_operations: LinuxOperations | None,
+        native_peer: Callable[[socket.socket], AgentStartPeerObservation] | None = None,
     ) -> None:
         owner = self._owner
         owner._check_budget()
@@ -155,6 +157,15 @@ class _AcceptedV1Stdio:
         ):
             raise StdioBoundaryError("stdio_peer_invalid")
         _require_open_peer(connection)
+        if native_peer is not None:
+            if linux_operations is not None:
+                raise StdioBoundaryError("stdio_peer_verifier_ambiguous")
+            _require_peer(native_peer(connection), post, principal)
+            _require_open_peer(connection)
+            owner._check_budget()
+            return
+        if linux_operations is None:
+            raise StdioBoundaryError("stdio_peer_verifier_unavailable")
         options = _UnixPeerSocketOptions(connection, owner._enforcement)
         pid, uid, gid = options.peer_credentials()
         if (pid, uid, gid) != (post.main_process.pid, post.agent_uid, post.agent_gid):
@@ -195,7 +206,9 @@ class _AcceptedV1Stdio:
         envelope: AgentStartEnvelope,
         post: Pid1PostStart,
         expected_pidfd: int,
-        linux_operations: LinuxOperations,
+        linux_operations: LinuxOperations | None,
+        *,
+        native_peer: Callable[[socket.socket], AgentStartPeerObservation] | None = None,
     ) -> Iterator[socket.socket]:
         """Borrow the stream after the same owner's AgentStart and PID1 proof.
 
@@ -208,7 +221,9 @@ class _AcceptedV1Stdio:
         self._used = True
         with self._connection:
             try:
-                self._authenticate(envelope, post, expected_pidfd, linux_operations)
+                self._authenticate(
+                    envelope, post, expected_pidfd, linux_operations, native_peer
+                )
                 self._connection.settimeout(self._owner._check_budget() / 1e9)
             except Exception:
                 raise StdioBoundaryError("stdio_peer_unverified") from None

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 import ctypes
 from enum import Enum
@@ -718,12 +719,13 @@ class _ConnectedAgentStartSender:
 def serve_connected_agent_start_once(
     connection: socket.socket,
     enforcement_operations: _SeqpacketEnforcementOperations,
-    linux_operations: LinuxOperations,
+    linux_operations: LinuxOperations | None,
     pending: PendingStart,
     current: PendingStartBinding,
     post: Pid1PostStart,
     *,
     deadline_ns: int,
+    native_peer: Callable[[socket.socket], AgentStartPeerObservation] | None = None,
 ) -> AgentStartEnvelope:
     """Consume one exclusive accepted socket and serve one AgentStart claim.
 
@@ -747,13 +749,20 @@ def serve_connected_agent_start_once(
             )
         _require_connected_agent_start_socket(connection)
         _wait_agent_start_io(connection, select.POLLIN, deadline_ns)
-        peer = reattest_connected_pre_envelope_agent_start_peer(
-            connection,
-            enforcement_operations,
-            linux_operations,
-            current.identity.mcs_pair,
-            post.main_process,
-        )
+        if linux_operations is None and native_peer is not None:
+            peer = native_peer(connection)
+        elif linux_operations is not None and native_peer is None:
+            peer = reattest_connected_pre_envelope_agent_start_peer(
+                connection,
+                enforcement_operations,
+                linux_operations,
+                current.identity.mcs_pair,
+                post.main_process,
+            )
+        else:
+            raise SeqpacketAgentStartError(
+                "agent start peer verifier is ambiguous or unavailable"
+            )
         _remaining_agent_start_ns(deadline_ns)
         try:
             payload, ancillary, flags, _ = connection.recvmsg(

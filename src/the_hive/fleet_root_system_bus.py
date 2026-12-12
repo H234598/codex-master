@@ -97,7 +97,12 @@ from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
-from the_hive.fleet_home_broker_linux import LinuxOperations, PidfdIdentity
+from the_hive.fleet_home_broker_linux import (
+    AgentStartPeerObservation,
+    FdStat,
+    LinuxOperations,
+    PidfdIdentity,
+)
 from the_hive.fleet_home_broker_system import (
     BrokerStartReceipt,
     BrokerSystemBoundary,
@@ -129,7 +134,9 @@ from the_hive.fleet_home_broker_runtime import (
     _validate_release_spec,
 )
 from the_hive.fleet_home_broker_seqpacket import (
+    _ConnectedSeqpacketSocketOptions,
     _SeqpacketEnforcementOperations,
+    _agent_start_security_context,
     lease_agent_start_listener,
     serve_connected_agent_start_once,
 )
@@ -1160,6 +1167,18 @@ class _NativePid1ProcessOperations(_LinuxProcessOperations):
 
     def __init__(self) -> None:
         self._owned: set[int] = set()
+
+    def selinux_enforcing(self) -> bool:
+        return self.read_enforcing()
+
+    @staticmethod
+    def monotonic_ns() -> int:
+        return monotonic_ns()
+
+    @staticmethod
+    def fstat(fd: int) -> FdStat:
+        info = os.fstat(fd)
+        return FdStat(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
 
     @contextmanager
     def _lease(self, acquire: Callable[..., int], *args: object) -> Iterator[int]:
@@ -3144,7 +3163,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         resources: _RootAgentStartResources,
         pin: _Pid1QualifiedUnitReleasePin,
         enforcement: _SeqpacketEnforcementOperations,
-        linux_operations: LinuxOperations,
+        linux_operations: LinuxOperations | None,
         home_operations: PendingStartOperations,
         *,
         deadline_ns: int,
@@ -3159,6 +3178,16 @@ class _RootAgentStartAttempt(_NonTransferable):
             )
             or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
+            or (
+                linux_operations is None
+                and (
+                    type(resources.observer._process)
+                    is not _NativePid1ProcessOperations
+                    or enforcement is not resources.observer._process
+                    or home_operations is not resources.observer._process
+                    or type(stdio) is not _RootV1StdioHandoff
+                )
+            )
             or (
                 resume_proof is not None
                 and (
@@ -3341,6 +3370,9 @@ class _RootAgentStartAttempt(_NonTransferable):
             current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
             self._require_binding(current, reference.release)
             self._require_submission(pending)
+            native_peer = self._native_peer_verifier(
+                reference, post, pidfd, current.identity.mcs_pair
+            )
             envelope = serve_connected_agent_start_once(
                 connection,
                 self._enforcement,
@@ -3349,6 +3381,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 current,
                 post,
                 deadline_ns=self._deadline_ns,
+                native_peer=native_peer,
             )
             return envelope, post, pidfd
         except BaseException as exc:
@@ -3366,6 +3399,58 @@ class _RootAgentStartAttempt(_NonTransferable):
                     BaseException.add_note(
                         failure, "root agent start socket cleanup failed"
                     )
+
+    def _native_peer_verifier(
+        self,
+        reference: _Pid1UnitReference,
+        post: Pid1PostStart,
+        pidfd: int | None,
+        mcs_pair: str,
+    ) -> Callable[[socket.socket], AgentStartPeerObservation] | None:
+        if self._linux_operations is not None:
+            return None
+        process = self._observer._process
+        if type(process) is not _NativePid1ProcessOperations or not _pid1_fd_valid(
+            pidfd
+        ):
+            _fail("root_agent_native_peer_invalid")
+        expected = pidfs_identity(pidfd)
+
+        def verify(connection: socket.socket) -> AgentStartPeerObservation:
+            options = _ConnectedSeqpacketSocketOptions(connection, process)
+            credentials = options.peer_credentials()
+            if credentials != (post.main_process.pid, post.agent_uid, post.agent_gid):
+                _fail("root_agent_native_peer_invalid")
+            if options.selinux_enforcing() is not True:
+                _fail("root_agent_native_peer_invalid")
+            raw_label = options.peer_security_context()
+            if not raw_label.endswith(b"\0"):
+                raw_label += b"\0"
+            label = _agent_start_security_context(raw_label, mcs_pair)
+            with options.acquire_peer_pidfd() as peer_pidfd:
+                if peer_pidfd == pidfd or pidfs_identity(peer_pidfd) != expected:
+                    _fail("root_agent_native_peer_invalid")
+                process.require_alive(peer_pidfd)
+                with reference.lease_post_start() as (observed, observed_pidfd):
+                    if observed != post or pidfs_identity(observed_pidfd) != expected:
+                        _fail("root_agent_native_peer_invalid")
+                process.require_alive(peer_pidfd)
+                process.require_alive(pidfd)
+                if pidfs_identity(pidfd) != expected:
+                    _fail("root_agent_native_peer_invalid")
+            return AgentStartPeerObservation(
+                *credentials,
+                post.main_process.start_time,
+                post.cgroup_dev,
+                post.cgroup_ino,
+                post.unit_name,
+                post.invocation_id,
+                post.unit_generation,
+                mcs_pair,
+                label,
+            )
+
+        return verify
 
     def _lease_stdio(
         self, binding: PendingStartBinding
@@ -3470,6 +3555,7 @@ class _RootAgentStartAttempt(_NonTransferable):
 
     def _verify_stdio(
         self,
+        reference: _Pid1UnitReference,
         leases: ExitStack,
         listener: _V1StdioListener,
         envelope: AgentStartEnvelope,
@@ -3481,8 +3567,13 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_agent_stdio_binding_invalid")
         self._require_active()
         accepted = leases.enter_context(listener.accept_once())
+        native_peer = self._native_peer_verifier(
+            reference, post, pidfd, envelope.principal.mcs_pair
+        )
         stream = leases.enter_context(
-            accepted.lease_authenticated(envelope, post, pidfd, self._linux_operations)
+            accepted.lease_authenticated(
+                envelope, post, pidfd, self._linux_operations, native_peer=native_peer
+            )
         )
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
         self._require_active()
@@ -3556,7 +3647,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                     )
                     stream = (
                         self._verify_stdio(
-                            stdio_leases, listener, envelope, post, pidfd
+                            reference, stdio_leases, listener, envelope, post, pidfd
                         )
                         if listener is not None
                         else None
@@ -3745,6 +3836,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 observer._owner,
                 observer._host,
                 observer._runner_units,
+                process=observer._process,
                 pid1_unit_view=observer._pid1_unit_view,
             )
             pin = next_observer.qualify_unit_release_pin(

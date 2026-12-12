@@ -1175,6 +1175,60 @@ def test_root_holds_the_pid1_reference_across_the_resume_attempt(
     ]
 
 
+@pytest.mark.parametrize("drift", [None, "socket_pidfd", "manager_invocation"])
+def test_native_claim_matches_the_pid1_pidfd_before_accepting_the_peer(
+    monkeypatch, drift
+):
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    process = system_bus._NativePid1ProcessOperations()
+    attempt._observer = SimpleNamespace(_process=process)
+    attempt._linux_operations = None
+    post = system_bus.Pid1PostStart(
+        "the-hive-agent@c1\\x2cc9.service",
+        "a" * 32,
+        7,
+        18,
+        5,
+        20,
+        61500,
+        61500,
+        system_bus.PidfdIdentity(12, 19),
+    )
+    seen = []
+    fresh = (
+        replace(post, invocation_id="d" * 32) if drift == "manager_invocation" else post
+    )
+    reference = SimpleNamespace(lease_post_start=lambda: nullcontext((fresh, 25)))
+    socket_pidfd = 24 if drift == "socket_pidfd" else 23
+    options = SimpleNamespace(
+        acquire_peer_pidfd=lambda: nullcontext(socket_pidfd),
+        peer_credentials=lambda: (12, 61500, 61500),
+        selinux_enforcing=lambda: True,
+        peer_security_context=lambda: b"system_u:system_r:the_hive_agent_t:s0:c1,c9",
+    )
+    monkeypatch.setattr(
+        system_bus, "_ConnectedSeqpacketSocketOptions", lambda *_: options
+    )
+    monkeypatch.setattr(
+        system_bus, "pidfs_identity", lambda fd: (34, 24 if fd == 24 else 19)
+    )
+    monkeypatch.setattr(type(process), "require_alive", lambda _, fd: seen.append(fd))
+    verify = attempt._native_peer_verifier(reference, post, 22, "c1,c9")
+    if drift is None:
+        peer = verify(object())
+        assert (
+            peer.invocation_id == post.invocation_id
+            and peer.pid == post.main_process.pid
+        )
+        assert seen == [23, 23, 22]
+    else:
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_agent_native_peer_invalid"
+        ):
+            verify(object())
+        assert seen == ([] if drift == "socket_pidfd" else [23])
+
+
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
     return system_bus._Control2GatewayInvocationPermit(
         release=SPEC,
