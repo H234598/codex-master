@@ -331,7 +331,7 @@ def prepare_agent_launch(
     return plan
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, repr=False)
 class _AgentStartLocalPins:
     """Independent UID, GID and package mode for the verified local expectation."""
 
@@ -339,8 +339,11 @@ class _AgentStartLocalPins:
     gid: int
     executable_mode: int
 
+    def __repr__(self) -> str:
+        return "<AgentStartLocalPins redacted>"
 
-@dataclass(frozen=True, slots=True)
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _AgentStartLaunchPlan:
     """Use these descriptors only inside their preparation context."""
 
@@ -348,6 +351,9 @@ class _AgentStartLaunchPlan:
     home_fd: int
     argv: tuple[str, ...]
     environment: tuple[tuple[str, str], ...]
+
+    def __repr__(self) -> str:
+        return "<AgentStartLaunchPlan redacted>"
 
 
 _ELF64 = struct.Struct("<16sHHIQQQIHHHHHH")
@@ -410,12 +416,15 @@ def _validate_v2_launch_inputs(
 def _lease_v2_fd(
     path: str, flags: int, reserved: set[int], *, parent_fd: int | None = None
 ) -> Iterator[int]:
-    fd = os.open(path, flags, dir_fd=parent_fd)
-    if type(fd) is not int or fd < 0 or fd in reserved:
-        _fail("agent start opened descriptor is invalid")
-    reserved.add(fd)
+    fd = None
+    owned = False
     failure = None
     try:
+        fd = os.open(path, flags, dir_fd=parent_fd)
+        if type(fd) is not int or fd < 0 or fd in reserved:
+            _fail("agent start opened descriptor is invalid")
+        owned = True
+        reserved.add(fd)
         if os.get_inheritable(fd):
             _fail("agent start opened descriptor is inheritable")
         yield fd
@@ -423,13 +432,18 @@ def _lease_v2_fd(
         failure = exc
         raise
     finally:
-        reserved.remove(fd)
-        try:
-            os.close(fd)
-        except BaseException:
-            if failure is None:
-                raise
-            BaseException.add_note(failure, "agent start descriptor cleanup failed")
+        if type(fd) is int and fd >= 0 and (owned or fd not in reserved):
+            try:
+                reserved.discard(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "agent start descriptor cleanup failed"
+                    )
 
 
 def _require_v2_program_parent(fd: int) -> None:
@@ -585,19 +599,22 @@ def _prepare_agent_start_launch(
                     "-c",
                     'model="gpt-6-sol"',
                     "-c",
-                    f"model_reasoning_effort={selection.reasoning}",
+                    f'model_reasoning_effort="{selection.reasoning}"',
                     "app-server",
                     "--listen",
                     "stdio://",
                 )
-                entered = True
-                yield _AgentStartLaunchPlan(
+                plan = _AgentStartLaunchPlan(
                     executable_fd, home_fd, argv, envelope.environment.values
                 )
+                entered = True
+                yield plan
     except Exception as exc:
-        if entered or isinstance(exc, LauncherError):
+        if entered:
             raise
-        raise LauncherError("agent start launch attestation failed") from exc
+        if isinstance(exc, LauncherError):
+            raise exc from None
+        raise LauncherError("agent start launch attestation failed") from None
 
 
 __all__ = [

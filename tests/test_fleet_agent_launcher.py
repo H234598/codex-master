@@ -5,6 +5,7 @@ import importlib
 import os
 from pathlib import Path
 from types import SimpleNamespace
+import traceback
 
 import pytest
 
@@ -744,7 +745,7 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
             "-c",
             'model="gpt-6-sol"',
             "-c",
-            f"model_reasoning_effort={reasoning}",
+            f'model_reasoning_effort="{reasoning}"',
             "app-server",
             "--listen",
             "stdio://",
@@ -1019,4 +1020,66 @@ def test_v2_launcher_refuses_program_stat_drift_on_held_fd(native_v2_launch):
     ):
         pytest.fail("the stale executable reached the plan")
     assert program_checks == 2
+    _assert_only_borrow_remains(fixture)
+
+
+def test_v2_launcher_repr_omits_local_pins_and_launch_contents(native_v2_launch):
+    fixture = native_v2_launch
+    with _prepare_v2(fixture) as plan:
+        assert fixture.expected.executable.path not in repr(plan)
+        assert "/var/lib/private/" not in repr(plan)
+        assert "home_fd" not in repr(plan)
+        assert "uid" not in repr(fixture.pins)
+
+
+def test_v2_launcher_does_not_display_failed_preparation_path(native_v2_launch):
+    fixture = native_v2_launch
+    private_path = str(fixture.program_path)
+
+    def fail_open(*_args, **_kwargs):
+        raise OSError(13, "private fd 149", private_path)
+
+    fixture.fixture_os.open = fail_open
+    with pytest.raises(launcher.LauncherError) as caught, _prepare_v2(fixture):
+        pytest.fail("failed native open reached the launch plan")
+    display = "".join(traceback.format_exception(caught.value))
+    assert private_path not in display
+    assert "private fd 149" not in display
+    assert "agent start launch attestation failed" in display
+    _assert_only_borrow_remains(fixture)
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_v2_launcher_closes_new_fd_if_reservation_is_interrupted(
+    native_v2_launch, recorded
+):
+    fixture = native_v2_launch
+    borrowed = fixture.attested.fd
+    failure = MemoryError() if not recorded else KeyboardInterrupt()
+
+    class FailedReservation(set):
+        def add(self, fd):
+            if recorded:
+                super().add(fd)
+            raise failure
+
+    reserved = FailedReservation({borrowed})
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+    with (
+        pytest.raises(type(failure)) as caught,
+        launcher._lease_v2_fd("/", flags, reserved),
+    ):
+        pytest.fail("interrupted reservation reached the lease")
+    assert caught.value is failure
+    assert reserved == {borrowed}
+    _assert_only_borrow_remains(fixture)
+
+
+def test_v2_launcher_preserves_caller_exception_after_yield(native_v2_launch):
+    fixture = native_v2_launch
+    caller_error = PermissionError(13, "caller detail", "/caller/path")
+    with pytest.raises(PermissionError) as caught, _prepare_v2(fixture):
+        raise caller_error
+    assert caught.value is caller_error
+    assert "/caller/path" in "".join(traceback.format_exception(caught.value))
     _assert_only_borrow_remains(fixture)
