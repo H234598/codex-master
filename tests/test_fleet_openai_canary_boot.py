@@ -98,6 +98,27 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
         assert manager_calls == ([] if drift == "missing_asset" else [names[0]])
 
 
+def test_gateway_owner_must_be_the_unique_record_of_the_approved_invocation(
+    monkeypatch,
+):
+    correct = _record(
+        _SYSTEMD_UNIT=boot._GATEWAY_UNIT, MESSAGE="HIVE_CONTROL2_GATEWAY=:1.42"
+    )
+    arguments = dict(
+        boot_id=BOOT_ID, invocation_id=INVOCATION_ID, deadline_ns=monotonic_ns() + 10**9
+    )
+    monkeypatch.setattr(
+        boot, "_read_boot_invocation_stdout", lambda *_args, **_kw: correct
+    )
+    assert boot.read_v1_gateway_owner(**arguments) == ":1.42"
+    for output in (correct + correct, _record(MESSAGE="HIVE_CONTROL2_GATEWAY=:1.42")):
+        monkeypatch.setattr(
+            boot, "_read_boot_invocation_stdout", lambda *_args, **_kw: output
+        )
+        with pytest.raises(boot.CanaryProxyError, match="gateway_boot_witness_invalid"):
+            boot.read_v1_gateway_owner(**arguments)
+
+
 def test_cleanup_targets_the_owned_inode_after_rename_or_collision(tmp_path):
     staged = tmp_path / ".prepared"
     destination = tmp_path / "v1-openai-relay.json"

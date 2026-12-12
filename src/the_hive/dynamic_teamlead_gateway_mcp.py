@@ -96,7 +96,7 @@ def _read_client_binding(runtime: int) -> GatewayMCPBinding:
         if (
             not stat.S_ISREG(before.st_mode)
             or before.st_uid != 0
-            or stat.S_IMODE(before.st_mode) != 0o440
+            or stat.S_IMODE(before.st_mode) != 0o444
             or before.st_nlink != 1
             or not 0 < before.st_size <= _LIMIT
         ):

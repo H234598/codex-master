@@ -68,6 +68,7 @@ class _V1ActivationConsumption:
     _claim_lock: LockType = field(init=False, repr=False, compare=False)
     _claimed: bool = field(init=False, repr=False, compare=False)
     _relay_preparation_used: bool = field(init=False, repr=False, compare=False)
+    _gateway_preparation_used: bool = field(init=False, repr=False, compare=False)
 
     def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("activation consumption receipt is non-transferable")
@@ -118,6 +119,19 @@ def _reserve_relay_preparation(receipt: object) -> _V1ActivationBinding:
             raise _InstallActivationError("install_activation_receipt_invalid")
         object.__setattr__(receipt, "_relay_preparation_used", True)
     return binding
+
+
+def _reserve_gateway_preparation(receipt: object) -> _V1ActivationBinding:
+    """Reserve one Gateway preparation before the same approval is armed."""
+    binding, guard = _unclaimed_receipt(receipt)
+    with guard:
+        if (
+            getattr(receipt, "_claimed", None) is not False
+            or getattr(receipt, "_gateway_preparation_used", None) is not False
+        ):
+            raise _InstallActivationError("install_activation_receipt_invalid")
+        object.__setattr__(receipt, "_gateway_preparation_used", True)
+        return binding
 
 
 def _valid_identity(identity: object) -> bool:
@@ -307,4 +321,5 @@ class _V2InstallActivationJournal:
         object.__setattr__(receipt, "_claim_lock", Lock())
         object.__setattr__(receipt, "_claimed", False)
         object.__setattr__(receipt, "_relay_preparation_used", False)
+        object.__setattr__(receipt, "_gateway_preparation_used", False)
         return receipt

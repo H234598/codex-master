@@ -12,6 +12,14 @@ import subprocess
 from time import monotonic_ns
 
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
+from the_hive.dynamic_teamlead_gateway_mcp import (
+    GatewayMCPBinding,
+    encode_gateway_mcp_binding,
+)
+from the_hive.dynamic_teamlead_gateway_service import (
+    GatewayBootBinding,
+    encode_gateway_boot_binding,
+)
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
     encode_agent_launcher_preparation,
@@ -35,9 +43,16 @@ _SOCKET_UNIT = "the-hive-v1-openai-relay.socket"
 _RELAY_UNIT = "the-hive-v1-openai-relay.service"
 _CREDENTIAL_SOURCE = "v1-openai-relay.json"
 _AGENT_CREDENTIAL_SOURCE = "v1-agent-start.json"
+_GATEWAY_CREDENTIAL_SOURCE = "v1-control-gateway.json"
+_GATEWAY_CLIENT_SOURCE = "v1-control-client.json"
+_GATEWAY_UNIT = "the-hive-control-gateway.service"
+_GATEWAY_SOCKET_UNIT = "the-hive-control-gateway.socket"
 _FEDORA_SERVICE_DROP_IN = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MESSAGE = re.compile(r"HIVE_V1_AGENT_NAMESPACE=([1-9][0-9]{0,19})", re.ASCII)
+_GATEWAY_MESSAGE = re.compile(
+    r"HIVE_CONTROL2_GATEWAY=(:[0-9]{1,16}\.[0-9]{1,16})", re.ASCII
+)
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _OUTPUT_LIMIT = 8192
 _UNIT_PROPERTIES = (
@@ -141,6 +156,36 @@ def qualify_openai_canary_boot_units(
     deadline_ns: int,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     """Bind the attested relay files to the manager's three inactive units."""
+    return _qualify_boot_units(
+        (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT),
+        installed_assets,
+        service_drop_in=service_drop_in,
+        deadline_ns=deadline_ns,
+    )
+
+
+def qualify_v1_gateway_boot_units(
+    installed_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    *,
+    service_drop_in: _ControlReleaseHostAssetPin | None = None,
+    deadline_ns: int,
+) -> tuple[OpenAICanaryInstalledUnit, ...]:
+    """Bind the approved Gateway and its socket to the manager's idle units."""
+    return _qualify_boot_units(
+        (_GATEWAY_SOCKET_UNIT, _GATEWAY_UNIT),
+        installed_assets,
+        service_drop_in=service_drop_in,
+        deadline_ns=deadline_ns,
+    )
+
+
+def _qualify_boot_units(
+    names: tuple[str, ...],
+    installed_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    *,
+    service_drop_in: _ControlReleaseHostAssetPin | None,
+    deadline_ns: int,
+) -> tuple[OpenAICanaryInstalledUnit, ...]:
     if (
         os.geteuid() != 0
         or type(installed_assets) is not tuple
@@ -166,7 +211,7 @@ def qualify_openai_canary_boot_units(
             f"/usr/lib/systemd/system/{name}",
             drop_ins if name.endswith(".service") else (),
         )
-        for name in (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+        for name in names
     )
     expected = frozenset(unit.fragment for unit in units)
     retained = tuple(asset for asset in installed_assets if asset.target in expected)
@@ -186,7 +231,9 @@ def qualify_openai_canary_boot_units(
     return units
 
 
-def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
+def _boot_stdout_message(
+    output: bytes, unit: str, boot_id: str, invocation_id: str
+) -> str:
     boot = boot_id.replace("-", "")
     try:
         (line,) = output.splitlines()
@@ -195,23 +242,31 @@ def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
         if (
             fields["_BOOT_ID"] != boot
             or fields["_SYSTEMD_INVOCATION_ID"] != invocation_id
-            or fields["_SYSTEMD_UNIT"] != _NAMESPACE_UNIT
+            or fields["_SYSTEMD_UNIT"] != unit
             or fields["_TRANSPORT"] != "stdout"
             or type(message) is not str
         ):
             raise ValueError
-        match = _MESSAGE.fullmatch(message)
-        if match is None or int(match[1]) >= 2**64:
-            raise ValueError
-        return int(match[1])
+        return message
     except (ValueError, KeyError, TypeError, RecursionError):
         raise CanaryProxyError("relay_boot_witness_invalid") from None
 
 
-def read_openai_canary_namespace_witness(
-    *, boot_id: str, invocation_id: str, deadline_ns: int
-) -> int:
-    """Read the stdout record for precisely the PID1-attested Boot invocation."""
+def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
+    message = _boot_stdout_message(output, _NAMESPACE_UNIT, boot_id, invocation_id)
+    match = _MESSAGE.fullmatch(message)
+    if match is None or int(match[1]) >= 2**64:
+        raise CanaryProxyError("relay_boot_witness_invalid")
+    return int(match[1])
+
+
+def _read_boot_invocation_stdout(
+    unit: str,
+    *,
+    boot_id: str,
+    invocation_id: str,
+    deadline_ns: int,
+) -> bytes:
     if (
         os.geteuid() != 0
         or type(boot_id) is not str
@@ -240,7 +295,7 @@ def read_openai_canary_namespace_witness(
                 "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_INVOCATION_ID,_SYSTEMD_UNIT,_TRANSPORT",
                 f"_BOOT_ID={boot_id.replace('-', '')}",
                 f"_SYSTEMD_INVOCATION_ID={invocation_id}",
-                f"_SYSTEMD_UNIT={_NAMESPACE_UNIT}",
+                f"_SYSTEMD_UNIT={unit}",
                 "_TRANSPORT=stdout",
             ),
             stdin=subprocess.DEVNULL,
@@ -255,7 +310,38 @@ def read_openai_canary_namespace_witness(
         raise CanaryProxyError("relay_boot_witness_unavailable") from None
     if len(result.stdout) > _OUTPUT_LIMIT or deadline_ns <= monotonic_ns():
         raise CanaryProxyError("relay_boot_witness_unavailable")
-    return _namespace_cookie(result.stdout, boot_id, invocation_id)
+    return result.stdout
+
+
+def read_openai_canary_namespace_witness(
+    *, boot_id: str, invocation_id: str, deadline_ns: int
+) -> int:
+    """Read the stdout record for precisely the PID1-attested Boot invocation."""
+    output = _read_boot_invocation_stdout(
+        _NAMESPACE_UNIT,
+        boot_id=boot_id,
+        invocation_id=invocation_id,
+        deadline_ns=deadline_ns,
+    )
+    return _namespace_cookie(output, boot_id, invocation_id)
+
+
+def read_v1_gateway_owner(*, boot_id: str, invocation_id: str, deadline_ns: int) -> str:
+    """Recover the D-Bus name reported by the precise Gateway invocation."""
+    try:
+        output = _read_boot_invocation_stdout(
+            _GATEWAY_UNIT,
+            boot_id=boot_id,
+            invocation_id=invocation_id,
+            deadline_ns=deadline_ns,
+        )
+        message = _boot_stdout_message(output, _GATEWAY_UNIT, boot_id, invocation_id)
+        match = _GATEWAY_MESSAGE.fullmatch(message)
+        if match is None:
+            raise ValueError
+        return match[1]
+    except ValueError:
+        raise CanaryProxyError("gateway_boot_witness_invalid") from None
 
 
 def _is_credential(parent: int, name: str, opened: os.stat_result) -> bool:
@@ -314,6 +400,44 @@ def lease_v1_agent_launcher_credential(
     )
 
 
+def lease_v1_gateway_credential(
+    binding: GatewayBootBinding, directory: DirectoryIdentity, group_id: int
+) -> AbstractContextManager[None]:
+    """Keep the one Gateway credential source only until PID1 has loaded it."""
+    return _lease_boot_credential(
+        _GATEWAY_CREDENTIAL_SOURCE,
+        encode_gateway_boot_binding(binding),
+        binding.activation_id,
+        binding.deadline_ns,
+        directory,
+        group_id,
+    )
+
+
+def lease_v1_gateway_client_binding(
+    binding: GatewayMCPBinding,
+    activation: activation_journal._V1ActivationBinding,
+    directory: DirectoryIdentity,
+    group_id: int,
+) -> AbstractContextManager[None]:
+    """Expose the current peer pin through the owner's private runtime directory."""
+    if (
+        type(activation) is not activation_journal._V1ActivationBinding
+        or type(binding) is not GatewayMCPBinding
+        or binding.boot_id != activation.boot_id
+    ):
+        raise CanaryProxyError("gateway_boot_client_binding_invalid")
+    return _lease_boot_credential(
+        _GATEWAY_CLIENT_SOURCE,
+        encode_gateway_mcp_binding(binding),
+        activation.activation_id,
+        binding.deadline_ns,
+        directory,
+        group_id,
+        mode=0o444,
+    )
+
+
 @contextmanager
 def _lease_boot_credential(
     source_name: str,
@@ -322,6 +446,8 @@ def _lease_boot_credential(
     deadline_ns: int,
     directory: DirectoryIdentity,
     group_id: int,
+    *,
+    mode: int = 0o400,
 ) -> Iterator[None]:
     if (
         os.geteuid() != 0
@@ -341,15 +467,16 @@ def _lease_boot_credential(
         descriptor = os.open(
             staged,
             os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            0o400,
+            mode,
             dir_fd=parent,
         )
-        os.fchmod(descriptor, 0o400)
+        os.fchmod(descriptor, mode)
         info = os.fstat(descriptor)
         if (
             info.st_uid != 0
             or info.st_nlink != 1
             or not stat.S_ISREG(info.st_mode)
+            or stat.S_IMODE(info.st_mode) != mode
             or os.write(descriptor, raw) != len(raw)
         ):
             raise CanaryProxyError("relay_boot_credential_unavailable")
@@ -511,3 +638,51 @@ def lease_openai_canary_boot_attempt(
             ):
                 raise CanaryProxyError("relay_boot_unit_changed")
             yield binding
+
+
+@contextmanager
+def lease_v1_gateway_boot_attempt(
+    receipt: activation_journal._V1ActivationConsumption,
+    binding: GatewayBootBinding,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    directory: DirectoryIdentity,
+    group_id: int,
+) -> Iterator[str]:
+    """Keep the one Gateway invocation alive through the approved Root attempt."""
+    if (
+        os.geteuid() != 0
+        or type(binding) is not GatewayBootBinding
+        or type(units) is not tuple
+        or any(type(unit) is not OpenAICanaryInstalledUnit for unit in units)
+        or tuple(unit.name for unit in units) != (_GATEWAY_SOCKET_UNIT, _GATEWAY_UNIT)
+    ):
+        raise CanaryProxyError("gateway_boot_attempt_unverified")
+    encode_gateway_boot_binding(binding)
+    try:
+        approval = activation_journal._reserve_gateway_preparation(receipt)
+    except activation_journal._InstallActivationError:
+        raise CanaryProxyError("gateway_boot_attempt_unverified") from None
+    if (
+        binding.activation_id != approval.activation_id
+        or binding.boot_id != approval.boot_id
+        or binding.boot_id + "\n" != _BOOT_ID_PATH.read_text(encoding="ascii")
+        or binding.release_sha256
+        != sha256(encode_control_release_v2(approval.release)).hexdigest()
+        or binding.deadline_ns <= monotonic_ns()
+    ):
+        raise CanaryProxyError("gateway_boot_attempt_unverified")
+    socket_unit, service = units
+    with (
+        _lease_invocation(socket_unit, "listening", binding.deadline_ns),
+        _lease_invocation(
+            service,
+            "running",
+            binding.deadline_ns,
+            preparation=lease_v1_gateway_credential(binding, directory, group_id),
+        ) as running,
+    ):
+        yield read_v1_gateway_owner(
+            boot_id=binding.boot_id,
+            invocation_id=running.invocation,
+            deadline_ns=binding.deadline_ns,
+        )

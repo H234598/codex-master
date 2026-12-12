@@ -187,6 +187,16 @@ def test_boot_rereads_only_the_current_exact_approval_without_consuming(
             read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=digest)
 
 
+def test_gateway_reserves_once_under_the_same_openai_activation(prepared_install):
+    root, owner, _path, approved = prepared_install
+    receipt = _consume(root, owner, approved)
+    assert journal._reserve_gateway_preparation(receipt) is BINDING
+    assert journal._reserve_relay_preparation(receipt) is BINDING
+    with pytest.raises(journal._InstallActivationError, match="receipt_invalid"):
+        journal._reserve_gateway_preparation(receipt)
+    assert journal._claim_activation_receipt(receipt) is BINDING
+
+
 @pytest.mark.parametrize(
     "change",
     [
