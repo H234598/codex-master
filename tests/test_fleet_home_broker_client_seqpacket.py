@@ -1,17 +1,24 @@
+from array import array
 import copy
+import os
 import pickle
+import socket
+from types import SimpleNamespace
+from time import monotonic_ns
 
 import pytest
 
 from the_hive.fleet_home_broker_client import BrokerClientError, ScmFrame
 from the_hive.fleet_home_broker_linux import FdStat
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
     BindingExpectation,
     CHPB_PROTOCOL,
     ChpbMessageKind,
     QueryTransactionRequest,
     encode_chpb_message,
 )
+import the_hive.fleet_home_broker_client_seqpacket as client_seqpacket
 from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
@@ -27,6 +34,220 @@ REQUEST = QueryTransactionRequest(
 STAT = FdStat(17, 31, 0o40700, 0, 0)
 CONTEXT_IDENTITY = object()
 RELEASE_IDENTITY = object()
+AGENT_CLAIM = AgentStartClaim(
+    CHPB_PROTOCOL, ChpbMessageKind.AGENT_START_CLAIM, "d" * 32
+)
+
+
+def test_agent_start_concrete_client_owns_cloexec_right_until_lease_exit(tmp_path):
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right:
+            peer_stat = os.fstat(source)
+            right.sendmsg(
+                [b"reply"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [source]))],
+            )
+            transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+                left,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+            with transport.lease_frame(AGENT_CLAIM) as frame:
+                assert frame.payload == b"reply"
+                assert (frame.message_truncated, frame.control_truncated) == (
+                    False,
+                    False,
+                )
+                assert len(frame.cmsgs) == 1
+                assert (frame.cmsgs[0].level, frame.cmsgs[0].cmsg_type) == (
+                    socket.SOL_SOCKET,
+                    socket.SCM_RIGHTS,
+                )
+                (received,) = frame.cmsgs[0].fds
+                assert os.get_inheritable(received) is False
+                assert transport.fstat(received).ino == peer_stat.st_ino
+                assert right.recvmsg(4096, 0, socket.MSG_DONTWAIT)[
+                    0
+                ] == encode_chpb_message(AGENT_CLAIM)
+            with pytest.raises(OSError):
+                os.fstat(received)
+            assert os.fstat(source) == peer_stat
+            with pytest.raises(BrokerClientError):
+                with transport.lease_frame(AGENT_CLAIM):
+                    pytest.fail("the one-shot transport opened a second exchange")
+    finally:
+        os.close(source)
+
+
+@pytest.mark.parametrize("count", [2, 8])
+def test_agent_start_concrete_client_exposes_and_releases_extra_or_truncated_rights(
+    tmp_path, count
+):
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right:
+            baseline = len(os.listdir("/proc/self/fd"))
+            right.sendmsg(
+                [b"reply"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [source] * count))],
+            )
+            transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+                left,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+            with transport.lease_frame(AGENT_CLAIM) as frame:
+                delivered = frame.cmsgs[0].fds
+                assert len(delivered) == 2
+                assert len(set(delivered)) == len(delivered)
+                assert frame.control_truncated is (count > len(delivered))
+                assert all(not os.get_inheritable(fd) for fd in delivered)
+            for fd in delivered:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+            assert len(os.listdir("/proc/self/fd")) == baseline
+    finally:
+        os.close(source)
+
+
+@pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_DGRAM])
+def test_agent_start_concrete_client_requires_connected_seqpacket(kind):
+    left, right = socket.socketpair(socket.AF_UNIX, kind)
+    with left, right, pytest.raises(BrokerClientError):
+        client_seqpacket.SeqpacketAgentStartClientOperations(
+            left,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+
+
+def test_agent_start_concrete_client_rejects_stream_fd_with_seqpacket_constructor_metadata():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
+    with (
+        right,
+        socket.socket(
+            socket.AF_UNIX, socket.SOCK_SEQPACKET, fileno=left.detach()
+        ) as disguised,
+    ):
+        assert disguised.type is socket.SOCK_SEQPACKET
+        with pytest.raises(BrokerClientError):
+            client_seqpacket.SeqpacketAgentStartClientOperations(
+                disguised,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+
+
+def test_agent_start_concrete_client_closes_known_rights_if_response_expires(
+    tmp_path, monkeypatch
+):
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right:
+            baseline = len(os.listdir("/proc/self/fd"))
+            transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+                left,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+            right.sendmsg(
+                [b"reply"],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [source]))],
+            )
+
+            def expired(_deadline):
+                raise TimeoutError("expired after recvmsg")
+
+            monkeypatch.setattr(client_seqpacket, "_remaining_agent_start_ns", expired)
+            with pytest.raises(TimeoutError), transport.lease_frame(AGENT_CLAIM):
+                pytest.fail("the expired lease was exposed")
+            assert len(os.listdir("/proc/self/fd")) == baseline
+    finally:
+        os.close(source)
+
+
+def test_agent_start_duplicate_and_partial_rights_cleanup_preserves_primary_error(
+    monkeypatch,
+):
+    rights = array("i", [40, 40, 41]).tobytes() + b"x"
+    events = []
+    connection = SimpleNamespace(
+        sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
+        recvmsg=lambda *_args: (
+            b"payload",
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, rights)],
+            0,
+            None,
+        ),
+    )
+    interruption = KeyboardInterrupt()
+
+    def close(fd):
+        events.append(fd)
+        if fd == 40:
+            raise OSError("close reporting failure")
+
+    monkeypatch.setattr(
+        client_seqpacket,
+        "_require_connected_agent_start_socket",
+        lambda _connection: None,
+    )
+    monkeypatch.setattr(client_seqpacket, "_wait_agent_start_io", lambda *_args: None)
+    monkeypatch.setattr(
+        client_seqpacket,
+        "os",
+        SimpleNamespace(close=close, get_inheritable=lambda _fd: False),
+    )
+    transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+        connection,
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+    )
+    with pytest.raises(KeyboardInterrupt) as caught:
+        with transport.lease_frame(AGENT_CLAIM) as frame:
+            assert frame.control_truncated is True
+            assert frame.cmsgs[0].fds == (40, 40, 41)
+            raise interruption
+    assert caught.value is interruption
+    assert events == [40, 41]
+
+
+@pytest.mark.parametrize(
+    "outcome", [0, BlockingIOError(), InterruptedError(), TimeoutError()]
+)
+def test_agent_start_concrete_client_never_retries_unconfirmed_claim_send(
+    outcome, monkeypatch
+):
+    sends = []
+
+    def sendmsg(buffers, ancillary, flags):
+        sends.append((buffers, ancillary, flags))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    def unexpected_receive(*_args):
+        pytest.fail("unconfirmed send reached recvmsg")
+
+    connection = SimpleNamespace(sendmsg=sendmsg, recvmsg=unexpected_receive)
+    monkeypatch.setattr(
+        client_seqpacket, "_require_connected_agent_start_socket", lambda _socket: None
+    )
+    monkeypatch.setattr(client_seqpacket, "_wait_agent_start_io", lambda *_args: None)
+    transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+        connection,
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+    )
+    expected_error = (
+        type(outcome) if isinstance(outcome, Exception) else BrokerClientError
+    )
+    with pytest.raises(expected_error), transport.lease_frame(AGENT_CLAIM):
+        pytest.fail("an unconfirmed send entered the lease")
+    assert sends == [
+        (
+            [encode_chpb_message(AGENT_CLAIM)],
+            [],
+            socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL,
+        )
+    ]
 
 
 class EqualIdentityMarker:

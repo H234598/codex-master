@@ -1,17 +1,26 @@
-"""Offline peer reattestation seam for one injected Unix seqpacket endpoint."""
+"""Unix seqpacket peer observations and private AgentStart exchange."""
 
 from __future__ import annotations
 
 from contextlib import AbstractContextManager, contextmanager
+import ctypes
 from enum import Enum
 from hashlib import sha256
 import os
 import platform
+import select
 import socket
+import stat
 import struct
 import sys
+from time import monotonic_ns
 from typing import Iterator, Protocol
 
+from the_hive.dynamic_teamlead_pending_start import (
+    PendingStart,
+    PendingStartBinding,
+    Pid1PostStart,
+)
 from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
 from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
@@ -25,10 +34,12 @@ from the_hive.fleet_home_broker_linux import (
     observe_pre_envelope_agent_start_peer,
 )
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
     AgentStartEnvelope,
     AttestHomeRequest,
     BrokerReply,
     GetTerminalResultRequest,
+    MAX_CHPB_GENERATION,
     MAX_CHPB_MESSAGE_BYTES,
     PrincipalBinding,
     QueryTransactionRequest,
@@ -42,6 +53,7 @@ from the_hive.fleet_home_broker_runtime import (
     KernelPeerEvidence,
     _validate_release_spec,
 )
+from the_hive.fleet_home_broker_system import SOCKET_PATH
 from the_hive.fleet_home_broker_wal import (
     WalOperations,
     _lookup_active_principal_binding,
@@ -93,6 +105,10 @@ class SeqpacketPeerError(ValueError):
     """Bounded failure for an unconnected seqpacket peer observation."""
 
     __slots__ = ()
+
+
+class SeqpacketAgentStartError(ValueError):
+    """The one-shot AgentStart exchange or activation could not be verified."""
 
 
 class SeqpacketPeerOperations(Protocol):
@@ -514,6 +530,199 @@ def reattest_connected_pre_envelope_agent_start_peer(
     )
 
 
+_ACTIVATION_FD = 3
+_ACTIVATION_NAME = "the-hive-home-broker.socket"
+_ACTIVATION_ENV = ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PIDFDID")
+
+
+def _claim_systemd_listen_fds() -> int:
+    if sys.platform != "linux":
+        raise SeqpacketAgentStartError("agent start activation requires Linux")
+    library = ctypes.CDLL("libsystemd.so.0")
+    claim = library.sd_listen_fds
+    claim.argtypes = (ctypes.c_int,)
+    claim.restype = ctypes.c_int
+    return claim(1)
+
+
+@contextmanager
+def lease_agent_start_listener() -> Iterator[socket.socket]:
+    """Own the authenticated activation listener for the context lifetime."""
+
+    count = None
+    listener = None
+    failure = None
+    try:
+        try:
+            if (
+                os.environ.get("LISTEN_FDS") != "1"
+                or os.environ.get("LISTEN_FDNAMES") != _ACTIVATION_NAME
+            ):
+                raise SeqpacketAgentStartError(
+                    "agent start activation metadata is invalid"
+                )
+            count = _claim_systemd_listen_fds()
+        finally:
+            # libsystemd clears the C environment, independently of Python's mirror.
+            for name in _ACTIVATION_ENV:
+                os.environ.pop(name, None)
+                os.unsetenv(name)
+        if type(count) is not int or count != 1:
+            raise SeqpacketAgentStartError(
+                "agent start activation did not claim one descriptor"
+            )
+        if os.get_inheritable(_ACTIVATION_FD) is not False or not stat.S_ISSOCK(
+            os.fstat(_ACTIVATION_FD).st_mode
+        ):
+            raise SeqpacketAgentStartError(
+                "agent start activated descriptor is invalid"
+            )
+        listener = socket.socket(fileno=_ACTIVATION_FD)
+        if (
+            listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_UNIX
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+            != socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+            or listener.getsockname() != SOCKET_PATH
+        ):
+            raise SeqpacketAgentStartError("agent start activated listener is invalid")
+        listener.setblocking(False)
+        yield listener
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if type(count) is int and count == 1:
+            try:
+                if listener is None:
+                    os.close(_ACTIVATION_FD)
+                else:
+                    listener.close()
+            except BaseException:
+                if failure is None:
+                    raise
+                BaseException.add_note(failure, "agent start listener cleanup failed")
+
+
+def _require_connected_agent_start_socket(connection: socket.socket) -> None:
+    if (
+        type(connection) is not socket.socket
+        or connection.family is not socket.AF_UNIX
+        or connection.type is not socket.SOCK_SEQPACKET
+        or connection.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_UNIX
+        or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+        != socket.SOCK_SEQPACKET
+        or connection.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 0
+    ):
+        raise SeqpacketAgentStartError(
+            "agent start requires a connected Unix seqpacket socket"
+        )
+    try:
+        connection.getpeername()
+    except OSError as exc:
+        raise SeqpacketAgentStartError("agent start peer is unavailable") from exc
+
+
+def _remaining_agent_start_ns(deadline_ns: int) -> int:
+    now = monotonic_ns()
+    if type(deadline_ns) is not int or not now < deadline_ns <= MAX_CHPB_GENERATION:
+        raise SeqpacketAgentStartError("agent start exchange deadline expired")
+    return deadline_ns - now
+
+
+def _wait_agent_start_io(
+    connection: socket.socket, event: int, deadline_ns: int
+) -> None:
+    poller = select.poll()
+    poller.register(connection, event)
+    remaining = _remaining_agent_start_ns(deadline_ns)
+    timeout_ms = min((remaining + 999_999) // 1_000_000, 2**31 - 1)
+    ready = poller.poll(timeout_ms)
+    if not any(
+        flags & event and not flags & (select.POLLERR | select.POLLNVAL)
+        for _, flags in ready
+    ):
+        raise SeqpacketAgentStartError("agent start exchange is unavailable")
+    _remaining_agent_start_ns(deadline_ns)
+
+
+class _ConnectedAgentStartSender:
+    def __init__(self, connection: socket.socket, deadline_ns: int) -> None:
+        self._connection = connection
+        self._deadline_ns = deadline_ns
+
+    def send_agent_start(
+        self, payload: bytes, home_fd: int, *, deadline_ns: int
+    ) -> int:
+        deadline = min(self._deadline_ns, deadline_ns)
+        rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("@i", home_fd))]
+        _wait_agent_start_io(self._connection, select.POLLOUT, deadline)
+        return self._connection.sendmsg(
+            [payload], rights, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+        )
+
+
+def serve_connected_agent_start_once(
+    connection: socket.socket,
+    enforcement_operations: _SeqpacketEnforcementOperations,
+    linux_operations: LinuxOperations,
+    pending: PendingStart,
+    current: PendingStartBinding,
+    post: Pid1PostStart,
+    *,
+    deadline_ns: int,
+) -> AgentStartEnvelope:
+    """Serve one claim on the Root owner's exclusive accepted connection.
+
+    Run on the caller's dedicated worker with cooperative deadline handling.
+    The caller closes the connection after this exchange.
+    """
+
+    if (
+        type(pending) is not PendingStart
+        or type(current) is not PendingStartBinding
+        or type(post) is not Pid1PostStart
+    ):
+        raise SeqpacketAgentStartError(
+            "agent start exchange has invalid trusted inputs"
+        )
+    _require_connected_agent_start_socket(connection)
+    _wait_agent_start_io(connection, select.POLLIN, deadline_ns)
+    peer = reattest_connected_pre_envelope_agent_start_peer(
+        connection,
+        enforcement_operations,
+        linux_operations,
+        current.identity.mcs_pair,
+        post.main_process,
+    )
+    _remaining_agent_start_ns(deadline_ns)
+    try:
+        payload, ancillary, flags, _ = connection.recvmsg(
+            MAX_CHPB_MESSAGE_BYTES + 1, 0, socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        )
+    except OSError as exc:
+        raise SeqpacketAgentStartError("agent start claim receive failed") from exc
+    if (
+        type(payload) is not bytes
+        or not 1 <= len(payload) <= MAX_CHPB_MESSAGE_BYTES
+        or type(ancillary) is not list
+        or ancillary
+        or type(flags) is not int
+        or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+    ):
+        raise SeqpacketAgentStartError("agent start claim frame is invalid")
+    try:
+        claim = decode_chpb_message(payload)
+    except ValueError as exc:
+        raise SeqpacketAgentStartError("agent start claim is invalid") from exc
+    if type(claim) is not AgentStartClaim:
+        raise SeqpacketAgentStartError("agent start frame has the wrong kind")
+    _remaining_agent_start_ns(deadline_ns)
+    return pending.claim(
+        claim, current, post, peer, _ConnectedAgentStartSender(connection, deadline_ns)
+    )
+
+
 __all__ = (
     "SeqpacketPacketCode",
     "SeqpacketPacketError",
@@ -522,6 +731,7 @@ __all__ = (
     "SeqpacketRouteCode",
     "SeqpacketRouteError",
     "SeqpacketPeerError",
+    "SeqpacketAgentStartError",
     "SeqpacketPeerOperations",
     "PreEnvelopeSeqpacketPeerOperations",
     "admit_connected_seqpacket_peer",
@@ -530,4 +740,6 @@ __all__ = (
     "reattest_pre_envelope_agent_start_peer",
     "reattest_connected_pre_envelope_agent_start_peer",
     "reattest_seqpacket_peer",
+    "lease_agent_start_listener",
+    "serve_connected_agent_start_once",
 )
