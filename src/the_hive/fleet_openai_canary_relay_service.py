@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import signal
 import socket
@@ -32,6 +33,76 @@ _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+# Linux x86-64 UAPI. ABI 10 supports both TCP and UDP port restrictions.
+_LANDLOCK_CREATE_RULESET = 444
+_LANDLOCK_ADD_RULE = 445
+_LANDLOCK_RESTRICT_SELF = 446
+_LANDLOCK_CREATE_RULESET_VERSION = 1
+_LANDLOCK_RESTRICT_SELF_TSYNC = 1 << 3
+_LANDLOCK_RULE_NET_PORT = 2
+_LANDLOCK_BIND_TCP = 1 << 0
+_LANDLOCK_CONNECT_TCP = 1 << 1
+_LANDLOCK_BIND_UDP = 1 << 2
+_LANDLOCK_CONNECT_SEND_UDP = 1 << 3
+_PR_SET_NO_NEW_PRIVS = 38
+
+
+class _NetworkRuleset(ctypes.Structure):
+    _fields_ = [
+        ("handled_access_fs", ctypes.c_uint64),
+        ("handled_access_net", ctypes.c_uint64),
+    ]
+
+
+class _NetworkPort(ctypes.Structure):
+    _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
+
+
+def restrict_relay_to_tls_port() -> None:
+    """Apply the kernel port boundary to the process before claiming its socket."""
+    if sys.platform != "linux" or platform.machine() != "x86_64":
+        raise CanaryProxyError("relay_kernel_port_scope_unavailable")
+    libc = ctypes.CDLL(None, use_errno=True)
+    call = libc.syscall
+    call.restype = ctypes.c_long
+    create = ctypes.c_long(_LANDLOCK_CREATE_RULESET)
+    if call(create, None, ctypes.c_size_t(0), _LANDLOCK_CREATE_RULESET_VERSION) < 10:
+        raise CanaryProxyError("relay_kernel_port_scope_unavailable")
+
+    handled = (
+        _LANDLOCK_BIND_TCP
+        | _LANDLOCK_CONNECT_TCP
+        | _LANDLOCK_BIND_UDP
+        | _LANDLOCK_CONNECT_SEND_UDP
+    )
+    access = _NetworkRuleset(0, handled)
+    allow = _NetworkPort(_LANDLOCK_CONNECT_TCP, 443)
+    fd = None
+    try:
+        fd = call(
+            create, ctypes.byref(access), ctypes.c_size_t(ctypes.sizeof(access)), 0
+        )
+        if (
+            fd < 0
+            or call(
+                ctypes.c_long(_LANDLOCK_ADD_RULE),
+                fd,
+                _LANDLOCK_RULE_NET_PORT,
+                ctypes.byref(allow),
+                0,
+            )
+            or libc.prctl(_PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)
+            or call(
+                ctypes.c_long(_LANDLOCK_RESTRICT_SELF),
+                fd,
+                _LANDLOCK_RESTRICT_SELF_TSYNC,
+            )
+        ):
+            raise CanaryProxyError("relay_kernel_port_scope_unavailable")
+    finally:
+        if fd is not None and fd >= 0:
+            os.close(fd)
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,6 +272,7 @@ def main(release_sha256: str) -> int:
     try:
         with _stop_signal(signal.SIGTERM, stop), _stop_signal(signal.SIGINT, stop):
             binding = _decode_binding(_read_systemd_binding(), release_sha256)
+            restrict_relay_to_tls_port()
             serve_activated_openai_canary_attempt(
                 expected_agent_namespace_cookie=binding.agent_namespace_cookie,
                 deadline_ns=binding.deadline_ns,

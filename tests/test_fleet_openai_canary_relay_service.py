@@ -3,6 +3,9 @@ import json
 import os
 from pathlib import Path
 import signal
+import socket
+import subprocess
+import sys
 from time import monotonic_ns
 from types import SimpleNamespace
 
@@ -69,6 +72,7 @@ def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypat
         assert deadline_ns == binding.deadline_ns
         assert not cancelled.is_set()
         assert not stopping()
+        assert events == ["restricted"]
         events.append("validated")
         ready()
         # A signal can interrupt the real owner under the Event's lock.
@@ -82,13 +86,16 @@ def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypat
     monkeypatch.setattr(relay, "serve_activated_openai_canary_attempt", serve)
     monkeypatch.setattr(relay, "_notify_ready", lambda: events.append("ready"))
     monkeypatch.setattr(
+        relay, "restrict_relay_to_tls_port", lambda: events.append("restricted")
+    )
+    monkeypatch.setattr(
         relay,
         "_read_systemd_binding",
         lambda: relay.encode_openai_canary_relay_binding(binding),
     )
     previous = signal.getsignal(signal.SIGTERM)
     assert relay.main(binding.release_manifest_sha256) == 0
-    assert events == ["validated", "ready"]
+    assert events == ["restricted", "validated", "ready"]
     assert signal.getsignal(signal.SIGTERM) is previous
 
 
@@ -101,6 +108,74 @@ def test_unqualified_credential_never_claims_socket(monkeypatch, capsys):
     monkeypatch.setattr(relay, "serve_activated_openai_canary_attempt", unexpected)
     assert relay.main("b" * 64) == 78
     assert capsys.readouterr().err == "the-hive v1 OpenAI relay unavailable\n"
+
+
+def test_missing_kernel_scope_never_claims_activated_socket(binding, monkeypatch):
+    def unavailable():
+        raise relay.CanaryProxyError("relay_kernel_port_scope_unavailable")
+
+    def unexpected(**_kwargs):
+        pytest.fail("relay attempted socket activation without kernel port scope")
+
+    monkeypatch.setattr(relay, "restrict_relay_to_tls_port", unavailable)
+    monkeypatch.setattr(relay, "serve_activated_openai_canary_attempt", unexpected)
+    monkeypatch.setattr(
+        relay,
+        "_read_systemd_binding",
+        lambda: relay.encode_openai_canary_relay_binding(binding),
+    )
+    assert relay.main(binding.release_manifest_sha256) == 78
+
+
+def test_real_kernel_scope_denies_other_tcp_and_udp_ports_in_child():
+    script = """
+import errno, socket, sys, threading
+sys.path.insert(0, sys.argv[1])
+from the_hive.fleet_openai_canary_relay_service import CanaryProxyError, restrict_relay_to_tls_port
+try:
+    restrict_relay_to_tls_port()
+except CanaryProxyError:
+    raise SystemExit(77)
+
+def check():
+    other_port = int(sys.argv[2])
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
+        assert tcp.connect_ex(('127.0.0.1', other_port)) == errno.EACCES
+        try:
+            tcp.bind(('127.0.0.1', 0))
+        except PermissionError as exc:
+            assert exc.errno == errno.EACCES
+        else:
+            raise AssertionError('TCP bind was allowed')
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+        assert udp.connect_ex(('127.0.0.1', other_port)) == errno.EACCES
+    successful.set()
+
+successful = threading.Event()
+worker = threading.Thread(target=check)
+worker.start()
+worker.join()
+assert successful.is_set()
+"""
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        result = subprocess.run(
+            [
+                sys.executable,
+                "-ISB",
+                "-c",
+                script,
+                str(Path(relay.__file__).parents[1]),
+                str(listener.getsockname()[1]),
+            ],
+            check=False,
+            capture_output=True,
+            timeout=10,
+        )
+    if result.returncode == 77:
+        pytest.skip("Landlock ABI 10 networking unavailable in this test kernel")
+    assert result.returncode == 0, result.stderr
 
 
 @pytest.mark.parametrize("fail_on", (1, 2, 3, 4))
