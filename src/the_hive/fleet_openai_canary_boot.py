@@ -35,6 +35,8 @@ _SOCKET_UNIT = "the-hive-v1-openai-relay.socket"
 _RELAY_UNIT = "the-hive-v1-openai-relay.service"
 _CREDENTIAL_SOURCE = "v1-openai-relay.json"
 _AGENT_CREDENTIAL_SOURCE = "v1-agent-start.json"
+_FEDORA_SERVICE_DROP_IN = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
+_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MESSAGE = re.compile(r"HIVE_V1_AGENT_NAMESPACE=([1-9][0-9]{0,19})", re.ASCII)
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _OUTPUT_LIMIT = 8192
@@ -133,7 +135,10 @@ def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitS
 
 
 def qualify_openai_canary_boot_units(
-    installed_assets: tuple[_ControlReleaseHostAssetPin, ...], *, deadline_ns: int
+    installed_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    *,
+    service_drop_in: _ControlReleaseHostAssetPin | None = None,
+    deadline_ns: int,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     """Bind the attested relay files to the manager's three inactive units."""
     if (
@@ -144,8 +149,23 @@ def qualify_openai_canary_boot_units(
         )
     ):
         raise CanaryProxyError("relay_boot_unit_unverified")
+    drop_ins = ()
+    if service_drop_in is not None:
+        if (
+            type(service_drop_in) is not _ControlReleaseHostAssetPin
+            or service_drop_in.target != _FEDORA_SERVICE_DROP_IN
+            or service_drop_in.mode != 0o644
+            or type(service_drop_in.sha256) is not str
+            or _SHA256.fullmatch(service_drop_in.sha256) is None
+        ):
+            raise CanaryProxyError("relay_boot_unit_unverified")
+        drop_ins = (service_drop_in.target,)
     units = tuple(
-        OpenAICanaryInstalledUnit(name, f"/usr/lib/systemd/system/{name}", ())
+        OpenAICanaryInstalledUnit(
+            name,
+            f"/usr/lib/systemd/system/{name}",
+            drop_ins if name.endswith(".service") else (),
+        )
         for name in (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
     )
     expected = frozenset(unit.fragment for unit in units)

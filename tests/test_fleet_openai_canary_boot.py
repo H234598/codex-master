@@ -43,7 +43,9 @@ def test_namespace_witness_must_be_the_unique_boot_stdout_record(output):
         boot._namespace_cookie(output, BOOT_ID, INVOCATION_ID)
 
 
-@pytest.mark.parametrize("drift", (None, "missing_asset", "drop_in", "active"))
+@pytest.mark.parametrize(
+    "drift", (None, "vendor", "missing_asset", "drop_in", "active")
+)
 def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
     names = (boot._SOCKET_UNIT, boot._NAMESPACE_UNIT, boot._RELAY_UNIT)
     pins = tuple(
@@ -57,6 +59,11 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
     def show(_deadline, action, _properties, separator, name):
         assert action == "show" and separator == "--"
         manager_calls.append(name)
+        reported_drop_in = ""
+        if drift == "drop_in":
+            reported_drop_in = "/etc/systemd/system/foreign.conf"
+        elif drift == "vendor" and name.endswith(".service"):
+            reported_drop_in = boot._FEDORA_SERVICE_DROP_IN
         return (
             f"Id={name}\n"
             "LoadState=loaded\n"
@@ -64,15 +71,24 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
             f"SubState={'running' if drift == 'active' else 'dead'}\n"
             "InvocationID=\n"
             f"FragmentPath=/usr/lib/systemd/system/{name}\n"
-            f"DropInPaths={'/etc/systemd/system/foreign.conf' if drift == 'drop_in' else ''}\n"
+            f"DropInPaths={reported_drop_in}\n"
             "Job=\n"
         ).encode("ascii")
 
     monkeypatch.setattr(boot.os, "geteuid", lambda: 0)
     monkeypatch.setattr(boot, "_systemctl", show)
     deadline = monotonic_ns() + 10**9
-    if drift is None:
-        units = boot.qualify_openai_canary_boot_units(pins, deadline_ns=deadline)
+    if drift in (None, "vendor"):
+        vendor = (
+            boot._ControlReleaseHostAssetPin(
+                boot._FEDORA_SERVICE_DROP_IN, (13, 4), 0o644, "b" * 64
+            )
+            if drift == "vendor"
+            else None
+        )
+        units = boot.qualify_openai_canary_boot_units(
+            pins, service_drop_in=vendor, deadline_ns=deadline
+        )
         assert tuple(unit.name for unit in units) == names == tuple(manager_calls)
     else:
         with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_"):
