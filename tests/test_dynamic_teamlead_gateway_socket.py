@@ -6,6 +6,7 @@ from time import monotonic_ns
 
 import pytest
 
+from the_hive import dynamic_teamlead_gateway_mcp as mcp
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
@@ -94,3 +95,22 @@ def test_gateway_refuses_unbound_peer_or_arbitrary_frame(
             SystemBusDynamicTeamleadStartControl(NoRootExchange()),
             deadline_ns=deadline,
         )
+
+
+def test_local_mcp_binding_checks_the_current_boot_and_pidfs(kernel_peer):
+    boot = mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip()
+    binding = mcp.GatewayMCPBinding(
+        boot, kernel_peer, kernel_peer, monotonic_ns() + 2_000_000_000
+    )
+    raw = mcp.encode_gateway_mcp_binding(binding)
+    assert mcp._decode_gateway_mcp_binding(raw) == binding
+    mcp._require_current_mcp(binding)
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._require_current_mcp(
+            replace(
+                binding,
+                mcp=replace(kernel_peer, pidfs_inode=kernel_peer.pidfs_inode + 1),
+            )
+        )
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._decode_gateway_mcp_binding(raw + b"\n")

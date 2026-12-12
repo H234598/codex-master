@@ -42351,16 +42351,31 @@ def handle_rpc(
                 ) from None
             if name == "runtime_status":
                 payload = runtime_status()
-            elif name == "dynamic_teamlead_start" and runtime is not None:
+            elif name == "dynamic_teamlead_start":
                 # The gateway lease is local to this process. A Live Control
                 # trigger still requires the regular, current Queen check.
                 if principal_class != "koenigin":
                     raise AgentError("verified Queen role required")
                 if message_id is None:
                     return reply(rpc_error(message_id, -32600, "Invalid Request"))
-                payload = call_tool(
-                    name, args, principal_class=principal_class, runtime=runtime
-                )
+                if runtime is None:
+                    from the_hive.dynamic_teamlead_gateway_mcp import (
+                        lease_installed_gateway_start_control,
+                    )
+
+                    with lease_installed_gateway_start_control() as gateway:
+                        payload = call_tool(
+                            name,
+                            args,
+                            principal_class=principal_class,
+                            runtime=(
+                                MasterjetRuntime(gateway) if gateway is not None else None
+                            ),
+                        )
+                else:
+                    payload = call_tool(
+                        name, args, principal_class=principal_class, runtime=runtime
+                    )
             elif principal_class is not None:
                 payload = call_tool(name, args, principal_class=principal_class)
             else:

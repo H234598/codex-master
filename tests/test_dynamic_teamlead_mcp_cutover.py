@@ -4,6 +4,9 @@ import json
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
+from the_hive import dynamic_teamlead_gateway_mcp
 import the_hive.server as server_module
 from the_hive.masterjet_runtime import MasterjetRuntime
 
@@ -192,7 +195,10 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
     assert "private control detail" not in str(result)
 
 
-def test_serve_mcp_borrows_v2_control_for_queen_requests_only(monkeypatch) -> None:
+@pytest.mark.parametrize("installed", (False, True))
+def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
+    monkeypatch, installed
+) -> None:
     events = []
     responses = []
     role = None
@@ -258,7 +264,13 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(monkeypatch) -> No
         server_module, "agent_spawn_offers", lambda _: {"ordinary": True}
     )
 
-    assert server_module.serve_mcp(dynamic_teamlead_control_lease=lease()) == 0
+    if installed:
+        monkeypatch.setattr(
+            dynamic_teamlead_gateway_mcp, "lease_installed_gateway_start_control", lease
+        )
+        assert server_module.serve_mcp() == 0
+    else:
+        assert server_module.serve_mcp(dynamic_teamlead_control_lease=lease()) == 0
     assert events == ["open", "start", "close"]
     assert [out["id"] for out in responses] == [None, 1, 2, 3, 4, 5]
     assert responses[0]["error"]["code"] == -32700
