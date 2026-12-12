@@ -14,6 +14,7 @@ from unicodedata import category
 
 from the_hive.agent_resolver import (
     LEADERSHIP_CLASS_IDS,
+    REASONING_RANK,
     ResolutionDecision,
     SelectionOffer,
     SelectionOption,
@@ -45,6 +46,11 @@ MAX_RUNTIME_PRINCIPALS = 64
 MAX_AGENTS = 1000
 MAX_SERIES_COUNT = 100
 MAX_GENERATION = 2**63 - 1
+DYNAMIC_TEAMLEAD_REASONING_LEVELS = tuple(
+    level
+    for level, rank in REASONING_RANK.items()
+    if REASONING_RANK["low"] <= rank <= REASONING_RANK["xhigh"]
+)
 _ACCOUNT_ID_RE = re.compile(r"[a-z][a-z0-9-]{0,63}\Z")
 _LIMIT_REASON_RE = re.compile(r"[a-z][a-z0-9_]{0,63}\Z")
 _PROFILE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -1004,6 +1010,13 @@ def _runtime_principal(
     )
     if credential_binding_id is None:
         _fail(code)
+    model = _runtime_principal_model(raw["model"], code=code)
+    reasoning = raw["reasoning"]
+    allowed_reasoning = (
+        DYNAMIC_TEAMLEAD_REASONING_LEVELS if model == "gpt-6-sol" else ("xhigh",)
+    )
+    if type(reasoning) is not str or reasoning not in allowed_reasoning:
+        _fail(code)
     return FleetRuntimePrincipalV2(
         principal_id=principal_id,
         account_id=account_id,
@@ -1017,8 +1030,8 @@ def _runtime_principal(
         runner=_exact_enum(
             RunnerKind, raw["runner"], expected=RunnerKind.CODEX_CLI, code=code
         ),
-        model=_runtime_principal_model(raw["model"], code=code),
-        reasoning=_exact_text(raw["reasoning"], expected="xhigh", code=code),
+        model=model,
+        reasoning=reasoning,
         enabled=_boolean(raw["enabled"], code),
     )
 

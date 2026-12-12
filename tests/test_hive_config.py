@@ -194,7 +194,7 @@ def test_public_classes_expose_resolver_profiles() -> None:
         "persistent",
         ("persistent",),
         ("sol",),
-        "xhigh",
+        "low",
         "xhigh",
     )
     assert classes["teamleiterin"].allowed_model_ids == ("gpt-6-sol",)

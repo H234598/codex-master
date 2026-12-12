@@ -96,14 +96,17 @@ def binding(**changes: object) -> ProfileBinding:
     return replace(value, **changes)
 
 
-def test_prepare_accepts_only_bound_v2_terra_xhigh_teamlead() -> None:
-    expected_principal = principal()
+@pytest.mark.parametrize("reasoning", ["low", "medium", "high", "xhigh"])
+def test_prepare_accepts_an_exactly_bound_sol_teamlead_effort(reasoning: str) -> None:
+    expected_principal = principal(profile_id="GPT1", reasoning=reasoning)
+    selected = request(reasoning=reasoning)
+    profile_binding = binding(profile_id="GPT1")
     plan = prepare_dynamic_teamlead(
-        snapshot(runtime_principals=(expected_principal,)), request(), binding()
+        snapshot(runtime_principals=(expected_principal,)), selected, profile_binding
     )
 
-    assert plan.request == request()
-    assert plan.profile_binding == binding()
+    assert plan.request is selected
+    assert plan.profile_binding is profile_binding
     assert plan.principal is expected_principal
     assert plan.class_id == "teamleiterin"
     assert plan.lifecycle == "persistent"
@@ -328,6 +331,29 @@ def test_prepare_rejects_runtime_principal_reasoning_mismatch() -> None:
         prepare_dynamic_teamlead(
             snapshot(runtime_principals=(principal(reasoning="high"),)),
             request(),
+            binding(),
+        )
+
+    assert caught.value.code is DynamicTeamleadCode.INVALID_CLASS_SELECTION
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning"),
+    [
+        ("gpt-5.6-terra", "xhigh"),
+        ("gpt-6-astra", "low"),
+        ("gpt-6-sol", "max"),
+        ("gpt-6-sol", "ultra"),
+        ("gpt-6-sol", "unsupported"),
+    ],
+)
+def test_prepare_rejects_matching_but_ineligible_model_and_effort(
+    model: str, reasoning: str
+) -> None:
+    with pytest.raises(DynamicTeamleadError) as caught:
+        prepare_dynamic_teamlead(
+            snapshot(runtime_principals=(principal(model=model, reasoning=reasoning),)),
+            request(model=model, reasoning=reasoning),
             binding(),
         )
 
