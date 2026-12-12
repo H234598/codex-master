@@ -130,7 +130,10 @@ from the_hive.fleet_home_broker_seqpacket import (
     serve_connected_agent_start_once,
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
-from the_hive.fleet_native_codex_readback import proof_readback
+from the_hive.fleet_native_codex_readback import (
+    proof_canary_model_turn,
+    proof_readback,
+)
 from the_hive.fleet_openai_canary_boot import lease_v1_agent_launcher_credential
 from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
@@ -3180,16 +3183,25 @@ class _RootAgentStartAttempt(_NonTransferable):
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
             )
-        proof_readback(
-            stream,
-            credentials,
-            envelope.codex_selection,
-            envelope.principal.mcs_pair,
-            deadline_ns=self._deadline_ns,
-            cancelled=self._stdio_cancelled,
-        )
+        else:
+            proof_readback(
+                stream,
+                credentials,
+                envelope.codex_selection,
+                envelope.principal.mcs_pair,
+                deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
         self._require_active()
         return stream
+
+    def _check_started_stdio(self, stream: socket.socket, pidfd: int | None) -> None:
+        if not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        _require_open_peer(stream)
+        self._observer._process.require_alive(pidfd)
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        self._require_active()
 
     def _run_prepared(
         self,
@@ -3226,14 +3238,18 @@ class _RootAgentStartAttempt(_NonTransferable):
                         / 10**9
                     )
                     if stream is not None:
-                        if not _pid1_fd_valid(pidfd):
-                            _fail("root_agent_stdio_binding_invalid")
-                        _require_open_peer(stream)
-                        self._observer._process.require_alive(pidfd)
-                        self._source.verify_current_selection(
-                            deadline_ns=self._deadline_ns
-                        )
-                        self._require_active()
+                        self._check_started_stdio(stream, pidfd)
+                        stdio = self._stdio
+                        if stdio is not None and stdio.openai_relay is not None:
+                            proof_canary_model_turn(
+                                stream,
+                                (post.main_process.pid, post.agent_uid, post.agent_gid),
+                                envelope.codex_selection,
+                                envelope.principal.mcs_pair,
+                                deadline_ns=self._deadline_ns,
+                                cancelled=self._stdio_cancelled,
+                            )
+                            self._check_started_stdio(stream, pidfd)
             finally:
                 try:
                     closed = adapter.close_and_wait(self._deadline_ns / 10**9)
