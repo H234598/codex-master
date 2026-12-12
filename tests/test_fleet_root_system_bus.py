@@ -2881,8 +2881,13 @@ class Pid1RawReply:
         "gateway-lost",
         "host-lost",
         "wrong-role",
-        "missing-pidfd",
+        "pidfd-unavailable",
         "foreign-pidfd",
+        "pidfd-inheritable",
+        "nul-label",
+        "wrong-wire-signature",
+        "daemon-uid-drift",
+        "proc-groups-drift",
         "gateway-drift",
         "host-drift",
         "proc-label-drift",
@@ -2926,7 +2931,7 @@ def test_control2_requester_qualifies_real_private_bus_sender(
     ticks = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
     boot = "a22fb58f-71d3-4f2f-90aa-1b04985da898"
     monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: boot)
-    credentials = system_bus._BusCredentials(pid, uid, groups, label)
+    credentials = system_bus._Control2CallerIdentity(pid, uid, groups, label)
     service = system_bus._Pid1ServiceObservation(
         path, invocation, pid, group, start * 1000
     )
@@ -2935,18 +2940,20 @@ def test_control2_requester_qualifies_real_private_bus_sender(
         RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
     )
     deadline = monotonic_ns() + 8_000_000_000
-    observed_uids = []
+    scalar_calls = []
+    rejected_raw_replies = []
+    observed_proc_groups = []
     checked_pidfds = []
     observed_proc_labels = []
     leased_pidfds = []
     closed_pidfds = []
-    native_lease = system_bus._lease_control2_daemon_pidfd
+    native_lease = system_bus._lease_control2_requester_pidfd
 
     @contextmanager
-    def track_daemon_pidfd(value, expected_pid):
+    def track_requester_pidfd(expected_pid):
         accepted = None
         try:
-            with native_lease(value, expected_pid) as fd:
+            with native_lease(expected_pid) as fd:
                 accepted = fd
                 assert not os.get_inheritable(fd)
                 leased_pidfds.append(fd)
@@ -2957,31 +2964,45 @@ def test_control2_requester_qualifies_real_private_bus_sender(
                     os.fstat(accepted)
                 closed_pidfds.append(accepted)
 
-    monkeypatch.setattr(system_bus, "_lease_control2_daemon_pidfd", track_daemon_pidfd)
+    monkeypatch.setattr(
+        system_bus, "_lease_control2_requester_pidfd", track_requester_pidfd
+    )
     with system_bus._NativePid1ProcessOperations().lease_pidfd(pid) as expected_pidfd:
         info = os.fstat(expected_pidfd)
         pidfd_key = (info.st_dev, info.st_ino)
+    if change in {"foreign-pidfd", "pidfd-inheritable", "pidfd-unavailable"}:
+
+        def altered_pidfd(_operations, observed_pid):
+            assert observed_pid == pid
+            if change == "pidfd-unavailable":
+                raise OSError("pidfd unavailable")
+            fd = os.pidfd_open(
+                private_bus.process.pid if change == "foreign-pidfd" else pid
+            )
+            if change == "pidfd-inheritable":
+                os.set_inheritable(fd, True)
+            return fd
+
+        monkeypatch.setattr(
+            system_bus._NativePid1ProcessOperations, "pidfd_open", altered_pidfd
+        )
 
     class Reader:
         def send_message_with_reply_and_block(self, request, timeout):
             method = request.get_member()
+            assert method != "GetConnectionCredentials"
             (target, args) = (
                 request.get_destination(),
                 request.get_args_list(byte_arrays=True),
             )
             if args == ["org.freedesktop.systemd1"]:
                 return Pid1RawReply(target, "s", (dbus.String(PID1_OWNER),))
-            if args == [PID1_OWNER] and method == "GetConnectionCredentials":
-                return Pid1RawReply(
-                    target,
-                    "a{sv}",
-                    (
-                        dbus.Dictionary(
-                            {"ProcessID": dbus.UInt32(1), "UnixUserID": dbus.UInt32(0)},
-                            signature="sv",
-                        ),
-                    ),
-                )
+            if args == [PID1_OWNER]:
+                value = {
+                    "GetConnectionUnixProcessID": 1,
+                    "GetConnectionUnixUser": 0,
+                }[method]
+                return Pid1RawReply(target, "u", (dbus.UInt32(value),))
             if target == PID1_OWNER:
                 if method == "GetUnit":
                     assert args == [unit]
@@ -3016,33 +3037,48 @@ def test_control2_requester_qualifies_real_private_bus_sender(
                 }[args[1]]
                 return Pid1RawReply(target, "v", (value,))
 
-            reply = reader.send_message_with_reply_and_block(request, timeout)
-            if method == "GetConnectionCredentials":
+            if method == "GetConnectionSELinuxSecurityContext":
+                # No synthetic Unix PID or UID. Only the Enforcing context
+                # is substituted for this private non-product gateway.
                 assert args == [gateway.get_unique_name()]
-                (raw,) = reply.get_args_list(byte_arrays=True)
-                observed_uids.append((int(raw["ProcessID"]), int(raw["UnixUserID"])))
-                # The private daemon provides real PID/UID/group credentials. It
-                # cannot mint an Enforcing SELinux label for this fixture.
-                raw["LinuxSecurityLabel"] = dbus.ByteArray(
-                    label + b"\0", variant_level=1
-                )
-                if change == "missing-pidfd":
-                    raw.pop("ProcessFD", None)
-                if change == "foreign-pidfd":
-                    with system_bus._NativePid1ProcessOperations().lease_pidfd(
-                        private_bus.process.pid
-                    ) as unrelated_pidfd:
-                        raw["ProcessFD"] = dbus.types.UnixFd(unrelated_pidfd)
-                if len(observed_uids) == 2:
+                scalar_calls.append(method)
+                if scalar_calls.count(method) == 2:
                     if change == "gateway-drift":
                         gateway.close()
                     if change == "host-drift":
                         host.mark_participant_lost(admission)
                 return Pid1RawReply(
-                    ":4.99" if change == "daemon-reply" else reply.get_sender(),
-                    reply.get_signature(),
-                    (raw,),
+                    target,
+                    "ay",
+                    (
+                        dbus.ByteArray(
+                            label + (b"\0" if change == "nul-label" else b"")
+                        ),
+                    ),
                 )
+            reply = reader.send_message_with_reply_and_block(request, timeout)
+            if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
+                assert args == [gateway.get_unique_name()]
+                scalar_calls.append(method)
+                (actual,) = reply.get_args_list(byte_arrays=True)
+                assert actual == (
+                    pid if method == "GetConnectionUnixProcessID" else uid
+                )
+                if change in {"daemon-reply", "wrong-wire-signature"}:
+                    forged = Pid1RawReply(
+                        ":4.99" if change == "daemon-reply" else reply.get_sender(),
+                        "i" if change == "wrong-wire-signature" else "u",
+                        (actual,),
+                    )
+                    rejected_raw_replies.append(forged)
+                    return forged
+                if (
+                    change == "daemon-uid-drift"
+                    and scalar_calls.count("GetConnectionUnixUser") == 2
+                ):
+                    return Pid1RawReply(
+                        reply.get_sender(), "u", (dbus.UInt32(uid + 1),)
+                    )
             return reply
 
     class Process(Pid1ProcessOperations):
@@ -3071,6 +3107,15 @@ def test_control2_requester_qualifies_real_private_bus_sender(
                 return label + b"-other"
             return label
 
+        def read_proc_groups(self, fd):
+            assert fd in self.open_fds
+            observed_proc_groups.append(fd)
+            if change == "proc-groups-drift" and len(observed_proc_groups) == 2:
+                return (*groups, gid + 1_000_000)
+            return system_bus._control2_proc_groups(
+                Path("/proc/self/status").read_bytes()
+            )
+
         def read_enforcing(self):
             return change != "permissive"
 
@@ -3081,18 +3126,6 @@ def test_control2_requester_qualifies_real_private_bus_sender(
         return dbus.lowlevel.HANDLER_RESULT_NOT_YET_HANDLED
 
     try:
-        daemon = dbus.Interface(
-            gateway.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus"),
-            "org.freedesktop.DBus",
-        )
-        advertised = daemon.GetConnectionCredentials(gateway.get_unique_name())
-        process_fd_available = type(advertised.get("ProcessFD")) is dbus.types.UnixFd
-        del advertised
-        if not process_fd_available and change not in {
-            "missing-pidfd",
-            "foreign-pidfd",
-        }:
-            pytest.skip("private dbus-daemon does not supply ProcessFD")
         assert (
             server.request_name(BUS_NAME) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
         )
@@ -3189,15 +3222,26 @@ def test_control2_requester_qualifies_real_private_bus_sender(
                     pidfd_key,
                     pidfd_key,
                 ]
-                assert observed_uids == [(pid, uid), (pid, uid)]
-                assert len(observed_proc_labels) == 2
-                assert len(leased_pidfds) == 2
+                assert (
+                    scalar_calls
+                    == [
+                        "GetConnectionUnixProcessID",
+                        "GetConnectionUnixUser",
+                        "GetConnectionSELinuxSecurityContext",
+                    ]
+                    * 2
+                )
+                assert len(observed_proc_labels) == len(observed_proc_groups) == 2
+                assert len(leased_pidfds) == 1
                 with pytest.raises(TypeError):
                     copy.copy(outcome)
             else:
                 assert isinstance(outcome, RootSystemBusError)
-                if change == "foreign-pidfd":
+                if change in {"foreign-pidfd", "pidfd-inheritable"}:
                     assert outcome.code == "control2_requester_pidfd_invalid"
+            if change in {"daemon-reply", "wrong-wire-signature"}:
+                assert len(rejected_raw_replies) == 1
+                assert not rejected_raw_replies[0].decoded
             assert sorted(leased_pidfds) == sorted(closed_pidfds)
             assert not observer._process.open_fds
         finally:

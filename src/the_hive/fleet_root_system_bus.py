@@ -588,13 +588,8 @@ def _canonical_cgroup(value: object) -> str:
     return text
 
 
-def _validate_credentials(
-    value: object, *, raw_byte_arrays: bool = False
-) -> _BusCredentials:
-    if type(value) is not dbus.Dictionary or (
-        raw_byte_arrays
-        and (str(value.signature) != "sv" or len(value) > MAX_CHPB_OBJECT_FIELDS)
-    ):
+def _validate_credentials(value: object) -> _BusCredentials:
+    if type(value) is not dbus.Dictionary:
         _fail("credentials_invalid")
     try:
         pid = value["ProcessID"]
@@ -617,9 +612,7 @@ def _validate_credentials(
     groups = tuple(int(group) for group in groups_value)
     if len(groups) != len(set(groups)):
         _fail("credentials_invalid")
-    if not (raw_byte_arrays and type(label_value) is dbus.ByteArray) and (
-        type(label_value) is not dbus.Array or str(label_value.signature) != "y"
-    ):
+    if type(label_value) is not dbus.Array or str(label_value.signature) != "y":
         _fail("credentials_invalid")
     label = bytes(label_value)
     if (
@@ -935,6 +928,9 @@ class _LinuxProcessOperations:
 
     def read_proc_label(self, proc_fd: int) -> bytes:
         return _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
+
+    def read_proc_groups(self, proc_fd: int) -> tuple[int, ...]:
+        return _control2_proc_groups(_read_at(proc_fd, "status"))
 
     def read_enforcing(self) -> bool:
         try:
@@ -2150,7 +2146,7 @@ class _Pid1StartObserver:
         deadline_ns: int,
         borrow_fd: Callable[[AbstractContextManager[int]], AbstractContextManager[int]],
         *,
-        check_label: Callable[[int], None] | None = None,
+        check_proc: Callable[[int], None] | None = None,
     ) -> tuple[_Pid1StartProcObservation, tuple[int, int]]:
         process = self._process
         with (
@@ -2162,8 +2158,8 @@ class _Pid1StartObserver:
             proc = _validate_pid1_main_proc(
                 process.read_pid1_start_proc(proc_fd), first.control_group
             )
-            if check_label is not None:
-                check_label(proc_fd)
+            if check_proc is not None:
+                check_proc(proc_fd)
             with borrow_fd(
                 process.lease_cgroup(cgroup_root, first.control_group)
             ) as cgroup:
@@ -2180,8 +2176,8 @@ class _Pid1StartObserver:
                 )
                 if proc_again != proc:
                     _fail("pid1_main_process_drift")
-                if check_label is not None:
-                    check_label(proc_fd)
+                if check_proc is not None:
+                    check_proc(proc_fd)
                 with borrow_fd(
                     process.lease_cgroup(cgroup_root, first.control_group)
                 ) as reopened:
@@ -2286,6 +2282,30 @@ _CONTROL2_BUS_ID = re.compile(r"[0-9a-f]{32}")
 _CONTROL2_CALLER_UNIT = re.compile(r"[A-Za-z0-9_.@:-]{1,240}\.service")
 
 
+@dataclass(frozen=True, slots=True)
+class _Control2CallerIdentity:
+    pid: int
+    uid: int
+    groups: tuple[int, ...]
+    security_label: bytes
+
+
+def _control2_proc_groups(status: bytes) -> tuple[int, ...]:
+    lines = [line for line in status.splitlines() if line.startswith(b"Groups:")]
+    if len(lines) != 1:
+        _fail("control2_requester_groups_invalid")
+    fields = lines[0].removeprefix(b"Groups:").split()
+    if len(fields) > MAX_CHPB_OBJECT_FIELDS or any(
+        not 1 <= len(field) <= 10 or not field.isdigit() for field in fields
+    ):
+        _fail("control2_requester_groups_invalid")
+    groups = {int(field) for field in fields}
+    groups.add(_parse_effective_id(status, b"Gid:"))
+    if len(groups) > MAX_CHPB_OBJECT_FIELDS or any(gid > _UINT32_MAX for gid in groups):
+        _fail("control2_requester_groups_invalid")
+    return tuple(sorted(groups))
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _Control2GatewayInvocationPermit(_NonTransferable):
     """Boot-owner input approved independently of the D-Bus request.
@@ -2310,7 +2330,7 @@ class _Control2GatewayInvocationPermit(_NonTransferable):
     service: _Pid1ServiceObservation
     process: _Pid1StartProcObservation
     cgroup_id: tuple[int, int]
-    credentials: _BusCredentials
+    credentials: _Control2CallerIdentity
     expires_at_ns: int
 
 
@@ -2383,7 +2403,7 @@ def _control2_permit_deadline(
             _fail("control2_requester_permit_invalid")
     if (
         permit.service_sender == permit.gateway_sender
-        or type(permit.credentials) is not _BusCredentials
+        or type(permit.credentials) is not _Control2CallerIdentity
         or type(permit.service) is not _Pid1ServiceObservation
         or type(permit.process) is not _Pid1StartProcObservation
     ):
@@ -2468,25 +2488,55 @@ def _require_control2_bus(
             _fail("control2_requester_bus_invalid")
 
 
-@contextmanager
-def _lease_control2_daemon_pidfd(
-    value: dbus.types.UnixFd, expected_pid: int
-) -> Iterator[int]:
-    """Own the daemon's exact process descriptor on the cooperative worker."""
+def _control2_unix_identity(
+    observer: _Pid1StartObserver, sender: str, deadline_ns: int
+) -> tuple[int, int]:
+    pid = _control2_daemon_read(
+        observer, "GetConnectionUnixProcessID", "u", (sender,), deadline_ns
+    )
+    uid = _control2_daemon_read(
+        observer, "GetConnectionUnixUser", "u", (sender,), deadline_ns
+    )
+    if (
+        type(pid) is not dbus.UInt32
+        or not 1 <= pid <= 2**31 - 1
+        or type(uid) is not dbus.UInt32
+    ):
+        _fail("control2_requester_credentials_invalid")
+    return int(pid), int(uid)
+
+
+def _require_control2_pid1_owner(
+    observer: _Pid1StartObserver, deadline_ns: int
+) -> None:
+    owner = _control2_daemon_read(
+        observer, "GetNameOwner", "s", (_SYSTEMD_NAME,), deadline_ns
+    )
+    if (
+        type(owner) is not dbus.String
+        or owner != observer._owner
+        or _control2_unix_identity(observer, observer._owner, deadline_ns) != (1, 0)
+    ):
+        _fail("pid1_owner_invalid")
+
+
+def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
     native = _NativePid1ProcessOperations()
-    with native._lease(value.take) as fd:
-        # dbus-python's copy can arrive inheritable. The broker process
-        # must exclude fork/exec throughout credential decoding and adoption.
-        os.set_inheritable(fd, False)
-        if os.get_inheritable(fd):
-            _fail("control2_requester_pidfd_invalid")
-        native.require_alive(fd)
-        with native.lease_proc_root() as proc_root:
-            raw = _read_at(proc_root, f"{os.getpid()}/fdinfo/{fd}")
-        fields = [line for line in raw.splitlines() if line.startswith(b"Pid:")]
-        if fields != [f"Pid:\t{expected_pid}".encode("ascii")]:
-            _fail("control2_requester_pidfd_invalid")
-        native.require_alive(fd)
+    if os.get_inheritable(pidfd):
+        _fail("control2_requester_pidfd_invalid")
+    native.require_alive(pidfd)
+    with native.lease_proc_root() as proc_root:
+        raw = _read_at(proc_root, f"{os.getpid()}/fdinfo/{pidfd}")
+    fields = [line for line in raw.splitlines() if line.startswith(b"Pid:")]
+    if fields != [f"Pid:\t{expected_pid}".encode("ascii")]:
+        _fail("control2_requester_pidfd_invalid")
+    native.require_alive(pidfd)
+
+
+@contextmanager
+def _lease_control2_requester_pidfd(pid: int) -> Iterator[int]:
+    with _NativePid1ProcessOperations().lease_pidfd(pid) as fd:
+        _require_control2_pidfd(fd, pid)
         yield fd
 
 
@@ -2501,8 +2551,7 @@ def _qualify_control2_requester(
 ) -> _Control2RequesterEvidence:
     """Observe the approved gateway off-dispatch. Borrow the owner's buses.
 
-    The caller must pass the message delivered by this exact server connection
-    and exclude concurrent fork/exec during raw D-Bus credential reads.
+    The caller must pass the message delivered by this exact server connection.
     Qualification leaves later consumption and effect revalidation to the owner.
     """
     if (
@@ -2533,49 +2582,44 @@ def _qualify_control2_requester(
             if _control2_boot_id() != permit.boot_id:
                 _fail("control2_requester_boot_invalid")
             _require_control2_bus(server, observer, permit, deadline_ns)
-            observer._check_owner(deadline_ns)
+            _require_control2_pid1_owner(observer, deadline_ns)
             _require_control2_admission(observer._host, permit)
 
-        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
-
-        @contextmanager
-        def lease_credentials_pidfd() -> Iterator[int]:
-            value = _control2_daemon_read(
+        def check_credentials() -> int:
+            pid, uid = _control2_unix_identity(
+                observer, permit.gateway_sender, deadline_ns
+            )
+            label = _control2_daemon_read(
                 observer,
-                "GetConnectionCredentials",
-                "a{sv}",
+                "GetConnectionSELinuxSecurityContext",
+                "ay",
                 (permit.gateway_sender,),
                 deadline_ns,
             )
-            process_fd = (
-                value.pop("ProcessFD", None) if type(value) is dbus.Dictionary else None
-            )
-            if type(process_fd) is not dbus.types.UnixFd:
-                _fail("control2_requester_credentials_invalid")
             expected = permit.credentials
-            with borrow_fd(
-                _lease_control2_daemon_pidfd(process_fd, expected.pid)
-            ) as fd:
-                actual = _validate_credentials(value, raw_byte_arrays=True)
-                if (
-                    actual.pid != expected.pid
-                    or actual.uid != expected.uid
-                    or tuple(sorted(actual.groups)) != expected.groups
-                    or actual.security_label != expected.security_label
-                    or observer._process.read_enforcing() is not True
-                ):
-                    _fail("control2_requester_credentials_invalid")
-                yield fd
+            if (
+                pid != expected.pid
+                or uid != expected.uid
+                or type(label) is not dbus.ByteArray
+                or bytes(label) != expected.security_label
+                or observer._process.read_enforcing() is not True
+            ):
+                _fail("control2_requester_credentials_invalid")
+            return pid
 
-        def check_label(proc_fd: int) -> None:
+        def check_proc(proc_fd: int) -> None:
             if (
                 observer._process.read_proc_label(proc_fd)
                 != permit.credentials.security_label
+                or observer._process.read_proc_groups(proc_fd)
+                != permit.credentials.groups
             ):
-                _fail("control2_requester_label_invalid")
+                _fail("control2_requester_process_invalid")
 
         check_authority()
-        with lease_credentials_pidfd() as pidfd:
+        pid = check_credentials()
+        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
+        with borrow_fd(_lease_control2_requester_pidfd(pid)) as pidfd:
             service = observer._service(permit.unit_name, deadline_ns)
             if service != permit.service or service.started_at_ns > _pid1_now(
                 deadline_ns
@@ -2587,14 +2631,13 @@ def _qualify_control2_requester(
                 pidfd,
                 deadline_ns,
                 borrow_fd,
-                check_label=check_label,
+                check_proc=check_proc,
             )
             if proc != permit.process or cgroup_id != permit.cgroup_id:
                 _fail("control2_requester_process_invalid")
-            with lease_credentials_pidfd() as current_pidfd:
-                check_authority()
-                observer._process.require_alive(current_pidfd)
-                observer._process.require_alive(pidfd)
+            check_credentials()
+            check_authority()
+            _require_control2_pidfd(pidfd, pid)
         _require_control2_admission(observer._host, permit)
         if not server.get_is_connected():
             _fail("control2_requester_bus_invalid")
