@@ -27,7 +27,6 @@ from the_hive.dynamic_teamlead_pending_start import (
     Pid1PreStart,
 )
 from the_hive.fleet_home_broker_client import AgentStartExpectation, receive_attested_agent_start
-from the_hive.fleet_home_broker_client_seqpacket import SeqpacketAgentStartClientOperations
 from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
 from the_hive.fleet_home_broker_linux import AgentStartPeerObservation, FdStat, PidfdIdentity
 from the_hive.fleet_home_broker_protocol import (
@@ -76,6 +75,8 @@ from the_hive.fleet_home_broker_seqpacket import (
     reattest_seqpacket_peer,
 )
 from the_hive.fleet_home_broker_wal import append_status, encode_status_payload
+
+from test_fleet_home_broker_client_seqpacket import _agent_transport
 
 
 PEER_PID = 1234
@@ -3363,7 +3364,7 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
                 template.executable,
                 home,
             )
-            agent = SeqpacketAgentStartClientOperations(left, deadline_ns=deadline)
+            agent = _agent_transport(left, deadline_ns=deadline)
             root_result = pool.submit(serve)
 
             def receive():

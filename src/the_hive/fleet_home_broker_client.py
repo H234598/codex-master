@@ -103,16 +103,16 @@ class BrokerClientOperations(Protocol):
 
 
 class AgentStartClientOperations(Protocol):
-    """A preauthenticated, one-shot root SEQPACKET exchange.
+    """A one-shot exchange with an independently confirmed endpoint and Root reply.
 
-    Establish the accepting broker's identity independently before this
-    exchange. With a systemd-activated listener, SO_PEERCRED can identify PID 1.
+    The transport establishes packet sender authority before exposing the
+    filtered Home frame. SO_PEERCRED on an activated listener can identify PID 1.
     """
 
     def lease_frame(
         self, claim: AgentStartClaim
     ) -> AbstractContextManager[AgentStartFrame]:
-        """Retain ownership of every received FD through context exit.
+        """Expose only the authenticated frame and retain all received FDs.
 
         Track FDs at acquisition independently of frame metadata. Close each
         descriptor once, including on failed entry or malformed delivery.
@@ -454,7 +454,7 @@ def receive_attested_agent_start(
     expected: AgentStartExpectation,
     operations: AgentStartClientOperations,
 ) -> Iterator[AttestedAgentStart]:
-    """Borrow one verified Home FD from the preauthenticated root exchange.
+    """Borrow one verified Home FD from the authenticated root reply.
 
     Establish the local expectation independently before entering. Use the FD
     only inside this context. The transport closes it when the context exits.

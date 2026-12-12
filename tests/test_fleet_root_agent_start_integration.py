@@ -35,9 +35,6 @@ from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
     receive_attested_agent_start,
 )
-from the_hive.fleet_home_broker_client_seqpacket import (
-    SeqpacketAgentStartClientOperations,
-)
 from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_home_broker_linux import FdStat, PidfdIdentity
 from the_hive.fleet_home_broker_protocol import (
@@ -76,6 +73,7 @@ from test_dynamic_teamlead_systemd_dbus import (
     reply_active_state,
 )
 from test_fleet_control_release_v2 import SPEC
+from test_fleet_home_broker_client_seqpacket import _agent_transport
 from test_fleet_home_broker_linux import FakeOperations
 from test_fleet_root_system_bus import (
     GENERATION,
@@ -1094,9 +1092,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             SPEC, UNIT, MCS, INVOCATION.hex(), *_CGROUP, _EXECUTABLE, home
         )
         agent_end.connect(address)
-        operations = SeqpacketAgentStartClientOperations(
-            agent_end, deadline_ns=deadline_ns
-        )
+        operations = _agent_transport(agent_end, deadline_ns=deadline_ns)
         with receive_attested_agent_start(_CLAIM, expected, operations) as received:
             copy_fd = received.fd
             assert not os.get_inheritable(copy_fd)
