@@ -24,13 +24,15 @@ class _RedactedNonSerializable:
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _DynamicWorkerStartB5Port(_RedactedNonSerializable):
+    """Confirm quarantine only after the current ticket is persisted."""
+
     pre_start_port: DynamicWorkerPreStartPortV1
     receipt: PreStartReceiptV1
     prepare: Callable[[PreStartReceiptV1], object]
     record_start_granted: Callable[[PreStartReceiptV1], object]
     record_running: Callable[[PreStartReceiptV1], object]
     compensate_not_started: Callable[[PreStartReceiptV1, Exception], object]
-    quarantine_unknown_or_started: Callable[[PreStartReceiptV1, Exception], object]
+    quarantine_unknown_or_started: Callable[[PreStartReceiptV1, Exception], bool]
     _state: set[str] = field(
         default_factory=set,
         init=False,
@@ -70,6 +72,21 @@ class _DynamicWorkerStartResult(_RedactedNonSerializable):
 
     def to_public(self) -> dict[str, str]:
         return {"status": self.status, "reason": self.reason}
+
+
+def _record_quarantine(
+    port: _DynamicWorkerStartB5Port, primary: Exception, reason: str
+) -> dict[str, str]:
+    port._state.add("quarantine_attempted")
+    try:
+        confirmed = port.quarantine_unknown_or_started(port.receipt, primary) is True
+    except Exception:
+        confirmed = False
+    if not confirmed:
+        port._state.add("quarantine_failed")
+        return _DynamicWorkerStartResult("quarantine_unconfirmed", reason).to_public()
+    port._state.add("quarantined")
+    return _DynamicWorkerStartResult("quarantined", reason).to_public()
 
 
 def dynamic_worker_start(
@@ -140,32 +157,18 @@ def dynamic_worker_start(
         ).to_public()
     if prepared is not True:
         primary = RuntimeError("dynamic worker prepare outcome unknown")
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_prepare_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(
+            b5_port, primary, "dynamic_worker_prepare_outcome_unknown"
+        )
 
     b5_port._state.add("prepared")
     b5_port._state.add("start_granted_attempted")
     try:
         start_granted = b5_port.record_start_granted(receipt)
     except Exception as primary:
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_start_grant_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(
+            b5_port, primary, "dynamic_worker_start_grant_outcome_unknown"
+        )
 
     if start_granted is False:
         primary = RuntimeError("dynamic worker start grant denied")
@@ -181,60 +184,30 @@ def dynamic_worker_start(
         ).to_public()
     if start_granted is not True:
         primary = RuntimeError("dynamic worker start grant outcome unknown")
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_start_grant_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(
+            b5_port, primary, "dynamic_worker_start_grant_outcome_unknown"
+        )
 
     b5_port._state.add("start_granted")
     b5_port._state.add("a3_entered")
     try:
         a3_port.execute(receipt)
     except Exception as primary:
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_a3_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(b5_port, primary, "dynamic_worker_a3_outcome_unknown")
 
     b5_port._state.add("a3_returned")
     b5_port._state.add("running_attempted")
     try:
         running = b5_port.record_running(receipt)
     except Exception as primary:
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_running_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(
+            b5_port, primary, "dynamic_worker_running_outcome_unknown"
+        )
     if running is not True:
         primary = RuntimeError("dynamic worker running outcome unknown")
-        b5_port._state.add("quarantine_attempted")
-        try:
-            b5_port.quarantine_unknown_or_started(receipt, primary)
-        except Exception:
-            b5_port._state.add("quarantine_failed")
-        b5_port._state.add("quarantined")
-        return _DynamicWorkerStartResult(
-            status="quarantined",
-            reason="dynamic_worker_running_outcome_unknown",
-        ).to_public()
+        return _record_quarantine(
+            b5_port, primary, "dynamic_worker_running_outcome_unknown"
+        )
 
     b5_port._state.add("running")
     return _DynamicWorkerStartResult(

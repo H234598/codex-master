@@ -12,6 +12,10 @@ MODULE_PATH = (
 )
 
 FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
+    "dynamic_worker_start._record_quarantine": (
+        "tests/test_dynamic_worker_start.py::"
+        "test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat"
+    ),
     "dynamic_worker_start.dynamic_worker_start": (
         "tests/test_dynamic_worker_start.py::"
         "test_dynamic_worker_start_orders_receipt_prepare_start_granted_a3_running"
@@ -74,6 +78,7 @@ class _StartHarness:
         self.running_persists_before_error = False
         self.compensation_error: Exception | None = None
         self.quarantine_error: Exception | None = None
+        self.quarantine_result: object = True
         self.grant_persisted = False
         self.running_persisted = False
         self.prepare_calls = 0
@@ -157,12 +162,13 @@ class _StartHarness:
 
     def quarantine_unknown_or_started(
         self, receipt: object, primary: Exception
-    ) -> None:
+    ) -> object:
         self.quarantine_calls += 1
         self.quarantine_primary.append(primary)
         self.events.append(("quarantine", receipt))
         if self.quarantine_error is not None:
             raise self.quarantine_error
+        return self.quarantine_result
 
     def start(self) -> dict[str, str]:
         return self.module.dynamic_worker_start(self.b5_port, self.a3_port)
@@ -201,6 +207,29 @@ def test_dynamic_worker_start_orders_receipt_prepare_start_granted_a3_running() 
         harness.compensation_calls,
         harness.quarantine_calls,
     ) == (1, 1, 1, 0, 0)
+
+
+@pytest.mark.parametrize(
+    "failure", ("declined", "missing_acknowledgement", "write_error")
+)
+def test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat(
+    failure: str,
+) -> None:
+    harness = _StartHarness(_start_module())
+    harness.a3_error = TimeoutError("start outcome unknown")
+    if failure == "write_error":
+        harness.quarantine_error = OSError("ledger write failed")
+    else:
+        harness.quarantine_result = False if failure == "declined" else None
+
+    assert harness.start() == {
+        "status": "quarantine_unconfirmed",
+        "reason": "dynamic_worker_a3_outcome_unknown",
+    }
+    assert harness.start()["reason"] == "dynamic_worker_start_replay_denied"
+    assert harness.a3_calls == 1
+    assert harness.quarantine_calls == 1
+    assert harness.compensation_calls == 0
 
 
 def test_b5_port_prepare_runs_only_after_bound_prestart_receipt() -> None:
