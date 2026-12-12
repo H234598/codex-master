@@ -3506,6 +3506,589 @@ def test_pid1_unit_reference_rejects_bad_release_pin_before_any_message(
     assert connection.close_calls == 1
 
 
+@pytest.fixture
+def pid1_unit_pin_files(pid1_reference_inputs, tmp_path, monkeypatch):
+    observer, connection, release = pid1_reference_inputs
+    contents = (
+        b"[Service]\nExecStart=/trusted/agent\n",
+        b"# trusted host drop-in\n",
+        b"# released drop-in\n",
+    )
+    paths = (PID1_FRAGMENT, *PID1_DROP_INS)
+    for path, content in zip(paths, contents, strict=True):
+        target = tmp_path / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(0o644)
+    root = os.open(tmp_path, os.O_DIRECTORY | os.O_CLOEXEC)
+    native_fstat = os.fstat
+    native_openat2 = system_bus._openat2
+    native_close = os.close
+    acquired = []
+    closed = []
+    opened = set()
+    authority_roots = {root}
+    changed = {}
+
+    def root_owned_fixture(fd):
+        observed = native_fstat(fd)
+        attrs = {
+            name: getattr(observed, name)
+            for name in (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_nlink",
+                "st_uid",
+                "st_gid",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+            )
+        }
+        if fd in authority_roots or fd in opened:
+            attrs.update(st_uid=0, st_gid=0)
+            attrs.update(changed.get(observed.st_ino, {}))
+        return SimpleNamespace(**attrs)
+
+    def track_open(root_fd, path, flags):
+        assert root_fd in authority_roots
+        fd = native_openat2(root_fd, path, flags)
+        acquired.append(fd)
+        opened.add(fd)
+        return fd
+
+    def track_close(fd):
+        assert fd != root, "producer tried to close the caller's root descriptor"
+        if fd in opened:
+            opened.remove(fd)
+            closed.append(fd)
+        native_close(fd)
+
+    monkeypatch.setattr(system_bus, "_openat2", track_open)
+    monkeypatch.setattr(system_bus.os, "fstat", root_owned_fixture)
+    monkeypatch.setattr(system_bus.os, "close", track_close)
+    try:
+        yield SimpleNamespace(
+            observer=observer,
+            connection=connection,
+            release=release,
+            root=root,
+            paths=tuple(tmp_path / path.lstrip("/") for path in paths),
+            contents=contents,
+            acquisitions=acquired,
+            authority_roots=authority_roots,
+            opened=opened,
+            closed=closed,
+            changed=changed,
+        )
+        assert not opened and sorted(acquired) == sorted(closed)
+        os.fstat(root)
+    finally:
+        native_close(root)
+
+
+def _pid1_unit_provider_profile(files):
+    specs = tuple(
+        system_bus._Pid1UnitFileSpec(
+            path, 0o644, hashlib.sha256(content).hexdigest(), source
+        )
+        for path, content, source in zip(
+            (PID1_FRAGMENT, *PID1_DROP_INS),
+            files.contents,
+            ("release", "host", "release"),
+            strict=True,
+        )
+    )
+    role = next(
+        payload for payload in files.release.payloads if payload.role == "systemd_units"
+    )
+    return system_bus._Pid1UnitFileProfile(
+        PID1_AGENT_UNIT, role.sha256, specs[0], specs[1:]
+    )
+
+
+def _qualify_pid1_unit_files(files, profile=None):
+    if profile is None:
+        profile = _pid1_unit_provider_profile(files)
+    return files.observer.qualify_unit_release_pin(
+        files.root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+
+def test_pid1_verified_unit_files_bind_archive_role_and_host_dropin_through_post(
+    pid1_unit_pin_files,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    assert pin.release is files.release
+    assert pin.fragment_path == PID1_FRAGMENT and pin.drop_in_paths == PID1_DROP_INS
+    with files.observer.lease_start_unit(
+        PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+    ) as reference:
+        assert reference.pre_start.prior_invocation_id is None
+        files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+            dbus.ByteArray(INVOCATION)
+        )
+        assert reference.read_post_start().invocation_id == INVOCATION.hex()
+    assert files.connection.close_calls == 1
+    assert not files.opened
+
+
+@pytest.mark.parametrize(
+    "change", ["archive_sha", "wrong_unit", "mode", "path", "origin"]
+)
+def test_pid1_unit_pin_producer_rejects_bad_profile_before_open(
+    pid1_unit_pin_files, change
+):
+    files = pid1_unit_pin_files
+    profile = _pid1_unit_provider_profile(files)
+    bad = {
+        "archive_sha": replace(
+            profile, systemd_units_archive_sha256=profile.fragment.sha256
+        ),
+        "wrong_unit": replace(profile, unit_name="not-the-agent.service"),
+        "mode": replace(profile, fragment=replace(profile.fragment, mode=0o666)),
+        "path": replace(
+            profile, fragment=replace(profile.fragment, path="/bad/../unit.service")
+        ),
+        "origin": replace(profile, fragment=replace(profile.fragment, source="host")),
+    }[change]
+    with pytest.raises(RootSystemBusError):
+        _qualify_pid1_unit_files(files, bad)
+    assert not files.acquisitions and not files.connection.calls
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["symlink", "parent_symlink", "hardlink", "mode", "digest", "owner", "fifo"],
+)
+def test_pid1_unit_pin_producer_rejects_unqualified_file_and_releases_fd(
+    pid1_unit_pin_files, defect
+):
+    files = pid1_unit_pin_files
+    path = files.paths[1]
+    if defect == "symlink":
+        path.unlink()
+        path.symlink_to(files.paths[2])
+    elif defect == "parent_symlink":
+        directory = path.parent
+        moved = directory.with_name("moved")
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+    elif defect == "hardlink":
+        os.link(path, path.with_suffix(".extra"))
+    elif defect == "mode":
+        path.chmod(0o600)
+    elif defect == "digest":
+        path.write_bytes(b"changed")
+    elif defect == "owner":
+        files.changed[path.stat().st_ino] = {"st_gid": 1}
+    else:
+        path.unlink()
+        os.mkfifo(path, 0o644)
+    with pytest.raises(RootSystemBusError):
+        _qualify_pid1_unit_files(files)
+    assert not files.opened
+
+
+def _replace_unit_fixture_with_same_bytes(path):
+    replacement = path.with_suffix(".replacement")
+    replacement.write_bytes(path.read_bytes())
+    replacement.chmod(0o644)
+    replacement.replace(path)
+
+
+@pytest.mark.parametrize("stage", ["during_read", "before_ref", "during_post"])
+def test_pid1_unit_file_pin_rejects_same_path_and_digest_after_inode_replacement(
+    pid1_unit_pin_files,
+    monkeypatch,
+    stage,
+):
+    files = pid1_unit_pin_files
+    if stage == "during_read":
+        native_read = system_bus._read_bounded
+
+        def replace_before_return(fd):
+            payload = native_read(fd)
+            _replace_unit_fixture_with_same_bytes(files.paths[0])
+            return payload
+
+        monkeypatch.setattr(system_bus, "_read_bounded", replace_before_return)
+        with pytest.raises(RootSystemBusError):
+            _qualify_pid1_unit_files(files)
+        return
+
+    pin = _qualify_pid1_unit_files(files)
+    if stage == "before_ref":
+        _replace_unit_fixture_with_same_bytes(files.paths[1])
+    else:
+
+        def change_path(method, _args):
+            if method == "GetUnitByPIDFD":
+                _replace_unit_fixture_with_same_bytes(files.paths[1])
+
+        files.connection.before_call = change_path
+    with pytest.raises(RootSystemBusError):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            assert stage == "during_post"
+            files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+                dbus.ByteArray(INVOCATION)
+            )
+            reference.read_post_start()
+    ref_calls = [call[3] for call in files.connection.calls]
+    assert ("RefUnit" in ref_calls) == (stage == "during_post")
+    assert ("UnrefUnit" in ref_calls) == (stage == "during_post")
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_unit_pin_rejects_replaced_root_fd_before_reopening_files(
+    pid1_unit_pin_files,
+    tmp_path,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    acquired = tuple(files.acquisitions)
+    replacement_root = tmp_path / "replacement-root"
+    replacement_root.mkdir(mode=0o700)
+    alternate_fd = os.open(replacement_root, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.dup2(alternate_fd, files.root, inheritable=False)
+    finally:
+        os.close(alternate_fd)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_root_drift"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("replacement borrowed root descriptor was used")
+    assert tuple(files.acquisitions) == acquired
+    assert files.connection.close_calls == 1
+    assert not any(call[3] == "RefUnit" for call in files.connection.calls)
+
+
+def test_pid1_unit_pin_rechecks_path_identity_separately_from_read_fd(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    native_openat2 = system_bus._openat2
+    alternate = files.paths[0].with_name("alternate.service")
+    alternate.write_bytes(files.contents[0])
+    alternate.chmod(0o644)
+
+    def wrong_path_recheck(fd, path, flags):
+        if flags & os.O_PATH:
+            path = path.rsplit("/", 1)[0] + "/alternate.service"
+        return native_openat2(fd, path, flags)
+
+    monkeypatch.setattr(system_bus, "_openat2", wrong_path_recheck)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _qualify_pid1_unit_files(files)
+    assert len(files.acquisitions) == len(files.closed) == len(files.paths) + 1
+
+
+def test_pid1_unit_pin_rechecks_earlier_path_after_reading_later_dropin(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    native_read = system_bus._read_bounded
+    reads = []
+
+    def replace_first_after_reading_second(fd):
+        payload = native_read(fd)
+        reads.append(fd)
+        if len(reads) == 2:
+            _replace_unit_fixture_with_same_bytes(files.paths[0])
+        return payload
+
+    monkeypatch.setattr(system_bus, "_read_bounded", replace_first_after_reading_second)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _qualify_pid1_unit_files(files)
+    assert len(reads) == len(files.paths)
+    assert not files.opened
+
+
+def test_pid1_unit_pin_rejects_runner_generation_drift(pid1_unit_pin_files):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    host = files.observer._host
+    host.mark_participant_lost(
+        RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION)
+    )
+    with pytest.raises(RootSystemBusError, match="pid1_runner_binding_invalid"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("stale runner units were accepted")
+    assert not files.connection.calls
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_unit_pin_file_closes_owned_fd_on_read_interruption(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    original = KeyboardInterrupt()
+
+    def interrupt(_fd):
+        raise original
+
+    monkeypatch.setattr(system_bus, "_read_bounded", interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _qualify_pid1_unit_files(files)
+    assert caught.value is original
+    assert len(files.acquisitions) == len(files.closed) == 1
+
+
+def test_pid1_native_reference_refuses_metadata_only_fixture_pin(
+    pid1_reference_inputs,
+    monkeypatch,
+):
+    fake_observer, connection, release = pid1_reference_inputs
+    observer = system_bus._Pid1StartObserver(
+        connection, PID1_OWNER, fake_observer._host, fake_observer._runner_units
+    )
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail(
+                "native observer treated fixture metadata as a verified file pin"
+            )
+    assert not any(call[3] == "RefUnit" for call in connection.calls)
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["clone", "constructed", "tampered"])
+def test_pid1_unit_pin_rejects_replaced_or_constructed_capability(
+    pid1_unit_pin_files, kind
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    if kind == "clone":
+        probe = replace(pin)
+    elif kind == "constructed":
+        probe = system_bus._Pid1QualifiedUnitReleasePin(
+            pin.release, pin.unit_name, pin.fragment_path, pin.drop_in_paths
+        )
+    else:
+        probe = pin
+        object.__setattr__(probe, "fragment_path", pin.fragment_path + ".other")
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, probe, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("an unissued or altered pin authorized RefUnit")
+    assert not files.connection.calls
+    assert files.connection.close_calls == 1
+
+
+_PID1_UNIT_TEST_BOOT = "32c0a266-12a6-42c6-a2de-6c8c373502d2"
+
+
+def _pid1_unit_view_fixture(files, *, change=None):
+    profile = _pid1_unit_provider_profile(files)
+    values = {
+        "boot_id": _PID1_UNIT_TEST_BOOT,
+        "release": files.release,
+        "runner_units": files.observer._runner_units,
+        "profile": profile,
+        "file_identities": tuple(
+            (state.st_dev, state.st_ino)
+            for state in (path.stat() for path in files.paths)
+        ),
+    }
+    values.update(change or {})
+    return system_bus._Pid1UnitViewAttestation(**values), profile
+
+
+def _pid1_observer_for_view(files, *, view, native=False):
+    return system_bus._Pid1StartObserver(
+        files.connection,
+        PID1_OWNER,
+        files.observer._host,
+        files.observer._runner_units,
+        process=None if native else files.observer._process,
+        pid1_unit_view=view,
+    )
+
+
+def test_pid1_native_unit_pin_denies_borrowed_staging_root_even_with_view(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view, native=True)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_root_invalid"):
+        observer.qualify_unit_release_pin(
+            files.root,
+            files.release,
+            profile,
+            PID1_AGENT_MCS,
+            deadline_ns=PID1_DEADLINE,
+        )
+    assert not files.acquisitions
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "inode", "boot", "profile", "generation", "release"]
+)
+def test_pid1_unit_pin_requires_independent_matching_view(
+    pid1_unit_pin_files,
+    monkeypatch,
+    defect,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    native = defect == "missing"
+    root = None if native else files.root
+    if defect == "missing":
+        view = None
+    elif defect == "inode":
+        dev, ino = view.file_identities[0]
+        view = replace(
+            view, file_identities=((dev, ino + 1), *view.file_identities[1:])
+        )
+    elif defect == "boot":
+        view = replace(view, boot_id="12c0a266-12a6-42c6-a2de-6c8c373502d2")
+    elif defect == "profile":
+        view = replace(view, profile=replace(profile, drop_ins=profile.drop_ins[::-1]))
+    elif defect == "generation":
+        view = replace(
+            view,
+            runner_units=RootHostParticipantBinding(
+                RootHostParticipant.RUNNER_UNITS, GENERATION + 1
+            ),
+        )
+    else:
+        view = replace(view, release=replace(files.release, payload_version="other"))
+    observer = _pid1_observer_for_view(files, view=view, native=native)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    monkeypatch.setattr(
+        system_bus,
+        "_read_pid1_unit_boot_id",
+        lambda _fd: _PID1_UNIT_TEST_BOOT,
+        raising=False,
+    )
+
+    with pytest.raises(RootSystemBusError, match="pid1_unit_view"):
+        observer.qualify_unit_release_pin(
+            root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert not files.opened
+
+
+@pytest.mark.parametrize("stage", ["before_ref", "pre_dispatch", "post", "verified"])
+def test_pid1_unit_pin_requalifies_boot_on_reference_and_post(
+    pid1_unit_pin_files,
+    monkeypatch,
+    stage,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view)
+    boot = [_PID1_UNIT_TEST_BOOT]
+    monkeypatch.setattr(
+        system_bus, "_read_pid1_unit_boot_id", lambda _fd: boot[0], raising=False
+    )
+    pin = observer.qualify_unit_release_pin(
+        files.root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+    def changed_boot():
+        boot[0] = "12c0a266-12a6-42c6-a2de-6c8c373502d2"
+
+    if stage == "before_ref":
+        changed_boot()
+        with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+            with observer.lease_start_unit(
+                PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+            ):
+                pytest.fail("reference accepted an older boot")
+        assert not any(call[3] == "RefUnit" for call in files.connection.calls)
+    else:
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            if stage == "pre_dispatch":
+                changed_boot()
+                with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+                    reference.require_pre_start_current()
+                with pytest.raises(RootSystemBusError, match="pid1_reference_inactive"):
+                    reference.read_post_start()
+            else:
+                reference.require_pre_start_current()
+                files.connection.fields[
+                    "org.freedesktop.systemd1.Unit", "InvocationID"
+                ] = dbus.ByteArray(INVOCATION)
+            if stage == "post":
+                changed_boot()
+                with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+                    reference.read_post_start()
+            elif stage == "verified":
+                assert reference.read_post_start().invocation_id == INVOCATION.hex()
+        assert [call[3] for call in files.connection.calls].count("UnrefUnit") == 1
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_native_unit_pin_opens_fixed_root_and_closes_its_own_fd(
+    pid1_unit_pin_files,
+    tmp_path,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    boot_path = tmp_path / "proc/sys/kernel/random/boot_id"
+    boot_path.parent.mkdir(parents=True)
+    boot_path.write_text(_PID1_UNIT_TEST_BOOT + "\n", encoding="ascii")
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view, native=True)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    native_open = os.open
+    fixed_root_acquired = []
+
+    def fixture_system_root(path, flags, *args, **kwargs):
+        if path != "/":
+            return native_open(path, flags, *args, **kwargs)
+        assert flags == os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        fd = os.dup(files.root)
+        files.authority_roots.add(fd)
+        fixed_root_acquired.append(fd)
+        return fd
+
+    monkeypatch.setattr(system_bus.os, "open", fixture_system_root)
+    assert (
+        observer.qualify_unit_release_pin(
+            None, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        ).release
+        is files.release
+    )
+    (owned_root,) = fixed_root_acquired
+    with pytest.raises(OSError):
+        os.fstat(owned_root)
+    os.fstat(files.root)
+
+
+def test_pid1_unit_pin_cannot_cross_into_another_observers_fixture_path(
+    pid1_unit_pin_files,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    other_observer = _pid1_observer_for_view(files, view=None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with other_observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("another observer treated an issued pin as fixture metadata")
+    assert not files.connection.calls
+
+
 def test_pid1_poststart_binds_running_main_pid_to_unit_credentials_and_monotonic_start(
     pid1_start_observer_inputs,
 ):
