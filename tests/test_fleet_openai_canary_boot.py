@@ -65,10 +65,11 @@ def test_cleanup_targets_the_owned_inode_after_rename_or_collision(tmp_path):
         os.close(parent)
 
 
-def test_timed_out_unit_submission_stops_the_pending_job(monkeypatch):
+@pytest.mark.parametrize("job_present", (False, True))
+def test_timed_out_unit_submission_stops_the_pending_job(monkeypatch, job_present):
     unit = boot.OpenAICanaryInstalledUnit("relay.service", "/unit", ())
     idle = boot._BootUnitState("inactive", "dead", "", False)
-    pending = boot._BootUnitState("inactive", "dead", "", True)
+    pending = boot._BootUnitState("inactive", "dead", "", job_present)
     states = iter((idle, pending, idle))
     observed = []
 
@@ -80,7 +81,9 @@ def test_timed_out_unit_submission_stops_the_pending_job(monkeypatch):
 
     monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
     monkeypatch.setattr(boot, "_systemctl", command)
-    with pytest.raises(boot.CanaryProxyError, match="relay_boot_systemd_unavailable"):
+    with pytest.raises(
+        boot.CanaryProxyError, match="relay_boot_unit_start_unconfirmed"
+    ):
         with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9):
             pytest.fail("a timed-out StartUnit was handed to the canary")
     assert observed == ["start", "stop"]

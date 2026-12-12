@@ -1,7 +1,7 @@
 """Boot-owner observations and the temporary credential for the v1 relay."""
 
 from collections.abc import Iterator
-from contextlib import ExitStack, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -289,42 +289,67 @@ def lease_openai_canary_relay_credential(
 
 @contextmanager
 def _lease_invocation(
-    unit: OpenAICanaryInstalledUnit, substate: str, deadline_ns: int
+    unit: OpenAICanaryInstalledUnit,
+    substate: str,
+    deadline_ns: int,
+    *,
+    preparation: AbstractContextManager[None] | None = None,
 ) -> Iterator[_BootUnitState]:
     state = _unit_state(unit, deadline_ns)
     if (state.active, state.substate) != ("inactive", "dead") or state.job_present:
         raise CanaryProxyError("relay_boot_unit_occupied")
     started = None
+    submission_possible = False
+    start_unconfirmed = False
     try:
-        _systemctl(deadline_ns, "start", "--", unit.name)
-        observed = _unit_state(unit, deadline_ns)
-        if (
-            (observed.active, observed.substate) != ("active", substate)
-            or not observed.invocation
-            or observed.invocation in ("0" * 32, state.invocation)
-            or observed.job_present
-        ):
-            raise CanaryProxyError("relay_boot_unit_not_ready")
-        started = observed
+        with nullcontext() if preparation is None else preparation:
+            submission_possible = True
+            try:
+                _systemctl(deadline_ns, "start", "--", unit.name)
+            except CanaryProxyError:
+                start_unconfirmed = True
+                # Another systemctl connection cannot confirm acceptance of
+                # the original submission. The Boot approval stays spent.
+                raise CanaryProxyError("relay_boot_unit_start_unconfirmed") from None
+            except BaseException:
+                start_unconfirmed = True
+                raise
+            observed = _unit_state(unit, deadline_ns)
+            if (
+                (observed.active, observed.substate) != ("active", substate)
+                or not observed.invocation
+                or observed.invocation in ("0" * 32, state.invocation)
+                or observed.job_present
+            ):
+                raise CanaryProxyError("relay_boot_unit_not_ready")
+            started = observed
         yield started
     finally:
-        # A timed-out client request may have submitted StartUnit. Reconcile
-        # under the same exclusive owner before ending the systemd lease.
-        cleanup_deadline = monotonic_ns() + 10_000_000_000
-        current = _unit_state(unit, cleanup_deadline)
-        if (current.active, current.substate) != (
+        if submission_possible:
+            _stop_invocation(unit, started, start_unconfirmed)
+
+
+def _stop_invocation(
+    unit: OpenAICanaryInstalledUnit,
+    started: _BootUnitState | None,
+    start_unconfirmed: bool,
+) -> None:
+    cleanup_deadline = monotonic_ns() + 10_000_000_000
+    current = _unit_state(unit, cleanup_deadline)
+    if (
+        start_unconfirmed
+        or (current.active, current.substate) != ("inactive", "dead")
+        or current.job_present
+    ):
+        if started is not None and current.invocation != started.invocation:
+            raise CanaryProxyError("relay_boot_unit_changed")
+        _systemctl(cleanup_deadline, "stop", "--", unit.name)
+        stopped = _unit_state(unit, cleanup_deadline)
+        if (stopped.active, stopped.substate) != (
             "inactive",
             "dead",
-        ) or current.job_present:
-            if started is not None and current.invocation != started.invocation:
-                raise CanaryProxyError("relay_boot_unit_changed")
-            _systemctl(cleanup_deadline, "stop", "--", unit.name)
-            stopped = _unit_state(unit, cleanup_deadline)
-            if (stopped.active, stopped.substate) != (
-                "inactive",
-                "dead",
-            ) or stopped.job_present:
-                raise CanaryProxyError("relay_boot_unit_cleanup_unconfirmed")
+        ) or stopped.job_present:
+            raise CanaryProxyError("relay_boot_unit_cleanup_unconfirmed")
 
 
 @contextmanager
@@ -361,10 +386,7 @@ def lease_openai_canary_boot_attempt(
         raise CanaryProxyError("relay_boot_attempt_unverified")
     manifest_sha256 = sha256(encode_control_release_v2(approval.release)).hexdigest()
     listener_unit, namespace_unit, relay_unit = units
-    with ExitStack() as lifetime:
-        listener = lifetime.enter_context(
-            _lease_invocation(listener_unit, "listening", deadline_ns)
-        )
+    with _lease_invocation(listener_unit, "listening", deadline_ns) as listener:
         with _lease_invocation(namespace_unit, "exited", deadline_ns) as witness:
             # Flush stdout records before reading the exact manager invocation.
             _boot_command(deadline_ns, ("/usr/bin/journalctl", "--system", "--sync"))
@@ -380,17 +402,21 @@ def lease_openai_canary_boot_attempt(
             cookie,
             deadline_ns,
         )
-        with lease_openai_canary_relay_credential(binding, directory, group_id):
-            relay = lifetime.enter_context(
-                _lease_invocation(relay_unit, "running", deadline_ns)
-            )
-        socket_state = _unit_state(listener_unit, deadline_ns)
-        if (
-            socket_state.active != "active"
-            or socket_state.substate not in ("listening", "running")
-            or socket_state.invocation != listener.invocation
-            or socket_state.job_present
-            or _unit_state(relay_unit, deadline_ns) != relay
-        ):
-            raise CanaryProxyError("relay_boot_unit_changed")
-        yield binding
+        with _lease_invocation(
+            relay_unit,
+            "running",
+            deadline_ns,
+            preparation=lease_openai_canary_relay_credential(
+                binding, directory, group_id
+            ),
+        ) as relay:
+            socket_state = _unit_state(listener_unit, deadline_ns)
+            if (
+                socket_state.active != "active"
+                or socket_state.substate not in ("listening", "running")
+                or socket_state.invocation != listener.invocation
+                or socket_state.job_present
+                or _unit_state(relay_unit, deadline_ns) != relay
+            ):
+                raise CanaryProxyError("relay_boot_unit_changed")
+            yield binding
