@@ -1285,9 +1285,9 @@ def recover_committed_root_state(
         _need(filesystem == expected_filesystem, "hook_abi_gate_rebind_filesystem_untrusted")
         raw, marker = _file_state(parent, ROOT_UPGRADE_STATE, root_uid, root_gid, 0o644)
         state = _json(raw)
+        observed_marker_sha256 = _sha(raw)
         _need(
-            _sha(raw) == expected_marker_sha256
-            and isinstance(state, dict) and raw == _canonical(state)
+            isinstance(state, dict) and raw == _canonical(state)
             and state.get("schema") == "RootHookAbiUpgradeStateV1"
             and state.get("status") == "committed" and state.get("stage_name") is None
             and isinstance(state.get("old_target"), dict) and state["old_target"].get("present") is True
@@ -1305,15 +1305,31 @@ def recover_committed_root_state(
         )
         device = os.fstat(parent).st_dev
         _need(device != expected_previous_device, "hook_abi_gate_rebind_identity_changed")
-        rebound = _rebound_root_marker(state, expected_previous_device, device)
+        published = observed_marker_sha256 != expected_marker_sha256
+        if published:
+            original = _rebound_root_marker(state, device, expected_previous_device)
+            _need(_sha(_canonical(original)) == expected_marker_sha256,
+                  "hook_abi_gate_rebind_state_unqualified")
+            rebound = state
+        else:
+            rebound = _rebound_root_marker(state, expected_previous_device, device)
         stage = ".root-hook-abi-upgrade-v1.stage-" + state["transaction_id"]
         try:
             staged_raw, staged_state = _file_state(parent, stage, root_uid, root_gid, 0o644)
         except FileNotFoundError:
             staged_state = None
         else:
-            _need(staged_raw == _canonical(rebound), "hook_abi_gate_rebind_stage_untrusted")
-        pinned = (expected_marker_sha256, rebound, stage if staged_state is not None else None)
+            # This temporary inode may have been linked by an interrupted retry
+            # on an earlier boot. It carries no authority independent of the
+            # exact proposed marker and must never survive a committed rename.
+            staged = _json(staged_raw)
+            _need(
+                not published and isinstance(staged, dict) and staged_raw == _canonical(staged)
+                and isinstance(staged.get("parent"), dict) and "dev" in staged["parent"]
+                and _rebound_root_marker(staged, staged["parent"]["dev"], device) == rebound,
+                "hook_abi_gate_rebind_stage_untrusted",
+            )
+        pinned = (observed_marker_sha256, rebound, stage if staged_state is not None else None)
 
         def observe():
             snapshot = _inspect_root_state_once(
@@ -1348,7 +1364,10 @@ def recover_committed_root_state(
             "previous_device": expected_previous_device,
             "previous_generation": previous_generation,
             "previous_manifest_digest": previous_manifest_digest,
-            "root_state": current,
+            # Pin the original marker bytes, not its replaced inode. A retry
+            # derives that exact pin from the already published marker above.
+            "original_marker_sha256": expected_marker_sha256,
+            "root_state": {key: value for key, value in current.items() if key != "upgrade_state"},
         }
         observation_sha256 = _sha(_canonical(observation))
         if expected_observation_sha256 is None:
@@ -1360,9 +1379,16 @@ def recover_committed_root_state(
               "hook_abi_gate_snapshot_changed")
         marker_info = _upgrade_state_info(parent, current, root_uid, root_gid)
         _need(marker_info is not None, "hook_abi_gate_snapshot_changed")
+        if published:
+            os.fsync(parent)
+            _need(_inspect_root_state_once(parent_path, root_uid, root_gid, lock_held=True) == current,
+                  "hook_abi_gate_snapshot_changed")
+            return {"status": "root_boot_already_recovered", "observation_sha256": observation_sha256,
+                    "mutation_performed": False}
         if staged_state is not None:
-            _raw, observed_stage = _file_state(parent, stage, root_uid, root_gid, 0o644)
-            _need(observed_stage == staged_state, "hook_abi_gate_rebind_stage_untrusted")
+            observed_raw, observed_stage = _file_state(parent, stage, root_uid, root_gid, 0o644)
+            _need(observed_raw == staged_raw and observed_stage == staged_state,
+                  "hook_abi_gate_rebind_stage_untrusted")
             os.unlink(stage, dir_fd=parent)
             os.fsync(parent)
         _write_upgrade_state(
