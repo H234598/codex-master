@@ -53,7 +53,12 @@ from the_hive.dynamic_teamlead_pending_start import (
 from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
 from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
-from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
+from the_hive.fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
+    ControlReleaseV2Error,
+    decode_control_release_v2,
+    verify_systemd_units_payload,
+)
 from the_hive.fleet_home_broker_client import AttestedHome
 from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
@@ -1295,6 +1300,22 @@ def _validate_pid1_unit_file_profile(
         seen.add(spec.path)
 
 
+def _valid_pid1_unit_view_file_identities(identities: object, count: int) -> bool:
+    return (
+        type(identities) is tuple
+        and len(identities) == count
+        and all(
+            type(identity) is tuple
+            and len(identity) == 2
+            and type(identity[0]) is int
+            and 0 <= identity[0] <= MAX_CHPB_DEVICE
+            and type(identity[1]) is int
+            and 1 <= identity[1] <= MAX_CHPB_INODE
+            for identity in identities
+        )
+    )
+
+
 def _pid1_unit_root_identity(root_fd: int) -> tuple[int, int, int]:
     if not _pid1_fd_valid(root_fd):
         _fail("pid1_unit_root_invalid")
@@ -1381,6 +1402,170 @@ def _read_pid1_unit_file(root_fd: int, spec: _Pid1UnitFileSpec) -> tuple[int, ..
         ):
             _fail("pid1_unit_file_drift")
         return identity
+
+
+def _pid1_runner_binding(
+    host: FleetRootRuntimeHost, binding: RootHostParticipantBinding
+) -> tuple[int, int]:
+    if (
+        type(host) is not FleetRootRuntimeHost
+        or type(binding) is not RootHostParticipantBinding
+        or binding.participant is not RootHostParticipant.RUNNER_UNITS
+        or type(binding.generation) is not int
+        or not 1 <= binding.generation <= MAX_CHPB_GENERATION
+    ):
+        _fail("pid1_runner_binding_invalid")
+    state = host.snapshot()
+    if (
+        state.reconciled is not True
+        or state.participant_generation != binding.generation
+    ):
+        _fail("pid1_runner_binding_invalid")
+    return state.host_generation, state.participant_generation
+
+
+def _inspect_pid1_unit_files(
+    root_fd: int,
+    profile: _Pid1UnitFileProfile,
+    deadline_ns: int,
+    *,
+    check_boot: bool = False,
+    expected_root: tuple[int, int, int] | None = None,
+    expected_view: _Pid1UnitViewAttestation | None = None,
+) -> tuple[tuple[int, int, int], tuple[tuple[int, ...], ...], str | None]:
+    root_identity = _pid1_unit_root_identity(root_fd)
+    if expected_root is not None and root_identity != expected_root:
+        _fail("pid1_unit_root_drift")
+    boot_id = None
+    if check_boot:
+        _pid1_now(deadline_ns)
+    if check_boot or expected_view is not None:
+        boot_id = _read_pid1_unit_boot_id(root_fd)
+    if expected_view is not None and boot_id != expected_view.boot_id:
+        _fail("pid1_unit_view_boot_drift")
+
+    specs = (profile.fragment, *profile.drop_ins)
+    files = []
+    for spec in specs:
+        _pid1_now(deadline_ns)
+        files.append(_read_pid1_unit_file(root_fd, spec))
+    # Reopen the whole expected path set after the content reads.
+    for spec, identity in zip(specs, files, strict=True):
+        _pid1_now(deadline_ns)
+        with _lease_pid1_unit_file(
+            root_fd, spec.path, os.O_PATH | os.O_CLOEXEC
+        ) as path_fd:
+            if _pid1_unit_file_identity(os.fstat(path_fd), spec) != identity:
+                _fail("pid1_unit_file_drift")
+
+    if _pid1_unit_root_identity(root_fd) != root_identity:
+        _fail("pid1_unit_root_drift")
+    if expected_view is not None and (
+        tuple(stamp[:2] for stamp in files) != expected_view.file_identities
+    ):
+        _fail("pid1_unit_view_file_drift")
+    if check_boot:
+        _pid1_now(deadline_ns)
+    if boot_id is not None and _read_pid1_unit_boot_id(root_fd) != boot_id:
+        _fail("pid1_unit_view_boot_drift")
+    if check_boot and _pid1_unit_root_identity(root_fd) != root_identity:
+        _fail("pid1_unit_root_drift")
+    return root_identity, tuple(files), boot_id
+
+
+def _qualify_pid1_unit_view(
+    *,
+    pid1_root_fd: int,
+    host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+    release_manifest: bytes,
+    expected_manifest_sha256: str,
+    expected_payload_version: str,
+    systemd_units_payload: bytes,
+    mcs_pair: str,
+    approved_host_drop_ins: tuple[_Pid1UnitFileSpec, ...],
+    observed_fragment_path: str,
+    observed_drop_in_paths: tuple[str, ...],
+    deadline_ns: int,
+) -> _Pid1UnitViewAttestation:
+    """Verify one unit view for the privileged install or boot owner.
+
+    The caller retains its independently pinned PID1 root FD. The manifest
+    pins and the complete approved drop-in list come from that owner. The
+    observed path order comes from its authenticated manager observation for
+    this target unit. This helper verifies the files in the supplied view.
+    """
+    _pid1_now(deadline_ns)
+    generation = _pid1_runner_binding(host, runner_units)
+    if (
+        type(release_manifest) is not bytes
+        or not 0 < len(release_manifest) <= MAX_CHPB_MESSAGE_BYTES
+        or type(expected_manifest_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(expected_manifest_sha256) is None
+        or sha256(release_manifest).hexdigest() != expected_manifest_sha256
+    ):
+        _fail("pid1_unit_view_manifest_invalid")
+    try:
+        release = decode_control_release_v2(release_manifest, expected_payload_version)
+        members = verify_systemd_units_payload(release, systemd_units_payload)
+    except ControlReleaseV2Error:
+        _fail("pid1_unit_view_release_invalid")
+    try:
+        unit = agent_unit_name_for_mcs(mcs_pair)
+    except ValueError:
+        _fail("pid1_unit_invalid")
+
+    member = next(
+        (
+            member
+            for member in members
+            if member.relative_path == "systemd/system/" + release.agent_unit_template
+        ),
+        None,
+    )
+    if member is None:
+        _fail("pid1_unit_view_release_invalid")
+    role = next(entry for entry in release.payloads if entry.role == "systemd_units")
+    profile = _Pid1UnitFileProfile(
+        unit,
+        role.sha256,
+        _Pid1UnitFileSpec(
+            _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template,
+            member.mode,
+            member.sha256,
+            "release",
+        ),
+        approved_host_drop_ins,
+    )
+    _validate_pid1_unit_file_profile(release, unit, profile)
+    if (
+        any(spec.source != "host" for spec in profile.drop_ins)
+        or type(observed_fragment_path) is not str
+        or observed_fragment_path != profile.fragment.path
+        or type(observed_drop_in_paths) is not tuple
+        or len(observed_drop_in_paths) != len(profile.drop_ins)
+        or any(type(path) is not str for path in observed_drop_in_paths)
+        or observed_drop_in_paths != tuple(spec.path for spec in profile.drop_ins)
+    ):
+        _fail("pid1_unit_view_paths_invalid")
+
+    try:
+        _, files, boot_id = _inspect_pid1_unit_files(
+            pid1_root_fd, profile, deadline_ns, check_boot=True
+        )
+    except RootSystemBusError:
+        raise
+    except Exception:
+        _fail("pid1_unit_file_read_failed")
+    if _pid1_runner_binding(host, runner_units) != generation:
+        _fail("pid1_runner_binding_invalid")
+    _pid1_now(deadline_ns)
+    if boot_id is None:
+        _fail("pid1_unit_view_boot_invalid")
+    identities = tuple((stamp[0], stamp[1]) for stamp in files)
+    if not _valid_pid1_unit_view_file_identities(identities, 1 + len(profile.drop_ins)):
+        _fail("pid1_unit_view_invalid")
+    return _Pid1UnitViewAttestation(boot_id, release, runner_units, profile, identities)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1521,22 +1706,7 @@ class _Pid1StartObserver:
             _fail("pid1_owner_invalid")
 
     def _runner_binding(self) -> tuple[int, int]:
-        binding = self._runner_units
-        if (
-            type(self._host) is not FleetRootRuntimeHost
-            or type(binding) is not RootHostParticipantBinding
-            or binding.participant is not RootHostParticipant.RUNNER_UNITS
-            or type(binding.generation) is not int
-            or not 1 <= binding.generation <= MAX_CHPB_GENERATION
-        ):
-            _fail("pid1_runner_binding_invalid")
-        state = self._host.snapshot()
-        if (
-            state.reconciled is not True
-            or state.participant_generation != binding.generation
-        ):
-            _fail("pid1_runner_binding_invalid")
-        return state.host_generation, state.participant_generation
+        return _pid1_runner_binding(self._host, self._runner_units)
 
     def _require_observation_thread(self) -> None:
         if (
@@ -1641,20 +1811,11 @@ class _Pid1StartObserver:
             or view.profile is not profile
             or type(view.boot_id) is not str
             or _UNIT_BOOT_ID.fullmatch(view.boot_id) is None
-            or type(view.file_identities) is not tuple
-            or len(view.file_identities) != 1 + len(profile.drop_ins)
+            or not _valid_pid1_unit_view_file_identities(
+                view.file_identities, 1 + len(profile.drop_ins)
+            )
         ):
             _fail("pid1_unit_view_invalid")
-        for identity in view.file_identities:
-            if (
-                type(identity) is not tuple
-                or len(identity) != 2
-                or type(identity[0]) is not int
-                or not 0 <= identity[0] <= MAX_CHPB_DEVICE
-                or type(identity[1]) is not int
-                or not 1 <= identity[1] <= MAX_CHPB_INODE
-            ):
-                _fail("pid1_unit_view_invalid")
         return view
 
     def _observe_unit_files(
@@ -1677,37 +1838,13 @@ class _Pid1StartObserver:
             root = nullcontext(root_fd)
         try:
             with root as directory:
-                root_identity = _pid1_unit_root_identity(directory)
-                if expected_root is not None and root_identity != expected_root:
-                    _fail("pid1_unit_root_drift")
-                if (
-                    view is not None
-                    and _read_pid1_unit_boot_id(directory) != view.boot_id
-                ):
-                    _fail("pid1_unit_view_boot_drift")
-                specs = (profile.fragment, *profile.drop_ins)
-                files = []
-                for spec in specs:
-                    _pid1_now(deadline_ns)
-                    files.append(_read_pid1_unit_file(directory, spec))
-                # Reopen the whole expected path set after the content reads.
-                for spec, identity in zip(specs, files, strict=True):
-                    _pid1_now(deadline_ns)
-                    with _lease_pid1_unit_file(
-                        directory, spec.path, os.O_PATH | os.O_CLOEXEC
-                    ) as path_fd:
-                        if (
-                            _pid1_unit_file_identity(os.fstat(path_fd), spec)
-                            != identity
-                        ):
-                            _fail("pid1_unit_file_drift")
-                if _pid1_unit_root_identity(directory) != root_identity:
-                    _fail("pid1_unit_root_drift")
-                if view is not None:
-                    if tuple(stamp[:2] for stamp in files) != view.file_identities:
-                        _fail("pid1_unit_view_file_drift")
-                    if _read_pid1_unit_boot_id(directory) != view.boot_id:
-                        _fail("pid1_unit_view_boot_drift")
+                root_identity, files, _ = _inspect_pid1_unit_files(
+                    directory,
+                    profile,
+                    deadline_ns,
+                    expected_root=expected_root,
+                    expected_view=view,
+                )
         except RootSystemBusError:
             raise
         except Exception:
@@ -1715,7 +1852,7 @@ class _Pid1StartObserver:
         if self._runner_binding() != generation:
             _fail("pid1_runner_binding_invalid")
         _pid1_now(deadline_ns)
-        return root_identity, tuple(files)
+        return root_identity, files
 
     def qualify_unit_release_pin(
         self,

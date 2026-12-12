@@ -5379,3 +5379,296 @@ def test_composition_issuance_rejects_identity_or_operations_mismatch(
     assert store.load_calls == 0
     assert store.commit_calls == 0
     assert exchange.exchange_calls == 0
+
+
+def _owner_view_manifest(release):
+    from the_hive.fleet_control_release_v2 import encode_control_release_v2
+
+    raw = encode_control_release_v2(release)
+    return {
+        "release_manifest": raw,
+        "expected_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+@pytest.fixture
+def owner_unit_view_inputs(pid1_unit_pin_files, tmp_path):
+    from test_fleet_control_release_v2 import _systemd_fixture
+
+    files = pid1_unit_pin_files
+    boot_path = tmp_path / "proc/sys/kernel/random/boot_id"
+    boot_path.parent.mkdir(parents=True)
+    boot_path.write_text(_PID1_UNIT_TEST_BOOT + "\n", encoding="ascii")
+    # Use the known canonical fixture archive, and install its exact fragment
+    # bytes in this stand-in for the borrowed PID1 root.
+    files.paths[0].write_bytes(b"[Service]\n")
+    raw_archive = _systemd_fixture()
+    archive_digest = hashlib.sha256(raw_archive).hexdigest()
+    release = replace(
+        files.release,
+        payloads=(
+            *files.release.payloads[:-1],
+            replace(files.release.payloads[-1], sha256=archive_digest),
+        ),
+    )
+    host_drop_ins = tuple(
+        system_bus._Pid1UnitFileSpec(
+            path, 0o644, hashlib.sha256(content).hexdigest(), "host"
+        )
+        for path, content in zip(PID1_DROP_INS, files.contents[1:], strict=True)
+    )
+    return (
+        files,
+        boot_path,
+        release,
+        {
+            "pid1_root_fd": files.root,
+            "host": files.observer._host,
+            "runner_units": files.observer._runner_units,
+            **_owner_view_manifest(release),
+            "expected_payload_version": release.payload_version,
+            "systemd_units_payload": raw_archive,
+            "mcs_pair": PID1_AGENT_MCS,
+            "approved_host_drop_ins": host_drop_ins,
+            "observed_fragment_path": PID1_FRAGMENT,
+            "observed_drop_in_paths": PID1_DROP_INS,
+            "deadline_ns": PID1_DEADLINE,
+        },
+    )
+
+
+def _issue_owner_unit_view(inputs, **changes):
+    return system_bus._qualify_pid1_unit_view(**{**inputs, **changes})
+
+
+def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
+    owner_unit_view_inputs,
+):
+    files, _, release, inputs = owner_unit_view_inputs
+    view = _issue_owner_unit_view(inputs)
+    assert type(view) is system_bus._Pid1UnitViewAttestation
+    assert type(view.release) is type(release) and view.release == release
+    assert view.runner_units is inputs["runner_units"]
+    assert view.boot_id == _PID1_UNIT_TEST_BOOT
+    assert view.file_identities == tuple(
+        (state.st_dev, state.st_ino) for state in (path.stat() for path in files.paths)
+    )
+    assert view.profile.fragment == system_bus._Pid1UnitFileSpec(
+        PID1_FRAGMENT, 0o644, hashlib.sha256(b"[Service]\n").hexdigest(), "release"
+    )
+    assert view.profile.drop_ins is inputs["approved_host_drop_ins"]
+    assert view.profile.systemd_units_archive_sha256 == release.payloads[-1].sha256
+    assert files.acquisitions and not files.opened and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "manifest_sha",
+        "manifest_bound",
+        "manifest_encoding",
+        "payload_version",
+        "wrong_role_digest",
+        "archive_shape",
+        "mcs",
+        "runner_role",
+        "runner_snapshot",
+        "fragment_path",
+        "drop_in_order",
+        "drop_in_extra",
+        "drop_in_absent",
+        "drop_in_duplicate",
+        "host_source",
+    ],
+)
+def test_owner_unit_view_denies_unpinned_or_unapproved_inputs_before_open(
+    owner_unit_view_inputs, defect
+):
+    files, _, release, inputs = owner_unit_view_inputs
+    host_drop_ins = inputs["approved_host_drop_ins"]
+    changes = {
+        "manifest_sha": {"expected_manifest_sha256": "0" * 64},
+        "payload_version": {"expected_payload_version": "wrong-version"},
+        "mcs": {"mcs_pair": "c01,c3"},
+        "runner_role": {
+            "runner_units": RootHostParticipantBinding(
+                RootHostParticipant.BROKER_WAL, GENERATION
+            ),
+        },
+        "runner_snapshot": {
+            "runner_units": RootHostParticipantBinding(
+                RootHostParticipant.RUNNER_UNITS, GENERATION + 1
+            ),
+        },
+        "fragment_path": {"observed_fragment_path": PID1_FRAGMENT + ".other"},
+        "drop_in_order": {"observed_drop_in_paths": PID1_DROP_INS[::-1]},
+        "drop_in_extra": {
+            "observed_drop_in_paths": (*PID1_DROP_INS, PID1_DROP_INS[0] + ".extra")
+        },
+        "drop_in_absent": {"observed_drop_in_paths": PID1_DROP_INS[:-1]},
+        "drop_in_duplicate": {
+            "approved_host_drop_ins": (host_drop_ins[0],) * 2,
+            "observed_drop_in_paths": (PID1_DROP_INS[0],) * 2,
+        },
+        "host_source": {
+            "approved_host_drop_ins": (
+                host_drop_ins[0],
+                replace(host_drop_ins[1], source="release"),
+            ),
+        },
+    }
+    if defect == "wrong_role_digest":
+        other = release.payloads[-2]
+        systemd = release.payloads[-1]
+        changes[defect] = _owner_view_manifest(
+            replace(
+                release,
+                payloads=(
+                    *release.payloads[:-2],
+                    replace(other, sha256=systemd.sha256),
+                    replace(systemd, sha256=other.sha256),
+                ),
+            )
+        )
+    elif defect == "archive_shape":
+        bad_archive = inputs["systemd_units_payload"] + b"trailing"
+        changes[defect] = {
+            "systemd_units_payload": bad_archive,
+            **_owner_view_manifest(
+                replace(
+                    release,
+                    payloads=(
+                        *release.payloads[:-1],
+                        replace(
+                            release.payloads[-1],
+                            sha256=hashlib.sha256(bad_archive).hexdigest(),
+                        ),
+                    ),
+                )
+            ),
+        }
+    elif defect in {"manifest_encoding", "manifest_bound"}:
+        suffix = b"\n" if defect == "manifest_encoding" else b" " * 65536
+        bad_manifest = inputs["release_manifest"] + suffix
+        changes[defect] = {
+            "release_manifest": bad_manifest,
+            "expected_manifest_sha256": hashlib.sha256(bad_manifest).hexdigest(),
+        }
+    with pytest.raises(RootSystemBusError):
+        _issue_owner_unit_view(inputs, **changes[defect])
+    assert not files.acquisitions and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize("drift", ["file", "host", "boot", "root"])
+def test_owner_unit_view_rejects_replaced_evidence_and_preserves_borrowed_root(
+    owner_unit_view_inputs, monkeypatch, tmp_path, drift
+):
+    files, boot_path, _, inputs = owner_unit_view_inputs
+    native_read = system_bus._read_bounded
+    alternate_fd = None
+    if drift == "root":
+        alternate = tmp_path / "alternate"
+        alternate.mkdir()
+        alternate_fd = os.open(alternate, os.O_DIRECTORY | os.O_CLOEXEC)
+        files.authority_roots.add(alternate_fd)
+    reads = 0
+
+    def read_then_replace(fd):
+        nonlocal reads
+        data = native_read(fd)
+        reads += 1
+        if reads == 3:
+            if drift == "file":
+                _replace_unit_fixture_with_same_bytes(files.paths[0])
+            elif drift == "host":
+                inputs["host"].mark_participant_lost(inputs["runner_units"])
+            elif drift == "boot":
+                boot_path.write_text(
+                    "12c0a266-12a6-42c6-a2de-6c8c373502d2\n",
+                    encoding="ascii",
+                )
+        if reads == 5 and drift == "root":
+            os.dup2(alternate_fd, files.root, inheritable=False)
+        return data
+
+    monkeypatch.setattr(system_bus, "_read_bounded", read_then_replace)
+    try:
+        with pytest.raises(
+            RootSystemBusError,
+            match={
+                "file": "pid1_unit_file_drift",
+                "host": "pid1_runner_binding_invalid",
+                "boot": "pid1_unit_view_boot_drift",
+                "root": "pid1_unit_root_drift",
+            }[drift],
+        ):
+            _issue_owner_unit_view(inputs)
+    finally:
+        if alternate_fd is not None:
+            os.close(alternate_fd)
+    assert files.acquisitions and not files.opened and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_broker_observer_requires_matching_files_to_use_owner_qualified_view(
+    owner_unit_view_inputs, replacement
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    view = _issue_owner_unit_view(inputs)
+    observer = _pid1_observer_for_view(files, view=view)
+    if replacement:
+        _replace_unit_fixture_with_same_bytes(files.paths[-1])
+        with pytest.raises(RootSystemBusError, match="pid1_unit_view_file_drift"):
+            observer.qualify_unit_release_pin(
+                files.root,
+                view.release,
+                view.profile,
+                PID1_AGENT_MCS,
+                deadline_ns=PID1_DEADLINE,
+            )
+        assert not files.connection.calls
+    else:
+        pin = observer.qualify_unit_release_pin(
+            files.root,
+            view.release,
+            view.profile,
+            PID1_AGENT_MCS,
+            deadline_ns=PID1_DEADLINE,
+        )
+        assert pin.release is view.release
+        assert pin.drop_in_paths == PID1_DROP_INS
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            assert reference.release is view.release
+            reference.require_pre_start_current()
+            files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+                dbus.ByteArray(INVOCATION)
+            )
+            assert reference.read_post_start().invocation_id == INVOCATION.hex()
+        assert files.connection.close_calls == 1
+    assert not files.opened
+
+
+def test_owner_unit_view_rejects_installed_fragment_outside_archive(
+    owner_unit_view_inputs,
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    files.paths[0].write_bytes(b"[Service]\n# changed after unpacking\n")
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _issue_owner_unit_view(inputs)
+    assert not files.opened and not files.connection.calls
+
+
+def test_owner_unit_view_rejects_unrepresentable_file_identity(
+    owner_unit_view_inputs,
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    state = files.paths[0].stat()
+    files.changed[state.st_ino] = {"st_ino": 0}
+    with pytest.raises(RootSystemBusError, match="pid1_unit_view_invalid"):
+        _issue_owner_unit_view(inputs)
+    assert not files.opened
