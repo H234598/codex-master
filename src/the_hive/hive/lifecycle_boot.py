@@ -423,21 +423,24 @@ class _BootScope:
             return True
 
         def compare_alias(prior, observed):
+            if prior is None or observed is None:
+                return prior is observed
+            path = prior["path"]
+            approved = approved_aliases.get(path)
+            if approved is not None:
+                if approved != (prior, observed):
+                    return False
+                used_aliases.add(path)
             if self.observations(prior, observed):
                 return True
-            if prior is None or observed is None:
-                return False
             a, b = prior["identity"], observed["identity"]
-            path = prior["path"]
-            if (
-                approved_aliases.get(path) != (prior, observed)
-                or path != observed["path"] or prior["link_text"] != observed["link_text"]
-                or not self.device(a["device"], b["device"])
-                or dict(a, device=b["device"], inode=b["inode"]) != b
-            ):
-                return False
-            used_aliases.add(path)
-            return True
+            return (
+                approved is not None
+                and path == observed["path"]
+                and prior["link_text"] == observed["link_text"]
+                and self.device(a["device"], b["device"])
+                and dict(a, device=b["device"], inode=b["inode"]) == b
+            )
 
         for key in ("logical_boundary", "physical_boundary"):
             a, b = old[key], new[key]

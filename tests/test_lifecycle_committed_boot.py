@@ -63,6 +63,35 @@ def test_approved_mount_pairs_are_accounted_for_when_regular_checks_pass():
     assert not compare(dict(d, identity=dict(d["identity"], inode=4)), approved_mounts)
 
 
+def test_approved_alias_with_unchanged_inode_is_accounted_for():
+    previous_mount = dict(filesystem="btrfs", mountpoint="/home", boot_id="previous")
+    current_mount = dict(previous_mount, boot_id="current")
+    scope = lifecycle_boot._BootScope(3, 4, previous_mount, current_mount)
+    path, target = "/home/retired", "/run/media/disk/retired"
+    identity = dict(device=3, inode=10, uid=1000, gid=1000, mode=0o120777,
+                    acl_digest="unchanged")
+    before = dict(path=path, link_text=target, identity=identity, ctime_ns="10")
+    after = dict(before, identity=dict(identity, device=4))
+    assert scope.observations(before, after)
+
+    def historical(alias):
+        logical = dict(path=path, first_missing_component=None, directories=[],
+                       terminal_directory=None, alias=alias)
+        physical = dict(path=target, first_missing_component=target, directories=[],
+                        terminal_directory=None, alias=None)
+        return dict(origin="retained", logical_boundary=logical, physical_boundary=physical)
+
+    def compare(aliases):
+        return scope.compare_approved_foreign_denies(
+            historical(before), historical(after), approved_aliases=aliases,
+            approved_ancestors={}, approved_mounts=(),
+        )
+
+    assert compare({path: (before, after)})
+    assert not compare({path: (before, dict(after, link_text="/unobserved"))})
+    assert not compare({"/unobserved": (before, after)})
+
+
 def _ended_records(path, common, source, fault):
     observed_path = path.with_name("other") if fault == "path" else path
     binding = lifecycle.WorktreeBinding(
