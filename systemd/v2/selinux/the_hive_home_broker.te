@@ -9,6 +9,9 @@ require {
     type kernel_t;
     type node_t;
     type pidfs_t;
+    type security_t;
+    type system_dbusd_t;
+    type system_dbusd_var_run_t;
     type tmpfs_t;
     type var_run_t;
     attribute domain;
@@ -23,6 +26,7 @@ require {
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
     class fd use;
+    class dbus { acquire_svc send_msg };
     class filesystem getattr;
     class lnk_file { getattr read };
     class tcp_socket { accept bind connect create getattr getopt listen name_connect node_bind read setopt shutdown write };
@@ -95,6 +99,16 @@ allow the_hive_home_broker_t the_hive_home_broker_exec_t:file { getattr open rea
 allow the_hive_home_broker_t the_hive_home_broker_package_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_package_t:file { getattr map open read };
 allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr read };
+allow the_hive_home_broker_t security_t:file { getattr open read };
+allow the_hive_home_broker_t init_t:unix_stream_socket { getattr read write };
+
+# The fixed Root endpoint registers only its separately labeled system-bus name.
+allow the_hive_home_broker_t system_dbusd_var_run_t:dir search;
+allow the_hive_home_broker_t system_dbusd_var_run_t:sock_file write;
+allow the_hive_home_broker_t system_dbusd_t:unix_stream_socket connectto;
+allow the_hive_home_broker_t self:dbus acquire_svc;
+allow the_hive_home_broker_t system_dbusd_t:dbus send_msg;
+allow system_dbusd_t the_hive_home_broker_t:dbus send_msg;
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };
