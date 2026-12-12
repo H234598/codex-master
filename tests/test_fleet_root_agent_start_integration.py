@@ -407,7 +407,10 @@ def _assert_no_agent_start_reply(client):
         "cancel-before-start",
         "close-before-packet",
         "cancel-while-polling",
-        "cancel-during-accept",
+        "close-before-accept",
+        "registry-loss-before-accept",
+        "pending-abort-before-accept",
+        "close-after-accept-commit",
         "accept-unavailable",
         "foreign-peer",
         "empty-claim",
@@ -451,7 +454,12 @@ def test_private_root_owner_runs_one_prepared_attempt(
     agent_end = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     accepted = []
     accepted_connection = Event()
+    accept_entered = Event()
     release_accept = Event()
+    before_gate = Event()
+    release_gate = Event()
+    release_post_accept = Event()
+    pending_records = []
     accept_attempts = []
     native_accept = socket.socket.accept
 
@@ -462,15 +470,49 @@ def test_private_root_owner_runs_one_prepared_attempt(
         assert manager.started_us is not None
         if outcome == "accept-unavailable":
             raise BlockingIOError("readiness vanished before accept")
+        if outcome == "close-after-accept-commit":
+            accept_entered.set()
+            assert release_accept.wait(3)
         connection, peer = native_accept(sock)
         assert not os.get_inheritable(connection.fileno())
         accepted.append(connection)
         accepted_connection.set()
-        if outcome == "cancel-during-accept":
-            assert release_accept.wait(3)
         return connection, peer
 
     monkeypatch.setattr(socket.socket, "accept", audit_accept)
+    revoked_before_gate = {
+        "close-before-accept",
+        "registry-loss-before-accept",
+        "pending-abort-before-accept",
+    }
+    if outcome in revoked_before_gate | {"close-after-accept-commit"}:
+        wait_for_input = system_bus._RootAgentStartAttempt._wait_for_input
+
+        def pause_before_accept_gate(attempt, connection, pending):
+            wait_for_input(attempt, connection, pending)
+            if connection is listener:
+                pending_records.append(pending)
+                if outcome in revoked_before_gate:
+                    before_gate.set()
+                    assert release_gate.wait(3)
+
+        monkeypatch.setattr(
+            system_bus._RootAgentStartAttempt,
+            "_wait_for_input",
+            pause_before_accept_gate,
+        )
+
+    if outcome == "close-after-accept-commit":
+        require_submission = system_bus._RootAgentStartAttempt._require_submission
+
+        def pause_after_accept(attempt, pending):
+            if accepted_connection.is_set():
+                assert release_post_accept.wait(3)
+            return require_submission(attempt, pending)
+
+        monkeypatch.setattr(
+            system_bus._RootAgentStartAttempt, "_require_submission", pause_after_accept
+        )
 
     listener_polled = Event()
     if outcome == "cancel-while-polling":
@@ -679,10 +721,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
             native_fstat(copy_fd)
 
     before_dispatch = {"cancel-before-start", "registry-loss-subscribe"}
-    before_accept = before_dispatch | {"cancel-while-polling"}
+    before_accept = before_dispatch | {"cancel-while-polling"} | revoked_before_gate
     before_post = before_accept | {
         "close-before-packet",
-        "cancel-during-accept",
+        "close-after-accept-commit",
         "accept-unavailable",
     }
     denies_claim = before_post | {
@@ -797,13 +839,41 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             assert foreign.returncode == 0
                         elif outcome in denies_claim:
                             agent_end.connect(address)
-                            if outcome in {
-                                "close-before-packet",
-                                "cancel-during-accept",
-                            }:
+                            if outcome in revoked_before_gate:
+                                assert agent_end.send(packet) == len(packet)
+                                assert before_gate.wait(3)
+                                if outcome == "close-before-accept":
+                                    attempt.close()
+                                elif outcome == "registry-loss-before-accept":
+                                    lose_registry()
+                                else:
+                                    pending_records[0].abort()
+                                assert not accept_attempts
+                                release_gate.set()
+                            elif outcome == "close-after-accept-commit":
+                                assert agent_end.send(packet) == len(packet)
+                                assert accept_entered.wait(3)
+                                try:
+                                    assert attempt._lock.locked()
+                                    assert pending_records[0]._lock.locked()
+                                    assert host._lock.locked()
+                                    closing = Event()
+
+                                    def close_during_accept():
+                                        closing.set()
+                                        attempt.close()
+
+                                    close_result = pool.submit(close_during_accept)
+                                    assert closing.wait(3)
+                                    assert not close_result.done()
+                                finally:
+                                    release_accept.set()
+                                close_result.result(timeout=3)
+                                assert accepted_connection.is_set()
+                                release_post_accept.set()
+                            elif outcome == "close-before-packet":
                                 assert accepted_connection.wait(3)
                                 attempt.close()
-                                release_accept.set()
                             elif outcome == "empty-claim":
                                 agent_end.shutdown(socket.SHUT_WR)
                             elif outcome == "malformed-claim":
@@ -820,7 +890,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 )
                                 attempt.close()
                                 release_binding.set()
-                            if outcome != "accept-unavailable":
+                            if outcome not in revoked_before_gate | {
+                                "accept-unavailable"
+                            }:
                                 _assert_no_agent_start_reply(agent_end)
 
                     if outcome in denies_claim:
@@ -870,7 +942,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == (
                 0 if outcome == "not-listening" else 1
             )
-            if outcome in before_dispatch | {"foreign-peer", "accept-unavailable"}:
+            if outcome in before_dispatch | revoked_before_gate | {
+                "foreign-peer",
+                "accept-unavailable",
+            }:
                 queued = select.poll()
                 queued.register(listener, select.POLLIN)
                 assert queued.poll(0) == [(listener.fileno(), select.POLLIN)]
@@ -886,12 +961,14 @@ def test_private_root_owner_runs_one_prepared_attempt(
                 return
         finally:
             try:
-                if attempt is not None:
-                    attempt.close()
                 release_binding.set()
                 release_send.set()
                 release_accept.set()
+                release_gate.set()
+                release_post_accept.set()
                 release_foreign.set()
+                if attempt is not None:
+                    attempt.close()
                 if foreign is not None and foreign.poll() is None:
                     foreign.kill()
                     foreign.communicate(timeout=3)

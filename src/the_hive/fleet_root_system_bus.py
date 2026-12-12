@@ -2443,10 +2443,14 @@ class _RootAgentStartAttempt(_NonTransferable):
         connection = None
         failure = None
         try:
-            self._require_submission(pending)
-            # The listener is nonblocking. A failed accept is terminal, even
-            # if readiness disappeared between poll and the syscall.
-            connection, _ = self._listener.accept()
+            # Serialize the one nonblocking accept with close, pending
+            # cancellation and Root authority loss in that lock order.
+            with self._lock:
+                if self._closed:
+                    _fail("root_agent_start_attempt_closed")
+                with pending._lease_submitted_accept(deadline_ns=self._deadline_ns):
+                    _pid1_now(self._deadline_ns)
+                    connection, _ = self._listener.accept()
             self._require_submission(pending)
             connection.setblocking(False)
             self._wait_for_input(connection, pending)

@@ -527,11 +527,23 @@ class PendingStart:
         ):
             raise PendingStartError("pending_start_submission_timeout")
         with self._lock:
-            if _clock(self._operations) >= deadline_ns:
-                raise PendingStartError("pending_start_submission_timeout")
-            if self._state[0] is not _Phase.SUBMITTED or self._submitted_at_ns is None:
-                raise PendingStartError("pending_start_submission_unavailable")
-            return self._submitted_at_ns
+            return self._require_submitted_locked(deadline_ns)
+
+    def _require_submitted_locked(self, deadline_ns: int) -> int:
+        if _clock(self._operations) >= deadline_ns:
+            raise PendingStartError("pending_start_submission_timeout")
+        if self._state[0] is not _Phase.SUBMITTED or self._submitted_at_ns is None:
+            raise PendingStartError("pending_start_submission_unavailable")
+        return self._submitted_at_ns
+
+    @contextmanager
+    def _lease_submitted_accept(self, *, deadline_ns: int) -> Iterator[None]:
+        """Hold submission and Root authority for one nonblocking accept."""
+        if not _is_timestamp(deadline_ns):
+            raise PendingStartError("pending_start_deadline_invalid")
+        with self._lock, self._effect_guard():
+            self._require_submitted_locked(min(deadline_ns, self._deadline_ns))
+            yield
 
     def claim(
         self,
