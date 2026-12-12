@@ -4078,6 +4078,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         bus = None
         try:
             bus = dbus.SystemBus(private=True, mainloop=mainloop)
+            bus.set_exit_on_disconnect(False)
             yield bus
         finally:
             if bus is not None and bus.get_is_connected():
@@ -4816,6 +4817,8 @@ class HomeBrokerControlService(dbus.service.Object):
             else:
                 bus = dbus.bus.BusConnection(private_bus_address, mainloop=mainloop)
             if _control2_only:
+                # The dispatcher must unwind the Boot worker on disconnect.
+                bus.set_exit_on_disconnect(False)
                 reply = bus.request_name(BUS_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
                 if reply != dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER:
                     _fail("name_unavailable")

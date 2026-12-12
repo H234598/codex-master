@@ -675,6 +675,22 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
     assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
 
 
+def test_native_boot_bus_leaves_disconnect_cleanup_with_its_owner(monkeypatch):
+    calls = []
+    bus = SimpleNamespace(
+        set_exit_on_disconnect=lambda value: calls.append(
+            ("exit_on_disconnect", value)
+        ),
+        get_is_connected=lambda: True,
+        close=lambda: calls.append("closed"),
+    )
+    monkeypatch.setattr(system_bus.dbus, "SystemBus", lambda **_kwargs: bus)
+    with system_bus._RootAgentStartAttempt._lease_native_system_bus() as borrowed:
+        assert borrowed is bus
+        assert calls == [("exit_on_disconnect", False)]
+    assert calls == [("exit_on_disconnect", False), "closed"]
+
+
 @pytest.mark.parametrize("revocation", ("signal", "closed", "deadline"))
 def test_installed_boot_revocation_prevents_new_unit_submission(
     monkeypatch, revocation
