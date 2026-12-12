@@ -3,6 +3,7 @@ import os
 import socket
 import subprocess
 import sys
+from threading import current_thread, main_thread
 from time import monotonic_ns
 from types import SimpleNamespace
 
@@ -11,10 +12,100 @@ import pytest
 from the_hive import fleet_agent_launch_v2 as native
 from the_hive.fleet_agent_launcher import LauncherError
 from the_hive.fleet_home_broker_client_seqpacket import AgentStartResponderIdentity
+from the_hive.fleet_home_broker_protocol import (
+    ChpbMessageKind,
+    validate_chpb_message,
+)
 
 
 _LABEL = b"system_u:system_r:the_hive_home_broker_t:s0\0"
 _RESPONDER = AgentStartResponderIdentity(os.getpid(), 0, 0, _LABEL)
+
+
+@pytest.mark.parametrize("qualified", (False, True))
+def test_prepared_launch_checks_activation_owner_before_single_claim(
+    monkeypatch, qualified
+):
+    seen = []
+    responses = []
+    expected = SimpleNamespace(release=SimpleNamespace(broker_protocol="CHPB/2"))
+
+    class SocketFixture:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            seen.append("closed")
+
+        def settimeout(self, seconds):
+            assert 0 < seconds <= 2
+
+        def connect(self, target):
+            assert target == "/run/the-hive-home-broker.sock"
+            seen.append("connected")
+
+        def setblocking(self, flag):
+            assert flag is True
+
+        def get_inheritable(self):
+            return False
+
+        def getpeername(self):
+            return "/run/the-hive-home-broker.sock"
+
+        def getsockopt(self, level, option, _length):
+            assert (level, option) == (socket.SOL_SOCKET, socket.SO_PEERCRED)
+            return native._CREDENTIALS.pack(1 if qualified else os.getpid(), 0, 0)
+
+    def factory(domain, kind):
+        assert (domain, kind) == (socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        assert current_thread() is not main_thread()
+        return SocketFixture()
+
+    def verifier(*_args, **_kwargs):
+        return True
+
+    def operations(connection, *, responder, verify_responder, deadline_ns):
+        assert responder is _RESPONDER and verify_responder is verifier
+        assert deadline_ns > monotonic_ns()
+        assert isinstance(connection, SocketFixture)
+        seen.append("transport")
+        return connection
+
+    @contextmanager
+    def receive(claim, incoming, transport):
+        assert current_thread() is not main_thread()
+        assert incoming is expected and isinstance(transport, SocketFixture)
+        assert claim.kind is ChpbMessageKind.AGENT_START_CLAIM
+        validate_chpb_message(claim)
+        seen.append("claim")
+        yield "attested"
+
+    def before_exec(incoming, lease, **_kwargs):
+        assert incoming is expected
+        with lease as attested:
+            responses.append(attested)
+        seen.append("kernel_exec")
+        raise OSError("test boundary")
+
+    monkeypatch.setattr(native.socket, "socket", factory)
+    monkeypatch.setattr(native, "SeqpacketAgentStartClientOperations", operations)
+    monkeypatch.setattr(native, "receive_attested_agent_start", receive)
+    monkeypatch.setattr(native, "exec_attested_agent_start", before_exec)
+    with pytest.raises(LauncherError, match="native execution unavailable"):
+        native.launch_prepared_v1(
+            expected,
+            pins=None,
+            responder=_RESPONDER,
+            verify_responder=verifier,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+    if qualified:
+        assert seen == ["connected", "transport", "claim", "closed", "kernel_exec"]
+        assert responses == ["attested"]
+    else:
+        assert seen == ["connected", "closed"]
+        assert not responses
 
 
 @pytest.mark.parametrize(

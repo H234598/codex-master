@@ -1,8 +1,10 @@
 """Replace the prepared V2 launcher with an attested native app-server."""
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 import os
+from secrets import token_hex
 import socket
 import struct
 from typing import NoReturn
@@ -12,18 +14,63 @@ from the_hive.fleet_agent_launcher import (
     _AgentStartLocalPins,
     _prepare_agent_start_launch,
 )
-from the_hive.fleet_home_broker_client import AgentStartExpectation, AttestedAgentStart
+from the_hive.fleet_home_broker_client import (
+    AgentStartExpectation,
+    AttestedAgentStart,
+    receive_attested_agent_start,
+)
 from the_hive.fleet_home_broker_client_seqpacket import (
     AgentStartResponderIdentity,
     AgentStartResponderVerifier,
+    SeqpacketAgentStartClientOperations,
     _require_live_responder_pidfd,
     _validate_responder,
 )
+from the_hive.fleet_home_broker_protocol import AgentStartClaim, ChpbMessageKind
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
 
+_BROKER_ACTIVATION_PATH = "/run/the-hive-home-broker.sock"
+_SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_PEER_CONTEXT = 1024  # Python's bytes-form getsockopt bound.
+
+
+@contextmanager
+def _lease_broker_claim(
+    expected: AgentStartExpectation,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+) -> Iterator[AttestedAgentStart]:
+    _remaining_agent_start_ns(deadline_ns)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(min(_remaining_agent_start_ns(deadline_ns) / 1e9, 60))
+        connection.connect(_BROKER_ACTIVATION_PATH)
+        connection.setblocking(True)
+        credentials = connection.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
+        )
+        if (
+            connection.get_inheritable()
+            or connection.getpeername() != _BROKER_ACTIVATION_PATH
+            or _CREDENTIALS.unpack(credentials) != _SYSTEMD_ACTIVATION_CREDENTIALS
+        ):
+            raise LauncherError("agent start activation socket is unavailable")
+        _remaining_agent_start_ns(deadline_ns)
+        transport = SeqpacketAgentStartClientOperations(
+            connection,
+            responder=responder,
+            verify_responder=verify_responder,
+            deadline_ns=deadline_ns,
+        )
+        claim = AgentStartClaim(
+            expected.release.broker_protocol,
+            ChpbMessageKind.AGENT_START_CLAIM,
+            token_hex(16),
+        )
+        with receive_attested_agent_start(claim, expected, transport) as attested:
+            yield attested
 
 
 @contextmanager
@@ -146,3 +193,32 @@ def exec_attested_agent_start(
         if executable is not None:
             os.close(executable)
     raise LauncherError("agent start native exec did not replace the bootstrap")
+
+
+def launch_prepared_v1(
+    expected: AgentStartExpectation,
+    *,
+    pins: _AgentStartLocalPins,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+) -> NoReturn:
+    """Run the prepared Claim and native exec in the dedicated agent bootstrap."""
+    try:
+        _remaining_agent_start_ns(deadline_ns)
+        _validate_responder(responder)
+        if responder.uid != 0 or not callable(verify_responder):
+            raise LauncherError("agent start responder is unavailable")
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            threads.submit(
+                exec_attested_agent_start,
+                expected,
+                _lease_broker_claim(expected, responder, verify_responder, deadline_ns),
+                pins=pins,
+                responder=responder,
+                verify_responder=verify_responder,
+                deadline_ns=deadline_ns,
+            ).result()
+    except Exception:
+        raise LauncherError("agent start native execution unavailable") from None
+    raise LauncherError("agent start native child returned")
