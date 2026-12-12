@@ -4,6 +4,7 @@ from contextlib import contextmanager
 import copy
 from dataclasses import replace
 import dis
+import fcntl
 import os
 import socket
 import sys
@@ -193,6 +194,113 @@ def assert_closed_once(io):
     assert operations.closed == [fd]
     with pytest.raises(OSError):
         os.fstat(fd)
+
+
+@pytest.fixture
+def prepared_state_directory(case, tmp_path):
+    parent = tmp_path / "private"
+    parent.mkdir(mode=0o700)
+    home = parent / "the-hive-agent-c1,c9"
+    home.mkdir(mode=0o700)
+    parent_fd = os.open(parent, os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC)
+    directory = os.stat(parent)
+    original = os.stat(home)
+    owner_parent = DirectoryIdentity(
+        directory.st_dev, directory.st_ino, directory.st_mode
+    )
+    binding = replace(
+        case[0],
+        home=DirectoryIdentity(original.st_dev, original.st_ino, original.st_mode),
+        backing_uid=65534,
+        backing_gid=65534,
+    )
+    operations = Operations()
+
+    def attest(fd):
+        value = os.fstat(fd)
+        # Unit-state identities come from the kernel. Ownership is synthetic.
+        owner = 0 if fd == parent_fd else 65534
+        return FdStat(value.st_dev, value.st_ino, value.st_mode, owner, owner)
+
+    operations.fstat = attest
+    try:
+        yield parent_fd, owner_parent, home, binding, operations
+    finally:
+        os.close(parent_fd)
+
+
+def test_state_directory_home_fd_is_owned_once_by_the_pending_start(
+    case, prepared_state_directory
+):
+    parent_fd, owner_parent, home, binding, operations = prepared_state_directory
+    record = PendingStart._from_prepared_state_directory(
+        binding,
+        case[1],
+        parent_fd,
+        owner_parent,
+        deadline_ns=100,
+        operations=operations,
+    )
+    home_fd = record._home_fd
+    try:
+        assert home_fd != parent_fd
+        assert not os.get_inheritable(home_fd)
+        assert fcntl.fcntl(home_fd, fcntl.F_GETFL) & os.O_PATH
+        assert (os.fstat(home_fd).st_dev, os.fstat(home_fd).st_ino) == (
+            home.stat().st_dev,
+            home.stat().st_ino,
+        )
+    finally:
+        record.abort()
+    record.abort()
+    assert_closed_once((operations, home_fd))
+    assert os.fstat(parent_fd).st_ino == owner_parent.ino
+
+
+@pytest.mark.parametrize(
+    ("change", "reason", "opened"),
+    [
+        ("parent", "state_directory_parent_changed", False),
+        ("owner", "state_directory_binding_invalid", False),
+        ("symlink", "state_directory_open_failed", False),
+        ("replaced", "home_changed", True),
+        ("expired", "prepare_timing_invalid", True),
+    ],
+)
+def test_state_directory_rejects_unqualified_preparation(
+    case, prepared_state_directory, change, reason, opened
+):
+    parent_fd, owner_parent, home, binding, operations = prepared_state_directory
+    deadline = 100
+    if change == "parent":
+        owner_parent = replace(owner_parent, ino=owner_parent.ino + 1)
+    elif change == "owner":
+        binding = replace(binding, backing_uid=0)
+    elif change in {"symlink", "replaced"}:
+        original = home.with_name("retained")
+        home.rename(original)
+        if change == "symlink":
+            home.symlink_to(original, target_is_directory=True)
+        else:
+            home.mkdir(mode=0o700)
+    else:
+        deadline = operations.now
+
+    with pytest.raises(PendingStartError, match=reason):
+        PendingStart._from_prepared_state_directory(
+            binding,
+            case[1],
+            parent_fd,
+            owner_parent,
+            deadline_ns=deadline,
+            operations=operations,
+        )
+    if opened:
+        assert len(operations.closed) == 1
+        assert_closed_once((operations, operations.closed[0]))
+    else:
+        assert not operations.closed
+    assert os.fstat(parent_fd).st_ino == home.parent.stat().st_ino
 
 
 def test_interrupted_claim_fd_observation_leaves_no_gap_in_record_ownership(case, io):

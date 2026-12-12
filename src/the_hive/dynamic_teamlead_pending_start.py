@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
+import os
 from threading import TIMEOUT_MAX, Event, Lock
 from typing import Protocol
 
@@ -46,6 +47,7 @@ from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE
 
 
 _MAX_POSIX_ID = 2**32 - 2
+_STATE_DIRECTORY_BACKING_ID = 65534
 
 
 class PendingStartError(ValueError):
@@ -329,6 +331,69 @@ class PendingStart:
         except BaseException:
             _close(operations, home_fd)
             raise
+
+    @classmethod
+    def _from_prepared_state_directory(
+        cls,
+        binding: PendingStartBinding,
+        pre: Pid1PreStart,
+        parent_fd: int,
+        parent_identity: DirectoryIdentity,
+        *,
+        deadline_ns: int,
+        operations: PendingStartOperations,
+    ) -> PendingStart:
+        """Adopt a Home from the install owner's verified StateDirectory parent.
+
+        The parent FD is borrowed, and its identity and the Home binding come
+        from the same privileged preparation. Only the Home FD is adopted.
+        """
+
+        _prepare_unit(binding, pre)
+        if (
+            binding.backing_uid != _STATE_DIRECTORY_BACKING_ID
+            or binding.backing_gid != _STATE_DIRECTORY_BACKING_ID
+            or type(parent_fd) is not int
+            or parent_fd < 0
+            or type(parent_identity) is not DirectoryIdentity
+            or binding.home.dev != parent_identity.dev
+        ):
+            raise PendingStartError("pending_start_state_directory_binding_invalid")
+        try:
+            parent = operations.fstat(parent_fd)
+            if type(parent) is not FdStat:
+                raise ValueError
+            observed = _validate_directory_identity(
+                DirectoryIdentity(parent.dev, parent.ino, parent.mode)
+            )
+            expected = _validate_directory_identity(parent_identity)
+        except Exception:
+            raise PendingStartError(
+                "pending_start_state_directory_parent_unverified"
+            ) from None
+        if (
+            observed != expected
+            or type(parent.uid) is not int
+            or parent.uid != 0
+            or type(parent.gid) is not int
+            or parent.gid != 0
+        ):
+            raise PendingStartError("pending_start_state_directory_parent_changed")
+
+        name = f"the-hive-agent-{binding.identity.mcs_pair}"
+        try:
+            home_fd = os.open(
+                name,
+                os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=parent_fd,
+            )
+        except (AttributeError, OSError):
+            raise PendingStartError(
+                "pending_start_state_directory_open_failed"
+            ) from None
+        return cls(
+            binding, pre, home_fd, deadline_ns=deadline_ns, operations=operations
+        )
 
     def __copy__(self):
         raise TypeError("pending start is not copyable")
