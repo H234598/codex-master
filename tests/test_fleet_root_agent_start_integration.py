@@ -889,6 +889,134 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     ]
 
 
+def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
+    monkeypatch, private_bus
+):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host = host
+    broker._control2_only = True
+    broker._release = SPEC
+    deadline = monotonic_ns() + 2_000_000_000
+    snapshot = registry_snapshot()
+    (principal,) = snapshot.runtime_principals
+    identity = BrokerIdentity(
+        principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4
+    )
+    directory = DirectoryIdentity(1, 2, 0o40750)
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._registry = object()
+    source._profile = profile_binding(profile_id="GPT1")
+    source._selection = teamlead_request(reasoning="low")
+    source._binding = PendingStartBinding(
+        SPEC,
+        snapshot.generation,
+        principal.principal_id,
+        identity,
+        DirectoryIdentity(1, 3, 0o40700),
+        "e" * 64,
+        65534,
+        65534,
+        _EXECUTABLE,
+        AgentStartCodexSelection("gpt-6-sol", "low"),
+    )
+    activation = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        snapshot.generation,
+        "c" * 64,
+        principal.principal_id,
+    )
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    object.__setattr__(receipt, "binding", activation)
+    view = system_bus._Pid1UnitViewAttestation(
+        activation.boot_id,
+        SPEC,
+        RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION),
+        object(),
+        ((1, 4),),
+    )
+    pin = system_bus._Pid1QualifiedUnitReleasePin(
+        SPEC, system_bus.agent_unit_name_for_mcs(MCS), PID1_FRAGMENT, PID1_DROP_INS
+    )
+    calls = []
+
+    @contextmanager
+    def bus(*, mainloop=None):
+        connection = dbus.bus.BusConnection(private_bus.address, mainloop=mainloop)
+        calls.append("bus acquired")
+        try:
+            yield connection
+        finally:
+            connection.close()
+            calls.append("bus released")
+
+    @contextmanager
+    def relay(actual_receipt, units, actual_directory, group, *, deadline_ns):
+        assert (
+            actual_receipt is receipt and units == () and actual_directory == directory
+        )
+        assert group == 17 and deadline_ns == deadline
+        calls.append("relay acquired")
+        try:
+            yield "relay binding"
+        finally:
+            calls.append("relay released")
+
+    def gateway(service, attempt, actual_receipt, *args):
+        assert service is broker and actual_receipt is receipt
+        assert calls == ["bus acquired", "bus acquired", "relay acquired"]
+        assert attempt._source is source and attempt._linux_operations is None
+        assert attempt._stdio.openai_relay == "relay binding"
+        calls.append("gateway processed")
+
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_native_system_bus", staticmethod(bus)
+    )
+    monkeypatch.setattr(system_bus._Pid1StartObserver, "_check_owner", lambda *_: None)
+    monkeypatch.setattr(
+        system_bus._Pid1StartObserver,
+        "qualify_unit_release_pin",
+        lambda *_args, **_kw: pin,
+    )
+    monkeypatch.setattr(system_bus, "lease_openai_canary_boot_attempt", relay)
+    monkeypatch.setattr(system_bus, "_run_approved_v1_control2_gateway", gateway)
+    monkeypatch.setattr(
+        system_bus,
+        "_read_approved_v1_pool_plan",
+        lambda *_args, **_kw: SimpleNamespace(request=source._selection),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pool.submit(
+            system_bus._run_prepared_v1_boot_activation,
+            broker,
+            source,
+            receipt,
+            object(),
+            pid1_owner=":1.17",
+            agent_view=view,
+            relay_units=(),
+            gateway_units=(),
+            gateway_helper=object(),
+            mcp_peer=system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21),
+            runtime_directory=directory,
+            broker_group=17,
+            native_executable_mode=0o755,
+            deadline_ns=deadline,
+        ).result(timeout=3)
+    assert calls == [
+        "bus acquired",
+        "bus acquired",
+        "relay acquired",
+        "gateway processed",
+        "relay released",
+        "bus released",
+        "bus released",
+    ]
+
+
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32

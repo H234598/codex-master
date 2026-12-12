@@ -149,6 +149,7 @@ from the_hive.fleet_native_codex_readback import (
 )
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
+    lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
     lease_v1_gateway_client_binding,
@@ -3828,8 +3829,8 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_agent_resume_invalid")
         files = issued[1]
         with (
-            self._lease_resume_bus() as observe_bus,
-            self._lease_resume_bus(mainloop=DBusGMainLoop()) as job_bus,
+            self._lease_native_system_bus() as observe_bus,
+            self._lease_native_system_bus(mainloop=DBusGMainLoop()) as job_bus,
         ):
             next_observer = _Pid1StartObserver(
                 observe_bus,
@@ -3879,7 +3880,7 @@ class _RootAgentStartAttempt(_NonTransferable):
 
     @staticmethod
     @contextmanager
-    def _lease_resume_bus(*, mainloop=None) -> Iterator[dbus.bus.BusConnection]:
+    def _lease_native_system_bus(*, mainloop=None) -> Iterator[dbus.bus.BusConnection]:
         bus = None
         try:
             bus = dbus.SystemBus(private=True, mainloop=mainloop)
@@ -5321,6 +5322,112 @@ def _run_approved_v1_control2_gateway(
                         if ready[0][1] & select.POLLIN:
                             return
                         _fail("control2_gateway_boot_unconfirmed")
+
+
+def _run_prepared_v1_boot_activation(
+    service: HomeBrokerControlService,
+    source: _RootRegistryAgentStartSource,
+    receipt: _activation_journal._V1ActivationConsumption,
+    listener: socket.socket,
+    *,
+    pid1_owner: str,
+    agent_view: _Pid1UnitViewAttestation,
+    relay_units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_helper: _Pid1UnitFileSpec,
+    mcp_peer: GatewaySocketPeer,
+    runtime_directory: DirectoryIdentity,
+    broker_group: int,
+    native_executable_mode: int,
+    deadline_ns: int,
+) -> None:
+    """Keep the verified v1 relay, Root worker, and Queen gateway in one scope."""
+    if (
+        type(service) is not HomeBrokerControlService
+        or type(source) is not _RootRegistryAgentStartSource
+        or type(receipt) is not _activation_journal._V1ActivationConsumption
+        or type(agent_view) is not _Pid1UnitViewAttestation
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+        or not service._control2_only
+        or current_thread() is main_thread()
+        or GLib.MainContext.default().is_owner()
+    ):
+        _fail("control2_boot_activation_invalid")
+    approval = receipt.binding
+    prepared = source._binding
+    if (
+        type(prepared) is not PendingStartBinding
+        or prepared.release is not service._release
+        or prepared.release is not approval.release
+        or prepared.release is not agent_view.release
+        or prepared.snapshot_generation != approval.registry_generation
+        or prepared.logical_principal_id != approval.principal_id
+        or agent_view.boot_id != approval.boot_id
+        or type(mcp_peer) is not GatewaySocketPeer
+    ):
+        _fail("control2_boot_activation_invalid")
+    plan = _read_approved_v1_pool_plan(
+        source._registry, approval, source._profile, deadline_ns=deadline_ns
+    )
+    if plan.request != source._selection:
+        _fail("control2_activation_selection_mismatch")
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as observe_bus,
+        _RootAgentStartAttempt._lease_native_system_bus(
+            mainloop=DBusGMainLoop()
+        ) as job_bus,
+    ):
+        observer = _Pid1StartObserver(
+            observe_bus,
+            pid1_owner,
+            service._host,
+            agent_view.runner_units,
+            pid1_unit_view=agent_view,
+        )
+        observer._check_owner(deadline_ns)
+        pin = observer.qualify_unit_release_pin(
+            None,
+            prepared.release,
+            agent_view.profile,
+            prepared.identity.mcs_pair,
+            deadline_ns=deadline_ns,
+        )
+        with lease_openai_canary_boot_attempt(
+            receipt,
+            relay_units,
+            runtime_directory,
+            broker_group,
+            deadline_ns=deadline_ns,
+        ) as relay:
+            attempt = _RootAgentStartAttempt(
+                source,
+                None,
+                _RootAgentStartResources(observer, job_bus),
+                pin,
+                observer._process,
+                None,
+                observer._process,
+                deadline_ns=deadline_ns,
+                listener=listener,
+                stdio=_RootV1StdioHandoff(
+                    runtime_directory,
+                    broker_group,
+                    prepared.logical_principal_id,
+                    relay,
+                    native_executable_mode,
+                ),
+            )
+            _run_approved_v1_control2_gateway(
+                service,
+                attempt,
+                receipt,
+                mcp_peer,
+                gateway_units,
+                gateway_helper,
+                runtime_directory,
+                broker_group,
+            )
 
 
 def run_installed_control2(manifest: bytes, payload_version: str) -> None:
