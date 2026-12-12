@@ -23,7 +23,10 @@ from the_hive.fleet_control_release_v2 import (
     verify_control_release_payload_v2,
     _MAX_ROLE_MEMBERS,
     _ROLE_ARCHIVE_LIMIT,
+    _CANARY_HELPER_MODES,
+    _CANARY_SYSTEMD_MODES,
 )
+from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2CutoverError,
     LocalFleetHomeV2Filesystem,
@@ -62,6 +65,59 @@ class _PreparedControlReleaseGeneration:
 
     def __init__(self) -> None:
         raise _InstallStageError("stage_preparation_required")
+
+
+@dataclass(frozen=True, slots=True)
+class _ControlReleaseHostAsset:
+    target: str
+    member: ReleasePayloadSourceV2 = field(repr=False)
+
+
+def _control_release_host_assets(
+    prepared: _PreparedControlReleaseGeneration, *, canary_mcs_pair: str
+) -> tuple[_ControlReleaseHostAsset, ...]:
+    """Project the verified roles to the one approved host instance."""
+    if (
+        type(prepared) is not _PreparedControlReleaseGeneration
+        or getattr(prepared, "_issuer", None) is not _PREPARATION
+        or prepared._pid != os.getpid()
+        or not prepared.publish_ready
+    ):
+        raise _InstallStageError("stage_preparation_required")
+    try:
+        agent = agent_unit_name_for_mcs(canary_mcs_pair)
+    except ValueError:
+        raise _InstallStageError("stage_canary_instance_invalid") from None
+    source_targets = {
+        **{
+            path: "/usr/libexec/" + path.rsplit("/", 1)[1]
+            for path in _CANARY_HELPER_MODES
+        },
+        **{
+            path: "/usr/lib/systemd/system/" + path.rsplit("/", 1)[1]
+            for path in _CANARY_SYSTEMD_MODES
+            if path.startswith("systemd/system/")
+        },
+        "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf": "/usr/share/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
+        "systemd/openai-canary/agent.conf": f"/etc/systemd/system/{agent}.d/50-the-hive-v1-openai.conf",
+        "systemd/openai-canary/openai-gpt1-requirements.toml": "/etc/the-hive/home-broker/openai-gpt1-requirements.toml",
+    }
+    assets = []
+    try:
+        for path, target in source_targets.items():
+            *parent, name = path.split("/")
+            member = prepared._tree[tuple(parent)][name]
+            expected_mode = (_CANARY_HELPER_MODES | _CANARY_SYSTEMD_MODES)[path]
+            if (
+                type(member) is not ReleasePayloadSourceV2
+                or member.relative_path != path
+                or member.mode != expected_mode
+            ):
+                raise ValueError
+            assets.append(_ControlReleaseHostAsset(target, member))
+    except (KeyError, ValueError):
+        raise _InstallStageError("release_host_assets_unverified") from None
+    return tuple(sorted(assets, key=lambda asset: asset.target))
 
 
 def _verified_tree(

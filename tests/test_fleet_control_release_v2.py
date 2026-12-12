@@ -638,7 +638,9 @@ def test_offline_build_produces_four_canonical_bundles_and_manifest():
             verified[0].mode = 0o600
 
 
-def test_complete_canary_profiles_are_bound_to_the_same_systemd_role():
+def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
     base = _release_sources()
     sources = _release_sources()
     sources["root_helpers"] += (
@@ -668,6 +670,30 @@ def test_complete_canary_profiles_are_bound_to_the_same_systemd_role():
         approved["root_helpers"],
         approved["systemd_units"],
     )
+    location = tmp_path / "prepared"
+    with _release_stage(location) as (descriptor, identity):
+        prepared = stage._prepare_generation(
+            descriptor,
+            identity,
+            built.spec,
+            built.bundles,
+            approved,
+            owner=(os.geteuid(), os.getegid()),
+            publish_ready=True,
+        )
+    assets = stage._control_release_host_assets(prepared, canary_mcs_pair="c1,c9")
+    by_source = {asset.member.relative_path: asset for asset in assets}
+    agent = by_source["systemd/openai-canary/agent.conf"]
+    assert agent.target == (
+        r"/etc/systemd/system/the-hive-agent@c1\x2cc9.service.d/50-the-hive-v1-openai.conf"
+    )
+    assert all("@.service.d" not in asset.target for asset in assets)
+    assert len({asset.target for asset in assets}) == len(assets)
+    assert by_source["systemd/libexec/the-hive-home-broker"].target == (
+        "/usr/libexec/the-hive-home-broker"
+    )
+    with pytest.raises(stage._InstallStageError, match="stage_canary_instance_invalid"):
+        stage._control_release_host_assets(prepared, canary_mcs_pair="../another")
     assert fleet_control_release_v2.verify_systemd_units_payload(
         old.spec, old_raw["systemd_units"]
     ) == fleet_control_release_v2.verify_systemd_units_payload(
