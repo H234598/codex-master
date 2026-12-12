@@ -52,6 +52,10 @@ _PRODUCER_SOURCE_MANIFEST_SHA256 = (
 _PRODUCER_RELEASE_ID = "0.6.542-6484bbb4b53aebeb"
 _HISTORICAL_PRODUCER_IDENTITIES = (
     (
+        "0.6.542-f4d47817e82282de",
+        "f4d47817e82282def715db2f35310878e0c7b0c03e87137e83f077501bf877d2",
+    ),
+    (
         "0.6.542-a3e7e9bad9e2a02b",
         "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b",
     ),

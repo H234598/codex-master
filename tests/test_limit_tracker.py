@@ -1316,6 +1316,12 @@ def test_previous_historical_payload_is_checked_at_its_own_generation_time(
 @pytest.mark.parametrize(
     ("release_id", "source_digest", "expected_status"),
     (
+        (
+            "0.6.542-f4d47817e82282de",
+            "f4d47817e82282def715db2f35310878e0c7b0c03e87137e83f077501bf877d2",
+            "complete",
+        ),
+        ("0.6.542-f4d47817e82282de", SOURCE_DIGEST, "invalid"),
         ("0.6.542-3ebbb14623bb3b6c", "3ebbb14623bb3b6c71573b3b46a6be1e25640c73988a9db7e5909db926b9fba4", "complete"),
         ("0.6.542-a3e7e9bad9e2a02b", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "complete"),
         ("0.6.542-3ebbb14623bb3b6c", "a3e7e9bad9e2a02bbefda921bba00d3974e10335a3e2186beabf8e35dda47d2b", "invalid"),
