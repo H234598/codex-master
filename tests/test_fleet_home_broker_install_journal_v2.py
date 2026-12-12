@@ -406,7 +406,9 @@ def test_actual_process_exit_after_durable_replace_leaves_no_reissuable_token(
     _assert_restarted_process_denied(root, owner, approved)
 
 
-def test_activation_receipt_claim_is_exact_one_shot_and_nontransferable(prepared_install):
+def test_activation_receipt_claim_is_exact_one_shot_and_nontransferable(
+    prepared_install,
+):
     root, owner, _path, approved = prepared_install
     receipt = _consume(root, owner, approved)
     assert journal._claim_activation_receipt(receipt) is receipt.binding
@@ -420,6 +422,19 @@ def test_activation_receipt_claim_is_exact_one_shot_and_nontransferable(prepared
     forged = object.__new__(journal._V1ActivationConsumption)
     with pytest.raises(journal._InstallActivationError) as caught:
         journal._claim_activation_receipt(forged)
+    assert caught.value.code == "install_activation_receipt_invalid"
+
+
+def test_relay_preparation_uses_existing_receipt_only_once(prepared_install):
+    root, owner, _path, approved = prepared_install
+    receipt = _consume(root, owner, approved)
+    assert journal._reserve_relay_preparation(receipt) is receipt.binding
+    with pytest.raises(journal._InstallActivationError) as caught:
+        journal._reserve_relay_preparation(receipt)
+    assert caught.value.code == "install_activation_receipt_invalid"
+    assert journal._claim_activation_receipt(receipt) is receipt.binding
+    with pytest.raises(journal._InstallActivationError) as caught:
+        journal._reserve_relay_preparation(receipt)
     assert caught.value.code == "install_activation_receipt_invalid"
 
 

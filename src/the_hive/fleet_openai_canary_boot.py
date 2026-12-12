@@ -1,7 +1,9 @@
 """Boot-owner observations and the temporary credential for the v1 relay."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
 import json
 import os
 import re
@@ -9,7 +11,9 @@ import stat
 import subprocess
 from time import monotonic_ns
 
+from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive.fleet_agent_stdio_v2 import _require_directory
+from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.fleet_home_broker_system import DIRECTORY_PATH
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
@@ -22,10 +26,104 @@ from the_hive.fleet_openai_canary_relay_service import (
 )
 
 _NAMESPACE_UNIT = "the-hive-v1-openai-namespace.service"
+_SOCKET_UNIT = "the-hive-v1-openai-relay.socket"
+_RELAY_UNIT = "the-hive-v1-openai-relay.service"
 _CREDENTIAL_SOURCE = "v1-openai-relay.json"
 _MESSAGE = re.compile(r"HIVE_V1_AGENT_NAMESPACE=([1-9][0-9]{0,19})", re.ASCII)
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _OUTPUT_LIMIT = 8192
+_UNIT_PROPERTIES = (
+    "Id",
+    "LoadState",
+    "ActiveState",
+    "SubState",
+    "InvocationID",
+    "FragmentPath",
+    "DropInPaths",
+    "Job",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class OpenAICanaryInstalledUnit:
+    """The install owner's independently qualified PID1 unit-file view."""
+
+    name: str
+    fragment: str
+    drop_ins: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _BootUnitState:
+    active: str
+    substate: str
+    invocation: str
+    job_present: bool
+
+
+def _boot_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
+    remaining = deadline_ns - monotonic_ns()
+    if remaining <= 0:
+        raise CanaryProxyError("relay_boot_systemd_expired")
+    try:
+        result = subprocess.run(
+            arguments,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+            env={"LC_ALL": "C"},
+            close_fds=True,
+            check=True,
+            timeout=remaining / 10**9,
+        )
+    except (OSError, subprocess.SubprocessError):
+        raise CanaryProxyError("relay_boot_systemd_unavailable") from None
+    if len(result.stdout) > _OUTPUT_LIMIT or deadline_ns <= monotonic_ns():
+        raise CanaryProxyError("relay_boot_systemd_unavailable")
+    return result.stdout
+
+
+def _systemctl(deadline_ns: int, *arguments: str) -> bytes:
+    return _boot_command(
+        deadline_ns,
+        (
+            "/usr/bin/systemctl",
+            "--system",
+            "--no-pager",
+            "--no-ask-password",
+            *arguments,
+        ),
+    )
+
+
+def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitState:
+    properties = "--property=" + ",".join(_UNIT_PROPERTIES)
+    raw = _systemctl(deadline_ns, "show", properties, "--", unit.name)
+    try:
+        fields = {}
+        for line in raw.decode("ascii").splitlines():
+            name, value = line.split("=", 1)
+            if name in fields:
+                raise ValueError
+            fields[name] = value
+        if (
+            set(fields) != set(_UNIT_PROPERTIES)
+            or fields["Id"] != unit.name
+            or fields["LoadState"] != "loaded"
+            or fields["FragmentPath"] != unit.fragment
+            or tuple(fields["DropInPaths"].split()) != unit.drop_ins
+        ):
+            raise ValueError
+        active, substate, invocation = (
+            fields["ActiveState"],
+            fields["SubState"],
+            fields["InvocationID"],
+        )
+        if invocation and _INVOCATION_ID.fullmatch(invocation) is None:
+            raise ValueError
+        return _BootUnitState(active, substate, invocation, bool(fields["Job"]))
+    except ValueError:
+        raise CanaryProxyError("relay_boot_unit_unverified") from None
 
 
 def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
@@ -187,3 +285,112 @@ def lease_openai_canary_relay_credential(
             finally:
                 if parent is not None:
                     os.close(parent)
+
+
+@contextmanager
+def _lease_invocation(
+    unit: OpenAICanaryInstalledUnit, substate: str, deadline_ns: int
+) -> Iterator[_BootUnitState]:
+    state = _unit_state(unit, deadline_ns)
+    if (state.active, state.substate) != ("inactive", "dead") or state.job_present:
+        raise CanaryProxyError("relay_boot_unit_occupied")
+    started = None
+    try:
+        _systemctl(deadline_ns, "start", "--", unit.name)
+        observed = _unit_state(unit, deadline_ns)
+        if (
+            (observed.active, observed.substate) != ("active", substate)
+            or not observed.invocation
+            or observed.invocation in ("0" * 32, state.invocation)
+            or observed.job_present
+        ):
+            raise CanaryProxyError("relay_boot_unit_not_ready")
+        started = observed
+        yield started
+    finally:
+        # A timed-out client request may have submitted StartUnit. Reconcile
+        # under the same exclusive owner before ending the systemd lease.
+        cleanup_deadline = monotonic_ns() + 10_000_000_000
+        current = _unit_state(unit, cleanup_deadline)
+        if (current.active, current.substate) != (
+            "inactive",
+            "dead",
+        ) or current.job_present:
+            if started is not None and current.invocation != started.invocation:
+                raise CanaryProxyError("relay_boot_unit_changed")
+            _systemctl(cleanup_deadline, "stop", "--", unit.name)
+            stopped = _unit_state(unit, cleanup_deadline)
+            if (stopped.active, stopped.substate) != (
+                "inactive",
+                "dead",
+            ) or stopped.job_present:
+                raise CanaryProxyError("relay_boot_unit_cleanup_unconfirmed")
+
+
+@contextmanager
+def lease_openai_canary_boot_attempt(
+    receipt: activation_journal._V1ActivationConsumption,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    directory: DirectoryIdentity,
+    group_id: int,
+    *,
+    deadline_ns: int,
+) -> Iterator[OpenAICanaryRelayBinding]:
+    """Prepare one isolated relay under the existing exclusive Boot owner.
+
+    The owner retains this context through the whole approved canary. It has
+    independently qualified the exact unit files, v1 principal and GPT1
+    selection. This function accepts only the current process's persisted
+    approval and leaves the single Control2 claim to the Root service.
+    """
+    if (
+        os.geteuid() != 0
+        or type(units) is not tuple
+        or any(type(unit) is not OpenAICanaryInstalledUnit for unit in units)
+        or tuple(unit.name for unit in units)
+        != (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+        or type(deadline_ns) is not int
+        or not monotonic_ns() < deadline_ns < 2**63
+    ):
+        raise CanaryProxyError("relay_boot_attempt_unverified")
+    try:
+        approval = activation_journal._reserve_relay_preparation(receipt)
+    except activation_journal._InstallActivationError:
+        raise CanaryProxyError("relay_boot_attempt_unverified") from None
+    if _BOOT_ID_PATH.read_text(encoding="ascii") != approval.boot_id + "\n":
+        raise CanaryProxyError("relay_boot_attempt_unverified")
+    manifest_sha256 = sha256(encode_control_release_v2(approval.release)).hexdigest()
+    listener_unit, namespace_unit, relay_unit = units
+    with ExitStack() as lifetime:
+        listener = lifetime.enter_context(
+            _lease_invocation(listener_unit, "listening", deadline_ns)
+        )
+        with _lease_invocation(namespace_unit, "exited", deadline_ns) as witness:
+            # Flush stdout records before reading the exact manager invocation.
+            _boot_command(deadline_ns, ("/usr/bin/journalctl", "--system", "--sync"))
+            cookie = read_openai_canary_namespace_witness(
+                boot_id=approval.boot_id,
+                invocation_id=witness.invocation,
+                deadline_ns=deadline_ns,
+            )
+        binding = OpenAICanaryRelayBinding(
+            approval.activation_id,
+            approval.boot_id,
+            manifest_sha256,
+            cookie,
+            deadline_ns,
+        )
+        with lease_openai_canary_relay_credential(binding, directory, group_id):
+            relay = lifetime.enter_context(
+                _lease_invocation(relay_unit, "running", deadline_ns)
+            )
+        socket_state = _unit_state(listener_unit, deadline_ns)
+        if (
+            socket_state.active != "active"
+            or socket_state.substate not in ("listening", "running")
+            or socket_state.invocation != listener.invocation
+            or socket_state.job_present
+            or _unit_state(relay_unit, deadline_ns) != relay
+        ):
+            raise CanaryProxyError("relay_boot_unit_changed")
+        yield binding

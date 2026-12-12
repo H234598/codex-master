@@ -1,5 +1,6 @@
 import json
 import os
+from time import monotonic_ns
 
 import pytest
 
@@ -62,3 +63,42 @@ def test_cleanup_targets_the_owned_inode_after_rename_or_collision(tmp_path):
         assert not destination.exists()
     finally:
         os.close(parent)
+
+
+def test_timed_out_unit_submission_stops_the_pending_job(monkeypatch):
+    unit = boot.OpenAICanaryInstalledUnit("relay.service", "/unit", ())
+    idle = boot._BootUnitState("inactive", "dead", "", False)
+    pending = boot._BootUnitState("inactive", "dead", "", True)
+    states = iter((idle, pending, idle))
+    observed = []
+
+    def command(_deadline, action, separator, unit_name):
+        assert separator == "--" and unit_name == unit.name
+        observed.append(action)
+        if action == "start":
+            raise boot.CanaryProxyError("relay_boot_systemd_unavailable")
+
+    monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
+    monkeypatch.setattr(boot, "_systemctl", command)
+    with pytest.raises(boot.CanaryProxyError, match="relay_boot_systemd_unavailable"):
+        with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9):
+            pytest.fail("a timed-out StartUnit was handed to the canary")
+    assert observed == ["start", "stop"]
+
+
+def test_cleanup_does_not_stop_a_replacement_invocation(monkeypatch):
+    unit = boot.OpenAICanaryInstalledUnit("relay.service", "/unit", ())
+    own = boot._BootUnitState("active", "running", "a" * 32, False)
+    replacement = boot._BootUnitState("active", "running", "b" * 32, False)
+    states = iter(
+        (boot._BootUnitState("inactive", "dead", "", False), own, replacement)
+    )
+    observed = []
+    monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
+    monkeypatch.setattr(
+        boot, "_systemctl", lambda _deadline, action, *_: observed.append(action)
+    )
+    with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_changed"):
+        with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9) as started:
+            assert started is own
+    assert observed == ["start"]

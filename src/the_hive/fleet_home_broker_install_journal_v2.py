@@ -67,6 +67,7 @@ class _V1ActivationConsumption:
     _issued_pid: int = field(init=False, repr=False, compare=False)
     _claim_lock: LockType = field(init=False, repr=False, compare=False)
     _claimed: bool = field(init=False, repr=False, compare=False)
+    _relay_preparation_used: bool = field(init=False, repr=False, compare=False)
 
     def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("activation consumption receipt is non-transferable")
@@ -78,8 +79,7 @@ class _V1ActivationConsumption:
         raise TypeError("activation consumption receipt is non-transferable")
 
 
-def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
-    """Atomically claim an issued, same-process receipt exactly once."""
+def _unclaimed_receipt(receipt: object) -> tuple[_V1ActivationBinding, LockType]:
     if type(receipt) is not _V1ActivationConsumption:
         raise _InstallActivationError("install_activation_receipt_invalid")
     # Check process identity before touching the inherited lock: after fork it
@@ -94,10 +94,29 @@ def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
         or getattr(receipt, "_claimed", None) is not False
     ):
         raise _InstallActivationError("install_activation_receipt_invalid")
+    return binding, guard
+
+
+def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
+    """Atomically claim an issued, same-process receipt exactly once."""
+    binding, guard = _unclaimed_receipt(receipt)
     with guard:
         if getattr(receipt, "_claimed", None) is not False:
             raise _InstallActivationError("install_activation_receipt_invalid")
         object.__setattr__(receipt, "_claimed", True)
+    return binding
+
+
+def _reserve_relay_preparation(receipt: object) -> _V1ActivationBinding:
+    """Reserve one relay preparation before the same receipt is claimed."""
+    binding, guard = _unclaimed_receipt(receipt)
+    with guard:
+        if (
+            getattr(receipt, "_claimed", None) is not False
+            or getattr(receipt, "_relay_preparation_used", None) is not False
+        ):
+            raise _InstallActivationError("install_activation_receipt_invalid")
+        object.__setattr__(receipt, "_relay_preparation_used", True)
     return binding
 
 
@@ -246,4 +265,5 @@ class _V2InstallActivationJournal:
         object.__setattr__(receipt, "_issued_pid", os.getpid())
         object.__setattr__(receipt, "_claim_lock", Lock())
         object.__setattr__(receipt, "_claimed", False)
+        object.__setattr__(receipt, "_relay_preparation_used", False)
         return receipt
