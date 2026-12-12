@@ -1513,7 +1513,8 @@ def test_seqpacket_source_limits_socket_io_to_the_approved_paths() -> None:
     permitted_calls = set(pidfd_cleanup_calls)
     agent_start_io = {
         "_check_activation_pidfd_id": {"close"},
-        "lease_agent_start_listener": {"socket", "setblocking", "close"},
+        "_lease_systemd_activated_socket": {"socket", "close"},
+        "lease_agent_start_listener": {"setblocking"},
         "_wait_agent_start_io": {"poll"},
         "send_agent_start": {"sendmsg"},
         "serve_connected_agent_start_once": {"fileno", "close"},

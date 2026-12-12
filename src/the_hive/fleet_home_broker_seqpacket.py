@@ -584,8 +584,8 @@ def _check_activation_pidfd_id(value: str | None) -> None:
 
 
 @contextmanager
-def lease_agent_start_listener() -> Iterator[socket.socket]:
-    """Own the authenticated activation listener for the context lifetime."""
+def _lease_systemd_activated_socket(descriptor_name: str) -> Iterator[socket.socket]:
+    """Claim the single socket using the manager's activation contract."""
 
     count = None
     listener = None
@@ -594,7 +594,7 @@ def lease_agent_start_listener() -> Iterator[socket.socket]:
         try:
             if (
                 os.environ.get("LISTEN_FDS") != "1"
-                or os.environ.get("LISTEN_FDNAMES") != _ACTIVATION_NAME
+                or os.environ.get("LISTEN_FDNAMES") != descriptor_name
             ):
                 raise SeqpacketAgentStartError(
                     "agent start activation metadata is invalid"
@@ -617,15 +617,6 @@ def lease_agent_start_listener() -> Iterator[socket.socket]:
                 "agent start activated descriptor is invalid"
             )
         listener = socket.socket(fileno=_ACTIVATION_FD)
-        if (
-            listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_UNIX
-            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
-            != socket.SOCK_SEQPACKET
-            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
-            or listener.getsockname() != SOCKET_PATH
-        ):
-            raise SeqpacketAgentStartError("agent start activated listener is invalid")
-        listener.setblocking(False)
         yield listener
     except BaseException as exc:
         failure = exc
@@ -641,6 +632,22 @@ def lease_agent_start_listener() -> Iterator[socket.socket]:
                 if failure is None:
                     raise
                 BaseException.add_note(failure, "agent start listener cleanup failed")
+
+
+@contextmanager
+def lease_agent_start_listener() -> Iterator[socket.socket]:
+    """Own the authenticated activation listener for the context lifetime."""
+    with _lease_systemd_activated_socket(_ACTIVATION_NAME) as listener:
+        if (
+            listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_UNIX
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+            != socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+            or listener.getsockname() != SOCKET_PATH
+        ):
+            raise SeqpacketAgentStartError("agent start activated listener is invalid")
+        listener.setblocking(False)
+        yield listener
 
 
 def _require_connected_agent_start_socket(connection: socket.socket) -> None:

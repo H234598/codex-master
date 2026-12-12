@@ -15,10 +15,15 @@ from threading import Event
 from time import monotonic_ns
 from typing import Final, Literal
 
+from the_hive.fleet_home_broker_client_seqpacket import _linux_socket_number
+from the_hive.fleet_home_broker_seqpacket import _lease_systemd_activated_socket
+
 OPENAI_CANARY_LISTEN_ADDRESS: Final[tuple[Literal["127.0.0.1"], Literal[39777]]] = (
     "127.0.0.1",
     39777,
 )
+OPENAI_CANARY_ACTIVATION_NAME: Final = "the-hive-v1-openai-relay.socket"
+_NETNS_COOKIE = struct.Struct("=Q")
 
 # The agent can hold a ChatGPT WSS tunnel open while refreshing auth.
 _RELAY_WORKERS = 2
@@ -625,3 +630,44 @@ def serve_openai_canary_attempt(
                     worker.result()
             finally:
                 cancelled.set()
+
+
+def _socket_network_namespace_cookie(connection: socket.socket) -> int:
+    option = _linux_socket_number("SO_NETNS_COOKIE", 71)
+    return _NETNS_COOKIE.unpack(
+        connection.getsockopt(socket.SOL_SOCKET, option, _NETNS_COOKIE.size)
+    )[0]
+
+
+def serve_activated_openai_canary_attempt(
+    *,
+    expected_agent_namespace_cookie: int,
+    deadline_ns: int,
+    cancelled: Event,
+) -> None:
+    """Claim the live socket for the independent Boot owner's v1/GPT1 scope."""
+    if (
+        type(expected_agent_namespace_cookie) is not int
+        or not 1 <= expected_agent_namespace_cookie < 2**64
+        or type(deadline_ns) is not int
+        or type(cancelled) is not Event
+    ):
+        raise CanaryProxyError("activation_scope_invalid")
+    try:
+        _remaining_ms(deadline_ns, cancelled)
+        with _lease_systemd_activated_socket(OPENAI_CANARY_ACTIVATION_NAME) as listener:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as host:
+                # The relay keeps the host namespace for the bounded upstream.
+                # The inherited listener belongs to the independently bound agent.
+                if (
+                    _socket_network_namespace_cookie(host)
+                    == expected_agent_namespace_cookie
+                    or _socket_network_namespace_cookie(listener)
+                    != expected_agent_namespace_cookie
+                ):
+                    raise CanaryProxyError("activation_scope_invalid")
+            serve_openai_canary_attempt(
+                listener, deadline_ns=deadline_ns, cancelled=cancelled
+            )
+    except (ValueError, OSError, struct.error):
+        raise CanaryProxyError("activation_unavailable") from None

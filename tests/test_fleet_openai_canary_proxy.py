@@ -218,6 +218,58 @@ def test_native_resolver_rechecks_cancellation_after_parsing(monkeypatch, tmp_pa
             response.result(2)
 
 
+@pytest.mark.parametrize(
+    "scope", ("same_kernel_namespace", "different_bound", "wrong_bound")
+)
+def test_activation_binds_the_independent_agent_namespace(monkeypatch, scope):
+    seen = []
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        kernel_cookie = proxy._socket_network_namespace_cookie(listener)
+        listener_cookie = kernel_cookie + 1
+        expected = {
+            "same_kernel_namespace": kernel_cookie,
+            "different_bound": listener_cookie,
+            "wrong_bound": kernel_cookie + 2,
+        }[scope]
+        actual_cookie = proxy._socket_network_namespace_cookie
+
+        @contextmanager
+        def claim(name):
+            assert name == "the-hive-v1-openai-relay.socket"
+            seen.append("activation")
+            yield listener
+
+        def observe(sock):
+            if sock is listener and scope != "same_kernel_namespace":
+                return listener_cookie
+            return actual_cookie(sock)
+
+        def serve(supplied, *, deadline_ns, cancelled):
+            assert supplied is listener
+            assert deadline_ns > monotonic_ns()
+            assert not cancelled.is_set()
+            seen.append("serve")
+
+        monkeypatch.setattr(proxy, "_lease_systemd_activated_socket", claim)
+        monkeypatch.setattr(proxy, "_socket_network_namespace_cookie", observe)
+        monkeypatch.setattr(proxy, "serve_openai_canary_attempt", serve)
+        if scope == "different_bound":
+            proxy.serve_activated_openai_canary_attempt(
+                expected_agent_namespace_cookie=expected,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+                cancelled=Event(),
+            )
+            assert seen == ["activation", "serve"]
+        else:
+            with pytest.raises(proxy.CanaryProxyError, match="activation_unavailable"):
+                proxy.serve_activated_openai_canary_attempt(
+                    expected_agent_namespace_cookie=expected,
+                    deadline_ns=monotonic_ns() + 2_000_000_000,
+                    cancelled=Event(),
+                )
+            assert seen == ["activation"]
+
+
 @contextmanager
 def _relay(monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2):
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
