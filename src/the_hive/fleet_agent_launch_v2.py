@@ -1,6 +1,6 @@
 """Replace the prepared V2 launcher with an attested native app-server."""
 
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, contextmanager
 import os
 import socket
 import struct
@@ -69,16 +69,29 @@ def _lease_root_stdio(
 
 
 @contextmanager
+def _replace_standard_fd(standard: int, channel_fd: int) -> Iterator[None]:
+    inheritable = os.get_inheritable(standard)
+    backup = None
+    try:
+        backup = os.dup(standard)
+        os.dup2(channel_fd, standard, inheritable=True)
+        yield
+    finally:
+        if backup is not None:
+            try:
+                os.dup2(backup, standard, inheritable=inheritable)
+            finally:
+                os.close(backup)
+
+
+@contextmanager
 def _replace_stdio(channel: socket.socket) -> Iterator[None]:
-    # A launcher failure must restore the original streams before control
-    # returns to its owner. The originals are close-on-exec on the success path.
-    with ExitStack() as restore:
-        for standard in (0, 1):
-            inheritable = os.get_inheritable(standard)
-            backup = os.dup(standard)
-            restore.callback(os.close, backup)
-            restore.callback(os.dup2, backup, standard, inheritable=inheritable)
-            os.dup2(channel.fileno(), standard, inheritable=True)
+    # A launcher failure restores the original streams. Both backups stay
+    # close-on-exec on the success path.
+    with (
+        _replace_standard_fd(0, channel.fileno()),
+        _replace_standard_fd(1, channel.fileno()),
+    ):
         yield
 
 
@@ -98,6 +111,7 @@ def exec_attested_agent_start(
     """
     executable = None
     try:
+        _remaining_agent_start_ns(deadline_ns)
         with attested_start as attested:
             with _prepare_agent_start_launch(expected, attested, pins=pins) as plan:
                 executable = os.dup(plan.executable_fd)

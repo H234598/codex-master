@@ -154,7 +154,25 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch)
         os.fstat(owner_fds[0])
 
 
-def test_stdio_replacement_is_duplex_and_restores_failing_bootstrap():
+def test_expired_exec_attempt_does_not_enter_the_claim_lease():
+    @contextmanager
+    def claim():
+        pytest.fail("an expired request entered the CHPB Claim lease")
+        yield
+
+    with pytest.raises(LauncherError, match="native exec failed"):
+        native.exec_attested_agent_start(
+            None,
+            claim(),
+            pins=None,
+            responder=_RESPONDER,
+            verify_responder=lambda *_args, **_kwargs: True,
+            deadline_ns=monotonic_ns() - 1,
+        )
+
+
+@pytest.mark.parametrize("failure_point", ("application", "stdout_replacement"))
+def test_stdio_replacement_is_duplex_and_restores_failing_bootstrap(failure_point):
     left, right = socket.socketpair()
     with left, right:
         bootstrap = subprocess.Popen(
@@ -167,19 +185,30 @@ import socket
 import sys
 from the_hive.fleet_agent_launch_v2 import _replace_stdio
 
-before = os.fstat(1)
+before = (os.fstat(0), os.fstat(1))
 with socket.socket(fileno=int(sys.argv[1])) as channel:
+    original_dup2 = os.dup2
+    if sys.argv[2] == 'stdout_replacement':
+        def fail_stdout(source, target, *, inheritable=True):
+            if source == channel.fileno() and target == 1:
+                raise MemoryError
+            return original_dup2(source, target, inheritable=inheritable)
+        os.dup2 = fail_stdout
+    descriptors = set(os.listdir('/proc/self/fd'))
     try:
         with _replace_stdio(channel):
+            assert sys.argv[2] == 'application'
             assert os.path.samestat(os.fstat(0), os.fstat(1))
             assert os.read(0, 4) == b'ping'
             os.write(1, b'pong')
             raise RuntimeError
-    except RuntimeError:
-        assert os.path.samestat(before, os.fstat(1))
+    except (RuntimeError, MemoryError):
+        assert all(os.path.samestat(before[index], os.fstat(index)) for index in (0, 1))
+        assert set(os.listdir('/proc/self/fd')) == descriptors
         os.write(1, b'restored')
 """,
                 str(right.fileno()),
+                failure_point,
             ],
             pass_fds=(right.fileno(),),
             stdin=subprocess.DEVNULL,
@@ -188,7 +217,8 @@ with socket.socket(fileno=int(sys.argv[1])) as channel:
         with bootstrap:
             right.close()
             left.settimeout(3)
-            left.sendall(b"ping")
-            assert left.recv(4) == b"pong"
+            if failure_point == "application":
+                left.sendall(b"ping")
+                assert left.recv(4) == b"pong"
             assert bootstrap.communicate(timeout=3)[0] == b"restored"
             assert bootstrap.returncode == 0
