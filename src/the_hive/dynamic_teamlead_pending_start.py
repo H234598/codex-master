@@ -27,6 +27,7 @@ from the_hive.fleet_home_broker_protocol import (
     CHPB_PROTOCOL,
     MAX_CHPB_GENERATION,
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
     AgentStartHomePreparation,
@@ -40,6 +41,7 @@ from the_hive.fleet_home_broker_protocol import (
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
     encode_chpb_message,
+    validate_agent_start_codex_selection,
     validate_chpb_message,
     validate_principal_binding,
 )
@@ -75,6 +77,7 @@ class PendingStartBinding:
     backing_uid: int
     backing_gid: int
     executable: AgentStartExecutablePin
+    codex_selection: AgentStartCodexSelection
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -210,6 +213,7 @@ def _prepare_unit(binding: PendingStartBinding, pre: Pid1PreStart) -> str:
         _validate_directory_identity(binding.home)
         _digest(binding.preparation_ref, 64)
         _validate_executable_pin(binding.executable)
+        validate_agent_start_codex_selection(binding.codex_selection)
         if type(pre) is Pid1PreStart and pre.prior_invocation_id is not None:
             _digest(pre.prior_invocation_id, 32)
     except ValueError:
@@ -660,6 +664,7 @@ class PendingStart:
             home_preparation=AgentStartHomePreparation(
                 current.home, current.preparation_ref
             ),
+            codex_selection=current.codex_selection,
         )
 
     def _invalidate_transport(self) -> object | None:

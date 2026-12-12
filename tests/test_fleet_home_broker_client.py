@@ -16,6 +16,7 @@ import pytest
 from the_hive.fleet_home_broker_linux import FdStat
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
@@ -358,6 +359,7 @@ def agent_start_envelope():
             )
         ),
         AgentStartHomePreparation(DIRECTORY, "a" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
 
 

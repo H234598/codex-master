@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import ctypes
 from functools import partial
 from hashlib import sha256
@@ -77,6 +77,7 @@ from the_hive.fleet_home_broker_system import (
     build_broker_system_plan,
 )
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartCodexSelection,
     BindingExpectation,
     DirectoryIdentity,
     MAX_CHPB_DEVICE,
@@ -88,6 +89,7 @@ from the_hive.fleet_home_broker_protocol import (
     PrincipalBinding,
     _validate_agent_start_release,
     agent_unit_name_for_mcs,
+    validate_agent_start_codex_selection,
 )
 from the_hive.fleet_home_broker_runtime import (
     BrokerReleaseSpec,
@@ -2316,6 +2318,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
             plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
+            codex_selection = AgentStartCodexSelection(
+                plan.request.model, plan.request.reasoning
+            )
             binding = self._binding
             if (
                 type(binding) is not PendingStartBinding
@@ -2326,12 +2331,15 @@ class _RootRegistryAgentStartSource(_NonTransferable):
                 or binding.logical_principal_id != plan.principal.principal_id
                 or type(binding.identity.agent_id) is not str
                 or binding.identity.agent_id != plan.principal.principal_id
+                or validate_agent_start_codex_selection(binding.codex_selection)
+                != codex_selection
             ):
                 _fail("root_agent_start_selection_invalid")
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
             _pid1_now(deadline_ns)
+            self._binding = replace(binding, codex_selection=codex_selection)
             self._owner = (os.getpid(), thread)
             self._registry_bytes = raw
             try:

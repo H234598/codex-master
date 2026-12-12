@@ -331,6 +331,14 @@ class AgentStartHomePreparation:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentStartCodexSelection:
+    """The exact Root-selected Codex model and effort for this private start."""
+
+    model: str
+    reasoning: str
+
+
+@dataclass(frozen=True, slots=True)
 class AgentStartEnvelope:
     protocol: str
     kind: ChpbMessageKind
@@ -345,6 +353,7 @@ class AgentStartEnvelope:
     executable: AgentStartExecutablePin
     environment: AgentStartEnvironmentProjection
     home_preparation: AgentStartHomePreparation
+    codex_selection: AgentStartCodexSelection
 
 
 @dataclass(frozen=True, slots=True)
@@ -686,6 +695,23 @@ def _validate_agent_start_home_preparation(value: object) -> None:
     _digest(value.preparation_ref, 64)
 
 
+def validate_agent_start_codex_selection(value: object) -> AgentStartCodexSelection:
+    if (
+        type(value) is not AgentStartCodexSelection
+        or type(value.model) is not str
+        or type(value.reasoning) is not str
+    ):
+        _fail(ChpbValidationCode.INVALID_TYPE)
+    if value.model != "gpt-6-sol" or value.reasoning not in (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ):
+        _fail(ChpbValidationCode.INVALID_FIELD)
+    return value
+
+
 def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
     if type(value) is not AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_TYPE)
@@ -735,6 +761,7 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_BINDING)
     _validate_environment_projection(value.environment, value.principal.mcs_pair)
     _validate_agent_start_home_preparation(value.home_preparation)
+    validate_agent_start_codex_selection(value.codex_selection)
     return value
 
 
@@ -983,6 +1010,10 @@ def _message_doc(value: ChpbMessage) -> dict[str, object]:
         }
     if type(value) is AgentStartEnvelope:
         return {
+            "codex_selection": {
+                "model": value.codex_selection.model,
+                "reasoning": value.codex_selection.reasoning,
+            },
             "environment": _environment_doc(value.environment),
             "executable": _executable_doc(value.executable),
             "expected": _expectation_doc(value.expected),
@@ -1310,6 +1341,7 @@ def _message_from(document: object) -> ChpbMessage:
         doc = _keys(
             document,
             {
+                "codex_selection",
                 "environment",
                 "executable",
                 "expected",
@@ -1336,6 +1368,7 @@ def _message_from(document: object) -> ChpbMessage:
         home_preparation = _keys(
             doc["home_preparation"], {"directory", "preparation_ref"}
         )
+        selection = _keys(doc["codex_selection"], {"model", "reasoning"})
         return AgentStartEnvelope(
             doc["protocol"],
             kind,
@@ -1353,6 +1386,7 @@ def _message_from(document: object) -> ChpbMessage:
                 _directory_from(home_preparation["directory"]),
                 home_preparation["preparation_ref"],
             ),
+            AgentStartCodexSelection(selection["model"], selection["reasoning"]),
         )
     klass = {
         ChpbMessageKind.ATTEST_HOME: AttestHomeRequest,

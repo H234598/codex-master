@@ -19,6 +19,7 @@ from the_hive.fleet_home_broker_linux import (
     observe_agent_start_peer,
 )
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
@@ -128,6 +129,7 @@ def agent_start_envelope():
             )
         ),
         AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
 
 

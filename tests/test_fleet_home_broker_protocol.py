@@ -6,6 +6,7 @@ import pytest
 import the_hive.fleet_home_broker_protocol as protocol
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
@@ -253,6 +254,7 @@ def agent_start_envelope(**changes):
             )
         ),
         AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
     return dataclasses.replace(value, **changes)
 
@@ -655,6 +657,7 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
         envelope.executable,
         envelope.environment,
         envelope.home_preparation,
+        envelope.codex_selection,
     ):
         klass = type(value)
         assert dataclasses.is_dataclass(value)
@@ -681,6 +684,7 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
         "executable",
         "environment",
         "home_preparation",
+        "codex_selection",
     )
 
 
@@ -693,12 +697,15 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     claim_raw = encode_chpb_message(claim)
     envelope_raw = encode_chpb_message(envelope)
 
-    assert json.loads(claim_raw) == {
-        "kind": "agent_start_claim",
-        "protocol": "CHPB/2",
-        "request_id": REQUEST_ID,
-    }
+    assert claim_raw == (
+        b'{"kind":"agent_start_claim","protocol":"CHPB/2",'
+        b'"request_id":"' + REQUEST_ID.encode() + b'"}\n'
+    )
     envelope_doc = json.loads(envelope_raw)
+    assert envelope_doc["codex_selection"] == {
+        "model": "gpt-6-sol",
+        "reasoning": "low",
+    }
     assert type(envelope_doc["release"]) is str
     assert "attestation" not in envelope_doc
     assert envelope_doc["environment"] == {
@@ -718,6 +725,48 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
         json.loads(envelope_raw)["release"]
         == encode_control_release_v2(envelope.release).decode()
     )
+
+
+@pytest.mark.parametrize("reasoning", ("low", "medium", "high", "xhigh"))
+def test_private_envelope_preserves_the_exact_codex_effort(reasoning):
+    envelope = agent_start_envelope(
+        codex_selection=AgentStartCodexSelection("gpt-6-sol", reasoning)
+    )
+    raw = encode_chpb_message(envelope)
+    assert json.loads(raw)["codex_selection"] == {
+        "model": "gpt-6-sol",
+        "reasoning": reasoning,
+    }
+    assert decode_chpb_message(raw).codex_selection == envelope.codex_selection
+
+
+@pytest.mark.parametrize(
+    "selection",
+    (
+        None,
+        {},
+        {"model": "gpt-6-sol"},
+        {"model": "gpt-6-sol", "reasoning": None},
+        {"model": "gpt-6-sol", "reasoning": "max"},
+        {"model": "gpt-6-sol", "reasoning": "ultra"},
+        {"model": "gpt-6-sol", "reasoning": "Low"},
+        {"model": "gpt-6-sol", "reasoning": "low", "argv": ["--oss"]},
+        {"model": "gpt-6-astra", "reasoning": "low"},
+        {"model": "gpt-6.1-terra", "reasoning": "low"},
+        {"model": "gpt-6-luna", "reasoning": "low"},
+        {"model": "sol", "reasoning": "low"},
+    ),
+)
+def test_private_envelope_requires_a_closed_codex_selection(selection):
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    if selection is None:
+        del document["codex_selection"]
+    else:
+        document["codex_selection"] = selection
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(raw)
 
 
 @pytest.mark.parametrize(

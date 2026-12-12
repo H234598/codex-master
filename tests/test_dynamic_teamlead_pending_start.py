@@ -38,6 +38,7 @@ from the_hive.fleet_home_broker_linux import (
 from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartExecutablePin,
     AgentStartHomePreparation,
     BindingExpectation,
@@ -125,6 +126,7 @@ def case():
         0,
         0,
         AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "c" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
     return (
         binding,
@@ -431,6 +433,7 @@ def test_claim_sends_correlated_bound_envelope_while_record_owns_home_fd(
     assert result.executable == case[0].executable
     assert result.identity == case[0].identity
     assert result.home_preparation == AgentStartHomePreparation(HOME, "d" * 64)
+    assert result.codex_selection == AgentStartCodexSelection("gpt-6-sol", "low")
     assert result.unit_name == UNIT
     assert result.principal == PrincipalBinding(
         PRINCIPAL_ID, 5, 50, 30, 40, INVOCATION, "c1,c9", 7
@@ -469,6 +472,7 @@ def test_claim_without_submitted_start_consumes_record(case, io):
         "policy",
         "mcs",
         "preparation",
+        "reasoning",
         "home",
         "backing_owner",
         "executable",
@@ -502,6 +506,9 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
         ),
         "mcs": replace(binding, identity=replace(binding.identity, mcs_pair="c2,c9")),
         "preparation": replace(binding, preparation_ref="e" * 64),
+        "reasoning": replace(
+            binding, codex_selection=AgentStartCodexSelection("gpt-6-sol", "medium")
+        ),
         "home": replace(binding, home=replace(binding.home, ino=21)),
         "backing_owner": replace(binding, backing_uid=65534),
         "executable": replace(

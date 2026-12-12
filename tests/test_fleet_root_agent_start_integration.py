@@ -38,6 +38,7 @@ from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_home_broker_linux import FdStat, PidfdIdentity
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartExecutablePin,
     ChpbMessageKind,
     DirectoryIdentity,
@@ -427,6 +428,7 @@ def _assert_no_agent_start_reply(client):
         "pool-model",
         "pool-terra",
         "pool-effort",
+        "pool-prepared-effort",
         "pool-busy",
         "pool-bytes-drift",
         "pool-lock-drift",
@@ -685,6 +687,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         65534,
         65534,
         _EXECUTABLE,
+        AgentStartCodexSelection("gpt-6-sol", "xhigh"),
     )
     source = _PreparedStartSource(selection, parent)
     pool_selection = outcome.startswith("pool-")
@@ -697,6 +700,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
     pool_store = None
     if pool_selection:
         request = teamlead_request(reasoning="low")
+        selection = replace(
+            selection, codex_selection=AgentStartCodexSelection("gpt-6-sol", "low")
+        )
         credential = profile_binding(profile_id="synthetic-profile")
         (account,) = snapshot.accounts
         selected = replace(principal, profile_id="synthetic-profile", reasoning="low")
@@ -737,6 +743,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
             request = replace(request, model="gpt-6.1-terra")
         elif outcome == "pool-effort":
             request = replace(request, reasoning="medium")
+        elif outcome == "pool-prepared-effort":
+            selection = replace(
+                selection, codex_selection=AgentStartCodexSelection("gpt-6-sol", "high")
+            )
         pool_root = tmp_path / "pool-state"
         pool_root.mkdir(mode=0o700)
         pool_lock = pool_root / ".hive-state.lock"
@@ -814,6 +824,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert not os.get_inheritable(copy_fd)
             assert _observed_stat(native_fstat(copy_fd)) == original_home
             assert received.envelope.request_id == _CLAIM.request_id
+            assert received.envelope.codex_selection == AgentStartCodexSelection(
+                "gpt-6-sol", "low" if pool_selection else "xhigh"
+            )
         with pytest.raises(OSError):
             native_fstat(copy_fd)
 

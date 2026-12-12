@@ -32,6 +32,7 @@ from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
 from the_hive.fleet_home_broker_linux import AgentStartPeerObservation, FdStat, PidfdIdentity
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
@@ -151,6 +152,7 @@ def agent_start_envelope() -> AgentStartEnvelope:
             )
         ),
         AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
 
 
@@ -3256,6 +3258,7 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
         home_stat.st_uid,
         home_stat.st_gid,
         template.executable,
+        template.codex_selection,
     )
     deadline = monotonic_ns() + 5_000_000_000
     pending = PendingStart(
