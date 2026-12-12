@@ -6,10 +6,12 @@ The already framed AgentStart claim supplies reply correlation.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum, auto
-from threading import TIMEOUT_MAX, Event, Lock
+import os
+from threading import TIMEOUT_MAX, Event, Lock, current_thread, main_thread
 from typing import Protocol
 
 from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
@@ -46,6 +48,7 @@ from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE
 
 
 _MAX_POSIX_ID = 2**32 - 2
+_STATE_DIRECTORY_BACKING_ID = 65534
 
 
 class PendingStartError(ValueError):
@@ -305,30 +308,115 @@ class PendingStart:
         if type(home_fd) is not int or home_fd < 0:
             raise PendingStartError("pending_start_fd_invalid")
         try:
-            unit_name = _prepare_unit(binding, pre)
-            if not _is_timestamp(deadline_ns):
-                raise PendingStartError("pending_start_deadline_invalid")
-            now = _clock(operations)
-            if not pre.observed_at_ns <= now < deadline_ns:
-                raise PendingStartError("pending_start_prepare_timing_invalid")
-            _require_home(operations, home_fd, binding)
-            prepared_at_ns = _clock(operations)
-            if not now <= prepared_at_ns < deadline_ns:
-                raise PendingStartError("pending_start_prepare_timing_invalid")
-            self._binding = binding
-            self._pre = pre
-            self._unit_name = unit_name
-            self._home_fd: int | None = home_fd
-            self._deadline_ns = deadline_ns
-            self._prepared_at_ns = prepared_at_ns
-            self._operations = operations
-            self._lock = Lock()
-            self._submission_resolved = Event()
-            self._state: tuple[_Phase, object | None] = (_Phase.PREPARED, None)
-            self._submitted_at_ns: int | None = None
+            self._initialize(binding, pre, home_fd, deadline_ns, operations)
         except BaseException:
             _close(operations, home_fd)
             raise
+
+    def _initialize(
+        self,
+        binding: PendingStartBinding,
+        pre: Pid1PreStart,
+        home_fd: int,
+        deadline_ns: int,
+        operations: PendingStartOperations,
+    ) -> None:
+        unit_name = _prepare_unit(binding, pre)
+        if not _is_timestamp(deadline_ns):
+            raise PendingStartError("pending_start_deadline_invalid")
+        now = _clock(operations)
+        if not pre.observed_at_ns <= now < deadline_ns:
+            raise PendingStartError("pending_start_prepare_timing_invalid")
+        _require_home(operations, home_fd, binding)
+        prepared_at_ns = _clock(operations)
+        if not now <= prepared_at_ns < deadline_ns:
+            raise PendingStartError("pending_start_prepare_timing_invalid")
+        self._binding = binding
+        self._pre = pre
+        self._unit_name = unit_name
+        self._home_fd: int | None = home_fd
+        self._deadline_ns = deadline_ns
+        self._prepared_at_ns = prepared_at_ns
+        self._operations = operations
+        self._lock = Lock()
+        self._submission_resolved = Event()
+        self._state: tuple[_Phase, object | None] = (_Phase.PREPARED, None)
+        self._submitted_at_ns: int | None = None
+
+    @staticmethod
+    @contextmanager
+    def _from_prepared_state_directory(
+        binding: PendingStartBinding,
+        pre: Pid1PreStart,
+        parent_fd: int,
+        parent_identity: DirectoryIdentity,
+        *,
+        deadline_ns: int,
+        operations: PendingStartOperations,
+    ) -> Iterator[PendingStart]:
+        """Keep the prepared Home and start record in one worker-owned context.
+
+        The parent is borrowed from the privileged install owner. Use a worker
+        that stops cooperatively. Exiting aborts any uncommitted handoff, while
+        a claim that already owns the descriptor finishes its own cleanup.
+        """
+
+        if current_thread() is main_thread():
+            raise PendingStartError("pending_start_state_directory_worker_required")
+        _prepare_unit(binding, pre)
+        if (
+            binding.backing_uid != _STATE_DIRECTORY_BACKING_ID
+            or binding.backing_gid != _STATE_DIRECTORY_BACKING_ID
+            or type(parent_fd) is not int
+            or parent_fd < 0
+            or type(parent_identity) is not DirectoryIdentity
+            or binding.home.dev != parent_identity.dev
+        ):
+            raise PendingStartError("pending_start_state_directory_binding_invalid")
+        try:
+            parent = operations.fstat(parent_fd)
+            if type(parent) is not FdStat:
+                raise ValueError
+            observed = _validate_directory_identity(
+                DirectoryIdentity(parent.dev, parent.ino, parent.mode)
+            )
+            expected = _validate_directory_identity(parent_identity)
+        except Exception:
+            raise PendingStartError(
+                "pending_start_state_directory_parent_unverified"
+            ) from None
+        if (
+            observed != expected
+            or type(parent.uid) is not int
+            or parent.uid != 0
+            or type(parent.gid) is not int
+            or parent.gid != 0
+        ):
+            raise PendingStartError("pending_start_state_directory_parent_changed")
+
+        name = f"the-hive-agent-{binding.identity.mcs_pair}"
+        record = PendingStart.__new__(PendingStart)
+        home_fd = None
+        prepared = False
+        try:
+            try:
+                home_fd = os.open(
+                    name,
+                    os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=parent_fd,
+                )
+            except (AttributeError, OSError):
+                raise PendingStartError(
+                    "pending_start_state_directory_open_failed"
+                ) from None
+            record._initialize(binding, pre, home_fd, deadline_ns, operations)
+            prepared = True
+            yield record
+        finally:
+            if prepared:
+                record.abort()
+            elif home_fd is not None:
+                _close(operations, home_fd)
 
     def __copy__(self):
         raise TypeError("pending start is not copyable")
