@@ -677,3 +677,332 @@ def test_authority_close_does_not_close_transferred_projection_fd(
         )
     finally:
         os.close(projection_fd)
+
+
+def _openai_fixture(
+    backend_id: str,
+    *,
+    can_refresh: bool = True,
+    mode: str = "chatgpt",
+    api_key: str | None = None,
+) -> bytes:
+    tokens = {"account_id": backend_id, "access_token": "fixture-access-token"}
+    if can_refresh:
+        tokens["refresh_token"] = "fixture-refresh-token"
+    return json.dumps(
+        {"tokens": tokens, "auth_mode": mode, "OPENAI_API_KEY": api_key}, indent=2
+    ).encode()
+
+
+def _add_batch_profile(profiles_root: Path, profile_id: str, auth_bytes: bytes) -> Path:
+    profile = profiles_root / profile_id
+    _private_directory(profile)
+    home = profile / "codex-home"
+    _private_directory(home)
+    auth = home / "auth.json"
+    _private_file(auth, auth_bytes)
+    return auth
+
+
+def _batch_entry(fleet_ref, profile_id, backend_id, canary):
+    return authority_module._OpenAIProfileQualificationInput(
+        fleet_ref, profile_id, backend_id, canary
+    )
+
+
+def test_operator_qualifies_distinct_openai_profiles_using_one_raw_read_per_file(
+    tmp_path, monkeypatch
+):
+    profiles_root, key_path, first = _authority_layout(tmp_path)
+    first_raw = _openai_fixture("fixture-backend-first")
+    second_raw = _openai_fixture(
+        "fixture-backend-second", can_refresh=False, mode="oauth"
+    )
+    first.write_bytes(first_raw)
+    second = _add_batch_profile(profiles_root, "profile.two", second_raw)
+    entries = (
+        _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True),
+        _batch_entry("fleet-second", "profile.two", "fixture-backend-second", False),
+    )
+    authority = _open_authority(profiles_root, key_path)
+    native_pread = authority_module.os.pread
+    auth_inodes = {first.stat().st_ino, second.stat().st_ino}
+    reads = []
+
+    def recording_read(fd, length, offset):
+        inode = os.fstat(fd).st_ino
+        if inode in auth_inodes:
+            reads.append(inode)
+        return native_pread(fd, length, offset)
+
+    monkeypatch.setattr(authority_module.os, "pread", recording_read)
+    try:
+        before = _fd_count()
+        results = authority._qualify_openai_profile_batch(entries)
+        assert _fd_count() == before
+        assert reads == [first.stat().st_ino, second.stat().st_ino]
+        assert results == (
+            ("fleet-first", authority.attest(PROFILE_ID)),
+            ("fleet-second", authority.attest("profile.two")),
+        )
+        for (_, binding), raw in zip(results, (first_raw, second_raw), strict=True):
+            profile = binding.profile_id.encode()
+            digest = hmac.new(
+                KEY_BYTES,
+                b"codex-master/codex-usage-credential-binding/v1\x00"
+                + len(profile).to_bytes(2, "big")
+                + profile
+                + raw,
+                hashlib.sha256,
+            ).hexdigest()
+            assert type(binding) is ProfileCredentialBinding
+            assert binding.binding_id == f"hmac-sha256:{digest}"
+        assert "fixture-backend" not in repr(results)
+        assert "fixture-access-token" not in repr(results)
+    finally:
+        authority.close()
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "wrong_backend",
+        "duplicate_actual_backend",
+        "missing_refresh",
+        "blank_refresh",
+        "api_mixed",
+        "api_mode",
+        "oauth_canary",
+    ],
+)
+def test_operator_denies_unqualified_openai_auth_without_leaking(tmp_path, change):
+    profiles_root, key_path, first = _authority_layout(tmp_path)
+    first.write_bytes(_openai_fixture("fixture-backend-first"))
+    second_id = (
+        "fixture-backend-first"
+        if change == "duplicate_actual_backend"
+        else "fixture-backend-second"
+    )
+    raw = _openai_fixture(
+        second_id,
+        can_refresh=change != "missing_refresh",
+        mode={"api_mode": "api", "oauth_canary": "oauth"}.get(change, "chatgpt"),
+        api_key="fixture-explicit-key" if change == "api_mixed" else None,
+    )
+    if change == "blank_refresh":
+        raw = raw.replace(b"fixture-refresh-token", b"   ")
+    _add_batch_profile(profiles_root, "profile.two", raw)
+    entries = (
+        _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", False),
+        _batch_entry(
+            "fleet-second",
+            "profile.two",
+            "fixture-backend-wrong"
+            if change == "wrong_backend"
+            else "fixture-backend-second",
+            change != "api_mixed",
+        ),
+    )
+    authority = _open_authority(profiles_root, key_path)
+    try:
+        error = _assert_error_without_fd_leak(
+            authority, lambda: authority._qualify_openai_profile_batch(entries)
+        )
+        assert (
+            error.code
+            == {
+                "wrong_backend": "credential_identity_mismatch",
+                "duplicate_actual_backend": "credential_identity_mismatch",
+                "missing_refresh": "credential_canary_not_refreshable",
+                "blank_refresh": "credential_canary_not_refreshable",
+                "api_mixed": "credential_api_key_not_qualified",
+                "api_mode": "invalid_auth_json",
+                "oauth_canary": "credential_canary_not_refreshable",
+            }[change]
+        )
+        assert "fixture-backend" not in repr(error) + str(error)
+        assert "fixture-access-token" not in repr(error) + str(error)
+        assert "fixture-explicit-key" not in repr(error) + str(error)
+    finally:
+        authority.close()
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "fleet",
+        "profile",
+        "backend",
+        "ref-shape",
+        "profile-shape",
+        "backend-shape",
+        "canary-shape",
+        "batch-shape",
+        "row-shape",
+        "batch-limit",
+        "batch-empty",
+        "multiple-canaries",
+    ],
+)
+def test_operator_rejects_ambiguous_or_malformed_batch_before_credential_read(
+    tmp_path, monkeypatch, defect
+):
+    profiles_root, key_path, _ = _authority_layout(tmp_path)
+    authority = _open_authority(profiles_root, key_path)
+    first = _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True)
+    second = _batch_entry(
+        {"fleet": "fleet-first", "ref-shape": "../fleet"}.get(defect, "fleet-second"),
+        {"profile": PROFILE_ID, "profile-shape": "../profile"}.get(
+            defect, "profile.two"
+        ),
+        {"backend": "fixture-backend-first", "backend-shape": "bad identity"}.get(
+            defect, "fixture-backend-second"
+        ),
+        1 if defect == "canary-shape" else defect == "multiple-canaries",
+    )
+    entries = (first, second)
+    if defect == "batch-shape":
+        entries = list(entries)
+    elif defect == "row-shape":
+        entries = (first, object())
+    elif defect == "batch-limit":
+        entries = (
+            first,
+            *(
+                _batch_entry(
+                    f"fleet-{index}", f"profile.{index}", f"backend-{index}", False
+                )
+                for index in range(64)
+            ),
+        )
+    elif defect == "batch-empty":
+        entries = ()
+
+    def forbidden_read(*_args):
+        pytest.fail("unvalidated batch attempted to read credential data")
+
+    monkeypatch.setattr(authority_module.os, "pread", forbidden_read)
+    try:
+        _assert_error_without_fd_leak(
+            authority, lambda: authority._qualify_openai_profile_batch(entries)
+        )
+    finally:
+        authority.close()
+
+
+def test_operator_batch_keeps_fd_pinned_until_final_auth_identity_check(
+    tmp_path, monkeypatch
+):
+    profiles_root, key_path, auth = _authority_layout(tmp_path)
+    raw = _openai_fixture("fixture-backend-first")
+    auth.write_bytes(raw)
+    authority = _open_authority(profiles_root, key_path)
+    auth_inode = auth.stat().st_ino
+    real_lseek = authority_module.os.lseek
+    replaced = False
+
+    def replace_before_recheck(fd, offset, whence):
+        nonlocal replaced
+        if not replaced and os.fstat(fd).st_ino == auth_inode:
+            auth.rename(auth.with_suffix(".original"))
+            _private_file(auth, raw)
+            replaced = True
+        return real_lseek(fd, offset, whence)
+
+    monkeypatch.setattr(authority_module.os, "lseek", replace_before_recheck)
+    try:
+        error = _assert_error_without_fd_leak(
+            authority,
+            lambda: authority._qualify_openai_profile_batch(
+                (
+                    _batch_entry(
+                        "fleet-first", PROFILE_ID, "fixture-backend-first", True
+                    ),
+                )
+            ),
+        )
+        assert replaced and error.code == "credential_layout_drifted"
+    finally:
+        authority.close()
+
+
+def test_operator_qualification_keeps_public_binding_and_admin_ingress_contracts(
+    tmp_path,
+):
+    profiles_root, key_path, auth = _authority_layout(tmp_path)
+    mixed = _openai_fixture(
+        "fixture-backend-first", can_refresh=False, api_key="fixture-explicit-key"
+    )
+    auth.write_bytes(mixed)
+    authority = _open_authority(profiles_root, key_path)
+    try:
+        assert validate_openai_auth_json(
+            mixed, expected_account_id="fixture-backend-first"
+        )
+        binding = authority.attest(PROFILE_ID)
+        fd = authority.project(
+            PROFILE_ID, binding.binding_id, GENERATION, PROVIDER
+        ).fds[0]
+        try:
+            assert os.read(fd, len(mixed)) == mixed
+        finally:
+            os.close(fd)
+        _assert_error_without_fd_leak(
+            authority,
+            lambda: authority._qualify_openai_profile_batch(
+                (
+                    _batch_entry(
+                        "fleet-first", PROFILE_ID, "fixture-backend-first", True
+                    ),
+                )
+            ),
+        )
+    finally:
+        authority.close()
+
+
+def test_read_only_operator_batch_may_omit_active_canary(tmp_path):
+    profiles_root, key_path, auth = _authority_layout(tmp_path)
+    auth.write_bytes(_openai_fixture("fixture-backend-first", can_refresh=False))
+    authority = _open_authority(profiles_root, key_path)
+    try:
+        assert authority._qualify_openai_profile_batch(
+            (_batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", False),)
+        ) == (("fleet-first", authority.attest(PROFILE_ID)),)
+    finally:
+        authority.close()
+
+
+def test_operator_requires_exact_credential_authority():
+    class Subclass(CodexUsageCredentialAuthority):
+        pass
+
+    unsupported = object.__new__(Subclass)
+    entries = (_batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", False),)
+    with pytest.raises(
+        CredentialAuthorityError, match="invalid_credential_qualification"
+    ):
+        unsupported._qualify_openai_profile_batch(entries)
+
+
+def test_operator_accepts_the_maximum_number_of_distinct_fleet_accounts(tmp_path):
+    profiles_root, key_path, auth = _authority_layout(tmp_path)
+    auth.write_bytes(_openai_fixture("fixture-backend-first"))
+    entries = [_batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True)]
+    for index in range(63):
+        profile_id = f"profile.{index}"
+        backend_id = f"fixture-backend-{index}"
+        _add_batch_profile(
+            profiles_root, profile_id, _openai_fixture(backend_id, can_refresh=False)
+        )
+        entries.append(_batch_entry(f"fleet-{index}", profile_id, backend_id, False))
+    authority = _open_authority(profiles_root, key_path)
+    try:
+        before = _fd_count()
+        results = authority._qualify_openai_profile_batch(tuple(entries))
+        assert _fd_count() == before
+        assert tuple(ref for ref, _ in results) == tuple(
+            entry.fleet_account_ref for entry in entries
+        )
+    finally:
+        authority.close()
