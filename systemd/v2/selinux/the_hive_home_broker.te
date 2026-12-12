@@ -149,6 +149,8 @@ allow init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file { get
 allowxperm init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file ioctl 0x542a;
 # The native launcher handoff verifies the broker invocation in PID1.
 allow the_hive_home_broker_t the_hive_v2_broker_unit_t:service status;
+# Read back the live broker process label through its pinned process descriptor.
+allow the_hive_home_broker_t self:process getattr;
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:service { start status stop };
 # The broker rechecks the digest of the installed Gateway and the configured
