@@ -20,7 +20,7 @@ PRODUCER_NOW = datetime(2026, 8, 31, 12, 1, tzinfo=UTC)
 PRODUCER_ROOT = Path(
     os.environ.get("THE_HIVE_TEST_CODEX_USAGE_ROOT", "/home/teladi/Projekte/codex-usage/repo")
 )
-PRODUCER_COMMIT = "9e3f55e825f6aaa110af34b4647f57fb2ba78b3d"
+PRODUCER_COMMIT = "bd6b28f023b3d7e73d22bd30a96eb252b16ab8f2"
 PRODUCER_SOURCE_FILES = (
     "pyproject.toml",
     "src/codex_usage/__init__.py",
@@ -204,20 +204,24 @@ def refresh_current_binding(paths: dict[str, Path]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "remaining", "reset_at", "stale", "short_remaining", "expected"),
+    ("status", "remaining", "reset_at", "stale", "short_remaining", "expected", "with_failed_peer"),
     (
-        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0),
-        ("partial", 72.0, "2026-09-02T12:00:00Z", False, None, None),
-        ("ok", 0.0, "2026-09-02T12:00:00Z", False, None, None),
-        ("ok", 72.0, "2026-08-31T12:00:30Z", False, None, None),
-        ("ok", 72.0, "2026-09-09T12:00:00Z", False, None, None),
-        ("ok", 72.0, "2026-09-02T12:00:00Z", True, None, None),
-        ("ok", 72.0, "2026-09-02T12:00:00Z", False, 0.0, None),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, False),
+        ("partial", 72.0, "2026-09-02T12:00:00Z", False, None, None, False),
+        ("ok", 0.0, "2026-09-02T12:00:00Z", False, None, None, False),
+        ("ok", 72.0, "2026-08-31T12:00:30Z", False, None, None, False),
+        ("ok", 72.0, "2026-09-09T12:00:00Z", False, None, None, False),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", True, None, None, False),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, 0.0, None, False),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, True),
     ),
-    ids=("fresh-no-trend", "partial-account", "exhausted", "elapsed", "outside-window", "stale", "short-window-exhausted"),
+    ids=(
+        "fresh-no-trend", "partial-account", "exhausted", "elapsed", "outside-window",
+        "stale", "short-window-exhausted", "stale-failed-peer",
+    ),
 )
 def test_current_weekly_quota_is_independent_of_missing_forecast(
-    status, remaining, reset_at, stale, short_remaining, expected
+    status, remaining, reset_at, stale, short_remaining, expected, with_failed_peer
 ) -> None:
     document = {
         "accounts": [
@@ -252,12 +256,33 @@ def test_current_weekly_quota_is_independent_of_missing_forecast(
             "used_percent": 100.0 - short_remaining,
             "window_seconds": 18000,
         })
-    accounts, aggregate, _, _ = usage_snapshot._payload_v2(canonical(document), PRODUCER_NOW)
+    if with_failed_peer:
+        document["accounts"].append({
+            "account_id": "synthetic-beta",
+            "freshness": {
+                "captured_at": "2026-08-31T12:00:00Z",
+                "fresh_until": "2026-08-31T12:15:00Z",
+                "stale": True,
+            },
+            "limits": [],
+            "status": "error",
+            "tracker_evidence": [],
+        })
+    accounts, aggregate, captured_at, generated_at = usage_snapshot._payload_v2(
+        canonical(document), PRODUCER_NOW
+    )
 
     assert aggregate == ("stale" if stale else "partial")
     assert accounts[0].tracker_evidence == ()
-    quota = accounts[0].current_quota
+    evidence = usage_snapshot.UsageEvidenceV2(accounts, aggregate, captured_at, generated_at)
+    quota = usage_snapshot.current_account_quota(
+        evidence, account_id="synthetic-alpha", now=PRODUCER_NOW
+    )
     assert (quota.weekly_remaining if quota is not None else None) == expected
+    if with_failed_peer:
+        assert usage_snapshot.current_account_quota(
+            evidence, account_id="synthetic-beta", now=PRODUCER_NOW
+        ) is None
 
 
 def test_d300_pinned_producer_06542_golden_generation_is_complete(
@@ -289,16 +314,16 @@ def test_d300_pinned_producer_06542_golden_generation_is_complete(
 
     assert result.generation_id == pointer["current_generation_id"]
     assert active["version"] == "0.6.542"
-    assert active["release_id"] == "0.6.542-f4d47817e82282de"
+    assert active["release_id"] == "0.6.542-6484bbb4b53aebeb"
     assert (
         active["source_manifest_sha256"]
-        == "f4d47817e82282def715db2f35310878e0c7b0c03e87137e83f077501bf877d2"
+        == "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
     )
     assert binding["usage_binding"]["producer_version"] == "0.6.542"
-    assert binding["usage_binding"]["release_id"] == "0.6.542-f4d47817e82282de"
+    assert binding["usage_binding"]["release_id"] == "0.6.542-6484bbb4b53aebeb"
     assert (
         binding["usage_binding"]["source_manifest_sha256"]
-        == "f4d47817e82282def715db2f35310878e0c7b0c03e87137e83f077501bf877d2"
+        == "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
     )
 
 

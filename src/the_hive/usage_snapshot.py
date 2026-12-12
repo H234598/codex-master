@@ -47,9 +47,9 @@ _TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _HEX_RE = re.compile(r"^[0-9a-f]{64}$")
 _PRODUCER_VERSION = "0.6.542"
 _PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "f4d47817e82282def715db2f35310878e0c7b0c03e87137e83f077501bf877d2"
+    "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
 )
-_PRODUCER_RELEASE_ID = "0.6.542-f4d47817e82282de"
+_PRODUCER_RELEASE_ID = "0.6.542-6484bbb4b53aebeb"
 _HISTORICAL_PRODUCER_IDENTITIES = (
     (
         "0.6.542-a3e7e9bad9e2a02b",
@@ -2429,6 +2429,7 @@ def _payload_v2(
     account_ids: set[str] = set()
     captured_values: set[datetime] = set()
     stale = False
+    has_fresh_observation = False
     partial = False
     for raw_account in raw_accounts:
         if type(raw_account) is not dict:
@@ -2573,8 +2574,11 @@ def _payload_v2(
             )
         if status not in {"ok", "partial"} and (limits or trackers):
             raise _Invalid()
-        if freshness["stale"] is True or now > fresh_until:
+        account_stale = freshness["stale"] or now > fresh_until
+        if account_stale:
             stale = True
+        elif status in {"ok", "partial"}:
+            has_fresh_observation = True
         if status != "ok" or any(
             key not in trackers or trackers[key].coverage != "complete"
             for key in limits
@@ -2622,7 +2626,10 @@ def _payload_v2(
                 current_quota,
             )
         )
-    status: ReaderStatus = "stale" if stale else "partial" if partial else "complete"
+    if stale and not has_fresh_observation:
+        status: ReaderStatus = "stale"
+    else:
+        status = "partial" if stale or partial else "complete"
     return (
         tuple(sorted(accounts, key=lambda account: account.account_id)),
         status,
