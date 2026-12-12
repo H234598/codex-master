@@ -29560,9 +29560,12 @@ def call_tool(
             operation="agent_start",
             allow_broad_selector=bool_arg(args, "allow_broad_selector", False),
         )
-        result = multi_agent_result(
-            selected,
-            lambda agent: call_agent_lifecycle(
+        agent_class = args.get("class")
+        requested_class = agent_class if isinstance(agent_class, str) else None
+
+        def start_selected_agent(agent: str) -> dict[str, Any]:
+            _reject_legacy_teamlead_start_target(requested_class)
+            return call_agent_lifecycle(
                 agent,
                 lambda: _call_with_resource_gate_composer(
                     lambda: _start_agent_with_lease_unlocked(
@@ -29570,9 +29573,7 @@ def call_tool(
                         args.get("cwd"),
                         args.get("prompt"),
                         allow_unauthenticated=allow_unauthenticated,
-                        agent_class=args.get("class")
-                        if isinstance(args.get("class"), str)
-                        else None,
+                        agent_class=requested_class,
                         lifecycle=args.get("lifecycle")
                         if isinstance(args.get("lifecycle"), str)
                         else None,
@@ -29592,8 +29593,9 @@ def call_tool(
                         ),
                     )
                 ),
-            ),
-        )
+            )
+
+        result = multi_agent_result(selected, start_selected_agent)
         result["broad_selection"] = broad_selection
         return result
     if name == "agent_stop":

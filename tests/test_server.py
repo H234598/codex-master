@@ -24566,13 +24566,14 @@ google_accounts:
                     "agent": "a1",
                     "prompt": "TASK",
                     "name": "Seraphina",
-                    "class": "teamleiterin",
+                    "class": "arbeitsbiene",
                     "confirm_home_refresh": True,
                 },
                 principal_class="koenigin",
             )
 
         self.assertEqual(start.call_args.kwargs["name"], "Seraphina")
+        self.assertEqual(start.call_args.kwargs["agent_class"], "arbeitsbiene")
         self.assertTrue(start.call_args.kwargs["confirm_home_refresh"])
 
     def test_start_reuses_existing_sufficient_effort_on_implicit_request(self) -> None:
@@ -32832,7 +32833,7 @@ google_accounts:
         routing.assert_not_called()
         lease_start.assert_not_called()
 
-    def test_masterjet_agent_start_reports_legacy_teamlead_target_without_auth_or_routing(
+    def test_masterjet_agent_start_rejects_legacy_teamlead_before_lifecycle_or_resources(
         self,
     ) -> None:
         with (
@@ -32846,7 +32847,12 @@ google_accounts:
                 server_module,
                 "call_agent_lifecycle",
                 side_effect=lambda _agent, callback: callback(),
-            ),
+            ) as lifecycle,
+            patch.object(
+                server_module,
+                "_call_with_resource_gate_composer",
+                side_effect=lambda callback: callback(),
+            ) as resources,
             patch.object(server_module, "require_fleet_recovery_ready"),
             patch.object(
                 server_module, "require_authenticated_agent_for_mutation"
@@ -32869,6 +32875,9 @@ google_accounts:
         self.assertEqual(
             result["results"][0]["error"], "dynamic_teamlead_legacy_target_forbidden"
         )
+        self.assertEqual(result["broad_selection"], {"required": False})
+        lifecycle.assert_not_called()
+        resources.assert_not_called()
         auth.assert_not_called()
         routing.assert_not_called()
 
