@@ -33,6 +33,7 @@ from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
 
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
+V1_CA_BUNDLE_CREDENTIAL = "the-hive-v1-ca-bundle.pem"
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_PEER_CONTEXT = 1024  # Python's bytes-form getsockopt bound.
 
@@ -193,6 +194,9 @@ def exec_attested_agent_start(
             if require_openai_relay:
                 environment["HTTPS_PROXY"] = receive_v1_proxy_permission(
                     channel, deadline_ns
+                )
+                environment["SSL_CERT_FILE"] = (
+                    f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
                 )
             with _replace_stdio(channel):
                 finish_verification()

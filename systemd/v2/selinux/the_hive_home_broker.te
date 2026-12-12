@@ -88,6 +88,8 @@ type the_hive_v1_agent_binding_source_t;
 typeattribute the_hive_v1_agent_binding_source_t file_type;
 type the_hive_v1_agent_binding_t;
 typeattribute the_hive_v1_agent_binding_t file_type;
+type the_hive_v1_ca_bundle_t;
+typeattribute the_hive_v1_ca_bundle_t file_type;
 
 type the_hive_v1_openai_relay_t;
 typeattribute the_hive_v1_openai_relay_t domain;
@@ -243,9 +245,10 @@ allow the_hive_agent_t pidfs_t:filesystem getattr;
 # The launcher makes an unconnected socket solely for SO_NETNS_COOKIE.
 allow the_hive_agent_t self:tcp_socket { create getopt };
 type_transition init_t var_run_t:file the_hive_v1_agent_binding_t "v1-agent-start";
+type_transition init_t var_run_t:file the_hive_v1_ca_bundle_t "the-hive-v1-ca-bundle.pem";
 allow init_t the_hive_v1_agent_binding_source_t:file { getattr open read };
-allow init_t the_hive_v1_agent_binding_t:file { create getattr open read setattr unlink write };
-allow the_hive_agent_t the_hive_v1_agent_binding_t:file { getattr open read };
+allow init_t { the_hive_v1_agent_binding_t the_hive_v1_ca_bundle_t }:file { create getattr open read setattr unlink write };
+allow the_hive_agent_t { the_hive_v1_agent_binding_t the_hive_v1_ca_bundle_t }:file { getattr open read };
 
 # Linux mediates SCM_RIGHTS reception of an O_PATH Home FD as a base
 # directory ioctl check. Limit extended permission to the unused command 0x0000.

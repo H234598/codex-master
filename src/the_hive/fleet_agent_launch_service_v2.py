@@ -11,7 +11,7 @@ import stat
 import sys
 from time import monotonic_ns
 
-from the_hive.fleet_agent_launch_v2 import launch_prepared_v1
+from the_hive.fleet_agent_launch_v2 import V1_CA_BUNDLE_CREDENTIAL, launch_prepared_v1
 from the_hive.fleet_agent_launcher import (
     LauncherError,
     _AgentStartLocalPins,
@@ -37,6 +37,7 @@ _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _INVOCATION = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_PREPARATION_BYTES = 2048
+_MAX_CA_BUNDLE_BYTES = 1 << 20
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _PID_FS_MAGIC = 0x50494446
 _BROKER_SOCKET_CONTEXT = "system_u:system_r:the_hive_home_broker_t:s0"
@@ -139,6 +140,20 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
     raise LauncherError("agent launch preparation invalid")
 
 
+def _credential_size(descriptor: int, owners: set[int], limit: int) -> int:
+    info = os.fstat(descriptor)
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid not in owners
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) not in (0o400, 0o440)
+        or not 0 < info.st_size <= limit
+        or not os.fstatvfs(descriptor).f_flag & os.ST_RDONLY
+    ):
+        raise LauncherError("agent launch credential unavailable")
+    return info.st_size
+
+
 def _read_launcher_preparation(unit: str) -> AgentLauncherPreparationV2:
     if os.environ.get("CREDENTIALS_DIRECTORY") != f"/run/credentials/{unit}":
         raise LauncherError("agent launch credential unavailable")
@@ -158,19 +173,12 @@ def _read_launcher_preparation(unit: str) -> AgentLauncherPreparationV2:
                 or not os.fstatvfs(directory).f_flag & os.ST_RDONLY
             ):
                 raise LauncherError("agent launch credential unavailable")
+            with _open(V1_CA_BUNDLE_CREDENTIAL, _FILE_FLAGS, directory) as certificate:
+                _credential_size(certificate, owners, _MAX_CA_BUNDLE_BYTES)
             with _open(_LAUNCH_CREDENTIAL, _FILE_FLAGS, directory) as descriptor:
-                file_info = os.fstat(descriptor)
-                if (
-                    not stat.S_ISREG(file_info.st_mode)
-                    or file_info.st_uid not in owners
-                    or file_info.st_nlink != 1
-                    or stat.S_IMODE(file_info.st_mode) not in (0o400, 0o440)
-                    or not 0 < file_info.st_size <= _MAX_PREPARATION_BYTES
-                    or not os.fstatvfs(descriptor).f_flag & os.ST_RDONLY
-                ):
-                    raise LauncherError("agent launch credential unavailable")
+                size = _credential_size(descriptor, owners, _MAX_PREPARATION_BYTES)
                 raw = os.pread(descriptor, _MAX_PREPARATION_BYTES + 1, 0)
-                if len(raw) != file_info.st_size:
+                if len(raw) != size:
                     raise LauncherError("agent launch credential unavailable")
     return decode_agent_launcher_preparation(raw)
 

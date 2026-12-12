@@ -205,11 +205,22 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
             os.fstat(pidfd)
 
 
-def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch):
+@pytest.mark.parametrize("relay", [False, True])
+def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch, relay):
     owner_fds = []
     executable_fds = []
     argv = ("/unused/path", "--no-daemon")
     environment = (("HOME", "/bound/home"),)
+    expected = SimpleNamespace(unit_name=r"the-hive-agent@c1\x2cc9.service")
+    proxy = "http://127.0.0.1:2026"
+    env_for_exec = {"HOME": "/bound/home", "SQLITE_TMPDIR": "/bound/home"}
+    if relay:
+        env_for_exec.update(
+            HTTPS_PROXY=proxy,
+            SSL_CERT_FILE=(
+                f"/run/credentials/{expected.unit_name}/{native.V1_CA_BUNDLE_CREDENTIAL}"
+            ),
+        )
     held = []
     checked = []
 
@@ -254,26 +265,25 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch)
         assert os.path.samestat(os.fstat(fd), executable_fds[0])
         assert not os.get_inheritable(fd)
         assert passed_argv == argv
-        assert passed_environment == {
-            "HOME": "/bound/home",
-            "SQLITE_TMPDIR": "/bound/home",
-        }
+        assert passed_environment == env_for_exec
         raise OSError("private failure")
 
     monkeypatch.setattr(native, "_prepare_agent_start_launch", prepare)
     monkeypatch.setattr(native, "_lease_root_stdio", stdio)
     monkeypatch.setattr(native, "_replace_stdio", lambda _: nullcontext())
+    monkeypatch.setattr(native, "receive_v1_proxy_permission", lambda *_: proxy)
     monkeypatch.setattr(native.os, "execve", execve)
     with pytest.raises(
         LauncherError, match="^agent start native exec failed$"
     ) as caught:
         native.exec_attested_agent_start(
-            None,
+            expected,
             attested(),
             pins=None,
             responder=_RESPONDER,
             verify_responder=lambda *_args, **_kwargs: True,
             deadline_ns=monotonic_ns() + 2_000_000_000,
+            require_openai_relay=relay,
         )
     assert caught.value.__suppress_context__
     assert len(owner_fds) == 1
