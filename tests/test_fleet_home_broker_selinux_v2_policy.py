@@ -47,7 +47,14 @@ def test_v2_socket_boundaries() -> None:
     assert {rule for rule in rules if rule[0] == AGENT and rule[3] == "connectto"} == {
         (AGENT, BROKER, "unix_stream_socket", "connectto"),
     }
-    assert (BROKER, "init_t", "unix_stream_socket", "accept") in rules
+    assert {
+        rule for rule in rules if rule[:3] == ("init_t", BROKER, "unix_stream_socket")
+    } == {
+        ("init_t", BROKER, "unix_stream_socket", permission)
+        for permission in ("bind", "create", "listen", "setopt")
+    }
+    assert (BROKER, "self", "unix_stream_socket", "accept") in rules
+    assert (BROKER, "init_t", "fd", "use") in rules
     assert (AGENT, BROKER, "fd", "use") in rules
 
 

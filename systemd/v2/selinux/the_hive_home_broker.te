@@ -83,19 +83,19 @@ allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open 
 allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr map open read rename setattr unlink write };
 allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 
-# Linux mediates UNIX SEQPACKET through the unix_stream_socket class.
-# The path-label rules do not authorize a connectto to every init_t socket.
+# Systemd creates the SEQPACKET listener with the broker service context.
+# Linux mediates it through unix_stream_socket, separately from the path label.
 type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
 allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr remove_name search write };
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
-allow the_hive_home_broker_t init_t:unix_stream_socket { accept getattr getopt read setopt shutdown write };
+allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
 allow the_hive_agent_t the_hive_home_broker_runtime_t:dir search;
 allow the_hive_agent_t the_hive_home_broker_socket_t:sock_file write;
 allow the_hive_agent_t self:unix_stream_socket { connect create getattr getopt read setopt shutdown write };
 allow the_hive_agent_t the_hive_home_broker_t:fd use;
 
-# The stdio listener is created by the broker, so connectto is to that domain.
+# The broker uses its own socket domain for both activation and native stdio.
 type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_stdio_t "v1-stdio.sock";
 allow the_hive_home_broker_t the_hive_home_broker_runtime_t:dir { add_name getattr open remove_name search write };
 allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink };
