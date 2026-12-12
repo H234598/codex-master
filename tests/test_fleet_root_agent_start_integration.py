@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+import fcntl
 import os
 from pathlib import Path
 from queue import Empty, Queue
@@ -47,7 +48,16 @@ from the_hive.fleet_root_runtime_host import (
     RootHostParticipantBinding,
 )
 
-from test_dynamic_teamlead_coordinator import snapshot as registry_snapshot
+from test_dynamic_teamlead_a3_registry import (
+    _fleet_bytes,
+    _root_store,
+    _write_private_fixture,
+)
+from test_dynamic_teamlead_coordinator import (
+    profile_binding,
+    snapshot as registry_snapshot,
+    teamlead_request,
+)
 from test_dynamic_teamlead_systemd_dbus import (
     JOB_PATH,
     MANAGER,
@@ -355,6 +365,14 @@ class _PreparedStartSource:
         self.parent_closes = []
         self.after_preparation = lambda selection: selection
 
+    @contextmanager
+    def lease_current_selection(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        yield
+
+    def verify_current_selection(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+
     def read_current_binding(self, *, deadline_ns):
         assert monotonic_ns() < deadline_ns
         self.binding_reads += 1
@@ -397,6 +415,22 @@ def _assert_no_agent_start_reply(client):
     "outcome",
     [
         "early-claim",
+        "pool-selection",
+        "pool-stale",
+        "pool-binding-generation",
+        "pool-disabled",
+        "pool-principal-disabled",
+        "pool-foreign",
+        "pool-account",
+        "pool-profile",
+        "pool-credential",
+        "pool-model",
+        "pool-terra",
+        "pool-effort",
+        "pool-busy",
+        "pool-bytes-drift",
+        "pool-lock-drift",
+        "pool-host-loss",
         "close-fresh",
         "blocking-listener",
         "kernel-blocking-listener",
@@ -594,7 +628,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         )
 
     def observe_peer_label(_options):
-        if outcome == "registry-loss-peer":
+        if outcome in {"registry-loss-peer", "pool-host-loss"}:
             lose_registry()
         return f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode() + b"\0"
 
@@ -653,6 +687,63 @@ def test_private_root_owner_runs_one_prepared_attempt(
         _EXECUTABLE,
     )
     source = _PreparedStartSource(selection, parent)
+    pool_selection = outcome.startswith("pool-")
+    pool_denied_before_effect = pool_selection and outcome not in {
+        "pool-selection",
+        "pool-bytes-drift",
+        "pool-lock-drift",
+        "pool-host-loss",
+    }
+    pool_store = None
+    if pool_selection:
+        request = teamlead_request(reasoning="low")
+        credential = profile_binding(profile_id="synthetic-profile")
+        (account,) = snapshot.accounts
+        selected = replace(principal, profile_id="synthetic-profile", reasoning="low")
+        snapshot = replace(snapshot, runtime_principals=(selected,))
+        if outcome == "pool-stale":
+            snapshot = replace(snapshot, generation=snapshot.generation + 1)
+        elif outcome == "pool-binding-generation":
+            selection = replace(selection, snapshot_generation=snapshot.generation + 1)
+        elif outcome == "pool-disabled":
+            snapshot = replace(snapshot, accounts=(replace(account, enabled=False),))
+        elif outcome == "pool-principal-disabled":
+            snapshot = replace(
+                snapshot, runtime_principals=(replace(selected, enabled=False),)
+            )
+        elif outcome == "pool-foreign":
+            selection = replace(
+                selection,
+                logical_principal_id="tl-" + "7" * 32,
+                identity=replace(identity, agent_id="tl-" + "7" * 32),
+            )
+        elif outcome == "pool-account":
+            request = replace(request, account_id="another-account")
+            other = replace(
+                account,
+                account_id="another-account",
+                credential_binding_id="hmac-sha256:" + "3" * 64,
+            )
+            snapshot = replace(snapshot, accounts=(account, other))
+        elif outcome == "pool-profile":
+            credential = replace(credential, profile_id="different-profile")
+        elif outcome == "pool-credential":
+            credential = replace(
+                credential, credential_binding_id="hmac-sha256:" + "8" * 64
+            )
+        elif outcome == "pool-model":
+            request = replace(request, model="gpt-6-astra")
+        elif outcome == "pool-terra":
+            request = replace(request, model="gpt-6.1-terra")
+        elif outcome == "pool-effort":
+            request = replace(request, reasoning="medium")
+        pool_root = tmp_path / "pool-state"
+        pool_root.mkdir(mode=0o700)
+        pool_lock = pool_root / ".hive-state.lock"
+        pool_document = pool_root / "registry.json"
+        _write_private_fixture(pool_lock)
+        _write_private_fixture(pool_document, _fleet_bytes(snapshot))
+        pool_store = _root_store(pool_root)
     binding_read = Event()
     release_binding = Event()
     if outcome == "name-loss":
@@ -678,8 +769,14 @@ def test_private_root_owner_runs_one_prepared_attempt(
         return FdStat(actual.dev, actual.ino, actual.mode, 0, 0)
 
     def close_home(fd):
-        closed_home.append(fd)
-        os.close(fd)
+        try:
+            if outcome == "pool-selection":
+                assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            closed_home.append(fd)
+            os.close(fd)
 
     pending_operations = SimpleNamespace(
         monotonic_ns=monotonic_ns, fstat=project_home_stat, close=close_home
@@ -734,10 +831,15 @@ def test_private_root_owner_runs_one_prepared_attempt(
         "name-loss",
         "binding-drift",
         "registry-loss-peer",
+        "pool-bytes-drift",
+        "pool-lock-drift",
+        "pool-host-loss",
     }
     unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
     with listener, agent_end, ThreadPoolExecutor(max_workers=3) as pool:
         root_fd = os.open(root, os.O_DIRECTORY | os.O_CLOEXEC)
+        parent_fd = None
+        pool_lock_fd = None
         attempt = None
         root_result = None
         foreign = None
@@ -753,6 +855,20 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     MCS,
                     deadline_ns=deadline_ns,
                 ).result(timeout=3)
+                if pool_selection:
+                    parent_fd = os.open(parent, os.O_DIRECTORY | os.O_CLOEXEC)
+                    parent_stat = _fd_stat(parent_fd)
+                    parent_identity = DirectoryIdentity(
+                        parent_stat.dev, parent_stat.ino, parent_stat.mode
+                    )
+                    source = system_bus._RootRegistryAgentStartSource(
+                        pool_store,
+                        request,
+                        credential,
+                        selection,
+                        parent_fd,
+                        parent_identity,
+                    )
                 attempt = system_bus._RootAgentStartAttempt(
                     source,
                     activity,
@@ -781,6 +897,15 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     assert observer_connection.closes == 0 and not job_closes
                 elif invalid_listener:
                     assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                elif pool_denied_before_effect:
+                    if outcome == "pool-busy":
+                        pool_lock_fd = os.open(pool_lock, os.O_RDONLY | os.O_CLOEXEC)
+                        fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                    assert not opened_home and not job_handoffs and not accept_attempts
+                    assert not manager.observe_methods
+                    assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                    return
                 else:
                     root_result = pool.submit(attempt.run)
                     subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
@@ -809,6 +934,24 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         )
                         assert request.get_serial() > 0
                         assert job_handoffs == [request.get_serial()]
+                        if pool_selection:
+                            pool_lock_fd = os.open(
+                                pool_lock, os.O_RDONLY | os.O_CLOEXEC
+                            )
+                            with pytest.raises(BlockingIOError):
+                                fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            with pytest.raises(system_bus.RootSystemBusError):
+                                source.read_current_binding(deadline_ns=deadline_ns)
+                            if outcome == "pool-bytes-drift":
+                                changed = replace(
+                                    snapshot, generation=snapshot.generation + 1
+                                )
+                                _write_private_fixture(
+                                    pool_document, _fleet_bytes(changed)
+                                )
+                            elif outcome == "pool-lock-drift":
+                                pool_lock.rename(pool_root / "old-lock")
+                                _write_private_fixture(pool_lock)
 
                         if outcome == "cancel-while-polling":
                             assert listener_polled.wait(3)
@@ -928,7 +1071,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 reply_active_state(manager, "active")
                         expected = (
                             (2, "started", "none")
-                            if outcome == "early-claim"
+                            if outcome in {"early-claim", "pool-selection"}
                             else unavailable
                         )
                         assert root_result.result(timeout=3) == expected
@@ -936,6 +1079,23 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     with pytest.raises(Empty):
                         manager.calls.get_nowait()
                     assert pool.submit(attempt.run).result(timeout=3) == unavailable
+            if pool_selection:
+                assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                if outcome == "pool-selection":
+                    read_after_exit = pool.submit(
+                        source.read_current_binding, deadline_ns=deadline_ns
+                    )
+                    with pytest.raises(system_bus.RootSystemBusError):
+                        read_after_exit.result(timeout=3)
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_UN)
+                    replacement = replace(snapshot, generation=snapshot.generation + 1)
+                    assert (
+                        pool_store.commit_snapshot(
+                            replacement, expected_generation=snapshot.generation
+                        )
+                        == replacement
+                    )
             assert listener.fileno() >= 0 and listener.getsockname() == os.fsencode(
                 address
             )
@@ -975,6 +1135,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
                 if root_result is not None:
                     root_result.result(timeout=8)
             finally:
+                if pool_lock_fd is not None:
+                    os.close(pool_lock_fd)
+                if parent_fd is not None:
+                    os.close(parent_fd)
                 os.close(root_fd)
                 host.end_principal_or_agent(activity)
 
@@ -982,9 +1146,11 @@ def test_private_root_owner_runs_one_prepared_attempt(
     assert len(accept_attempts) == expected_accepts
     assert len(accepted) == (0 if outcome == "accept-unavailable" else expected_accepts)
     assert all(connection.fileno() == -1 for connection in accepted)
-    assert len(source.parent_closes) == 1
+    if not pool_selection:
+        assert len(source.parent_closes) == 1
     assert len(closed_home) == 1 and set(closed_home) == opened_home
-    assert source.binding_reads == (1 if outcome in before_post else 2)
+    if not pool_selection:
+        assert source.binding_reads == (1 if outcome in before_post else 2)
     assert manager.observe_methods.count("GetUnitByPIDFD") == (
         0 if outcome in before_post else 2
     )
