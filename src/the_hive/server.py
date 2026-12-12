@@ -1214,6 +1214,7 @@ def build_agent_config(agent: str) -> dict[str, Any]:
 
 AGENTS = {agent: build_agent_config(agent) for agent in AGENT_IDS}
 _ACTIVE_AGENT_INVENTORY: InventorySnapshot | None = None
+_POOL_ONLY_AGENT_INVENTORY = InventorySnapshot((), {}, {}, {}, ())
 _ACTIVE_AGENT_INVENTORY_LOCK = threading.RLock()
 _ACTIVE_G_ALIAS_VIEW: tuple[int, Mapping[str, str]] | None = None
 _FLEET_STARTUP_ERROR: str | None = None
@@ -1904,12 +1905,7 @@ def _legacy_inventory() -> InventorySnapshot:
 
 
 def current_agent_inventory() -> InventorySnapshot:
-    with _ACTIVE_AGENT_INVENTORY_LOCK:
-        snapshot = _ACTIVE_AGENT_INVENTORY
-        fingerprint = _ACTIVE_AGENT_INVENTORY_FINGERPRINT
-    if snapshot is not None and fingerprint == _agent_config_fingerprint():
-        return snapshot
-    return _legacy_inventory()
+    return published_agent_inventory()[0]
 
 
 def merge_agent_inventories(*snapshots: InventorySnapshot) -> InventorySnapshot:
@@ -1943,7 +1939,11 @@ def published_agent_inventory() -> tuple[InventorySnapshot, bool]:
     with _ACTIVE_AGENT_INVENTORY_LOCK:
         snapshot = _ACTIVE_AGENT_INVENTORY
         fingerprint = _ACTIVE_AGENT_INVENTORY_FINGERPRINT
-    if snapshot is not None and fingerprint == _agent_config_fingerprint():
+    if snapshot is not None and (
+        snapshot is _POOL_ONLY_AGENT_INVENTORY
+        or fingerprint == _agent_config_fingerprint()
+    ):
+        # A pool-only V2 inventory does not depend on static agent settings.
         return snapshot, True
     return _legacy_inventory(), False
 
@@ -1960,6 +1960,8 @@ def effective_observation_inventory() -> tuple[InventorySnapshot | None, bool]:
     try:
         fleet = _readonly_fleet_service().load()
         if not fleet.series:
+            if type(fleet) is FleetSnapshotV2:
+                return _POOL_ONLY_AGENT_INVENTORY, True
             return published, False
         provider_inventory = build_inventory(fleet, AGENT_POOL_ROOT)
         preserved_configs = {"b92": AGENTS["b92"]} if "b92" in AGENTS else {}
@@ -42647,10 +42649,9 @@ def _terminate_bounded_process(process: subprocess.Popen[bytes]) -> None:
 
 
 def _publish_startup_fleet_inventory() -> None:
-    """Publish dynamic series only when the registry contains materialized series.
+    """Publish the registry-backed inventory, including an empty V2 pool.
 
-    Account-only bootstrap metadata must not replace the established native
-    a/b/c inventory with an empty snapshot.
+    An account-only V1 registry remains a bootstrap for the native inventory.
     """
 
     global _FLEET_STARTUP_ERROR
