@@ -127,18 +127,27 @@ def test_missing_kernel_scope_never_claims_activated_socket(binding, monkeypatch
     assert relay.main(binding.release_manifest_sha256) == 78
 
 
-def test_real_kernel_scope_denies_other_tcp_and_udp_ports_in_child():
+@pytest.mark.parametrize("mode", ["relay", "agent"])
+def test_real_kernel_scope_denies_other_tcp_and_udp_ports_in_child(mode):
     script = """
 import errno, socket, sys, threading
 sys.path.insert(0, sys.argv[1])
-from the_hive.fleet_openai_canary_relay_service import CanaryProxyError, restrict_relay_to_tls_port
+from the_hive.fleet_openai_canary_relay_service import (
+    CanaryProxyError, _restrict_tcp_connect_only, restrict_relay_to_tls_port,
+)
+mode, other_port, allowed_port = sys.argv[2], int(sys.argv[3]), int(sys.argv[4])
 try:
-    restrict_relay_to_tls_port()
+    if mode == "relay":
+        restrict_relay_to_tls_port()
+    else:
+        _restrict_tcp_connect_only(allowed_port)
 except CanaryProxyError:
     raise SystemExit(77)
 
 def check():
-    other_port = int(sys.argv[2])
+    if mode == "agent":
+        with socket.create_connection(('127.0.0.1', allowed_port), timeout=1):
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as tcp:
         assert tcp.connect_ex(('127.0.0.1', other_port)) == errno.EACCES
         try:
@@ -157,9 +166,11 @@ worker.start()
 worker.join()
 assert successful.is_set()
 """
-    with socket.socket() as listener:
+    with socket.socket() as listener, socket.socket() as allowed_listener:
         listener.bind(("127.0.0.1", 0))
         listener.listen()
+        allowed_listener.bind(("127.0.0.1", 0))
+        allowed_listener.listen()
         result = subprocess.run(
             [
                 sys.executable,
@@ -167,7 +178,9 @@ assert successful.is_set()
                 "-c",
                 script,
                 str(Path(relay.__file__).parents[1]),
+                mode,
                 str(listener.getsockname()[1]),
+                str(allowed_listener.getsockname()[1]),
             ],
             check=False,
             capture_output=True,

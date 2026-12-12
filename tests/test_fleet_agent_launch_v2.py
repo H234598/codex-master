@@ -205,14 +205,18 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
             os.fstat(pidfd)
 
 
-@pytest.mark.parametrize("relay", [False, True])
-def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch, relay):
+@pytest.mark.parametrize(
+    "relay, scope_available", [(False, True), (True, True), (True, False)]
+)
+def test_exec_releases_attested_home_and_execs_the_retained_fd_once(
+    monkeypatch, relay, scope_available
+):
     owner_fds = []
     executable_fds = []
     argv = ("/unused/path", "--no-daemon")
     environment = (("HOME", "/bound/home"),)
     expected = SimpleNamespace(unit_name=r"the-hive-agent@c1\x2cc9.service")
-    proxy = "http://127.0.0.1:2026"
+    proxy = "http://127.0.0.1:39777"
     env_for_exec = {"HOME": "/bound/home", "SQLITE_TMPDIR": "/bound/home"}
     if relay:
         env_for_exec.update(
@@ -223,6 +227,12 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch,
         )
     held = []
     checked = []
+    scoped_ports = []
+
+    def restrict_port(port):
+        scoped_ports.append(port)
+        if not scope_available:
+            raise ValueError("unavailable")
 
     @contextmanager
     def attested():
@@ -272,6 +282,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch,
     monkeypatch.setattr(native, "_lease_root_stdio", stdio)
     monkeypatch.setattr(native, "_replace_stdio", lambda _: nullcontext())
     monkeypatch.setattr(native, "receive_v1_proxy_permission", lambda *_: proxy)
+    monkeypatch.setattr(native, "_restrict_tcp_connect_only", restrict_port)
     monkeypatch.setattr(native.os, "execve", execve)
     with pytest.raises(
         LauncherError, match="^agent start native exec failed$"
@@ -286,9 +297,11 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch,
             require_openai_relay=relay,
         )
     assert caught.value.__suppress_context__
-    assert len(owner_fds) == 1
-    with pytest.raises(OSError):
-        os.fstat(owner_fds[0])
+    assert scoped_ports == ([39777] if relay else [])
+    assert len(owner_fds) == int(scope_available)
+    if scope_available:
+        with pytest.raises(OSError):
+            os.fstat(owner_fds[0])
 
 
 def test_expired_exec_attempt_does_not_enter_the_claim_lease():

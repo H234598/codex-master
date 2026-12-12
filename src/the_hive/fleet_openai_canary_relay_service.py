@@ -59,8 +59,8 @@ class _NetworkPort(ctypes.Structure):
     _fields_ = [("allowed_access", ctypes.c_uint64), ("port", ctypes.c_uint64)]
 
 
-def restrict_relay_to_tls_port() -> None:
-    """Apply the kernel port boundary to the process before claiming its socket."""
+def _restrict_tcp_connect_only(port: int) -> None:
+    """Permit connections to one TCP port and forbid binds and UDP traffic."""
     if sys.platform != "linux" or platform.machine() != "x86_64":
         raise CanaryProxyError("relay_kernel_port_scope_unavailable")
     libc = ctypes.CDLL(None, use_errno=True)
@@ -77,7 +77,7 @@ def restrict_relay_to_tls_port() -> None:
         | _LANDLOCK_CONNECT_SEND_UDP
     )
     access = _NetworkRuleset(0, handled)
-    allow = _NetworkPort(_LANDLOCK_CONNECT_TCP, 443)
+    allow = _NetworkPort(_LANDLOCK_CONNECT_TCP, port)
     fd = None
     try:
         fd = call(
@@ -103,6 +103,11 @@ def restrict_relay_to_tls_port() -> None:
     finally:
         if fd is not None and fd >= 0:
             os.close(fd)
+
+
+def restrict_relay_to_tls_port() -> None:
+    """Apply the kernel port boundary to the relay before claiming its socket."""
+    _restrict_tcp_connect_only(443)
 
 
 @dataclass(frozen=True, slots=True)

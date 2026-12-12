@@ -3,6 +3,7 @@ module the_hive_home_broker 2.0;
 require {
     type bin_t;
     type cgroup_t;
+    type ephemeral_port_t;
     type fs_t;
     type http_port_t;
     type init_t;
@@ -242,8 +243,10 @@ allow the_hive_agent_t cgroup_t:dir { getattr search };
 allow the_hive_agent_t init_t:unix_stream_socket { getattr read write };
 allow the_hive_agent_t { fs_t tmpfs_t }:filesystem getattr;
 allow the_hive_agent_t pidfs_t:filesystem getattr;
-# The launcher makes an unconnected socket solely for SO_NETNS_COOKIE.
-allow the_hive_agent_t self:tcp_socket { create getopt };
+# The v1 drop-in restricts the address to loopback in the attested private
+# namespace. Before exec the launcher limits the connection to the relay port.
+allow the_hive_agent_t self:tcp_socket { connect create getattr getopt read setopt shutdown write };
+allow the_hive_agent_t ephemeral_port_t:tcp_socket name_connect;
 type_transition init_t var_run_t:file the_hive_v1_agent_binding_t "v1-agent-start";
 type_transition init_t var_run_t:file the_hive_v1_ca_bundle_t "the-hive-v1-ca-bundle.pem";
 allow init_t the_hive_v1_agent_binding_source_t:file { getattr open read };

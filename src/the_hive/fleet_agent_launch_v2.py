@@ -29,6 +29,8 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 from the_hive.fleet_home_broker_protocol import AgentStartClaim, ChpbMessageKind
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
 from the_hive.fleet_home_broker_system import SOCKET_PATH
+from the_hive.fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
+from the_hive.fleet_openai_canary_relay_service import _restrict_tcp_connect_only
 from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
 
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
@@ -195,6 +197,7 @@ def exec_attested_agent_start(
                 environment["HTTPS_PROXY"] = receive_v1_proxy_permission(
                     channel, deadline_ns
                 )
+                _restrict_tcp_connect_only(OPENAI_CANARY_LISTEN_ADDRESS[1])
                 environment["SSL_CERT_FILE"] = (
                     f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
                 )
