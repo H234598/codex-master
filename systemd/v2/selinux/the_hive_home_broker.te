@@ -22,7 +22,7 @@ require {
     role system_r;
     class process { getattr transition };
     class process2 nnp_transition;
-    class file { append create entrypoint execute getattr ioctl lock map open read relabelfrom relabelto rename setattr unlink write };
+    class file { append create entrypoint execute execute_no_trans getattr ioctl lock map open read relabelfrom relabelto rename setattr unlink write };
     class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
@@ -78,6 +78,9 @@ typeattribute the_hive_agent_t mcs_constrained_type;
 type the_hive_agent_exec_t;
 typeattribute the_hive_agent_exec_t exec_type;
 typeattribute the_hive_agent_exec_t file_type;
+type the_hive_v1_codex_exec_t;
+typeattribute the_hive_v1_codex_exec_t file_type;
+typeattribute the_hive_v1_codex_exec_t exec_type;
 type the_hive_agent_home_t;
 typeattribute the_hive_agent_home_t file_type;
 type the_hive_v1_agent_binding_source_t;
@@ -225,6 +228,8 @@ allow the_hive_v1_openai_relay_t kernel_t:unix_dgram_socket sendto;
 # the private copy made by PID1 from the published credential.
 allow the_hive_agent_t bin_t:file { execute map };
 allow the_hive_agent_t the_hive_agent_exec_t:file { getattr open read };
+# The bound Codex ELF runs by descriptor in the same agent domain.
+allow the_hive_agent_t the_hive_v1_codex_exec_t:file { execute execute_no_trans getattr map open read };
 allow the_hive_agent_t the_hive_home_broker_package_t:dir { getattr open read search };
 allow the_hive_agent_t the_hive_home_broker_package_t:file { getattr open read };
 allow the_hive_agent_t the_hive_home_broker_package_t:lnk_file { getattr read };
