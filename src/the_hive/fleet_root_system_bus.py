@@ -5330,6 +5330,7 @@ def _run_prepared_v1_boot_activation(
     receipt: _activation_journal._V1ActivationConsumption,
     listener: socket.socket,
     *,
+    preparation_sha256: str,
     pid1_owner: str,
     agent_view: _Pid1UnitViewAttestation,
     relay_units: tuple[OpenAICanaryInstalledUnit, ...],
@@ -5365,6 +5366,9 @@ def _run_prepared_v1_boot_activation(
         or prepared.logical_principal_id != approval.principal_id
         or agent_view.boot_id != approval.boot_id
         or type(mcp_peer) is not GatewaySocketPeer
+        or type(preparation_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(preparation_sha256) is None
+        or preparation_sha256 != approval.preparation_sha256
     ):
         _fail("control2_boot_activation_invalid")
     plan = _read_approved_v1_pool_plan(

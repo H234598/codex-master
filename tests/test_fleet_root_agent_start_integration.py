@@ -889,8 +889,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     ]
 
 
+@pytest.mark.parametrize("prep_matches", [True, False])
 def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
-    monkeypatch, private_bus
+    monkeypatch, private_bus, prep_matches
 ):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -928,6 +929,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         snapshot.generation,
         "c" * 64,
         principal.principal_id,
+        preparation_sha256="d" * 64,
     )
     receipt = object.__new__(activation_journal._V1ActivationConsumption)
     object.__setattr__(receipt, "binding", activation)
@@ -989,12 +991,13 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         lambda *_args, **_kw: SimpleNamespace(request=source._selection),
     )
     with ThreadPoolExecutor(max_workers=1) as pool:
-        pool.submit(
+        work = pool.submit(
             system_bus._run_prepared_v1_boot_activation,
             broker,
             source,
             receipt,
             object(),
+            preparation_sha256=("d" if prep_matches else "e") * 64,
             pid1_owner=":1.17",
             agent_view=view,
             relay_units=(),
@@ -1005,7 +1008,15 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
             broker_group=17,
             native_executable_mode=0o755,
             deadline_ns=deadline,
-        ).result(timeout=3)
+        )
+        if not prep_matches:
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+            ):
+                work.result(timeout=3)
+            assert not calls
+            return
+        work.result(timeout=3)
     assert calls == [
         "bus acquired",
         "bus acquired",

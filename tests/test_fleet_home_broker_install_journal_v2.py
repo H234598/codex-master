@@ -187,6 +187,29 @@ def test_boot_rereads_only_the_current_exact_approval_without_consuming(
             read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=digest)
 
 
+def test_activation_binds_the_exact_boot_preparation_bytes(prepared_install):
+    root, owner, path, _ = prepared_install
+    prepared = replace(BINDING, preparation_sha256="d" * 64)
+    approved = journal._activation_journal_bytes(owner, prepared, consumed=False)
+    _write_private(path, approved)
+    digest = sha256(approved).hexdigest()
+    store = journal._V2InstallActivationJournal(root, owner=owner)
+    assert (
+        store.read_approved_binding(
+            SPEC, boot_id=prepared.boot_id, expected_approved_sha256=digest
+        )
+        == prepared
+    )
+    with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+        store.consume(
+            replace(prepared, preparation_sha256="e" * 64),
+            expected_approved_sha256=digest,
+        )
+    assert path.read_bytes() == approved
+    receipt = store.consume(prepared, expected_approved_sha256=digest)
+    assert receipt.binding.preparation_sha256 == "d" * 64
+
+
 def test_gateway_reserves_once_under_the_same_openai_activation(prepared_install):
     root, owner, _path, approved = prepared_install
     receipt = _consume(root, owner, approved)

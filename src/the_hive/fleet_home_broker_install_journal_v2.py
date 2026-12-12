@@ -54,6 +54,7 @@ class _V1ActivationBinding:
     registry_generation: int
     registry_sha256: str
     principal_id: str
+    preparation_sha256: str | None = None
 
 
 @dataclass(frozen=True, slots=True, init=False)
@@ -172,6 +173,11 @@ def _activation_journal_bytes(
     for generation in (binding.host_generation, binding.registry_generation):
         if type(generation) is not int or not 1 <= generation <= MAX_GENERATION:
             raise _InstallActivationError("install_activation_binding_invalid")
+    preparation = binding.preparation_sha256
+    if preparation is not None and (
+        type(preparation) is not str or _SHA256.fullmatch(preparation) is None
+    ):
+        raise _InstallActivationError("install_activation_binding_invalid")
     try:
         release_sha256 = sha256(encode_control_release_v2(binding.release)).hexdigest()
     except ValueError:
@@ -195,6 +201,8 @@ def _activation_journal_bytes(
             "principal_id": binding.principal_id,
         },
     }
+    if preparation is not None:
+        document["activation"]["preparation_sha256"] = preparation
     return (
         json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
         + "\n"
@@ -257,6 +265,7 @@ class _V2InstallActivationJournal:
                     activation["registry_generation"],
                     activation["registry_sha256"],
                     activation["principal_id"],
+                    activation.get("preparation_sha256"),
                 )
                 if (
                     _activation_journal_bytes(self._owner, binding, consumed=False)
