@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
@@ -13,7 +15,7 @@ from the_hive.fleet_registry import (
     fleet_document,
     normalize_fleet_document,
 )
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateStore, _ExistingReadContext
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
@@ -89,15 +91,40 @@ class RootFleetV2RegistryStore:
         self._lock_identity = expected_lock_identity
 
     def _read_bytes(self) -> bytes:
-        return self._state.read_private_bytes(
+        return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
 
     def load(self) -> FleetSnapshotV2:
+        with self._lease_current_snapshot(nonblocking=False) as snapshot:
+            return snapshot
+
+    def _lease_current_snapshot(
+        self, *, nonblocking: bool = True
+    ) -> _ExistingReadContext:
+        """Keep the confirmed Registry generation under its shared owner lock."""
+        return _ExistingReadContext(
+            self._current_snapshot_locked(nonblocking=nonblocking)
+        )
+
+    @contextmanager
+    def _current_snapshot_locked(
+        self, *, nonblocking: bool
+    ) -> Iterator[FleetSnapshotV2]:
+        caller_failed = False
         try:
-            with self._state.existing_pinned_locked(self._lock_identity):
-                return _decode_pool_snapshot(self._read_bytes())
+            with self._state.existing_pinned_locked(
+                self._lock_identity, nonblocking=nonblocking
+            ):
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                try:
+                    yield snapshot
+                except BaseException:
+                    caller_failed = True
+                    raise
         except Exception:
+            if caller_failed:
+                raise
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
 
     def commit_snapshot(

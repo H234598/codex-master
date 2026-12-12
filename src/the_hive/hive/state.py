@@ -429,6 +429,16 @@ class _ExistingReadContext:
         return self.context.__exit__(kind, error, traceback)
 
 
+@contextlib.contextmanager
+def _hold_existing_process_lock(lock, *, nonblocking: bool):
+    if not lock.acquire(blocking=not nonblocking):
+        raise HiveStateError("state_read_lock_unavailable")
+    try:
+        yield
+    finally:
+        lock.release()
+
+
 class HiveStateStore:
     """Private state root with no-follow reads and atomic replacement."""
 
@@ -2100,7 +2110,11 @@ class HiveStateStore:
         return _ExistingReadContext(self._read_existing_locked(witness=witness))
 
     def existing_pinned_locked(
-        self, expected_lock_identity: tuple[int, int], *, exclusive: bool = False
+        self,
+        expected_lock_identity: tuple[int, int],
+        *,
+        exclusive: bool = False,
+        nonblocking: bool = False,
     ) -> Any:
         """Use the already registered state lock for one read or mutation."""
 
@@ -2112,10 +2126,15 @@ class HiveStateStore:
             )
             or expected_lock_identity[1] == 0
             or type(exclusive) is not bool
+            or type(nonblocking) is not bool
         ):
             raise HiveStateError("state_read_lock_changed")
         return _ExistingReadContext(
-            self._read_existing_locked(identity=expected_lock_identity, exclusive=exclusive)
+            self._read_existing_locked(
+                identity=expected_lock_identity,
+                exclusive=exclusive,
+                nonblocking=nonblocking,
+            )
         )
 
     @contextlib.contextmanager
@@ -2125,6 +2144,7 @@ class HiveStateStore:
         witness: bool = False,
         identity: tuple[int, int] | None = None,
         exclusive: bool = False,
+        nonblocking: bool = False,
     ) -> Any:
         """Borrow only existing lock inodes; never initialize or repair state."""
         if exclusive:
@@ -2139,11 +2159,16 @@ class HiveStateStore:
         if key in held:
             raise HiveStateError("state_read_lock_already_held")
         if witness:
-            process_lock = contextlib.nullcontext()
+            process_guard = contextlib.nullcontext()
         else:
-            with _PROCESS_LOCKS_GUARD:
+            with _hold_existing_process_lock(
+                _PROCESS_LOCKS_GUARD, nonblocking=nonblocking
+            ):
                 process_lock = _PROCESS_LOCKS.setdefault(key, RLock())
-        with process_lock:
+            process_guard = _hold_existing_process_lock(
+                process_lock, nonblocking=nonblocking
+            )
+        with process_guard:
             root = lock = None
             token = None
             primary = None
@@ -2162,7 +2187,13 @@ class HiveStateStore:
                 self._verify_existing_read_lock(
                     root, lock, witness=witness, identity=identity
                 )
-                fcntl.flock(lock, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+                lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                if nonblocking:
+                    lock_mode |= fcntl.LOCK_NB
+                try:
+                    fcntl.flock(lock, lock_mode)
+                except BlockingIOError:
+                    raise HiveStateError("state_read_lock_unavailable") from None
                 self._verify_existing_read_lock(
                     root, lock, witness=witness, identity=identity
                 )
