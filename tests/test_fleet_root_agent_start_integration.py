@@ -581,6 +581,21 @@ def _start_control2(gateway):
     return future
 
 
+def _assert_no_legacy_wire(gateway):
+    with open("/dev/null", "rb") as harmless:
+        for interface in (None, system_bus.BUS_INTERFACE):
+            for signature in ("", "h"):
+                message = _control2_request(interface)
+                if signature:
+                    message.append(harmless.fileno(), signature=signature)
+                with pytest.raises(dbus.DBusException) as absent:
+                    gateway.send_message_with_reply_and_block(message, 2)
+                assert (
+                    absent.value.get_dbus_name()
+                    == "org.freedesktop.DBus.Error.UnknownMethod"
+                )
+
+
 def _assert_unclaimed_rejections(private_bus, broker, gateway):
     refused = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
     foreign = dbus.bus.BusConnection(private_bus.address)
@@ -598,10 +613,7 @@ def _assert_unclaimed_rejections(private_bus, broker, gateway):
     no_reply = _control2_request()
     no_reply.set_no_reply(True)
     gateway.send_message(no_reply)
-    with pytest.raises(dbus.DBusException, match="service_stale"):
-        gateway.send_message_with_reply_and_block(
-            _control2_request(system_bus.BUS_INTERFACE), 2
-        )
+    _assert_no_legacy_wire(gateway)
     assert broker._control2.claimed is False
 
 
@@ -617,6 +629,7 @@ def _assert_unclaimed_rejections(private_bus, broker, gateway):
         "pool-control2-expire-fresh",
         "pool-control2-close-fresh",
         "pool-control2-late-host-loss",
+        "pool-control2-host-loss-after-reply-commit",
         "pool-control2-pidfd-before-start",
         "pool-control2-pidfd-before-scm",
         "pool-control2-pidfd-before-reply",
@@ -909,6 +922,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         "pool-control2-expire-fresh",
         "pool-control2-close-fresh",
         "pool-control2-late-host-loss",
+        "pool-control2-host-loss-after-reply-commit",
         "pool-control2-pidfd-before-start",
         "pool-control2-pidfd-before-scm",
         "pool-control2-pidfd-before-reply",
@@ -1200,32 +1214,79 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         permit = replace(
                             permit, expires_at_ns=monotonic_ns() + 500_000_000
                         )
-                    if outcome in {
-                        "pool-control2-late-host-loss",
-                        "pool-control2-pidfd-before-reply",
-                    }:
+                    if outcome == "pool-control2-late-host-loss":
+                        commit_reply = (
+                            system_bus.HomeBrokerControlService._commit_control2_reply
+                        )
+
+                        def revoke_before_commit(
+                            service, ingress, success, unavailable
+                        ):
+                            assert success.get_args_list() == [2, "started", "none"]
+                            assert ingress.reply_owner is None
+                            lose_registry()
+                            return commit_reply(service, ingress, success, unavailable)
+
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_commit_control2_reply",
+                            revoke_before_commit,
+                        )
+                    if outcome == "pool-control2-host-loss-after-reply-commit":
+                        drain_reply = (
+                            system_bus.HomeBrokerControlService._drain_control2_reply
+                        )
+                        send_message = broker._bus.send_message
+                        committed_replies = []
+
+                        def record_reply(reply):
+                            if reply.get_signature() == "uss":
+                                committed_replies.append(reply)
+                            return send_message(reply)
+
+                        def revoke_after_commit(service, ingress):
+                            assert ingress.reply_owner is system_bus.current_thread()
+                            reply = ingress.reply
+                            assert reply.get_args_list() == [2, "started", "none"]
+                            lose_registry()
+                            drain_reply(service, ingress)
+                            drain_reply(service, ingress)
+                            assert committed_replies == [reply]
+
+                        monkeypatch.setattr(broker._bus, "send_message", record_reply)
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_drain_control2_reply",
+                            revoke_after_commit,
+                        )
+                    if outcome == "pool-control2-pidfd-before-reply":
                         complete_control2 = (
                             system_bus.HomeBrokerControlService._complete_control2
                         )
 
-                        def lose_before_reply(service, ingress, message, result):
+                        def die_before_reply(service, ingress, message, result):
                             assert result == (2, "started", "none")
-                            if outcome == "pool-control2-late-host-loss":
-                                lose_registry()
-                            else:
-                                gateway_exited.set()
+                            gateway_exited.set()
                             return complete_control2(service, ingress, message, result)
 
                         monkeypatch.setattr(
                             system_bus.HomeBrokerControlService,
                             "_complete_control2",
-                            lose_before_reply,
+                            die_before_reply,
                         )
                     if outcome == "pool-control2":
-                        with pytest.raises(dbus.DBusException, match="service_stale"):
-                            gateway.send_message_with_reply_and_block(
-                                _control2_request(system_bus.BUS_INTERFACE), 2
-                            )
+                        object_lookup = dbus.service._method_lookup
+                        legacy_dispatches = []
+
+                        def record_object_lookup(owner, member, interface):
+                            if owner is broker:
+                                legacy_dispatches.append((member, interface))
+                            return object_lookup(owner, member, interface)
+
+                        monkeypatch.setattr(
+                            dbus.service, "_method_lookup", record_object_lookup
+                        )
+                        _assert_no_legacy_wire(gateway)
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(permit, "2" * 32, attempt)
                         with pytest.raises(system_bus.RootSystemBusError):
@@ -1243,7 +1304,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         send_start = (
                             seqpacket._ConnectedAgentStartSender.send_agent_start
                         )
-                        send_reply = system_bus.HomeBrokerControlService._reply_control2
+                        drain_reply = (
+                            system_bus.HomeBrokerControlService._drain_control2_reply
+                        )
 
                         def audit_start_send(sender, payload, home_fd, *, deadline_ns):
                             assert not gateway_closed and guarded_checks
@@ -1252,13 +1315,17 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 sender, payload, home_fd, deadline_ns=deadline_ns
                             )
 
-                        def audit_reply(service, message, result):
-                            if result == (2, "started", "none"):
-                                assert GLib.MainContext.default().is_owner()
-                                assert not gateway_closed and guarded_checks
-                                assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
-                                assert not manager.reference_held
-                            return send_reply(service, message, result)
+                        def audit_reply(service, ingress):
+                            assert ingress.reply.get_args_list() == [
+                                2,
+                                "started",
+                                "none",
+                            ]
+                            assert GLib.MainContext.default().is_owner()
+                            assert not gateway_closed and guarded_checks
+                            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+                            assert not manager.reference_held
+                            return drain_reply(service, ingress)
 
                         monkeypatch.setattr(
                             seqpacket._ConnectedAgentStartSender,
@@ -1267,12 +1334,40 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         )
                         monkeypatch.setattr(
                             system_bus.HomeBrokerControlService,
-                            "_reply_control2",
+                            "_drain_control2_reply",
                             audit_reply,
                         )
-                    completion = broker._arm_control2(permit, _ACTIVATION_ID, attempt)
-                    if outcome == "pool-control2":
+                        require_bus = system_bus._require_control2_bus
+                        arming = Event()
+                        finish_arming = Event()
+
+                        def pause_after_filter(*args):
+                            if broker._control2 is not None and broker._control2.arming:
+                                assert broker._control2.match is not None
+                                assert broker._control2.message_filter is not None
+                                arming.set()
+                                assert finish_arming.wait(3)
+                            return require_bus(*args)
+
+                        monkeypatch.setattr(
+                            system_bus, "_require_control2_bus", pause_after_filter
+                        )
+                        arm = pool.submit(
+                            broker._arm_control2, permit, _ACTIVATION_ID, attempt
+                        )
+                        try:
+                            assert arming.wait(3)
+                            _assert_no_legacy_wire(gateway)
+                            assert _call_control2(gateway) == unavailable
+                            assert not broker._control2.claimed
+                        finally:
+                            finish_arming.set()
+                        completion = arm.result(timeout=3)
                         _assert_unclaimed_rejections(private_bus, broker, gateway)
+                    else:
+                        completion = broker._arm_control2(
+                            permit, _ACTIVATION_ID, attempt
+                        )
                     if outcome in fresh_control2:
                         if outcome == "pool-control2-close-fresh":
                             broker.close()
@@ -1528,7 +1623,12 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         expected = (
                             (2, "started", "none")
                             if outcome
-                            in {"early-claim", "pool-selection", "pool-control2"}
+                            in {
+                                "early-claim",
+                                "pool-selection",
+                                "pool-control2",
+                                "pool-control2-host-loss-after-reply-commit",
+                            }
                             else unavailable
                         )
                         assert root_result.result(timeout=3) == expected
@@ -1541,6 +1641,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 replay.value.get_dbus_name()
                                 == "org.freedesktop.DBus.Error.UnknownMethod"
                             )
+                            if outcome == "pool-control2":
+                                _assert_no_legacy_wire(gateway)
+                                assert not legacy_dispatches
 
                     with pytest.raises(Empty):
                         manager.calls.get_nowait()

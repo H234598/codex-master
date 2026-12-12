@@ -24,7 +24,6 @@ import dbus.service
 from dbus.lowlevel import (
     HANDLER_RESULT_HANDLED,
     HANDLER_RESULT_NOT_YET_HANDLED,
-    ErrorMessage,
     MESSAGE_TYPE_METHOD_CALL,
     MESSAGE_TYPE_METHOD_RETURN,
     Message,
@@ -3704,6 +3703,8 @@ class _Control2Ingress:
     done: Event = dataclass_field(default_factory=Event)
     activity: RootRuntimeActivityOwnership | None = None
     poller: select.poll | None = None
+    reply_owner: Thread | None = None
+    reply: MethodReturnMessage | None = None
     match: dbus.connection.SignalMatch | None = None
     message_filter: Callable | None = None
     timer: GLib.Source | None = None
@@ -3831,7 +3832,11 @@ class HomeBrokerControlService(dbus.service.Object):
                 self._system_bus.close()
             _fail("control2_dispatch_context_unavailable")
         try:
-            super().__init__(bus_name=name, object_path=BUS_PATH)
+            if _control2_only:
+                # Retain the claimed name without registering a legacy object.
+                super().__init__(bus_name=name)
+            else:
+                super().__init__(bus_name=name, object_path=BUS_PATH)
             self._signal = bus.add_signal_receiver(
                 self._name_owner_changed,
                 signal_name="NameOwnerChanged",
@@ -3967,25 +3972,10 @@ class HomeBrokerControlService(dbus.service.Object):
             or message.get_member() != BUS_METHOD
         ):
             return HANDLER_RESULT_NOT_YET_HANDLED
-        interface = message.get_interface()
-        if interface not in (
-            BUS_INTERFACE,
-            ingress.permit.release.system_bus_interface,
-        ):
+        if message.get_interface() != ingress.permit.release.system_bus_interface:
             return HANDLER_RESULT_NOT_YET_HANDLED
         # The public filter receives this call before dbus.service decodes its body.
         if message.get_no_reply():
-            return HANDLER_RESULT_HANDLED
-        if interface == BUS_INTERFACE:
-            try:
-                error = RootSystemBusError("service_stale")
-                self._bus.send_message(
-                    ErrorMessage(
-                        message, error.get_dbus_name(), error.get_dbus_message()
-                    )
-                )
-            except Exception:
-                pass
             return HANDLER_RESULT_HANDLED
         if (
             message.get_destination() != BUS_NAME
@@ -4060,15 +4050,64 @@ class HomeBrokerControlService(dbus.service.Object):
         finally:
             GLib.idle_add(self._complete_control2, ingress, message, result)
 
+    @staticmethod
+    def _control2_reply_message(
+        call: MethodCallMessage, result: tuple[int, str, str]
+    ) -> MethodReturnMessage:
+        reply = MethodReturnMessage(call)
+        reply.append(*result, signature="uss")
+        return reply
+
     def _reply_control2(
         self, message: MethodCallMessage, result: tuple[int, str, str]
     ) -> None:
         try:
-            reply = MethodReturnMessage(message)
-            reply.append(*result, signature="uss")
-            self._bus.send_message(reply)
+            self._bus.send_message(self._control2_reply_message(message, result))
         except Exception:
             pass
+
+    def _commit_control2_reply(
+        self,
+        ingress: _Control2Ingress,
+        success: MethodReturnMessage | None,
+        unavailable: MethodReturnMessage,
+    ) -> bool:
+        if not GLib.MainContext.default().is_owner():
+            return False
+        owner = current_thread()
+        with self._host._lock:
+            if (
+                ingress is not self._control2
+                or ingress.finishing
+                or ingress.reply_owner is not None
+            ):
+                return False
+            if self._active and not self._closed:
+                ingress.reply = unavailable
+                if success is not None:
+                    try:
+                        ingress.require_live_locked(self._host)
+                    except RootSystemBusError:
+                        pass
+                    else:
+                        ingress.reply = success
+            # This one-shot handoff linearizes the selected reply against
+            # revocation. Only this GLib owner may drain the committed packet.
+            ingress.reply_owner = owner
+            return True
+
+    def _drain_control2_reply(self, ingress: _Control2Ingress) -> None:
+        if not GLib.MainContext.default().is_owner():
+            return
+        with self._host._lock:
+            if ingress.reply_owner is not current_thread():
+                return
+            reply, ingress.reply = ingress.reply, None
+        if reply is not None:
+            try:
+                self._bus.send_message(reply)
+            except Exception:
+                pass
 
     def _complete_control2(
         self,
@@ -4080,17 +4119,26 @@ class HomeBrokerControlService(dbus.service.Object):
             if ingress.activity is not None:
                 activity, ingress.activity = ingress.activity, None
                 self._host.end_principal_or_agent(activity)
-            # Commit the reply in the dispatch turn under the same revocation
-            # lock. The D-Bus send is outside this lock and is never retried.
-            with self._host._lock:
-                ingress.require_live_locked(self._host)
         except Exception:
             result = _unavailable_dynamic_teamlead_control2_result()
         try:
-            if self._active and not self._closed and self._bus.get_is_connected():
-                self._reply_control2(message, result)
-        finally:
+            unavailable = self._control2_reply_message(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+            success = (
+                self._control2_reply_message(message, result)
+                if result == _started_dynamic_teamlead_control2_result()
+                else None
+            )
+            committed = self._commit_control2_reply(ingress, success, unavailable)
+        except Exception:
             self._finish_control2(ingress)
+            return GLib.SOURCE_REMOVE
+        if committed:
+            try:
+                self._drain_control2_reply(ingress)
+            finally:
+                self._finish_control2(ingress)
         return GLib.SOURCE_REMOVE
 
     def _finish_control2(self, ingress: _Control2Ingress) -> None:
@@ -4176,10 +4224,11 @@ class HomeBrokerControlService(dbus.service.Object):
             self._signal.remove()
         except Exception:
             pass
-        try:
-            self.remove_from_connection()
-        except Exception:
-            pass
+        if not self._control2_only:
+            try:
+                self.remove_from_connection()
+            except Exception:
+                pass
         try:
             self._bus.release_name(BUS_NAME)
         except Exception:
