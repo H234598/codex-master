@@ -4,7 +4,7 @@ from dataclasses import replace
 import json
 import multiprocessing
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import stat
 import threading
 
@@ -300,16 +300,27 @@ def pool_state(tmp_path: Path) -> Path:
     return root
 
 
+def _lock_identity(root):
+    info = (root / ".hive-state.lock").lstat()
+    return info.st_dev, info.st_ino
+
+
+def _root_store(root):
+    return registry.RootFleetV2RegistryStore(
+        root, expected_lock_identity=_lock_identity(root)
+    )
+
+
 def test_root_pool_registry_loads_and_commits_the_in_place_document(pool_state):
     path = pool_state / "registry.json"
     initial = _fleet_bytes(snapshot())
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = _root_store(pool_state)
     assert store.load() == snapshot()
     assert path.read_bytes() == initial
     candidate = replace(snapshot(8), accounts=(account(),))
 
     assert store.commit_snapshot(candidate, expected_generation=7) == candidate
-    assert registry.RootFleetV2RegistryStore(pool_state).load() == candidate
+    assert _root_store(pool_state).load() == candidate
     assert path.stat().st_uid == os.geteuid()
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
     assert set(item.name for item in pool_state.iterdir()) == {
@@ -350,7 +361,7 @@ def test_root_pool_registry_neither_loads_nor_initializes_an_invalid_document(
         }
         contents = raw[defect]
         _write_private_fixture(path, contents)
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = _root_store(pool_state)
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
         store.load()
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
@@ -368,7 +379,7 @@ def test_root_pool_registry_rejects_a_valid_series_registry_in_place(pool_state)
     assert type(with_series) is FleetSnapshotV2 and with_series.series
     path = pool_state / "registry.json"
     _write_private_fixture(path, existing)
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = _root_store(pool_state)
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
         store.load()
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
@@ -393,20 +404,23 @@ def test_root_pool_registry_reads_existing_principal_without_a_cas(
     monkeypatch.setattr(
         registry.HiveStateStore, "replace_private_bytes", forbid_publication
     )
-    observed = registry.RootFleetV2RegistryStore(pool_state).load()
+    observed = _root_store(pool_state).load()
     assert observed == existing and observed.runtime_principals
     assert path.stat().st_ino == original.st_ino
     assert path.stat().st_mtime_ns == original.st_mtime_ns
 
 
 def test_root_pool_registry_rejects_missing_root_and_does_not_create_lock(pool_state):
+    identity = _lock_identity(pool_state)
     missing = pool_state / "missing"
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
-        registry.RootFleetV2RegistryStore(missing)
+        registry.RootFleetV2RegistryStore(missing, expected_lock_identity=identity)
     assert not missing.exists()
     lock = pool_state / ".hive-state.lock"
     lock.unlink()
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = registry.RootFleetV2RegistryStore(
+        pool_state, expected_lock_identity=identity
+    )
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
         store.load()
     with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
@@ -418,12 +432,15 @@ def test_root_pool_registry_rejects_missing_root_and_does_not_create_lock(pool_s
 def test_root_pool_registry_rejects_symlink_without_touching_target(
     pool_state, linked_name
 ):
+    identity = _lock_identity(pool_state)
     path = pool_state / linked_name
     target = pool_state.parent / "outside"
     path.rename(target)
     original = target.read_bytes()
     path.symlink_to(target)
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = registry.RootFleetV2RegistryStore(
+        pool_state, expected_lock_identity=identity
+    )
     with pytest.raises(registry.RootFleetV2RegistryError):
         store.load()
     with pytest.raises(registry.RootFleetV2RegistryError):
@@ -450,16 +467,28 @@ def test_root_pool_registry_rejects_stale_and_out_of_bound_commits(
     path = pool_state / "registry.json"
     initial = path.read_bytes()
     with pytest.raises(registry.RootFleetV2RegistryError, match=code):
-        registry.RootFleetV2RegistryStore(pool_state).commit_snapshot(
-            candidate, expected_generation=expected
-        )
+        _root_store(pool_state).commit_snapshot(candidate, expected_generation=expected)
     assert path.read_bytes() == initial
 
 
-def _root_pool_commit_contender(root, name, barrier, results):
-    store = registry.RootFleetV2RegistryStore(root)
+def _root_pool_commit_contender(
+    root, identity, name, barrier, results, during_read=None
+):
+    store = registry.RootFleetV2RegistryStore(root, expected_lock_identity=identity)
+    if during_read is not None:
+        acquired, resume = during_read
+        read = store._read_bytes
+
+        def held_read():
+            data = read()
+            acquired.set()
+            assert resume.wait(8)
+            return data
+
+        store._read_bytes = held_read
     candidate = replace(snapshot(8), accounts=(account(label=name),))
-    barrier.wait(timeout=5)
+    if barrier is not None:
+        barrier.wait(timeout=5)
     try:
         stored = store.commit_snapshot(candidate, expected_generation=7)
     except registry.RootFleetV2RegistryError as exc:
@@ -476,10 +505,11 @@ def test_root_pool_registry_serializes_two_real_processes_on_the_existing_lock(
     barrier = context.Barrier(2)
     results = context.Queue()
     names = ("First writer", "Second writer")
+    identity = _lock_identity(pool_state)
     writers = [
         context.Process(
             target=_root_pool_commit_contender,
-            args=(pool_state, name, barrier, results),
+            args=(pool_state, identity, name, barrier, results),
         )
         for name in names
     ]
@@ -503,10 +533,103 @@ def test_root_pool_registry_serializes_two_real_processes_on_the_existing_lock(
         "fleet_v2_registry_generation_conflict",
     ]
     winner = next(name for name, result in answers.items() if result == "committed")
-    assert registry.RootFleetV2RegistryStore(pool_state).load() == replace(
+    assert _root_store(pool_state).load() == replace(
         snapshot(8),
         accounts=(account(label=winner),),
     )
+
+
+def test_root_pool_registry_rejects_replaced_lock_for_both_real_processes(pool_state):
+    context = multiprocessing.get_context("spawn")
+    results = context.Queue()
+    acquired, resume = context.Event(), context.Event()
+    lock = pool_state / ".hive-state.lock"
+    identity = _lock_identity(pool_state)
+    original_registry = (pool_state / "registry.json").read_bytes()
+    first = context.Process(
+        target=_root_pool_commit_contender,
+        args=(
+            pool_state,
+            identity,
+            "First",
+            None,
+            results,
+            (acquired, resume),
+        ),
+    )
+    second = context.Process(
+        target=_root_pool_commit_contender,
+        args=(pool_state, identity, "Second", None, results),
+    )
+    processes = []
+    try:
+        first.start()
+        processes.append(first)
+        assert acquired.wait(5)
+        lock.rename(lock.with_name("retained-lock"))
+        _write_private_fixture(lock)
+        assert _lock_identity(pool_state) != identity
+        second.start()
+        processes.append(second)
+        assert results.get(timeout=5) == ("Second", "fleet_v2_registry_unavailable")
+        resume.set()
+        assert results.get(timeout=5) == ("First", "fleet_v2_registry_unavailable")
+        for process in processes:
+            process.join(timeout=5)
+            assert process.exitcode == 0
+    finally:
+        resume.set()
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join(timeout=5)
+        results.close()
+        results.join_thread()
+    assert (pool_state / "registry.json").read_bytes() == original_registry
+
+
+def test_root_pool_registry_does_not_acknowledge_lock_drift_after_publication(
+    pool_state, monkeypatch
+):
+    store = _root_store(pool_state)
+    lock = pool_state / ".hive-state.lock"
+    replace_file = os.replace
+    calls = []
+
+    def replace_and_change_lock(source, target, **kwargs):
+        replace_file(source, target, **kwargs)
+        if target == "registry.json":
+            calls.append(target)
+            replace_file(lock, lock.with_name("retained-lock"))
+            _write_private_fixture(lock)
+
+    monkeypatch.setattr(os, "replace", replace_and_change_lock)
+    with pytest.raises(
+        registry.RootFleetV2RegistryError, match="registry_write_unconfirmed"
+    ):
+        store.commit_snapshot(snapshot(8), expected_generation=7)
+    with pytest.raises(registry.RootFleetV2RegistryError, match="registry_unavailable"):
+        store.load()
+    assert calls == ["registry.json"]
+    assert normalize_fleet_document(
+        json.loads((pool_state / "registry.json").read_bytes())
+    ) == snapshot(8)
+
+
+def test_pinned_state_lock_cannot_promote_a_shared_or_read_only_lease(pool_state):
+    identity = _lock_identity(pool_state)
+    state = registry.HiveStateStore(pool_state, create=False)
+    read_only = registry.HiveStateStore(pool_state, create=False, read_only=True)
+    with state.existing_pinned_locked(identity):
+        with pytest.raises(ValueError, match="state_read_only"):
+            state.replace_private_bytes(PurePosixPath("registry.json"), b"fixture")
+        with pytest.raises(ValueError, match="state_read_only"):
+            with state.existing_pinned_locked(identity, exclusive=True):
+                pytest.fail("a shared lease was promoted")
+    with pytest.raises(ValueError, match="state_read_only"):
+        with read_only.existing_pinned_locked(identity, exclusive=True):
+            pytest.fail("a read-only store acquired a write lease")
+    assert _root_store(pool_state).load() == snapshot()
 
 
 def test_root_pool_registry_reports_unconfirmed_after_rename_and_never_retries(
@@ -527,7 +650,7 @@ def test_root_pool_registry_reports_unconfirmed_after_rename_and_never_retries(
 
     monkeypatch.setattr(os, "fsync", fail_parent_fsync)
     monkeypatch.setattr(os, "replace", track_rename)
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = _root_store(pool_state)
     candidate = snapshot(8)
     with pytest.raises(
         registry.RootFleetV2RegistryError, match="registry_write_unconfirmed"
@@ -562,7 +685,7 @@ def test_root_pool_registry_checks_exact_persisted_bytes_before_acknowledgment(
     monkeypatch.setattr(
         registry.HiveStateStore, "read_private_bytes", different_readback
     )
-    store = registry.RootFleetV2RegistryStore(pool_state)
+    store = _root_store(pool_state)
     with pytest.raises(
         registry.RootFleetV2RegistryError, match="registry_write_unconfirmed"
     ):

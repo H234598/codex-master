@@ -81,11 +81,12 @@ def _decode_pool_snapshot(raw: bytes) -> FleetSnapshotV2:
 class RootFleetV2RegistryStore:
     """Open one existing Pool-V2 state root supplied by its trusted owner."""
 
-    def __init__(self, root: Path) -> None:
+    def __init__(self, root: Path, *, expected_lock_identity: tuple[int, int]) -> None:
         try:
             self._state = HiveStateStore(root, create=False)
         except (OSError, ValueError):
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+        self._lock_identity = expected_lock_identity
 
     def _read_bytes(self) -> bytes:
         return self._state.read_private_bytes(
@@ -94,7 +95,7 @@ class RootFleetV2RegistryStore:
 
     def load(self) -> FleetSnapshotV2:
         try:
-            with self._state.read_existing_locked():
+            with self._state.existing_pinned_locked(self._lock_identity):
                 return _decode_pool_snapshot(self._read_bytes())
         except Exception:
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
@@ -129,12 +130,15 @@ class RootFleetV2RegistryStore:
 
         publication_attempted = False
         try:
-            with self._state.locked(create=False):
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True
+            ):
                 current = _decode_pool_snapshot(self._read_bytes())
                 if current.generation != expected_generation:
                     raise RootFleetV2RegistryError(
                         "fleet_v2_registry_generation_conflict"
                     )
+                self._state._verify_held_existing_locks()
                 publication_attempted = True
                 self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
                 stored = self._read_bytes()
