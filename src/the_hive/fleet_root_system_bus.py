@@ -10,12 +10,13 @@ import os
 import platform
 import re
 import select
-from threading import Lock
+from threading import Lock, current_thread, main_thread
 from time import monotonic_ns
-from typing import Callable, Iterator, Protocol
+from typing import Callable, Iterator, Protocol, TypeGuard
 
 import dbus
 import dbus.service
+from dbus.lowlevel import MESSAGE_TYPE_METHOD_RETURN, Message, MethodCallMessage
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
@@ -962,30 +963,26 @@ class _LinuxPeerOperations(_LinuxProcessOperations):
 
 
 class _Pid1ReadConnection(Protocol):
-    def call_blocking(
-        self,
-        bus_name: str,
-        object_path: str,
-        dbus_interface: str,
-        method: str,
-        signature: str,
-        args: tuple[object, ...],
-        *,
-        timeout: float,
-        byte_arrays: bool,
-    ) -> object: ...
+    def send_message_with_reply_and_block(
+        self, message: MethodCallMessage, timeout: float
+    ) -> Message: ...
 
 
 class _Pid1ProcessOperations(Protocol):
-    def pidfd_open(self, pid: int) -> int: ...
+    """Own each leased descriptor through context exit and preserve any unwind."""
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]: ...
     def require_alive(self, pidfd: int) -> None: ...
-    def open_proc_root(self) -> int: ...
-    def open_proc_pid(self, proc_root: int, pid: int) -> int: ...
+    def lease_proc_root(self) -> AbstractContextManager[int]: ...
+    def lease_proc_pid(
+        self, proc_root: int, pid: int
+    ) -> AbstractContextManager[int]: ...
     def read_pid1_start_proc(self, proc_fd: int) -> _Pid1StartProcObservation: ...
-    def open_cgroup_root(self) -> int: ...
-    def open_cgroup(self, cgroup_root: int, path: str) -> int: ...
+    def lease_cgroup_root(self) -> AbstractContextManager[int]: ...
+    def lease_cgroup(
+        self, cgroup_root: int, path: str
+    ) -> AbstractContextManager[int]: ...
     def cgroup_identity(self, cgroup_fd: int) -> tuple[int, int]: ...
-    def close(self, fd: int) -> None: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -1059,43 +1056,83 @@ def _validate_pid1_cgroup_identity(value: object) -> tuple[int, int]:
     return value
 
 
+def _pid1_fd_valid(fd: object) -> TypeGuard[int]:
+    return type(fd) is int and 0 <= fd <= 2**31 - 1
+
+
+class _NativePid1ProcessOperations(_LinuxProcessOperations):
+    """Own native acquisitions on the observation worker."""
+
+    __slots__ = ("_owned",)
+
+    def __init__(self) -> None:
+        self._owned: set[int] = set()
+
+    @contextmanager
+    def _lease(self, acquire: Callable[..., int], *args: object) -> Iterator[int]:
+        fd = None
+        previous_fds = frozenset(self._owned)
+        failure = None
+        try:
+            fd = acquire(*args)
+            if not _pid1_fd_valid(fd) or fd in previous_fds:
+                _fail("pid1_fd_invalid")
+            self._owned.add(fd)
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if _pid1_fd_valid(fd) and fd not in previous_fds:
+                try:
+                    self.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "PID 1 observation fd cleanup failed"
+                    )
+                finally:
+                    self._owned.discard(fd)
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.pidfd_open, pid)
+
+    def lease_proc_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_root)
+
+    def lease_proc_pid(self, proc_root: int, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_pid, proc_root, pid)
+
+    def lease_cgroup_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup_root)
+
+    def lease_cgroup(self, cgroup_root: int, path: str) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup, cgroup_root, path)
+
+
 @contextmanager
-def _lease_pid1_fd(
-    operations: _Pid1ProcessOperations,
-    owned: set[int],
-    acquire: Callable[..., int],
-    *args: object,
+def _borrow_pid1_fd(
+    deadline_ns: int, borrowed: set[int], lease: AbstractContextManager[int]
 ) -> Iterator[int]:
-    fd = None
-    previous_fds = frozenset(owned)
-    failure = None
-    try:
-        fd = acquire(*args)
-        if type(fd) is not int or not 0 <= fd <= 2**31 - 1 or fd in previous_fds:
+    _pid1_now(deadline_ns)
+    with lease as fd:
+        _pid1_now(deadline_ns)
+        if not _pid1_fd_valid(fd) or fd in borrowed:
             _fail("pid1_fd_invalid")
-        owned.add(fd)
-        yield fd
-    except BaseException as exc:
-        failure = exc
-        raise
-    finally:
-        if type(fd) is int and 0 <= fd <= 2**31 - 1 and fd not in previous_fds:
-            try:
-                operations.close(fd)
-            except BaseException:
-                if failure is None:
-                    raise
-                BaseException.add_note(failure, "PID 1 observation fd cleanup failed")
-            finally:
-                owned.discard(fd)
+        try:
+            borrowed.add(fd)
+            yield fd
+        finally:
+            borrowed.discard(fd)
 
 
 class _Pid1StartObserver:
     """Read the exact unit through the caller's authenticated private connection.
 
     The caller pins the systemd owner's unique name and supplies a deadline in
-    the local monotonic clock domain. Use the connection from a separate
-    observation thread so a start job can wait for the pending agent.
+    the local monotonic clock domain. Use a dedicated observation worker and
+    cancel it cooperatively by deadline so a start job can wait for the agent.
     """
 
     def __init__(
@@ -1117,7 +1154,7 @@ class _Pid1StartObserver:
         self._owner = pid1_owner
         self._host = host
         self._runner_units = runner_units
-        self._process = _LinuxProcessOperations() if process is None else process
+        self._process = _NativePid1ProcessOperations() if process is None else process
 
     def _read(
         self,
@@ -1126,23 +1163,38 @@ class _Pid1StartObserver:
         interface: str,
         method: str,
         signature: str,
+        reply_signature: str,
         args: tuple[object, ...],
         deadline_ns: int,
     ) -> object:
         remaining_ns = deadline_ns - _pid1_now(deadline_ns)
         try:
-            return self._connection.call_blocking(
-                target,
-                path,
-                interface,
-                method,
-                signature,
-                args,
-                timeout=min(remaining_ns / 10**9, 2_147_483),
-                byte_arrays=True,
+            request = MethodCallMessage(
+                destination=target, path=path, interface=interface, method=method
             )
+            request.append(*args, signature=signature)
+            reply = self._connection.send_message_with_reply_and_block(
+                request, min(remaining_ns / 10**9, 2_147_483)
+            )
+            if (
+                reply.get_sender() != target
+                or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+                or reply.get_signature() != reply_signature
+            ):
+                _fail("pid1_reply_invalid")
+            values = reply.get_args_list(byte_arrays=True)
+        except RootSystemBusError:
+            raise
         except Exception:
             _fail("pid1_read_failed")
+        finally:
+            # Release message-owned copies even if an exception retains this frame.
+            request = None
+            reply = None
+        expected_count = 3 if reply_signature == "osay" else 1
+        if type(values) is not list or len(values) != expected_count:
+            _fail("pid1_reply_invalid")
+        return tuple(values) if expected_count == 3 else values[0]
 
     def _check_owner(self, deadline_ns: int) -> None:
         owner = self._read(
@@ -1150,6 +1202,7 @@ class _Pid1StartObserver:
             _DBUS_PATH,
             _DBUS_INTERFACE,
             "GetNameOwner",
+            "s",
             "s",
             (_SYSTEMD_NAME,),
             deadline_ns,
@@ -1162,6 +1215,7 @@ class _Pid1StartObserver:
             _DBUS_INTERFACE,
             "GetConnectionCredentials",
             "s",
+            "a{sv}",
             (self._owner,),
             deadline_ns,
         )
@@ -1201,6 +1255,11 @@ class _Pid1StartObserver:
     def _start_read(
         self, mcs_pair: str, deadline_ns: int
     ) -> tuple[str, tuple[int, int]]:
+        if (
+            type(self._process) is _NativePid1ProcessOperations
+            and current_thread() is main_thread()
+        ):
+            _fail("pid1_observation_thread_invalid")
         _pid1_now(deadline_ns)
         try:
             unit = agent_unit_name_for_mcs(mcs_pair)
@@ -1219,7 +1278,14 @@ class _Pid1StartObserver:
         self, path: str, interface: str, name: str, deadline_ns: int
     ) -> object:
         return self._read(
-            self._owner, path, _PROPERTIES, "Get", "ss", (interface, name), deadline_ns
+            self._owner,
+            path,
+            _PROPERTIES,
+            "Get",
+            "ss",
+            "v",
+            (interface, name),
+            deadline_ns,
         )
 
     def _get_unit(self, unit: str, deadline_ns: int) -> str:
@@ -1229,6 +1295,7 @@ class _Pid1StartObserver:
             _SYSTEMD_MANAGER,
             "GetUnit",
             "s",
+            "o",
             (unit,),
             deadline_ns,
         )
@@ -1297,13 +1364,15 @@ class _Pid1StartObserver:
     def _check_pidfd_unit(
         self, pidfd: int, unit: str, first: _Pid1ServiceObservation, deadline_ns: int
     ) -> None:
+        # An integer with signature h lets libdbus take its own close-on-exec copy.
         reply = self._read(
             self._owner,
             _SYSTEMD_PATH,
             _SYSTEMD_MANAGER,
             "GetUnitByPIDFD",
             "h",
-            (dbus.types.UnixFd(pidfd),),
+            "osay",
+            (pidfd,),
             deadline_ns,
         )
         if (
@@ -1323,20 +1392,20 @@ class _Pid1StartObserver:
         first: _Pid1ServiceObservation,
         pidfd: int,
         deadline_ns: int,
-        open_fd: Callable[..., AbstractContextManager[int]],
+        borrow_fd: Callable[[AbstractContextManager[int]], AbstractContextManager[int]],
     ) -> tuple[_Pid1StartProcObservation, tuple[int, int]]:
         process = self._process
         with (
-            open_fd(process.open_proc_root) as proc_root,
-            open_fd(process.open_proc_pid, proc_root, first.main_pid) as proc_fd,
-            open_fd(process.open_cgroup_root) as cgroup_root,
+            borrow_fd(process.lease_proc_root()) as proc_root,
+            borrow_fd(process.lease_proc_pid(proc_root, first.main_pid)) as proc_fd,
+            borrow_fd(process.lease_cgroup_root()) as cgroup_root,
         ):
             process.require_alive(pidfd)
             proc = _validate_pid1_main_proc(
                 process.read_pid1_start_proc(proc_fd), first.control_group
             )
-            with open_fd(
-                process.open_cgroup, cgroup_root, first.control_group
+            with borrow_fd(
+                process.lease_cgroup(cgroup_root, first.control_group)
             ) as cgroup:
                 cgroup_id = _validate_pid1_cgroup_identity(
                     process.cgroup_identity(cgroup)
@@ -1351,8 +1420,8 @@ class _Pid1StartObserver:
                 )
                 if proc_again != proc:
                     _fail("pid1_main_process_drift")
-                with open_fd(
-                    process.open_cgroup, cgroup_root, first.control_group
+                with borrow_fd(
+                    process.lease_cgroup(cgroup_root, first.control_group)
                 ) as reopened:
                     current_id = _validate_pid1_cgroup_identity(
                         process.cgroup_identity(reopened)
@@ -1365,12 +1434,12 @@ class _Pid1StartObserver:
         unit, generation = self._start_read(mcs_pair, deadline_ns)
         first = self._service(unit, deadline_ns)
         process = self._process
-        open_fd = partial(_lease_pid1_fd, process, set())
+        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
         try:
-            with open_fd(process.pidfd_open, first.main_pid) as pidfd:
+            with borrow_fd(process.lease_pidfd(first.main_pid)) as pidfd:
                 process.require_alive(pidfd)
                 proc, cgroup_id = self._checked_main_process(
-                    unit, first, pidfd, deadline_ns, open_fd
+                    unit, first, pidfd, deadline_ns, borrow_fd
                 )
                 self._finish_read(generation, deadline_ns)
                 process.require_alive(pidfd)

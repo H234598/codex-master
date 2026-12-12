@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import copy
+from contextlib import contextmanager
 import dataclasses
 from dataclasses import replace
+import dis
 import gc
 import hashlib
 import inspect
@@ -2820,6 +2822,41 @@ PID1_OBSERVED_AT = 10_000_000
 PID1_DEADLINE = 20_000_000
 
 
+class Pid1MethodCall:
+    def __init__(self, *, destination, path, interface, method):
+        self.target = destination
+        self.path = path
+        self.interface = interface
+        self.method = method
+
+    def append(self, *args, signature):
+        self.signature = signature
+        self.args = args
+
+
+class Pid1RawReply:
+    def __init__(self, sender, signature, args, *, message_type=2):
+        self.sender = sender
+        self.signature = signature
+        self.args = args
+        self.message_type = message_type
+        self.decoded = False
+
+    def get_sender(self):
+        return self.sender
+
+    def get_signature(self):
+        return self.signature
+
+    def get_type(self):
+        return self.message_type
+
+    def get_args_list(self, *, byte_arrays):
+        assert byte_arrays is True
+        self.decoded = True
+        return list(self.args)
+
+
 class Pid1ReadConnection:
     def __init__(self) -> None:
         self.calls = []
@@ -2853,8 +2890,38 @@ class Pid1ReadConnection:
             ): dbus.UInt64(9_000),
         }
         self.before_call = lambda _method, _args: None
+        self.reply_overrides = {}
+        self.replies = []
 
-    def call_blocking(
+    def send_message_with_reply_and_block(self, request, timeout):
+        value = self._read_scripted(
+            request.target,
+            request.path,
+            request.interface,
+            request.method,
+            request.signature,
+            request.args,
+            timeout=timeout,
+            byte_arrays=True,
+        )
+        response_signature = {
+            "GetNameOwner": "s",
+            "GetConnectionCredentials": "a{sv}",
+            "GetUnit": "o",
+            "Get": "v",
+            "GetUnitByPIDFD": "osay",
+        }[request.method]
+        reply = Pid1RawReply(
+            request.target,
+            response_signature,
+            value if request.method == "GetUnitByPIDFD" else (value,),
+        )
+        for field, altered in self.reply_overrides.get(request.method, {}).items():
+            setattr(reply, field, altered)
+        self.replies.append((request.method, reply))
+        return reply
+
+    def _read_scripted(
         self, target, path, interface, method, signature, args, *, timeout, byte_arrays
     ):
         assert 0 < timeout <= (PID1_DEADLINE - PID1_OBSERVED_AT) / 10**9
@@ -2889,7 +2956,7 @@ class Pid1ReadConnection:
             assert signature == "s" and args == (PID1_AGENT_UNIT,)
             return self.path
         assert method == "GetUnitByPIDFD" and signature == "h"
-        assert args == (("pidfd", 10),)
+        assert args == (10,)
         return self.pidfd_unit
 
 
@@ -2905,6 +2972,40 @@ class Pid1ProcessOperations(ScriptedOperations):
     def pidfd_open(self, pid: int) -> int:
         self.pids.append(pid)
         return super().pidfd_open(pid)
+
+    @contextmanager
+    def _lease(self, acquire, *args):
+        existing = self.open_fds.copy()
+        fd = acquire(*args)
+        failure = None
+        try:
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if fd in self.open_fds and fd not in existing:
+                try:
+                    self.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(failure, "fixture fd cleanup failed")
+
+    def lease_pidfd(self, pid):
+        return self._lease(self.pidfd_open, pid)
+
+    def lease_proc_root(self):
+        return self._lease(self.open_proc_root)
+
+    def lease_proc_pid(self, proc_root, pid):
+        return self._lease(self.open_proc_pid, proc_root, pid)
+
+    def lease_cgroup_root(self):
+        return self._lease(self.open_cgroup_root)
+
+    def lease_cgroup(self, cgroup_root, path):
+        return self._lease(self.open_cgroup, cgroup_root, path)
 
     def read_pid1_start_proc(self, proc_fd: int):
         assert proc_fd in self.open_fds
@@ -2925,7 +3026,7 @@ def pid1_start_observer_inputs(monkeypatch):
     monkeypatch.setattr(
         system_bus, "monotonic_ns", lambda: PID1_OBSERVED_AT, raising=False
     )
-    monkeypatch.setattr(dbus.types, "UnixFd", lambda fd: ("pidfd", fd))
+    monkeypatch.setattr(system_bus, "MethodCallMessage", Pid1MethodCall, raising=False)
     return (
         Pid1ReadConnection(),
         reconciled_host(),
@@ -2939,6 +3040,200 @@ def _pid1_start_observer(inputs):
     return system_bus._Pid1StartObserver(
         connection, PID1_OWNER, host, binding, process=process
     )
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "bad_value"),
+    [
+        ("GetNameOwner", "sender", ":1.19"),
+        ("GetConnectionCredentials", "signature", "v"),
+        ("GetUnit", "signature", "s"),
+        ("Get", "message_type", 3),
+        ("Get", "sender", ":1.19"),
+        ("GetUnitByPIDFD", "signature", "osaq"),
+    ],
+)
+def test_pid1_rejects_bad_raw_reply_metadata_before_decoding(
+    pid1_start_observer_inputs,
+    method,
+    field,
+    bad_value,
+):
+    connection, _, _, process = pid1_start_observer_inputs
+    connection.reply_overrides[method] = {field: bad_value}
+
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+
+    assert connection.replies[-1][0] == method
+    assert connection.replies[-1][1].decoded is False
+    assert not process.open_fds
+
+
+@pytest.mark.parametrize("response_signature", ["osay", "v"])
+def test_pid1_uses_cloexec_dbus_copy_of_borrowed_pidfd_without_opening_a_bus(
+    monkeypatch, response_signature
+):
+    monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_OBSERVED_AT)
+    fd_dir = os.open("/proc/self/fd", os.O_DIRECTORY | os.O_CLOEXEC)
+    pidfd = os.pidfd_open(os.getpid())
+    try:
+
+        def open_fds():
+            live = set()
+            for entry in os.listdir(fd_dir):
+                try:
+                    os.fstat(int(entry))
+                except OSError:
+                    continue
+                live.add(int(entry))
+            return live
+
+        fd_baseline = open_fds()
+        pidfd_stat = os.fstat(pidfd)
+        result = (
+            dbus.ObjectPath(PID1_AGENT_PATH),
+            dbus.String(PID1_AGENT_UNIT),
+            dbus.ByteArray(INVOCATION),
+        )
+        seen = []
+
+        def verify_copy():
+            copies = open_fds() - fd_baseline
+            assert len(copies) == 1
+            copy_fd = copies.pop()
+            copied = os.fstat(copy_fd)
+            assert (copied.st_dev, copied.st_ino) == (
+                pidfd_stat.st_dev,
+                pidfd_stat.st_ino,
+            )
+            seen.append(os.get_inheritable(copy_fd))
+
+        class CaptureConnection:
+            def send_message_with_reply_and_block(self, request, _timeout):
+                assert request.get_destination() == PID1_OWNER
+                assert request.get_member() == "GetUnitByPIDFD"
+                assert request.get_signature() == "h"
+                verify_copy()
+                return Pid1RawReply(PID1_OWNER, response_signature, result)
+
+        connection = CaptureConnection()
+        binding = RootHostParticipantBinding(
+            RootHostParticipant.RUNNER_UNITS, GENERATION
+        )
+        observer = system_bus._Pid1StartObserver(
+            connection,
+            PID1_OWNER,
+            reconciled_host(),
+            binding,
+            process=Pid1ProcessOperations(),
+        )
+        service = system_bus._Pid1ServiceObservation(
+            PID1_AGENT_PATH, INVOCATION.hex(), os.getpid(), PID1_AGENT_GROUP, 9_000_000
+        )
+        if response_signature == "osay":
+            observer._check_pidfd_unit(pidfd, PID1_AGENT_UNIT, service, PID1_DEADLINE)
+        else:
+            with pytest.raises(RootSystemBusError) as failed_reply:
+                observer._check_pidfd_unit(
+                    pidfd, PID1_AGENT_UNIT, service, PID1_DEADLINE
+                )
+            assert failed_reply.value.code == "pid1_reply_invalid"
+
+        assert open_fds() == fd_baseline
+        assert os.fstat(pidfd) == pidfd_stat
+        assert seen == [False]
+    finally:
+        os.close(pidfd)
+        os.close(fd_dir)
+
+
+def test_pid1_process_owner_closes_fd_if_observer_adoption_is_interrupted(
+    pid1_start_observer_inputs,
+):
+    _, _, _, process = pid1_start_observer_inputs
+    observer_code = inspect.unwrap(system_bus._borrow_pid1_fd).__code__
+    fd_stores = {
+        instruction.offset
+        for instruction in dis.get_instructions(observer_code)
+        if instruction.opname == "STORE_FAST" and instruction.argval == "fd"
+    }
+    assert fd_stores
+    interruption = KeyboardInterrupt()
+
+    def interrupt(frame, event, _arg):
+        if frame.f_code is observer_code:
+            if event in {"call", "line"}:
+                frame.f_trace_opcodes = True
+            elif event == "opcode" and frame.f_lasti in fd_stores and process.open_fds:
+                raise interruption
+        return interrupt
+
+    previous_trace = sys.gettrace()
+    calling_frame = sys._getframe()
+    previous_opcode_tracing = calling_frame.f_trace_opcodes
+    with pytest.raises(KeyboardInterrupt) as caught:
+        calling_frame.f_trace_opcodes = True
+        sys.settrace(interrupt)
+        try:
+            _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+                PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+            )
+        finally:
+            sys.settrace(previous_trace)
+            calling_frame.f_trace_opcodes = previous_opcode_tracing
+
+    assert caught.value is interruption
+    assert process.calls == ["pidfd_open", "close"]
+    assert process.closed == [10]
+    assert not process.open_fds
+
+
+def test_pid1_native_reader_requires_an_observation_worker(pid1_start_observer_inputs):
+    connection, host, binding, _ = pid1_start_observer_inputs
+    observer = system_bus._Pid1StartObserver(connection, PID1_OWNER, host, binding)
+    with pytest.raises(RootSystemBusError) as denied:
+        observer.read_pre_start(PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE)
+    assert denied.value.code == "pid1_observation_thread_invalid"
+    assert not connection.calls
+
+    observations = []
+    worker = Thread(
+        target=lambda: observations.append(
+            observer.read_pre_start(PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE)
+        )
+    )
+    worker.start()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert [observation.unit_name for observation in observations] == [PID1_AGENT_UNIT]
+
+
+def test_pid1_worker_releases_a_lease_when_its_deadline_expires_during_entry(
+    pid1_start_observer_inputs,
+    monkeypatch,
+):
+    _, _, _, process = pid1_start_observer_inputs
+    acquire = process.lease_pidfd
+
+    @contextmanager
+    def expired_lease(pid):
+        with acquire(pid) as fd:
+            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_DEADLINE)
+            yield fd
+
+    monkeypatch.setattr(process, "lease_pidfd", expired_lease)
+    with pytest.raises(RootSystemBusError) as expired:
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+
+    assert expired.value.code == "pid1_read_deadline"
+    assert process.calls == ["pidfd_open", "close"]
+    assert not process.open_fds
 
 
 @pytest.mark.parametrize(
