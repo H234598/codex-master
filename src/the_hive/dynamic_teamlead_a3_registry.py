@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
@@ -94,10 +96,28 @@ class RootFleetV2RegistryStore:
         )
 
     def load(self) -> FleetSnapshotV2:
+        with self._lease_current_snapshot(nonblocking=False) as snapshot:
+            return snapshot
+
+    @contextmanager
+    def _lease_current_snapshot(
+        self, *, nonblocking: bool = True
+    ) -> Iterator[FleetSnapshotV2]:
+        """Keep the confirmed Registry generation under its shared owner lock."""
+        caller_failed = False
         try:
-            with self._state.existing_pinned_locked(self._lock_identity):
-                return _decode_pool_snapshot(self._read_bytes())
+            with self._state.existing_pinned_locked(
+                self._lock_identity, nonblocking=nonblocking
+            ):
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                try:
+                    yield snapshot
+                except BaseException:
+                    caller_failed = True
+                    raise
         except Exception:
+            if caller_failed:
+                raise
             raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
 
     def commit_snapshot(

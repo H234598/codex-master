@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+import fcntl
 import json
 import multiprocessing
 import os
@@ -630,6 +632,78 @@ def test_pinned_state_lock_cannot_promote_a_shared_or_read_only_lease(pool_state
         with read_only.existing_pinned_locked(identity, exclusive=True):
             pytest.fail("a read-only store acquired a write lease")
     assert _root_store(pool_state).load() == snapshot()
+
+
+def test_root_pool_registry_read_lease_refuses_an_existing_kernel_writer(pool_state):
+    store = _root_store(pool_state)
+    descriptor = os.open(pool_state / ".hive-state.lock", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(registry.RootFleetV2RegistryError, match="unavailable"):
+            with store._lease_current_snapshot():
+                pytest.fail("a read lease entered behind the exclusive lock")
+    finally:
+        os.close(descriptor)
+
+    with store._lease_current_snapshot() as bound:
+        assert bound == snapshot()
+
+
+def test_root_pool_registry_read_lease_does_not_wait_behind_local_state_owner(pool_state):
+    store = _root_store(pool_state)
+    entered, release = threading.Event(), threading.Event()
+
+    def own_lock():
+        state = registry.HiveStateStore(pool_state, create=False)
+        with state.existing_pinned_locked(_lock_identity(pool_state), exclusive=True):
+            entered.set()
+            assert release.wait(5)
+
+    def try_read():
+        with pytest.raises(registry.RootFleetV2RegistryError, match="unavailable"):
+            with store._lease_current_snapshot():
+                pytest.fail("a read lease entered behind the local state owner")
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        owner = pool.submit(own_lock)
+        try:
+            assert entered.wait(5)
+            pool.submit(try_read).result(timeout=2)
+        finally:
+            release.set()
+        owner.result(timeout=5)
+
+
+def test_root_pool_registry_lease_excludes_mutation_and_preserves_caller_exception(
+    pool_state,
+):
+    store = _root_store(pool_state)
+    before = store.load()
+    injected = RuntimeError("caller aborted")
+
+    with pytest.raises(RuntimeError, match="caller aborted") as caught:
+        with store._lease_current_snapshot() as bound:
+            assert bound == before
+            native = os.open(pool_state / ".hive-state.lock", os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(native, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            finally:
+                os.close(native)
+            raise injected
+
+    assert caught.value is injected
+    assert store.load() == before
+
+
+def test_root_pool_registry_read_lease_detects_replaced_lock_on_exit(pool_state):
+    store = _root_store(pool_state)
+    lock = pool_state / ".hive-state.lock"
+    with pytest.raises(registry.RootFleetV2RegistryError, match="unavailable"):
+        with store._lease_current_snapshot() as bound:
+            assert bound == snapshot()
+            lock.rename(lock.with_name("retained-lock"))
+            _write_private_fixture(lock)
 
 
 def test_root_pool_registry_reports_unconfirmed_after_rename_and_never_retries(
