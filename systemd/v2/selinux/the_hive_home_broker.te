@@ -101,6 +101,7 @@ allow the_hive_home_broker_t the_hive_home_broker_package_t:file { getattr map o
 allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr read };
 allow the_hive_home_broker_t security_t:file { getattr open read };
 allow the_hive_home_broker_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_home_broker_t pidfs_t:filesystem getattr;
 
 # The fixed Root endpoint registers only its separately labeled system-bus name.
 allow the_hive_home_broker_t system_dbusd_var_run_t:dir search;
