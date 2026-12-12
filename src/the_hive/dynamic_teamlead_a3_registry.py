@@ -15,7 +15,7 @@ from the_hive.fleet_registry import (
     fleet_document,
     normalize_fleet_document,
 )
-from the_hive.hive.state import HiveStateStore
+from the_hive.hive.state import HiveStateStore, _ExistingReadContext
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
@@ -91,7 +91,7 @@ class RootFleetV2RegistryStore:
         self._lock_identity = expected_lock_identity
 
     def _read_bytes(self) -> bytes:
-        return self._state.read_private_bytes(
+        return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
 
@@ -99,11 +99,18 @@ class RootFleetV2RegistryStore:
         with self._lease_current_snapshot(nonblocking=False) as snapshot:
             return snapshot
 
-    @contextmanager
     def _lease_current_snapshot(
         self, *, nonblocking: bool = True
-    ) -> Iterator[FleetSnapshotV2]:
+    ) -> _ExistingReadContext:
         """Keep the confirmed Registry generation under its shared owner lock."""
+        return _ExistingReadContext(
+            self._current_snapshot_locked(nonblocking=nonblocking)
+        )
+
+    @contextmanager
+    def _current_snapshot_locked(
+        self, *, nonblocking: bool
+    ) -> Iterator[FleetSnapshotV2]:
         caller_failed = False
         try:
             with self._state.existing_pinned_locked(

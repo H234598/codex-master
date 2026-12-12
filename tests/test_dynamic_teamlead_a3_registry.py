@@ -706,6 +706,53 @@ def test_root_pool_registry_read_lease_detects_replaced_lock_on_exit(pool_state)
             _write_private_fixture(lock)
 
 
+def test_root_pool_registry_read_lease_remains_owned_after_a_foreign_exit(pool_state):
+    store = _root_store(pool_state)
+    lease = store._lease_current_snapshot()
+    descriptor = os.open(pool_state / ".hive-state.lock", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        with ThreadPoolExecutor(max_workers=1) as pool, lease:
+            foreign_exit = pool.submit(lease.__exit__, None, None, None)
+            with pytest.raises(ValueError, match="state_read_owner_changed"):
+                foreign_exit.result(timeout=2)
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(descriptor)
+
+
+def test_root_pool_registry_read_lease_does_not_reacquire_the_global_state_guard(
+    pool_state, monkeypatch
+):
+    from the_hive.hive import state as hive_state
+
+    store = _root_store(pool_state)
+    reading, resume = threading.Event(), threading.Event()
+    read_bytes = store._read_bytes
+
+    def held_read():
+        reading.set()
+        assert resume.wait(5)
+        return read_bytes()
+
+    def read():
+        with store._lease_current_snapshot() as bound:
+            return bound
+
+    monkeypatch.setattr(store, "_read_bytes", held_read)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        reader = pool.submit(read)
+        try:
+            assert reading.wait(5)
+            with hive_state._PROCESS_LOCKS_GUARD:
+                resume.set()
+                assert reader.result(timeout=2) == snapshot()
+        finally:
+            resume.set()
+
+
 def test_root_pool_registry_reports_unconfirmed_after_rename_and_never_retries(
     pool_state, monkeypatch
 ):
@@ -747,7 +794,7 @@ def test_root_pool_registry_reports_unconfirmed_after_rename_and_never_retries(
 def test_root_pool_registry_checks_exact_persisted_bytes_before_acknowledgment(
     pool_state, monkeypatch
 ):
-    original_read = registry.HiveStateStore.read_private_bytes
+    original_read = registry.HiveStateStore._read_private_bytes_locked
     reads = []
 
     def different_readback(self, path, *, max_bytes):
@@ -757,7 +804,7 @@ def test_root_pool_registry_checks_exact_persisted_bytes_before_acknowledgment(
         return data + b" " if len(reads) == 2 else data
 
     monkeypatch.setattr(
-        registry.HiveStateStore, "read_private_bytes", different_readback
+        registry.HiveStateStore, "_read_private_bytes_locked", different_readback
     )
     store = _root_store(pool_state)
     with pytest.raises(
