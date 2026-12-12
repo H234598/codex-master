@@ -1,4 +1,6 @@
+from contextlib import contextmanager
 import importlib.util
+import json
 from pathlib import Path
 from unittest.mock import patch
 
@@ -188,3 +190,108 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
         "raw_output": "not_returned",
     }
     assert "private control detail" not in str(result)
+
+
+def test_serve_mcp_borrows_v2_control_for_queen_requests_only(monkeypatch) -> None:
+    events = []
+    responses = []
+    role = None
+
+    def request(name, identifier=None, arguments=None):
+        body = {
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments or {}},
+        }
+        if identifier is not None:
+            body["id"] = identifier
+        return body
+
+    def messages():
+        nonlocal role
+        yield request("dynamic_teamlead_start", 1)
+        role = "teamleiterin"
+        yield request("dynamic_teamlead_start", 2)
+        role = "koenigin"
+        yield request("dynamic_teamlead_start")
+        yield request("dynamic_teamlead_start", 3, {"target": "v1"})
+        yield request("agent_spawn_offers", 4)
+        yield request("dynamic_teamlead_start", 5)
+        yield None
+
+    sequence = messages()
+    received_parse_error = False
+
+    def read_message():
+        nonlocal received_parse_error
+        if not received_parse_error:
+            received_parse_error = True
+            raise json.JSONDecodeError("invalid frame", "", 0)
+        return next(sequence)
+
+    def status():
+        return {"authorized": role is not None, "principal_class": role}
+
+    class Control:
+        def start_dynamic_teamlead(self):
+            events.append("start")
+            return {"schema_version": 2, "status": "started", "reason_code": "none"}
+
+    @contextmanager
+    def lease():
+        events.append("open")
+        try:
+            yield Control()
+        finally:
+            events.append("close")
+
+    monkeypatch.setattr(server_module, "master_tool_access_status", status)
+    monkeypatch.setattr(server_module, "read_message", read_message)
+    monkeypatch.setattr(server_module, "write_message", responses.append)
+    monkeypatch.setattr(server_module, "_connect_masterjet_admin_socket", lambda: False)
+    monkeypatch.setattr(server_module, "ensure_state", lambda: None)
+    monkeypatch.setattr(
+        server_module, "_fleet_initialize_recovery_startup_state", lambda: None
+    )
+    monkeypatch.setattr(server_module, "_publish_startup_fleet_inventory", lambda: None)
+    monkeypatch.setattr(
+        server_module, "agent_spawn_offers", lambda _: {"ordinary": True}
+    )
+
+    assert server_module.serve_mcp(dynamic_teamlead_control_lease=lease()) == 0
+    assert events == ["open", "start", "close"]
+    assert [out["id"] for out in responses] == [None, 1, 2, 3, 4, 5]
+    assert responses[0]["error"]["code"] == -32700
+    assert all(responses[index]["result"]["isError"] for index in (1, 2, 3))
+    assert json.loads(responses[4]["result"]["content"][0]["text"]) == {
+        "ordinary": True
+    }
+    assert json.loads(responses[5]["result"]["content"][0]["text"]) == {
+        "schema_version": 2,
+        "status": "started",
+        "reason_code": "none",
+    }
+
+
+def test_serve_mcp_releases_prepared_control_after_io_failure(monkeypatch) -> None:
+    closed = []
+
+    def fail_read():
+        raise OSError("read failed")
+
+    def fail_write(_response):
+        raise OSError("write failed")
+
+    @contextmanager
+    def lease():
+        try:
+            yield None
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(server_module, "read_message", fail_read)
+    monkeypatch.setattr(server_module, "write_message", fail_write)
+    monkeypatch.setattr(server_module, "_connect_masterjet_admin_socket", lambda: False)
+
+    assert server_module.serve_mcp(dynamic_teamlead_control_lease=lease()) == 1
+    assert closed == [True]
