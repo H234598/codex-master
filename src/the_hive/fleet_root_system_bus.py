@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 import ctypes
 from functools import partial
@@ -1114,6 +1114,9 @@ class _NativePid1ProcessOperations(_LinuxProcessOperations):
     def lease_cgroup_root(self) -> AbstractContextManager[int]:
         return self._lease(self.open_cgroup_root)
 
+    def lease_system_root(self) -> AbstractContextManager[int]:
+        return self._lease(os.open, "/", _DIRECTORY_FLAGS | os.O_NOFOLLOW)
+
     def lease_cgroup(self, cgroup_root: int, path: str) -> AbstractContextManager[int]:
         return self._lease(self.open_cgroup, cgroup_root, path)
 
@@ -1142,6 +1145,7 @@ _HOST_UNIT_DIRECTORIES = (
     "/run/systemd/system/",
 )
 _UNIT_FILE_SHA256 = re.compile(r"[0-9a-f]{64}")
+_UNIT_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -1167,12 +1171,27 @@ class _Pid1UnitFileProfile:
 
 
 @dataclass(frozen=True, slots=True)
+class _Pid1UnitViewAttestation:
+    """Verified input from the privileged install/boot owner, outside this observer.
+
+    The file identities come from PID1's filesystem view, ordered as fragment
+    then profile drop-ins. The native broker has no authority to issue this input.
+    """
+
+    boot_id: str
+    release: ControlReleaseSpecV2
+    runner_units: RootHostParticipantBinding
+    profile: _Pid1UnitFileProfile
+    file_identities: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Pid1VerifiedUnitFiles:
-    observer: _Pid1StartObserver
     release: ControlReleaseSpecV2
     profile: _Pid1UnitFileProfile
+    view: _Pid1UnitViewAttestation | None
     generation: tuple[int, int]
-    root_fd: int
+    root_fd: int | None
     root_identity: tuple[int, int, int]
     file_identities: tuple[tuple[int, ...], ...]
 
@@ -1185,7 +1204,11 @@ class _Pid1UnitReleasePin:
     unit_name: str
     fragment_path: str
     drop_in_paths: tuple[str, ...]
-    _verified_files: _Pid1VerifiedUnitFiles | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1QualifiedUnitReleasePin(_Pid1UnitReleasePin):
+    """Distinguish issued pins from the metadata-only observer fixtures."""
 
 
 def _pid1_unit_file_path(path: object) -> bool:
@@ -1293,6 +1316,16 @@ def _lease_pid1_unit_file(root_fd: int, path: str, flags: int) -> Iterator[int]:
                 )
 
 
+def _read_pid1_unit_boot_id(root_fd: int) -> str:
+    with _lease_pid1_unit_file(
+        root_fd, "/proc/sys/kernel/random/boot_id", _FILE_FLAGS
+    ) as fd:
+        boot_id = _read_bounded(fd).removesuffix(b"\n").decode("ascii")
+    if _UNIT_BOOT_ID.fullmatch(boot_id) is None:
+        _fail("pid1_unit_view_boot_invalid")
+    return boot_id
+
+
 def _pid1_unit_file_identity(
     state: os.stat_result, spec: _Pid1UnitFileSpec
 ) -> tuple[int, ...]:
@@ -1346,6 +1379,10 @@ class _Pid1UnitReference:
     def release(self) -> ControlReleaseSpecV2:
         return self._pin.release
 
+    def require_pre_start_current(self) -> None:
+        """Requalify the held inactive unit before queuing StartUnit."""
+        self._observer._require_referenced_pre_start(self)
+
     def read_post_start(self) -> Pid1PostStart:
         return self._observer._read_referenced_post_start(self)
 
@@ -1366,6 +1403,7 @@ class _Pid1StartObserver:
         runner_units: RootHostParticipantBinding,
         *,
         process: _Pid1ProcessOperations | None = None,
+        pid1_unit_view: _Pid1UnitViewAttestation | None = None,
     ) -> None:
         if (
             type(pid1_owner) is not str
@@ -1380,6 +1418,11 @@ class _Pid1StartObserver:
         self._process = _NativePid1ProcessOperations() if process is None else process
         self._reference_lock = Lock()
         self._reference_attempted = False
+        self._pid1_unit_view = pid1_unit_view
+        self._unit_pin_attempted = False
+        self._issued_unit_pin: (
+            tuple[_Pid1UnitReleasePin, _Pid1VerifiedUnitFiles] | None
+        ) = None
         self._unit_reference: _Pid1UnitReference | None = None
 
     def _read(
@@ -1567,34 +1610,87 @@ class _Pid1StartObserver:
         self._finish_read(generation, deadline_ns)
         return Pid1PreStart(unit, "inactive", first[1], _pid1_now(deadline_ns))
 
+    def _check_unit_view(
+        self, release: ControlReleaseSpecV2, profile: _Pid1UnitFileProfile
+    ) -> _Pid1UnitViewAttestation | None:
+        view = self._pid1_unit_view
+        if view is None and type(self._process) is not _NativePid1ProcessOperations:
+            return None
+        if (
+            type(view) is not _Pid1UnitViewAttestation
+            or view.release is not release
+            or type(view.runner_units) is not RootHostParticipantBinding
+            or view.runner_units != self._runner_units
+            or view.profile is not profile
+            or type(view.boot_id) is not str
+            or _UNIT_BOOT_ID.fullmatch(view.boot_id) is None
+            or type(view.file_identities) is not tuple
+            or len(view.file_identities) != 1 + len(profile.drop_ins)
+        ):
+            _fail("pid1_unit_view_invalid")
+        for identity in view.file_identities:
+            if (
+                type(identity) is not tuple
+                or len(identity) != 2
+                or type(identity[0]) is not int
+                or not 0 <= identity[0] <= MAX_CHPB_DEVICE
+                or type(identity[1]) is not int
+                or not 1 <= identity[1] <= MAX_CHPB_INODE
+            ):
+                _fail("pid1_unit_view_invalid")
+        return view
+
     def _observe_unit_files(
         self,
-        root_fd: int,
+        root_fd: int | None,
         profile: _Pid1UnitFileProfile,
+        view: _Pid1UnitViewAttestation | None,
         generation: tuple[int, int],
         deadline_ns: int,
         *,
         expected_root: tuple[int, int, int] | None = None,
     ) -> tuple[tuple[int, int, int], tuple[tuple[int, ...], ...]]:
+        if type(self._process) is _NativePid1ProcessOperations:
+            if root_fd is not None:
+                _fail("pid1_unit_root_invalid")
+            root = self._process.lease_system_root()
+        else:
+            if not _pid1_fd_valid(root_fd):
+                _fail("pid1_unit_root_invalid")
+            root = nullcontext(root_fd)
         try:
-            root_identity = _pid1_unit_root_identity(root_fd)
-            if expected_root is not None and root_identity != expected_root:
-                _fail("pid1_unit_root_drift")
-            specs = (profile.fragment, *profile.drop_ins)
-            files = []
-            for spec in specs:
-                _pid1_now(deadline_ns)
-                files.append(_read_pid1_unit_file(root_fd, spec))
-            # Reopen the whole expected path set after the content reads.
-            for spec, identity in zip(specs, files, strict=True):
-                _pid1_now(deadline_ns)
-                with _lease_pid1_unit_file(
-                    root_fd, spec.path, os.O_PATH | os.O_CLOEXEC
-                ) as path_fd:
-                    if _pid1_unit_file_identity(os.fstat(path_fd), spec) != identity:
-                        _fail("pid1_unit_file_drift")
-            if _pid1_unit_root_identity(root_fd) != root_identity:
-                _fail("pid1_unit_root_drift")
+            with root as directory:
+                root_identity = _pid1_unit_root_identity(directory)
+                if expected_root is not None and root_identity != expected_root:
+                    _fail("pid1_unit_root_drift")
+                if (
+                    view is not None
+                    and _read_pid1_unit_boot_id(directory) != view.boot_id
+                ):
+                    _fail("pid1_unit_view_boot_drift")
+                specs = (profile.fragment, *profile.drop_ins)
+                files = []
+                for spec in specs:
+                    _pid1_now(deadline_ns)
+                    files.append(_read_pid1_unit_file(directory, spec))
+                # Reopen the whole expected path set after the content reads.
+                for spec, identity in zip(specs, files, strict=True):
+                    _pid1_now(deadline_ns)
+                    with _lease_pid1_unit_file(
+                        directory, spec.path, os.O_PATH | os.O_CLOEXEC
+                    ) as path_fd:
+                        if (
+                            _pid1_unit_file_identity(os.fstat(path_fd), spec)
+                            != identity
+                        ):
+                            _fail("pid1_unit_file_drift")
+                if _pid1_unit_root_identity(directory) != root_identity:
+                    _fail("pid1_unit_root_drift")
+                if view is not None:
+                    if tuple(stamp[:2] for stamp in files) != view.file_identities:
+                        _fail("pid1_unit_view_file_drift")
+                    if _read_pid1_unit_boot_id(directory) != view.boot_id:
+                        _fail("pid1_unit_view_boot_drift")
         except RootSystemBusError:
             raise
         except Exception:
@@ -1606,15 +1702,22 @@ class _Pid1StartObserver:
 
     def qualify_unit_release_pin(
         self,
-        root_fd: int,
+        root_fd: int | None,
         release: ControlReleaseSpecV2,
         profile: _Pid1UnitFileProfile,
         mcs_pair: str,
         *,
         deadline_ns: int,
-    ) -> _Pid1UnitReleasePin:
-        """Borrow the trusted authority's root directory until observation ends."""
+    ) -> _Pid1QualifiedUnitReleasePin:
+        """Qualify one pin. Native observation always opens its own fixed system root.
+
+        Only the existing injected observation fixtures borrow a supplied root FD.
+        """
         self._require_observation_thread()
+        with self._reference_lock:
+            if self._unit_pin_attempted or self._reference_attempted:
+                _fail("pid1_unit_file_pin_invalid")
+            self._unit_pin_attempted = True
         _pid1_now(deadline_ns)
         try:
             unit = agent_unit_name_for_mcs(mcs_pair)
@@ -1622,41 +1725,57 @@ class _Pid1StartObserver:
         except ValueError:
             _fail("pid1_unit_file_profile_invalid")
         generation = self._runner_binding()
+        view = self._check_unit_view(release, profile)
         root_identity, identities = self._observe_unit_files(
-            root_fd, profile, generation, deadline_ns
+            root_fd, profile, view, generation, deadline_ns
         )
         files = _Pid1VerifiedUnitFiles(
-            self, release, profile, generation, root_fd, root_identity, identities
+            release, profile, view, generation, root_fd, root_identity, identities
         )
-        return _Pid1UnitReleasePin(
+        pin = _Pid1QualifiedUnitReleasePin(
             release,
             unit,
             profile.fragment.path,
             tuple(spec.path for spec in profile.drop_ins),
-            files,
         )
+        with self._reference_lock:
+            if self._reference_attempted:
+                _fail("pid1_unit_file_pin_invalid")
+            self._issued_unit_pin = (pin, files)
+        return pin
 
     def _recheck_unit_release_pin(
         self, pin: _Pid1UnitReleasePin, deadline_ns: int
     ) -> None:
-        files = pin._verified_files
-        if files is None and type(self._process) is not _NativePid1ProcessOperations:
+        issued = self._issued_unit_pin
+        if (
+            issued is None
+            and type(pin) is _Pid1UnitReleasePin
+            and not self._unit_pin_attempted
+            and self._pid1_unit_view is None
+            and type(self._process) is not _NativePid1ProcessOperations
+        ):
             # The existing injected observer fixtures supply metadata-only pins.
             return
+        if issued is None or issued[0] is not pin:
+            _fail("pid1_unit_file_pin_invalid")
+        _, files = issued
         if (
-            type(files) is not _Pid1VerifiedUnitFiles
-            or files.observer is not self
-            or files.release is not pin.release
-            or files.profile.unit_name != pin.unit_name
-            or files.profile.fragment.path != pin.fragment_path
-            or tuple(spec.path for spec in files.profile.drop_ins) != pin.drop_in_paths
+            pin.release is not files.release
+            or pin.unit_name != files.profile.unit_name
+            or pin.fragment_path != files.profile.fragment.path
+            or pin.drop_in_paths != tuple(spec.path for spec in files.profile.drop_ins)
         ):
             _fail("pid1_unit_file_pin_invalid")
         if self._runner_binding() != files.generation:
             _fail("pid1_runner_binding_invalid")
+        view = self._check_unit_view(pin.release, files.profile)
+        if view is not files.view:
+            _fail("pid1_unit_view_invalid")
         _, identities = self._observe_unit_files(
             files.root_fd,
             files.profile,
+            view,
             files.generation,
             deadline_ns,
             expected_root=files.root_identity,
@@ -1751,7 +1870,7 @@ class _Pid1StartObserver:
             try:
                 unit = agent_unit_name_for_mcs(mcs_pair)
                 if (
-                    type(pin) is not _Pid1UnitReleasePin
+                    type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
                     or type(pin.unit_name) is not str
                     or pin.unit_name != unit
                     or not _pid1_unit_file_path(pin.fragment_path)
@@ -1764,8 +1883,8 @@ class _Pid1StartObserver:
                 _validate_agent_start_release(pin.release)
             except ValueError:
                 _fail("pid1_unit_release_invalid")
-            unit, generation = self._start_read(mcs_pair, deadline_ns)
             self._recheck_unit_release_pin(pin, deadline_ns)
+            unit, generation = self._start_read(mcs_pair, deadline_ns)
             self._unit_reference_call("RefUnit", unit, deadline_ns)
             referenced_unit = unit
             first_path = None
@@ -1890,9 +2009,8 @@ class _Pid1StartObserver:
         unit, generation = self._start_read(mcs_pair, deadline_ns)
         return self._read_post_start(unit, generation, deadline_ns)
 
-    def _read_referenced_post_start(
-        self, reference: _Pid1UnitReference
-    ) -> Pid1PostStart:
+    @contextmanager
+    def _read_bound_reference(self, reference: _Pid1UnitReference) -> Iterator[int]:
         if self._unit_reference is not reference:
             _fail("pid1_reference_inactive")
         self._require_observation_thread()
@@ -1902,15 +2020,32 @@ class _Pid1StartObserver:
             if self._runner_binding() != reference._generation:
                 _fail("pid1_runner_binding_invalid")
             self._check_owner(deadline_ns)
+            yield deadline_ns
+        except BaseException:
+            self._unit_reference = None
+            raise
+
+    def _require_referenced_pre_start(self, reference: _Pid1UnitReference) -> None:
+        with self._read_bound_reference(reference) as deadline_ns:
+            path, invocation = self._pre_unit(
+                reference.pre_start.unit_name, deadline_ns
+            )
+            if path != reference._path or invocation is not None:
+                _fail("pid1_unit_drift")
+            self._check_released_unit_files(path, reference._pin, deadline_ns)
+            self._finish_read(reference._generation, deadline_ns)
+            _pid1_now(deadline_ns)
+
+    def _read_referenced_post_start(
+        self, reference: _Pid1UnitReference
+    ) -> Pid1PostStart:
+        with self._read_bound_reference(reference) as deadline_ns:
             return self._read_post_start(
                 reference.pre_start.unit_name,
                 reference._generation,
                 deadline_ns,
                 reference,
             )
-        except BaseException:
-            self._unit_reference = None
-            raise
 
     def _read_post_start(
         self,
