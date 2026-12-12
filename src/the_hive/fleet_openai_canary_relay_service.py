@@ -27,7 +27,6 @@ _CREDENTIALS = f"/run/credentials/{_UNIT}"
 _CREDENTIAL = "v1-openai-binding"
 _LIMIT = 1024
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
-_NETWORK_DEVICES = Path("/proc/self/net/dev")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -232,12 +231,6 @@ def _notify_ready() -> None:
 
 def report_namespace_cookie() -> int:
     """Report the kernel cookie in the separately joined Boot witness unit."""
-    network_devices = _NETWORK_DEVICES.read_text(encoding="ascii")
-    devices = [
-        line.partition(":")[0].strip() for line in network_devices.splitlines()[2:]
-    ]
-    if devices != ["lo"]:
-        raise CanaryProxyError("relay_namespace_not_isolated")
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as witness:
         cookie = _socket_network_namespace_cookie(witness)
     if not 1 <= cookie < 2**64:

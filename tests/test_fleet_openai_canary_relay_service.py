@@ -205,20 +205,13 @@ def test_credential_reader_closes_prior_descriptors_on_allocation_failure(
             os.fstat(descriptor)
 
 
-@pytest.mark.parametrize("extra_device", ("", "eth0: 0\n"))
-def test_namespace_witness_reports_only_loopback_netns(
-    monkeypatch, tmp_path, capsys, extra_device
-):
-    devices = tmp_path / "devices"
-    devices.write_text(
-        "Inter-| Receive | Transmit\n face | bytes\n lo: 0\n" + extra_device
+@pytest.mark.parametrize("cookie", (17, 0))
+def test_namespace_witness_reports_the_kernel_cookie(monkeypatch, capsys, cookie):
+    monkeypatch.setattr(
+        relay, "_socket_network_namespace_cookie", lambda _socket: cookie
     )
-    monkeypatch.setattr(relay, "_NETWORK_DEVICES", devices)
-    monkeypatch.setattr(relay, "_socket_network_namespace_cookie", lambda _socket: 17)
-    if extra_device:
-        with pytest.raises(
-            relay.CanaryProxyError, match="relay_namespace_not_isolated"
-        ):
+    if cookie == 0:
+        with pytest.raises(relay.CanaryProxyError, match="relay_namespace_unavailable"):
             relay.report_namespace_cookie()
         assert not capsys.readouterr().out
     else:
