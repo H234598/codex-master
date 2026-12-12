@@ -159,7 +159,7 @@ def _read(fd, relative, uid, mode, gid=None, dir_mode=0o700):
         os.close(directory)
 
 
-def _payload(home, uid, generation, pin):
+def _payload(home, uid, generation, pin, *, slot="current"):
     release_fd = _absolute(home / ".local/lib/the-hive-runtime", uid, mode=0o700)
     try:
         generations = _directory(release_fd, "generations", uid, mode=0o700)
@@ -168,20 +168,21 @@ def _payload(home, uid, generation, pin):
         finally:
             os.close(generations)
         try:
-            return _generation_payload(release_fd, generation_fd, uid, generation, pin)
+            return _generation_payload(release_fd, generation_fd, uid, generation, pin, slot=slot)
         finally:
             os.close(generation_fd)
     finally:
         os.close(release_fd)
 
 
-def _generation_payload(release_fd, generation_fd, uid, generation, pin):
+def _generation_payload(release_fd, generation_fd, uid, generation, pin, *, slot="current"):
     pointers = _json(_read(release_fd, ".the-hive-release-pointers.json", uid, 0o644))
     _need(
         isinstance(pointers, dict)
         and set(pointers) == {"schema_version", "current", "previous"}
         and pointers["schema_version"] == 1
-        and pointers["current"] == {"generation": generation, "manifest_digest": pin}
+        and slot in {"current", "previous"}
+        and pointers[slot] == {"generation": generation, "manifest_digest": pin}
     )
     manifest_raw = _read(generation_fd, ".the-hive-runtime-manifest.json", uid, 0o644)
     _need("sha256:" + _sha(manifest_raw) == pin, "hook_abi_gate_pin_mismatch")
@@ -1256,6 +1257,129 @@ def rebind_committed_root_state(
         os.close(parent)
 
 
+def recover_committed_root_state(
+    home, uid, *, expected_marker_sha256, expected_filesystem,
+    expected_previous_device, previous_generation, previous_manifest_digest,
+    expected_observation_sha256=None, parent_path=ROOT_HOOK_ABI_PARENT,
+    root_uid=0, root_gid=0,
+):
+    """Re-attest a committed boot transition when the historical snapshot was lost.
+
+    This is a separate operator recovery. The earlier digest stays in the marker.
+    Two independently pinned releases verify the active tree and its immediate
+    predecessor. The reviewed observation pins every retained archive as it is
+    found now. It does not attest the inventory as of the earlier upgrade.
+    """
+    _need(
+        re.fullmatch(r"[0-9a-f]{64}", expected_marker_sha256) is not None
+        and re.fullmatch(r"[0-9a-f]{40}", previous_generation) is not None
+        and re.fullmatch(r"sha256:[0-9a-f]{64}", previous_manifest_digest) is not None
+        and type(expected_previous_device) is int and expected_previous_device >= 0,
+        "hook_abi_gate_rebind_arguments_invalid",
+    )
+    parent = _absolute(parent_path, root_uid, root_gid, mode=0o755)
+    lock = -1
+    try:
+        lock = _open_owner_lock(parent, root_uid, root_gid, create=False)
+        filesystem = _root_filesystem(parent)
+        _need(filesystem == expected_filesystem, "hook_abi_gate_rebind_filesystem_untrusted")
+        raw, marker = _file_state(parent, ROOT_UPGRADE_STATE, root_uid, root_gid, 0o644)
+        state = _json(raw)
+        _need(
+            _sha(raw) == expected_marker_sha256
+            and isinstance(state, dict) and raw == _canonical(state)
+            and state.get("schema") == "RootHookAbiUpgradeStateV1"
+            and state.get("status") == "committed" and state.get("stage_name") is None
+            and isinstance(state.get("old_target"), dict) and state["old_target"].get("present") is True
+            and isinstance(state.get("transaction_id"), str)
+            and re.fullmatch(r"[0-9a-f]{32}", state["transaction_id"]) is not None
+            and state.get("backup_name") == ".v1.previous-" + state["transaction_id"]
+            and isinstance(state.get("expected_root_state_sha256"), str)
+            and re.fullmatch(r"[0-9a-f]{64}", state["expected_root_state_sha256"]) is not None
+            and isinstance(state.get("generation"), str)
+            and re.fullmatch(r"[0-9a-f]{40}", state["generation"]) is not None
+            and state["generation"] != previous_generation
+            and isinstance(state.get("manifest_digest"), str)
+            and re.fullmatch(r"sha256:[0-9a-f]{64}", state["manifest_digest"]) is not None,
+            "hook_abi_gate_rebind_state_unqualified",
+        )
+        device = os.fstat(parent).st_dev
+        _need(device != expected_previous_device, "hook_abi_gate_rebind_identity_changed")
+        rebound = _rebound_root_marker(state, expected_previous_device, device)
+        stage = ".root-hook-abi-upgrade-v1.stage-" + state["transaction_id"]
+        try:
+            staged_raw, staged_state = _file_state(parent, stage, root_uid, root_gid, 0o644)
+        except FileNotFoundError:
+            staged_state = None
+        else:
+            _need(staged_raw == _canonical(rebound), "hook_abi_gate_rebind_stage_untrusted")
+        pinned = (expected_marker_sha256, rebound, stage if staged_state is not None else None)
+
+        def observe():
+            snapshot = _inspect_root_state_once(
+                parent_path, root_uid, root_gid, lock_held=True, rebound_upgrade=pinned,
+            )
+            backup = snapshot.get("legacy_backups", {}).get(state["backup_name"])
+            _need(
+                snapshot["parent"] == rebound["parent"]
+                and snapshot["owner_lock"] == {**rebound["owner_lock"], "present": True}
+                and snapshot["receipt"] == {**rebound["receipt"], "present": True}
+                and snapshot["upgrade_state"] == marker
+                and _upgrade_target_identity(snapshot["target"]) == {**rebound["target"], "present": True}
+                and snapshot["binding"]["generation"] == state["generation"]
+                and snapshot["binding"]["manifest_digest"] == state["manifest_digest"],
+                "hook_abi_gate_rebind_identity_changed",
+            )
+            _need(
+                backup is not None and _upgrade_target_identity(backup["directory"]) == rebound["old_target"],
+                "hook_abi_gate_rebind_archive_changed",
+            )
+            active = _payload(home, uid, state["generation"], state["manifest_digest"])
+            previous = _payload(home, uid, previous_generation, previous_manifest_digest, slot="previous")
+            _existing(parent, active, root_uid, root_gid)
+            _existing(parent, previous, root_uid, root_gid, state["backup_name"])
+            return snapshot
+
+        current = observe()
+        observation = {
+            "schema": "RootHookAbiBootRecoveryObservationV1",
+            "boot_id": str(UUID(Path("/proc/sys/kernel/random/boot_id").read_text().strip())),
+            "filesystem": filesystem,
+            "previous_device": expected_previous_device,
+            "previous_generation": previous_generation,
+            "previous_manifest_digest": previous_manifest_digest,
+            "root_state": current,
+        }
+        observation_sha256 = _sha(_canonical(observation))
+        if expected_observation_sha256 is None:
+            return {"status": "root_boot_recovery_observed", "observation": observation,
+                    "observation_sha256": observation_sha256, "mutation_performed": False}
+        _need(expected_observation_sha256 == observation_sha256,
+              "hook_abi_gate_recovery_observation_changed")
+        _need(_root_filesystem(parent) == filesystem and observe() == current,
+              "hook_abi_gate_snapshot_changed")
+        marker_info = _upgrade_state_info(parent, current, root_uid, root_gid)
+        _need(marker_info is not None, "hook_abi_gate_snapshot_changed")
+        if staged_state is not None:
+            _raw, observed_stage = _file_state(parent, stage, root_uid, root_gid, 0o644)
+            _need(observed_stage == staged_state, "hook_abi_gate_rebind_stage_untrusted")
+            os.unlink(stage, dir_fd=parent)
+            os.fsync(parent)
+        _write_upgrade_state(
+            parent, rebound, root_uid, root_gid, expected_info=marker_info, anonymous_stage=True,
+        )
+        after = _inspect_root_state_once(parent_path, root_uid, root_gid, lock_held=True)
+        after.pop("upgrade_state")
+        _need(after == {key: value for key, value in current.items() if key != "upgrade_state"},
+              "hook_abi_gate_snapshot_changed")
+        return {"status": "root_boot_recovered", "observation_sha256": observation_sha256,
+                "mutation_performed": True}
+    finally:
+        if lock >= 0:
+            os.close(lock)
+        os.close(parent)
+
+
 def _committed_upgrade_state(parent, lock_info, pending, root_uid, root_gid):
     _check_legacy_backup_pin(parent, pending, root_uid, root_gid)
     target_fd = os.open(
@@ -1966,12 +2090,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--inspect-root-state", action="store_true")
     mode.add_argument("--rebind-committed-root-state", action="store_true")
+    mode.add_argument("--recover-committed-root-state", action="store_true")
     parser.add_argument("--expected-root-state-sha256")
     parser.add_argument("--expected-root-boot-marker-sha256")
     parser.add_argument("--expected-root-filesystem-uuid")
     parser.add_argument("--expected-root-filesystem-root")
     parser.add_argument("--expected-root-subvolume-id", type=int)
     parser.add_argument("--expected-root-previous-device", type=int)
+    parser.add_argument("--expected-recovery-observation-sha256")
+    parser.add_argument("--expected-root-previous-generation")
+    parser.add_argument("--expected-root-previous-manifest-sha256")
     parser.add_argument("--uid", type=int)
     parser.add_argument("--generation")
     parser.add_argument("--manifest-sha256")
@@ -1984,6 +2112,34 @@ def main():
             args.expected_root_filesystem_root,
             args.expected_root_subvolume_id,
         )
+        recovery_arguments = (
+            args.expected_recovery_observation_sha256,
+            args.expected_root_previous_generation,
+            args.expected_root_previous_manifest_sha256,
+        )
+        if args.recover_committed_root_state:
+            _need(
+                args.uid is not None and args.uid > 0
+                and args.generation is None and args.manifest_sha256 is None
+                and args.expected_root_state_sha256 is None
+                and all(rebind_arguments) and all(recovery_arguments[1:])
+                and args.expected_root_previous_device is not None,
+                "hook_abi_gate_invalid_arguments",
+            )
+            result = recover_committed_root_state(
+                Path(pwd.getpwuid(args.uid).pw_dir), args.uid,
+                expected_marker_sha256=args.expected_root_boot_marker_sha256,
+                expected_filesystem=(args.expected_root_filesystem_uuid,
+                                     args.expected_root_filesystem_root,
+                                     args.expected_root_subvolume_id),
+                expected_previous_device=args.expected_root_previous_device,
+                previous_generation=args.expected_root_previous_generation,
+                previous_manifest_digest=args.expected_root_previous_manifest_sha256,
+                expected_observation_sha256=args.expected_recovery_observation_sha256,
+            )
+            print(json.dumps(result, sort_keys=True, separators=(",", ":")))
+            return 0
+        _need(not any(recovery_arguments), "hook_abi_gate_invalid_arguments")
         if args.rebind_committed_root_state:
             _need(
                 args.uid is not None and args.uid > 0
