@@ -244,10 +244,11 @@ def test_activation_binds_the_independent_agent_namespace(monkeypatch, scope):
                 return listener_cookie
             return actual_cookie(sock)
 
-        def serve(supplied, *, deadline_ns, cancelled):
+        def serve(supplied, *, deadline_ns, cancelled, ready):
             assert supplied is listener
             assert deadline_ns > monotonic_ns()
             assert not cancelled.is_set()
+            assert ready is None
             seen.append("serve")
 
         monkeypatch.setattr(proxy, "_lease_systemd_activated_socket", claim)

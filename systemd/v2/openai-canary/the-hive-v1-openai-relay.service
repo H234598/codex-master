@@ -4,9 +4,11 @@ BindsTo=the-hive-v1-openai-relay.socket
 After=the-hive-v1-openai-relay.socket
 
 [Service]
-Type=exec
+Type=notify
+NotifyAccess=main
 DynamicUser=yes
 Sockets=the-hive-v1-openai-relay.socket
+LoadCredential=v1-openai-binding:/run/the-hive-home-broker/v1-openai-relay.json
 WorkingDirectory=/var/empty
 ExecStart=/usr/libexec/the-hive-v1-openai-relay
 NoNewPrivileges=yes

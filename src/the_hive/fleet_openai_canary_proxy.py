@@ -581,7 +581,11 @@ def _run_relay_worker(
 
 
 def serve_openai_canary_attempt(
-    listener: socket.socket, *, deadline_ns: int, cancelled: Event
+    listener: socket.socket,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+    ready: Callable[[], None] | None = None,
 ) -> None:
     """Consume one exclusively transferred activation listener for one attempt.
 
@@ -592,7 +596,8 @@ def serve_openai_canary_attempt(
     namespace or activation origin. No new listener, lookup source or upstream
     retry is created. The two workers poll cooperatively and own every accepted
     connection through completion. Return after cancellation or expiry and
-    after both workers have stopped and the listener has closed.
+    after both workers have stopped and the listener has closed. A service
+    readiness callback runs only after the listener and lifetime are valid.
     """
     if type(listener) is not socket.socket:
         raise CanaryProxyError("listener_invalid")
@@ -620,6 +625,8 @@ def serve_openai_canary_attempt(
         except CanaryProxyError:
             return
 
+        if ready is not None:
+            ready()
         with ThreadPoolExecutor(max_workers=_RELAY_WORKERS) as workers:
             try:
                 running = [
@@ -644,6 +651,7 @@ def serve_activated_openai_canary_attempt(
     expected_agent_namespace_cookie: int,
     deadline_ns: int,
     cancelled: Event,
+    ready: Callable[[], None] | None = None,
 ) -> None:
     """Claim the live socket for the independent Boot owner's v1/GPT1 scope."""
     if (
@@ -667,7 +675,7 @@ def serve_activated_openai_canary_attempt(
                 ):
                     raise CanaryProxyError("activation_scope_invalid")
             serve_openai_canary_attempt(
-                listener, deadline_ns=deadline_ns, cancelled=cancelled
+                listener, deadline_ns=deadline_ns, cancelled=cancelled, ready=ready
             )
     except (ValueError, OSError, struct.error):
         raise CanaryProxyError("activation_unavailable") from None

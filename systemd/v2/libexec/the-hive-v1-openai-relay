@@ -1,0 +1,23 @@
+#!/usr/bin/python3 -ISB
+
+import runpy
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        return 64
+    try:
+        bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
+        generation = bootstrap["verify_active_generation"]()
+        sys.path.insert(0, generation.import_root)
+        from the_hive.fleet_openai_canary_relay_service import main as relay_main
+
+        return relay_main(generation.manifest_sha256)
+    except Exception:
+        sys.stderr.write("the-hive v1 OpenAI relay bootstrap failed\n")
+        return 78
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
