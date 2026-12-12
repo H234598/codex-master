@@ -226,7 +226,10 @@ def test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat(
         "status": "quarantine_unconfirmed",
         "reason": "dynamic_worker_a3_outcome_unknown",
     }
-    assert harness.start()["reason"] == "dynamic_worker_start_replay_denied"
+    assert harness.start() == {
+        "status": "denied",
+        "reason": "dynamic_worker_start_replay_denied",
+    }
     assert harness.a3_calls == 1
     assert harness.quarantine_calls == 1
     assert harness.compensation_calls == 0
@@ -270,7 +273,7 @@ def test_b5_port_start_granted_waits_for_all_preconditions_and_is_single_use() -
 
     success = _StartHarness(_start_module())
     assert success.start()["status"] == "started"
-    assert success.start()["status"] == "quarantined"
+    assert success.start()["status"] == "denied"
     assert (success.start_granted_calls, success.a3_calls) == (1, 1)
 
 
@@ -282,7 +285,7 @@ def test_a3_port_executes_once_only_after_persisted_start_granted() -> None:
 
     success = _StartHarness(_start_module())
     assert success.start()["status"] == "started"
-    assert success.start()["status"] == "quarantined"
+    assert success.start()["status"] == "denied"
     assert (success.grant_persisted, success.a3_calls) == (True, 1)
 
 
@@ -323,7 +326,7 @@ def test_b5_port_quarantines_unknown_without_release_cleanup_or_retry() -> None:
     harness.grant_error = TimeoutError("grant outcome unknown")
 
     assert harness.start()["status"] == "quarantined"
-    assert harness.start()["status"] == "quarantined"
+    assert harness.start()["status"] == "denied"
     assert (
         harness.start_granted_calls,
         harness.compensation_calls,
@@ -388,7 +391,7 @@ def test_start_granted_cas_timeout_or_exception_quarantines_without_compensation
         harness = _StartHarness(_start_module())
         harness.grant_error = primary
         assert harness.start()["status"] == "quarantined"
-        assert harness.start()["status"] == "quarantined"
+        assert harness.start()["status"] == "denied"
         assert harness.quarantine_primary == [primary]
         assert (
             harness.start_granted_calls,
@@ -409,7 +412,7 @@ def test_crash_after_persisted_start_granted_before_a3_quarantines_and_never_reg
     with pytest.raises(_CrashAfterEffect, match="persisted START_GRANTED"):
         harness.start()
     assert harness.grant_persisted
-    assert harness.start()["status"] == "quarantined"
+    assert harness.start()["status"] == "denied"
     assert (
         harness.start_granted_calls,
         harness.a3_calls,
@@ -425,7 +428,7 @@ def test_a3_timeout_exception_or_crash_before_running_quarantines_without_retry(
         harness = _StartHarness(_start_module())
         harness.a3_error = primary
         assert harness.start()["status"] == "quarantined"
-        assert harness.start()["status"] == "quarantined"
+        assert harness.start()["status"] == "denied"
         assert harness.quarantine_primary == [primary]
         assert (
             harness.start_granted_calls,
@@ -439,7 +442,7 @@ def test_a3_timeout_exception_or_crash_before_running_quarantines_without_retry(
     crashed.a3_error = _CrashAfterEffect("A3 process crash")
     with pytest.raises(_CrashAfterEffect, match="A3 process crash"):
         crashed.start()
-    assert crashed.start()["status"] == "quarantined"
+    assert crashed.start()["status"] == "denied"
     assert (
         crashed.start_granted_calls,
         crashed.a3_calls,
@@ -459,7 +462,7 @@ def test_running_journal_unknown_after_a3_return_quarantines_and_never_replays_s
 
     assert harness.start()["status"] == "quarantined"
     assert harness.running_persisted
-    assert harness.start()["status"] == "quarantined"
+    assert harness.start()["status"] == "denied"
     assert (
         harness.start_granted_calls,
         harness.a3_calls,
@@ -493,7 +496,7 @@ def test_replay_or_duplicate_never_regrants_or_reexecutes_a3() -> None:
 
     assert harness.start()["status"] == "started"
     assert harness.start() == {
-        "status": "quarantined",
+        "status": "denied",
         "reason": "dynamic_worker_start_replay_denied",
     }
     assert (
@@ -564,7 +567,7 @@ def test_parallel_duplicate_claims_start_exactly_once() -> None:
     results = [signal[2] for signal in observed if signal[0] == "result"]
     assert sorted(results, key=lambda result: result["status"]) == [
         {
-            "status": "quarantined",
+            "status": "denied",
             "reason": "dynamic_worker_start_replay_denied",
         },
         {

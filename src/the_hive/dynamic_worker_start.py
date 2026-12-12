@@ -114,13 +114,13 @@ def dynamic_worker_start(
 
     if not b5_port._claim_lock.acquire(blocking=False):
         return _DynamicWorkerStartResult(
-            status="quarantined",
+            status="denied",
             reason="dynamic_worker_start_replay_denied",
         ).to_public()
     try:
         if b5_port._state:
             return _DynamicWorkerStartResult(
-                status="quarantined",
+                status="denied",
                 reason="dynamic_worker_start_replay_denied",
             ).to_public()
         b5_port._state.add("entered")
