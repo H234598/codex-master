@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import ctypes
 from functools import partial
@@ -2123,22 +2123,67 @@ class _RootAgentStartSource(Protocol):
     ) -> AbstractContextManager[tuple[int, DirectoryIdentity]]: ...
 
 
+class _RootAgentStartResources(_NonTransferable):
+    """Caller lease for the three exclusive connections until worker adoption."""
+
+    def __init__(
+        self,
+        observer: _Pid1StartObserver,
+        job_bus: dbus.bus.BusConnection,
+        connection: socket.socket,
+    ) -> None:
+        if (
+            type(observer) is not _Pid1StartObserver
+            or observer._reference_attempted
+            or type(job_bus) not in (dbus.bus.BusConnection, dbus.SystemBus)
+            or observer._connection is job_bus
+            or type(connection) is not socket.socket
+        ):
+            _fail("root_agent_start_resources_invalid")
+        self.observer = observer
+        self.job_bus = job_bus
+        self.connection = connection
+        self._lock = Lock()
+        self._entered = False
+        self._available = False
+
+    def __enter__(self) -> _RootAgentStartResources:
+        with self._lock:
+            if self._entered:
+                _fail("root_agent_start_resources_already_used")
+            self._entered = True
+            self._available = True
+        return self
+
+    def _take(self) -> bool:
+        with self._lock:
+            if not self._available:
+                return False
+            self._available = False
+            return True
+
+    def __exit__(self, _kind, _error, _traceback) -> None:
+        if self._take():
+            with ExitStack() as cleanup:
+                cleanup.callback(self.observer._connection.close)
+                cleanup.callback(self.job_bus.close)
+                cleanup.callback(self.connection.close)
+
+
 class _RootAgentStartAttempt(_NonTransferable):
     """One private attempt for the Root service's authorized selection.
 
-    The caller transfers the exclusive observer, Job connection and assigned
-    broker socket. It keeps the Root activity live, and invokes close on
-    shutdown or name loss. Run on a cooperative worker outside the dispatcher.
+    The caller keeps its connection lease open until a valid run transfers
+    ownership. It keeps the Root activity live and invokes close on shutdown
+    or name loss. Run on a cooperative worker outside the dispatcher.
     """
 
     def __init__(
         self,
         source: _RootAgentStartSource,
         activity: RootRuntimeActivityOwnership,
-        observer: _Pid1StartObserver,
+        resources: _RootAgentStartResources,
         pin: _Pid1QualifiedUnitReleasePin,
-        job_bus: dbus.bus.BusConnection,
-        connection: socket.socket,
         enforcement: _SeqpacketEnforcementOperations,
         linux_operations: LinuxOperations,
         home_operations: PendingStartOperations,
@@ -2147,20 +2192,17 @@ class _RootAgentStartAttempt(_NonTransferable):
     ) -> None:
         if (
             type(activity) is not RootRuntimeActivityOwnership
-            or type(observer) is not _Pid1StartObserver
-            or observer._reference_attempted
+            or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
-            or type(job_bus) not in (dbus.bus.BusConnection, dbus.SystemBus)
-            or observer._connection is job_bus
-            or type(connection) is not socket.socket
         ):
             _fail("root_agent_start_attempt_invalid")
         self._source = source
         self._activity = activity
-        self._observer = observer
+        self._resources = resources
+        self._observer = resources.observer
         self._pin = pin
-        self._job_bus = job_bus
-        self._connection = connection
+        self._job_bus = resources.job_bus
+        self._connection = resources.connection
         self._enforcement = enforcement
         self._linux_operations = linux_operations
         self._home_operations = home_operations
@@ -2183,6 +2225,13 @@ class _RootAgentStartAttempt(_NonTransferable):
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
+        with self._effect_guard():
+            pass
+
+    @contextmanager
+    def _effect_guard(self) -> Iterator[None]:
+        # Called under the PendingStart lock. Host state never calls back into
+        # the pending record or takes the attempt lock.
         host = self._observer._host
         activity = self._activity
         if type(host) is not FleetRootRuntimeHost:
@@ -2199,6 +2248,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or activity.begin_epoch != record.begin_epoch
             ):
                 _fail("root_agent_start_activity_invalid")
+            yield
 
     def _run_job(
         self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
@@ -2220,6 +2270,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         poller.register(self._connection, select.POLLIN)
         while True:
             pending.wait_for_submission(deadline_ns=self._deadline_ns)
+            self._require_active()
             remaining = self._deadline_ns - _pid1_now(self._deadline_ns)
             # Recheck revocation without closing a socket owned by the send path.
             events = poller.poll(min((remaining + 999_999) // 1_000_000, 50))
@@ -2303,6 +2354,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 parent_identity,
                 deadline_ns=deadline_ns,
                 operations=self._home_operations,
+                effect_guard=self._effect_guard,
             ) as pending,
         ):
             self._require_active()
@@ -2313,7 +2365,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
             return _unavailable_dynamic_teamlead_control2_result()
         with self._lock:
-            if self._used:
+            if self._used or self._closed or not self._resources._take():
                 return _unavailable_dynamic_teamlead_control2_result()
             self._used = True
         try:
@@ -2327,14 +2379,14 @@ class _RootAgentStartAttempt(_NonTransferable):
                     finally:
                         if self._job_adapter is None:
                             self._job_bus.close()
-            self._require_active()
-            _pid1_now(self._deadline_ns)
+            with self._lock:
+                if self._closed:
+                    return _unavailable_dynamic_teamlead_control2_result()
+                with self._effect_guard():
+                    _pid1_now(self._deadline_ns)
+                    return _started_dynamic_teamlead_control2_result()
         except Exception:
             return _unavailable_dynamic_teamlead_control2_result()
-        with self._lock:
-            if self._closed:
-                return _unavailable_dynamic_teamlead_control2_result()
-            return _started_dynamic_teamlead_control2_result()
 
 
 class TrustedPrincipalGrantConsumer:
