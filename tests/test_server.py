@@ -9149,6 +9149,49 @@ class ServerHelpersTest(unittest.TestCase):
         effective.assert_called_once_with()
         publish.assert_called_once_with(inventory)
 
+    def test_pool_only_registry_authoritatively_publishes_empty_legacy_inventory(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as temporary:
+            state = Path(temporary) / "state"
+            with (
+                patch.object(server_module, "STATE_ROOT", state),
+                patch.object(server_module, "_FLEET_STARTUP_ERROR", None),
+                server_module.temporary_agent_inventory(None),
+            ):
+                service = server_module.current_fleet_service()
+                service.commit_snapshot(
+                    server_module.FleetSnapshotV2(2, 2, (), (), ()),
+                    expected_generation=1,
+                )
+                observed, registry_backed = server_module.effective_observation_inventory()
+                self.assertTrue(registry_backed)
+                self.assertIsNotNone(observed)
+                self.assertEqual(observed.agent_ids, ())
+
+                server_module._publish_startup_fleet_inventory()
+                self.assertEqual(server_module.published_agent_inventory(), (observed, True))
+                self.assertEqual(server_module.agent_ids("all"), [])
+                with patch.object(server_module, "AGENT_POOL_ROOT", state / "other-pool"):
+                    self.assertEqual(
+                        server_module.published_agent_inventory(), (observed, True)
+                    )
+                    self.assertEqual(server_module.current_agent_inventory().agent_ids, ())
+                    with self.assertRaisesRegex(AgentError, "unknown agent"):
+                        server_module.agent_config("a1")
+
+    def test_published_empty_v1_inventory_still_tracks_static_fingerprint(self) -> None:
+        from the_hive.fleet_registry import FleetSnapshot, build_inventory
+
+        empty_v1 = build_inventory(FleetSnapshot(1, 2, (), ()), server_module.AGENT_POOL_ROOT)
+        with server_module.temporary_agent_inventory(empty_v1):
+            self.assertEqual(server_module.published_agent_inventory(), (empty_v1, True))
+            different_root = server_module.AGENT_POOL_ROOT / "other-pool"
+            with patch.object(server_module, "AGENT_POOL_ROOT", different_root):
+                inventory, published = server_module.published_agent_inventory()
+                self.assertFalse(published)
+                self.assertIsNot(inventory, empty_v1)
+
     def test_agent_status_active_requests_read_only_status(self) -> None:
         with (
             patch.object(server_module, "agent_ids", return_value=["b1"]),
