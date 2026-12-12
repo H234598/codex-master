@@ -28,6 +28,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 import pytest
 
+from the_hive import fleet_agent_stdio_v2 as root_stdio
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive import fleet_home_broker_seqpacket as seqpacket
 from the_hive import fleet_root_system_bus as system_bus
@@ -653,6 +654,12 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
     [
         "early-claim",
         "pool-selection",
+        "pool-stdio-ready",
+        "pool-stdio-negative",
+        "pool-stdio-cancel",
+        "pool-stdio-unavailable",
+        "pool-stdio-failed-job",
+        "pool-stdio-peer-closed",
         "pool-control2",
         "pool-control2-canary",
         "pool-control2-gateway-loss",
@@ -705,10 +712,11 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
     ],
 )
 def test_private_root_owner_runs_one_prepared_attempt(
-    attempt_authority, private_bus, tmp_path, monkeypatch, outcome
+    attempt_authority, private_bus, tmp_path, tmp_path_factory, monkeypatch, outcome
 ):
     manager = attempt_authority
     control2 = outcome.startswith("pool-control2")
+    stdio = outcome.startswith("pool-stdio-")
     observer_connection = _ObserverConnection(manager)
     observer_connection.fail_close = outcome == "teardown"
     observer_process = _ObserverProcess()
@@ -944,23 +952,28 @@ def test_private_root_owner_runs_one_prepared_attempt(
     )
     source = _PreparedStartSource(selection, parent)
     pool_selection = outcome.startswith("pool-")
-    pool_denied_before_effect = pool_selection and outcome not in {
-        "pool-selection",
-        "pool-control2",
-        "pool-control2-canary",
-        "pool-control2-gateway-loss",
-        "pool-control2-service-loss",
-        "pool-control2-expire-fresh",
-        "pool-control2-close-fresh",
-        "pool-control2-late-host-loss",
-        "pool-control2-host-loss-after-reply-commit",
-        "pool-control2-pidfd-before-start",
-        "pool-control2-pidfd-before-scm",
-        "pool-control2-pidfd-before-reply",
-        "pool-bytes-drift",
-        "pool-lock-drift",
-        "pool-host-loss",
-    }
+    pool_denied_before_effect = (
+        pool_selection
+        and not stdio
+        and outcome
+        not in {
+            "pool-selection",
+            "pool-control2",
+            "pool-control2-canary",
+            "pool-control2-gateway-loss",
+            "pool-control2-service-loss",
+            "pool-control2-expire-fresh",
+            "pool-control2-close-fresh",
+            "pool-control2-late-host-loss",
+            "pool-control2-host-loss-after-reply-commit",
+            "pool-control2-pidfd-before-start",
+            "pool-control2-pidfd-before-scm",
+            "pool-control2-pidfd-before-reply",
+            "pool-bytes-drift",
+            "pool-lock-drift",
+            "pool-host-loss",
+        }
+    )
     pool_store = None
     if pool_selection:
         request = teamlead_request(reasoning="low")
@@ -1120,6 +1133,52 @@ def test_private_root_owner_runs_one_prepared_attempt(
     monkeypatch.setattr(manager.client, "send_message_with_reply", audit_job_send)
     monkeypatch.setattr(manager.client, "close", audit_job_close)
 
+    stdio_connections = []
+    observed_stdio = []
+    stdio_port = None
+    stdio_path = None
+    if stdio:
+        runtime = tmp_path_factory.mktemp("u")
+        runtime.chmod(0o750)
+        stdio_path = runtime / "v1-stdio.sock"
+        assert len(os.fsencode(stdio_path)) < 108, "Use a shorter pytest --basetemp"
+        metadata = runtime.stat()
+        pin = DirectoryIdentity(metadata.st_dev, metadata.st_ino, metadata.st_mode)
+
+        def prepare_stdio(pin, gid, binding, enforcement, **options):
+            return root_stdio._lease_v1_stdio_listener(
+                str(stdio_path), pin, _UID, gid, binding, enforcement, **options
+            )
+
+        monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", prepare_stdio)
+
+        class Port:
+            def verify_v1_stdio(
+                self, stream, *, post, selection, mcs_pair, deadline_ns, cancelled
+            ):
+                assert not host._lock.locked()
+                assert not cancelled.is_set()
+                assert deadline_ns > monotonic_ns()
+                assert post.main_process == PidfdIdentity(_PID, _START_TICKS)
+                assert (post.agent_uid, post.agent_gid, mcs_pair) == (_UID, _GID, MCS)
+                assert selection == AgentStartCodexSelection("gpt-6-sol", "low")
+                (leased,) = observer_process.open_fds
+                assert _pidfd_key(leased) == manager.pidfd_key
+                assert not stdio_path.exists() and manager.reference_held
+                stdio_connections.append(stream)
+                stream.sendall(b"proof")
+                if outcome == "pool-stdio-failed-job":
+                    assert cancelled.wait(3)
+                    return False
+                assert stream.recv(8) == b"ok"
+                observed_stdio.append(selection)
+                return outcome in {"pool-stdio-ready", "pool-stdio-peer-closed"}
+
+        group = _GID + 1 if outcome == "pool-stdio-unavailable" else _GID
+        stdio_port = system_bus._RootV1StdioHandoff(
+            pin, group, selection.logical_principal_id, Port()
+        )
+
     def agent_client():
         expected = AgentStartExpectation(
             SPEC, UNIT, MCS, INVOCATION.hex(), *_CGROUP, _EXECUTABLE, home
@@ -1134,8 +1193,12 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert received.envelope.codex_selection == AgentStartCodexSelection(
                 "gpt-6-sol", "low" if pool_selection else "xhigh"
             )
-        with pytest.raises(OSError):
-            native_fstat(copy_fd)
+        try:
+            reused = native_fstat(copy_fd)
+        except OSError:
+            pass
+        else:
+            assert (reused.st_dev, reused.st_ino) != (home.dev, home.ino)
 
     name_losses = {"pool-control2-gateway-loss", "pool-control2-service-loss"}
     fresh_control2 = {"pool-control2-expire-fresh", "pool-control2-close-fresh"}
@@ -1213,6 +1276,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     pending_operations,
                     deadline_ns=deadline_ns,
                     listener=listener,
+                    **({"stdio": stdio_port} if stdio else {}),
                 )
                 if control2:
                     gateway = dbus.bus.BusConnection(
@@ -1460,6 +1524,18 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     assert observer_connection.closes == 0 and not job_closes
                 elif invalid_listener:
                     assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                elif outcome == "pool-stdio-unavailable":
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                    assert (
+                        not job_handoffs
+                        and not accept_attempts
+                        and not stdio_path.exists()
+                    )
+                    assert not observed_stdio and not stdio_connections
+                    assert len(closed_home) == 1 and set(closed_home) == opened_home
+                    assert not observer_process.open_fds and not manager.reference_held
+                    assert manager.observe_methods.count("UnrefUnit") == 1
+                    return
                 elif pool_denied_before_effect:
                     if outcome == "pool-busy":
                         pool_lock_fd = os.open(pool_lock, os.O_RDONLY | os.O_CLOEXEC)
@@ -1560,6 +1636,17 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         )
                         assert request.get_serial() > 0
                         assert job_handoffs == [request.get_serial()]
+                        if stdio:
+                            assert stdio_path.is_socket()
+                            if outcome != "pool-stdio-cancel":
+                                stdio_agent = cleanup.enter_context(
+                                    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                                )
+                                stdio_agent.settimeout(3)
+                                stdio_agent.connect(str(stdio_path))
+                                app_data = select.poll()
+                                app_data.register(stdio_agent, select.POLLIN)
+                                assert not app_data.poll(0)
                         if pool_selection:
                             pool_lock_fd = os.open(
                                 pool_lock, os.O_RDONLY | os.O_CLOEXEC
@@ -1684,7 +1771,8 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             release_send.set()
                         agent.result(timeout=3)
                         assert manager.observe_methods.count("GetUnitByPIDFD") == 2
-                        assert len(socket_process.socket_pidfds) == 1
+                        if not stdio:
+                            assert len(socket_process.socket_pidfds) == 1
                         assert not any(
                             call[0] == "pidfd_open" for call in socket_process.calls
                         )
@@ -1692,6 +1780,33 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         readable.register(agent_end, select.POLLIN)
                         assert readable.poll(3_000)
                         assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
+                        if stdio:
+                            if outcome == "pool-stdio-cancel":
+                                attempt.close()
+                            else:
+                                assert stdio_agent.recv(8) == b"proof"
+                                if outcome == "pool-stdio-failed-job":
+                                    manager.reply(request, "o", JOB_PATH)
+                                    manager.removed(result="failed")
+                                else:
+                                    stdio_agent.sendall(b"ok")
+                                    if outcome == "pool-stdio-peer-closed":
+                                        stdio_agent.shutdown(socket.SHUT_RDWR)
+                            if outcome in {
+                                "pool-stdio-negative",
+                                "pool-stdio-cancel",
+                                "pool-stdio-failed-job",
+                            }:
+                                assert root_result.result(timeout=3) == unavailable
+                                assert not stdio_path.exists()
+                                if outcome == "pool-stdio-cancel":
+                                    assert not stdio_connections and not observed_stdio
+                                else:
+                                    assert stdio_agent.recv(1) == b""
+                                    assert len(observed_stdio) == (
+                                        0 if outcome == "pool-stdio-failed-job" else 1
+                                    )
+                                committed_loss = True
                         if not committed_loss:
                             assert not root_result.done() and manager.reference_held
                             manager.reply(request, "o", JOB_PATH)
@@ -1707,12 +1822,28 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             in {
                                 "early-claim",
                                 "pool-selection",
+                                "pool-stdio-ready",
                                 "pool-control2",
                                 "pool-control2-host-loss-after-reply-commit",
                             }
                             else unavailable
                         )
                         assert root_result.result(timeout=3) == expected
+                        if stdio:
+                            assert not stdio_path.exists()
+                            assert observer_process.pids == [_PID]
+                            assert manager.observe_methods.count("GetUnitByPIDFD") == 2
+                            # Socket-origin pidfds may use the same integer after close.
+                            assert sum(
+                                call[0] == "open_pinned_proc_pid"
+                                for call in socket_process.calls
+                            ) == (1 if outcome == "pool-stdio-cancel" else 2)
+                            assert all(
+                                sock.fileno() == -1 for sock in stdio_connections
+                            )
+                            if outcome == "pool-stdio-ready":
+                                assert len(observed_stdio) == 1
+                                assert stdio_agent.recv(1) == b""
                         if control2:
                             assert completion.wait(3)
                             assert manager.gateway_methods.count("GetUnitByPIDFD") == 2

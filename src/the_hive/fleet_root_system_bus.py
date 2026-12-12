@@ -34,6 +34,11 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive.fleet_agent_stdio_v2 import (
+    _V1StdioListener,
+    _require_open_peer,
+    lease_v1_stdio_listener,
+)
 from the_hive import fleet_home_broker_install_journal_v2 as _activation_journal
 from the_hive.dynamic_teamlead import (
     DynamicTeamleadRequest,
@@ -87,6 +92,7 @@ from the_hive.fleet_home_broker_system import (
 )
 from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
+    AgentStartEnvelope,
     BindingExpectation,
     DirectoryIdentity,
     MAX_CHPB_DEVICE,
@@ -1612,7 +1618,12 @@ class _Pid1UnitReference:
         self._observer._require_referenced_pre_start(self)
 
     def read_post_start(self) -> Pid1PostStart:
-        return self._observer._read_referenced_post_start(self)
+        with self.lease_post_start() as (post, _):
+            return post
+
+    def lease_post_start(self) -> AbstractContextManager[tuple[Pid1PostStart, int]]:
+        """Borrow the same PIDFD used to establish this invocation."""
+        return self._observer._lease_referenced_post_start(self)
 
 
 class _Pid1StartObserver:
@@ -2204,7 +2215,8 @@ class _Pid1StartObserver:
         if self._reference_attempted:
             _fail("pid1_reference_already_used")
         unit, generation = self._start_read(mcs_pair, deadline_ns)
-        return self._read_post_start(unit, generation, deadline_ns)
+        with self._lease_post_start(unit, generation, deadline_ns) as (post, _):
+            return post
 
     @contextmanager
     def _read_bound_reference(self, reference: _Pid1UnitReference) -> Iterator[int]:
@@ -2233,24 +2245,27 @@ class _Pid1StartObserver:
             self._finish_read(reference._generation, deadline_ns)
             _pid1_now(deadline_ns)
 
-    def _read_referenced_post_start(
+    @contextmanager
+    def _lease_referenced_post_start(
         self, reference: _Pid1UnitReference
-    ) -> Pid1PostStart:
+    ) -> Iterator[tuple[Pid1PostStart, int]]:
         with self._read_bound_reference(reference) as deadline_ns:
-            return self._read_post_start(
+            with self._lease_post_start(
                 reference.pre_start.unit_name,
                 reference._generation,
                 deadline_ns,
                 reference,
-            )
+            ) as observed:
+                yield observed
 
-    def _read_post_start(
+    @contextmanager
+    def _lease_post_start(
         self,
         unit: str,
         generation: tuple[int, int],
         deadline_ns: int,
         reference: _Pid1UnitReference | None = None,
-    ) -> Pid1PostStart:
+    ) -> Iterator[tuple[Pid1PostStart, int]]:
         first = self._service(unit, deadline_ns)
         if reference is not None:
             if first.object_path != reference._path:
@@ -2260,6 +2275,7 @@ class _Pid1StartObserver:
             )
         process = self._process
         borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
+        consumer_failed = False
         try:
             with borrow_fd(process.lease_pidfd(first.main_pid)) as pidfd:
                 process.require_alive(pidfd)
@@ -2274,7 +2290,7 @@ class _Pid1StartObserver:
                 process.require_alive(pidfd)
                 if first.started_at_ns > _pid1_now(deadline_ns):
                     _fail("pid1_start_time_invalid")
-                return Pid1PostStart(
+                post = Pid1PostStart(
                     unit,
                     first.invocation_id,
                     *cgroup_id,
@@ -2284,9 +2300,16 @@ class _Pid1StartObserver:
                     proc.effective_gid,
                     PidfdIdentity(first.main_pid, proc.start_time),
                 )
+                try:
+                    yield post, pidfd
+                except BaseException:
+                    consumer_failed = True
+                    raise
         except RootSystemBusError:
             raise
         except Exception:
+            if consumer_failed:
+                raise
             _fail("pid1_observation_failed")
 
 
@@ -2773,6 +2796,32 @@ class _RootAgentStartResources(_NonTransferable):
                 cleanup.callback(self.job_bus.close)
 
 
+class _RootV1StdioPort(Protocol):
+    def verify_v1_stdio(
+        self,
+        stream: socket.socket,
+        *,
+        post: Pid1PostStart,
+        selection: AgentStartCodexSelection,
+        mcs_pair: str,
+        deadline_ns: int,
+        cancelled: Event,
+    ) -> bool:
+        """Confirm exact readback within the deadline and honor cancellation.
+
+        The caller owns the borrowed stream and closes it after the attempt.
+        """
+        ...
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootV1StdioHandoff:
+    directory: DirectoryIdentity
+    group_id: int
+    logical_principal_id: str
+    port: _RootV1StdioPort
+
+
 class _RootAgentStartAttempt(_NonTransferable):
     """One private attempt for the Root service's authorized selection.
 
@@ -2795,6 +2844,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         *,
         deadline_ns: int,
         listener: socket.socket,
+        stdio: _RootV1StdioHandoff | None = None,
     ) -> None:
         if (
             (
@@ -2819,6 +2869,8 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._lock = Lock()
         self._used = False
         self._closed = False
+        self._stdio = stdio
+        self._stdio_cancelled = Event()
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
@@ -2852,6 +2904,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             if self._closed:
                 return
             self._closed = True
+            self._stdio_cancelled.set()
             if self._job_adapter is not None:
                 self._job_adapter.close()
 
@@ -2898,6 +2951,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             if job.unit_is_active(unit) is not True:
                 _fail("root_agent_start_unit_inactive")
         except BaseException:
+            self._stdio_cancelled.set()
             adapter.close()
             raise
 
@@ -2938,8 +2992,11 @@ class _RootAgentStartAttempt(_NonTransferable):
             return
 
     def _serve_claim(
-        self, reference: _Pid1UnitReference, pending: PendingStart
-    ) -> None:
+        self,
+        reference: _Pid1UnitReference,
+        pending: PendingStart,
+        stdio_leases: ExitStack | None,
+    ) -> tuple[AgentStartEnvelope, Pid1PostStart, int | None]:
         self._wait_for_input(self._listener, pending)
         connection = None
         failure = None
@@ -2956,11 +3013,14 @@ class _RootAgentStartAttempt(_NonTransferable):
             connection.setblocking(False)
             self._wait_for_input(connection, pending)
             self._require_submission(pending)
-            post = reference.read_post_start()
+            if stdio_leases is None:
+                post, pidfd = reference.read_post_start(), None
+            else:
+                post, pidfd = stdio_leases.enter_context(reference.lease_post_start())
             current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
             self._require_binding(current, reference.release)
             self._require_submission(pending)
-            serve_connected_agent_start_once(
+            envelope = serve_connected_agent_start_once(
                 connection,
                 self._enforcement,
                 self._linux_operations,
@@ -2969,6 +3029,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 post,
                 deadline_ns=self._deadline_ns,
             )
+            return envelope, post, pidfd
         except BaseException as exc:
             failure = exc
             raise
@@ -2985,8 +3046,67 @@ class _RootAgentStartAttempt(_NonTransferable):
                         failure, "root agent start socket cleanup failed"
                     )
 
+    def _lease_stdio(
+        self, binding: PendingStartBinding
+    ) -> AbstractContextManager[_V1StdioListener | None]:
+        stdio = self._stdio
+        if stdio is None:
+            return nullcontext()
+        if (
+            type(stdio) is not _RootV1StdioHandoff
+            or type(stdio.logical_principal_id) is not str
+            or stdio.logical_principal_id != binding.logical_principal_id
+            or not callable(getattr(stdio.port, "verify_v1_stdio", None))
+        ):
+            _fail("root_agent_stdio_binding_invalid")
+        return lease_v1_stdio_listener(
+            stdio.directory,
+            stdio.group_id,
+            binding,
+            self._enforcement,
+            deadline_ns=self._deadline_ns,
+            cancelled=self._stdio_cancelled,
+        )
+
+    def _verify_stdio(
+        self,
+        leases: ExitStack,
+        listener: _V1StdioListener,
+        envelope: AgentStartEnvelope,
+        post: Pid1PostStart,
+        pidfd: int | None,
+    ) -> socket.socket:
+        stdio = self._stdio
+        if type(stdio) is not _RootV1StdioHandoff or not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        self._require_active()
+        accepted = leases.enter_context(listener.accept_once())
+        stream = leases.enter_context(
+            accepted.lease_authenticated(envelope, post, pidfd, self._linux_operations)
+        )
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        self._require_active()
+        if (
+            stdio.port.verify_v1_stdio(
+                stream,
+                post=post,
+                selection=envelope.codex_selection,
+                mcs_pair=envelope.principal.mcs_pair,
+                deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
+            is not True
+        ):
+            _fail("root_agent_stdio_readback_unconfirmed")
+        self._require_active()
+        return stream
+
     def _run_prepared(
-        self, reference: _Pid1UnitReference, pending: PendingStart, mcs_pair: str
+        self,
+        reference: _Pid1UnitReference,
+        pending: PendingStart,
+        mcs_pair: str,
+        listener: _V1StdioListener | None,
     ) -> None:
         adapter = _DBusSystemdJobConnection(
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
@@ -2998,10 +3118,32 @@ class _RootAgentStartAttempt(_NonTransferable):
                     if self._closed:
                         _fail("root_agent_start_attempt_closed")
                 job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
-                self._serve_claim(reference, pending)
-                job.result(
-                    timeout=(self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
-                )
+                with ExitStack() as stdio_leases:
+                    envelope, post, pidfd = self._serve_claim(
+                        reference,
+                        pending,
+                        stdio_leases if listener is not None else None,
+                    )
+                    stream = (
+                        self._verify_stdio(
+                            stdio_leases, listener, envelope, post, pidfd
+                        )
+                        if listener is not None
+                        else None
+                    )
+                    job.result(
+                        timeout=(self._deadline_ns - _pid1_now(self._deadline_ns))
+                        / 10**9
+                    )
+                    if stream is not None:
+                        if not _pid1_fd_valid(pidfd):
+                            _fail("root_agent_stdio_binding_invalid")
+                        _require_open_peer(stream)
+                        self._observer._process.require_alive(pidfd)
+                        self._source.verify_current_selection(
+                            deadline_ns=self._deadline_ns
+                        )
+                        self._require_active()
             finally:
                 try:
                     closed = adapter.close_and_wait(self._deadline_ns / 10**9)
@@ -3047,11 +3189,12 @@ class _RootAgentStartAttempt(_NonTransferable):
                     operations=self._home_operations,
                     effect_guard=self._effect_guard,
                 ) as pending,
+                self._lease_stdio(binding) as stdio_listener,
             ):
                 self._require_active()
                 reference.require_pre_start_current()
                 self._source.verify_current_selection(deadline_ns=deadline_ns)
-                self._run_prepared(reference, pending, mcs_pair)
+                self._run_prepared(reference, pending, mcs_pair, stdio_listener)
 
     def run(self) -> tuple[int, str, str]:
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
