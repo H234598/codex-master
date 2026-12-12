@@ -4,12 +4,15 @@ import ast
 import copy
 from dataclasses import FrozenInstanceError, fields, is_dataclass
 import hashlib
+from io import BytesIO
 import json
 from pathlib import Path
 import pickle
+from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import pytest
 
+from the_hive import fleet_control_release_v2
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
@@ -404,6 +407,106 @@ def test_project_version_is_test_only_build_input() -> None:
     )
 
 
+UNIT_MEMBERS = (
+    ("systemd/system/the-hive-agent@.service", b"[Service]\n"),
+    ("systemd/system/the-hive-home-broker.service", b"[Unit]\n[Service]\n"),
+    ("systemd/system/the-hive-home-broker.socket", b"[Socket]\n"),
+)
+
+
+def _systemd_fixture(change=None):
+    entries = UNIT_MEMBERS
+    if change == "order":
+        entries = entries[::-1]
+    elif change == "extra_path":
+        entries = (*entries, ("systemd/system/replacement.service", b"fixture"))
+    elif change == "missing":
+        entries = entries[:-1]
+
+    output = BytesIO()
+    with ZipFile(output, "w", allowZip64=change == "zip64") as archive:
+        for index, (path, data) in enumerate(entries):
+            info = ZipInfo(path)
+            info.create_system = 3
+            info.external_attr = 0o100644 << 16
+            info.compress_type = ZIP_STORED
+            if index == 0:
+                if change == "member_extra":
+                    info.extra = b"\xfe\xca\x00\x00"
+                elif change == "member_comment":
+                    info.comment = b"fixture"
+                elif change == "mode":
+                    info.external_attr = 0o100755 << 16
+                elif change == "symlink":
+                    info.external_attr = 0o120777 << 16
+                elif change == "compression":
+                    info.compress_type = ZIP_DEFLATED
+                elif change == "time":
+                    info.date_time = (2026, 12, 12, 8, 0, 0)
+                elif change == "zip64":
+                    with archive.open(info, "w", force_zip64=True) as writer:
+                        writer.write(data)
+                    continue
+            archive.writestr(info, data)
+        if change == "archive_comment":
+            archive.comment = b"fixture"
+
+    raw = output.getvalue()
+    if change == "trailing":
+        return raw + b"fixture"
+    if change == "prefix":
+        return b"fixture" + raw
+    if change == "crc":
+        return raw.replace(b"[Socket]", b"[socket]", 1)
+    return raw
+
+
+def test_systemd_payload_verifies_raw_role_and_exact_member_evidence():
+    raw = _systemd_fixture()
+    spec = _spec({**FIXTURES, "systemd_units": raw})
+    members = fleet_control_release_v2.verify_systemd_units_payload(spec, raw)
+    assert tuple((item.relative_path, item.sha256, item.mode) for item in members) == (
+        tuple(
+            (path, hashlib.sha256(data).hexdigest(), 0o644)
+            for path, data in UNIT_MEMBERS
+        )
+    )
+    with pytest.raises(FrozenInstanceError):
+        members[0].mode = 0o600
+    with pytest.raises(ControlReleaseV2Error):
+        fleet_control_release_v2.verify_systemd_units_payload(SPEC, raw)
+    with pytest.raises(ControlReleaseV2Error):
+        fleet_control_release_v2.verify_systemd_units_payload(spec, bytearray(raw))
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "order",
+        "extra_path",
+        "missing",
+        "member_extra",
+        "member_comment",
+        "mode",
+        "symlink",
+        "compression",
+        "time",
+        "zip64",
+        "archive_comment",
+        "trailing",
+        "prefix",
+        "crc",
+    ],
+)
+def test_systemd_payload_denies_noncanonical_archives_even_with_matching_role_sha(
+    change,
+):
+    raw = _systemd_fixture(change)
+    spec = _spec({**FIXTURES, "systemd_units": raw})
+    with pytest.raises(ControlReleaseV2Error, match="invalid_control_release_v2"):
+        fleet_control_release_v2.verify_systemd_units_payload(spec, raw)
+
+
 def test_production_module_imports_only_pure_stdlib_and_has_no_io_surface() -> None:
     module_path = Path(
         __import__(
@@ -419,7 +522,7 @@ def test_production_module_imports_only_pure_stdlib_and_has_no_io_surface() -> N
         if isinstance(node, ast.Import)
         for alias in node.names
     }
-    assert imported <= {"__future__", "dataclasses", "json"}
+    assert imported <= {"__future__", "dataclasses", "hashlib", "io", "json", "zipfile"}
     forbidden_calls = {
         node.func.id
         for node in ast.walk(tree)

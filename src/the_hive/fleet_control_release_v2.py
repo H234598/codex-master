@@ -1,9 +1,12 @@
-"""Pure immutable schema and canonical codec for control release V2."""
+"""Pure schema, manifest codec and systemd payload verification for control V2."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from hashlib import sha256
+from io import BytesIO
 import json
+from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
 
 _SCHEMA_VERSION = 2
@@ -30,6 +33,13 @@ _TOP_LEVEL_KEYS = (
 )
 _PAYLOAD_KEYS = ("role", "sha256")
 _SHA256_HEX = frozenset("0123456789abcdef")
+_SYSTEMD_UNIT_PATHS = (
+    "systemd/system/the-hive-agent@.service",
+    "systemd/system/the-hive-home-broker.service",
+    "systemd/system/the-hive-home-broker.socket",
+)
+_SYSTEMD_UNIT_MODE = 0o644
+_SYSTEMD_PAYLOAD_LIMIT = 1024 * 1024
 
 
 class ControlReleaseV2Error(ValueError):
@@ -219,10 +229,73 @@ def decode_control_release_v2(
         _invalid()
 
 
+@dataclass(frozen=True, slots=True)
+class SystemdUnitMemberV2:
+    """One member verified against the exact systemd archive role."""
+
+    relative_path: str
+    sha256: str
+    mode: int
+
+
+def verify_systemd_units_payload(
+    spec: ControlReleaseSpecV2, raw: bytes
+) -> tuple[SystemdUnitMemberV2, ...]:
+    """Verify an archive of the V2 unit members without extracting it."""
+
+    if type(spec) is not ControlReleaseSpecV2 or type(raw) is not bytes:
+        _invalid()
+    role = _validate_payloads(spec.payloads)[-1]
+    if (
+        not 0 < len(raw) <= _SYSTEMD_PAYLOAD_LIMIT
+        or sha256(raw).hexdigest() != role.sha256
+    ):
+        _invalid()
+
+    canonical = BytesIO()
+    members = []
+    try:
+        with (
+            ZipFile(BytesIO(raw), "r", allowZip64=False) as archive,
+            ZipFile(canonical, "w", allowZip64=False) as rebuilt,
+        ):
+            entries = archive.infolist()
+            if tuple(entry.filename for entry in entries) != _SYSTEMD_UNIT_PATHS:
+                _invalid()
+            for entry in entries:
+                if (
+                    entry.compress_type != ZIP_STORED
+                    or not 0 < entry.file_size == entry.compress_size <= len(raw)
+                ):
+                    _invalid()
+                data = archive.read(entry)
+                # Rebuilding checks both headers, including fields that
+                # zipfile's reader alone does not expose or compare.
+                regular = ZipInfo(entry.filename)
+                regular.create_system = 3
+                regular.external_attr = (0o100000 | _SYSTEMD_UNIT_MODE) << 16
+                rebuilt.writestr(regular, data, compress_type=ZIP_STORED)
+                members.append(
+                    SystemdUnitMemberV2(
+                        entry.filename, sha256(data).hexdigest(), _SYSTEMD_UNIT_MODE
+                    )
+                )
+    except ControlReleaseV2Error:
+        raise
+    except Exception:
+        _invalid()
+
+    if canonical.getvalue() != raw:
+        _invalid()
+    return tuple(members)
+
+
 __all__ = [
     "ControlReleaseSpecV2",
     "ControlReleaseV2Error",
     "ReleasePayloadDigestV2",
+    "SystemdUnitMemberV2",
     "decode_control_release_v2",
     "encode_control_release_v2",
+    "verify_systemd_units_payload",
 ]
