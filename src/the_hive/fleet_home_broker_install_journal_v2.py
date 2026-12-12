@@ -1,0 +1,212 @@
+"""Private one-shot activation section for the broker's V2 install owner."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+
+from the_hive.fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
+    encode_control_release_v2,
+)
+from the_hive.fleet_registry import MAX_GENERATION, _RUNTIME_PRINCIPAL_ID_RE
+from the_hive.hive.state import HiveStateStore
+
+
+_JOURNAL = PurePosixPath("install-journal-v2.json")
+_MAX_JOURNAL_BYTES = 4096
+_SHA256 = re.compile(r"[0-9a-f]{64}")
+_ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
+_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+class _InstallActivationError(ValueError):
+    """Sparse failure of the existing install journal."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+@dataclass(frozen=True, slots=True)
+class _InstallJournalOwner:
+    """Preverified owner and pinned directories of the existing install state."""
+
+    uid: int
+    root_identity: tuple[int, int]
+    lock_identity: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _V1ActivationBinding:
+    """Immutable selection supplied by the existing privileged install/boot owner."""
+
+    activation_id: str
+    boot_id: str
+    release: ControlReleaseSpecV2
+    host_generation: int
+    registry_generation: int
+    registry_sha256: str
+    principal_id: str
+
+
+@dataclass(frozen=True, slots=True, init=False)
+class _V1ActivationConsumption:
+    """Issued only for this process's confirmed transition. Never recovered."""
+
+    owner: _InstallJournalOwner
+    binding: _V1ActivationBinding
+    approved_sha256: str
+    consumed_sha256: str
+
+    def __reduce_ex__(self, _protocol: int) -> object:
+        raise TypeError("activation consumption receipt is non-transferable")
+
+
+def _valid_identity(identity: object) -> bool:
+    return (
+        type(identity) is tuple
+        and len(identity) == 2
+        and all(type(value) is int and 0 <= value < 2**64 for value in identity)
+        and identity[1] > 0
+    )
+
+
+def _validate_owner(owner: _InstallJournalOwner) -> None:
+    if (
+        type(owner) is not _InstallJournalOwner
+        or type(owner.uid) is not int
+        or owner.uid != os.geteuid()
+        or not _valid_identity(owner.root_identity)
+        or not _valid_identity(owner.lock_identity)
+    ):
+        raise _InstallActivationError("install_activation_owner_unavailable")
+
+
+def _activation_journal_bytes(
+    owner: _InstallJournalOwner, binding: _V1ActivationBinding, *, consumed: bool
+) -> bytes:
+    """Describe the exact approved or spent bytes for the same selection."""
+    _validate_owner(owner)
+    if type(binding) is not _V1ActivationBinding or type(consumed) is not bool:
+        raise _InstallActivationError("install_activation_binding_invalid")
+    for value, pattern in (
+        (binding.activation_id, _ACTIVATION_ID),
+        (binding.boot_id, _BOOT_ID),
+        (binding.registry_sha256, _SHA256),
+        (binding.principal_id, _RUNTIME_PRINCIPAL_ID_RE),
+    ):
+        if type(value) is not str or pattern.fullmatch(value) is None:
+            raise _InstallActivationError("install_activation_binding_invalid")
+    for generation in (binding.host_generation, binding.registry_generation):
+        if type(generation) is not int or not 1 <= generation <= MAX_GENERATION:
+            raise _InstallActivationError("install_activation_binding_invalid")
+    try:
+        release_sha256 = sha256(encode_control_release_v2(binding.release)).hexdigest()
+    except ValueError:
+        raise _InstallActivationError("install_activation_binding_invalid") from None
+    document = {
+        "schema_version": 2,
+        "owner": {
+            "uid": owner.uid,
+            "root_identity": owner.root_identity,
+            "lock_identity": owner.lock_identity,
+        },
+        "activation": {
+            "status": "consumed" if consumed else "approved",
+            "canary": "v1",
+            "activation_id": binding.activation_id,
+            "boot_id": binding.boot_id,
+            "release_sha256": release_sha256,
+            "host_generation": binding.host_generation,
+            "registry_generation": binding.registry_generation,
+            "registry_sha256": binding.registry_sha256,
+            "principal_id": binding.principal_id,
+        },
+    }
+    return (
+        json.dumps(document, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        + "\n"
+    ).encode("ascii")
+
+
+class _V2InstallActivationJournal:
+    """Consume one approval in the existing private install state.
+
+    The install owner independently verifies the binding and approves the
+    exact journal digest. This store relies on that approval and the shared
+    owner lock. An external rollback witness must guard against restoring
+    older state or reissuing an activation after a host/boot change.
+    """
+
+    def __init__(self, root: Path, *, owner: _InstallJournalOwner) -> None:
+        _validate_owner(owner)
+        try:
+            state = HiveStateStore(root, create=False)
+        except (OSError, ValueError):
+            raise _InstallActivationError(
+                "install_activation_owner_unavailable"
+            ) from None
+        if state._root_identity != owner.root_identity:
+            raise _InstallActivationError("install_activation_owner_unavailable")
+        self._state = state
+        self._owner = owner
+
+    def _read_bytes(self) -> bytes:
+        return self._state._read_private_bytes_locked(
+            _JOURNAL, max_bytes=_MAX_JOURNAL_BYTES
+        )
+
+    def consume(
+        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
+    ) -> _V1ActivationConsumption:
+        approved = _activation_journal_bytes(self._owner, binding, consumed=False)
+        if (
+            type(expected_approved_sha256) is not str
+            or expected_approved_sha256 != sha256(approved).hexdigest()
+        ):
+            raise _InstallActivationError("install_activation_approval_mismatch")
+        consumed = _activation_journal_bytes(self._owner, binding, consumed=True)
+        writing = False
+        try:
+            with self._state.existing_pinned_locked(
+                self._owner.lock_identity, exclusive=True
+            ):
+                stored = self._read_bytes()
+                if stored == consumed:
+                    raise _InstallActivationError("install_activation_already_consumed")
+                if stored != approved:
+                    raise _InstallActivationError(
+                        "install_activation_approval_mismatch"
+                    )
+
+                self._state._verify_held_existing_locks()
+                writing = True
+                self._state.replace_private_bytes(_JOURNAL, consumed)
+                if self._read_bytes() != consumed:
+                    raise _InstallActivationError(
+                        "install_activation_write_unconfirmed"
+                    )
+        except Exception as exc:
+            if writing:
+                raise _InstallActivationError(
+                    "install_activation_write_unconfirmed"
+                ) from None
+            if type(exc) is _InstallActivationError:
+                raise
+            raise _InstallActivationError(
+                "install_activation_owner_unavailable"
+            ) from None
+
+        # The store confirmed file and parent persistence, exact readback, and
+        # revalidated the original lock during exit. Only this call can issue.
+        receipt = object.__new__(_V1ActivationConsumption)
+        object.__setattr__(receipt, "owner", self._owner)
+        object.__setattr__(receipt, "binding", binding)
+        object.__setattr__(receipt, "approved_sha256", expected_approved_sha256)
+        object.__setattr__(receipt, "consumed_sha256", sha256(consumed).hexdigest())
+        return receipt
