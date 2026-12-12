@@ -1,4 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import json
 import os
 import socket
@@ -22,12 +23,21 @@ _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 
 @pytest.mark.parametrize(
-    "drift", (None, "reroute", "missing_meter", "quota_reached", "wrong_reply")
+    "drift",
+    (None, "revoked", "reroute", "missing_meter", "quota_reached", "wrong_reply"),
 )
 def test_native_canary_requires_one_correlated_metered_model_turn(
     kernel_credentials, drift
 ):
     channel, peer = socket.socketpair()
+    authorization = []
+
+    @contextmanager
+    def authorize():
+        authorization.append("checked")
+        if drift == "revoked":
+            raise NativeCodexReadbackError("owner revoked")
+        yield
 
     def fake_native_peer():
         def send(**message):
@@ -59,6 +69,9 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                     "thread": {"ephemeral": False, "id": "one-thread"},
                 },
             )
+            if drift == "revoked":
+                assert reader.readline() == b""
+                return
             turn = json.loads(reader.readline())
             assert turn["method"] == "turn/start"
             assert turn["params"]["threadId"] == "one-thread"
@@ -106,7 +119,11 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
 
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(fake_native_peer)
-        options = dict(deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event())
+        options = dict(
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+            cancelled=Event(),
+            authorize_turn=authorize,
+        )
         arguments = (channel, kernel_credentials, _SELECTION, "c1,c9")
         if drift is None:
             assert proof_canary_model_turn(
@@ -117,7 +134,10 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                 NativeCodexReadbackError, match="native_codex_canary_turn_unconfirmed"
             ):
                 proof_canary_model_turn(*arguments, **options)
+        if drift == "revoked":
+            channel.shutdown(socket.SHUT_WR)
         future.result(3)
+        assert authorization == ["checked"]
         assert channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 0
 
 

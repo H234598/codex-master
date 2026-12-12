@@ -1,7 +1,7 @@
 """Bounded native Codex readiness probe on the authorized v1 Stdio stream."""
 
-from collections.abc import Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import dataclass, field
 import json
 from itertools import chain
@@ -97,6 +97,19 @@ class _NativeReadbackExchange:
 
     def send(self, message: dict[str, object]) -> None:
         self.send_bytes(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+
+    def send_authorized(
+        self,
+        message: dict[str, object],
+        authorize: Callable[[], AbstractContextManager[None]],
+    ) -> None:
+        data = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        self._wait(select.POLLOUT)
+        with authorize():
+            self._remaining()
+            sent = self._channel.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
+            if sent != len(data):
+                _readback_error()
 
     def send_bytes(self, data: bytes) -> None:
         pending = memoryview(data)
@@ -350,10 +363,11 @@ def _run_fixed_canary_turn(
     exchange: _NativeReadbackExchange,
     thread_id: str,
     selected: AgentStartCodexSelection,
+    authorize_turn: Callable[[], AbstractContextManager[None]],
 ) -> None:
     request_id = token_hex(16)
     challenge = "HIVE_READY_" + token_hex(8)
-    exchange.send(
+    exchange.send_authorized(
         {
             "id": request_id,
             "method": "turn/start",
@@ -369,7 +383,8 @@ def _run_fixed_canary_turn(
                     }
                 ],
             },
-        }
+        },
+        authorize_turn,
     )
     pending: list[dict[str, object]] = []
     reply = exchange.response(request_id, pending=pending).get("turn")
@@ -445,6 +460,7 @@ def proof_canary_model_turn(
     *,
     deadline_ns: int,
     cancelled: Event,
+    authorize_turn: Callable[[], AbstractContextManager[None]],
 ) -> NativeCodexCanaryProof:
     """Use once on the privately authorized v1 agent after systemd readiness."""
     try:
@@ -468,7 +484,7 @@ def proof_canary_model_turn(
                 }
             )
             thread_id = _canary_thread_id(exchange.response(ticket), selection)
-            _run_fixed_canary_turn(exchange, thread_id, selection)
+            _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
                 selection.model, selection.reasoning, True, True, thread_id
             )

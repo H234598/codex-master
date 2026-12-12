@@ -3205,6 +3205,21 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
         self._require_active()
 
+    @contextmanager
+    def _authorize_canary_turn(
+        self, stream: socket.socket, pidfd: int | None
+    ) -> Iterator[None]:
+        if not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        _require_open_peer(stream)
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        with self._lock:
+            if self._closed:
+                _fail("root_agent_start_attempt_closed")
+            with self._effect_guard():
+                self._observer._process.require_alive(pidfd)
+                yield
+
     def _run_prepared(
         self,
         reference: _Pid1UnitReference,
@@ -3251,6 +3266,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 envelope.principal.mcs_pair,
                                 deadline_ns=self._deadline_ns,
                                 cancelled=self._stdio_cancelled,
+                                authorize_turn=partial(
+                                    self._authorize_canary_turn, stream, pidfd
+                                ),
                             )
                             self._check_started_stdio(stream, pidfd)
             finally:

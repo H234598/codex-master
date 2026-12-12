@@ -745,12 +745,21 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         assert channel is stream
         assert credentials == (12, 345, 345)
         assert checked_selection is selection and mcs_pair == "c1,c9"
+        authorize_turn = options.pop("authorize_turn")
         assert options == {
             "deadline_ns": attempt._deadline_ns,
             "cancelled": attempt._stdio_cancelled,
         }
         assert calls == ["agent validated"]
-        calls.append("one model turn")
+        with authorize_turn():
+            calls.append("one model turn")
+
+    @contextmanager
+    def authorize(_attempt, checked_stream, checked_pidfd):
+        assert (checked_stream, checked_pidfd) == (stream, 25)
+        assert job_confirmed.is_set()
+        calls.append("turn authorized")
+        yield
 
     monkeypatch.setattr(attempt_type, "_run_job", run_job)
     monkeypatch.setattr(
@@ -758,6 +767,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     )
     monkeypatch.setattr(attempt_type, "_verify_stdio", lambda *_args: stream)
     monkeypatch.setattr(attempt_type, "_check_started_stdio", validate)
+    monkeypatch.setattr(attempt_type, "_authorize_canary_turn", authorize)
     monkeypatch.setattr(system_bus, "proof_canary_model_turn", prove)
     monkeypatch.setattr(
         system_bus,
@@ -767,7 +777,12 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     pending = SimpleNamespace(unit_name="the-hive-agent@c1,c9.service")
     if failure is None:
         attempt._run_prepared(object(), pending, "c1,c9", object())
-        assert calls == ["agent validated", "one model turn", "agent validated"]
+        assert calls == [
+            "agent validated",
+            "turn authorized",
+            "one model turn",
+            "agent validated",
+        ]
     else:
         with pytest.raises(RuntimeError):
             attempt._run_prepared(object(), pending, "c1,c9", object())
