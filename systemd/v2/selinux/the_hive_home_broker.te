@@ -31,7 +31,7 @@ require {
     class dbus { acquire_svc send_msg };
     class service { start status stop };
     class filesystem getattr;
-    class lnk_file { getattr read };
+    class lnk_file { create getattr read unlink };
     class tcp_socket { accept bind connect create getattr getopt listen name_connect node_bind read setopt shutdown write };
     class unix_dgram_socket { create getopt sendto setopt write };
 }
@@ -170,6 +170,8 @@ allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create g
 # The prepare owner adds the exact MCS categories after attesting the Home.
 allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };
 allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr lock map open read rename setattr unlink write };
+# Codex creates temporary links to its argv[0] helper entry points in HOME.
+allow the_hive_agent_t the_hive_agent_home_t:lnk_file { create getattr read unlink };
 allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 
 # Systemd creates the SEQPACKET listener with the broker service context.

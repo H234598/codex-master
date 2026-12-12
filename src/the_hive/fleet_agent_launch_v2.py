@@ -180,6 +180,8 @@ def exec_attested_agent_start(
                 executable = os.dup(plan.executable_fd)
                 argv = plan.argv
                 environment = dict(plan.environment)
+                # SQLite needs writable scratch inside the verified agent Home.
+                environment["SQLITE_TMPDIR"] = environment["HOME"]
         if executable is None or executable <= 2 or os.get_inheritable(executable):
             raise LauncherError("agent start program is unavailable")
         with _lease_root_stdio(responder, verify_responder, deadline_ns) as (

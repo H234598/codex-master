@@ -253,7 +253,11 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch)
         owner_fds.append(fd)
         assert os.path.samestat(os.fstat(fd), executable_fds[0])
         assert not os.get_inheritable(fd)
-        assert passed_argv == argv and passed_environment == dict(environment)
+        assert passed_argv == argv
+        assert passed_environment == {
+            "HOME": "/bound/home",
+            "SQLITE_TMPDIR": "/bound/home",
+        }
         raise OSError("private failure")
 
     monkeypatch.setattr(native, "_prepare_agent_start_launch", prepare)
