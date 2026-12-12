@@ -778,6 +778,117 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
         assert not bus_checks
 
 
+def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
+    monkeypatch,
+):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host = host
+    broker._control2_only = True
+    broker._release = SPEC
+    broker._bus = SimpleNamespace(get_unique_name=lambda: ":1.30")
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    attempt._observer = SimpleNamespace(
+        _host=host, _read_daemon=lambda *_args: dbus.String("a" * 32)
+    )
+    attempt._deadline_ns = monotonic_ns() + 2_000_000_000
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._selection = teamlead_request(reasoning="low")
+    source._registry = object()
+    source._profile = profile_binding(profile_id="GPT1")
+    attempt._source = source
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    activation = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        7,
+        "c" * 64,
+        source._selection.agent_id,
+    )
+    object.__setattr__(receipt, "binding", activation)
+    permit = SimpleNamespace(
+        service=SimpleNamespace(main_pid=38),
+        process=SimpleNamespace(effective_uid=1000, effective_gid=1000),
+    )
+    queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
+    calls = []
+
+    @contextmanager
+    def gateway(_receipt, binding, *_args):
+        assert _receipt is receipt and binding.mcp_peer is queen
+        calls.append("gateway ready")
+        yield ":1.31"
+        calls.append("gateway lease returned")
+
+    def arm(_service, _permit, _receipt, _attempt):
+        assert (_service, _permit, _receipt, _attempt) == (
+            broker,
+            permit,
+            receipt,
+            attempt,
+        )
+        calls.append("root armed")
+        done = Event()
+        done.set()
+        return done
+
+    readable, writable = os.pipe2(os.O_CLOEXEC)
+    try:
+
+        @contextmanager
+        def pidfd(pid):
+            assert pid == permit.service.main_pid
+            yield readable
+
+        @contextmanager
+        def client(binding, approved, *_args):
+            assert approved is activation and binding.mcp is queen
+            assert binding.gateway.pid == permit.service.main_pid
+            assert calls == ["gateway ready", "root armed"]
+            calls.append("client connected")
+            os.write(writable, b"finished")
+            yield
+            calls.append("client lease returned")
+
+        monkeypatch.setattr(
+            system_bus,
+            "_read_approved_v1_pool_plan",
+            lambda *_args, **_kw: SimpleNamespace(request=source._selection),
+        )
+        monkeypatch.setattr(system_bus, "lease_v1_gateway_boot_attempt", gateway)
+        monkeypatch.setattr(system_bus, "lease_v1_gateway_client_binding", client)
+        monkeypatch.setattr(
+            system_bus,
+            "_qualify_control2_gateway_boot_permit",
+            lambda *_args, **_kw: permit,
+        )
+        monkeypatch.setattr(system_bus, "_lease_control2_requester_pidfd", pidfd)
+        monkeypatch.setattr(system_bus, "pidfs_identity", lambda _: (1, 42))
+        monkeypatch.setattr(system_bus.HomeBrokerControlService, "_arm_control2", arm)
+        system_bus._run_approved_v1_control2_gateway(
+            broker,
+            attempt,
+            receipt,
+            queen,
+            (),
+            object(),
+            DirectoryIdentity(1, 2, 0o40750),
+            17,
+        )
+    finally:
+        os.close(writable)
+        os.close(readable)
+    assert calls == [
+        "gateway ready",
+        "root armed",
+        "client connected",
+        "client lease returned",
+        "gateway lease returned",
+    ]
+
+
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
@@ -858,8 +969,9 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
 
 
 @pytest.mark.parametrize("failure", (None, "job", "agent"))
+@pytest.mark.parametrize("phase", ("turn", "resume"))
 def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
-    monkeypatch, failure
+    monkeypatch, failure, phase
 ):
     attempt_type = system_bus._RootAgentStartAttempt
     attempt = object.__new__(attempt_type)
@@ -874,6 +986,13 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     stream = object()
     calls = []
     selection = AgentStartCodexSelection("gpt-6-sol", "low")
+    attempt._resume_proof = (
+        system_bus.NativeCodexCanaryProof(
+            "gpt-6-sol", "low", True, True, "thread-owned-by-first-start"
+        )
+        if phase == "resume"
+        else None
+    )
     envelope = SimpleNamespace(
         codex_selection=selection, principal=SimpleNamespace(mcs_pair="c1,c9")
     )
@@ -894,6 +1013,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         calls.append("agent validated")
 
     def prove(channel, credentials, checked_selection, mcs_pair, **options):
+        assert phase == "turn"
         assert channel is stream
         assert credentials == (12, 345, 345)
         assert checked_selection is selection and mcs_pair == "c1,c9"
@@ -905,6 +1025,14 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         assert calls == ["agent validated"]
         with authorize_turn():
             calls.append("one model turn")
+
+    def resume(channel, credentials, proof, mcs_pair, **options):
+        assert phase == "resume" and proof is attempt._resume_proof
+        assert channel is stream and credentials == (12, 345, 345)
+        assert proof.thread_id == "thread-owned-by-first-start" and mcs_pair == "c1,c9"
+        assert options["deadline_ns"] == attempt._deadline_ns
+        assert calls == ["agent validated"]
+        calls.append("one resume without a turn")
 
     @contextmanager
     def authorize(_attempt, checked_stream, checked_pidfd):
@@ -921,6 +1049,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     monkeypatch.setattr(attempt_type, "_check_started_stdio", validate)
     monkeypatch.setattr(attempt_type, "_authorize_canary_turn", authorize)
     monkeypatch.setattr(system_bus, "proof_canary_model_turn", prove)
+    monkeypatch.setattr(system_bus, "verify_canary_resume", resume)
     monkeypatch.setattr(
         system_bus,
         "_DBusSystemdJobConnection",
@@ -928,11 +1057,16 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     )
     pending = SimpleNamespace(unit_name="the-hive-agent@c1,c9.service")
     if failure is None:
-        attempt._run_prepared(object(), pending, "c1,c9", object())
+        proof = attempt._run_prepared(object(), pending, "c1,c9", object())
+        assert proof is attempt._resume_proof
+        effect = (
+            ["turn authorized", "one model turn"]
+            if phase == "turn"
+            else ["one resume without a turn"]
+        )
         assert calls == [
             "agent validated",
-            "turn authorized",
-            "one model turn",
+            *effect,
             "agent validated",
         ]
     else:

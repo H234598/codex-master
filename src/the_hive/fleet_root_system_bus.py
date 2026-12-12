@@ -52,6 +52,9 @@ from the_hive.dynamic_teamlead import (
     prepare_dynamic_teamlead,
     require_committed_home_attestation,
 )
+from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
+from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
+from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
     RootDynamicTeamleadRunnerBindingEvidence,
@@ -135,8 +138,14 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     proof_canary_model_turn,
     proof_readback,
+    verify_canary_resume,
 )
-from the_hive.fleet_openai_canary_boot import lease_v1_agent_launcher_credential
+from the_hive.fleet_openai_canary_boot import (
+    OpenAICanaryInstalledUnit,
+    lease_v1_agent_launcher_credential,
+    lease_v1_gateway_boot_attempt,
+    lease_v1_gateway_client_binding,
+)
 from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -3038,6 +3047,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         deadline_ns: int,
         listener: socket.socket,
         stdio: _RootV1StdioHandoff | None = None,
+        resume_proof: NativeCodexCanaryProof | None = None,
     ) -> None:
         if (
             (
@@ -3046,6 +3056,14 @@ class _RootAgentStartAttempt(_NonTransferable):
             )
             or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
+            or (
+                resume_proof is not None
+                and (
+                    type(resume_proof) is not NativeCodexCanaryProof
+                    or type(stdio) is not _RootV1StdioHandoff
+                    or stdio.openai_relay is None
+                )
+            )
         ):
             _fail("root_agent_start_attempt_invalid")
         self._source = source
@@ -3065,6 +3083,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._stdio = stdio
         self._stdio_cancelled = Event()
         self._canary_proof: NativeCodexCanaryProof | None = None
+        self._resume_proof = resume_proof
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
@@ -3442,17 +3461,39 @@ class _RootAgentStartAttempt(_NonTransferable):
                         self._check_started_stdio(stream, pidfd)
                         stdio = self._stdio
                         if stdio is not None and stdio.openai_relay is not None:
-                            canary_proof = proof_canary_model_turn(
-                                stream,
-                                (post.main_process.pid, post.agent_uid, post.agent_gid),
-                                envelope.codex_selection,
-                                envelope.principal.mcs_pair,
-                                deadline_ns=self._deadline_ns,
-                                cancelled=self._stdio_cancelled,
-                                authorize_turn=partial(
-                                    self._authorize_canary_turn, stream, pidfd
-                                ),
+                            credentials = (
+                                post.main_process.pid,
+                                post.agent_uid,
+                                post.agent_gid,
                             )
+                            resume = self._resume_proof
+                            if resume is None:
+                                canary_proof = proof_canary_model_turn(
+                                    stream,
+                                    credentials,
+                                    envelope.codex_selection,
+                                    envelope.principal.mcs_pair,
+                                    deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                    authorize_turn=partial(
+                                        self._authorize_canary_turn, stream, pidfd
+                                    ),
+                                )
+                            else:
+                                if (resume.model, resume.reasoning) != (
+                                    envelope.codex_selection.model,
+                                    envelope.codex_selection.reasoning,
+                                ):
+                                    _fail("root_agent_openai_scope_invalid")
+                                verify_canary_resume(
+                                    stream,
+                                    credentials,
+                                    resume,
+                                    envelope.principal.mcs_pair,
+                                    deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                )
+                                canary_proof = resume
                             self._check_started_stdio(stream, pidfd)
             finally:
                 try:
@@ -4367,6 +4408,7 @@ class HomeBrokerControlService(dbus.service.Object):
             or type(attempt._source) is not _RootRegistryAgentStartSource
             or attempt._observer._host is not self._host
             or attempt._activity is not None
+            or attempt._resume_proof is not None
             or type(permit) is not _Control2GatewayInvocationPermit
             or permit.release is not self._release
             or permit.admission
@@ -4892,6 +4934,85 @@ class HomeBrokerControlService(dbus.service.Object):
         ):
             _fail("sender_invalid")
         self._handle_start(sender)
+
+
+def _run_approved_v1_control2_gateway(
+    service: HomeBrokerControlService,
+    attempt: _RootAgentStartAttempt,
+    receipt: _activation_journal._V1ActivationConsumption,
+    mcp_peer: GatewaySocketPeer,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_helper: _Pid1UnitFileSpec,
+    directory: DirectoryIdentity,
+    group_id: int,
+) -> None:
+    """Keep the Root, Gateway and existing Queen scope for the single trigger."""
+    if (
+        type(service) is not HomeBrokerControlService
+        or type(attempt) is not _RootAgentStartAttempt
+        or type(attempt._source) is not _RootRegistryAgentStartSource
+        or type(receipt) is not _activation_journal._V1ActivationConsumption
+        or not service._control2_only
+        or attempt._observer._host is not service._host
+        or receipt.binding.release is not service._release
+        or GLib.MainContext.default().is_owner()
+    ):
+        _fail("control2_gateway_boot_invalid")
+    source = attempt._source
+    activation = receipt.binding
+    deadline = attempt._deadline_ns
+    plan = _read_approved_v1_pool_plan(
+        source._registry, activation, source._profile, deadline_ns=deadline
+    )
+    if plan.request != source._selection:
+        _fail("control2_activation_selection_mismatch")
+    observer = attempt._observer
+    bus_id = observer._read_daemon("GetId", "s", (), deadline)
+    if type(bus_id) is not dbus.String:
+        _fail("control2_gateway_boot_invalid")
+    gateway_binding = GatewayBootBinding(
+        activation.activation_id,
+        activation.boot_id,
+        sha256(encode_control_release_v2(activation.release)).hexdigest(),
+        str(bus_id),
+        service._bus.get_unique_name(),
+        mcp_peer,
+        deadline,
+    )
+    with lease_v1_gateway_boot_attempt(
+        receipt, gateway_binding, units, directory, group_id
+    ) as sender:
+        permit = _qualify_control2_gateway_boot_permit(
+            service._bus,
+            observer,
+            activation,
+            sender,
+            gateway_helper,
+            deadline_ns=deadline,
+        )
+        with _lease_control2_requester_pidfd(permit.service.main_pid) as pidfd:
+            peer = GatewaySocketPeer(
+                permit.service.main_pid,
+                permit.process.effective_uid,
+                permit.process.effective_gid,
+                *pidfs_identity(pidfd),
+            )
+            binding = GatewayMCPBinding(activation.boot_id, peer, mcp_peer, deadline)
+            done = service._arm_control2(permit, receipt, attempt)
+            with lease_v1_gateway_client_binding(
+                binding, activation, directory, group_id
+            ):
+                if not done.wait((deadline - _pid1_now(deadline)) / 10**9):
+                    _fail("control2_gateway_boot_unconfirmed")
+                poller = select.poll()
+                poller.register(pidfd, select.POLLIN)
+                while True:
+                    remaining = deadline - _pid1_now(deadline)
+                    ready = poller.poll(min(1000, (remaining + 999_999) // 1_000_000))
+                    if ready:
+                        if ready[0][1] & select.POLLIN:
+                            return
+                        _fail("control2_gateway_boot_unconfirmed")
 
 
 def run_installed_control2(manifest: bytes, payload_version: str) -> None:
