@@ -34,11 +34,12 @@ def _record_prepare(peer, thread_response):
         peer.settimeout(3)
         first = json.loads(reader.readline())
         observed.append(first)
-        peer.sendall(b'{"id":1,"result":{}}\n')
+        peer.sendall(json.dumps({"id": first["id"], "result": {}}).encode() + b"\n")
         observed.extend(json.loads(reader.readline()) for _ in range(2))
         peer.sendall(b'{"jsonrpc":"2.0","method":"thread/started","params":{}}\n')
-        peer.sendall(thread_response[:8])
-        peer.sendall(thread_response[8:])
+        response = thread_response(observed[-1]["id"])
+        peer.sendall(response[:8])
+        peer.sendall(response[8:])
     return observed
 
 
@@ -54,19 +55,21 @@ def _record_prepare(peer, thread_response):
 def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
     kernel_credentials, model, effort, ephemeral, matches
 ):
-    thread_response = (
-        json.dumps(
-            {
-                "id": 2,
-                "result": {
-                    "model": model,
-                    "reasoningEffort": effort,
-                    "thread": {"ephemeral": ephemeral, "id": "test-internal"},
-                },
-            }
-        ).encode()
-        + b"\n"
-    )
+    def thread_response(request_id):
+        return (
+            json.dumps(
+                {
+                    "id": request_id,
+                    "result": {
+                        "model": model,
+                        "reasoningEffort": effort,
+                        "thread": {"ephemeral": ephemeral, "id": "test-internal"},
+                    },
+                }
+            ).encode()
+            + b"\n"
+        )
+
     channel, peer = socket.socketpair()
     with channel, ThreadPoolExecutor(1) as pool:
         result = pool.submit(_record_prepare, peer, thread_response)
@@ -92,6 +95,8 @@ def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
             "cwd": "/var/lib/private/the-hive-agent-c1,c9",
             "ephemeral": True,
         }
+        assert len(calls[0]["id"]) == len(calls[-1]["id"]) == 32
+        assert calls[0]["id"] != calls[-1]["id"]
         assert channel.fileno() >= 0
         assert channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 0
 
@@ -110,7 +115,79 @@ def test_native_readback_rejects_malformed_or_oversize_response(
 ):
     channel, peer = socket.socketpair()
     with channel, ThreadPoolExecutor(1) as pool:
-        future = pool.submit(_record_prepare, peer, bad_frame)
+        future = pool.submit(_record_prepare, peer, lambda _: bad_frame)
+        with pytest.raises(NativeCodexReadbackError):
+            proof_readback(
+                channel,
+                kernel_credentials,
+                _SELECTION,
+                "c1,c9",
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+                cancelled=Event(),
+            )
+        future.result(3)
+
+
+def test_native_readback_does_not_consume_a_presupplied_thread_reply(
+    kernel_credentials,
+):
+    channel, peer = socket.socketpair()
+
+    def presend_reply():
+        with peer.makefile("rb") as reader:
+            peer.settimeout(3)
+            first = json.loads(reader.readline())
+            reply = {
+                "id": 2,
+                "result": {
+                    "model": "gpt-6-sol",
+                    "reasoningEffort": "low",
+                    "thread": {"ephemeral": True},
+                },
+            }
+            peer.sendall(
+                json.dumps({"id": first["id"], "result": {}}).encode()
+                + b"\n"
+                + json.dumps(reply).encode()
+                + b"\n"
+            )
+            json.loads(reader.readline())
+            return json.loads(reader.readline())["id"]
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(presend_reply)
+        with pytest.raises(NativeCodexReadbackError):
+            proof_readback(
+                channel,
+                kernel_credentials,
+                _SELECTION,
+                "c1,c9",
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+                cancelled=Event(),
+            )
+        assert len(future.result(3)) == 32
+
+
+def test_native_readback_rejects_method_and_reply_fields_together(kernel_credentials):
+    def ambiguous_reply(request_id):
+        return (
+            json.dumps(
+                {
+                    "id": request_id,
+                    "method": "unknown",
+                    "result": {
+                        "model": "gpt-6-sol",
+                        "reasoningEffort": "low",
+                        "thread": {"ephemeral": True},
+                    },
+                }
+            ).encode()
+            + b"\n"
+        )
+
+    channel, peer = socket.socketpair()
+    with channel, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(_record_prepare, peer, ambiguous_reply)
         with pytest.raises(NativeCodexReadbackError):
             proof_readback(
                 channel,
@@ -131,8 +208,11 @@ def test_native_readback_rejects_messages_from_a_different_process(kernel_creden
             try:
                 channel.close()
                 peer.settimeout(2)
-                peer.recv(4096)
-                peer.sendall(b'{"id":1,"result":{}}\n')
+                with peer.makefile("rb") as reader:
+                    first = json.loads(reader.readline())
+                peer.sendall(
+                    json.dumps({"id": first["id"], "result": {}}).encode() + b"\n"
+                )
             finally:
                 os._exit(0)
         try:

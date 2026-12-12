@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 import json
 import os
+from secrets import token_hex
 import select
 import socket
 import struct
@@ -137,7 +138,7 @@ class _NativeReadbackExchange:
                 _readback_error()
             self._buffer.extend(data)
 
-    def response(self, request_id: int) -> dict[str, object]:
+    def response(self, request_id: str) -> dict[str, object]:
         for _ in range(_MAX_NOTIFICATIONS + 1):
             message = json.loads(
                 self._line(),
@@ -149,9 +150,10 @@ class _NativeReadbackExchange:
             if "id" not in message and type(message.get("method")) is str:
                 continue
             if (
-                type(message.get("id")) is not int
+                type(message.get("id")) is not str
                 or message["id"] != request_id
                 or "error" in message
+                or "method" in message
                 or type(message.get("result")) is not dict
             ):
                 _readback_error()
@@ -202,23 +204,25 @@ def proof_readback(
         previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
         try:
             channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            initialize_id = token_hex(16)
             exchange.send(
                 {
-                    "id": 1,
+                    "id": initialize_id,
                     "method": "initialize",
                     "params": {"clientInfo": {"name": "the-hive", "version": "2"}},
                 }
             )
-            exchange.response(1)
+            exchange.response(initialize_id)
             exchange.send({"method": "initialized"})
+            thread_id = token_hex(16)
             exchange.send(
                 {
-                    "id": 2,
+                    "id": thread_id,
                     "method": "thread/start",
                     "params": {"cwd": workspace, "ephemeral": True},
                 }
             )
-            response = exchange.response(2)
+            response = exchange.response(thread_id)
             thread = response.get("thread")
             if (
                 response.get("model") != selection.model
