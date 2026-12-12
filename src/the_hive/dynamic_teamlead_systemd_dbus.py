@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from math import ceil, isfinite
-from threading import TIMEOUT_MAX, Event, RLock
+from threading import TIMEOUT_MAX, Event, Lock, RLock
 from time import monotonic
 from typing import Literal
 
@@ -92,6 +92,9 @@ class _DBusSystemdJobConnection:
         self._close_requested = Event()
         self._cleanup_done = Event()
         self._cleanup_ok = False
+        self._pending_cleanup_lock = Lock()
+        self._pending_cleanup_done = Event()
+        self._pending_cleanup_done.set()
         self._pending_cleanup_ok = True
         self._failure: _Failure | None = None
         self._on_job: _JobObserver | None = None
@@ -269,11 +272,10 @@ class _DBusSystemdJobConnection:
         if GLib.MainContext.default().is_owner() or not isfinite(deadline):
             raise ValueError(_INVALID)
         self.close()
-        if not self._cleanup_done.wait(
-            min(max(0, deadline - monotonic()), TIMEOUT_MAX)
-        ):
-            return False
-        return self._cleanup_ok
+        for done in (self._cleanup_done, self._pending_cleanup_done):
+            if not done.wait(min(max(0, deadline - monotonic()), TIMEOUT_MAX)):
+                return False
+        return self._cleanup_ok and self._pending_cleanup_ok
 
     def _usable(self, phase: str) -> bool:
         return (
@@ -531,14 +533,22 @@ class _DBusSystemdJobConnection:
 
     def _invalidate_pending_start(self) -> None:
         pending = self._pending_start
-        if pending is None or not pending._invalidate_transport():
+        if pending is None:
             return
+        with self._pending_cleanup_lock:
+            attempt = pending._invalidate_transport()
+            if attempt is None:
+                return
+            # Register this cleanup before another closer can observe revocation.
+            self._pending_cleanup_done.clear()
 
         def close_home() -> bool:
             try:
-                pending.abort()
+                pending._finish_attempt(attempt)
             except Exception:
                 self._pending_cleanup_ok = False
+            finally:
+                self._pending_cleanup_done.set()
             return GLib.SOURCE_REMOVE
 
         # Authorization has already been revoked under the record lock.
@@ -561,9 +571,11 @@ class _DBusSystemdJobConnection:
         self._on_job = None
 
         def cleanup() -> bool:
-            self._cleanup_ok = self._release_resources() and self._pending_cleanup_ok
+            self._cleanup_ok = self._release_resources()
             successful = (
                 self._cleanup_ok
+                and self._pending_cleanup_done.is_set()
+                and self._pending_cleanup_ok
                 and completed is not None
                 and not self._close_requested.is_set()
                 and monotonic() < self._deadline

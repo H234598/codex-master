@@ -714,3 +714,58 @@ def test_exact_active_completion_retains_submission_after_unrelated_job_failure(
         reply_active_state(manager, "active")
         assert active.result(timeout=2) is True
         assert record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000)
+
+
+@pytest.mark.parametrize("close_fails", [False, True])
+def test_close_after_active_reply_waits_for_its_home_release(
+    private_manager, bound_pending, io, monkeypatch, close_fails
+):
+    manager = private_manager
+    record, _ = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    home_ops, _ = io
+    native_remove = manager.client.remove_message_filter
+    native_close = home_ops.close
+    bus_cleaning, release_bus = Event(), Event()
+    home_cleaning, release_home = Event(), Event()
+
+    def hold_bus_cleanup(message_filter):
+        bus_cleaning.set()
+        try:
+            assert release_bus.wait(2)
+        finally:
+            native_remove(message_filter)
+
+    def hold_home_cleanup(fd):
+        home_cleaning.set()
+        try:
+            assert release_home.wait(2)
+        finally:
+            native_close(fd)
+
+    monkeypatch.setattr(manager.client, "remove_message_filter", hold_bus_cleanup)
+    monkeypatch.setattr(home_ops, "close", hold_home_cleanup)
+    home_ops.close_fails = close_fails
+    with ThreadPoolExecutor() as worker:
+        start, request = start_request(manager, worker, operations)
+        manager.reply(request, "o", JOB_PATH)
+        manager.removed()
+        assert start.result(timeout=2) is None
+        active = worker.submit(operations.unit_is_active, UNIT)
+        reply_active_state(manager, "active")
+        try:
+            assert bus_cleaning.wait(2)
+            adapter.close()
+            release_bus.set()
+            assert home_cleaning.wait(2)
+            assert adapter.close_and_wait(monotonic() + 0.05) is False
+        finally:
+            release_bus.set()
+            release_home.set()
+
+        assert adapter.close_and_wait(monotonic() + 2) is (not close_fails)
+        assert adapter.close_and_wait(monotonic() + 2) is (not close_fails)
+        with pytest.raises(ValueError):
+            active.result(timeout=2)
+    assert_closed_once(io)

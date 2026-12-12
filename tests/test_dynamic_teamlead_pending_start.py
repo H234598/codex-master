@@ -579,7 +579,7 @@ def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
         elif other == "disconnect":
             record.disconnect()
         elif other == "transport":
-            assert record._invalidate_transport() is False
+            assert record._invalidate_transport() is None
         else:
             operations.now = 100
             if other == "expiry":
@@ -632,7 +632,7 @@ def test_committed_send_keeps_home_fd_live_until_sender_returns(other, case, io)
             operations.now = 100
             assert record.expire() is False
         elif other == "transport":
-            assert record._invalidate_transport() is False
+            assert record._invalidate_transport() is None
         else:
             assert getattr(record, other)() is None
 
@@ -1038,8 +1038,9 @@ def test_transport_invalidation_revokes_before_the_record_owner_closes(
     record = prepare(case, io)
     if submitted:
         submit(record, io)
-    assert record._invalidate_transport() is True
-    assert record._invalidate_transport() is False
+    cleanup_owner = record._invalidate_transport()
+    assert cleanup_owner is not None
+    assert record._invalidate_transport() is None
     assert io[0].closed == []
     os.fstat(io[1])
     with pytest.raises(PendingStartError, match="submission_unavailable"):
@@ -1048,5 +1049,7 @@ def test_transport_invalidation_revokes_before_the_record_owner_closes(
         claim(record, case)
     assert io[0].closed == []
     record.abort()
+    assert io[0].closed == []
+    record._finish_attempt(cleanup_owner)
     record.abort()
     assert_closed_once(io)

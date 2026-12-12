@@ -549,19 +549,20 @@ class PendingStart:
             ),
         )
 
-    def _invalidate_transport(self) -> bool:
-        """Revoke authorization now and report whether transport must arrange close."""
+    def _invalidate_transport(self) -> object | None:
+        """Revoke authorization and give the transport any unused Home to close."""
+        attempt = object()
         with self._lock:
             # An in-progress claim keeps its token and remains responsible for close.
-            return self._cancel_locked(None) and self._state[1] is None
+            self._cancel_locked(attempt)
+            if self._state[1] is attempt:
+                return attempt
+        return None
 
     def _cancel(self) -> bool:
         attempt = object()
         try:
             with self._lock:
-                if self._state == (_Phase.CANCELLED, None):
-                    self._state = (_Phase.CANCELLED, attempt)
-                    return True
                 return self._cancel_locked(attempt)
         finally:
             self._finish_attempt(attempt)
