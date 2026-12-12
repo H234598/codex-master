@@ -22058,6 +22058,15 @@ def ensure_assignment_session_model(
         else DEFAULT_AGENT_MODEL_EFFORT
     )
     current_agent_class = meta.get("agent_class")
+    if agent_class == "teamleiterin" or current_agent_class == "teamleiterin":
+        # A legacy teamlead assignment can only use its matching live session.
+        # Apply the start denial before acquiring capacity or stopping it.
+        if (
+            agent_class != current_agent_class
+            or current_model != model
+            or current_reasoning_effort != reasoning_effort
+        ):
+            _reject_legacy_teamlead_start_target("teamleiterin")
     if (
         current_model == model
         and current_reasoning_effort == reasoning_effort
@@ -22380,6 +22389,7 @@ def _assign_agent_unlocked(
         raise AgentError(f"skill not found for agent {agent}")
 
     selection: ResolutionDecision | None = None
+    assignment_class = agent_class
     if ollama_descriptor is not None:
         model = ollama_descriptor.model
         reasoning_effort = None
@@ -22390,6 +22400,16 @@ def _assign_agent_unlocked(
             agent_class,
             authority_class,
         )
+        active_meta = None
+        # The resolver still enforces the caller's authority for this class.
+        if (
+            requested_target_class is None
+            and resolver_authority in {None, "koenigin"}
+            and auth_gate.get("authenticated") is True
+        ):
+            active_meta = read_meta(agent)
+            if active_meta.get("agent_class") == "teamleiterin":
+                requested_target_class = "teamleiterin"
         selection = resolve_runtime_agent_selection(
             agent=agent,
             role=role,
@@ -22401,26 +22421,24 @@ def _assign_agent_unlocked(
             requested_reasoning=requested_reasoning,
             authority_class=resolver_authority,
         )
-        if requested_reasoning is None:
-            active_meta = read_meta(agent)
+        if selection.class_id == "teamleiterin":
+            if auth_gate.get("authenticated") is not True:
+                _reject_legacy_teamlead_start_target(selection.class_id)
+            if agent_class is None:
+                selection = dataclass_replace(selection, requested_class=None)
+        elif requested_reasoning is None:
+            if active_meta is None:
+                active_meta = read_meta(agent)
             selection = _reuse_bound_agent_reasoning(
                 selection,
                 active_meta.get("model"),
                 active_meta.get("agent_class"),
                 active_meta.get("model_reasoning_effort"),
             )
+        if agent_class == "teamleiterin" or selection.class_id == "teamleiterin":
+            assignment_class = selection.class_id
         model = selection.model
         reasoning_effort = selection.reasoning
-        if agent_class is None and authority_class == "teamleiterin":
-            descriptor = current_agent_inventory().agents.get(agent)
-            active_meta = read_meta(agent)
-            if (
-                getattr(descriptor, "skill_profile", None) == "teamleiterin"
-                and active_meta.get("model") == "gpt-6-sol"
-                and active_meta.get("model_reasoning_effort") == "xhigh"
-            ):
-                model = "gpt-6-sol"
-                reasoning_effort = "xhigh"
     subagent_admission = (
         admission
         if allow_subagents and admission is not None
@@ -22487,7 +22505,7 @@ def _assign_agent_unlocked(
                 reasoning_effort=reasoning_effort,
                 lease=lease,
                 release_lease_on_failure=release_on_failure,
-                agent_class=agent_class,
+                agent_class=assignment_class,
                 lease_acquisition=lease_acquisition,
                 **name_args,
             )
@@ -22499,7 +22517,7 @@ def _assign_agent_unlocked(
                     reasoning_effort=reasoning_effort,
                     lease=lease,
                     release_lease_on_failure=release_on_failure,
-                    agent_class=agent_class,
+                    agent_class=assignment_class,
                     lease_acquisition=lease_acquisition,
                     **name_args,
                 )
