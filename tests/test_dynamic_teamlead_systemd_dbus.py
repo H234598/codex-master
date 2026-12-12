@@ -716,9 +716,13 @@ def test_exact_active_completion_retains_submission_after_unrelated_job_failure(
         assert record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000)
 
 
-@pytest.mark.parametrize("close_fails", [False, True])
+class HomeCloseInterrupted(BaseException):
+    pass
+
+
+@pytest.mark.parametrize("close_error", [None, OSError, HomeCloseInterrupted])
 def test_close_after_active_reply_waits_for_its_home_release(
-    private_manager, bound_pending, io, monkeypatch, close_fails
+    private_manager, bound_pending, io, monkeypatch, close_error
 ):
     manager = private_manager
     record, _ = bound_pending
@@ -743,10 +747,11 @@ def test_close_after_active_reply_waits_for_its_home_release(
             assert release_home.wait(2)
         finally:
             native_close(fd)
+        if close_error is not None:
+            raise close_error("Home close failed")
 
     monkeypatch.setattr(manager.client, "remove_message_filter", hold_bus_cleanup)
     monkeypatch.setattr(home_ops, "close", hold_home_cleanup)
-    home_ops.close_fails = close_fails
     with ThreadPoolExecutor() as worker:
         start, request = start_request(manager, worker, operations)
         manager.reply(request, "o", JOB_PATH)
@@ -764,8 +769,8 @@ def test_close_after_active_reply_waits_for_its_home_release(
             release_bus.set()
             release_home.set()
 
-        assert adapter.close_and_wait(monotonic() + 2) is (not close_fails)
-        assert adapter.close_and_wait(monotonic() + 2) is (not close_fails)
+        assert adapter.close_and_wait(monotonic() + 2) is (close_error is None)
+        assert adapter.close_and_wait(monotonic() + 2) is (close_error is None)
         with pytest.raises(ValueError):
             active.result(timeout=2)
     assert_closed_once(io)

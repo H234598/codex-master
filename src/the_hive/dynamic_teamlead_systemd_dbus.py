@@ -543,11 +543,14 @@ class _DBusSystemdJobConnection:
             self._pending_cleanup_done.clear()
 
         def close_home() -> bool:
+            cleaned = False
             try:
                 pending._finish_attempt(attempt)
+                cleaned = True
             except Exception:
-                self._pending_cleanup_ok = False
+                pass
             finally:
+                self._pending_cleanup_ok = cleaned
                 self._pending_cleanup_done.set()
             return GLib.SOURCE_REMOVE
 
