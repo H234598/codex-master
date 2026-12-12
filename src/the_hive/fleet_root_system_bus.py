@@ -2489,8 +2489,13 @@ class _Pid1StartObserver:
 class _Pid1BootManager:
     """Use a separate authenticated system bus for the fixed Boot units."""
 
-    def __init__(self, observer: _Pid1StartObserver) -> None:
+    def __init__(
+        self,
+        observer: _Pid1StartObserver,
+        start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> None:
         self._observer = observer
+        self._start_guard = start_guard
 
     @contextmanager
     def lease_unit(
@@ -2584,16 +2589,17 @@ class _Pid1BootManager:
             or before.job_present
         ):
             _fail("control2_boot_unit_occupied")
-        job = observer._read(
-            observer._owner,
-            _SYSTEMD_PATH,
-            _SYSTEMD_MANAGER,
-            "StartUnit" if start else "StopUnit",
-            "ss",
-            "o",
-            (unit.name, "fail"),
-            deadline_ns,
-        )
+        with self._start_guard() if start else nullcontext():
+            job = observer._read(
+                observer._owner,
+                _SYSTEMD_PATH,
+                _SYSTEMD_MANAGER,
+                "StartUnit" if start else "StopUnit",
+                "ss",
+                "o",
+                (unit.name, "fail"),
+                deadline_ns,
+            )
         if (
             type(job) is not dbus.ObjectPath
             or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", job) is None
@@ -5230,9 +5236,10 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("trusted_consumer_cleanup_failed")
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._host._lock if self._control2_only else nullcontext():
+            if self._closed:
+                return
+            self._closed = True
         participant_cleanup_failed = False
         if self._active:
             try:
@@ -5511,6 +5518,7 @@ def _run_prepared_v1_boot_activation(
     broker_group: int,
     native_executable_mode: int,
     deadline_ns: int,
+    start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> _RootNativeCanaryProof:
     """Keep the verified v1 relay, Root worker, and Queen gateway in one scope."""
     if (
@@ -5556,7 +5564,8 @@ def _run_prepared_v1_boot_activation(
         manager = _Pid1BootManager(
             _Pid1StartObserver(
                 boot_bus, pid1_owner, service._host, agent_view.runner_units
-            )
+            ),
+            start_guard,
         )
         observer = _Pid1StartObserver(
             observe_bus,
@@ -5690,6 +5699,51 @@ def _installed_v1_file_pins(inputs: dict) -> dict[str, _ControlReleaseHostAssetP
     return pins
 
 
+@contextmanager
+def _lease_installed_v1_home_parent(
+    root_fd: int, binding: PendingStartBinding, home_parent: DirectoryIdentity
+) -> Iterator[int]:
+    process = _NativePid1ProcessOperations()
+    child_name = agent_start_home_path_for_mcs(binding.identity.mcs_pair).rsplit(
+        "/", 1
+    )[-1]
+    with process._lease(
+        _openat2, root_fd, "var/lib/private", _DIRECTORY_FLAGS
+    ) as parent:
+        with process._lease(_openat2, parent, child_name, _DIRECTORY_FLAGS) as child:
+            parent_stat, child_stat = os.fstat(parent), os.fstat(child)
+            for observed, pin, owner in (
+                (parent_stat, home_parent, (0, 0)),
+                (child_stat, binding.home, (binding.backing_uid, binding.backing_gid)),
+            ):
+                if (
+                    DirectoryIdentity(
+                        observed.st_dev, observed.st_ino, observed.st_mode
+                    )
+                    != pin
+                    or (observed.st_uid, observed.st_gid) != owner
+                ):
+                    _fail("control2_boot_activation_invalid")
+        yield parent
+
+
+@contextmanager
+def _installed_v1_start_effect(
+    service: HomeBrokerControlService, cancelled: Event
+) -> Iterator[None]:
+    with service._host._lock:
+        if (
+            cancelled.is_set()
+            or not service._active
+            or service._closed
+            or not service._host._reconciled
+            or service._host._admission_stopped
+            or service._host._participant_generation != service._generation
+        ):
+            _fail("control2_boot_activation_invalid")
+        yield
+
+
 def _run_installed_v1_activation(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -5773,7 +5827,7 @@ def _run_installed_v1_activation(
         _RootAgentStartAttempt._lease_native_system_bus() as bus,
         _lease_control2_requester_pidfd(peer.pid) as peer_fd,
         _NativePid1ProcessOperations().lease_system_root() as root_fd,
-        ExitStack() as cleanup,
+        _lease_installed_v1_home_parent(root_fd, binding, home_parent) as parent_fd,
     ):
         if pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode):
             _fail("control2_boot_activation_invalid")
@@ -5845,29 +5899,9 @@ def _run_installed_v1_activation(
         ) or agent_state.job_present:
             _fail("control2_boot_activation_invalid")
 
-        parent_fd = _openat2(root_fd, "var/lib/private", _DIRECTORY_FLAGS)
-        cleanup.callback(os.close, parent_fd)
-        current_parent = os.fstat(parent_fd)
-        home_fd = _openat2(
-            parent_fd,
-            agent_start_home_path_for_mcs(identity.mcs_pair).rsplit("/", 1)[-1],
-            _DIRECTORY_FLAGS,
-        )
-        cleanup.callback(os.close, home_fd)
-        current_home = os.fstat(home_fd)
         runtime = os.stat(DIRECTORY_PATH, follow_symlinks=False)
         if (
-            DirectoryIdentity(
-                current_parent.st_dev, current_parent.st_ino, current_parent.st_mode
-            )
-            != home_parent
-            or (current_parent.st_uid, current_parent.st_gid) != (0, 0)
-            or DirectoryIdentity(
-                current_home.st_dev, current_home.st_ino, current_home.st_mode
-            )
-            != home
-            or (current_home.st_uid, current_home.st_gid) != (65534, 65534)
-            or runtime.st_mode != stat.S_IFDIR | 0o750
+            runtime.st_mode != (stat.S_IFDIR | 0o750)
             or (runtime.st_uid, runtime.st_gid) != (0, broker_group)
             or cancelled.is_set()
         ):
@@ -5899,6 +5933,7 @@ def _run_installed_v1_activation(
             broker_group=broker_group,
             native_executable_mode=executable_mode,
             deadline_ns=deadline,
+            start_guard=partial(_installed_v1_start_effect, service, cancelled),
         )
 
 
@@ -5942,7 +5977,8 @@ def run_installed_control2(
         def stop(*_args: object) -> bool:
             nonlocal stopping
             stopping = True
-            cancelled.set()
+            with host._lock:
+                cancelled.set()
             service.close()
             return GLib.SOURCE_REMOVE
 
@@ -5972,7 +6008,8 @@ def run_installed_control2(
                 if not stopping:
                     _fail("service_disconnected")
             finally:
-                cancelled.set()
+                with host._lock:
+                    cancelled.set()
                 service.close()
             return activation.result()
 

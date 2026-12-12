@@ -22,7 +22,7 @@ require {
     role system_r;
     class process { getattr transition };
     class process2 nnp_transition;
-    class file { append create entrypoint execute getattr ioctl map open read relabelfrom relabelto rename setattr unlink write };
+    class file { append create entrypoint execute getattr ioctl lock map open read relabelfrom relabelto rename setattr unlink write };
     class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
@@ -155,7 +155,7 @@ allow the_hive_home_broker_t systemd_unit_file_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };
-allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create getattr open read rename setattr unlink write };
+allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create getattr lock open read rename setattr unlink write };
 
 # The prepare owner adds the exact MCS categories after attesting the Home.
 allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };

@@ -643,6 +643,76 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch):
     assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
 
 
+@pytest.mark.parametrize("revocation", ("signal", "closed"))
+def test_installed_boot_revocation_prevents_new_unit_submission(
+    monkeypatch, revocation
+):
+    host = reconciled_host()
+    cancelled = Event()
+    service = SimpleNamespace(
+        _host=host,
+        _active=True,
+        _closed=revocation == "closed",
+        _generation=GENERATION,
+    )
+    if revocation == "signal":
+        cancelled.set()
+    submitted = []
+
+    def submit(*args):
+        submitted.append(args[3])
+        return dbus.ObjectPath("/org/freedesktop/systemd1/job/1")
+
+    manager = system_bus._Pid1BootManager(
+        SimpleNamespace(_owner=":1.1", _read=submit),
+        lambda: system_bus._installed_v1_start_effect(service, cancelled),
+    )
+    monkeypatch.setattr(
+        manager,
+        "unit_state",
+        lambda *_: system_bus._BootUnitState("inactive", "dead", "", False),
+    )
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.socket", "/unit", ()
+    )
+    deadline = monotonic_ns() + 2_000_000_000
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+    ):
+        manager.change_unit(unit, True, deadline)
+    assert not submitted
+    manager.change_unit(unit, False, deadline)
+    assert submitted == ["StopUnit"]
+
+
+def test_installed_boot_reader_closes_parent_leases_on_interrupted_leaf_open(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "etc/the-hive/home-broker").mkdir(parents=True)
+    opened = []
+    real_open = os.open
+
+    def open_until_leaf(name, *args, **kwargs):
+        if name == "v1-boot.json":
+            raise MemoryError("simulated leaf-open allocation failure")
+        fd = real_open(name, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    fd = real_open(tmp_path, os.O_PATH | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "open", open_until_leaf)
+        with pytest.raises(MemoryError):
+            boot_preparation.read_v1_boot_preparation(fd)
+        assert len(opened) == 3
+        for parent in opened:
+            with pytest.raises(OSError):
+                os.fstat(parent)
+        os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.parametrize("loss", ("successor", "disconnect"))
 def test_control2_revokes_admission_before_first_attempt(
     private_bus, monkeypatch, loss
