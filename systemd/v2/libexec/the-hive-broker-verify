@@ -1,0 +1,20 @@
+#!/usr/bin/python3 -ISB
+
+import runpy
+import sys
+
+
+def main() -> int:
+    if len(sys.argv) != 1:
+        return 64
+    try:
+        bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
+        bootstrap["verify_active_generation"]()
+        return 0
+    except Exception:
+        sys.stderr.write("the-hive V2 bootstrap verification failed\n")
+        return 78
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

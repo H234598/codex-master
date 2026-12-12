@@ -11,7 +11,12 @@ from zipfile import ZipFile
 
 import pytest
 
-from test_fleet_control_release_v2 import _offline_build, _release_sources
+from test_fleet_control_release_v2 import (
+    _approved_members,
+    _offline_build,
+    _release_sources,
+    _release_stage,
+)
 
 
 _BOOTSTRAP = (
@@ -57,6 +62,74 @@ def _verify(bootstrap, base, descriptor):
     return bootstrap["_verify_generation"](
         descriptor, os.fspath(base), owner=(os.geteuid(), os.getegid())
     )
+
+
+@pytest.mark.parametrize("collision", (False, True))
+def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    candidate = private / "candidate"
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    owner = (os.geteuid(), os.getegid())
+    with _release_stage(candidate) as (descriptor, identity):
+        prepared = stage._prepare_generation(
+            descriptor,
+            identity,
+            release.spec,
+            release.bundles,
+            approved,
+            owner=owner,
+            publish_ready=True,
+        )
+        assert prepared.publish_ready and prepared.directory_identity == identity
+    base = tmp_path / "home-broker"
+    generations = base / "generations"
+    generations.mkdir(parents=True)
+    for path in (base, generations):
+        path.chmod(0o755)
+    digest = _digest(release.manifest)
+    target = generations / digest
+    if collision:
+        target.mkdir(mode=0o755)
+        (target / "foreign").write_bytes(b"preserve")
+    parent_fd = os.open(private, os.O_DIRECTORY | os.O_CLOEXEC)
+    generations_fd = os.open(generations, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        arguments = (
+            prepared,
+            parent_fd,
+            stage._identity(os.fstat(parent_fd)),
+            candidate.name,
+            generations_fd,
+            stage._identity(os.fstat(generations_fd)),
+        )
+        if collision:
+            with pytest.raises(
+                stage._InstallStageError, match="stage_publication_unconfirmed"
+            ):
+                stage._publish_prepared_generation(*arguments, owner=owner)
+            assert (target / "foreign").read_bytes() == b"preserve"
+            assert candidate.stat().st_ino == identity[1]
+            return
+        published = stage._publish_prepared_generation(*arguments, owner=owner)
+        assert published == digest
+        assert target.stat().st_ino == identity[1]
+        assert not candidate.exists()
+    finally:
+        os.close(generations_fd)
+        os.close(parent_fd)
+    assert not (base / "current-v2").exists()
+    (base / "current-v2").symlink_to(f"generations/{digest}")
+    bootstrap = runpy.run_path(str(_BOOTSTRAP))
+    descriptor = os.open(base, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        assert _verify(bootstrap, base, descriptor).manifest_sha256 == digest
+    finally:
+        os.close(descriptor)
 
 
 def test_v2_bootstrap_verifies_approved_extracted_tree_without_importing_it(tmp_path):

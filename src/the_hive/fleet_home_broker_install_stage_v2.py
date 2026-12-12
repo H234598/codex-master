@@ -2,9 +2,11 @@
 
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from hashlib import sha256
 from io import BytesIO
 import os
+import re
 import stat
 from zipfile import ZipFile
 
@@ -17,13 +19,20 @@ from the_hive.fleet_control_release_v2 import (
     encode_control_release_v2,
     verify_control_release_payload_v2,
 )
+from the_hive.fleet_home_v2_cutover import (
+    FleetHomeV2CutoverError,
+    LocalFleetHomeV2Filesystem,
+)
 
 
 _DIRECTORY_MODE = 0o700
+_PUBLISHED_DIRECTORY_MODE = 0o755
 _MANIFEST_NAME = "codex-master-control-release-v2.json"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_SIZE = 64 * 1024
+_STAGE_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", re.ASCII)
+_PREPARATION = object()
 _Identity = tuple[int, int]
 _StageTree = dict[tuple[str, ...], dict[str, ReleasePayloadSourceV2 | None]]
 
@@ -32,12 +41,18 @@ class _InstallStageError(ValueError):
     """The installer cannot use this staged generation."""
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, init=False)
 class _PreparedControlReleaseGeneration:
     """Successful preparation attested to the current installer invocation."""
 
     release: ControlReleaseSpecV2
     directory_identity: _Identity
+    publish_ready: bool
+    _issuer: object = field(repr=False, compare=False)
+    _pid: int = field(repr=False, compare=False)
+
+    def __init__(self) -> None:
+        raise _InstallStageError("stage_preparation_required")
 
 
 def _verified_tree(
@@ -119,12 +134,12 @@ def _identity(info: os.stat_result) -> _Identity:
 
 
 def _require_directory(
-    descriptor: int, owner: _Identity, pin: _Identity
+    descriptor: int, owner: _Identity, pin: _Identity, mode: int = _DIRECTORY_MODE
 ) -> os.stat_result:
     info = os.fstat(descriptor)
     if (
         not stat.S_ISDIR(info.st_mode)
-        or stat.S_IMODE(info.st_mode) != _DIRECTORY_MODE
+        or stat.S_IMODE(info.st_mode) != mode
         or (info.st_uid, info.st_gid) != owner
         or _identity(info) != pin
     ):
@@ -153,6 +168,7 @@ def _write_tree(
     tree: _StageTree,
     owner: _Identity,
     pins: dict[tuple[str, ...], _Identity],
+    child_mode: int,
 ) -> None:
     device = pins[path][0]
     for name, source in tree[path].items():
@@ -165,7 +181,11 @@ def _write_tree(
                     raise _InstallStageError("stage_directory_unverified")
                 _require_directory(child, owner, pin)
                 pins[child_path] = pin
-                _write_tree(child, child_path, tree, owner, pins)
+                _write_tree(child, child_path, tree, owner, pins, child_mode)
+                if child_mode != _DIRECTORY_MODE:
+                    os.fchmod(child, child_mode)
+                    _require_directory(child, owner, pin, child_mode)
+                    os.fsync(child)
         else:
             flags = _FILE_FLAGS | os.O_WRONLY | os.O_CREAT | os.O_EXCL
             with _open_at(descriptor, name, flags) as child:
@@ -200,14 +220,16 @@ def _read_back(
     tree: _StageTree,
     owner: _Identity,
     pins: dict[tuple[str, ...], _Identity],
+    child_mode: int,
 ) -> None:
-    directory = _require_directory(descriptor, owner, pins[path])
+    mode = child_mode if path else _DIRECTORY_MODE
+    directory = _require_directory(descriptor, owner, pins[path], mode)
     _require_names(descriptor, set(tree[path]))
     for name, source in tree[path].items():
         child_path = (*path, name)
         if source is None:
             with _open_at(descriptor, name, _DIRECTORY_FLAGS) as child:
-                _read_back(child, child_path, tree, owner, pins)
+                _read_back(child, child_path, tree, owner, pins, child_mode)
         else:
             # Avoid blocking even if the name was replaced by a FIFO.
             with _open_at(
@@ -225,7 +247,7 @@ def _read_back(
                 after = _require_file(child, owner, source)
                 if before.st_ctime_ns != after.st_ctime_ns:
                     raise _InstallStageError("stage_readback_unconfirmed")
-    after = _require_directory(descriptor, owner, pins[path])
+    after = _require_directory(descriptor, owner, pins[path], mode)
     if directory.st_ctime_ns != after.st_ctime_ns:
         raise _InstallStageError("stage_readback_unconfirmed")
 
@@ -238,6 +260,7 @@ def _prepare_generation(
     approved_members: dict[str, tuple[ReleasePayloadMemberV2, ...]],
     *,
     owner: _Identity,
+    publish_ready: bool = False,
 ) -> _PreparedControlReleaseGeneration:
     """Internal same-owner filesystem implementation, also exercised by tests."""
     if (
@@ -246,10 +269,12 @@ def _prepare_generation(
         or type(directory_identity) is not tuple
         or len(directory_identity) != 2
         or any(type(value) is not int for value in directory_identity)
+        or type(publish_ready) is not bool
         or (os.geteuid(), os.getegid()) != owner
     ):
         raise _InstallStageError("stage_directory_unverified")
     tree = _verified_tree(release, bundles, approved_members)
+    child_mode = _PUBLISHED_DIRECTORY_MODE if publish_ready else _DIRECTORY_MODE
     try:
         _require_directory(directory_fd, owner, directory_identity)
         # Reopen the pinned directory itself to avoid sharing its scan offset
@@ -260,15 +285,27 @@ def _prepare_generation(
                 if next(entries, None) is not None:
                     raise _InstallStageError("stage_not_empty")
             pins = {(): directory_identity}
-            _write_tree(stage, (), tree, owner, pins)
+            _write_tree(stage, (), tree, owner, pins, child_mode)
             # Open a fresh view after writing. Btrfs can preserve an older
             # directory view for a descriptor opened before its entries.
             with _open_at(stage, ".", _DIRECTORY_FLAGS) as readback:
-                _read_back(readback, (), tree, owner, pins)
+                _read_back(readback, (), tree, owner, pins, child_mode)
             _require_directory(directory_fd, owner, directory_identity)
+            if publish_ready:
+                os.fchmod(stage, _PUBLISHED_DIRECTORY_MODE)
+                os.fsync(stage)
+                _require_directory(
+                    directory_fd, owner, directory_identity, _PUBLISHED_DIRECTORY_MODE
+                )
     except OSError:
         raise _InstallStageError("stage_preparation_unconfirmed") from None
-    return _PreparedControlReleaseGeneration(release, directory_identity)
+    prepared = object.__new__(_PreparedControlReleaseGeneration)
+    object.__setattr__(prepared, "release", release)
+    object.__setattr__(prepared, "directory_identity", directory_identity)
+    object.__setattr__(prepared, "publish_ready", publish_ready)
+    object.__setattr__(prepared, "_issuer", _PREPARATION)
+    object.__setattr__(prepared, "_pid", os.getpid())
+    return prepared
 
 
 def prepare_control_release_v2_generation(
@@ -277,6 +314,8 @@ def prepare_control_release_v2_generation(
     release: ControlReleaseSpecV2,
     bundles: tuple[ReleaseRoleArchiveV2, ...],
     approved_members: dict[str, tuple[ReleasePayloadMemberV2, ...]],
+    *,
+    publish_ready: bool = False,
 ) -> _PreparedControlReleaseGeneration:
     """Extract four approved ZIP roles into the install owner's empty stage.
 
@@ -286,6 +325,8 @@ def prepare_control_release_v2_generation(
     Successful preparation requires both durability and exact readback. A
     failed stage may have residue and must be discarded by its owner. No
     install journal, ready marker or active release pointer is changed here.
+    The publish-ready tree must stay under an owner-private parent until its
+    eventual publication as the immutable digest-named generation.
     """
     return _prepare_generation(
         directory_fd,
@@ -293,5 +334,97 @@ def prepare_control_release_v2_generation(
         release,
         bundles,
         approved_members,
+        owner=(0, 0),
+        publish_ready=publish_ready,
+    )
+
+
+def _publish_prepared_generation(
+    prepared: _PreparedControlReleaseGeneration,
+    stage_parent_fd: int,
+    stage_parent_identity: _Identity,
+    stage_name: str,
+    generations_fd: int,
+    generations_identity: _Identity,
+    *,
+    owner: _Identity,
+) -> str:
+    if (
+        type(prepared) is not _PreparedControlReleaseGeneration
+        or getattr(prepared, "_issuer", None) is not _PREPARATION
+        or prepared._pid != os.getpid()
+        or prepared.publish_ready is not True
+        or type(stage_name) is not str
+        or _STAGE_NAME.fullmatch(stage_name) is None
+        or (os.geteuid(), os.getegid()) != owner
+    ):
+        raise _InstallStageError("stage_publication_unverified")
+    manifest = encode_control_release_v2(prepared.release)
+    digest = sha256(manifest).hexdigest()
+    candidate = prepared.directory_identity
+    try:
+        _require_directory(stage_parent_fd, owner, stage_parent_identity)
+        _require_directory(
+            generations_fd, owner, generations_identity, _PUBLISHED_DIRECTORY_MODE
+        )
+        if (
+            stage_parent_identity[0] != generations_identity[0]
+            or candidate[0] != generations_identity[0]
+        ):
+            raise _InstallStageError("stage_publication_unverified")
+        with _open_at(stage_parent_fd, stage_name, _DIRECTORY_FLAGS) as source:
+            _require_directory(source, owner, candidate, _PUBLISHED_DIRECTORY_MODE)
+            with _open_at(
+                source, _MANIFEST_NAME, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
+            ) as fd:
+                entry = ReleasePayloadSourceV2(_MANIFEST_NAME, 0o644, manifest)
+                before = _require_file(fd, owner, entry)
+                if os.pread(fd, len(manifest) + 1, 0) != manifest:
+                    raise _InstallStageError("stage_publication_unverified")
+                if _require_file(fd, owner, entry).st_ctime_ns != before.st_ctime_ns:
+                    raise _InstallStageError("stage_publication_unverified")
+            if (
+                _identity(
+                    os.stat(stage_name, dir_fd=stage_parent_fd, follow_symlinks=False)
+                )
+                != candidate
+            ):
+                raise _InstallStageError("stage_publication_unverified")
+            LocalFleetHomeV2Filesystem().rename_noreplace_between_at(
+                stage_parent_fd, stage_name, generations_fd, digest
+            )
+            os.fsync(generations_fd)
+            os.fsync(stage_parent_fd)
+            with _open_at(generations_fd, digest, _DIRECTORY_FLAGS) as published:
+                _require_directory(
+                    published, owner, candidate, _PUBLISHED_DIRECTORY_MODE
+                )
+    except (OSError, FleetHomeV2CutoverError):
+        raise _InstallStageError("stage_publication_unconfirmed") from None
+    return digest
+
+
+def publish_control_release_v2_generation(
+    prepared: _PreparedControlReleaseGeneration,
+    stage_parent_fd: int,
+    stage_parent_identity: _Identity,
+    stage_name: str,
+    generations_fd: int,
+    generations_identity: _Identity,
+) -> str:
+    """Publish the owner's unchanged stage without switching the active release.
+
+    The exclusive installer owns both directory leases from preparation
+    through publication. A failed publication may have moved the immutable
+    candidate and must be reconciled before another mutation. No previous
+    generation or active pointer is overwritten here.
+    """
+    return _publish_prepared_generation(
+        prepared,
+        stage_parent_fd,
+        stage_parent_identity,
+        stage_name,
+        generations_fd,
+        generations_identity,
         owner=(0, 0),
     )
