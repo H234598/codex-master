@@ -95,6 +95,11 @@ def test_v2_relay_inherits_a_separate_tcp_listener() -> None:
     }
     assert (RELAY, "self", "tcp_socket", "accept") in rules
     assert (RELAY, "self", "tcp_socket", "bind") not in rules
+    assert (RELAY, "self", "tcp_socket", "connect") in rules
+    assert (RELAY, "self", "tcp_socket", "shutdown") in rules
+    assert {rule for rule in rules if rule[2:] == ("tcp_socket", "name_connect")} == {
+        (RELAY, "http_port_t", "tcp_socket", "name_connect")
+    }
     assert not {
         rule
         for rule in rules

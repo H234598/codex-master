@@ -2,6 +2,7 @@ module the_hive_home_broker 2.0;
 
 require {
     type bin_t;
+    type http_port_t;
     type init_t;
     type init_var_run_t;
     type kernel_t;
@@ -23,7 +24,7 @@ require {
     class fd use;
     class filesystem getattr;
     class lnk_file { getattr read };
-    class tcp_socket { accept bind create getattr getopt listen node_bind read setopt write };
+    class tcp_socket { accept bind connect create getattr getopt listen name_connect node_bind read setopt shutdown write };
     class unix_dgram_socket { create getopt sendto setopt write };
 }
 
@@ -127,7 +128,10 @@ allow the_hive_v1_openai_relay_t the_hive_home_broker_package_t:lnk_file { getat
 # SocketBindDeny=any prevents the service itself from binding a new socket.
 allow init_t the_hive_v1_openai_relay_t:tcp_socket { bind create listen read setopt write };
 allow the_hive_v1_openai_relay_t node_t:tcp_socket node_bind;
-allow the_hive_v1_openai_relay_t self:tcp_socket { accept create getattr getopt read write };
+# The verified relay installs its mandatory Landlock port restriction before
+# claiming the listener. Fedora's http_port_t includes ports other than 443.
+allow the_hive_v1_openai_relay_t self:tcp_socket { accept connect create getattr getopt read shutdown write };
+allow the_hive_v1_openai_relay_t http_port_t:tcp_socket name_connect;
 allow the_hive_v1_openai_relay_t init_t:fd use;
 allow the_hive_v1_openai_relay_t init_t:unix_stream_socket { getattr read write };
 allow the_hive_v1_openai_relay_t pidfs_t:filesystem getattr;
