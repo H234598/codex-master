@@ -3625,33 +3625,34 @@ class _RootAgentStartAttempt(_NonTransferable):
         _pid1_now(deadline_ns)
         self._require_listener()
         resume = self._resume_proof
-        with ExitStack() as unit_lease:
-            with self._source.lease_current_selection(deadline_ns=deadline_ns):
-                binding = self._source.read_current_binding(deadline_ns=deadline_ns)
-                self._require_binding(binding, self._pin.release)
-                activation = self._activation_binding
-                if activation is not None:
-                    registry_bytes = self._source._registry_bytes
-                    if (
-                        type(registry_bytes) is not bytes
-                        or activation.registry_generation != binding.snapshot_generation
-                        or activation.registry_sha256
-                        != sha256(registry_bytes).hexdigest()
-                        or activation.principal_id != binding.logical_principal_id
-                        or activation.release is not self._pin.release
-                    ):
-                        _fail("control2_activation_selection_mismatch")
-                mcs_pair = binding.identity.mcs_pair
-                reference = unit_lease.enter_context(
-                    self._observer.lease_start_unit(
-                        mcs_pair,
-                        self._pin,
-                        deadline_ns=deadline_ns,
-                        prior_invocation_id=resume.invocation_id
-                        if resume is not None
-                        else None,
-                    )
-                )
+        selection = (
+            self._source.lease_current_selection(deadline_ns=deadline_ns)
+            if resume is None
+            else nullcontext()
+        )
+        with selection:
+            binding = self._source.read_current_binding(deadline_ns=deadline_ns)
+            self._require_binding(binding, self._pin.release)
+            activation = self._activation_binding
+            if activation is not None:
+                registry_bytes = self._source._registry_bytes
+                if (
+                    type(registry_bytes) is not bytes
+                    or activation.registry_generation != binding.snapshot_generation
+                    or activation.registry_sha256 != sha256(registry_bytes).hexdigest()
+                    or activation.principal_id != binding.logical_principal_id
+                    or activation.release is not self._pin.release
+                ):
+                    _fail("control2_activation_selection_mismatch")
+            mcs_pair = binding.identity.mcs_pair
+            with self._observer.lease_start_unit(
+                mcs_pair,
+                self._pin,
+                deadline_ns=deadline_ns,
+                prior_invocation_id=resume.invocation_id
+                if resume is not None
+                else None,
+            ) as reference:
                 with (
                     self._source.lease_home_parent(deadline_ns=deadline_ns) as (
                         parent_fd,
@@ -3674,11 +3675,11 @@ class _RootAgentStartAttempt(_NonTransferable):
                     proof = self._run_prepared(
                         reference, pending, mcs_pair, stdio_listener
                     )
-            if proof is not None and resume is None:
-                # PID1 can collect an unused inactive unit. Retain the completed
-                # invocation's reference until the new resume attempt joins.
-                return self._resume_completed_canary(proof)
-            return proof
+                if proof is not None and resume is None:
+                    # Preserve the PID1 reference and the worker's Registry
+                    # qualification until the same worker finishes resume.
+                    return self._resume_completed_canary(proof)
+                return proof
 
     def run(self) -> tuple[int, str, str]:
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
@@ -3735,11 +3736,10 @@ class _RootAgentStartAttempt(_NonTransferable):
         ):
             _fail("root_agent_resume_invalid")
         files = issued[1]
-        with ExitStack() as cleanup:
-            observe_bus = dbus.SystemBus(private=True)
-            cleanup.callback(self._close_connected_bus, observe_bus)
-            job_bus = dbus.SystemBus(private=True, mainloop=DBusGMainLoop())
-            cleanup.callback(self._close_connected_bus, job_bus)
+        with (
+            self._lease_resume_bus() as observe_bus,
+            self._lease_resume_bus(mainloop=DBusGMainLoop()) as job_bus,
+        ):
             next_observer = _Pid1StartObserver(
                 observe_bus,
                 observer._owner,
@@ -3751,54 +3751,50 @@ class _RootAgentStartAttempt(_NonTransferable):
                 None,
                 self._pin.release,
                 files.profile,
-                source._binding.identity.mcs_pair,
+                source.read_current_binding(deadline_ns=deadline_ns).identity.mcs_pair,
                 deadline_ns=deadline_ns,
             )
-            continuation = _RootRegistryAgentStartSource(
-                source._registry,
-                source._selection,
-                source._profile,
-                source._binding,
-                source._parent_fd,
-                source._parent_identity,
-            )
-            resources = cleanup.enter_context(
-                _RootAgentStartResources(next_observer, job_bus)
-            )
-            resume = _RootAgentStartAttempt(
-                continuation,
-                None,
-                resources,
-                pin,
-                self._enforcement,
-                self._linux_operations,
-                self._home_operations,
-                deadline_ns=deadline_ns,
-                listener=self._listener,
-                stdio=self._stdio,
-                resume_proof=proof,
-            )
-            resume._activation_binding = self._activation_binding
-            resume._bind_control2(ingress, self._activity)
-            with self._lock:
-                if self._closed or self._active_resume is not None:
-                    _fail("root_agent_resume_invalid")
-                self._active_resume = resume
-            if resume.run() != _started_dynamic_teamlead_control2_result():
-                _fail("root_agent_resume_unconfirmed")
-            confirmed = resume._canary_proof
-            if (
-                type(confirmed) is not _RootNativeCanaryProof
-                or confirmed.native is not proof.native
-                or confirmed.invocation_id == proof.invocation_id
-            ):
-                _fail("root_agent_resume_unconfirmed")
-            return confirmed
+            with _RootAgentStartResources(next_observer, job_bus) as resources:
+                resume = _RootAgentStartAttempt(
+                    source,
+                    None,
+                    resources,
+                    pin,
+                    self._enforcement,
+                    self._linux_operations,
+                    self._home_operations,
+                    deadline_ns=deadline_ns,
+                    listener=self._listener,
+                    stdio=self._stdio,
+                    resume_proof=proof,
+                )
+                resume._activation_binding = self._activation_binding
+                resume._bind_control2(ingress, self._activity)
+                with self._lock:
+                    if self._closed or self._active_resume is not None:
+                        _fail("root_agent_resume_invalid")
+                    self._active_resume = resume
+                if resume.run() != _started_dynamic_teamlead_control2_result():
+                    _fail("root_agent_resume_unconfirmed")
+                confirmed = resume._canary_proof
+                if (
+                    type(confirmed) is not _RootNativeCanaryProof
+                    or confirmed.native is not proof.native
+                    or confirmed.invocation_id == proof.invocation_id
+                ):
+                    _fail("root_agent_resume_unconfirmed")
+                return confirmed
 
     @staticmethod
-    def _close_connected_bus(bus: dbus.bus.BusConnection) -> None:
-        if bus.get_is_connected():
-            bus.close()
+    @contextmanager
+    def _lease_resume_bus(*, mainloop=None) -> Iterator[dbus.bus.BusConnection]:
+        bus = None
+        try:
+            bus = dbus.SystemBus(private=True, mainloop=mainloop)
+            yield bus
+        finally:
+            if bus is not None and bus.get_is_connected():
+                bus.close()
 
 
 class TrustedPrincipalGrantConsumer:

@@ -1093,7 +1093,10 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         assert not calls
 
 
-def test_root_holds_the_pid1_reference_across_the_resume_attempt(monkeypatch):
+@pytest.mark.parametrize("resume_fails", [False, True])
+def test_root_holds_the_pid1_reference_across_the_resume_attempt(
+    monkeypatch, resume_fails
+):
     attempt_type = system_bus._RootAgentStartAttempt
     attempt = object.__new__(attempt_type)
     calls = []
@@ -1103,17 +1106,21 @@ def test_root_holds_the_pid1_reference_across_the_resume_attempt(monkeypatch):
     @contextmanager
     def selection(**_options):
         calls.append("registry acquired")
-        yield
-        calls.append("registry released")
+        try:
+            yield
+        finally:
+            calls.append("registry released")
 
     @contextmanager
     def unit(*_args, **options):
         assert options["prior_invocation_id"] is None
         calls.append("manager holds unit")
-        yield SimpleNamespace(
-            pre_start=object(), require_pre_start_current=lambda: None
-        )
-        calls.append("manager releases unit")
+        try:
+            yield SimpleNamespace(
+                pre_start=object(), require_pre_start_current=lambda: None
+            )
+        finally:
+            calls.append("manager releases unit")
 
     @contextmanager
     def handoff(*_args, **_options):
@@ -1149,14 +1156,23 @@ def test_root_holds_the_pid1_reference_across_the_resume_attempt(monkeypatch):
             "registry acquired",
             "manager holds unit",
             "start resources released",
-            "registry released",
         ]
-        calls.append("resume confirmed")
+        calls.append("resume attempted")
+        if resume_fails:
+            raise MemoryError
         return proof
 
     monkeypatch.setattr(attempt_type, "_resume_completed_canary", resume)
-    assert attempt._run() is proof
-    assert calls[-2:] == ["resume confirmed", "manager releases unit"]
+    if resume_fails:
+        with pytest.raises(MemoryError):
+            attempt._run()
+    else:
+        assert attempt._run() is proof
+    assert calls[-3:] == [
+        "resume attempted",
+        "manager releases unit",
+        "registry released",
+    ]
 
 
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
