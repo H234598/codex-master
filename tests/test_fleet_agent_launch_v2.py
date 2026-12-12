@@ -1,0 +1,194 @@
+from contextlib import contextmanager, nullcontext
+import os
+import socket
+import subprocess
+import sys
+from time import monotonic_ns
+from types import SimpleNamespace
+
+import pytest
+
+from the_hive import fleet_agent_launch_v2 as native
+from the_hive.fleet_agent_launcher import LauncherError
+from the_hive.fleet_home_broker_client_seqpacket import AgentStartResponderIdentity
+
+
+_LABEL = b"system_u:system_r:the_hive_home_broker_t:s0\0"
+_RESPONDER = AgentStartResponderIdentity(os.getpid(), 0, 0, _LABEL)
+
+
+@pytest.mark.parametrize(
+    "error", ("wrong_pid", "wrong_label", "refused_verifier", None)
+)
+def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
+    error, monkeypatch
+):
+    observed_pidfds = []
+    connection_events = []
+
+    class SocketFixture:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            connection_events.append("closed")
+
+        def settimeout(self, delay):
+            assert 0 < delay <= 2
+
+        def connect(self, address):
+            assert address == native.V1_STDIO_PATH
+            connection_events.append("connected")
+
+        def setblocking(self, flag):
+            assert flag is True
+
+        def get_inheritable(self):
+            return False
+
+        def getpeername(self):
+            return native.V1_STDIO_PATH
+
+        def getsockopt(self, level, option, _length):
+            assert level == socket.SOL_SOCKET
+            if option == socket.SO_PEERCRED:
+                pid = os.getpid() + 1 if error == "wrong_pid" else os.getpid()
+                return native._CREDENTIALS.pack(pid, 0, 0)
+            assert option == socket.SO_PEERSEC
+            return b"other\0" if error == "wrong_label" else _LABEL[:-1]
+
+    def verify(identity, pidfd, *, deadline_ns):
+        assert identity == _RESPONDER
+        assert deadline_ns > monotonic_ns()
+        observed_pidfds.append(pidfd)
+        assert not os.get_inheritable(pidfd)
+        return error != "refused_verifier"
+
+    monkeypatch.setattr(native.socket, "socket", lambda *_args: SocketFixture())
+    deadline = monotonic_ns() + 2_000_000_000
+    expected_error = (
+        nullcontext()
+        if error is None
+        else pytest.raises(LauncherError, match="stdio peer")
+    )
+    with expected_error:
+        with native._lease_root_stdio(_RESPONDER, verify, deadline):
+            assert error is None
+            with pytest.raises(OSError):
+                os.fstat(observed_pidfds[0])
+
+    assert connection_events == ["connected", "closed"]
+    assert len(observed_pidfds) == int(error in ("refused_verifier", None))
+    for pidfd in observed_pidfds:
+        with pytest.raises(OSError):
+            os.fstat(pidfd)
+
+
+def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch):
+    owner_fds = []
+    executable_fds = []
+    argv = ("/unused/path", "--no-daemon")
+    environment = (("HOME", "/bound/home"),)
+    held = []
+
+    @contextmanager
+    def attested():
+        home_fd = os.open(".", os.O_PATH | os.O_DIRECTORY)
+        held.append(home_fd)
+        try:
+            yield home_fd
+        finally:
+            os.close(home_fd)
+
+    @contextmanager
+    def prepare(_expected, home_fd, *, pins):
+        proof_fd = os.dup(home_fd)
+        file_fd = os.open(__file__, os.O_RDONLY)
+        file_stat = os.fstat(file_fd)
+        held.extend((proof_fd, file_fd))
+        try:
+            yield SimpleNamespace(
+                executable_fd=file_fd, argv=argv, environment=environment
+            )
+        finally:
+            os.close(proof_fd)
+            os.close(file_fd)
+        executable_fds.append(file_stat)
+
+    @contextmanager
+    def stdio(responder, verify, deadline):
+        assert responder is _RESPONDER
+        assert deadline > monotonic_ns()
+        for descriptor in held:
+            with pytest.raises(OSError):
+                os.fstat(descriptor)
+        left, right = socket.socketpair()
+        with left, right:
+            yield left
+
+    def execve(fd, passed_argv, passed_environment):
+        owner_fds.append(fd)
+        assert os.path.samestat(os.fstat(fd), executable_fds[0])
+        assert not os.get_inheritable(fd)
+        assert passed_argv == argv and passed_environment == dict(environment)
+        raise OSError("private failure")
+
+    monkeypatch.setattr(native, "_prepare_agent_start_launch", prepare)
+    monkeypatch.setattr(native, "_lease_root_stdio", stdio)
+    monkeypatch.setattr(native, "_replace_stdio", lambda _: nullcontext())
+    monkeypatch.setattr(native.os, "execve", execve)
+    with pytest.raises(
+        LauncherError, match="^agent start native exec failed$"
+    ) as caught:
+        native.exec_attested_agent_start(
+            None,
+            attested(),
+            pins=None,
+            responder=_RESPONDER,
+            verify_responder=lambda *_args, **_kwargs: True,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+    assert caught.value.__suppress_context__
+    assert len(owner_fds) == 1
+    with pytest.raises(OSError):
+        os.fstat(owner_fds[0])
+
+
+def test_stdio_replacement_is_duplex_and_restores_failing_bootstrap():
+    left, right = socket.socketpair()
+    with left, right:
+        bootstrap = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                """
+import os
+import socket
+import sys
+from the_hive.fleet_agent_launch_v2 import _replace_stdio
+
+before = os.fstat(1)
+with socket.socket(fileno=int(sys.argv[1])) as channel:
+    try:
+        with _replace_stdio(channel):
+            assert os.path.samestat(os.fstat(0), os.fstat(1))
+            assert os.read(0, 4) == b'ping'
+            os.write(1, b'pong')
+            raise RuntimeError
+    except RuntimeError:
+        assert os.path.samestat(before, os.fstat(1))
+        os.write(1, b'restored')
+""",
+                str(right.fileno()),
+            ],
+            pass_fds=(right.fileno(),),
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+        )
+        with bootstrap:
+            right.close()
+            left.settimeout(3)
+            left.sendall(b"ping")
+            assert left.recv(4) == b"pong"
+            assert bootstrap.communicate(timeout=3)[0] == b"restored"
+            assert bootstrap.returncode == 0
