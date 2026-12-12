@@ -210,11 +210,7 @@ def test_namespace_witness_reports_the_kernel_cookie(monkeypatch, cookie):
     invocation_id = "a" * 32
     observed = []
     monkeypatch.setenv("INVOCATION_ID", invocation_id)
-    monkeypatch.setattr(
-        relay,
-        "_notify_manager",
-        lambda payload, **options: observed.append((payload, options)),
-    )
+    monkeypatch.setattr(relay, "_notify_manager", observed.append)
     monkeypatch.setattr(
         relay, "_socket_network_namespace_cookie", lambda _socket: cookie
     )
@@ -225,8 +221,5 @@ def test_namespace_witness_reports_the_kernel_cookie(monkeypatch, cookie):
     else:
         assert relay.report_namespace_cookie() == 0
         assert observed == [
-            (
-                f"STATUS=HIVE_V1_AGENT_NAMESPACE={invocation_id}:17".encode(),
-                {"confirm": True},
-            )
+            f"STATUS=HIVE_V1_AGENT_NAMESPACE={invocation_id}:17".encode()
         ]

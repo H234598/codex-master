@@ -229,19 +229,12 @@ def _manager_status(name: str, value: str) -> bytes:
     return f"STATUS={name}={invocation}:{value}".encode("ascii")
 
 
-def _notify_manager(payload: bytes, *, confirm: bool = False) -> None:
-    library = ctypes.CDLL("libsystemd.so.0")
-    notify = library.sd_notify
+def _notify_manager(payload: bytes) -> None:
+    notify = ctypes.CDLL("libsystemd.so.0").sd_notify
     notify.argtypes = (ctypes.c_int, ctypes.c_char_p)
     notify.restype = ctypes.c_int
-    if notify(0 if confirm else 1, payload) <= 0:
+    if notify(1, payload) <= 0:
         raise CanaryProxyError("relay_readiness_unavailable")
-    if confirm:
-        barrier = library.sd_notify_barrier
-        barrier.argtypes = (ctypes.c_int, ctypes.c_uint64)
-        barrier.restype = ctypes.c_int
-        if barrier(1, 2_000_000) <= 0:
-            raise CanaryProxyError("relay_readiness_unavailable")
 
 
 def _notify_ready() -> None:
@@ -254,9 +247,8 @@ def report_namespace_cookie() -> int:
         cookie = _socket_network_namespace_cookie(witness)
     if not 1 <= cookie < 2**64:
         raise CanaryProxyError("relay_namespace_unavailable")
-    _notify_manager(
-        _manager_status("HIVE_V1_AGENT_NAMESPACE", str(cookie)), confirm=True
-    )
+    # PID1 tracks the main ExecStart process of the fixed NotifyAccess=main unit.
+    _notify_manager(_manager_status("HIVE_V1_AGENT_NAMESPACE", str(cookie)))
     return 0
 
 
