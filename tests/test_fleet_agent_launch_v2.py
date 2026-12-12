@@ -18,7 +18,7 @@ _RESPONDER = AgentStartResponderIdentity(os.getpid(), 0, 0, _LABEL)
 
 
 @pytest.mark.parametrize(
-    "error", ("wrong_pid", "wrong_label", "refused_verifier", None)
+    "error", ("wrong_pid", "wrong_label", "refused_verifier", "exited_peer", None)
 )
 def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
     error, monkeypatch
@@ -52,13 +52,13 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
         def getsockopt(self, level, option, _length):
             assert level == socket.SOL_SOCKET
             if option == socket.SO_PEERCRED:
-                pid = os.getpid() + 1 if error == "wrong_pid" else os.getpid()
+                pid = responder.pid + 1 if error == "wrong_pid" else responder.pid
                 return native._CREDENTIALS.pack(pid, 0, 0)
             assert option == socket.SO_PEERSEC
             return b"other\0" if error == "wrong_label" else _LABEL[:-1]
 
     def verify(identity, pidfd, *, deadline_ns):
-        assert identity == _RESPONDER
+        assert identity == responder
         assert deadline_ns > monotonic_ns()
         observed_pidfds.append(pidfd)
         assert not os.get_inheritable(pidfd)
@@ -66,19 +66,48 @@ def test_stdio_checks_exact_peer_and_closes_pidfd_before_application(
 
     monkeypatch.setattr(native.socket, "socket", lambda *_args: SocketFixture())
     deadline = monotonic_ns() + 2_000_000_000
+    process = (
+        subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE,
+        )
+        if error == "exited_peer"
+        else None
+    )
+    responder = (
+        AgentStartResponderIdentity(process.pid, 0, 0, _LABEL)
+        if process is not None
+        else _RESPONDER
+    )
     expected_error = (
         nullcontext()
         if error is None
         else pytest.raises(LauncherError, match="stdio peer")
     )
-    with expected_error:
-        with native._lease_root_stdio(_RESPONDER, verify, deadline):
-            assert error is None
-            with pytest.raises(OSError):
+    if process is not None:
+        expected_error = pytest.raises(ValueError, match="responder is not live")
+    try:
+        with expected_error:
+            with native._lease_root_stdio(responder, verify, deadline) as (_, finish):
                 os.fstat(observed_pidfds[0])
+                if process is not None:
+                    process.terminate()
+                    process.wait(timeout=2)
+                finish()
+                with pytest.raises(OSError):
+                    os.fstat(observed_pidfds[0])
+                with pytest.raises(LauncherError, match="proof already consumed"):
+                    finish()
+    finally:
+        if process is not None:
+            if process.poll() is None:
+                process.kill()
+            process.communicate(timeout=2)
 
     assert connection_events == ["connected", "closed"]
-    assert len(observed_pidfds) == int(error in ("refused_verifier", None))
+    assert len(observed_pidfds) == int(
+        error in ("refused_verifier", "exited_peer", None)
+    )
     for pidfd in observed_pidfds:
         with pytest.raises(OSError):
             os.fstat(pidfd)
@@ -90,6 +119,7 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch)
     argv = ("/unused/path", "--no-daemon")
     environment = (("HOME", "/bound/home"),)
     held = []
+    checked = []
 
     @contextmanager
     def attested():
@@ -124,9 +154,10 @@ def test_exec_releases_attested_home_and_execs_the_retained_fd_once(monkeypatch)
                 os.fstat(descriptor)
         left, right = socket.socketpair()
         with left, right:
-            yield left
+            yield left, lambda: checked.append(True)
 
     def execve(fd, passed_argv, passed_environment):
+        assert checked == [True]
         owner_fds.append(fd)
         assert os.path.samestat(os.fstat(fd), executable_fds[0])
         assert not os.get_inheritable(fd)

@@ -1,10 +1,11 @@
 """Replace the prepared V2 launcher with an attested native app-server."""
 
+from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 import os
 import socket
 import struct
-from typing import Iterator, NoReturn
+from typing import NoReturn
 
 from the_hive.fleet_agent_launcher import (
     LauncherError,
@@ -30,7 +31,7 @@ def _lease_root_stdio(
     responder: AgentStartResponderIdentity,
     verify_responder: AgentStartResponderVerifier,
     deadline_ns: int,
-) -> Iterator[socket.socket]:
+) -> Iterator[tuple[socket.socket, Callable[[], None]]]:
     _validate_responder(responder)
     if responder.uid != 0:
         raise LauncherError("agent start stdio peer is unavailable")
@@ -63,9 +64,20 @@ def _lease_root_stdio(
                 raise LauncherError("agent start stdio peer is unavailable")
             _require_live_responder_pidfd(pidfd, responder.pid)
             _remaining_agent_start_ns(deadline_ns)
+
+            def finish_verification() -> None:
+                nonlocal pidfd
+                if pidfd is None:
+                    raise LauncherError("agent start stdio proof already consumed")
+                _require_live_responder_pidfd(pidfd, responder.pid)
+                _remaining_agent_start_ns(deadline_ns)
+                verified_pidfd, pidfd = pidfd, None
+                os.close(verified_pidfd)
+
+            yield channel, finish_verification
         finally:
-            os.close(pidfd)
-        yield channel
+            if pidfd is not None:
+                os.close(pidfd)
 
 
 @contextmanager
@@ -119,11 +131,14 @@ def exec_attested_agent_start(
                 environment = dict(plan.environment)
         if executable is None or executable <= 2 or os.get_inheritable(executable):
             raise LauncherError("agent start program is unavailable")
-        with _lease_root_stdio(responder, verify_responder, deadline_ns) as channel:
+        with _lease_root_stdio(responder, verify_responder, deadline_ns) as (
+            channel,
+            finish_verification,
+        ):
             if channel.fileno() <= 2:
                 raise LauncherError("agent start stdio is unavailable")
             with _replace_stdio(channel):
-                _remaining_agent_start_ns(deadline_ns)
+                finish_verification()
                 os.execve(executable, argv, environment)
     except Exception:
         raise LauncherError("agent start native exec failed") from None
