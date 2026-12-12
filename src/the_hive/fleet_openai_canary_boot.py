@@ -12,6 +12,10 @@ import subprocess
 from time import monotonic_ns
 
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
+from the_hive.fleet_agent_launch_service_v2 import (
+    AgentLauncherPreparationV2,
+    encode_agent_launcher_preparation,
+)
 from the_hive.fleet_agent_stdio_v2 import _require_directory
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
@@ -29,6 +33,7 @@ _NAMESPACE_UNIT = "the-hive-v1-openai-namespace.service"
 _SOCKET_UNIT = "the-hive-v1-openai-relay.socket"
 _RELAY_UNIT = "the-hive-v1-openai-relay.service"
 _CREDENTIAL_SOURCE = "v1-openai-relay.json"
+_AGENT_CREDENTIAL_SOURCE = "v1-agent-start.json"
 _MESSAGE = re.compile(r"HIVE_V1_AGENT_NAMESPACE=([1-9][0-9]{0,19})", re.ASCII)
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _OUTPUT_LIMIT = 8192
@@ -206,11 +211,13 @@ def _is_credential(parent: int, name: str, opened: os.stat_result) -> bool:
     return (opened.st_dev, opened.st_ino) == (named.st_dev, named.st_ino)
 
 
-def _remove_credential(parent: int, staged: str, descriptor: int) -> None:
+def _remove_credential(
+    parent: int, staged: str, descriptor: int, source_name: str = _CREDENTIAL_SOURCE
+) -> None:
     opened = os.fstat(descriptor)
     if opened.st_nlink != 1:
         raise CanaryProxyError("relay_boot_credential_changed")
-    for name in (_CREDENTIAL_SOURCE, staged):
+    for name in (source_name, staged):
         if _is_credential(parent, name, opened):
             os.unlink(name, dir_fd=parent)
             os.fsync(parent)
@@ -218,10 +225,9 @@ def _remove_credential(parent: int, staged: str, descriptor: int) -> None:
     raise CanaryProxyError("relay_boot_credential_changed")
 
 
-@contextmanager
 def lease_openai_canary_relay_credential(
     binding: OpenAICanaryRelayBinding, directory: DirectoryIdentity, group_id: int
-) -> Iterator[None]:
+) -> AbstractContextManager[None]:
     """Publish the Boot binding only until the authorized relay is ready.
 
     The existing Boot owner calls this after qualification, while it owns the
@@ -229,16 +235,48 @@ def lease_openai_canary_relay_credential(
     the source before the owner can start the agent. PID1 retains its read-only
     credential copy for that invocation.
     """
-    raw = encode_openai_canary_relay_binding(binding)
+    return _lease_boot_credential(
+        _CREDENTIAL_SOURCE,
+        encode_openai_canary_relay_binding(binding),
+        binding.activation_id,
+        binding.deadline_ns,
+        directory,
+        group_id,
+    )
+
+
+def lease_v1_agent_launcher_credential(
+    prepared: AgentLauncherPreparationV2, directory: DirectoryIdentity, group_id: int
+) -> AbstractContextManager[None]:
+    """Publish the v1 proof only while Root owns the initial systemd start."""
+    return _lease_boot_credential(
+        _AGENT_CREDENTIAL_SOURCE,
+        encode_agent_launcher_preparation(prepared),
+        prepared.activation_id,
+        prepared.deadline_ns,
+        directory,
+        group_id,
+    )
+
+
+@contextmanager
+def _lease_boot_credential(
+    source_name: str,
+    raw: bytes,
+    activation_id: str,
+    deadline_ns: int,
+    directory: DirectoryIdentity,
+    group_id: int,
+) -> Iterator[None]:
     if (
         os.geteuid() != 0
         or type(directory) is not DirectoryIdentity
         or type(group_id) is not int
         or group_id <= 0
-        or binding.deadline_ns <= monotonic_ns()
+        or deadline_ns <= monotonic_ns()
     ):
         raise CanaryProxyError("relay_boot_credential_unavailable")
-    staged = f".v1-openai-relay.{binding.activation_id}.prepare"
+    staged = f".{source_name}.{activation_id}.prepare"
     parent = descriptor = None
     try:
         parent = os.open(
@@ -264,20 +302,18 @@ def lease_openai_canary_relay_credential(
         if os.pread(descriptor, len(raw) + 1, 0) != raw:
             raise CanaryProxyError("relay_boot_credential_unavailable")
         _require_directory(DIRECTORY_PATH, parent, directory, 0, group_id)
-        LocalFleetHomeV2Filesystem().rename_noreplace_at(
-            parent, staged, _CREDENTIAL_SOURCE
-        )
+        LocalFleetHomeV2Filesystem().rename_noreplace_at(parent, staged, source_name)
         os.fsync(parent)
-        if not _is_credential(parent, _CREDENTIAL_SOURCE, info):
+        if not _is_credential(parent, source_name, info):
             raise CanaryProxyError("relay_boot_credential_changed")
         _require_directory(DIRECTORY_PATH, parent, directory, 0, group_id)
-        if binding.deadline_ns <= monotonic_ns():
+        if deadline_ns <= monotonic_ns():
             raise CanaryProxyError("relay_boot_credential_expired")
         yield
     finally:
         try:
             if descriptor is not None and parent is not None:
-                _remove_credential(parent, staged, descriptor)
+                _remove_credential(parent, staged, descriptor, source_name)
         finally:
             try:
                 if descriptor is not None:

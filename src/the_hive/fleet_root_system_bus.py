@@ -34,6 +34,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive.fleet_agent_launch_service_v2 import AgentLauncherPreparationV2
 from the_hive.fleet_agent_stdio_v2 import (
     _V1StdioListener,
     _require_open_peer,
@@ -125,6 +126,7 @@ from the_hive.fleet_home_broker_seqpacket import (
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
 from the_hive.fleet_native_codex_readback import proof_readback
+from the_hive.fleet_openai_canary_boot import lease_v1_agent_launcher_credential
 from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -1095,15 +1097,19 @@ def _pid1_invocation(value: object, *, allow_empty: bool) -> str | None:
     return invocation.hex()
 
 
-def _validate_pid1_main_proc(value: object, group: str) -> _Pid1StartProcObservation:
+def _validate_pid1_main_proc(
+    value: object, group: str, *, root_identity: bool = False
+) -> _Pid1StartProcObservation:
     if (
         type(value) is not _Pid1StartProcObservation
         or type(value.start_time) is not int
         or not 1 <= value.start_time <= MAX_CHPB_GENERATION
         or type(value.effective_uid) is not int
-        or not 1 <= value.effective_uid < _UINT32_MAX
+        or not 0 <= value.effective_uid < _UINT32_MAX
         or type(value.effective_gid) is not int
-        or not 1 <= value.effective_gid < _UINT32_MAX
+        or not 0 <= value.effective_gid < _UINT32_MAX
+        or (value.effective_uid == 0) != root_identity
+        or (value.effective_gid == 0) != root_identity
         or type(value.cgroup_path) is not str
         or value.cgroup_path != group
     ):
@@ -2177,6 +2183,7 @@ class _Pid1StartObserver:
         borrow_fd: Callable[[AbstractContextManager[int]], AbstractContextManager[int]],
         *,
         check_proc: Callable[[int], None] | None = None,
+        root_identity: bool = False,
     ) -> tuple[_Pid1StartProcObservation, tuple[int, int]]:
         process = self._process
         with (
@@ -2186,7 +2193,9 @@ class _Pid1StartObserver:
         ):
             process.require_alive(pidfd)
             proc = _validate_pid1_main_proc(
-                process.read_pid1_start_proc(proc_fd), first.control_group
+                process.read_pid1_start_proc(proc_fd),
+                first.control_group,
+                root_identity=root_identity,
             )
             if check_proc is not None:
                 check_proc(proc_fd)
@@ -2202,7 +2211,9 @@ class _Pid1StartObserver:
                     _fail("pid1_service_drift")
                 self._check_pidfd_unit(pidfd, unit, first, deadline_ns)
                 proc_again = _validate_pid1_main_proc(
-                    process.read_pid1_start_proc(proc_fd), first.control_group
+                    process.read_pid1_start_proc(proc_fd),
+                    first.control_group,
+                    root_identity=root_identity,
                 )
                 if proc_again != proc:
                     _fail("pid1_main_process_drift")
@@ -2809,6 +2820,7 @@ class _RootV1StdioHandoff:
     group_id: int
     logical_principal_id: str
     openai_relay: OpenAICanaryRelayBinding | None = None
+    native_executable_mode: int | None = None
 
 
 class _RootAgentStartAttempt(_NonTransferable):
@@ -3059,12 +3071,14 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or relay.activation_id != approval.activation_id
                 or relay.boot_id != approval.boot_id
                 or relay.deadline_ns != self._deadline_ns
+                or type(stdio.native_executable_mode) is not int
+                or stdio.native_executable_mode not in (0o555, 0o755)
                 or relay.release_manifest_sha256
                 != sha256(encode_control_release_v2(approval.release)).hexdigest()
             ):
                 _fail("root_agent_openai_scope_invalid")
             encode_openai_canary_relay_binding(relay)
-        return lease_v1_stdio_listener(
+        listener = lease_v1_stdio_listener(
             stdio.directory,
             stdio.group_id,
             binding,
@@ -3072,6 +3086,68 @@ class _RootAgentStartAttempt(_NonTransferable):
             deadline_ns=self._deadline_ns,
             cancelled=self._stdio_cancelled,
         )
+        if relay is None:
+            return listener
+        return self._lease_launcher_stdio(binding, stdio, relay, listener)
+
+    @contextmanager
+    def _lease_launcher_stdio(
+        self,
+        binding: PendingStartBinding,
+        stdio: _RootV1StdioHandoff,
+        relay: OpenAICanaryRelayBinding,
+        listener: AbstractContextManager[_V1StdioListener],
+    ) -> Iterator[_V1StdioListener]:
+        unit = "the-hive-home-broker.service"
+        deadline = self._deadline_ns
+        observer = self._observer
+        observer._check_owner(deadline)
+        service = observer._service(unit, deadline)
+        if (
+            service.main_pid != os.getpid()
+            or service.control_group != f"/system.slice/{unit}"
+            or service.invocation_id != os.environ.get("INVOCATION_ID")
+            or observer._process.read_enforcing() is not True
+        ):
+            _fail("root_agent_broker_invocation_invalid")
+
+        def verify_label(proc_fd: int) -> None:
+            if (
+                observer._process.read_proc_label(proc_fd)
+                != b"system_u:system_r:the_hive_home_broker_t:s0"
+            ):
+                _fail("root_agent_broker_invocation_invalid")
+
+        borrow = partial(_borrow_pid1_fd, deadline, set())
+        with borrow(observer._process.lease_pidfd(service.main_pid)) as pidfd:
+            process, cgroup = observer._checked_main_process(
+                unit,
+                service,
+                pidfd,
+                deadline,
+                borrow,
+                check_proc=verify_label,
+                root_identity=True,
+            )
+            preparation = AgentLauncherPreparationV2(
+                relay.activation_id,
+                relay.boot_id,
+                relay.release_manifest_sha256,
+                binding.identity.mcs_pair,
+                service.main_pid,
+                process.start_time,
+                *cgroup,
+                binding.executable,
+                stdio.native_executable_mode,
+                deadline,
+            )
+            with (
+                lease_v1_agent_launcher_credential(
+                    preparation, stdio.directory, stdio.group_id
+                ),
+                listener as handoff,
+            ):
+                yield handoff
 
     def _verify_stdio(
         self,

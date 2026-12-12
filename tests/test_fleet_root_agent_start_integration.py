@@ -597,6 +597,7 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         17,
         principal,
         replace(relay, **changes.get(drift, {})),
+        0o755,
     )
     opened = []
     sentinel = object()
@@ -606,6 +607,11 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         return sentinel
 
     monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt,
+        "_lease_launcher_stdio",
+        lambda _self, _pending, _stdio, _relay, listener: listener,
+    )
     pending = SimpleNamespace(logical_principal_id=principal)
     if drift is None:
         assert attempt._lease_stdio(pending) is sentinel
@@ -615,6 +621,84 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
             attempt._lease_stdio(pending)
         assert caught.value.code == "root_agent_openai_scope_invalid"
         assert not opened
+
+
+def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
+    unit = "the-hive-home-broker.service"
+    invocation = "a" * 32
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    relay = system_bus.OpenAICanaryRelayBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        "c" * 64,
+        17,
+        monotonic_ns() + 10**9,
+    )
+    attempt._deadline_ns = relay.deadline_ns
+    own = SimpleNamespace(
+        main_pid=os.getpid(),
+        control_group=f"/system.slice/{unit}",
+        invocation_id=invocation,
+    )
+    observed = []
+
+    @contextmanager
+    def fake_pidfd(pid):
+        assert pid == os.getpid()
+        yield 99
+
+    def checked(
+        name, checked_service, pidfd, deadline, _borrow, *, check_proc, root_identity
+    ):
+        assert (name, checked_service, pidfd, deadline, root_identity) == (
+            unit,
+            own,
+            99,
+            relay.deadline_ns,
+            True,
+        )
+        check_proc(42)
+        return SimpleNamespace(start_time=27), (7, 9)
+
+    attempt._observer = SimpleNamespace(
+        _check_owner=lambda _: None,
+        _service=lambda *_: own,
+        _process=SimpleNamespace(
+            lease_pidfd=fake_pidfd,
+            read_enforcing=lambda: True,
+            read_proc_label=lambda _: b"system_u:system_r:the_hive_home_broker_t:s0",
+        ),
+        _checked_main_process=checked,
+    )
+
+    @contextmanager
+    def credential(prepared, directory, group):
+        assert (directory, group) == (stdio.directory, stdio.group_id)
+        assert prepared.broker_pid == os.getpid() and prepared.broker_start_ticks == 27
+        assert (prepared.broker_cgroup_device, prepared.broker_cgroup_inode) == (7, 9)
+        assert prepared.activation_id == relay.activation_id
+        assert prepared.executable is executable
+        observed.append("credential")
+        yield
+        observed.append("removed")
+
+    @contextmanager
+    def listener():
+        assert observed == ["credential"]
+        yield "listener"
+
+    executable = AgentStartExecutablePin("/usr/local/bin/codex-native", "f" * 64)
+    binding = SimpleNamespace(
+        identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable
+    )
+    stdio = system_bus._RootV1StdioHandoff(
+        DirectoryIdentity(1, 2, 0o40750), 17, "v1", relay, 0o755
+    )
+    monkeypatch.setenv("INVOCATION_ID", invocation)
+    monkeypatch.setattr(system_bus, "lease_v1_agent_launcher_credential", credential)
+    with attempt._lease_launcher_stdio(binding, stdio, relay, listener()) as channel:
+        assert channel == "listener"
+    assert observed == ["credential", "removed"]
 
 
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
