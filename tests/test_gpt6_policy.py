@@ -2,6 +2,8 @@
 
 from pathlib import Path
 
+import pytest
+
 from the_hive.agent_resolver import (
     ResolutionRequest,
     policies_from_catalogs,
@@ -36,16 +38,65 @@ def test_checked_in_catalog_has_no_spark_offer_or_gpt5_fallback():
     assert {policy.class_id for policy in classes} >= {"teamleiterin", "arbeitsbiene"}
 
 
-def test_teamlead_requires_available_gpt6_sol_at_xhigh():
+@pytest.mark.parametrize(
+    ("complexity", "requested_reasoning", "expected_reasoning"),
+    [
+        ("simple", None, "low"),
+        ("medium", None, "medium"),
+        ("complex", None, "high"),
+        ("complex", "xhigh", "xhigh"),
+    ],
+)
+def test_teamlead_resolves_qualified_sol_with_task_based_effort(
+    complexity, requested_reasoning, expected_reasoning
+):
     classes, models = _catalogs()
-    request = ResolutionRequest("write", "complex", requested_class="teamleiterin")
+    request = ResolutionRequest(
+        "write",
+        complexity,
+        requested_class="teamleiterin",
+        requested_reasoning=requested_reasoning,
+        required_capabilities=("leadership", "write"),
+    )
     decision = resolve_agent_selection(
         request,
         classes=classes,
         models=models,
         available_models={model.model_id for model in models},
     )
-    assert (decision.model, decision.reasoning) == ("gpt-6-sol", "xhigh")
+    assert (decision.model, decision.reasoning) == ("gpt-6-sol", expected_reasoning)
+
+
+def test_teamlead_refuses_other_available_models_when_qualified_sol_is_missing():
+    classes, models = _catalogs()
+    request = ResolutionRequest("write", "simple", requested_class="teamleiterin")
+
+    with pytest.raises(ValueError, match="^required_model_unavailable:gpt-6-sol$"):
+        resolve_agent_selection(
+            request,
+            classes=classes,
+            models=models,
+            available_models={model.model_id for model in models} - {"gpt-6-sol"},
+        )
+
+
+def test_teamlead_refuses_explicit_sol_effort_above_its_class():
+    classes, models = _catalogs()
+    request = ResolutionRequest(
+        "write",
+        "complex",
+        requested_class="teamleiterin",
+        requested_model="gpt-6-sol",
+        requested_reasoning="max",
+    )
+
+    with pytest.raises(ValueError, match="^leadership_explicit_tuple_required$"):
+        resolve_agent_selection(
+            request,
+            classes=classes,
+            models=models,
+            available_models={model.model_id for model in models},
+        )
 
 
 def test_gpt6_limit_status_preserves_model_and_uses_main_pool():

@@ -178,9 +178,11 @@ def home(**changes: object) -> AttestedHome:
     return replace(AttestedHome(61, reply, attestation), **changes)
 
 
-def launch(**changes: object) -> DynamicTeamleadLaunchPlan:
-    current = snapshot()
-    teamlead = prepare_dynamic_teamlead(current, request(), profile_binding())
+def launch(*, reasoning: str = "xhigh", **changes: object) -> DynamicTeamleadLaunchPlan:
+    current = snapshot(runtime_principals=(principal(reasoning=reasoning),))
+    teamlead = prepare_dynamic_teamlead(
+        current, request(reasoning=reasoning), profile_binding()
+    )
     value = DynamicTeamleadLaunchPlan(
         teamlead,
         current,
@@ -209,8 +211,9 @@ def test_symbols_exist() -> None:
     assert hasattr(runners, "prepare_dynamic_teamlead_runner")
 
 
-def test_valid_launch_returns_identity_preserving_runner_plan() -> None:
-    value = launch()
+@pytest.mark.parametrize("reasoning", ["low", "xhigh"])
+def test_valid_launch_returns_identity_preserving_runner_plan(reasoning: str) -> None:
+    value = launch(reasoning=reasoning)
     result = runner_prepare()(value)
 
     assert type(result) is runners.DynamicTeamleadRunnerPlan
@@ -225,7 +228,7 @@ def test_valid_launch_returns_identity_preserving_runner_plan() -> None:
     assert result.runtime_principal.provider is Provider.OPENAI_CHATGPT
     assert result.runtime_principal.runner is RunnerKind.CODEX_CLI
     assert result.runtime_principal.model == "gpt-6-sol"
-    assert result.runtime_principal.reasoning == "xhigh"
+    assert result.runtime_principal.reasoning == reasoning
 
 
 @pytest.mark.parametrize(
@@ -236,7 +239,7 @@ def test_valid_launch_returns_identity_preserving_runner_plan() -> None:
         ("provider", Provider.OPENAI_API),
         ("runner", RunnerKind.GEMINI_CLI),
         ("model", "gpt-5.5"),
-        ("reasoning", "low"),
+        ("reasoning", "max"),
         ("enabled", False),
     ],
 )
@@ -261,6 +264,13 @@ def test_rejects_class_lifecycle_provider_runner_model_reasoning_enabled_drift(
             snapshot=replace(base.snapshot, runtime_principals=(drifted,)),
         )
     )
+
+
+def test_rejects_teamlead_request_effort_drift_within_class_range() -> None:
+    base = launch()
+    drifted = replace(base.teamlead, request=request(reasoning="low"))
+
+    assert_invalid(replace(base, teamlead=drifted))
 
 
 def test_rejects_v1_legacy_snapshot_and_principal_drift() -> None:

@@ -1370,9 +1370,7 @@ def test_runtime_missing_class_auto_selects_specialist_for_complex_teamlead_work
     assert "class_auto_selected" in decision.reason_codes
 
 
-def test_bound_teamlead_selection_keeps_persistent_standard_sol_xhigh_defaults() -> (
-    None
-):
+def test_bound_teamlead_selection_uses_standard_sol_low_for_simple_task() -> None:
     with (
         patch(
             "the_hive.server.current_agent_inventory",
@@ -1400,7 +1398,7 @@ def test_bound_teamlead_selection_keeps_persistent_standard_sol_xhigh_defaults()
         "teamleiterin",
         "persistent",
         "gpt-6-sol",
-        "xhigh",
+        "low",
     )
 
 
