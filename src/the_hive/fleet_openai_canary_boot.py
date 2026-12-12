@@ -107,6 +107,10 @@ class _BootSystemdOperations(Protocol):
     ) -> None: ...
 
 
+class _BootStartNotSubmitted(CanaryProxyError):
+    """The owner definitively rejected a start before a systemd submission."""
+
+
 def _boot_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
@@ -506,6 +510,9 @@ def _lease_invocation(
                 submission_possible = True
                 try:
                     _change_unit(unit, True, deadline_ns, manager)
+                except _BootStartNotSubmitted:
+                    submission_possible = False
+                    raise
                 except CanaryProxyError:
                     start_unconfirmed = True
                     # The Boot approval stays spent even if the request outcome is unknown.

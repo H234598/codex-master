@@ -3878,7 +3878,9 @@ def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
     assert connection.close_calls == 1
 
 
-def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_job():
+def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_job(
+    monkeypatch,
+):
     unit = system_bus.OpenAICanaryInstalledUnit(
         "the-hive-v1-openai-relay.service",
         "/usr/lib/systemd/system/the-hive-v1-openai-relay.service",
@@ -3901,10 +3903,12 @@ def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_jo
 
     def request(owner, _path, _interface, member, _signature, _reply, args, _deadline):
         assert owner == ":1.9" and args[0] == unit.name
-        if member == "LoadUnit":
-            return unit_path
-        assert member == "StartUnit" and args == (unit.name, "fail")
-        jobs.append(member)
+        assert member == "LoadUnit"
+        return unit_path
+
+    def submit(name, deadline):
+        assert name == unit.name and deadline == PID1_DEADLINE
+        jobs.append("StartUnit")
         fields.update(
             ActiveState=dbus.String("active"),
             SubState=dbus.String("running"),
@@ -3919,6 +3923,7 @@ def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_jo
         _property=lambda path, interface, name, deadline: fields[name],
     )
     manager = system_bus._Pid1BootManager(observer)
+    monkeypatch.setattr(manager, "_submit_start", submit)
     fields["NeedDaemonReload"] = dbus.Boolean(True)
     with pytest.raises(RootSystemBusError, match="control2_boot_unit_unverified"):
         manager.change_unit(unit, True, PID1_DEADLINE)

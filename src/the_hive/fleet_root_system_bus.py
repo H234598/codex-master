@@ -159,6 +159,7 @@ from the_hive.fleet_native_codex_readback import (
 )
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
+    _BootStartNotSubmitted,
     _BootSystemdOperations,
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
@@ -2588,13 +2589,15 @@ class _Pid1BootManager:
             (before.active, before.substate) != ("inactive", "dead")
             or before.job_present
         ):
-            _fail("control2_boot_unit_occupied")
-        with self._start_guard() if start else nullcontext():
+            raise _BootStartNotSubmitted("control2_boot_unit_occupied")
+        if start:
+            job = self._submit_start(unit.name, deadline_ns)
+        else:
             job = observer._read(
                 observer._owner,
                 _SYSTEMD_PATH,
                 _SYSTEMD_MANAGER,
-                "StartUnit" if start else "StopUnit",
+                "StopUnit",
                 "ss",
                 "o",
                 (unit.name, "fail"),
@@ -2608,6 +2611,36 @@ class _Pid1BootManager:
         while self.unit_state(unit, deadline_ns).job_present:
             remaining = deadline_ns - _pid1_now(deadline_ns)
             sleep(min(0.025, remaining / 10**9))
+
+    def _submit_start(self, unit: str, deadline_ns: int) -> object:
+        observer = self._observer
+        request = MethodCallMessage(
+            observer._owner, _SYSTEMD_PATH, _SYSTEMD_MANAGER, "StartUnit"
+        )
+        request.append(unit, "fail", signature="ss")
+        replies = []
+        with self._start_guard():
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            pending = observer._connection.send_message_with_reply(
+                request, replies.append, timeout_s=min(remaining / 10**9, 2_147_483)
+            )
+            serial = request.get_serial()
+        if type(serial) is not int or serial <= 0:
+            pending.cancel()
+            _fail("control2_boot_job_unverified")
+        pending.block()
+        if len(replies) != 1:
+            _fail("control2_boot_job_unverified")
+        reply = replies[0]
+        if (
+            reply.get_sender() != observer._owner
+            or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+            or reply.get_signature() != "o"
+            or reply.get_reply_serial() != serial
+        ):
+            _fail("control2_boot_job_unverified")
+        (job,) = reply.get_args_list(byte_arrays=True)
+        return job
 
 
 _CONTROL2_BUS_ID = re.compile(r"[0-9a-f]{32}")
@@ -5740,7 +5773,7 @@ def _installed_v1_start_effect(
             or service._host._admission_stopped
             or service._host._participant_generation != service._generation
         ):
-            _fail("control2_boot_activation_invalid")
+            raise _BootStartNotSubmitted("control2_boot_activation_invalid")
         yield
 
 

@@ -31,6 +31,7 @@ import pytest
 from the_hive import fleet_agent_stdio_v2 as root_stdio
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive import fleet_home_broker_seqpacket as seqpacket
+from the_hive import fleet_openai_canary_boot as boot_scope
 from the_hive import fleet_root_system_bus as system_bus
 from the_hive import fleet_v1_boot_preparation as boot_preparation
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
@@ -672,17 +673,90 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
         "unit_state",
         lambda *_: system_bus._BootUnitState("inactive", "dead", "", False),
     )
+    monkeypatch.setattr(manager, "lease_unit", lambda *_: nullcontext())
     unit = system_bus.OpenAICanaryInstalledUnit(
         "the-hive-v1-openai-relay.socket", "/unit", ()
     )
     deadline = monotonic_ns() + 2_000_000_000
     with pytest.raises(
-        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+        boot_scope._BootStartNotSubmitted, match="control2_boot_activation_invalid"
     ):
-        manager.change_unit(unit, True, deadline)
+        with boot_scope._lease_invocation(unit, "listening", deadline, manager=manager):
+            pytest.fail("a revoked scope reached the listening unit")
     assert not submitted
     manager.change_unit(unit, False, deadline)
     assert submitted == ["StopUnit"]
+
+
+def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(monkeypatch):
+    host = reconciled_host()
+    cancelled = Event()
+    service = SimpleNamespace(
+        _host=host, _active=True, _closed=False, _generation=GENERATION
+    )
+    calls = []
+
+    def request_factory(destination, path, interface, member):
+        assert destination == ":1.1" and member == "StartUnit"
+        assert (
+            path == "/org/freedesktop/systemd1"
+            and interface == "org.freedesktop.systemd1.Manager"
+        )
+
+        def append(*args, signature):
+            assert (
+                args == ("the-hive-v1-openai-relay.socket", "fail")
+                and signature == "ss"
+            )
+
+        return SimpleNamespace(append=append, get_serial=lambda: 18)
+
+    def enqueue(request, handle, *, timeout_s):
+        assert host._lock.locked() and timeout_s > 0
+        assert request.get_serial() == 18
+        calls.append("queued")
+
+        def wait_for_reply():
+            assert host._lock.acquire(blocking=False)
+            try:
+                cancelled.set()
+            finally:
+                host._lock.release()
+            reply = SimpleNamespace(
+                get_sender=lambda: ":1.1",
+                get_type=lambda: system_bus.MESSAGE_TYPE_METHOD_RETURN,
+                get_signature=lambda: "o",
+                get_reply_serial=lambda: 18,
+                get_args_list=lambda **_: [
+                    dbus.ObjectPath("/org/freedesktop/systemd1/job/1")
+                ],
+            )
+            handle(reply)
+            calls.append("reply")
+
+        return SimpleNamespace(block=wait_for_reply)
+
+    observer = SimpleNamespace(
+        _owner=":1.1", _connection=SimpleNamespace(send_message_with_reply=enqueue)
+    )
+    manager = system_bus._Pid1BootManager(
+        observer, lambda: system_bus._installed_v1_start_effect(service, cancelled)
+    )
+    monkeypatch.setattr(system_bus, "MethodCallMessage", request_factory)
+    monkeypatch.setattr(
+        manager,
+        "unit_state",
+        lambda *_: system_bus._BootUnitState("inactive", "dead", "", False),
+    )
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.socket", "/unit", ()
+    )
+    deadline = monotonic_ns() + 2_000_000_000
+    manager.change_unit(unit, True, deadline)
+    assert calls == ["queued", "reply"]
+    with pytest.raises(boot_scope._BootStartNotSubmitted):
+        manager.change_unit(unit, True, deadline)
+    assert calls == ["queued", "reply"]
 
 
 def test_installed_boot_reader_closes_parent_leases_on_interrupted_leaf_open(
