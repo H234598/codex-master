@@ -551,19 +551,19 @@ def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
     )
 
 
-def _control2_request(interface=SPEC.system_bus_interface):
+def _control2_request(root_owner, interface=SPEC.system_bus_interface):
     return MethodCallMessage(
-        system_bus.BUS_NAME, system_bus.BUS_PATH, interface, system_bus.BUS_METHOD
+        root_owner, system_bus.BUS_PATH, interface, system_bus.BUS_METHOD
     )
 
 
-def _call_control2(gateway):
-    reply = gateway.send_message_with_reply_and_block(_control2_request(), 5)
+def _call_control2(gateway, root_owner):
+    reply = gateway.send_message_with_reply_and_block(_control2_request(root_owner), 5)
     assert reply.get_signature() == "uss"
     return tuple(reply.get_args_list())
 
 
-def _start_control2(gateway):
+def _start_control2(gateway, root_owner):
     future = Future()
 
     def received(reply):
@@ -574,7 +574,7 @@ def _start_control2(gateway):
             future.set_exception(exc)
 
     gateway.send_message_with_reply(
-        _control2_request(), received, timeout_s=5, require_main_loop=True
+        _control2_request(root_owner), received, timeout_s=5, require_main_loop=True
     )
     return future
 
@@ -583,7 +583,7 @@ def _assert_no_legacy_wire(gateway):
     with open("/dev/null", "rb") as harmless:
         for interface in (None, system_bus.BUS_INTERFACE):
             for signature in ("", "h"):
-                message = _control2_request(interface)
+                message = _control2_request(system_bus.BUS_NAME, interface)
                 if signature:
                     message.append(harmless.fileno(), signature=signature)
                 with pytest.raises(dbus.DBusException) as absent:
@@ -596,19 +596,21 @@ def _assert_no_legacy_wire(gateway):
 
 def _assert_unclaimed_rejections(private_bus, broker, gateway):
     refused = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+    root_owner = broker._bus.get_unique_name()
+    assert _call_control2(gateway, system_bus.BUS_NAME) == refused
     foreign = dbus.bus.BusConnection(private_bus.address)
     try:
-        assert _call_control2(foreign) == refused
+        assert _call_control2(foreign, root_owner) == refused
     finally:
         foreign.close()
     with open("/dev/null", "rb") as harmless:
-        wrong = _control2_request()
+        wrong = _control2_request(root_owner)
         wrong.append(harmless.fileno(), signature="h")
         assert (
             tuple(gateway.send_message_with_reply_and_block(wrong, 2).get_args_list())
             == refused
         )
-    no_reply = _control2_request()
+    no_reply = _control2_request(root_owner)
     no_reply.set_no_reply(True)
     gateway.send_message(no_reply)
     _assert_no_legacy_wire(gateway)
@@ -1292,7 +1294,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 attempt,
                             )
                         with pytest.raises(dbus.DBusException) as absent:
-                            _call_control2(gateway)
+                            _call_control2(gateway, permit.service_sender)
                         assert (
                             absent.value.get_dbus_name()
                             == "org.freedesktop.DBus.Error.UnknownMethod"
@@ -1354,7 +1356,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         try:
                             assert arming.wait(3)
                             _assert_no_legacy_wire(gateway)
-                            assert _call_control2(gateway) == unavailable
+                            assert (
+                                _call_control2(gateway, permit.service_sender)
+                                == unavailable
+                            )
                             assert not broker._control2.claimed
                         finally:
                             finish_arming.set()
@@ -1379,7 +1384,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         assert not gateway_fds and listener.fileno() >= 0
                         return
                     if outcome == "pool-control2-canary":
-                        assert _call_control2(gateway) == unavailable
+                        assert (
+                            _call_control2(gateway, permit.service_sender)
+                            == unavailable
+                        )
                         assert completion.wait(3)
                         assert (
                             not job_handoffs and not accept_attempts and not opened_home
@@ -1416,15 +1424,44 @@ def test_private_root_owner_runs_one_prepared_attempt(
                 else:
                     if control2:
                         if outcome in name_losses:
-                            gateway.send_message(_control2_request())
+                            gateway.send_message(
+                                _control2_request(permit.service_sender)
+                            )
+                        elif outcome == "pool-control2-host-loss-after-reply-commit":
+
+                            def run_outgoing_control2():
+                                from the_hive.dynamic_teamlead_root_ipc import (
+                                    lease_system_bus_start_control,
+                                )
+
+                                with lease_system_bus_start_control(
+                                    gateway,
+                                    bus_id=permit.bus_id,
+                                    gateway_owner=permit.gateway_sender,
+                                    root_owner=permit.service_sender,
+                                    deadline_ns=permit.expires_at_ns,
+                                ) as control:
+                                    result = control.start_dynamic_teamlead()
+                                return (
+                                    result["schema_version"],
+                                    result["status"],
+                                    result["reason_code"],
+                                )
+
+                            root_result = pool.submit(run_outgoing_control2)
                         else:
-                            root_result = _start_control2(gateway)
+                            root_result = _start_control2(
+                                gateway, permit.service_sender
+                            )
                     else:
                         root_result = pool.submit(attempt.run)
                     subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
                     assert manager.reference_held
                     if outcome == "pool-control2":
-                        assert _call_control2(gateway) == unavailable
+                        assert (
+                            _call_control2(gateway, permit.service_sender)
+                            == unavailable
+                        )
                         assert not root_result.done()
 
                     packet = encode_chpb_message(_CLAIM)
@@ -1632,7 +1669,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             assert completion.wait(3)
                             assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
                             with pytest.raises(dbus.DBusException) as replay:
-                                _call_control2(gateway)
+                                _call_control2(gateway, permit.service_sender)
                             assert (
                                 replay.value.get_dbus_name()
                                 == "org.freedesktop.DBus.Error.UnknownMethod"

@@ -2865,6 +2865,7 @@ class Pid1RawReply:
         "foreign",
         "wrong-bus",
         "wrong-server",
+        "well-known-destination",
         "payload",
         "wrong-release",
         "wrong-boot",
@@ -3088,6 +3089,19 @@ def test_control2_requester_qualifies_real_private_bus_sender(
             self.process_fields = [(ticks, uid, gid, group)] * 2
             self.cgroup_identity_values = [(9, 10), (9, 10)]
 
+        def _fd(self, call):
+            # Real descriptor numbers cannot alias the gateway PIDFD.
+            fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+            self.calls.append(call)
+            self.open_fds.add(fd)
+            return fd
+
+        def close(self, fd):
+            try:
+                os.close(fd)
+            finally:
+                super().close(fd)
+
         def lease_pidfd(self, number):
             pytest.fail(f"unexpected numeric PIDFD reopen for {number}")
 
@@ -3180,7 +3194,11 @@ def test_control2_requester_qualifies_real_private_bus_sender(
         try:
             caller = foreign if change == "foreign" else gateway
             request = dbus.lowlevel.MethodCallMessage(
-                destination=BUS_NAME,
+                destination=(
+                    BUS_NAME
+                    if change == "well-known-destination"
+                    else server.get_unique_name()
+                ),
                 path=BUS_PATH,
                 interface=SPEC.system_bus_interface,
                 method=BUS_METHOD,
@@ -3218,7 +3236,9 @@ def test_control2_requester_qualifies_real_private_bus_sender(
             assert not worker.is_alive()
             outcome = result.get_nowait()
             if change == "none":
-                assert type(outcome) is system_bus._Control2RequesterEvidence
+                assert type(outcome) is system_bus._Control2RequesterEvidence, getattr(
+                    outcome, "code", None
+                )
                 assert outcome.permit is permit and checked_pidfds == [
                     pidfd_key,
                     pidfd_key,
@@ -3240,6 +3260,9 @@ def test_control2_requester_qualifies_real_private_bus_sender(
                 assert isinstance(outcome, RootSystemBusError)
                 if change in {"foreign-pidfd", "pidfd-inheritable"}:
                     assert outcome.code == "control2_requester_pidfd_invalid"
+                if change == "well-known-destination":
+                    assert outcome.code == "control2_requester_message_invalid"
+                    assert not scalar_calls and not leased_pidfds
             if change in {"daemon-reply", "wrong-wire-signature"}:
                 assert len(rejected_raw_replies) == 1
                 assert not rejected_raw_replies[0].decoded

@@ -2520,7 +2520,8 @@ def _qualify_control2_requester(
         if (
             message.get_type() != MESSAGE_TYPE_METHOD_CALL
             or message.get_sender() != permit.gateway_sender
-            or message.get_destination() != BUS_NAME
+            or server.get_unique_name() != permit.service_sender
+            or message.get_destination() != permit.service_sender
             or message.get_path() != BUS_PATH
             or message.get_interface() != release.system_bus_interface
             or message.get_member() != permit.method
@@ -3978,7 +3979,8 @@ class HomeBrokerControlService(dbus.service.Object):
         if message.get_no_reply():
             return HANDLER_RESULT_HANDLED
         if (
-            message.get_destination() != BUS_NAME
+            message.get_destination() != ingress.permit.service_sender
+            or connection.get_unique_name() != ingress.permit.service_sender
             or message.get_sender() != ingress.permit.gateway_sender
             or message.get_signature()
             or message.get_allow_interactive_authorization()
