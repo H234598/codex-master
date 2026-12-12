@@ -649,6 +649,7 @@ def test_complete_canary_profiles_are_bound_to_the_same_systemd_role():
         for path in (
             "systemd/system/the-hive-v1-openai-relay.socket",
             "systemd/system/the-hive-v1-openai-relay.service",
+            "systemd/system/the-hive-v1-openai-namespace.service",
             "systemd/openai-canary/agent.conf",
             "systemd/openai-canary/openai-gpt1-requirements.toml",
             "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",

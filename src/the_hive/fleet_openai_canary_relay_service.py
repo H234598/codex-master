@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import re
 import signal
+import socket
 import stat
 import sys
 from threading import Event
@@ -16,6 +17,7 @@ from time import monotonic_ns
 
 from the_hive.fleet_openai_canary_proxy import (
     CanaryProxyError,
+    _socket_network_namespace_cookie,
     serve_activated_openai_canary_attempt,
 )
 
@@ -24,6 +26,7 @@ _CREDENTIALS = f"/run/credentials/{_UNIT}"
 _CREDENTIAL = "v1-openai-binding"
 _LIMIT = 1024
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_NETWORK_DEVICES = Path("/proc/self/net/dev")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -76,11 +79,13 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
 
 @contextmanager
 def _open(path: str, flags: int, parent: int | None = None) -> Iterator[int]:
-    descriptor = os.open(path, flags, dir_fd=parent)
+    descriptor = None
     try:
+        descriptor = os.open(path, flags, dir_fd=parent)
         yield descriptor
     finally:
-        os.close(descriptor)
+        if descriptor is not None:
+            os.close(descriptor)
 
 
 def _require_root_directory(fd: int) -> None:
@@ -152,6 +157,22 @@ def _notify_ready() -> None:
     notify.restype = ctypes.c_int
     if notify(1, b"READY=1") <= 0:
         raise CanaryProxyError("relay_readiness_unavailable")
+
+
+def report_namespace_cookie() -> int:
+    """Report the kernel cookie in the separately joined Boot witness unit."""
+    network_devices = _NETWORK_DEVICES.read_text(encoding="ascii")
+    devices = [
+        line.partition(":")[0].strip() for line in network_devices.splitlines()[2:]
+    ]
+    if devices != ["lo"]:
+        raise CanaryProxyError("relay_namespace_not_isolated")
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as witness:
+        cookie = _socket_network_namespace_cookie(witness)
+    if not 1 <= cookie < 2**64:
+        raise CanaryProxyError("relay_namespace_unavailable")
+    print(f"HIVE_V1_AGENT_NAMESPACE={cookie}", flush=True)
+    return 0
 
 
 @contextmanager
