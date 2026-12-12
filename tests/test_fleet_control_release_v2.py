@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import ast
 import copy
+from contextlib import contextmanager
 from dataclasses import FrozenInstanceError, fields, is_dataclass
 import hashlib
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 import pickle
+import stat
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import pytest
@@ -789,3 +792,227 @@ def test_forced_directory_size_denied_before_the_zip_reader(monkeypatch):
         fleet_control_release_v2.verify_control_release_payload_v2(
             spec, role, forged, _approved_members(entries)[role]
         )
+
+
+@contextmanager
+def _release_stage(path):
+    path.mkdir(mode=0o700)
+    descriptor = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        info = os.fstat(descriptor)
+        yield descriptor, (info.st_dev, info.st_ino)
+    finally:
+        os.close(descriptor)
+
+
+def _prepare_release_stage(descriptor, identity, release, approved):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    return stage._prepare_generation(
+        descriptor,
+        identity,
+        release.spec,
+        release.bundles,
+        approved,
+        owner=(os.geteuid(), os.getegid()),
+    )
+
+
+def test_staged_generation_extracts_exact_four_roles_and_leaves_borrow_open(tmp_path):
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    destination = tmp_path / "stage"
+    with _release_stage(destination) as (descriptor, identity):
+        result = _prepare_release_stage(descriptor, identity, release, approved)
+        assert result.release == release.spec
+        assert result.directory_identity == identity
+        assert os.fstat(descriptor).st_ino == identity[1]
+    expected_files = {
+        name: (mode, content)
+        for members in entries.values()
+        for name, mode, content in members
+    }
+    observed_files = {}
+    for entry in destination.rglob("*"):
+        info = entry.lstat()
+        assert (info.st_uid, info.st_gid) == (os.geteuid(), os.getegid())
+        if stat.S_ISDIR(info.st_mode):
+            assert stat.S_IMODE(info.st_mode) == 0o700
+        else:
+            assert stat.S_ISREG(info.st_mode)
+            assert info.st_nlink == 1
+            observed_files[entry.relative_to(destination).as_posix()] = (
+                stat.S_IMODE(info.st_mode),
+                entry.read_bytes(),
+            )
+    assert observed_files == expected_files
+    assert {
+        directory.relative_to(destination).as_posix()
+        for directory in destination.rglob("*")
+        if directory.is_dir()
+    } == {
+        "bin",
+        "src",
+        "src/the_hive",
+        "src/the_hive/sub",
+        "systemd",
+        "systemd/libexec",
+        "systemd/selinux",
+        "systemd/system",
+    }
+
+
+@pytest.mark.parametrize("role", ROLES)
+@pytest.mark.parametrize("fault", ("archive", "member"))
+def test_staged_generation_verifies_every_role_before_writes(tmp_path, role, fault):
+    from dataclasses import replace
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    if fault == "archive":
+        release = replace(
+            release,
+            bundles=tuple(
+                replace(bundle, raw=bundle.raw + b"x")
+                if bundle.role == role
+                else bundle
+                for bundle in release.bundles
+            ),
+        )
+    else:
+        member, *others = approved[role]
+        approved[role] = (replace(member, sha256="0" * 64), *others)
+    destination = tmp_path / "stage"
+    with _release_stage(destination) as (descriptor, identity):
+        with pytest.raises(stage._InstallStageError, match="release_unverified"):
+            _prepare_release_stage(descriptor, identity, release, approved)
+        assert not list(destination.iterdir())
+
+
+@pytest.mark.parametrize(
+    "existing", ("wrong_identity", "wrong_mode", "symlink", "file")
+)
+def test_staged_generation_rejects_unqualified_directory(tmp_path, existing):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    destination = tmp_path / "stage"
+    foreign = tmp_path / "foreign"
+    foreign.mkdir()
+    with _release_stage(destination) as (descriptor, identity):
+        if existing == "wrong_identity":
+            identity = (identity[0], identity[1] + 1)
+        elif existing == "wrong_mode":
+            os.fchmod(descriptor, 0o770)
+        elif existing == "symlink":
+            (destination / "bin").symlink_to(foreign, target_is_directory=True)
+        else:
+            (destination / "already-present").write_bytes(b"foreign")
+        with pytest.raises(stage._InstallStageError):
+            _prepare_release_stage(descriptor, identity, release, approved)
+        assert not list(foreign.iterdir())
+        assert not (destination / "src").exists()
+
+
+@pytest.mark.parametrize(
+    "fault", ("root_fsync", "changed_bytes", "replaced_file", "new_file")
+)
+def test_staged_generation_never_issues_receipt_for_uncertain_or_changed_tree(
+    monkeypatch, tmp_path, fault
+):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    destination = tmp_path / "stage"
+    with _release_stage(destination) as (descriptor, identity):
+        real_fsync = os.fsync
+        observed = []
+
+        def disturb(descriptor_to_sync):
+            info = os.fstat(descriptor_to_sync)
+            if (info.st_dev, info.st_ino) == identity:
+                observed.append(fault)
+                if fault == "root_fsync":
+                    raise OSError("injected post-write failure")
+                target = destination / "bin" / "the-hive-home-broker"
+                if fault == "changed_bytes":
+                    target.write_bytes(b"other")
+                elif fault == "replaced_file":
+                    replacement = target.with_name("replacement")
+                    replacement.write_bytes(target.read_bytes())
+                    replacement.chmod(0o755)
+                    replacement.replace(target)
+                else:
+                    (destination / "unapproved").touch()
+            real_fsync(descriptor_to_sync)
+
+        with monkeypatch.context() as patches:
+            patches.setattr(os, "fsync", disturb)
+            with pytest.raises(stage._InstallStageError):
+                _prepare_release_stage(descriptor, identity, release, approved)
+        assert observed == [fault]
+        assert (destination / "src" / "the_hive" / "__init__.py").is_file()
+        assert (destination / "systemd" / "system").is_dir()
+        with pytest.raises(stage._InstallStageError, match="stage_not_empty"):
+            _prepare_release_stage(descriptor, identity, release, approved)
+        assert os.fstat(descriptor).st_ino == identity[1]
+
+
+def test_staged_generation_preserves_only_scoped_residue_after_member_fsync(
+    monkeypatch, tmp_path
+):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    destination = tmp_path / "stage"
+    foreign = tmp_path / "active"
+    foreign.write_bytes(b"existing active selection")
+    with _release_stage(destination) as (descriptor, identity):
+        native_fsync = os.fsync
+
+        def fail_on_file(owned_fd):
+            if stat.S_ISREG(os.fstat(owned_fd).st_mode):
+                raise OSError("injected first member fsync failure")
+            native_fsync(owned_fd)
+
+        with monkeypatch.context() as patches:
+            patches.setattr(os, "fsync", fail_on_file)
+            with pytest.raises(stage._InstallStageError, match="unconfirmed"):
+                _prepare_release_stage(descriptor, identity, release, approved)
+
+        assert {
+            file.relative_to(destination).as_posix()
+            for file in destination.rglob("*")
+            if file.is_file()
+        } == {
+            "bin/the-hive-home-broker",
+        }
+        assert foreign.read_bytes() == b"existing active selection"
+        with pytest.raises(stage._InstallStageError, match="stage_not_empty"):
+            _prepare_release_stage(descriptor, identity, release, approved)
+        assert os.fstat(descriptor).st_ino == identity[1]
+
+
+def test_staged_generation_production_entry_requires_root(monkeypatch, tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    entries = _release_sources()
+    approved = _approved_members(entries)
+    release = _offline_build(entries, approved)
+    destination = tmp_path / "stage"
+    with _release_stage(destination) as (descriptor, identity):
+        monkeypatch.setattr(os, "geteuid", lambda: 65534)
+        with pytest.raises(stage._InstallStageError, match="directory_unverified"):
+            stage.prepare_control_release_v2_generation(
+                descriptor, identity, release.spec, release.bundles, approved
+            )
+        assert not list(destination.iterdir())
