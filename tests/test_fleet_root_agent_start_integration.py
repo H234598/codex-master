@@ -816,8 +816,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     calls = []
 
     @contextmanager
-    def gateway(_receipt, binding, *_args):
+    def gateway(_receipt, binding, *_args, manager=None):
         assert _receipt is receipt and binding.mcp_peer is queen
+        assert manager is None
         calls.append("gateway ready")
         yield ":1.31"
         calls.append("gateway lease returned")
@@ -956,20 +957,27 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
             calls.append("bus released")
 
     @contextmanager
-    def relay(actual_receipt, units, actual_directory, group, *, deadline_ns):
+    def relay(actual_receipt, units, actual_directory, group, *, deadline_ns, manager):
         assert (
             actual_receipt is receipt and units == () and actual_directory == directory
         )
         assert group == 17 and deadline_ns == deadline
+        assert type(manager) is system_bus._Pid1BootManager
         calls.append("relay acquired")
         try:
             yield "relay binding"
         finally:
             calls.append("relay released")
 
-    def gateway(service, attempt, actual_receipt, *args):
+    def gateway(service, attempt, actual_receipt, *args, manager):
         assert service is broker and actual_receipt is receipt
-        assert calls == ["bus acquired", "bus acquired", "relay acquired"]
+        assert type(manager) is system_bus._Pid1BootManager
+        assert calls == [
+            "bus acquired",
+            "bus acquired",
+            "bus acquired",
+            "relay acquired",
+        ]
         assert attempt._source is source and attempt._linux_operations is None
         assert attempt._stdio.openai_relay == "relay binding"
         calls.append("gateway processed")
@@ -1020,9 +1028,11 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
     assert calls == [
         "bus acquired",
         "bus acquired",
+        "bus acquired",
         "relay acquired",
         "gateway processed",
         "relay released",
+        "bus released",
         "bus released",
         "bus released",
     ]

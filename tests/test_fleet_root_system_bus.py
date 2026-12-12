@@ -3878,6 +3878,57 @@ def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
     assert connection.close_calls == 1
 
 
+def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_job():
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.service",
+        "/usr/lib/systemd/system/the-hive-v1-openai-relay.service",
+        (),
+    )
+    unit_path = dbus.ObjectPath("/org/freedesktop/systemd1/unit/fixture_2eservice")
+    jobs = []
+    fields = {
+        "Id": dbus.String(unit.name),
+        "LoadState": dbus.String("loaded"),
+        "FragmentPath": dbus.String(unit.fragment),
+        "DropInPaths": dbus.Array([], signature="s"),
+        "NeedDaemonReload": dbus.Boolean(False),
+        "ActiveState": dbus.String("inactive"),
+        "SubState": dbus.String("dead"),
+        "InvocationID": dbus.ByteArray(b""),
+        "Job": dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+        "StatusText": dbus.String(""),
+    }
+
+    def request(owner, _path, _interface, member, _signature, _reply, args, _deadline):
+        assert owner == ":1.9" and args[0] == unit.name
+        if member == "LoadUnit":
+            return unit_path
+        assert member == "StartUnit" and args == (unit.name, "fail")
+        jobs.append(member)
+        fields.update(
+            ActiveState=dbus.String("active"),
+            SubState=dbus.String("running"),
+            InvocationID=dbus.ByteArray(INVOCATION),
+        )
+        return dbus.ObjectPath("/org/freedesktop/systemd1/job/2")
+
+    observer = SimpleNamespace(
+        _owner=":1.9",
+        _check_owner=lambda _: None,
+        _read=request,
+        _property=lambda path, interface, name, deadline: fields[name],
+    )
+    manager = system_bus._Pid1BootManager(observer)
+    fields["NeedDaemonReload"] = dbus.Boolean(True)
+    with pytest.raises(RootSystemBusError, match="control2_boot_unit_unverified"):
+        manager.change_unit(unit, True, PID1_DEADLINE)
+    assert not jobs
+    fields["NeedDaemonReload"] = dbus.Boolean(False)
+    manager.change_unit(unit, True, PID1_DEADLINE)
+    assert jobs == ["StartUnit"]
+    assert manager.unit_state(unit, PID1_DEADLINE).invocation == INVOCATION.hex()
+
+
 @pytest.mark.parametrize(
     ("property_name", "drift"),
     [

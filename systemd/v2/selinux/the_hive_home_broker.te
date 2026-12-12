@@ -27,6 +27,7 @@ require {
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
     class fd use;
     class dbus { acquire_svc send_msg };
+    class service { start status stop };
     class filesystem getattr;
     class lnk_file { getattr read };
     class tcp_socket { accept bind connect create getattr getopt listen name_connect node_bind read setopt shutdown write };
@@ -50,6 +51,8 @@ type the_hive_home_broker_socket_t;
 typeattribute the_hive_home_broker_socket_t file_type;
 type the_hive_home_broker_stdio_t;
 typeattribute the_hive_home_broker_stdio_t file_type;
+type the_hive_v2_managed_unit_t;
+typeattribute the_hive_v2_managed_unit_t file_type;
 
 # Control2 already pins this domain. Gateway transport policy is separate.
 type the_hive_control_t;
@@ -130,6 +133,15 @@ allow the_hive_home_broker_t system_dbusd_t:unix_stream_socket connectto;
 allow the_hive_home_broker_t self:dbus acquire_svc;
 allow the_hive_home_broker_t system_dbusd_t:dbus send_msg;
 allow system_dbusd_t the_hive_home_broker_t:dbus send_msg;
+# The broker rechecks the kernel-bound Gateway and agent PIDs and asks PID1
+# for its own systemd observations. It does not execute systemctl.
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:dir { getattr search };
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:file { getattr open read };
+allow the_hive_home_broker_t init_t:dbus send_msg;
+allow init_t the_hive_home_broker_t:dbus send_msg;
+allow init_t the_hive_v2_managed_unit_t:file { getattr map open read };
+allow the_hive_home_broker_t the_hive_v2_managed_unit_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_v2_managed_unit_t:service { start status stop };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };

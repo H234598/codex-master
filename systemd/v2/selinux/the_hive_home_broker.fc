@@ -1,6 +1,10 @@
 /usr/lib/the-hive-home-broker(/.*)? system_u:object_r:the_hive_home_broker_package_t:s0
 /usr/libexec/the-hive-home-broker -- system_u:object_r:the_hive_home_broker_exec_t:s0
 /usr/libexec/the-hive-broker-verify -- system_u:object_r:the_hive_home_broker_exec_t:s0
+/usr/lib/systemd/system/the-hive-agent@\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-control-gateway\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-v1-openai-namespace\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-v1-openai-relay\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
 /var/lib/codex-master-home-broker(/.*)? system_u:object_r:the_hive_home_broker_state_t:s0
 /etc/the-hive/home-broker\.conf -- system_u:object_r:the_hive_home_broker_config_t:s0
 /run/the-hive-home-broker -d system_u:object_r:the_hive_home_broker_runtime_t:s0

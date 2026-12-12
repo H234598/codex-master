@@ -17,7 +17,7 @@ import signal
 import socket
 import stat
 from threading import Event, Lock, Thread, current_thread, main_thread
-from time import monotonic_ns
+from time import monotonic_ns, sleep
 from typing import Callable, Iterator, Literal, Protocol, TypeGuard
 
 import dbus
@@ -149,6 +149,8 @@ from the_hive.fleet_native_codex_readback import (
 )
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
+    _BootSystemdOperations,
+    _BootUnitState,
     lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
@@ -2465,6 +2467,110 @@ class _Pid1StartObserver:
             if consumer_failed:
                 raise
             _fail("pid1_observation_failed")
+
+
+class _Pid1BootManager:
+    """Use a separate authenticated system bus for the fixed Boot units."""
+
+    def __init__(self, observer: _Pid1StartObserver) -> None:
+        self._observer = observer
+
+    def unit_state(
+        self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
+    ) -> _BootUnitState:
+        observer = self._observer
+        observer._check_owner(deadline_ns)
+        path = observer._read(
+            observer._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "LoadUnit",
+            "s",
+            "o",
+            (unit.name,),
+            deadline_ns,
+        )
+        if type(path) is not dbus.ObjectPath or not path.startswith(
+            _PID1_UNIT_PATH_PREFIX
+        ):
+            _fail("control2_boot_unit_unverified")
+        read = partial(observer._property, str(path), _UNIT_INTERFACE)
+        name = read("Id", deadline_ns)
+        loaded = read("LoadState", deadline_ns)
+        fragment = read("FragmentPath", deadline_ns)
+        drop_ins = read("DropInPaths", deadline_ns)
+        reload_needed = read("NeedDaemonReload", deadline_ns)
+        if (
+            type(name) is not dbus.String
+            or name != unit.name
+            or type(loaded) is not dbus.String
+            or loaded != "loaded"
+            or type(fragment) is not dbus.String
+            or fragment != unit.fragment
+            or type(drop_ins) is not dbus.Array
+            or str(drop_ins.signature) != "s"
+            or any(type(value) is not dbus.String for value in drop_ins)
+            or tuple(drop_ins) != unit.drop_ins
+            or type(reload_needed) is not dbus.Boolean
+            or bool(reload_needed)
+        ):
+            _fail("control2_boot_unit_unverified")
+        active = read("ActiveState", deadline_ns)
+        substate = read("SubState", deadline_ns)
+        invocation = _pid1_invocation(
+            read("InvocationID", deadline_ns), allow_empty=True
+        )
+        job = read("Job", deadline_ns)
+        status = (
+            observer._property(str(path), _SERVICE_INTERFACE, "StatusText", deadline_ns)
+            if unit.name.endswith(".service")
+            else dbus.String("")
+        )
+        if (
+            type(active) is not dbus.String
+            or type(substate) is not dbus.String
+            or type(job) is not dbus.Struct
+            or len(job) != 2
+            or type(job[0]) is not dbus.UInt32
+            or type(job[1]) is not dbus.ObjectPath
+            or (job[0] == 0) != (job[1] == "/")
+            or type(status) is not dbus.String
+            or len(status) > MAX_CHPB_MESSAGE_BYTES
+        ):
+            _fail("control2_boot_unit_unverified")
+        observer._check_owner(deadline_ns)
+        return _BootUnitState(
+            str(active), str(substate), invocation or "", bool(job[0]), str(status)
+        )
+
+    def change_unit(
+        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int
+    ) -> None:
+        observer = self._observer
+        before = self.unit_state(unit, deadline_ns)
+        if start and (
+            (before.active, before.substate) != ("inactive", "dead")
+            or before.job_present
+        ):
+            _fail("control2_boot_unit_occupied")
+        job = observer._read(
+            observer._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "StartUnit" if start else "StopUnit",
+            "ss",
+            "o",
+            (unit.name, "fail"),
+            deadline_ns,
+        )
+        if (
+            type(job) is not dbus.ObjectPath
+            or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", job) is None
+        ):
+            _fail("control2_boot_job_unverified")
+        while self.unit_state(unit, deadline_ns).job_present:
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            sleep(min(0.025, remaining / 10**9))
 
 
 _CONTROL2_BUS_ID = re.compile(r"[0-9a-f]{32}")
@@ -5254,6 +5360,8 @@ def _run_approved_v1_control2_gateway(
     gateway_helper: _Pid1UnitFileSpec,
     directory: DirectoryIdentity,
     group_id: int,
+    *,
+    manager: _BootSystemdOperations | None = None,
 ) -> None:
     """Keep the Root, Gateway and existing Queen scope for the single trigger."""
     if (
@@ -5289,7 +5397,7 @@ def _run_approved_v1_control2_gateway(
         deadline,
     )
     with lease_v1_gateway_boot_attempt(
-        receipt, gateway_binding, units, directory, group_id
+        receipt, gateway_binding, units, directory, group_id, manager=manager
     ) as sender:
         permit = _qualify_control2_gateway_boot_permit(
             service._bus,
@@ -5377,11 +5485,17 @@ def _run_prepared_v1_boot_activation(
     if plan.request != source._selection:
         _fail("control2_activation_selection_mismatch")
     with (
+        _RootAgentStartAttempt._lease_native_system_bus() as boot_bus,
         _RootAgentStartAttempt._lease_native_system_bus() as observe_bus,
         _RootAgentStartAttempt._lease_native_system_bus(
             mainloop=DBusGMainLoop()
         ) as job_bus,
     ):
+        manager = _Pid1BootManager(
+            _Pid1StartObserver(
+                boot_bus, pid1_owner, service._host, agent_view.runner_units
+            )
+        )
         observer = _Pid1StartObserver(
             observe_bus,
             pid1_owner,
@@ -5403,6 +5517,7 @@ def _run_prepared_v1_boot_activation(
             runtime_directory,
             broker_group,
             deadline_ns=deadline_ns,
+            manager=manager,
         ) as relay:
             attempt = _RootAgentStartAttempt(
                 source,
@@ -5431,6 +5546,7 @@ def _run_prepared_v1_boot_activation(
                 gateway_helper,
                 runtime_directory,
                 broker_group,
+                manager=manager,
             )
 
 
