@@ -247,9 +247,9 @@ def agent_start_envelope(**changes):
         AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "e" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", CANONICAL_AGENT_HOME),
-                ("GEMINI_CLI_HOME", CANONICAL_AGENT_HOME),
-                ("HOME", CANONICAL_AGENT_HOME),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("HOME", "/var/lib/private/the-hive-agent-c0,c1"),
             )
         ),
         AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
@@ -267,6 +267,12 @@ def test_binding_doc_projects_operation_and_nested_bindings():
         "store_uuid": U,
         "transaction_id": T,
     }
+
+
+def test_agent_start_home_path_uses_maximum_logical_mcs_category():
+    assert protocol.agent_start_home_path_for_mcs("c0,c1023") == (
+        "/var/lib/private/the-hive-agent-c0,c1023"
+    )
 
 
 def test_agent_home_and_mcs_unit_use_the_canonical_r3_systemd_binding():
@@ -695,6 +701,11 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     envelope_doc = json.loads(envelope_raw)
     assert type(envelope_doc["release"]) is str
     assert "attestation" not in envelope_doc
+    assert envelope_doc["environment"] == {
+        "codex_home": "/var/lib/private/the-hive-agent-c0,c1",
+        "gemini_cli_home": "/var/lib/private/the-hive-agent-c0,c1",
+        "home": "/var/lib/private/the-hive-agent-c0,c1",
+    }
     assert envelope_doc["home_preparation"] == {
         "directory": {"dev": 0, "ino": 1, "mode": 0o40700},
         "preparation_ref": "d" * 64,
@@ -707,6 +718,48 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
         json.loads(envelope_raw)["release"]
         == encode_control_release_v2(envelope.release).decode()
     )
+
+
+@pytest.mark.parametrize(
+    "pair",
+    ("c01,c2", "c2,c1", "c1,c1", "c1,c1024", r"c1\x2cc2", "c1,c2/other"),
+)
+def test_agent_start_state_directory_requires_canonical_logical_mcs(pair):
+    with pytest.raises(ChpbValidationError):
+        protocol.agent_start_home_path_for_mcs(pair)
+
+
+@pytest.mark.parametrize(
+    "unexpected_path",
+    (
+        "/run/the-hive-agent/home",
+        "/var/lib/private/the-hive-agent-c0,c2",
+        "/var/lib/private/the-hive-agent-c1,c0",
+        r"/var/lib/private/the-hive-agent-c0\x2cc1",
+    ),
+)
+def test_agent_start_envelope_rejects_home_path_drift_on_wire(unexpected_path):
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    for key in document["environment"]:
+        document["environment"][key] = unexpected_path
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(raw)
+
+
+def test_agent_start_environment_rejects_mixed_home_paths_and_path_override():
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    mixed_home = document["environment"] | {
+        "gemini_cli_home": "/var/lib/private/the-hive-agent-c0,c2",
+    }
+    environment_with_path = document["environment"] | {"PATH": "/bin"}
+    for environment in (mixed_home, environment_with_path):
+        document["environment"] = environment
+        raw = (
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        )
+        with pytest.raises(ChpbValidationError):
+            decode_chpb_message(raw)
 
 
 def test_agent_start_envelope_rejects_an_attestation_instead_of_home_preparation():

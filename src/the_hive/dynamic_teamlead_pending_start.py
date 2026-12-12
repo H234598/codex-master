@@ -28,16 +28,16 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_GENERATION,
     AgentStartClaim,
     AgentStartEnvelope,
-    AgentStartEnvironmentProjection,
     AgentStartExecutablePin,
     AgentStartHomePreparation,
     BindingExpectation,
     ChpbMessageKind,
     DirectoryIdentity,
     PrincipalBinding,
-    _AGENT_START_ENVIRONMENT,
+    _agent_start_environment_for_mcs,
     _digest,
     _validate_executable_pin,
+    agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
     encode_chpb_message,
     validate_chpb_message,
@@ -398,7 +398,8 @@ class PendingStart:
         ):
             raise PendingStartError("pending_start_state_directory_parent_changed")
 
-        name = f"the-hive-agent-{binding.identity.mcs_pair}"
+        home_path = agent_start_home_path_for_mcs(binding.identity.mcs_pair)
+        name = home_path.rsplit("/", 1)[-1]
         record = PendingStart.__new__(PendingStart)
         home_fd = None
         prepared = False
@@ -643,7 +644,7 @@ class PendingStart:
             unit_name=self._unit_name,
             identity=identity,
             executable=current.executable,
-            environment=AgentStartEnvironmentProjection(_AGENT_START_ENVIRONMENT),
+            environment=_agent_start_environment_for_mcs(principal.mcs_pair),
             home_preparation=AgentStartHomePreparation(
                 current.home, current.preparation_ref
             ),

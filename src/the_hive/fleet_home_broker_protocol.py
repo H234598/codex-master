@@ -373,11 +373,22 @@ _MCS = re.compile(r"c(0|[1-9][0-9]{0,3}),c(0|[1-9][0-9]{0,3})\Z", re.ASCII)
 _MCS_INSTANCE = re.compile(r"c[0-9]{1,4}\\x2cc[0-9]{1,4}\Z", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
-_AGENT_START_ENVIRONMENT = (
-    ("CODEX_HOME", CANONICAL_AGENT_HOME),
-    ("GEMINI_CLI_HOME", CANONICAL_AGENT_HOME),
-    ("HOME", CANONICAL_AGENT_HOME),
-)
+_AGENT_START_ENVIRONMENT_KEYS = ("CODEX_HOME", "GEMINI_CLI_HOME", "HOME")
+
+
+def agent_start_home_path_for_mcs(mcs_pair: object) -> str:
+    """Return the StateDirectory path for an exact logical AgentStart MCS pair."""
+
+    return f"/var/lib/private/the-hive-agent-{_mcs(mcs_pair)}"
+
+
+def _agent_start_environment_for_mcs(
+    mcs_pair: object,
+) -> AgentStartEnvironmentProjection:
+    home = agent_start_home_path_for_mcs(mcs_pair)
+    return AgentStartEnvironmentProjection(
+        tuple((key, home) for key in _AGENT_START_ENVIRONMENT_KEYS)
+    )
 
 
 def agent_unit_name_for_mcs(mcs_pair: object) -> str:
@@ -619,11 +630,14 @@ def _validate_executable_pin(value: object) -> AgentStartExecutablePin:
 
 
 def _validate_environment_projection(
-    value: object,
+    value: object, mcs_pair: str
 ) -> AgentStartEnvironmentProjection:
     if type(value) is not AgentStartEnvironmentProjection:
         _fail(ChpbValidationCode.INVALID_TYPE)
-    if type(value.values) is not tuple or value.values != _AGENT_START_ENVIRONMENT:
+    if (
+        type(value.values) is not tuple
+        or value.values != _agent_start_environment_for_mcs(mcs_pair).values
+    ):
         _fail(ChpbValidationCode.INVALID_FIELD)
     for pair in value.values:
         if (
@@ -719,7 +733,7 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
         or value.executable.fingerprint != value.identity.executable_fingerprint
     ):
         _fail(ChpbValidationCode.INVALID_BINDING)
-    _validate_environment_projection(value.environment)
+    _validate_environment_projection(value.environment, value.principal.mcs_pair)
     _validate_agent_start_home_preparation(value.home_preparation)
     return value
 

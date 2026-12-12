@@ -437,7 +437,7 @@ def test_claim_sends_correlated_bound_envelope_while_record_owns_home_fd(
     )
     assert result.expected == BindingExpectation(PRINCIPAL_ID, 5, 50, 6, "b" * 64, 7)
     assert result.environment.values == tuple(
-        (name, "/run/the-hive-agent/home")
+        (name, "/var/lib/private/the-hive-agent-c1,c9")
         for name in ("CODEX_HOME", "GEMINI_CLI_HOME", "HOME")
     )
     record.abort()

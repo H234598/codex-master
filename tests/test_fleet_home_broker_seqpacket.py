@@ -145,9 +145,9 @@ def agent_start_envelope() -> AgentStartEnvelope:
         AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", "/run/the-hive-agent/home"),
-                ("GEMINI_CLI_HOME", "/run/the-hive-agent/home"),
-                ("HOME", "/run/the-hive-agent/home"),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("HOME", "/var/lib/private/the-hive-agent-c0,c1"),
             )
         ),
         AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),

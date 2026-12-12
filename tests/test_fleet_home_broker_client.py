@@ -352,9 +352,9 @@ def agent_start_envelope():
         AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "f" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", CANONICAL_AGENT_HOME),
-                ("GEMINI_CLI_HOME", CANONICAL_AGENT_HOME),
-                ("HOME", CANONICAL_AGENT_HOME),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c1,c2"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c1,c2"),
+                ("HOME", "/var/lib/private/the-hive-agent-c1,c2"),
             )
         ),
         AgentStartHomePreparation(DIRECTORY, "a" * 64),
@@ -1294,6 +1294,13 @@ def test_agent_start_client_rejects_valid_envelopes_with_wrong_local_binding(
             "principal": replace(PRINCIPAL, mcs_pair="c1,c3"),
             "identity": replace(envelope.identity, mcs_pair="c1,c3"),
             "unit_name": r"the-hive-agent@c1\x2cc3.service",
+            "environment": AgentStartEnvironmentProjection(
+                (
+                    ("CODEX_HOME", "/var/lib/private/the-hive-agent-c1,c3"),
+                    ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c1,c3"),
+                    ("HOME", "/var/lib/private/the-hive-agent-c1,c3"),
+                )
+            ),
         },
         "executable": {
             "executable": replace(
@@ -1315,7 +1322,9 @@ def test_agent_start_client_rejects_valid_envelopes_with_wrong_local_binding(
     )
 
     with (
-        pytest.raises(client.BrokerClientError),
+        pytest.raises(
+            client.BrokerClientError, match="agent start envelope binding drifted"
+        ),
         client.receive_attested_agent_start(
             agent_start_claim(), agent_start_expectation(), operations
         ),
