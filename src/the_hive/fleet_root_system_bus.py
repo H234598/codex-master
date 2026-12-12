@@ -8,11 +8,12 @@ import ctypes
 from functools import partial
 import os
 import platform
+from posixpath import normpath
 import re
 import select
 from threading import Lock, current_thread, main_thread
 from time import monotonic_ns
-from typing import Callable, Iterator, Protocol, TypeGuard
+from typing import Callable, Iterator, Literal, Protocol, TypeGuard
 
 import dbus
 import dbus.service
@@ -40,6 +41,7 @@ from the_hive.dynamic_teamlead_a3_runtime_provider import (
 )
 from the_hive.dynamic_teamlead_pending_start import Pid1PostStart, Pid1PreStart
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
+from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
 from the_hive.fleet_home_broker_client import AttestedHome
 from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
@@ -61,6 +63,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     MAX_CHPB_OBJECT_FIELDS,
     PrincipalBinding,
+    _validate_agent_start_release,
     agent_unit_name_for_mcs,
 )
 from the_hive.fleet_home_broker_runtime import (
@@ -967,6 +970,8 @@ class _Pid1ReadConnection(Protocol):
         self, message: MethodCallMessage, timeout: float
     ) -> Message: ...
 
+    def close(self) -> None: ...
+
 
 class _Pid1ProcessOperations(Protocol):
     """Own each leased descriptor through context exit and preserve any unwind."""
@@ -1127,6 +1132,44 @@ def _borrow_pid1_fd(
             borrowed.discard(fd)
 
 
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitReleasePin:
+    """Exact unit file paths supplied by the verifier of the release's systemd payload."""
+
+    release: ControlReleaseSpecV2
+    unit_name: str
+    fragment_path: str
+    drop_in_paths: tuple[str, ...]
+
+
+def _pid1_unit_file_path(path: object) -> bool:
+    return (
+        type(path) is str
+        and 1 < len(path) <= MAX_CHPB_MESSAGE_BYTES
+        and path.startswith("/")
+        and not path.startswith("//")
+        and normpath(path) == path
+        and all(character >= " " and character != "\x7f" for character in path)
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitReference:
+    pre_start: Pid1PreStart
+    _pin: _Pid1UnitReleasePin
+    _path: str
+    _generation: tuple[int, int]
+    _deadline_ns: int
+    _observer: _Pid1StartObserver
+
+    @property
+    def release(self) -> ControlReleaseSpecV2:
+        return self._pin.release
+
+    def read_post_start(self) -> Pid1PostStart:
+        return self._observer._read_referenced_post_start(self)
+
+
 class _Pid1StartObserver:
     """Read the exact unit through the caller's authenticated private connection.
 
@@ -1155,6 +1198,9 @@ class _Pid1StartObserver:
         self._host = host
         self._runner_units = runner_units
         self._process = _NativePid1ProcessOperations() if process is None else process
+        self._reference_lock = Lock()
+        self._reference_attempted = False
+        self._unit_reference: _Pid1UnitReference | None = None
 
     def _read(
         self,
@@ -1191,10 +1237,10 @@ class _Pid1StartObserver:
             # Release message-owned copies even if an exception retains this frame.
             request = None
             reply = None
-        expected_count = 3 if reply_signature == "osay" else 1
+        expected_count = {"": 0, "osay": 3}.get(reply_signature, 1)
         if type(values) is not list or len(values) != expected_count:
             _fail("pid1_reply_invalid")
-        return tuple(values) if expected_count == 3 else values[0]
+        return values[0] if expected_count == 1 else tuple(values)
 
     def _check_owner(self, deadline_ns: int) -> None:
         owner = self._read(
@@ -1252,14 +1298,17 @@ class _Pid1StartObserver:
             _fail("pid1_runner_binding_invalid")
         return state.host_generation, state.participant_generation
 
-    def _start_read(
-        self, mcs_pair: str, deadline_ns: int
-    ) -> tuple[str, tuple[int, int]]:
+    def _require_observation_thread(self) -> None:
         if (
             type(self._process) is _NativePid1ProcessOperations
             and current_thread() is main_thread()
         ):
             _fail("pid1_observation_thread_invalid")
+
+    def _start_read(
+        self, mcs_pair: str, deadline_ns: int
+    ) -> tuple[str, tuple[int, int]]:
+        self._require_observation_thread()
         _pid1_now(deadline_ns)
         try:
             unit = agent_unit_name_for_mcs(mcs_pair)
@@ -1329,12 +1378,138 @@ class _Pid1StartObserver:
         return path, invocation
 
     def read_pre_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PreStart:
+        if self._reference_attempted:
+            _fail("pid1_reference_already_used")
         unit, generation = self._start_read(mcs_pair, deadline_ns)
         first = self._pre_unit(unit, deadline_ns)
         if self._pre_unit(unit, deadline_ns) != first:
             _fail("pid1_unit_drift")
         self._finish_read(generation, deadline_ns)
         return Pid1PreStart(unit, "inactive", first[1], _pid1_now(deadline_ns))
+
+    def _check_released_unit_files(
+        self, path: str, pin: _Pid1UnitReleasePin, deadline_ns: int
+    ) -> None:
+        fragment = self._property(path, _UNIT_INTERFACE, "FragmentPath", deadline_ns)
+        drop_ins = self._property(path, _UNIT_INTERFACE, "DropInPaths", deadline_ns)
+        reload_needed = self._property(
+            path, _UNIT_INTERFACE, "NeedDaemonReload", deadline_ns
+        )
+        if (
+            type(fragment) is not dbus.String
+            or fragment != pin.fragment_path
+            or type(drop_ins) is not dbus.Array
+            or str(drop_ins.signature) != "s"
+            or len(drop_ins) != len(pin.drop_in_paths)
+            or any(type(item) is not dbus.String for item in drop_ins)
+            or tuple(drop_ins) != pin.drop_in_paths
+            or type(reload_needed) is not dbus.Boolean
+            or bool(reload_needed)
+        ):
+            _fail("pid1_unit_release_drift")
+
+    def _unit_reference_call(
+        self, method: Literal["RefUnit", "UnrefUnit"], unit: str, deadline_ns: int
+    ) -> None:
+        self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            method,
+            "s",
+            "",
+            (unit,),
+            deadline_ns,
+        )
+
+    def _release_unit_reference(
+        self, unit: str | None, deadline_ns: int, failure: BaseException | None
+    ) -> None:
+        try:
+            if unit is not None:
+                try:
+                    self._require_observation_thread()
+                    self._unit_reference_call("UnrefUnit", unit, deadline_ns)
+                except RootSystemBusError:
+                    # Closing this exclusive connection also releases its references.
+                    pass
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+                raise
+            BaseException.add_note(failure, "PID1 UnrefUnit was interrupted")
+        finally:
+            try:
+                self._connection.close()
+            except BaseException as exc:
+                if failure is not None:
+                    BaseException.add_note(
+                        failure, "PID1 reference connection close failed"
+                    )
+                elif isinstance(exc, Exception):
+                    _fail("pid1_reference_close_failed")
+                else:
+                    raise
+
+    @contextmanager
+    def lease_start_unit(
+        self, mcs_pair: str, pin: _Pid1UnitReleasePin, *, deadline_ns: int
+    ) -> Iterator[_Pid1UnitReference]:
+        """Own one private connection through preparation, observation and terminal close.
+
+        The trusted Root release verifier supplies the exact unit payload binding.
+        The caller coordinates sequential observation and context exit on the
+        exclusive connection. The reference stays live across the start job on
+        the separate Job transport.
+        """
+        self._require_observation_thread()
+        with self._reference_lock:
+            if self._reference_attempted:
+                _fail("pid1_reference_already_used")
+            self._reference_attempted = True
+        referenced_unit = None
+        failure = None
+        try:
+            try:
+                unit = agent_unit_name_for_mcs(mcs_pair)
+                if (
+                    type(pin) is not _Pid1UnitReleasePin
+                    or type(pin.unit_name) is not str
+                    or pin.unit_name != unit
+                    or not _pid1_unit_file_path(pin.fragment_path)
+                    or type(pin.drop_in_paths) is not tuple
+                    or len(pin.drop_in_paths) > MAX_CHPB_OBJECT_FIELDS
+                    or any(not _pid1_unit_file_path(path) for path in pin.drop_in_paths)
+                    or len(set(pin.drop_in_paths)) != len(pin.drop_in_paths)
+                ):
+                    _fail("pid1_unit_release_invalid")
+                _validate_agent_start_release(pin.release)
+            except ValueError:
+                _fail("pid1_unit_release_invalid")
+            unit, generation = self._start_read(mcs_pair, deadline_ns)
+            self._unit_reference_call("RefUnit", unit, deadline_ns)
+            referenced_unit = unit
+            first_path = None
+            for _ in range(2):
+                path, invocation = self._pre_unit(unit, deadline_ns)
+                if invocation is not None:
+                    _fail("pid1_pre_state_invalid")
+                if first_path is not None and path != first_path:
+                    _fail("pid1_unit_drift")
+                self._check_released_unit_files(path, pin, deadline_ns)
+                first_path = path
+            self._finish_read(generation, deadline_ns)
+            pre = Pid1PreStart(unit, "inactive", None, _pid1_now(deadline_ns))
+            self._unit_reference = _Pid1UnitReference(
+                pre, pin, path, generation, deadline_ns, self
+            )
+            yield self._unit_reference
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            self._unit_reference = None
+            self._release_unit_reference(referenced_unit, deadline_ns, failure)
 
     def _service(self, unit: str, deadline_ns: int) -> _Pid1ServiceObservation:
         path = self._get_unit(unit, deadline_ns)
@@ -1431,8 +1606,47 @@ class _Pid1StartObserver:
         return proc, cgroup_id
 
     def read_post_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PostStart:
+        if self._reference_attempted:
+            _fail("pid1_reference_already_used")
         unit, generation = self._start_read(mcs_pair, deadline_ns)
+        return self._read_post_start(unit, generation, deadline_ns)
+
+    def _read_referenced_post_start(
+        self, reference: _Pid1UnitReference
+    ) -> Pid1PostStart:
+        if self._unit_reference is not reference:
+            _fail("pid1_reference_inactive")
+        self._require_observation_thread()
+        deadline_ns = reference._deadline_ns
+        try:
+            _pid1_now(deadline_ns)
+            if self._runner_binding() != reference._generation:
+                _fail("pid1_runner_binding_invalid")
+            self._check_owner(deadline_ns)
+            return self._read_post_start(
+                reference.pre_start.unit_name,
+                reference._generation,
+                deadline_ns,
+                reference,
+            )
+        except BaseException:
+            self._unit_reference = None
+            raise
+
+    def _read_post_start(
+        self,
+        unit: str,
+        generation: tuple[int, int],
+        deadline_ns: int,
+        reference: _Pid1UnitReference | None = None,
+    ) -> Pid1PostStart:
         first = self._service(unit, deadline_ns)
+        if reference is not None:
+            if first.object_path != reference._path:
+                _fail("pid1_unit_drift")
+            self._check_released_unit_files(
+                first.object_path, reference._pin, deadline_ns
+            )
         process = self._process
         borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
         try:
@@ -1441,6 +1655,10 @@ class _Pid1StartObserver:
                 proc, cgroup_id = self._checked_main_process(
                     unit, first, pidfd, deadline_ns, borrow_fd
                 )
+                if reference is not None:
+                    self._check_released_unit_files(
+                        first.object_path, reference._pin, deadline_ns
+                    )
                 self._finish_read(generation, deadline_ns)
                 process.require_alive(pidfd)
                 if first.started_at_ns > _pid1_now(deadline_ns):
