@@ -29,6 +29,7 @@ from the_hive.fleet_home_broker_client_seqpacket import (
 from the_hive.fleet_home_broker_protocol import AgentStartClaim, ChpbMessageKind
 from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
 from the_hive.fleet_home_broker_system import SOCKET_PATH
+from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
 
 _SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
 V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
@@ -162,6 +163,7 @@ def exec_attested_agent_start(
     responder: AgentStartResponderIdentity,
     verify_responder: AgentStartResponderVerifier,
     deadline_ns: int,
+    require_openai_relay: bool = False,
 ) -> NoReturn:
     """Consume the independently prepared launcher inputs and replace this process.
 
@@ -171,6 +173,8 @@ def exec_attested_agent_start(
     executable = None
     try:
         _remaining_agent_start_ns(deadline_ns)
+        if type(require_openai_relay) is not bool:
+            raise LauncherError("agent start relay requirement is invalid")
         with attested_start as attested:
             with _prepare_agent_start_launch(expected, attested, pins=pins) as plan:
                 executable = os.dup(plan.executable_fd)
@@ -184,6 +188,10 @@ def exec_attested_agent_start(
         ):
             if channel.fileno() <= 2:
                 raise LauncherError("agent start stdio is unavailable")
+            if require_openai_relay:
+                environment["HTTPS_PROXY"] = receive_v1_proxy_permission(
+                    channel, deadline_ns
+                )
             with _replace_stdio(channel):
                 finish_verification()
                 os.execve(executable, argv, environment)
@@ -202,6 +210,7 @@ def launch_prepared_v1(
     responder: AgentStartResponderIdentity,
     verify_responder: AgentStartResponderVerifier,
     deadline_ns: int,
+    require_openai_relay: bool = False,
 ) -> NoReturn:
     """Run the prepared Claim and native exec in the dedicated agent bootstrap."""
     try:
@@ -218,6 +227,7 @@ def launch_prepared_v1(
                 responder=responder,
                 verify_responder=verify_responder,
                 deadline_ns=deadline_ns,
+                require_openai_relay=require_openai_relay,
             ).result()
     except Exception:
         raise LauncherError("agent start native execution unavailable") from None

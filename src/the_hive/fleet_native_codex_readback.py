@@ -83,9 +83,10 @@ class _NativeReadbackExchange:
                 return
 
     def send(self, message: dict[str, object]) -> None:
-        pending = memoryview(
-            json.dumps(message, separators=(",", ":")).encode() + b"\n"
-        )
+        self.send_bytes(json.dumps(message, separators=(",", ":")).encode() + b"\n")
+
+    def send_bytes(self, data: bytes) -> None:
+        pending = memoryview(data)
         while pending:
             self._wait(select.POLLOUT)
             try:
@@ -98,20 +99,12 @@ class _NativeReadbackExchange:
                 _readback_error()
             pending = pending[count:]
 
-    def _line(self) -> bytes:
+    def receive(self, limit: int) -> bytes:
         while True:
-            self._remaining()
-            split = self._buffer.find(10)
-            if split >= 0:
-                line = bytes(self._buffer[:split])
-                del self._buffer[: split + 1]
-                return line
-            if len(self._buffer) >= _MAX_FRAME_BYTES:
-                _readback_error()
             self._wait(select.POLLIN)
             try:
                 data, ancillary, flags, _ = self._channel.recvmsg(
-                    min(16384, _MAX_FRAME_BYTES - len(self._buffer)),
+                    limit,
                     socket.CMSG_SPACE(_CREDENTIALS.size),
                     socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
                 )
@@ -136,7 +129,21 @@ class _NativeReadbackExchange:
                 )
             ):
                 _readback_error()
-            self._buffer.extend(data)
+            return data
+
+    def _line(self) -> bytes:
+        while True:
+            self._remaining()
+            split = self._buffer.find(10)
+            if split >= 0:
+                line = bytes(self._buffer[:split])
+                del self._buffer[: split + 1]
+                return line
+            if len(self._buffer) >= _MAX_FRAME_BYTES:
+                _readback_error()
+            self._buffer.extend(
+                self.receive(min(16384, _MAX_FRAME_BYTES - len(self._buffer)))
+            )
 
     def response(self, request_id: str) -> dict[str, object]:
         for _ in range(_MAX_NOTIFICATIONS + 1):

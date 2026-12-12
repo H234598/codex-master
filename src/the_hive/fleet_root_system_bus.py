@@ -134,6 +134,7 @@ from the_hive.fleet_root_runtime_host import (
     _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
+from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
 from the_hive.hive.state import _ExistingReadContext
 
 
@@ -2802,6 +2803,7 @@ class _RootV1StdioHandoff:
     directory: DirectoryIdentity
     group_id: int
     logical_principal_id: str
+    prepared_openai_namespace_cookie: int | None = None
 
 
 class _RootAgentStartAttempt(_NonTransferable):
@@ -3038,6 +3040,13 @@ class _RootAgentStartAttempt(_NonTransferable):
             type(stdio) is not _RootV1StdioHandoff
             or type(stdio.logical_principal_id) is not str
             or stdio.logical_principal_id != binding.logical_principal_id
+            or (
+                stdio.prepared_openai_namespace_cookie is not None
+                and (
+                    type(stdio.prepared_openai_namespace_cookie) is not int
+                    or not 1 <= stdio.prepared_openai_namespace_cookie < 2**64
+                )
+            )
         ):
             _fail("root_agent_stdio_binding_invalid")
         return lease_v1_stdio_listener(
@@ -3067,9 +3076,18 @@ class _RootAgentStartAttempt(_NonTransferable):
         )
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
         self._require_active()
+        credentials = post.main_process.pid, post.agent_uid, post.agent_gid
+        if stdio.prepared_openai_namespace_cookie is not None:
+            allow_prequalified_v1_proxy(
+                stream,
+                credentials,
+                stdio.prepared_openai_namespace_cookie,
+                deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
         proof_readback(
             stream,
-            (post.main_process.pid, post.agent_uid, post.agent_gid),
+            credentials,
             envelope.codex_selection,
             envelope.principal.mcs_pair,
             deadline_ns=self._deadline_ns,
