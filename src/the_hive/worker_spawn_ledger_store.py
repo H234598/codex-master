@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator
 import os
 import re
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path, PurePosixPath
 from threading import Lock
 
@@ -28,7 +29,13 @@ from the_hive.worker_spawn_ledger import (
     WorkerFailureJournalV1,
     WorkerFailureOriginV1,
     WorkerRegistryIntentV1,
+    WorkerSpawnLedger,
     WorkerSpawnTicketV2,
+    _NEXT_COMPENSATION,
+    _NEXT_PHASES,
+    _RESUME_BIND_PHASES,
+    _initial_compensation_status,
+    _require_failure_journal_for_phase,
 )
 
 _LEDGER_PATH = PurePosixPath("worker-spawn-ledger.json")
@@ -339,11 +346,24 @@ def _decode_state(raw: bytes) -> SpawnLedgerStateV2:
 
 def _require_state_bindings(state: SpawnLedgerStateV2) -> None:
     tickets = {ticket.ticket_id: ticket for ticket in state.tickets}
+    if len(tickets) != len(state.tickets) or any(
+        ticket.ticket_id != f"ticket:{ticket.request_id}"
+        or ticket.ledger_revision.value < 1
+        for ticket in state.tickets
+    ):
+        raise ValueError("invalid spawn ledger ticket identity")
     if (
         sum(ticket.ledger_revision.value for ticket in state.tickets)
         > state.state_revision.value
     ):
         raise ValueError("invalid aggregate revision")
+    issued_capsules = [
+        ticket.resume_capsule_digest
+        for ticket in state.tickets
+        if ticket.resume_capsule_digest is not None
+    ]
+    if len(issued_capsules) != len(set(issued_capsules)):
+        raise ValueError("duplicate spawn ledger resume capsule")
     source_capsules = [
         ticket.source_resume_capsule_digest
         for ticket in state.tickets
@@ -371,36 +391,285 @@ def _require_state_bindings(state: SpawnLedgerStateV2) -> None:
             raise ValueError("invalid spawn ledger record binding")
 
 
+# Every phase or compensation edge is acyclic. Intent, journal creation, and
+# capsule binding can each happen once. A large aggregate jump can involve many
+# tickets, but can never require an unbounded replay for one ticket.
+_MAX_TICKET_STEPS = len(SpawnPhase) + len(CompensationStatusV1) + 3
+_TERMINAL_CAPSULE_PHASES = frozenset(
+    {SpawnPhase.ROLLED_BACK, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED}
+)
+_RESUME_INHERITED_FIELDS = (
+    "requester_principal_id",
+    "requester_authority_digest",
+    "work_package_id",
+    "topic_digest",
+    "target_class_id",
+    "authorized_teamlead_id",
+    "authorized_teamlead_authority_digest",
+    "resolution_decision_digest",
+    "resolution_generation",
+    "policy_digest",
+    "policy_generation",
+    "lifecycle",
+    "resume_requirement",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class _TicketProgress:
+    ticket: WorkerSpawnTicketV2
+    has_intent: bool
+    journal: WorkerFailureJournalV1 | None
+    saw_checkpoint: bool
+
+
+def _next_ticket_progress(
+    current: _TicketProgress,
+    target: WorkerSpawnTicketV2,
+    intent: WorkerRegistryIntentV1 | None,
+    final_journal: WorkerFailureJournalV1 | None,
+) -> Iterator[_TicketProgress]:
+    ticket = current.ticket
+    revision = LedgerRevision(ticket.ledger_revision.value + 1)
+    if intent is not None and not current.has_intent:
+        if revision == intent.ledger_revision:
+            yield replace(
+                current,
+                ticket=replace(ticket, ledger_revision=revision),
+                has_intent=True,
+            )
+            return
+        if revision.value > intent.ledger_revision.value:
+            return
+
+    phases = _NEXT_PHASES.get(ticket.phase, frozenset())
+    if ticket.phase is SpawnPhase.REQUESTED:
+        phases = phases | {SpawnPhase.CLAIMED}
+    for phase in phases:
+        changes: dict[str, object] = {"phase": phase}
+        if phase is SpawnPhase.CLAIMED:
+            if target.claimed_by_principal_id != ticket.authorized_teamlead_id:
+                continue
+            changes["claimed_by_principal_id"] = ticket.authorized_teamlead_id
+        if phase is SpawnPhase.LEASE_RESERVED:
+            if target.lease_binding_reference is None:
+                continue
+            changes.update(
+                lease_binding_reference=target.lease_binding_reference,
+                account_binding_digest=target.account_binding_digest,
+            )
+        try:
+            _require_failure_journal_for_phase(ticket, phase, current.journal)
+            if phase in _TERMINAL_CAPSULE_PHASES:
+                WorkerSpawnLedger._require_terminal_binding(ticket)
+        except SpawnDenied:
+            continue
+        yield replace(
+            current,
+            ticket=replace(ticket, ledger_revision=revision, **changes),
+            saw_checkpoint=current.saw_checkpoint or phase is SpawnPhase.CHECKPOINTED,
+        )
+
+    if (
+        ticket.phase in _RESUME_BIND_PHASES
+        and ticket.account_binding_digest is not None
+        and ticket.resume_capsule_digest is None
+        and target.resume_capsule_digest is not None
+    ):
+        yield replace(
+            current,
+            ticket=replace(
+                ticket,
+                ledger_revision=revision,
+                resume_capsule_digest=target.resume_capsule_digest,
+                resume_capsule_generation=target.resume_capsule_generation,
+            ),
+        )
+
+    if final_journal is None or revision.value > final_journal.ledger_revision.value:
+        return
+    if current.journal is None:
+        statuses = (
+            _initial_compensation_status(
+                final_journal.primary_failure_code, final_journal.primary_failure_origin
+            ),
+        )
+    else:
+        statuses = _NEXT_COMPENSATION.get(
+            current.journal.compensation_status, frozenset()
+        )
+    for status in statuses:
+        yield replace(
+            current,
+            ticket=replace(ticket, ledger_revision=revision),
+            journal=replace(
+                final_journal, ledger_revision=revision, compensation_status=status
+            ),
+        )
+
+
+def _require_ticket_progress(
+    previous: WorkerSpawnTicketV2 | None,
+    target: WorkerSpawnTicketV2,
+    intent: WorkerRegistryIntentV1 | None,
+    final_journal: WorkerFailureJournalV1 | None,
+    *,
+    had_intent: bool,
+    previous_journal: WorkerFailureJournalV1 | None,
+    checkpoint_required: bool,
+) -> None:
+    if previous_journal is not None and (
+        final_journal is None
+        or final_journal.primary_failure_code
+        is not previous_journal.primary_failure_code
+        or final_journal.primary_failure_origin
+        is not previous_journal.primary_failure_origin
+    ):
+        raise ValueError("spawn ledger failure history drift")
+    initial = previous
+    if initial is None:
+        initial = replace(
+            target,
+            ledger_revision=LedgerRevision(1),
+            phase=SpawnPhase.REQUESTED,
+            claimed_by_principal_id=None,
+            lease_binding_reference=None,
+            account_binding_digest=None,
+            resume_capsule_digest=None,
+            resume_capsule_generation=None,
+        )
+    steps = target.ledger_revision.value - initial.ledger_revision.value
+    if not 0 <= steps <= _MAX_TICKET_STEPS:
+        raise ValueError("spawn ledger ticket revision drift")
+    if target != replace(
+        initial,
+        ledger_revision=target.ledger_revision,
+        phase=target.phase,
+        claimed_by_principal_id=target.claimed_by_principal_id,
+        lease_binding_reference=target.lease_binding_reference,
+        account_binding_digest=target.account_binding_digest,
+        resume_capsule_digest=target.resume_capsule_digest,
+        resume_capsule_generation=target.resume_capsule_generation,
+    ):
+        raise ValueError("spawn ledger ticket authorization drift")
+
+    frontier = {
+        _TicketProgress(
+            initial,
+            had_intent,
+            previous_journal,
+            initial.phase is SpawnPhase.CHECKPOINTED,
+        ),
+    }
+    for _ in range(steps):
+        frontier = {
+            after
+            for before in frontier
+            for after in _next_ticket_progress(before, target, intent, final_journal)
+            if final_journal is None
+            or after.ticket.ledger_revision.value < final_journal.ledger_revision.value
+            or after.journal == final_journal
+        }
+        if not frontier:
+            break
+
+    if not any(
+        item.ticket == target
+        and item.has_intent == (intent is not None)
+        and item.journal == final_journal
+        and (not checkpoint_required or item.saw_checkpoint)
+        for item in frontier
+    ):
+        raise ValueError("spawn ledger ticket history drift")
+
+
+def _require_new_resume_sources(
+    tickets: tuple[WorkerSpawnTicketV2, ...],
+    previous_count: int,
+    consumed: tuple[str, ...],
+) -> set[str]:
+    issuers = {
+        ticket.resume_capsule_digest: (position, ticket)
+        for position, ticket in enumerate(tickets)
+        if ticket.resume_capsule_digest is not None
+    }
+    new_sources = []
+    checkpoint_required = set()
+    for position in range(previous_count, len(tickets)):
+        ticket = tickets[position]
+        digest = ticket.source_resume_capsule_digest
+        if digest is None:
+            continue
+        bound = issuers.get(digest)
+        if bound is None:
+            raise ValueError("spawn ledger resume source unavailable")
+        source_position, source = bound
+        if (
+            source_position >= position
+            or source.fence_epoch.value >= ticket.fence_epoch.value
+            or source.resume_capsule_generation
+            != ticket.source_resume_capsule_generation
+            or source.topic_digest != ticket.topic_resume_binding
+            or source.policy_digest != ticket.source_resume_policy_digest
+            or source.account_binding_digest
+            != ticket.source_resume_account_binding_digest
+            or any(
+                getattr(source, field) != getattr(ticket, field)
+                for field in _RESUME_INHERITED_FIELDS
+            )
+        ):
+            raise ValueError("spawn ledger resume source binding drift")
+        checkpoint_required.add(source.ticket_id)
+        new_sources.append(digest)
+    if tuple(new_sources) != consumed:
+        raise ValueError("spawn ledger consumed capsule order drift")
+    return checkpoint_required
+
+
 def _require_forward(old: SpawnLedgerStateV2, new: SpawnLedgerStateV2) -> None:
     steps = new.state_revision.value - old.state_revision.value
     if steps == 0 and old == new:
         return
+    ticket_steps = sum(ticket.ledger_revision.value for ticket in new.tickets) - sum(
+        ticket.ledger_revision.value for ticket in old.tickets
+    )
+    if ticket_steps != steps:
+        raise ValueError("spawn ledger aggregate revision drift")
     if steps <= 0 or not (
-        set(old.consumed_capsule_digests).issubset(new.consumed_capsule_digests)
-        and set(old.used_lease_binding_references).issubset(
-            new.used_lease_binding_references
+        new.consumed_capsule_digests[: len(old.consumed_capsule_digests)]
+        == old.consumed_capsule_digests
+        and new.used_lease_binding_references[: len(old.used_lease_binding_references)]
+        == old.used_lease_binding_references
+        and new.registry_intents[: len(old.registry_intents)] == old.registry_intents
+        and tuple(
+            item.ticket_id for item in new.failure_journals[: len(old.failure_journals)]
         )
-        and set(old.registry_intents).issubset(new.registry_intents)
-        and {journal.ticket_id for journal in old.failure_journals}.issubset(
-            journal.ticket_id for journal in new.failure_journals
-        )
+        == tuple(item.ticket_id for item in old.failure_journals)
+        and tuple(item.ticket_id for item in new.tickets[: len(old.tickets)])
+        == tuple(item.ticket_id for item in old.tickets)
     ):
         raise ValueError("spawn ledger history drift")
-    tickets = {ticket.request_id: ticket for ticket in new.tickets}
-    for previous in old.tickets:
-        current = tickets.pop(previous.request_id, None)
-        if current == previous:
-            continue
-        if (
-            current is None
-            or current.fence_epoch != previous.fence_epoch
-            or not 1
-            <= current.ledger_revision.value - previous.ledger_revision.value
-            <= steps
-        ):
-            raise ValueError("spawn ledger ticket history drift")
-    if any(ticket.ledger_revision.value > steps for ticket in tickets.values()):
-        raise ValueError("invalid new ticket revision")
+    old_intents = {record.ticket_id for record in old.registry_intents}
+    intents = {record.ticket_id: record for record in new.registry_intents}
+    old_journals = {record.ticket_id: record for record in old.failure_journals}
+    journals = {record.ticket_id: record for record in new.failure_journals}
+    checkpoint_required = _require_new_resume_sources(
+        new.tickets,
+        len(old.tickets),
+        new.consumed_capsule_digests[len(old.consumed_capsule_digests) :],
+    )
+    for position, ticket in enumerate(new.tickets):
+        previous = old.tickets[position] if position < len(old.tickets) else None
+        ticket_id = ticket.ticket_id
+        _require_ticket_progress(
+            previous,
+            ticket,
+            intents.get(ticket_id),
+            journals.get(ticket_id),
+            had_intent=ticket_id in old_intents,
+            previous_journal=old_journals.get(ticket_id),
+            checkpoint_required=ticket_id in checkpoint_required,
+        )
 
 
 class WorkerSpawnLedgerStore(SpawnLedgerStatePort):

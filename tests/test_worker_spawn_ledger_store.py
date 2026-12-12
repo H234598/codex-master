@@ -424,3 +424,239 @@ def test_resume_and_lease_tombstones_survive_fresh_process_scope_and_cannot_be_r
     assert json.loads((state_root / _LEDGER).read_bytes())[
         "consumed_capsule_digests"
     ] == [one]
+
+
+def _ledger_on(store, harness):
+    return WorkerSpawnLedger(
+        state_port=store,
+        delegable_nonleadership_class_ids=frozenset({"worker.research"}),
+        allocator=harness.allocator,
+    )
+
+
+def _durable_harness(state_root):
+    harness = _build_harness()
+    _write_private(state_root / _LEDGER, _encode_state(harness.backend.read()))
+    harness.backend = _store(state_root)
+    harness.ledger = _ledger_on(harness.backend, harness)
+    harness.port = harness.restart_port()
+    return harness
+
+
+def _ticket_authority(harness, ticket):
+    return {
+        "expected_revision": ticket.ledger_revision,
+        "expected_fence_epoch": ticket.fence_epoch,
+        "teamlead": harness.teamlead,
+    }
+
+
+def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):
+    harness = _durable_harness(state_root)
+    store = harness.backend
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    denied = harness.ledger.append_phase(
+        ticket, SpawnPhase.DENIED, **_ticket_authority(harness, ticket)
+    )
+    state = store.read()
+    substitute = replace(
+        denied,
+        phase=SpawnPhase.CLAIMED,
+        ledger_revision=LedgerRevision(denied.ledger_revision.value + 1),
+    )
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        store.compare_and_swap(
+            state.state_revision, _next(state, tickets=(substitute,))
+        )
+    reopened = _store(state_root)
+    harness.backend = reopened
+    harness.ledger = _ledger_on(reopened, harness)
+    harness.port = harness.restart_port()
+    persisted = harness.ledger.read(denied.request_id)
+    assert persisted.phase is SpawnPhase.DENIED
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(persisted, harness.carrier)
+    assert harness.registry.cas_calls == 0
+    assert "home.commit" not in harness.events
+
+
+@pytest.mark.parametrize("defect", ["reverse", "failure_code", "journal_revision"])
+def test_cas_rejects_rewritten_compensation_history(state_root, defect):
+    from the_hive.worker_spawn_ledger import (
+        CompensationStatusV1,
+        WorkerFailureCodeV1,
+        WorkerFailureOriginV1,
+    )
+
+    harness = _durable_harness(state_root)
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    ticket = harness.ledger.record_failure(
+        ticket,
+        primary_failure_code=WorkerFailureCodeV1.PRE_A3_FAILURE,
+        primary_failure_origin=WorkerFailureOriginV1.PRE_A3,
+        compensation_status=CompensationStatusV1.REGISTRY_RELEASE_PENDING,
+        **_ticket_authority(harness, ticket),
+    )
+    ticket = harness.ledger.advance_compensation_status(
+        ticket,
+        compensation_status=CompensationStatusV1.REGISTRY_RELEASED,
+        **_ticket_authority(harness, ticket),
+    )
+    state = harness.backend.read()
+    journal = state.failure_journals[0]
+    next_revision = LedgerRevision(ticket.ledger_revision.value + 1)
+    changes = {
+        "reverse": {
+            "compensation_status": CompensationStatusV1.REGISTRY_RELEASE_PENDING,
+            "ledger_revision": next_revision,
+        },
+        "failure_code": {
+            "primary_failure_code": WorkerFailureCodeV1.START_STATE_UNKNOWN,
+            "primary_failure_origin": WorkerFailureOriginV1.RECOVERY_UNKNOWN,
+            "compensation_status": CompensationStatusV1.QUARANTINED,
+            "ledger_revision": next_revision,
+        },
+        "journal_revision": {"ledger_revision": next_revision},
+    }
+    candidate = _next(
+        state,
+        tickets=(replace(ticket, ledger_revision=next_revision),),
+        failure_journals=(replace(journal, **changes[defect]),),
+    )
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        harness.backend.compare_and_swap(state.state_revision, candidate)
+    assert harness.backend.read() == state
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"authorized_teamlead_authority_digest": "sha256:" + "f" * 64},
+        {"topic_digest": "sha256:" + "f" * 64},
+        {"resolution_decision_digest": "sha256:" + "f" * 64},
+        {"claimed_by_principal_id": None},
+    ],
+)
+def test_cas_rejects_changed_authority_or_binding_on_legal_phase_edge(
+    state_root, change
+):
+    harness = _durable_harness(state_root)
+    state = harness.backend.read()
+    ticket = state.tickets[0]
+    substitute = replace(
+        ticket,
+        phase=SpawnPhase.OFFER_VALIDATED,
+        ledger_revision=LedgerRevision(ticket.ledger_revision.value + 1),
+        **change,
+    )
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        harness.backend.compare_and_swap(
+            state.state_revision, _next(state, tickets=(substitute,))
+        )
+    assert harness.backend.read() == state
+
+
+def test_observer_accepts_multiple_external_legal_writes_with_metadata(state_root):
+    from the_hive.worker_spawn_ledger import (
+        CompensationStatusV1,
+        WorkerFailureCodeV1,
+        WorkerFailureOriginV1,
+    )
+
+    harness = _durable_harness(state_root)
+    observer = _store(state_root)
+    before = observer.read()
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    ticket = harness.ledger.record_registry_intent(
+        ticket, **_ticket_authority(harness, ticket)
+    )
+    ticket = harness.ledger.append_phase(
+        ticket, SpawnPhase.OFFER_VALIDATED, **_ticket_authority(harness, ticket)
+    )
+    ticket = harness.ledger.record_failure(
+        ticket,
+        primary_failure_code=WorkerFailureCodeV1.PRE_A3_FAILURE,
+        primary_failure_origin=WorkerFailureOriginV1.PRE_A3,
+        compensation_status=CompensationStatusV1.REGISTRY_RELEASE_PENDING,
+        **_ticket_authority(harness, ticket),
+    )
+    ticket = harness.ledger.advance_compensation_status(
+        ticket,
+        compensation_status=CompensationStatusV1.REGISTRY_RELEASED,
+        **_ticket_authority(harness, ticket),
+    )
+    ticket = harness.ledger.advance_compensation_status(
+        ticket,
+        compensation_status=CompensationStatusV1.COMPENSATED,
+        **_ticket_authority(harness, ticket),
+    )
+    ticket = harness.ledger.append_phase(
+        ticket, SpawnPhase.DENIED, **_ticket_authority(harness, ticket)
+    )
+    after = observer.read()
+    assert after == harness.backend.read()
+    assert after.state_revision.value - before.state_revision.value == 6
+    assert after.tickets[0] == ticket
+
+
+def test_cas_rejects_rebinding_an_already_issued_resume_capsule(state_root):
+    digest = "sha256:" + "1" * 64
+    account = "sha256:" + "2" * 64
+    first_reference = _lease_binding_reference_from_document("sha256:" + "3" * 64)
+    second_reference = _lease_binding_reference_from_document("sha256:" + "4" * 64)
+    ticket = replace(
+        _build_harness().ticket,
+        phase=SpawnPhase.LEASE_RESERVED,
+        ledger_revision=LedgerRevision(4),
+        lease_binding_reference=first_reference,
+        account_binding_digest=account,
+    )
+    prior = replace(
+        ticket,
+        ticket_id="ticket:prior-request",
+        request_id="prior-request",
+        ledger_revision=LedgerRevision(5),
+        lease_binding_reference=second_reference,
+        resume_capsule_digest=digest,
+        resume_capsule_generation=CapsuleGeneration(3),
+    )
+    initial = SpawnLedgerStateV2(
+        LedgerRevision(9), (ticket, prior), (), (first_reference, second_reference)
+    )
+    _write_private(state_root / _LEDGER, _encode_state(initial))
+    store = _store(state_root)
+    state = store.read()
+    substitute = replace(
+        state.tickets[0],
+        ledger_revision=LedgerRevision(5),
+        resume_capsule_digest=digest,
+        resume_capsule_generation=CapsuleGeneration(3),
+    )
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        store.compare_and_swap(
+            state.state_revision, _next(state, tickets=(substitute, state.tickets[1]))
+        )
+    assert store.read() == state
+
+
+def test_cas_cannot_advance_without_a_ticket_operation(state_root):
+    harness = _durable_harness(state_root)
+    state = harness.backend.read()
+    ticket = state.tickets[0]
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        harness.backend.compare_and_swap(state.state_revision, _next(state))
+    with pytest.raises(WorkerSpawnLedgerStoreError, match="candidate_invalid"):
+        harness.backend.compare_and_swap(
+            state.state_revision,
+            _next(
+                state,
+                tickets=(
+                    replace(
+                        ticket,
+                        ledger_revision=LedgerRevision(
+                            ticket.ledger_revision.value + 1
+                        ),
+                    ),
+                ),
+            ),
+        )
