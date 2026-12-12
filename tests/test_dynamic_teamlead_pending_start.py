@@ -233,26 +233,31 @@ def test_state_directory_home_fd_is_owned_once_by_the_pending_start(
     case, prepared_state_directory
 ):
     parent_fd, owner_parent, home, binding, operations = prepared_state_directory
-    record = PendingStart._from_prepared_state_directory(
-        binding,
-        case[1],
-        parent_fd,
-        owner_parent,
-        deadline_ns=100,
-        operations=operations,
-    )
-    home_fd = record._home_fd
-    try:
-        assert home_fd != parent_fd
-        assert not os.get_inheritable(home_fd)
-        assert fcntl.fcntl(home_fd, fcntl.F_GETFL) & os.O_PATH
-        assert (os.fstat(home_fd).st_dev, os.fstat(home_fd).st_ino) == (
-            home.stat().st_dev,
-            home.stat().st_ino,
-        )
-    finally:
+
+    def inspect():
+        with PendingStart._from_prepared_state_directory(
+            binding,
+            case[1],
+            parent_fd,
+            owner_parent,
+            deadline_ns=100,
+            operations=operations,
+        ) as record:
+            home_fd = record._home_fd
+            assert home_fd != parent_fd
+            assert not os.get_inheritable(home_fd)
+            assert fcntl.fcntl(home_fd, fcntl.F_GETFL) & os.O_PATH
+            observed = os.fstat(home_fd)
+            expected = home.stat()
+            assert (observed.st_dev, observed.st_ino) == (
+                expected.st_dev,
+                expected.st_ino,
+            )
         record.abort()
-    record.abort()
+        return home_fd
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        home_fd = worker.submit(inspect).result(timeout=2)
     assert_closed_once((operations, home_fd))
     assert os.fstat(parent_fd).st_ino == owner_parent.ino
 
@@ -286,21 +291,60 @@ def test_state_directory_rejects_unqualified_preparation(
     else:
         deadline = operations.now
 
-    with pytest.raises(PendingStartError, match=reason):
-        PendingStart._from_prepared_state_directory(
+    def prepare_home():
+        with PendingStart._from_prepared_state_directory(
             binding,
             case[1],
             parent_fd,
             owner_parent,
             deadline_ns=deadline,
             operations=operations,
-        )
+        ):
+            pytest.fail("accepted an unqualified StateDirectory")
+
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with pytest.raises(PendingStartError, match=reason):
+            worker.submit(prepare_home).result(timeout=2)
     if opened:
         assert len(operations.closed) == 1
         assert_closed_once((operations, operations.closed[0]))
     else:
         assert not operations.closed
     assert os.fstat(parent_fd).st_ino == home.parent.stat().st_ino
+
+
+def test_state_directory_owns_the_home_before_record_initialization(
+    case, prepared_state_directory, monkeypatch
+):
+    parent_fd, owner_parent, home, binding, operations = prepared_state_directory
+    acquired = []
+
+    def interrupt(_record, _binding, _pre, home_fd, _deadline, _operations):
+        assert os.fstat(home_fd).st_ino == home.stat().st_ino
+        acquired.append(home_fd)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(PendingStart, "_initialize", interrupt)
+
+    def prepare_home():
+        with PendingStart._from_prepared_state_directory(
+            binding,
+            case[1],
+            parent_fd,
+            owner_parent,
+            deadline_ns=100,
+            operations=operations,
+        ):
+            pytest.fail("yielded an interrupted preparation")
+
+    with pytest.raises(PendingStartError, match="state_directory_worker_required"):
+        prepare_home()
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        with pytest.raises(KeyboardInterrupt):
+            worker.submit(prepare_home).result(timeout=2)
+    (home_fd,) = acquired
+    assert_closed_once((operations, home_fd))
+    assert os.fstat(parent_fd).st_ino == owner_parent.ino
 
 
 def test_interrupted_claim_fd_observation_leaves_no_gap_in_record_ownership(case, io):
