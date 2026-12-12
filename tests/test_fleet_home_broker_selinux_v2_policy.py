@@ -69,6 +69,14 @@ def test_v2_home_boundaries() -> None:
         (BROKER, HOME, "dir", "search"),
     }
     assert (AGENT, HOME, "file", "write") in rules
+    assert (AGENT, HOME, "dir", "ioctl") in rules
+    assert f"allowxperm {AGENT} {HOME}:dir ioctl 0x0000;" in policy
+    assert not {
+        rule
+        for rule in rules
+        if rule[:2] == (AGENT, BROKER)
+        and rule[2] in {"dir", "file", "lnk_file", "process"}
+    }
 
 
 def test_v2_relay_reads_only_its_typed_runtime_credential() -> None:
@@ -100,10 +108,9 @@ def test_v2_relay_inherits_a_separate_tcp_listener() -> None:
     assert {rule for rule in rules if rule[2:] == ("tcp_socket", "name_connect")} == {
         (RELAY, "http_port_t", "tcp_socket", "name_connect")
     }
-    assert not {
-        rule
-        for rule in rules
-        if rule[2] == "capability" or (rule[0] == AGENT and rule[2] == "tcp_socket")
+    assert not {rule for rule in rules if rule[2] == "capability"}
+    assert {rule for rule in rules if rule[0] == AGENT and rule[2] == "tcp_socket"} == {
+        (AGENT, "self", "tcp_socket", permission) for permission in ("create", "getopt")
     }
 
 

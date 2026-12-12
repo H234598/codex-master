@@ -19,7 +19,7 @@ require {
     class process transition;
     class process2 nnp_transition;
     class file { append create entrypoint execute getattr map open read rename setattr unlink write };
-    class dir { add_name create getattr open read remove_name rename rmdir search setattr write };
+    class dir { add_name create getattr ioctl open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
     class fd use;
@@ -161,7 +161,15 @@ allow the_hive_agent_t the_hive_home_broker_package_t:lnk_file { getattr read };
 allow the_hive_agent_t cgroup_t:dir { getattr search };
 allow the_hive_agent_t init_t:unix_stream_socket { getattr read write };
 allow the_hive_agent_t tmpfs_t:filesystem getattr;
+allow the_hive_agent_t pidfs_t:filesystem getattr;
+# The launcher makes an unconnected socket solely for SO_NETNS_COOKIE.
+allow the_hive_agent_t self:tcp_socket { create getopt };
 type_transition init_t var_run_t:file the_hive_v1_agent_binding_t "v1-agent-start";
 allow init_t the_hive_v1_agent_binding_source_t:file { getattr open read };
 allow init_t the_hive_v1_agent_binding_t:file { create getattr open read setattr unlink write };
 allow the_hive_agent_t the_hive_v1_agent_binding_t:file { getattr open read };
+
+# Linux mediates SCM_RIGHTS reception of an O_PATH Home FD as a base
+# directory ioctl check. Limit extended permission to the unused command 0x0000.
+allow the_hive_agent_t the_hive_agent_home_t:dir ioctl;
+allowxperm the_hive_agent_t the_hive_agent_home_t:dir ioctl 0x0000;

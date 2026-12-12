@@ -118,6 +118,9 @@ def test_installed_entry_uses_only_bound_process_and_preparation(
         assert expected.home_directory.ino == home.stat().st_ino
         assert options["pins"].uid == uid and options["pins"].gid == gid
         assert options["responder"].pid == prepared.broker_pid
+        assert options["responder"].security_label == (
+            b"system_u:system_r:the_hive_home_broker_t:s0:c1,c9\0"
+        )
         assert options["require_openai_relay"] is True
         calls.append(expected)
         raise launcher.LauncherError("fixture stopped before exec")

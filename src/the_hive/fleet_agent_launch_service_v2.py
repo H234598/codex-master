@@ -39,7 +39,7 @@ _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_PREPARATION_BYTES = 2048
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _PID_FS_MAGIC = 0x50494446
-_BROKER_LABEL = b"system_u:system_r:the_hive_home_broker_t:s0\0"
+_BROKER_SOCKET_CONTEXT = "system_u:system_r:the_hive_home_broker_t:s0"
 _LAUNCH_CREDENTIAL = "v1-agent-start"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -254,7 +254,10 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             directory,
         )
         responder = AgentStartResponderIdentity(
-            prepared.broker_pid, 0, 0, _BROKER_LABEL
+            prepared.broker_pid,
+            0,
+            0,
+            f"{_BROKER_SOCKET_CONTEXT}:{mcs_pair}\0".encode("ascii"),
         )
 
         def verify_responder(
