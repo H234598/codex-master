@@ -46,8 +46,9 @@ def _generation(tmp_path):
     _write(target / _MANIFEST, release.manifest)
     for bundle in release.bundles:
         _write(target / bundle.filename, bundle.raw)
-    for path, mode, data in entries["python_runtime"]:
-        _write(target / path, data, mode)
+    for role in entries.values():
+        for path, mode, data in role:
+            _write(target / path, data, mode)
     for directory in (base, *[path for path in base.rglob("*") if path.is_dir()]):
         directory.chmod(0o755)
     (base / "current-v2").symlink_to(f"generations/{digest}")
@@ -64,8 +65,10 @@ def _verify(bootstrap, base, descriptor):
     )
 
 
-@pytest.mark.parametrize("collision", (False, True))
-def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
+@pytest.mark.parametrize(
+    "fault", (None, "collision", "staged_source", "published_source")
+)
+def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, fault):
     from the_hive import fleet_home_broker_install_stage_v2 as stage
 
     private = tmp_path / "private"
@@ -93,9 +96,12 @@ def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
         path.chmod(0o755)
     digest = _digest(release.manifest)
     target = generations / digest
-    if collision:
+    if fault == "collision":
         target.mkdir(mode=0o755)
         (target / "foreign").write_bytes(b"preserve")
+    if fault == "staged_source":
+        source = candidate / "src/the_hive/sub/package.py"
+        source.write_bytes(b"x" * source.stat().st_size)
     parent_fd = os.open(private, os.O_DIRECTORY | os.O_CLOEXEC)
     generations_fd = os.open(generations, os.O_DIRECTORY | os.O_CLOEXEC)
     try:
@@ -107,13 +113,20 @@ def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
             generations_fd,
             stage._identity(os.fstat(generations_fd)),
         )
-        if collision:
+        if fault == "collision":
             with pytest.raises(
                 stage._InstallStageError, match="stage_publication_unconfirmed"
             ):
                 stage._publish_prepared_generation(*arguments, owner=owner)
             assert (target / "foreign").read_bytes() == b"preserve"
             assert candidate.stat().st_ino == identity[1]
+            return
+        if fault == "staged_source":
+            with pytest.raises(
+                stage._InstallStageError, match="stage_readback_unconfirmed"
+            ):
+                stage._publish_prepared_generation(*arguments, owner=owner)
+            assert not target.exists() and candidate.stat().st_ino == identity[1]
             return
         published = stage._publish_prepared_generation(*arguments, owner=owner)
         assert published == digest
@@ -127,10 +140,22 @@ def test_publish_ready_stage_can_be_read_by_v2_bootstrap(tmp_path, collision):
     descriptor = os.open(base, os.O_DIRECTORY | os.O_CLOEXEC)
     try:
         pointer_base = stage._identity(os.fstat(descriptor))
+        if fault == "published_source":
+            source = target / "src/the_hive/sub/package.py"
+            source.write_bytes(b"x" * source.stat().st_size)
+            with pytest.raises(
+                stage._InstallStageError, match="stage_readback_unconfirmed"
+            ):
+                stage._switch_active_generation(
+                    descriptor, pointer_base, None, digest, owner=owner
+                )
+            assert not (base / "current-v2").is_symlink()
+            return
         stage._switch_active_generation(
             descriptor, pointer_base, None, digest, owner=owner
         )
         assert _verify(bootstrap, base, descriptor).manifest_sha256 == digest
+        (target / _MANIFEST).unlink()
         stage._switch_active_generation(
             descriptor, pointer_base, digest, None, owner=owner
         )
@@ -154,8 +179,9 @@ def test_current_pointer_compares_predecessor_and_rolls_back(tmp_path):
         _write(next_dir / _MANIFEST, next_release.manifest)
         for bundle in next_release.bundles:
             _write(next_dir / bundle.filename, bundle.raw)
-        for path, mode, data in entries["python_runtime"]:
-            _write(next_dir / path, data, mode)
+        for role in entries.values():
+            for path, mode, data in role:
+                _write(next_dir / path, data, mode)
         for directory in (
             next_dir,
             *(path for path in next_dir.rglob("*") if path.is_dir()),
@@ -169,6 +195,7 @@ def test_current_pointer_compares_predecessor_and_rolls_back(tmp_path):
         assert _verify(bootstrap, base, descriptor).manifest_sha256 == old.name
         stage._switch_active_generation(descriptor, pin, old.name, digest, owner=owner)
         assert _verify(bootstrap, base, descriptor).manifest_sha256 == digest
+        (next_dir / _MANIFEST).unlink()
         stage._switch_active_generation(descriptor, pin, digest, old.name, owner=owner)
         assert _verify(bootstrap, base, descriptor).manifest_sha256 == old.name
         assert next_dir.is_dir() and old.is_dir()

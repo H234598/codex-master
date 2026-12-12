@@ -1,7 +1,7 @@
 """Prepare the verified V2 release in the installer owner's private directory."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
@@ -10,7 +10,7 @@ import os
 import re
 from secrets import token_hex
 import stat
-from zipfile import ZipFile
+from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
@@ -21,6 +21,8 @@ from the_hive.fleet_control_release_v2 import (
     decode_control_release_v2,
     encode_control_release_v2,
     verify_control_release_payload_v2,
+    _MAX_ROLE_MEMBERS,
+    _ROLE_ARCHIVE_LIMIT,
 )
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2CutoverError,
@@ -55,6 +57,8 @@ class _PreparedControlReleaseGeneration:
     publish_ready: bool
     _issuer: object = field(repr=False, compare=False)
     _pid: int = field(repr=False, compare=False)
+    _tree: _StageTree = field(repr=False, compare=False)
+    _pins: dict[tuple[str, ...], _Identity] = field(repr=False, compare=False)
 
     def __init__(self) -> None:
         raise _InstallStageError("stage_preparation_required")
@@ -224,24 +228,41 @@ def _read_back(
     path: tuple[str, ...],
     tree: _StageTree,
     owner: _Identity,
-    pins: dict[tuple[str, ...], _Identity],
+    pins: dict[tuple[str, ...], _Identity] | None,
     child_mode: int,
+    root_mode: int = _DIRECTORY_MODE,
+    *,
+    device: int | None = None,
 ) -> None:
-    mode = child_mode if path else _DIRECTORY_MODE
-    directory = _require_directory(descriptor, owner, pins[path], mode)
+    mode = child_mode if path else root_mode
+    pin = _identity(os.fstat(descriptor)) if pins is None else pins[path]
+    directory = _require_directory(descriptor, owner, pin, mode)
+    if device is not None and directory.st_dev != device:
+        raise _InstallStageError("stage_readback_unconfirmed")
     _require_names(descriptor, set(tree[path]))
     for name, source in tree[path].items():
         child_path = (*path, name)
         if source is None:
             with _open_at(descriptor, name, _DIRECTORY_FLAGS) as child:
-                _read_back(child, child_path, tree, owner, pins, child_mode)
+                _read_back(
+                    child,
+                    child_path,
+                    tree,
+                    owner,
+                    pins,
+                    child_mode,
+                    root_mode,
+                    device=directory.st_dev,
+                )
         else:
             # Avoid blocking even if the name was replaced by a FIFO.
             with _open_at(
                 descriptor, name, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
             ) as child:
                 before = _require_file(child, owner, source)
-                if _identity(before) != pins[child_path]:
+                if before.st_dev != directory.st_dev or (
+                    pins is not None and _identity(before) != pins[child_path]
+                ):
                     raise _InstallStageError("stage_readback_unconfirmed")
                 offset = 0
                 while offset < len(source.data):
@@ -252,7 +273,7 @@ def _read_back(
                 after = _require_file(child, owner, source)
                 if before.st_ctime_ns != after.st_ctime_ns:
                     raise _InstallStageError("stage_readback_unconfirmed")
-    after = _require_directory(descriptor, owner, pins[path], mode)
+    after = _require_directory(descriptor, owner, pin, mode)
     if directory.st_ctime_ns != after.st_ctime_ns:
         raise _InstallStageError("stage_readback_unconfirmed")
 
@@ -310,6 +331,8 @@ def _prepare_generation(
     object.__setattr__(prepared, "publish_ready", publish_ready)
     object.__setattr__(prepared, "_issuer", _PREPARATION)
     object.__setattr__(prepared, "_pid", os.getpid())
+    object.__setattr__(prepared, "_tree", tree)
+    object.__setattr__(prepared, "_pins", pins)
     return prepared
 
 
@@ -378,16 +401,15 @@ def _publish_prepared_generation(
         ):
             raise _InstallStageError("stage_publication_unverified")
         with _open_at(stage_parent_fd, stage_name, _DIRECTORY_FLAGS) as source:
-            _require_directory(source, owner, candidate, _PUBLISHED_DIRECTORY_MODE)
-            with _open_at(
-                source, _MANIFEST_NAME, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
-            ) as fd:
-                entry = ReleasePayloadSourceV2(_MANIFEST_NAME, 0o644, manifest)
-                before = _require_file(fd, owner, entry)
-                if os.pread(fd, len(manifest) + 1, 0) != manifest:
-                    raise _InstallStageError("stage_publication_unverified")
-                if _require_file(fd, owner, entry).st_ctime_ns != before.st_ctime_ns:
-                    raise _InstallStageError("stage_publication_unverified")
+            _read_back(
+                source,
+                (),
+                prepared._tree,
+                owner,
+                prepared._pins,
+                _PUBLISHED_DIRECTORY_MODE,
+                _PUBLISHED_DIRECTORY_MODE,
+            )
             if (
                 _identity(
                     os.stat(stage_name, dir_fd=stage_parent_fd, follow_symlinks=False)
@@ -401,8 +423,14 @@ def _publish_prepared_generation(
             os.fsync(generations_fd)
             os.fsync(stage_parent_fd)
             with _open_at(generations_fd, digest, _DIRECTORY_FLAGS) as published:
-                _require_directory(
-                    published, owner, candidate, _PUBLISHED_DIRECTORY_MODE
+                _read_back(
+                    published,
+                    (),
+                    prepared._tree,
+                    owner,
+                    prepared._pins,
+                    _PUBLISHED_DIRECTORY_MODE,
+                    _PUBLISHED_DIRECTORY_MODE,
                 )
     except (OSError, FleetHomeV2CutoverError):
         raise _InstallStageError("stage_publication_unconfirmed") from None
@@ -462,30 +490,94 @@ def _read_pointer_at(
     return digest, _identity(before)
 
 
-def _require_generation_manifest(parent: int, digest: str, owner: _Identity) -> None:
+def _read_generation_file(
+    parent: int, name: str, owner: _Identity, maximum: int
+) -> bytes:
+    flags = _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
+    with _open_at(parent, name, flags) as fd:
+        before = os.fstat(fd)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_dev != os.fstat(parent).st_dev
+            or stat.S_IMODE(before.st_mode) != 0o644
+            or (before.st_uid, before.st_gid) != owner
+            or before.st_nlink != 1
+            or not 0 < before.st_size <= maximum
+        ):
+            raise _InstallStageError("stage_pointer_unverified")
+        content = bytearray()
+        while len(content) < before.st_size:
+            data = os.read(fd, min(_READ_SIZE, before.st_size - len(content)))
+            if not data:
+                raise _InstallStageError("stage_pointer_unverified")
+            content.extend(data)
+        raw = bytes(content)
+        after = _require_file(fd, owner, ReleasePayloadSourceV2(name, 0o644, raw))
+        if before.st_ctime_ns != after.st_ctime_ns or before.st_size != len(raw):
+            raise _InstallStageError("stage_pointer_unverified")
+        return raw
+
+
+def _require_published_generation(parent: int, digest: str, owner: _Identity) -> None:
     with _open_at(parent, digest, _DIRECTORY_FLAGS) as directory:
         info = os.fstat(directory)
         _require_directory(directory, owner, _identity(info), _PUBLISHED_DIRECTORY_MODE)
         if info.st_dev != os.fstat(parent).st_dev:
             raise _InstallStageError("stage_pointer_unverified")
-        flags = _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
-        with _open_at(directory, _MANIFEST_NAME, flags) as fd:
-            before = os.fstat(fd)
-            if not 0 < before.st_size <= 16 * 1024:
-                raise _InstallStageError("stage_pointer_unverified")
-            raw = os.pread(fd, before.st_size + 1, 0)
-            entry = ReleasePayloadSourceV2(_MANIFEST_NAME, 0o644, raw)
-            after = _require_file(fd, owner, entry)
-            if (
-                before.st_ctime_ns != after.st_ctime_ns
-                or sha256(raw).hexdigest() != digest
-            ):
-                raise _InstallStageError("stage_pointer_unverified")
-            try:
-                version = json.loads(raw)["payload_version"]
-                decode_control_release_v2(raw, version)
-            except (ValueError, KeyError, TypeError, RecursionError):
-                raise _InstallStageError("stage_pointer_unverified") from None
+        manifest = _read_generation_file(directory, _MANIFEST_NAME, owner, 16 * 1024)
+        if sha256(manifest).hexdigest() != digest:
+            raise _InstallStageError("stage_pointer_unverified")
+        bundles = []
+        approved = {}
+        try:
+            version = json.loads(manifest)["payload_version"]
+            release = decode_control_release_v2(manifest, version)
+            for payload in release.payloads:
+                filename = ReleaseRoleArchiveV2(payload.role, b"").filename
+                raw = _read_generation_file(
+                    directory, filename, owner, _ROLE_ARCHIVE_LIMIT[payload.role]
+                )
+                if sha256(raw).hexdigest() != payload.sha256:
+                    raise ValueError
+                bundles.append(ReleaseRoleArchiveV2(payload.role, raw))
+                with ZipFile(BytesIO(raw)) as archive:
+                    entries = archive.infolist()
+                    if not 0 < len(entries) <= _MAX_ROLE_MEMBERS:
+                        raise ValueError
+                    members = []
+                    for entry in entries:
+                        if entry.compress_type != ZIP_STORED or entry.file_size > len(
+                            raw
+                        ):
+                            raise ValueError
+                        members.append(
+                            ReleasePayloadMemberV2(
+                                entry.filename,
+                                sha256(archive.read(entry)).hexdigest(),
+                                (entry.external_attr >> 16) & 0o777,
+                            )
+                        )
+                    approved[payload.role] = tuple(members)
+        except (
+            BadZipFile,
+            KeyError,
+            ValueError,
+            TypeError,
+            RuntimeError,
+            RecursionError,
+        ):
+            raise _InstallStageError("stage_pointer_unverified") from None
+        tree = _verified_tree(release, tuple(bundles), approved)
+        _read_back(
+            directory,
+            (),
+            tree,
+            owner,
+            None,
+            _PUBLISHED_DIRECTORY_MODE,
+            _PUBLISHED_DIRECTORY_MODE,
+            device=info.st_dev,
+        )
 
 
 def _switch_active_generation(
@@ -515,21 +607,30 @@ def _switch_active_generation(
         or incoming == expected_current
     ):
         raise _InstallStageError("stage_pointer_unverified")
-    _require_directory(base, owner, base_identity, _PUBLISHED_DIRECTORY_MODE)
+    base_mode = stat.S_IMODE(os.fstat(base).st_mode)
+    if base_mode not in (0o555, _PUBLISHED_DIRECTORY_MODE):
+        raise _InstallStageError("stage_pointer_unverified")
+    _require_directory(base, owner, base_identity, base_mode)
     previous = _read_pointer_at(base, _CURRENT_POINTER, owner)
     if (previous[0] if previous is not None else None) != expected_current:
         raise _InstallStageError("stage_pointer_precondition_failed")
-    with _open_at(base, "generations", _DIRECTORY_FLAGS) as generations:
-        _require_directory(
-            generations,
-            owner,
-            _identity(os.fstat(generations)),
-            _PUBLISHED_DIRECTORY_MODE,
-        )
+    generation_directory = (
+        _open_at(base, "generations", _DIRECTORY_FLAGS)
+        if incoming is not None
+        else nullcontext()
+    )
+    with generation_directory as generations:
         if incoming is not None:
-            _require_generation_manifest(generations, incoming, owner)
-        if expected_current is not None:
-            _require_generation_manifest(generations, expected_current, owner)
+            generations_info = os.fstat(generations)
+            _require_directory(
+                generations,
+                owner,
+                _identity(generations_info),
+                _PUBLISHED_DIRECTORY_MODE,
+            )
+            if generations_info.st_dev != base_identity[0]:
+                raise _InstallStageError("stage_pointer_unverified")
+            _require_published_generation(generations, incoming, owner)
         filesystem = LocalFleetHomeV2Filesystem()
         temporary = "current-v2.next-" + token_hex(16)
         if incoming is None:
@@ -574,9 +675,10 @@ def switch_control_release_v2_generation(
 ) -> None:
     """Switch or restore the active pointer under the exclusive install lock.
 
-    The install owner independently qualifies both immutable generations and
-    persists the intended transition first. It reconciles the pointer and any
-    staged name if publication raises after beginning the transition.
+    The install owner qualifies the rollback target and persists the intended
+    transition first. This operation fully revalidates the incoming generation.
+    The outgoing pointer is compared without depending on its tree. The owner
+    reconciles the pointer and any staged name after an uncertain transition.
     An absent incoming generation restores the uninstalled pointer state.
     """
     try:
