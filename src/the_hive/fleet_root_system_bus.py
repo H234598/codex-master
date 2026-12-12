@@ -3188,6 +3188,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._stdio_cancelled = Event()
         self._canary_proof: _RootNativeCanaryProof | None = None
         self._resume_proof = resume_proof
+        self._active_resume: _RootAgentStartAttempt | None = None
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
@@ -3224,6 +3225,9 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._stdio_cancelled.set()
             if self._job_adapter is not None:
                 self._job_adapter.close()
+            resume = self._active_resume
+        if resume is not None:
+            resume.close()
 
     def _require_active(self) -> None:
         with self._lock:
@@ -3620,50 +3624,61 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
         _pid1_now(deadline_ns)
         self._require_listener()
-        with self._source.lease_current_selection(deadline_ns=deadline_ns):
-            binding = self._source.read_current_binding(deadline_ns=deadline_ns)
-            self._require_binding(binding, self._pin.release)
-            activation = self._activation_binding
-            if activation is not None:
-                registry_bytes = self._source._registry_bytes
-                if (
-                    type(registry_bytes) is not bytes
-                    or activation.registry_generation != binding.snapshot_generation
-                    or activation.registry_sha256 != sha256(registry_bytes).hexdigest()
-                    or activation.principal_id != binding.logical_principal_id
-                    or activation.release is not self._pin.release
+        resume = self._resume_proof
+        with ExitStack() as unit_lease:
+            with self._source.lease_current_selection(deadline_ns=deadline_ns):
+                binding = self._source.read_current_binding(deadline_ns=deadline_ns)
+                self._require_binding(binding, self._pin.release)
+                activation = self._activation_binding
+                if activation is not None:
+                    registry_bytes = self._source._registry_bytes
+                    if (
+                        type(registry_bytes) is not bytes
+                        or activation.registry_generation != binding.snapshot_generation
+                        or activation.registry_sha256
+                        != sha256(registry_bytes).hexdigest()
+                        or activation.principal_id != binding.logical_principal_id
+                        or activation.release is not self._pin.release
+                    ):
+                        _fail("control2_activation_selection_mismatch")
+                mcs_pair = binding.identity.mcs_pair
+                reference = unit_lease.enter_context(
+                    self._observer.lease_start_unit(
+                        mcs_pair,
+                        self._pin,
+                        deadline_ns=deadline_ns,
+                        prior_invocation_id=resume.invocation_id
+                        if resume is not None
+                        else None,
+                    )
+                )
+                with (
+                    self._source.lease_home_parent(deadline_ns=deadline_ns) as (
+                        parent_fd,
+                        parent_identity,
+                    ),
+                    PendingStart._from_prepared_state_directory(
+                        binding,
+                        reference.pre_start,
+                        parent_fd,
+                        parent_identity,
+                        deadline_ns=deadline_ns,
+                        operations=self._home_operations,
+                        effect_guard=self._effect_guard,
+                    ) as pending,
+                    self._lease_stdio(binding) as stdio_listener,
                 ):
-                    _fail("control2_activation_selection_mismatch")
-            mcs_pair = binding.identity.mcs_pair
-            resume = self._resume_proof
-            with (
-                self._observer.lease_start_unit(
-                    mcs_pair,
-                    self._pin,
-                    deadline_ns=deadline_ns,
-                    prior_invocation_id=resume.invocation_id
-                    if resume is not None
-                    else None,
-                ) as reference,
-                self._source.lease_home_parent(deadline_ns=deadline_ns) as (
-                    parent_fd,
-                    parent_identity,
-                ),
-                PendingStart._from_prepared_state_directory(
-                    binding,
-                    reference.pre_start,
-                    parent_fd,
-                    parent_identity,
-                    deadline_ns=deadline_ns,
-                    operations=self._home_operations,
-                    effect_guard=self._effect_guard,
-                ) as pending,
-                self._lease_stdio(binding) as stdio_listener,
-            ):
-                self._require_active()
-                reference.require_pre_start_current()
-                self._source.verify_current_selection(deadline_ns=deadline_ns)
-                return self._run_prepared(reference, pending, mcs_pair, stdio_listener)
+                    self._require_active()
+                    reference.require_pre_start_current()
+                    self._source.verify_current_selection(deadline_ns=deadline_ns)
+                    proof = self._run_prepared(
+                        reference, pending, mcs_pair, stdio_listener
+                    )
+            if proof is not None and resume is None:
+                # PID1 can collect an unused inactive unit. Retain the completed
+                # invocation's reference until the new resume attempt joins.
+                return self._resume_completed_canary(proof)
+            return proof
 
     def run(self) -> tuple[int, str, str]:
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
@@ -3696,6 +3711,94 @@ class _RootAgentStartAttempt(_NonTransferable):
                     return _started_dynamic_teamlead_control2_result()
         except Exception:
             return _unavailable_dynamic_teamlead_control2_result()
+
+    def _resume_completed_canary(
+        self, proof: _RootNativeCanaryProof
+    ) -> _RootNativeCanaryProof:
+        """Use the same Control2 ownership to resume once on a fresh Agent unit."""
+        self._require_active()
+        source, observer = self._source, self._observer
+        ingress = self._control2
+        issued = observer._issued_unit_pin
+        deadline_ns = self._deadline_ns
+        if (
+            type(source) is not _RootRegistryAgentStartSource
+            or type(proof) is not _RootNativeCanaryProof
+            or type(ingress) is not _Control2Ingress
+            or ingress.attempt is not self
+            or type(self._activation_binding)
+            is not _activation_journal._V1ActivationBinding
+            or self._resume_proof is not None
+            or type(observer._process) is not _NativePid1ProcessOperations
+            or issued is None
+            or issued[0] is not self._pin
+        ):
+            _fail("root_agent_resume_invalid")
+        files = issued[1]
+        with ExitStack() as cleanup:
+            observe_bus = dbus.SystemBus(private=True)
+            cleanup.callback(self._close_connected_bus, observe_bus)
+            job_bus = dbus.SystemBus(private=True, mainloop=DBusGMainLoop())
+            cleanup.callback(self._close_connected_bus, job_bus)
+            next_observer = _Pid1StartObserver(
+                observe_bus,
+                observer._owner,
+                observer._host,
+                observer._runner_units,
+                pid1_unit_view=observer._pid1_unit_view,
+            )
+            pin = next_observer.qualify_unit_release_pin(
+                None,
+                self._pin.release,
+                files.profile,
+                source._binding.identity.mcs_pair,
+                deadline_ns=deadline_ns,
+            )
+            continuation = _RootRegistryAgentStartSource(
+                source._registry,
+                source._selection,
+                source._profile,
+                source._binding,
+                source._parent_fd,
+                source._parent_identity,
+            )
+            resources = cleanup.enter_context(
+                _RootAgentStartResources(next_observer, job_bus)
+            )
+            resume = _RootAgentStartAttempt(
+                continuation,
+                None,
+                resources,
+                pin,
+                self._enforcement,
+                self._linux_operations,
+                self._home_operations,
+                deadline_ns=deadline_ns,
+                listener=self._listener,
+                stdio=self._stdio,
+                resume_proof=proof,
+            )
+            resume._activation_binding = self._activation_binding
+            resume._bind_control2(ingress, self._activity)
+            with self._lock:
+                if self._closed or self._active_resume is not None:
+                    _fail("root_agent_resume_invalid")
+                self._active_resume = resume
+            if resume.run() != _started_dynamic_teamlead_control2_result():
+                _fail("root_agent_resume_unconfirmed")
+            confirmed = resume._canary_proof
+            if (
+                type(confirmed) is not _RootNativeCanaryProof
+                or confirmed.native is not proof.native
+                or confirmed.invocation_id == proof.invocation_id
+            ):
+                _fail("root_agent_resume_unconfirmed")
+            return confirmed
+
+    @staticmethod
+    def _close_connected_bus(bus: dbus.bus.BusConnection) -> None:
+        if bus.get_is_connected():
+            bus.close()
 
 
 class TrustedPrincipalGrantConsumer:

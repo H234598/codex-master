@@ -2,7 +2,7 @@
 
 from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import fcntl
@@ -1091,6 +1091,72 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
         with pytest.raises(RuntimeError):
             attempt._run_prepared(reference, pending, "c1,c9", object())
         assert not calls
+
+
+def test_root_holds_the_pid1_reference_across_the_resume_attempt(monkeypatch):
+    attempt_type = system_bus._RootAgentStartAttempt
+    attempt = object.__new__(attempt_type)
+    calls = []
+    binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair="c1,c9"))
+    proof = object()
+
+    @contextmanager
+    def selection(**_options):
+        calls.append("registry acquired")
+        yield
+        calls.append("registry released")
+
+    @contextmanager
+    def unit(*_args, **options):
+        assert options["prior_invocation_id"] is None
+        calls.append("manager holds unit")
+        yield SimpleNamespace(
+            pre_start=object(), require_pre_start_current=lambda: None
+        )
+        calls.append("manager releases unit")
+
+    @contextmanager
+    def handoff(*_args, **_options):
+        yield None
+        calls.append("start resources released")
+
+    attempt._deadline_ns = monotonic_ns() + 2_000_000_000
+    attempt._resume_proof = None
+    attempt._activation_binding = None
+    attempt._home_operations = object()
+    attempt._pin = SimpleNamespace(release=object())
+    attempt._source = SimpleNamespace(
+        lease_current_selection=selection,
+        read_current_binding=lambda **_options: binding,
+        lease_home_parent=lambda **_options: nullcontext((object(), object())),
+        verify_current_selection=lambda **_options: None,
+    )
+    attempt._observer = SimpleNamespace(lease_start_unit=unit)
+    monkeypatch.setattr(attempt_type, "_require_active", lambda _attempt: None)
+    monkeypatch.setattr(attempt_type, "_require_listener", lambda _attempt: None)
+    monkeypatch.setattr(attempt_type, "_require_binding", lambda *_args: None)
+    monkeypatch.setattr(attempt_type, "_lease_stdio", handoff)
+    monkeypatch.setattr(attempt_type, "_run_prepared", lambda *_args: proof)
+    monkeypatch.setattr(
+        system_bus.PendingStart,
+        "_from_prepared_state_directory",
+        staticmethod(lambda *_args, **_options: nullcontext(object())),
+    )
+
+    def resume(_attempt, first):
+        assert first is proof
+        assert calls == [
+            "registry acquired",
+            "manager holds unit",
+            "start resources released",
+            "registry released",
+        ]
+        calls.append("resume confirmed")
+        return proof
+
+    monkeypatch.setattr(attempt_type, "_resume_completed_canary", resume)
+    assert attempt._run() is proof
+    assert calls[-2:] == ["resume confirmed", "manager releases unit"]
 
 
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
