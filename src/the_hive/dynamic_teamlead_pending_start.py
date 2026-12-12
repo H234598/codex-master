@@ -7,7 +7,7 @@ The already framed AgentStart claim supplies reply correlation.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from enum import Enum, auto
 import os
@@ -342,6 +342,7 @@ class PendingStart:
         self._submission_resolved = Event()
         self._state: tuple[_Phase, object | None] = (_Phase.PREPARED, None)
         self._submitted_at_ns: int | None = None
+        self._effect_guard: Callable[[], AbstractContextManager[None]] = nullcontext
 
     @staticmethod
     @contextmanager
@@ -353,12 +354,15 @@ class PendingStart:
         *,
         deadline_ns: int,
         operations: PendingStartOperations,
+        effect_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
     ) -> Iterator[PendingStart]:
         """Keep the prepared Home and start record in one worker-owned context.
 
         The parent is borrowed from the privileged install owner. Use a worker
         that stops cooperatively. Exiting aborts any uncommitted handoff, while
         a claim that already owns the descriptor finishes its own cleanup.
+        The Root effect guard only covers the nonblocking StartUnit handoff
+        and the decision to enter SENDING, while the record lock is held.
         """
 
         if current_thread() is main_thread():
@@ -411,6 +415,7 @@ class PendingStart:
                 ) from None
             record._initialize(binding, pre, home_fd, deadline_ns, operations)
             prepared = True
+            record._effect_guard = effect_guard
             yield record
         finally:
             if prepared:
@@ -473,23 +478,30 @@ class PendingStart:
                     self._cancel_locked(attempt)
                     raise PendingStartError("pending_start_submission_phase")
                 try:
-                    if (
-                        type(unit_name) is not str
-                        or unit_name != self._unit_name
-                        or ready() is not True
-                    ):
-                        raise PendingStartError("pending_start_submission_invalid")
-                    submitted_at_ns = _clock(self._operations)
-                    if not self._prepared_at_ns <= submitted_at_ns < self._deadline_ns:
-                        raise PendingStartError("pending_start_submission_invalid")
-                    if handoff() is not True:
-                        raise PendingStartError("pending_start_submission_unconfirmed")
-                    now = _clock(self._operations)
-                    if not submitted_at_ns <= now < self._deadline_ns:
-                        raise PendingStartError("pending_start_submission_invalid")
-                    self._submitted_at_ns = submitted_at_ns
-                    self._state = (_Phase.SUBMITTED, None)
-                    self._submission_resolved.set()
+                    with self._effect_guard():
+                        if (
+                            type(unit_name) is not str
+                            or unit_name != self._unit_name
+                            or ready() is not True
+                        ):
+                            raise PendingStartError("pending_start_submission_invalid")
+                        submitted_at_ns = _clock(self._operations)
+                        if (
+                            not self._prepared_at_ns
+                            <= submitted_at_ns
+                            < self._deadline_ns
+                        ):
+                            raise PendingStartError("pending_start_submission_invalid")
+                        if handoff() is not True:
+                            raise PendingStartError(
+                                "pending_start_submission_unconfirmed"
+                            )
+                        now = _clock(self._operations)
+                        if not submitted_at_ns <= now < self._deadline_ns:
+                            raise PendingStartError("pending_start_submission_invalid")
+                        self._submitted_at_ns = submitted_at_ns
+                        self._state = (_Phase.SUBMITTED, None)
+                        self._submission_resolved.set()
                 except BaseException:
                     self._cancel_locked(attempt)
                     raise
@@ -584,9 +596,9 @@ class PendingStart:
                 payload = encode_chpb_message(result)
             except ValueError:
                 raise PendingStartError("pending_start_envelope_invalid") from None
-            if _clock(self._operations) >= self._deadline_ns:
-                raise PendingStartError("pending_start_expired")
-            with self._lock:
+            with self._lock, self._effect_guard():
+                if _clock(self._operations) >= self._deadline_ns:
+                    raise PendingStartError("pending_start_expired")
                 if self._state != (_Phase.CLAIMING, attempt):
                     raise PendingStartError("pending_start_claim_cancelled")
                 self._state = (_Phase.SENDING, attempt)

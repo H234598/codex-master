@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, contextmanager, nullcontext
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 import ctypes
 from functools import partial
@@ -12,6 +13,7 @@ import platform
 from posixpath import normpath
 import re
 import select
+import socket
 import stat
 from threading import Lock, current_thread, main_thread
 from time import monotonic_ns
@@ -41,7 +43,15 @@ from the_hive.dynamic_teamlead_a3_runtime_provider import (
     build_root_owned_dynamic_teamlead_start_port,
     validate_dynamic_teamlead_a3_runtime_context,
 )
-from the_hive.dynamic_teamlead_pending_start import Pid1PostStart, Pid1PreStart
+from the_hive.dynamic_teamlead_pending_start import (
+    PendingStart,
+    PendingStartBinding,
+    PendingStartOperations,
+    Pid1PostStart,
+    Pid1PreStart,
+)
+from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
+from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
 from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
 from the_hive.fleet_home_broker_client import AttestedHome
@@ -49,7 +59,7 @@ from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
-from the_hive.fleet_home_broker_linux import PidfdIdentity
+from the_hive.fleet_home_broker_linux import LinuxOperations, PidfdIdentity
 from the_hive.fleet_home_broker_system import (
     BrokerStartReceipt,
     BrokerSystemBoundary,
@@ -58,6 +68,7 @@ from the_hive.fleet_home_broker_system import (
 )
 from the_hive.fleet_home_broker_protocol import (
     BindingExpectation,
+    DirectoryIdentity,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
@@ -76,6 +87,11 @@ from the_hive.fleet_home_broker_runtime import (
     TrustedPrincipalGrantContext,
     _validate_release_spec,
 )
+from the_hive.fleet_home_broker_seqpacket import (
+    _require_connected_agent_start_socket,
+    _SeqpacketEnforcementOperations,
+    serve_connected_agent_start_once,
+)
 from the_hive.fleet_home_broker_transport import BrokerPeer
 from the_hive.fleet_registry import FleetRuntimePrincipalV2, FleetSnapshotV2
 from the_hive.fleet_root_runtime_host import (
@@ -84,6 +100,7 @@ from the_hive.fleet_root_runtime_host import (
     RootHostParticipant,
     RootHostParticipantBinding,
     RootRuntimeActivityOwnership,
+    _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
 
@@ -2091,6 +2108,285 @@ class _Pid1StartObserver:
             raise
         except Exception:
             _fail("pid1_observation_failed")
+
+
+class _RootAgentStartSource(Protocol):
+    """The authorized Root selection and prepared Home owner.
+
+    Both operations use the attempt's cooperative monotonic deadline.
+    """
+
+    def read_current_binding(self, *, deadline_ns: int) -> PendingStartBinding: ...
+
+    def lease_home_parent(
+        self, *, deadline_ns: int
+    ) -> AbstractContextManager[tuple[int, DirectoryIdentity]]: ...
+
+
+class _RootAgentStartResources(_NonTransferable):
+    """Caller lease for the three exclusive connections until worker adoption."""
+
+    def __init__(
+        self,
+        observer: _Pid1StartObserver,
+        job_bus: dbus.bus.BusConnection,
+        connection: socket.socket,
+    ) -> None:
+        if (
+            type(observer) is not _Pid1StartObserver
+            or observer._reference_attempted
+            or type(job_bus) not in (dbus.bus.BusConnection, dbus.SystemBus)
+            or observer._connection is job_bus
+            or type(connection) is not socket.socket
+        ):
+            _fail("root_agent_start_resources_invalid")
+        self.observer = observer
+        self.job_bus = job_bus
+        self.connection = connection
+        self._lock = Lock()
+        self._entered = False
+        self._available = False
+
+    def __enter__(self) -> _RootAgentStartResources:
+        with self._lock:
+            if self._entered:
+                _fail("root_agent_start_resources_already_used")
+            self._entered = True
+            self._available = True
+        return self
+
+    def _take(self) -> bool:
+        with self._lock:
+            if not self._available:
+                return False
+            self._available = False
+            return True
+
+    def __exit__(self, _kind, _error, _traceback) -> None:
+        if self._take():
+            with ExitStack() as cleanup:
+                cleanup.callback(self.observer._connection.close)
+                cleanup.callback(self.job_bus.close)
+                cleanup.callback(self.connection.close)
+
+
+class _RootAgentStartAttempt(_NonTransferable):
+    """One private attempt for the Root service's authorized selection.
+
+    The caller keeps its connection lease open until a valid run transfers
+    ownership. It keeps the Root activity live and invokes close on shutdown
+    or name loss. Run on a cooperative worker outside the dispatcher.
+    """
+
+    def __init__(
+        self,
+        source: _RootAgentStartSource,
+        activity: RootRuntimeActivityOwnership,
+        resources: _RootAgentStartResources,
+        pin: _Pid1QualifiedUnitReleasePin,
+        enforcement: _SeqpacketEnforcementOperations,
+        linux_operations: LinuxOperations,
+        home_operations: PendingStartOperations,
+        *,
+        deadline_ns: int,
+    ) -> None:
+        if (
+            type(activity) is not RootRuntimeActivityOwnership
+            or type(resources) is not _RootAgentStartResources
+            or type(pin) is not _Pid1QualifiedUnitReleasePin
+        ):
+            _fail("root_agent_start_attempt_invalid")
+        self._source = source
+        self._activity = activity
+        self._resources = resources
+        self._observer = resources.observer
+        self._pin = pin
+        self._job_bus = resources.job_bus
+        self._connection = resources.connection
+        self._enforcement = enforcement
+        self._linux_operations = linux_operations
+        self._home_operations = home_operations
+        self._deadline_ns = deadline_ns
+        self._lock = Lock()
+        self._used = False
+        self._closed = False
+        self._job_adapter: _DBusSystemdJobConnection | None = None
+
+    def close(self) -> None:
+        """Synchronously revoke an uncommitted claim without waiting for cleanup."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            if self._job_adapter is not None:
+                self._job_adapter.close()
+
+    def _require_active(self) -> None:
+        with self._lock:
+            if self._closed:
+                _fail("root_agent_start_attempt_closed")
+        with self._effect_guard():
+            pass
+
+    @contextmanager
+    def _effect_guard(self) -> Iterator[None]:
+        # Called under the PendingStart lock. Host state never calls back into
+        # the pending record or takes the attempt lock.
+        host = self._observer._host
+        activity = self._activity
+        if type(host) is not FleetRootRuntimeHost:
+            _fail("root_agent_start_activity_invalid")
+        with host._lock:
+            record = host._activities.get(id(activity))
+            if (
+                not host._reconciled
+                or record is None
+                or record.ownership is not activity
+                or record.category is not _ActivityKind.PRINCIPAL_OR_AGENT
+                or record.host_generation != host._host_generation
+                or activity.host_generation != record.host_generation
+                or activity.begin_epoch != record.begin_epoch
+            ):
+                _fail("root_agent_start_activity_invalid")
+            yield
+
+    def _run_job(
+        self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
+    ) -> None:
+        try:
+            timeout = (self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
+            job = _SystemdJobOperations(
+                adapter, mcs_pair, self._observer._owner, timeout=timeout
+            )
+            job.start_unit(unit, "fail")
+            if job.unit_is_active(unit) is not True:
+                _fail("root_agent_start_unit_inactive")
+        except BaseException:
+            adapter.close()
+            raise
+
+    def _wait_for_claim(self, pending: PendingStart) -> None:
+        poller = select.poll()
+        poller.register(self._connection, select.POLLIN)
+        while True:
+            pending.wait_for_submission(deadline_ns=self._deadline_ns)
+            self._require_active()
+            remaining = self._deadline_ns - _pid1_now(self._deadline_ns)
+            # Recheck revocation without closing a socket owned by the send path.
+            events = poller.poll(min((remaining + 999_999) // 1_000_000, 50))
+            if not events:
+                continue
+            flags = events[0][1]
+            if not flags & select.POLLIN or flags & (select.POLLERR | select.POLLNVAL):
+                _fail("root_agent_start_socket_unavailable")
+            return
+
+    def _run_prepared(
+        self, reference: _Pid1UnitReference, pending: PendingStart, mcs_pair: str
+    ) -> None:
+        adapter = _DBusSystemdJobConnection(
+            self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
+        )
+        with ThreadPoolExecutor(max_workers=1) as jobs:
+            try:
+                with self._lock:
+                    self._job_adapter = adapter
+                    if self._closed:
+                        _fail("root_agent_start_attempt_closed")
+                job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
+                self._wait_for_claim(pending)
+                pending.wait_for_submission(deadline_ns=self._deadline_ns)
+                self._require_active()
+                post = reference.read_post_start()
+                current = self._source.read_current_binding(
+                    deadline_ns=self._deadline_ns
+                )
+                if (
+                    type(current) is not PendingStartBinding
+                    or current.release is not reference.release
+                ):
+                    _fail("root_agent_start_binding_invalid")
+                self._require_active()
+                serve_connected_agent_start_once(
+                    self._connection,
+                    self._enforcement,
+                    self._linux_operations,
+                    pending,
+                    current,
+                    post,
+                    deadline_ns=self._deadline_ns,
+                )
+                job.result(
+                    timeout=(self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
+                )
+            finally:
+                try:
+                    closed = adapter.close_and_wait(self._deadline_ns / 10**9)
+                except Exception:
+                    closed = False
+            if not closed:
+                _fail("root_agent_start_job_cleanup_unconfirmed")
+
+    def _run(self) -> None:
+        deadline_ns = self._deadline_ns
+        self._require_active()
+        _pid1_now(deadline_ns)
+        _require_connected_agent_start_socket(self._connection)
+        binding = self._source.read_current_binding(deadline_ns=deadline_ns)
+        if (
+            type(binding) is not PendingStartBinding
+            or binding.release is not self._pin.release
+        ):
+            _fail("root_agent_start_binding_invalid")
+        mcs_pair = binding.identity.mcs_pair
+        with (
+            self._observer.lease_start_unit(
+                mcs_pair, self._pin, deadline_ns=deadline_ns
+            ) as reference,
+            self._source.lease_home_parent(deadline_ns=deadline_ns) as (
+                parent_fd,
+                parent_identity,
+            ),
+            PendingStart._from_prepared_state_directory(
+                binding,
+                reference.pre_start,
+                parent_fd,
+                parent_identity,
+                deadline_ns=deadline_ns,
+                operations=self._home_operations,
+                effect_guard=self._effect_guard,
+            ) as pending,
+        ):
+            self._require_active()
+            reference.require_pre_start_current()
+            self._run_prepared(reference, pending, mcs_pair)
+
+    def run(self) -> tuple[int, str, str]:
+        if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
+            return _unavailable_dynamic_teamlead_control2_result()
+        with self._lock:
+            if self._used or self._closed or not self._resources._take():
+                return _unavailable_dynamic_teamlead_control2_result()
+            self._used = True
+        try:
+            with self._connection:
+                try:
+                    self._run()
+                finally:
+                    try:
+                        if not self._observer._reference_attempted:
+                            self._observer._connection.close()
+                    finally:
+                        if self._job_adapter is None:
+                            self._job_bus.close()
+            with self._lock:
+                if self._closed:
+                    return _unavailable_dynamic_teamlead_control2_result()
+                with self._effect_guard():
+                    _pid1_now(self._deadline_ns)
+                    return _started_dynamic_teamlead_control2_result()
+        except Exception:
+            return _unavailable_dynamic_teamlead_control2_result()
 
 
 class TrustedPrincipalGrantConsumer:

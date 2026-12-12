@@ -1,14 +1,17 @@
 """Private wire integration. No real PID1 authority, SELinux policy or unit starts."""
 
-from concurrent.futures import Future, ThreadPoolExecutor
+from array import array
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import replace
+from hashlib import sha256
 import os
 from pathlib import Path
 from queue import Empty, Queue
 import select
 import socket
 from threading import Event, Thread
-from time import monotonic, monotonic_ns
+from time import monotonic_ns
 from types import SimpleNamespace
 
 import dbus
@@ -20,13 +23,7 @@ import pytest
 
 from the_hive import fleet_home_broker_seqpacket as seqpacket
 from the_hive import fleet_root_system_bus as system_bus
-from the_hive.dynamic_teamlead_pending_start import (
-    PendingStart,
-    PendingStartBinding,
-    PendingStartError,
-)
-from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
-from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
+from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
     receive_attested_agent_start,
@@ -119,6 +116,12 @@ class _PrivateStartManager(PrivateManager):
             message.get_type() != MESSAGE_TYPE_METHOD_CALL
             or message.get_sender() != self.observer_sender
         ):
+            if (
+                message.get_type() == MESSAGE_TYPE_METHOD_CALL
+                and message.get_sender() == self.job_sender
+                and message.get_member() == "StartUnit"
+            ):
+                self.started_us = monotonic_ns() // 1000
             return super()._record(connection, message)
         try:
             self._answer_observer(message)
@@ -208,6 +211,7 @@ class _ObserverConnection:
         self.names = []
         self.credentials_checks = 0
         self.closes = 0
+        self.fail_close = False
 
     def send_message_with_reply_and_block(self, request, timeout):
         if request.get_member() == "GetConnectionCredentials":
@@ -229,6 +233,8 @@ class _ObserverConnection:
     def close(self):
         self.closes += 1
         self.bus.close()
+        if self.fail_close:
+            raise OSError("observer teardown could not be confirmed")
 
 
 class _ObserverProcess(Pid1ProcessOperations):
@@ -316,77 +322,222 @@ def _observed_stat(observed):
     )
 
 
+class _PreparedStartSource:
+    def __init__(self, selection, parent):
+        self.selection = selection
+        self.parent = parent
+        self.binding_reads = 0
+        self.parent_closes = []
+        self.after_preparation = lambda selection: selection
+
+    def read_current_binding(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        self.binding_reads += 1
+        if self.binding_reads > 1:
+            return self.after_preparation(self.selection)
+        return self.selection
+
+    @contextmanager
+    def lease_home_parent(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        fd = os.open(self.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        observed = _fd_stat(fd)
+        try:
+            yield fd, DirectoryIdentity(observed.dev, observed.ino, observed.mode)
+        finally:
+            os.close(fd)
+            self.parent_closes.append(fd)
+
+
+def _assert_no_agent_start_reply(client):
+    readable = select.poll()
+    readable.register(client, select.POLLIN)
+    assert readable.poll(3_000)
+    try:
+        data, ancillary, *_ = client.recvmsg(
+            4096, socket.CMSG_SPACE(4), socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        )
+    except ConnectionResetError:
+        return
+    for level, kind, payload in ancillary:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            rights = array("i")
+            rights.frombytes(payload)
+            for fd in rights:
+                os.close(fd)
+    assert data == b"" and ancillary == [], "a revoked claim received a packet or FD"
+
+
 @pytest.mark.parametrize(
-    "cancel", [False, True], ids=["early-claim", "cancel-before-start"]
+    "outcome",
+    [
+        "early-claim",
+        "close-fresh",
+        "registry-loss-subscribe",
+        "registry-loss-peer",
+        "registry-loss-after-send-commit",
+        "cancel-before-start",
+        "close-before-packet",
+        "name-loss",
+        "binding-drift",
+        "failed-job",
+        "teardown",
+    ],
 )
-def test_private_ref_dispatch_and_agent_start_share_one_prepared_attempt(
-    attempt_authority, tmp_path, monkeypatch, cancel
+def test_private_root_owner_runs_one_prepared_attempt(
+    attempt_authority, tmp_path, monkeypatch, outcome
 ):
     manager = attempt_authority
     observer_connection = _ObserverConnection(manager)
+    observer_connection.fail_close = outcome == "teardown"
     observer_process = _ObserverProcess()
     socket_process = _SocketProcess(manager.pidfd_key)
+    host = reconciled_host()
     runner_units = RootHostParticipantBinding(
         RootHostParticipant.RUNNER_UNITS, GENERATION
     )
     observer = system_bus._Pid1StartObserver(
-        observer_connection,
-        manager.owner,
-        reconciled_host(),
-        runner_units,
-        process=observer_process,
+        observer_connection, manager.owner, host, runner_units, process=observer_process
     )
-    pin = system_bus._Pid1UnitReleasePin(SPEC, UNIT, PID1_FRAGMENT, PID1_DROP_INS)
     agent_end, broker_end = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    root = tmp_path / "authority"
+    root.mkdir(mode=0o700)
+    parent = tmp_path / "prepared"
+    parent.mkdir(mode=0o700)
+    home_path = parent / f"the-hive-agent-{MCS}"
+    home_path.mkdir(mode=0o700)
+    original_home = _observed_stat(home_path.stat())
+    home = DirectoryIdentity(original_home.dev, original_home.ino, original_home.mode)
+    expected_root_files = {root.stat().st_ino}
+    file_specs = []
+    for path in (PID1_FRAGMENT, *PID1_DROP_INS):
+        target = root / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"# fixture installer source\n"
+        target.write_bytes(payload)
+        target.chmod(0o644)
+        expected_root_files.add(target.stat().st_ino)
+        file_specs.append(
+            system_bus._Pid1UnitFileSpec(
+                path,
+                0o644,
+                sha256(payload).hexdigest(),
+                "host" if path == PID1_DROP_INS[0] else "release",
+            )
+        )
+    role = next(entry for entry in SPEC.payloads if entry.role == "systemd_units")
+    profile = system_bus._Pid1UnitFileProfile(
+        UNIT, role.sha256, file_specs[0], tuple(file_specs[1:])
+    )
+    native_fstat = os.fstat
 
-    def fixture_label(socket_options):
-        assert socket_options._connection is broker_end
+    def unit_fixture_ownership(fd):
+        observed = native_fstat(fd)
+        if observed.st_ino not in expected_root_files:
+            return observed
+        return SimpleNamespace(
+            **{
+                name: getattr(observed, name)
+                for name in (
+                    "st_dev",
+                    "st_ino",
+                    "st_mode",
+                    "st_nlink",
+                    "st_size",
+                    "st_mtime_ns",
+                    "st_ctime_ns",
+                )
+            },
+            st_uid=0,
+            st_gid=0,
+        )
+
+    monkeypatch.setattr(system_bus.os, "fstat", unit_fixture_ownership)
+
+    def lose_registry():
+        host.mark_participant_lost(
+            RootHostParticipantBinding(RootHostParticipant.FLEET_REGISTRY, GENERATION)
+        )
+
+    def observe_peer_label(_options):
+        if outcome == "registry-loss-peer":
+            lose_registry()
         return f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode() + b"\0"
 
     monkeypatch.setattr(
         seqpacket._ConnectedSeqpacketSocketOptions,
         "peer_security_context",
-        fixture_label,
+        observe_peer_label,
     )
-    tmp_path.chmod(0o700)
-    original_home = _observed_stat(tmp_path.stat())
-    home = DirectoryIdentity(original_home.dev, original_home.ino, original_home.mode)
+    entered_send = Event()
+    release_send = Event()
+    if outcome == "registry-loss-after-send-commit":
+        native_scm = seqpacket._ConnectedAgentStartSender.send_agent_start
+
+        def hold_committed_sender(sender, payload, home_fd, *, deadline_ns):
+            entered_send.set()
+            assert release_send.wait(3)
+            return native_scm(sender, payload, home_fd, deadline_ns=deadline_ns)
+
+        monkeypatch.setattr(
+            seqpacket._ConnectedAgentStartSender,
+            "send_agent_start",
+            hold_committed_sender,
+        )
     snapshot = registry_snapshot()
     (principal,) = snapshot.runtime_principals
     identity = BrokerIdentity(
         principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4
     )
-    binding = PendingStartBinding(
+    selection = PendingStartBinding(
         SPEC,
         snapshot.generation,
         principal.principal_id,
         identity,
         home,
         "e" * 64,
-        _UID,
-        _GID,
+        65534,
+        65534,
         _EXECUTABLE,
     )
-    deadline_ns = monotonic_ns() + 8_000_000_000
-    opened_home = []
+    source = _PreparedStartSource(selection, parent)
+    binding_read = Event()
+    release_binding = Event()
+    if outcome == "name-loss":
+
+        def hold_binding(current_binding):
+            binding_read.set()
+            assert release_binding.wait(3)
+            return current_binding
+
+        source.after_preparation = hold_binding
+    elif outcome == "binding-drift":
+        source.after_preparation = lambda current: replace(
+            current, preparation_ref="f" * 64
+        )
+    opened_home = set()
     closed_home = []
+
+    def project_home_stat(fd):
+        actual = _observed_stat(native_fstat(fd))
+        if (actual.dev, actual.ino) == (home.dev, home.ino):
+            opened_home.add(fd)
+            return FdStat(actual.dev, actual.ino, actual.mode, 65534, 65534)
+        return FdStat(actual.dev, actual.ino, actual.mode, 0, 0)
 
     def close_home(fd):
         closed_home.append(fd)
         os.close(fd)
 
     pending_operations = SimpleNamespace(
-        monotonic_ns=monotonic_ns, fstat=_fd_stat, close=close_home
+        monotonic_ns=monotonic_ns, fstat=project_home_stat, close=close_home
     )
-    prepared = Future()
-    exchanged = Future()
-    simulated_start_ready = Event()
-    release_reference = Event()
-    listener_waiting = Event()
+    deadline_ns = monotonic_ns() + 8_000_000_000
+    activity = host.begin_principal_or_agent()
     job_handoffs = []
     job_closes = []
-    native_send = manager.client.send_message_with_reply
     native_close = manager.client.close
+    native_send = manager.client.send_message_with_reply
 
     def audit_job_send(message, *args, **kwargs):
         result = native_send(message, *args, **kwargs)
@@ -401,159 +552,210 @@ def test_private_ref_dispatch_and_agent_start_share_one_prepared_attempt(
     monkeypatch.setattr(manager.client, "send_message_with_reply", audit_job_send)
     monkeypatch.setattr(manager.client, "close", audit_job_close)
 
-    def root_listener():
-        try:
-            with observer.lease_start_unit(
-                MCS, pin, deadline_ns=deadline_ns
-            ) as reference:
-                assert reference.pre_start.prior_invocation_id is None
-                assert reference.release is SPEC
-                home_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-                opened_home.append(home_fd)
-                pending = PendingStart(
-                    binding,
-                    reference.pre_start,
-                    home_fd,
-                    deadline_ns=deadline_ns,
-                    operations=pending_operations,
-                )
-                prepared.set_result(pending)
-                try:
-                    listener_waiting.set()
-                    pending.wait_for_submission(deadline_ns=deadline_ns)
-                    assert simulated_start_ready.wait(3)
-                    post = reference.read_post_start()
-                    assert post.main_process == PidfdIdentity(_PID, _START_TICKS)
-                    envelope = seqpacket.serve_connected_agent_start_once(
-                        broker_end,
-                        SimpleNamespace(selinux_enforcing=lambda: True),
-                        socket_process,
-                        pending,
-                        binding,
-                        post,
-                        deadline_ns=deadline_ns,
-                    )
-                    exchanged.set_result(envelope)
-                    assert release_reference.wait(3)
-                finally:
-                    pending.abort()
-        except BaseException as exc:
-            if not prepared.done():
-                prepared.set_exception(exc)
-            if not exchanged.done():
-                exchanged.set_exception(exc)
-            raise
-        finally:
-            if broker_end.fileno() >= 0:
-                broker_end.close()
-
     def agent_client():
         expected = AgentStartExpectation(
             SPEC, UNIT, MCS, INVOCATION.hex(), *_CGROUP, _EXECUTABLE, home
         )
-        # The anonymous pair is exclusive to this fixture, including its broker end.
         operations = SeqpacketAgentStartClientOperations(
             agent_end, deadline_ns=deadline_ns
         )
         with receive_attested_agent_start(_CLAIM, expected, operations) as received:
             copy_fd = received.fd
             assert not os.get_inheritable(copy_fd)
-            assert _fd_stat(copy_fd) == original_home
-            assert received.envelope == exchanged.result(timeout=3)
+            assert _observed_stat(native_fstat(copy_fd)) == original_home
+            assert received.envelope.request_id == _CLAIM.request_id
         with pytest.raises(OSError):
-            os.fstat(copy_fd)
+            native_fstat(copy_fd)
 
-    with agent_end, broker_end, ThreadPoolExecutor(max_workers=3) as pool:
-        listener = pool.submit(root_listener)
-        pending = None
-        adapter = None
+    with agent_end, ThreadPoolExecutor(max_workers=3) as pool:
+        root_fd = os.open(root, os.O_DIRECTORY | os.O_CLOEXEC)
+        attempt = None
+        root_result = None
         try:
-            pending = prepared.result(timeout=3)
-            assert manager.reference_held and listener_waiting.wait(3)
-            adapter = _DBusSystemdJobConnection(
-                manager.client, manager.owner, MCS, pending_start=pending
-            )
-            job = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=5)
-            start = pool.submit(job.start_unit, UNIT, "fail")
-            subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
-            if cancel:
-                claim_wire = encode_chpb_message(_CLAIM)
-                assert agent_end.send(claim_wire) == len(claim_wire)
-                pending.abort()
-                manager.reply(subscribe)
-                with pytest.raises(PendingStartError, match="submission_unavailable"):
-                    listener.result(timeout=3)
-                with pytest.raises(ValueError):
-                    start.result(timeout=3)
-                assert adapter.close_and_wait(monotonic() + 3)
-                with pytest.raises(Empty):
-                    manager.calls.get_nowait()
-                assert not job_handoffs
-                assert not observer_process.pids and not socket_process.socket_pidfds
-                assert broker_end.fileno() == -1
-                try:
-                    data, ancillary, *_ = agent_end.recvmsg(
-                        1,
-                        socket.CMSG_SPACE(4),
-                        socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
-                    )
-                except ConnectionResetError:
-                    pass
-                else:
-                    assert data == b"" and ancillary == []
-            else:
-                agent = pool.submit(agent_client)
-                readable = select.poll()
-                readable.register(broker_end, select.POLLIN)
-                assert readable.poll(3_000) == [(broker_end.fileno(), select.POLLIN)]
-                assert not exchanged.done() and not job_handoffs
-                manager.reply(subscribe)
-                request = manager.expect(
-                    MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
+            with system_bus._RootAgentStartResources(
+                observer, manager.client, broker_end
+            ) as resources:
+                pin = pool.submit(
+                    observer.qualify_unit_release_pin,
+                    root_fd,
+                    SPEC,
+                    profile,
+                    MCS,
+                    deadline_ns=deadline_ns,
+                ).result(timeout=3)
+                attempt = system_bus._RootAgentStartAttempt(
+                    source,
+                    activity,
+                    resources,
+                    pin,
+                    SimpleNamespace(selinux_enforcing=lambda: True),
+                    socket_process,
+                    pending_operations,
+                    deadline_ns=deadline_ns,
                 )
-                assert request.get_serial() > 0
-                submitted = pending.wait_for_submission(deadline_ns=deadline_ns)
-                assert job_handoffs == [request.get_serial()]
-                manager.started_us = max(monotonic_ns() // 1000, submitted // 1000 + 1)
-                simulated_start_ready.set()
-                try:
-                    agent.result(timeout=3)
-                except Exception:
-                    exchanged.result(timeout=3)
-                    raise
-                assert not start.done()
-                assert manager.reference_held
-                assert manager.observe_methods.count("GetUnitByPIDFD") == 2
-                assert len(socket_process.socket_pidfds) == 1
-                assert ("pidfd_open", _PID, 0) not in socket_process.calls
-                assert broker_end.fileno() == -1
-                assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
-                manager.reply(request, "o", JOB_PATH)
-                manager.removed(job_id=71, result="failed")
-                manager.removed()
-                assert start.result(timeout=3) is None
-                active = pool.submit(job.unit_is_active, UNIT)
-                reply_active_state(manager, "active")
-                assert active.result(timeout=3) is True
-                release_reference.set()
-                listener.result(timeout=3)
-        finally:
-            simulated_start_ready.set()
-            release_reference.set()
-            if pending is not None:
-                pending.abort()
-            if adapter is not None and manager.client.get_is_connected():
-                adapter.close()
+                if outcome == "close-fresh":
+                    begin_worker = Event()
 
-    assert len(opened_home) == 1 and closed_home == opened_home
+                    def delayed_run():
+                        assert begin_worker.wait(3)
+                        return attempt.run()
+
+                    worker = pool.submit(delayed_run)
+                    assert attempt.run()[1] == "unavailable"
+                    attempt.close()
+                    begin_worker.set()
+                    assert worker.result(timeout=3)[1] == "unavailable"
+                    assert manager.observer.get_is_connected()
+                    assert manager.client.get_is_connected()
+                    assert broker_end.fileno() >= 0
+                    assert observer_connection.closes == 0 and not job_closes
+                else:
+                    root_result = pool.submit(attempt.run)
+                    subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+                    assert manager.reference_held
+
+                    if outcome in {
+                        "cancel-before-start",
+                        "name-loss",
+                        "binding-drift",
+                        "close-before-packet",
+                        "registry-loss-subscribe",
+                        "registry-loss-peer",
+                    }:
+                        if outcome != "close-before-packet":
+                            packet = encode_chpb_message(_CLAIM)
+                            assert agent_end.send(packet) == len(packet)
+                        if outcome == "cancel-before-start":
+                            attempt.close()
+                        if outcome == "registry-loss-subscribe":
+                            lose_registry()
+                        manager.reply(subscribe)
+                        if outcome not in {
+                            "cancel-before-start",
+                            "registry-loss-subscribe",
+                        }:
+                            request = manager.expect(
+                                MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
+                            )
+                            assert request.get_serial() > 0
+                        if outcome == "close-before-packet":
+                            attempt.close()
+                        if outcome == "name-loss":
+                            assert binding_read.wait(3)
+                            host.mark_participant_lost(
+                                RootHostParticipantBinding(
+                                    RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
+                                )
+                            )
+                            attempt.close()
+                            release_binding.set()
+                        if outcome == "registry-loss-peer":
+                            _assert_no_agent_start_reply(agent_end)
+                        assert root_result.result(timeout=3) == (
+                            2,
+                            "unavailable",
+                            "dynamic_teamlead_runtime_unavailable",
+                        )
+                        assert len(job_handoffs) == (
+                            0
+                            if outcome
+                            in {"cancel-before-start", "registry-loss-subscribe"}
+                            else 1
+                        )
+                        if outcome not in {"binding-drift", "registry-loss-peer"}:
+                            assert not socket_process.socket_pidfds
+                        with pytest.raises(Empty):
+                            manager.calls.get_nowait()
+                        if outcome != "registry-loss-peer":
+                            _assert_no_agent_start_reply(agent_end)
+                    else:
+                        agent = pool.submit(agent_client)
+                        readable = select.poll()
+                        readable.register(broker_end, select.POLLIN)
+                        assert readable.poll(3_000) == [
+                            (broker_end.fileno(), select.POLLIN)
+                        ]
+                        assert not job_handoffs
+                        manager.reply(subscribe)
+                        request = manager.expect(
+                            MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
+                        )
+                        committed_loss = outcome == "registry-loss-after-send-commit"
+                        if committed_loss:
+                            assert entered_send.wait(3)
+                            pool.submit(lose_registry).result(timeout=2)
+                            attempt.close()
+                            release_send.set()
+                        agent.result(timeout=3)
+                        assert job_handoffs == [request.get_serial()]
+                        assert manager.observe_methods.count("GetUnitByPIDFD") == 2
+                        assert len(socket_process.socket_pidfds) == 1
+                        assert not any(
+                            call[0] == "pidfd_open" for call in socket_process.calls
+                        )
+                        assert broker_end.fileno() == -1
+                        assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
+                        if not committed_loss:
+                            assert not root_result.done() and manager.reference_held
+                            manager.reply(request, "o", JOB_PATH)
+                            manager.removed(job_id=71, result="failed")
+                            manager.removed(
+                                result="failed" if outcome == "failed-job" else "done"
+                            )
+                            if outcome != "failed-job":
+                                reply_active_state(manager, "active")
+                        expected = (
+                            (2, "started", "none")
+                            if outcome == "early-claim"
+                            else (
+                                2,
+                                "unavailable",
+                                "dynamic_teamlead_runtime_unavailable",
+                            )
+                        )
+                        assert root_result.result(timeout=3) == expected
+                        with pytest.raises(Empty):
+                            manager.calls.get_nowait()
+
+                    assert pool.submit(attempt.run).result(timeout=3) == (
+                        2,
+                        "unavailable",
+                        "dynamic_teamlead_runtime_unavailable",
+                    )
+            if outcome == "close-fresh":
+                assert observer_connection.closes == 1
+                assert not manager.observer.get_is_connected()
+                assert job_closes == [manager.job_sender]
+                assert not manager.client.get_is_connected()
+                assert broker_end.fileno() == -1
+                assert not source.binding_reads and not opened_home and not job_handoffs
+                return
+        finally:
+            try:
+                if attempt is not None:
+                    attempt.close()
+                release_binding.set()
+                release_send.set()
+                if root_result is not None:
+                    root_result.result(timeout=8)
+            finally:
+                os.close(root_fd)
+                host.end_principal_or_agent(activity)
+
+    assert len(source.parent_closes) == 1
+    assert len(closed_home) == 1 and set(closed_home) == opened_home
+    early_cancel = outcome in {
+        "cancel-before-start",
+        "close-before-packet",
+        "registry-loss-subscribe",
+    }
+    assert source.binding_reads == (1 if early_cancel else 2)
     assert observer_process.open_fds == set()
     assert (
         manager.observe_methods.count("RefUnit")
         == manager.observe_methods.count("UnrefUnit")
         == 1
     )
-    assert not manager.reference_held
     assert observer_connection.closes == 1 and not manager.observer.get_is_connected()
-    assert job_closes == [manager.job_sender] and not manager.client.get_is_connected()
-    assert observer_connection.names == [(manager.owner,)] * (2 if cancel else 4)
-    assert observer_connection.credentials_checks == len(observer_connection.names)
+    assert not manager.client.get_is_connected()
+    assert job_closes == [manager.job_sender]
