@@ -575,3 +575,150 @@ def test_native_dial_uses_validated_numeric_address_and_fixed_https_port(monkeyp
                     ("2606:4700::1111", 443),
                 ]
         assert outlet.raw.fileno() == -1
+
+
+@contextmanager
+def _attempt_listener(*, address=("127.0.0.1", 39777), listening=True):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(address)
+        if listening:
+            listener.listen(4)
+        yield listener
+
+
+@contextmanager
+def _attempt(monkeypatch, *, seconds=2, already_cancelled=False):
+    monkeypatch.setattr(proxy, "_dial", _no_upstream)
+    with _attempt_listener() as listener, ThreadPoolExecutor(1) as owner:
+        cancelled = Event()
+        if already_cancelled:
+            cancelled.set()
+        result = owner.submit(
+            proxy.serve_openai_canary_attempt,
+            listener,
+            deadline_ns=monotonic_ns() + int(seconds * 1e9),
+            cancelled=cancelled,
+        )
+        try:
+            yield listener, cancelled, result
+        finally:
+            cancelled.set()
+    assert listener.fileno() == -1
+
+
+@pytest.mark.parametrize("stop", ("cancel", "expiry"))
+def test_canary_attempt_stops_and_drains_a_stalled_native_dns_connection(
+    monkeypatch, tmp_path, stop
+):
+    with _private_resolver(monkeypatch, tmp_path) as (resolver, _):
+        with _attempt(monkeypatch, seconds=0.75 if stop == "expiry" else 3) as (
+            listener,
+            cancelled,
+            result,
+        ):
+            with socket.create_connection(("127.0.0.1", 39777), timeout=1) as client:
+                client.sendall(_request())
+                _status(client)
+                client.sendall(_hello("chatgpt.com"))
+                peer, _ = resolver.accept()
+                with peer:
+                    peer.settimeout(1)
+                    assert _read_dns_query(peer)["parameters"]["name"] == "chatgpt.com."
+                    if stop == "cancel":
+                        cancelled.set()
+                    assert result.result(1) is None
+                    assert listener.fileno() == -1
+                    _assert_closed(peer)
+                    _assert_closed(client)
+
+
+@pytest.mark.parametrize("stop", ("idle_cancel", "expired", "already_cancelled"))
+def test_canary_attempt_releases_listener_without_traffic(monkeypatch, stop):
+    with _attempt(
+        monkeypatch,
+        seconds=-1 if stop == "expired" else 3,
+        already_cancelled=stop == "already_cancelled",
+    ) as (listener, cancelled, result):
+        if stop == "idle_cancel":
+            cancelled.set()
+        assert result.result(1) is None
+        assert listener.fileno() == -1
+
+
+def test_canary_attempt_allows_two_fixed_hosts_and_keeps_third_outside_relay(
+    monkeypatch, tmp_path
+):
+    with _private_resolver(monkeypatch, tmp_path) as (resolver, _):
+        with _attempt(monkeypatch, seconds=4) as (_, cancelled, result):
+            address = ("127.0.0.1", 39777)
+            with (
+                socket.create_connection(address, timeout=1) as chat,
+                socket.create_connection(address, timeout=1) as auth,
+                socket.create_connection(address, timeout=1) as waiting,
+            ):
+                chat.sendall(_request())
+                auth.sendall(_request(b"auth.openai.com:443"))
+                _status(chat)
+                _status(auth)
+                chat.sendall(_hello("chatgpt.com"))
+                auth.sendall(_hello("auth.openai.com"))
+                first, _ = resolver.accept()
+                second, _ = resolver.accept()
+                with first, second:
+                    first.settimeout(1)
+                    second.settimeout(1)
+                    assert {
+                        _read_dns_query(peer)["parameters"]["name"]
+                        for peer in (first, second)
+                    } == {"chatgpt.com.", "auth.openai.com."}
+                    waiting.sendall(_request())
+                    waiting.settimeout(0.1)
+                    with pytest.raises(TimeoutError):
+                        waiting.recv(1)
+                    # A failed connection releases one slot without retrying its DNS.
+                    first.close()
+                    _status(waiting)
+                    cancelled.set()
+                    assert result.result(1) is None
+                    _assert_closed(second)
+                    for client in (chat, auth, waiting):
+                        _assert_closed(client)
+
+
+@pytest.mark.parametrize(
+    ("address", "listening", "inherit"),
+    [
+        (("127.0.0.1", 0), True, False),
+        (("0.0.0.0", 39777), True, False),
+        (("127.0.0.1", 39777), False, False),
+        (("127.0.0.1", 39777), True, True),
+    ],
+)
+def test_canary_attempt_closes_invalid_activation(address, listening, inherit):
+    with _attempt_listener(address=address, listening=listening) as listener:
+        listener.set_inheritable(inherit)
+        with pytest.raises(proxy.CanaryProxyError, match="listener_invalid"):
+            proxy.serve_openai_canary_attempt(
+                listener, deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event()
+            )
+        assert listener.fileno() == -1
+
+
+def test_canary_attempt_closes_udp_activation():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as listener:
+        listener.bind(("127.0.0.1", 39777))
+        with pytest.raises(proxy.CanaryProxyError, match="listener_invalid"):
+            proxy.serve_openai_canary_attempt(
+                listener, deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event()
+            )
+        assert listener.fileno() == -1
+
+
+def test_canary_attempt_closes_invalid_lifetime():
+    with _attempt_listener() as listener:
+        with pytest.raises(proxy.CanaryProxyError, match="lifetime_invalid"):
+            proxy.serve_openai_canary_attempt(
+                listener, deadline_ns=True, cancelled=Event()
+            )
+        assert listener.fileno() == -1

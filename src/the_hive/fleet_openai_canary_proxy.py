@@ -1,6 +1,7 @@
-"""One CONNECT tunnel from the already qualified GPT1 canary listener."""
+"""Attempt-scoped CONNECT tunnels for the already qualified GPT1 canary."""
 
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -12,7 +13,15 @@ import ssl
 import struct
 from threading import Event
 from time import monotonic_ns
+from typing import Final, Literal
 
+OPENAI_CANARY_LISTEN_ADDRESS: Final[tuple[Literal["127.0.0.1"], Literal[39777]]] = (
+    "127.0.0.1",
+    39777,
+)
+
+# The agent can hold a ChatGPT WSS tunnel open while refreshing auth.
+_RELAY_WORKERS = 2
 _HOSTS = {b"chatgpt.com:443": "chatgpt.com", b"auth.openai.com:443": "auth.openai.com"}
 _CONNECTED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
 _HEADER_LIMIT = 4096
@@ -532,3 +541,87 @@ def relay_openai_canary_connection(
                 _forward(client, outlet, deadline_ns, cancelled)
     except OSError:
         raise CanaryProxyError("transport_unavailable") from None
+
+
+def _run_relay_worker(
+    listener: socket.socket, deadline_ns: int, cancelled: Event
+) -> None:
+    try:
+        poller = select.poll()
+        poller.register(listener, select.POLLIN)
+        while True:
+            try:
+                ready = _events(poller, deadline_ns, cancelled)
+            except CanaryProxyError:
+                return
+            if ready.get(listener.fileno()) != select.POLLIN:
+                raise CanaryProxyError("listener_unavailable")
+            try:
+                client, _ = listener.accept()
+            except BlockingIOError:
+                # The other worker can take the pending connection first.
+                continue
+            try:
+                relay_openai_canary_connection(
+                    client,
+                    deadline_ns=deadline_ns,
+                    cancelled=cancelled,
+                    resolve=resolve_openai_canary_ipv4,
+                )
+            except CanaryProxyError:
+                # This connection is terminal. A subsequent accept is independent.
+                continue
+    finally:
+        cancelled.set()
+
+
+def serve_openai_canary_attempt(
+    listener: socket.socket, *, deadline_ns: int, cancelled: Event
+) -> None:
+    """Consume one exclusively transferred activation listener for one attempt.
+
+    The caller must independently qualify the listener's v1/GPT1 activation,
+    boot and lifetime. Use a fresh attempt-local cancellation event and set it
+    on revocation. This function also sets it on worker or owner shutdown. The
+    socket checks qualify the local endpoint, which alone cannot attest its
+    namespace or activation origin. No new listener, lookup source or upstream
+    retry is created. The two workers poll cooperatively and own every accepted
+    connection through completion. Return after cancellation or expiry and
+    after both workers have stopped and the listener has closed.
+    """
+    if type(listener) is not socket.socket:
+        raise CanaryProxyError("listener_invalid")
+    with listener:
+        if type(deadline_ns) is not int or type(cancelled) is not Event:
+            raise CanaryProxyError("lifetime_invalid")
+        try:
+            if (
+                listener.get_inheritable()
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN)
+                != socket.AF_INET
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                != socket.SOCK_STREAM
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_PROTOCOL)
+                != socket.IPPROTO_TCP
+                or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+                or listener.getsockname() != OPENAI_CANARY_LISTEN_ADDRESS
+            ):
+                raise CanaryProxyError("listener_invalid")
+            listener.setblocking(False)
+        except OSError:
+            raise CanaryProxyError("listener_invalid") from None
+        try:
+            _remaining_ms(deadline_ns, cancelled)
+        except CanaryProxyError:
+            return
+
+        with ThreadPoolExecutor(max_workers=_RELAY_WORKERS) as workers:
+            try:
+                running = [
+                    workers.submit(_run_relay_worker, listener, deadline_ns, cancelled)
+                    for _ in range(_RELAY_WORKERS)
+                ]
+                for worker in running:
+                    worker.result()
+            finally:
+                cancelled.set()
