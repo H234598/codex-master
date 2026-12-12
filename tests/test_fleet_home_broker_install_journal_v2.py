@@ -100,6 +100,43 @@ def _assert_restarted_process_denied(root, owner, approved):
             process.close()
 
 
+def test_install_owner_publishes_only_the_first_digest_bound_approval(prepared_install):
+    root, owner, path, _ = prepared_install
+    path.unlink()
+    binding = replace(BINDING, preparation_sha256="d" * 64)
+    approved = journal._activation_journal_bytes(owner, binding, consumed=False)
+    approval_hash = sha256(approved).hexdigest()
+    store = journal._V2InstallActivationJournal(root, owner=owner)
+
+    for rejected, digest in (
+        (binding, "e" * 64),
+        (
+            BINDING,
+            sha256(
+                journal._activation_journal_bytes(owner, BINDING, consumed=False)
+            ).hexdigest(),
+        ),
+    ):
+        with pytest.raises(
+            journal._InstallActivationError,
+            match="install_activation_approval_mismatch",
+        ):
+            store.publish_initial_approval(rejected, expected_approved_sha256=digest)
+        assert not path.exists()
+
+    store.publish_initial_approval(binding, expected_approved_sha256=approval_hash)
+    assert path.read_bytes() == approved
+    assert path.stat().st_mode & 0o777 == 0o600
+    receipt = store.consume(binding, expected_approved_sha256=approval_hash)
+    consumed = path.read_bytes()
+    with pytest.raises(
+        journal._InstallActivationError, match="install_activation_journal_exists"
+    ):
+        store.publish_initial_approval(binding, expected_approved_sha256=approval_hash)
+    assert path.read_bytes() == consumed
+    assert sha256(consumed).hexdigest() == receipt.consumed_sha256
+
+
 def test_v2_install_owner_consumes_exact_prepared_activation_once(prepared_install):
     root, owner, path, approved = prepared_install
     receipt = _consume(root, owner, approved)

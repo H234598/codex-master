@@ -236,6 +236,49 @@ class _V2InstallActivationJournal:
             _JOURNAL, max_bytes=_MAX_JOURNAL_BYTES
         )
 
+    def publish_initial_approval(
+        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
+    ) -> None:
+        """Publish the install owner's independently approved first activation."""
+        approved = _activation_journal_bytes(self._owner, binding, consumed=False)
+        if (
+            binding.preparation_sha256 is None
+            or type(expected_approved_sha256) is not str
+            or sha256(approved).hexdigest() != expected_approved_sha256
+        ):
+            raise _InstallActivationError("install_activation_approval_mismatch")
+        writing = False
+        try:
+            with self._state.existing_pinned_locked(
+                self._owner.lock_identity, exclusive=True
+            ):
+                with self._state._private_parent(_JOURNAL) as (parent, name):
+                    try:
+                        os.stat(name, dir_fd=parent, follow_symlinks=False)
+                    except FileNotFoundError:
+                        pass
+                    else:
+                        raise _InstallActivationError(
+                            "install_activation_journal_exists"
+                        )
+                self._state._verify_held_existing_locks()
+                writing = True
+                self._state.replace_private_bytes(_JOURNAL, approved)
+                if self._read_bytes() != approved:
+                    raise _InstallActivationError(
+                        "install_activation_write_unconfirmed"
+                    )
+        except (OSError, ValueError) as exc:
+            if writing:
+                raise _InstallActivationError(
+                    "install_activation_write_unconfirmed"
+                ) from None
+            if type(exc) is _InstallActivationError:
+                raise
+            raise _InstallActivationError(
+                "install_activation_owner_unavailable"
+            ) from None
+
     def read_approved_binding(
         self,
         release: ControlReleaseSpecV2,
