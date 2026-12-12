@@ -2343,6 +2343,9 @@ class _Pid1StartObserver:
 
 _CONTROL2_BUS_ID = re.compile(r"[0-9a-f]{32}")
 _CONTROL2_CALLER_UNIT = re.compile(r"[A-Za-z0-9_.@:-]{1,240}\.service")
+_CONTROL2_GATEWAY_UNIT = "the-hive-control-gateway.service"
+_CONTROL2_GATEWAY_HELPER = "/usr/libexec/the-hive-control-gateway"
+_CONTROL2_GATEWAY_LABEL = b"system_u:system_r:the_hive_control_t:s0"
 
 
 @dataclass(frozen=True, slots=True)
@@ -2534,6 +2537,137 @@ def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
     if fields != [f"Pid:\t{expected_pid}".encode("ascii")]:
         _fail("control2_requester_pidfd_invalid")
     native.require_alive(pidfd)
+
+
+def _qualify_control2_gateway_boot_permit(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    activation: _activation_journal._V1ActivationBinding,
+    gateway_sender: str,
+    helper: _Pid1UnitFileSpec,
+    *,
+    deadline_ns: int,
+) -> _Control2GatewayInvocationPermit:
+    """Bind the install owner's approved helper to one running Gateway invocation."""
+    observer._require_observation_thread()
+    _pid1_now(deadline_ns)
+    if (
+        type(activation) is not _activation_journal._V1ActivationBinding
+        or activation.boot_id != _control2_boot_id()
+        or type(gateway_sender) is not str
+        or _PID1_UNIQUE_NAME.fullmatch(gateway_sender) is None
+        or type(helper) is not _Pid1UnitFileSpec
+        or helper.path != _CONTROL2_GATEWAY_HELPER
+        or helper.source != "release"
+        or helper.mode not in (0o555, 0o755)
+        or observer._process.read_enforcing() is not True
+    ):
+        _fail("control2_gateway_boot_invalid")
+    _validate_pid1_unit_file_spec(helper)
+    state = observer._host.snapshot()
+    if (
+        state.host_generation != activation.host_generation
+        or state.reconciled is not True
+        or state.admission_stopped
+    ):
+        _fail("control2_gateway_boot_invalid")
+
+    def binding() -> tuple[_Pid1ServiceObservation, int, int]:
+        observer._check_owner(deadline_ns)
+        service = observer._service(_CONTROL2_GATEWAY_UNIT, deadline_ns)
+        command = observer._property(
+            service.object_path, _SERVICE_INTERFACE, "ExecStart", deadline_ns
+        )
+        if (
+            service.control_group != f"/system.slice/{_CONTROL2_GATEWAY_UNIT}"
+            or type(command) is not dbus.Array
+            or len(command) != 1
+            or type(command[0]) is not dbus.Struct
+            or len(command[0]) != 10
+            or command[0][0] != helper.path
+            or type(command[0][1]) is not dbus.Array
+            or tuple(command[0][1]) != (helper.path,)
+            or command[0][2]
+        ):
+            _fail("control2_gateway_boot_invalid")
+        pid, uid = observer._read_unix_identity(
+            gateway_sender, deadline_ns, invalid_code="control2_gateway_boot_invalid"
+        )
+        label = observer._read_daemon(
+            "GetConnectionSELinuxSecurityContext", "ay", (gateway_sender,), deadline_ns
+        )
+        if (
+            pid != service.main_pid
+            or uid == 0
+            or type(label) is not dbus.ByteArray
+            or bytes(label) != _CONTROL2_GATEWAY_LABEL
+        ):
+            _fail("control2_gateway_boot_invalid")
+        return service, pid, uid
+
+    groups = None
+
+    def check_proc(proc_fd: int) -> None:
+        nonlocal groups
+        if observer._process.read_proc_label(proc_fd) != _CONTROL2_GATEWAY_LABEL:
+            _fail("control2_gateway_boot_invalid")
+        observed = observer._process.read_proc_groups(proc_fd)
+        if groups is not None and observed != groups:
+            _fail("control2_gateway_boot_invalid")
+        groups = observed
+
+    service, pid, uid = binding()
+    borrow = partial(_borrow_pid1_fd, deadline_ns, set())
+    with (
+        borrow(observer._process.lease_system_root()) as root_fd,
+        borrow(_lease_control2_requester_pidfd(pid)) as pidfd,
+    ):
+        file_pin = _read_pid1_unit_file(root_fd, helper)
+        process, cgroup_id = observer._checked_main_process(
+            _CONTROL2_GATEWAY_UNIT,
+            service,
+            pidfd,
+            deadline_ns,
+            borrow,
+            check_proc=check_proc,
+        )
+        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
+        if (
+            type(bus_id) is not dbus.String
+            or groups is None
+            or binding() != (service, pid, uid)
+            or _read_pid1_unit_file(root_fd, helper) != file_pin
+        ):
+            _fail("control2_gateway_boot_invalid")
+        permit = _Control2GatewayInvocationPermit(
+            release=activation.release,
+            boot_id=activation.boot_id,
+            admission=RootHostParticipantBinding(
+                RootHostParticipant.SYSTEM_BUS_ADMISSION, state.participant_generation
+            ),
+            host_generation=state.host_generation,
+            bus_id=str(bus_id),
+            service_sender=server.get_unique_name(),
+            gateway_sender=gateway_sender,
+            method=activation.release.system_bus_method,
+            activation_id=activation.activation_id,
+            canary_principal_id=activation.principal_id,
+            role="koenigin",
+            helper_sha256=helper.sha256,
+            unit_name=_CONTROL2_GATEWAY_UNIT,
+            service=service,
+            process=process,
+            cgroup_id=cgroup_id,
+            credentials=_Control2CallerIdentity(
+                pid, uid, groups, _CONTROL2_GATEWAY_LABEL
+            ),
+            expires_at_ns=deadline_ns,
+        )
+        _control2_permit_deadline(permit, activation.release, deadline_ns)
+        _require_control2_bus(server, observer, permit, deadline_ns)
+        _require_control2_pidfd(pidfd, pid)
+        _require_control2_admission(observer._host, permit)
+        return permit
 
 
 @contextmanager

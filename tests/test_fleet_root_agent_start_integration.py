@@ -664,6 +664,120 @@ def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, dr
         assert caught.value.code == "control2_activation_selection_mismatch"
 
 
+@pytest.mark.parametrize("drift", (None, "command", "label", "helper", "pid"))
+def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
+    monkeypatch, drift
+):
+    host = reconciled_host()
+    gateway = ":1.31"
+    service_name = system_bus._CONTROL2_GATEWAY_UNIT
+    label = system_bus._CONTROL2_GATEWAY_LABEL
+    helper = system_bus._Pid1UnitFileSpec(
+        system_bus._CONTROL2_GATEWAY_HELPER, 0o755, "a" * 64, "release"
+    )
+    manager = system_bus._Pid1ServiceObservation(
+        "/org/freedesktop/systemd1/unit/gateway",
+        "b" * 32,
+        106,
+        f"/system.slice/{service_name}",
+        monotonic_ns() - 10_000_000,
+    )
+    activation = activation_journal._V1ActivationBinding(
+        "c" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        7,
+        "d" * 64,
+        "tl-" + "e" * 32,
+    )
+
+    def command(*_args):
+        argv = [dbus.String(helper.path)]
+        if drift == "command":
+            argv.append(dbus.String("foreign"))
+        row = dbus.Struct(
+            (
+                dbus.String(helper.path),
+                dbus.Array(argv),
+                dbus.Boolean(False),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        )
+        return dbus.Array([row])
+
+    @contextmanager
+    def descriptor(fd):
+        yield fd
+
+    def daemon(method, *_args):
+        if method == "GetId":
+            return dbus.String("f" * 32)
+        return dbus.ByteArray(b"foreign" if drift == "label" else label)
+
+    def main_process(unit, service, pidfd, _deadline, _borrow, *, check_proc):
+        assert (unit, service, pidfd) == (service_name, manager, 41)
+        check_proc(43)
+        return system_bus._Pid1StartProcObservation(
+            73, 1000, 1000, manager.control_group
+        ), (1, 8)
+
+    observer = SimpleNamespace(
+        _host=host,
+        _require_observation_thread=lambda: None,
+        _check_owner=lambda _: None,
+        _process=SimpleNamespace(
+            read_enforcing=lambda: True,
+            lease_system_root=lambda: descriptor(40),
+            read_proc_label=lambda _: label,
+            read_proc_groups=lambda _: (1000, 1400),
+        ),
+        _service=lambda *_args: manager,
+        _property=command,
+        _read_unix_identity=lambda *_args, **_kwargs: (
+            107 if drift == "pid" else 106,
+            1000,
+        ),
+        _read_daemon=daemon,
+        _checked_main_process=main_process,
+    )
+    pins = iter(((1, 5), (1, 6 if drift == "helper" else 5)))
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_file", lambda *_args: next(pins))
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: activation.boot_id)
+    monkeypatch.setattr(
+        system_bus, "_lease_control2_requester_pidfd", lambda _: descriptor(41)
+    )
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_args: None)
+    bus_checks = []
+    monkeypatch.setattr(
+        system_bus, "_require_control2_bus", lambda *args: bus_checks.append(args[2])
+    )
+    server = SimpleNamespace(get_unique_name=lambda: ":1.30")
+    args = (server, observer, activation, gateway, helper)
+    deadline = monotonic_ns() + 10**9
+    if drift is None:
+        permit = system_bus._qualify_control2_gateway_boot_permit(
+            *args, deadline_ns=deadline
+        )
+        assert bus_checks == [permit]
+        assert permit.activation_id == activation.activation_id
+        assert permit.helper_sha256 == helper.sha256 and permit.service is manager
+        assert permit.credentials.groups == (1000, 1400)
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            system_bus._qualify_control2_gateway_boot_permit(
+                *args, deadline_ns=deadline
+            )
+        assert caught.value.code == "control2_gateway_boot_invalid"
+        assert not bus_checks
+
+
 def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     unit = "the-hive-home-broker.service"
     invocation = "a" * 32
