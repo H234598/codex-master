@@ -12,6 +12,7 @@ require {
     type security_t;
     type system_dbusd_t;
     type system_dbusd_var_run_t;
+    type systemd_unit_file_t;
     type tmpfs_t;
     type var_run_t;
     attribute domain;
@@ -146,6 +147,11 @@ allow init_t the_hive_v2_managed_unit_t:file { getattr ioctl map open read };
 allowxperm init_t the_hive_v2_managed_unit_t:file ioctl 0x542a;
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_v2_managed_unit_t:service { start status stop };
+# The broker rechecks the digest of the installed Gateway and the configured
+# drop-ins, including the distributor's unmodified systemd service drop-in.
+allow the_hive_home_broker_t the_hive_control_gateway_exec_t:file { getattr open read };
+allow the_hive_home_broker_t systemd_unit_file_t:dir search;
+allow the_hive_home_broker_t systemd_unit_file_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };

@@ -86,6 +86,23 @@ def test_v2_broker_only_observes_cgroup_directory_identity() -> None:
     }
 
 
+def test_v2_broker_rechecks_installed_unit_files_and_gateway_without_execution() -> (
+    None
+):
+    gateway = "the_hive_control_gateway_exec_t"
+    units = "systemd_unit_file_t"
+    assert {
+        rule for rule in _rules() if rule[0] == BROKER and rule[1] in (gateway, units)
+    } == {
+        (BROKER, units, "dir", "search"),
+        *(
+            (BROKER, label, "file", perm)
+            for label in (gateway, units)
+            for perm in ("getattr", "open", "read")
+        ),
+    }
+
+
 def test_v2_relay_reads_only_its_typed_runtime_credential() -> None:
     rules = _rules()
     policy = POLICY.with_suffix(".te").read_text()
