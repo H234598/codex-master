@@ -19,7 +19,7 @@ require {
     class process transition;
     class process2 nnp_transition;
     class file { append create entrypoint execute getattr map open read rename setattr unlink write };
-    class dir { add_name create getattr ioctl open read remove_name rename rmdir search setattr write };
+    class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
     class sock_file { create getattr setattr unlink write };
     class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
     class fd use;
@@ -105,7 +105,8 @@ allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 # Systemd creates the SEQPACKET listener with the broker service context.
 # Linux mediates it through unix_stream_socket, separately from the path label.
 type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
-allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr remove_name search write };
+# PID 1 binds the broker's one ReadWritePaths directory in its service mount namespace.
+allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr mounton remove_name search write };
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
 allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
