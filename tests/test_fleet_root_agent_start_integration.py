@@ -505,6 +505,55 @@ def _on_dispatch(callback, *args, **kwargs):
     return future.result(timeout=3)
 
 
+@pytest.mark.parametrize("loss", ("successor", "disconnect"))
+def test_control2_revokes_admission_before_first_attempt(
+    private_bus, monkeypatch, loss
+):
+    host = reconciled_host()
+    broker = system_bus.HomeBrokerControlService(
+        host,
+        GENERATION,
+        SPEC,
+        private_bus_address=private_bus.address,
+        _control2_only=True,
+    )
+    observed = Event()
+    original = system_bus.HomeBrokerControlService._lose_participant
+
+    def observe_lost(service):
+        original(service)
+        if service is broker:
+            observed.set()
+
+    monkeypatch.setattr(
+        system_bus.HomeBrokerControlService, "_lose_participant", observe_lost
+    )
+    worker = Thread(target=broker.run)
+    worker.start()
+    successor = None
+    try:
+        _on_dispatch(lambda: None)
+        assert broker._control2 is None and host.snapshot().reconciled
+        if loss == "successor":
+            successor = dbus.bus.BusConnection(private_bus.address)
+            assert (
+                successor.request_name(system_bus.BUS_NAME)
+                == dbus.bus.REQUEST_NAME_REPLY_IN_QUEUE
+            )
+            broker._bus.release_name(system_bus.BUS_NAME)
+        else:
+            private_bus.process.terminate()
+            private_bus.process.wait(timeout=5)
+        assert observed.wait(3)
+        assert not broker._active and not host.snapshot().reconciled
+    finally:
+        if successor is not None:
+            successor.close()
+        broker.close()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+
+
 def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
     return system_bus._Control2GatewayInvocationPermit(
         release=SPEC,

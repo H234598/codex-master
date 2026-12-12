@@ -3945,23 +3945,30 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("service_configuration_invalid")
         mainloop = DBusGMainLoop()
         self._system_bus = None
+        bus = name = None
         try:
             if private_bus_address is None:
                 bus = dbus.SystemBus(private=True, mainloop=mainloop)
             else:
                 bus = dbus.bus.BusConnection(private_bus_address, mainloop=mainloop)
-            name = dbus.service.BusName(
-                BUS_NAME,
-                bus=bus,
-                allow_replacement=False,
-                replace_existing=False,
-                do_not_queue=True,
-            )
-        except dbus.DBusException:
-            try:
-                bus.close()
-            except Exception:
-                pass
+            if _control2_only:
+                reply = bus.request_name(BUS_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+                if reply != dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER:
+                    _fail("name_unavailable")
+            else:
+                name = dbus.service.BusName(
+                    BUS_NAME,
+                    bus=bus,
+                    allow_replacement=False,
+                    replace_existing=False,
+                    do_not_queue=True,
+                )
+        except (dbus.DBusException, RootSystemBusError):
+            if bus is not None:
+                try:
+                    bus.close()
+                except Exception:
+                    pass
             _fail("name_unavailable")
         self._bus = bus
         self._name = name
@@ -3995,8 +4002,8 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("control2_dispatch_context_unavailable")
         try:
             if _control2_only:
-                # Retain the claimed name without registering a legacy object.
-                super().__init__(bus_name=name)
+                # The low-level connection owns the name and receives Control2.
+                super().__init__()
             else:
                 super().__init__(bus_name=name, object_path=BUS_PATH)
             self._signal = bus.add_signal_receiver(
@@ -4007,8 +4014,19 @@ class HomeBrokerControlService(dbus.service.Object):
                 path=_DBUS_PATH,
                 arg0=BUS_NAME,
             )
+            if _control2_only:
+                bus.call_on_disconnection(self._control2_disconnected)
+                if not bus.get_is_connected() or not self._active:
+                    _fail("service_stale")
             if consumer is not None:
                 consumer._bind_service(self)
+        except BaseException:
+            if _control2_only:
+                try:
+                    self._lose_participant()
+                finally:
+                    self._close_service(False)
+            raise
         finally:
             if context is not None:
                 context.release()
@@ -4092,7 +4110,6 @@ class HomeBrokerControlService(dbus.service.Object):
                 path=_DBUS_PATH,
                 arg0=permit.gateway_sender,
             )
-            self._bus.call_on_disconnection(self._control2_disconnected)
             ingress.message_filter = self._control2_message
             self._bus.add_message_filter(ingress.message_filter)
             _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
@@ -4123,7 +4140,7 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _control2_disconnected(self, connection: dbus.bus.BusConnection) -> None:
         if connection is self._bus:
-            self._lose_participant()
+            self.close()
 
     def _expire_control2(self, ingress: _Control2Ingress) -> bool:
         self._revoke_control2(ingress)
@@ -4363,8 +4380,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def _name_owner_changed(self, _name, old_owner, new_owner) -> None:
         unique = self._bus.get_unique_name()
         if str(old_owner) == unique and (
-            not str(new_owner)
-            or (self._control2 is not None and str(new_owner) != unique)
+            not str(new_owner) or (self._control2_only and str(new_owner) != unique)
         ):
             self._lose_participant()
 
