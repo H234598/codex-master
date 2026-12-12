@@ -1,8 +1,8 @@
 """Private wire integration. No real PID1 authority, SELinux policy or unit starts."""
 
 from array import array
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import fcntl
@@ -18,7 +18,11 @@ from time import monotonic_ns
 from types import SimpleNamespace
 
 import dbus
-from dbus.lowlevel import HANDLER_RESULT_HANDLED, MESSAGE_TYPE_METHOD_CALL
+from dbus.lowlevel import (
+    HANDLER_RESULT_HANDLED,
+    MESSAGE_TYPE_METHOD_CALL,
+    MethodCallMessage,
+)
 from dbus.mainloop import NULL_MAIN_LOOP
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -80,7 +84,11 @@ from test_fleet_root_system_bus import (
     PID1_FRAGMENT,
     Pid1ProcessOperations,
     Pid1RawReply,
+    ScriptedOperations,
+    _consumer_for,
+    raw_credentials,
     reconciled_host,
+    release_spec,
 )
 from test_fleet_root_system_bus import private_bus as private_bus
 
@@ -93,6 +101,12 @@ _PID = os.getpid()
 _UID = os.getuid()
 _GID = os.getgid()
 _START_TICKS = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
+_GATEWAY_UNIT = "hive-private-gateway.service"
+_GATEWAY_PATH = MANAGER_PATH + "/unit/hive_2dprivate_2dgateway_2eservice"
+_GATEWAY_GROUP = f"/system.slice/{_GATEWAY_UNIT}"
+_GATEWAY_LABEL = b"system_u:system_r:the_hive_control_t:s0"
+_GATEWAY_GROUPS = tuple(sorted(set(os.getgroups()) | {_GID}))
+_ACTIVATION_ID = "1" * 32
 _CLAIM = AgentStartClaim("CHPB/2", ChpbMessageKind.AGENT_START_CLAIM, "d" * 32)
 _EXECUTABLE = AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64)
 _FOREIGN_CLIENT = """
@@ -145,6 +159,8 @@ class _PrivateStartManager(PrivateManager):
         self.reference_held = False
         self.started_us = None
         self.pidfd_key = pidfd_key
+        self.gateway_started_us = None
+        self.gateway_methods = []
         self.manager.add_message_filter(self._record)
 
     def _record(self, connection, message):
@@ -170,6 +186,13 @@ class _PrivateStartManager(PrivateManager):
         method = request.get_member()
         arguments = request.get_args_list(byte_arrays=True)
         signature = request.get_signature()
+        if self.gateway_started_us is not None and (
+            request.get_path() == _GATEWAY_PATH
+            or (method == "GetUnit" and arguments == [_GATEWAY_UNIT])
+            or (method == "GetUnitByPIDFD" and not self.reference_held)
+        ):
+            self._answer_gateway(request, method, signature, arguments)
+            return
         self.observe_methods.append(method)
         if method == "Get":
             assert self.reference_held
@@ -232,6 +255,41 @@ class _PrivateStartManager(PrivateManager):
             assert method == "GetUnit" and self.reference_held
             self.reply(request, "o", UNIT_PATH)
 
+    def _answer_gateway(self, request, method, signature, arguments):
+        self.gateway_methods.append(method)
+        if method == "Get":
+            assert request.get_interface() == PROPERTIES and signature == "ss"
+            value = {
+                (_UNIT_INTERFACE, "Id"): dbus.String(_GATEWAY_UNIT, variant_level=1),
+                (_UNIT_INTERFACE, "InvocationID"): dbus.ByteArray(
+                    INVOCATION, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "MainPID"): dbus.UInt32(_PID, variant_level=1),
+                (_SERVICE_INTERFACE, "ControlGroup"): dbus.String(
+                    _GATEWAY_GROUP, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "ExecMainStartTimestampMonotonic"): dbus.UInt64(
+                    self.gateway_started_us, variant_level=1
+                ),
+            }[tuple(arguments)]
+            self.reply(request, "v", value)
+            return
+        assert request.get_path() == MANAGER_PATH and request.get_interface() == MANAGER
+        if method == "GetUnit":
+            assert signature == "s" and arguments == [_GATEWAY_UNIT]
+            self.reply(request, "o", _GATEWAY_PATH)
+            return
+        assert method == "GetUnitByPIDFD" and signature == "h"
+        (received,) = arguments
+        fd = received.take()
+        try:
+            assert _pidfd_key(fd) == self.pidfd_key
+        finally:
+            os.close(fd)
+        self.reply(
+            request, "osay", _GATEWAY_PATH, _GATEWAY_UNIT, dbus.ByteArray(INVOCATION)
+        )
+
     def close(self):
         for bus in (self.observer, self.client, self.manager):
             if bus.get_is_connected():
@@ -251,16 +309,22 @@ class _ObserverConnection:
     def send_message_with_reply_and_block(self, request, timeout):
         method = request.get_member()
         assert method != "GetConnectionCredentials"
-        if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
-            assert request.get_destination() == "org.freedesktop.DBus"
-            assert request.get_signature() == "s"
-            assert request.get_args_list() == [self.owner]
-            value = dbus.UInt32(1 if method == "GetConnectionUnixProcessID" else 0)
-            return Pid1RawReply("org.freedesktop.DBus", "u", (value,))
+        if request.get_destination() == "org.freedesktop.DBus":
+            if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
+                assert request.get_signature() == "s"
+                if request.get_args_list() == [self.owner]:
+                    value = dbus.UInt32(
+                        1 if method == "GetConnectionUnixProcessID" else 0
+                    )
+                    return Pid1RawReply("org.freedesktop.DBus", "u", (value,))
+            if method == "GetConnectionSELinuxSecurityContext":
+                return Pid1RawReply(
+                    "org.freedesktop.DBus", "ay", (dbus.ByteArray(_GATEWAY_LABEL),)
+                )
         reply = self.bus.send_message_with_reply_and_block(request, timeout)
         if method == "GetNameOwner":
-            assert request.get_args_list() == [SYSTEMD]
-            self.names.append(tuple(map(str, reply.get_args_list())))
+            if request.get_args_list() == [SYSTEMD]:
+                self.names.append(tuple(map(str, reply.get_args_list())))
         return reply
 
     def close(self):
@@ -276,6 +340,27 @@ class _ObserverProcess(Pid1ProcessOperations):
         self._next_fd = 10_000
         self.process_fields = [(_START_TICKS, _UID, _GID, _GROUP)] * 2
         self.stats = [_CGROUP, _CGROUP]
+
+    def observe_gateway(self):
+        self.process_fields[:0] = [(_START_TICKS, _UID, _GID, _GATEWAY_GROUP)] * 2
+        self.stats[:0] = [_CGROUP, _CGROUP]
+        self.alive[:0] = [True, True]
+
+    def read_proc_label(self, fd):
+        assert fd in self.open_fds
+        return _GATEWAY_LABEL
+
+    def read_proc_groups(self, fd):
+        assert fd in self.open_fds
+        return _GATEWAY_GROUPS
+
+    def require_alive(self, pidfd):
+        # The gateway reader uses a native pidfd leased by the qualifier.
+        if pidfd in self.open_fds:
+            return super().require_alive(pidfd)
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        assert not poller.poll(0)
 
     @contextmanager
     def lease_pidfd(self, pid):
@@ -409,11 +494,132 @@ def _assert_no_agent_start_reply(client):
     assert data == b"" and ancillary == [], "a revoked claim received a packet or FD"
 
 
+def _on_dispatch(callback, *args, **kwargs):
+    future = Future()
+
+    def run():
+        try:
+            assert GLib.MainContext.default().is_owner()
+            future.set_result(callback(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return GLib.SOURCE_REMOVE
+
+    GLib.idle_add(run)
+    return future.result(timeout=3)
+
+
+def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
+    return system_bus._Control2GatewayInvocationPermit(
+        release=SPEC,
+        boot_id=system_bus._control2_boot_id(),
+        admission=RootHostParticipantBinding(
+            RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
+        ),
+        host_generation=host.snapshot().host_generation,
+        bus_id=str(
+            broker._bus.call_blocking(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetId",
+                "",
+                (),
+            )
+        ),
+        service_sender=broker._bus.get_unique_name(),
+        gateway_sender=gateway.get_unique_name(),
+        method=system_bus.BUS_METHOD,
+        activation_id=_ACTIVATION_ID,
+        canary_principal_id=principal,
+        role="koenigin",
+        helper_sha256="3" * 64,
+        unit_name=_GATEWAY_UNIT,
+        service=system_bus._Pid1ServiceObservation(
+            _GATEWAY_PATH,
+            INVOCATION.hex(),
+            _PID,
+            _GATEWAY_GROUP,
+            manager.gateway_started_us * 1000,
+        ),
+        process=system_bus._Pid1StartProcObservation(
+            _START_TICKS, _UID, _GID, _GATEWAY_GROUP
+        ),
+        cgroup_id=_CGROUP,
+        credentials=system_bus._Control2CallerIdentity(
+            _PID, _UID, _GATEWAY_GROUPS, _GATEWAY_LABEL
+        ),
+        expires_at_ns=deadline_ns,
+    )
+
+
+def _control2_request(interface=SPEC.system_bus_interface):
+    return MethodCallMessage(
+        system_bus.BUS_NAME, system_bus.BUS_PATH, interface, system_bus.BUS_METHOD
+    )
+
+
+def _call_control2(gateway):
+    reply = gateway.send_message_with_reply_and_block(_control2_request(), 5)
+    assert reply.get_signature() == "uss"
+    return tuple(reply.get_args_list())
+
+
+def _start_control2(gateway):
+    future = Future()
+
+    def received(reply):
+        try:
+            assert reply.get_signature() == "uss"
+            future.set_result(tuple(reply.get_args_list()))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    gateway.send_message_with_reply(
+        _control2_request(), received, timeout_s=5, require_main_loop=True
+    )
+    return future
+
+
+def _assert_unclaimed_rejections(private_bus, broker, gateway):
+    refused = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+    foreign = dbus.bus.BusConnection(private_bus.address)
+    try:
+        assert _call_control2(foreign) == refused
+    finally:
+        foreign.close()
+    with open("/dev/null", "rb") as harmless:
+        wrong = _control2_request()
+        wrong.append(harmless.fileno(), signature="h")
+        assert (
+            tuple(gateway.send_message_with_reply_and_block(wrong, 2).get_args_list())
+            == refused
+        )
+    no_reply = _control2_request()
+    no_reply.set_no_reply(True)
+    gateway.send_message(no_reply)
+    with pytest.raises(dbus.DBusException, match="service_stale"):
+        gateway.send_message_with_reply_and_block(
+            _control2_request(system_bus.BUS_INTERFACE), 2
+        )
+    assert broker._control2.claimed is False
+
+
 @pytest.mark.parametrize(
     "outcome",
     [
         "early-claim",
         "pool-selection",
+        "pool-control2",
+        "pool-control2-canary",
+        "pool-control2-gateway-loss",
+        "pool-control2-service-loss",
+        "pool-control2-expire-fresh",
+        "pool-control2-close-fresh",
+        "pool-control2-late-host-loss",
+        "pool-control2-pidfd-before-start",
+        "pool-control2-pidfd-before-scm",
+        "pool-control2-pidfd-before-reply",
         "pool-stale",
         "pool-binding-generation",
         "pool-disabled",
@@ -455,12 +661,16 @@ def _assert_no_agent_start_reply(client):
     ],
 )
 def test_private_root_owner_runs_one_prepared_attempt(
-    attempt_authority, tmp_path, monkeypatch, outcome
+    attempt_authority, private_bus, tmp_path, monkeypatch, outcome
 ):
     manager = attempt_authority
+    control2 = outcome.startswith("pool-control2")
     observer_connection = _ObserverConnection(manager)
     observer_connection.fail_close = outcome == "teardown"
     observer_process = _ObserverProcess()
+    if control2:
+        manager.gateway_started_us = monotonic_ns() // 1000
+        observer_process.observe_gateway()
     socket_process = _SocketProcess(manager.pidfd_key)
     host = reconciled_host()
     runner_units = RootHostParticipantBinding(
@@ -627,6 +837,8 @@ def test_private_root_owner_runs_one_prepared_attempt(
         )
 
     def observe_peer_label(_options):
+        if outcome == "pool-control2-pidfd-before-scm":
+            gateway_exited.set()
         if outcome in {"registry-loss-peer", "pool-host-loss"}:
             lose_registry()
         return f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode() + b"\0"
@@ -690,6 +902,16 @@ def test_private_root_owner_runs_one_prepared_attempt(
     pool_selection = outcome.startswith("pool-")
     pool_denied_before_effect = pool_selection and outcome not in {
         "pool-selection",
+        "pool-control2",
+        "pool-control2-canary",
+        "pool-control2-gateway-loss",
+        "pool-control2-service-loss",
+        "pool-control2-expire-fresh",
+        "pool-control2-close-fresh",
+        "pool-control2-late-host-loss",
+        "pool-control2-pidfd-before-start",
+        "pool-control2-pidfd-before-scm",
+        "pool-control2-pidfd-before-reply",
         "pool-bytes-drift",
         "pool-lock-drift",
         "pool-host-loss",
@@ -789,13 +1011,58 @@ def test_private_root_owner_runs_one_prepared_attempt(
         monotonic_ns=monotonic_ns, fstat=project_home_stat, close=close_home
     )
     deadline_ns = monotonic_ns() + 8_000_000_000
-    activity = host.begin_principal_or_agent()
+    activity = None if control2 else host.begin_principal_or_agent()
     job_handoffs = []
     job_closes = []
+    gateway_exited = Event()
+    gateway_fds = []
+    gateway_closed = []
+    guarded_checks = []
+    if control2:
+        lease_pidfd = system_bus._lease_control2_requester_pidfd
+        native_poll = select.poll
+
+        @contextmanager
+        def audit_gateway_pidfd(pid):
+            with lease_pidfd(pid) as fd:
+                assert (
+                    not os.get_inheritable(fd) and _pidfd_key(fd) == manager.pidfd_key
+                )
+                gateway_fds.append(fd)
+                yield fd
+            gateway_closed.append(fd)
+
+        class AuditGatewayPoll:
+            def __init__(self):
+                self.poller = native_poll()
+                self.gateway = None
+
+            def register(self, fd, events):
+                if fd in gateway_fds and fd not in gateway_closed:
+                    self.gateway = fd
+                self.poller.register(fd, events)
+
+            def poll(self, timeout):
+                result = self.poller.poll(timeout)
+                if self.gateway is not None and host._lock.locked():
+                    assert timeout == 0
+                    assert not result and not gateway_closed
+                    guarded_checks.append(self.gateway)
+                    if gateway_exited.is_set():
+                        return [(self.gateway, select.POLLIN)]
+                return result
+
+        monkeypatch.setattr(
+            system_bus, "_lease_control2_requester_pidfd", audit_gateway_pidfd
+        )
+        monkeypatch.setattr(select, "poll", AuditGatewayPoll)
     native_close = manager.client.close
     native_send = manager.client.send_message_with_reply
 
     def audit_job_send(message, *args, **kwargs):
+        if message.get_member() == "StartUnit" and control2:
+            assert host._lock.locked() and guarded_checks and not gateway_closed
+            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
         result = native_send(message, *args, **kwargs)
         if message.get_member() == "StartUnit":
             job_handoffs.append(message.get_serial())
@@ -827,7 +1094,13 @@ def test_private_root_owner_runs_one_prepared_attempt(
         with pytest.raises(OSError):
             native_fstat(copy_fd)
 
-    before_dispatch = {"cancel-before-start", "registry-loss-subscribe"}
+    name_losses = {"pool-control2-gateway-loss", "pool-control2-service-loss"}
+    fresh_control2 = {"pool-control2-expire-fresh", "pool-control2-close-fresh"}
+    before_dispatch = name_losses | {
+        "cancel-before-start",
+        "registry-loss-subscribe",
+        "pool-control2-pidfd-before-start",
+    }
     before_accept = before_dispatch | {"cancel-while-polling"} | revoked_before_gate
     before_post = before_accept | {
         "close-before-packet",
@@ -844,6 +1117,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         "pool-bytes-drift",
         "pool-lock-drift",
         "pool-host-loss",
+        "pool-control2-pidfd-before-scm",
     }
     unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
     with listener, agent_end, ThreadPoolExecutor(max_workers=3) as pool:
@@ -853,10 +1127,17 @@ def test_private_root_owner_runs_one_prepared_attempt(
         attempt = None
         root_result = None
         foreign = None
+        gateway = None
+        broker = None
+        completion = None
+        replacement_owner = None
         try:
-            with system_bus._RootAgentStartResources(
-                observer, manager.client
-            ) as resources:
+            with ExitStack() as cleanup:
+                resources = system_bus._RootAgentStartResources(
+                    observer, manager.client
+                )
+                if not control2:
+                    cleanup.enter_context(resources)
                 pin = pool.submit(
                     observer.qualify_unit_release_pin,
                     root_fd,
@@ -890,6 +1171,131 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     deadline_ns=deadline_ns,
                     listener=listener,
                 )
+                if control2:
+                    gateway = dbus.bus.BusConnection(
+                        private_bus.address, mainloop=DBusGMainLoop()
+                    )
+                    broker = _on_dispatch(
+                        system_bus.HomeBrokerControlService,
+                        host,
+                        GENERATION,
+                        release_spec(),
+                        _consumer_for(private_bus),
+                        private_bus_address=private_bus.address,
+                        _operations=ScriptedOperations(),
+                        _credential_reader=lambda _sender: raw_credentials(),
+                        _control2_only=True,
+                    )
+                    permit = _gateway_permit(
+                        host,
+                        manager,
+                        broker,
+                        gateway,
+                        principal.principal_id,
+                        deadline_ns,
+                    )
+                    if outcome == "pool-control2-canary":
+                        permit = replace(permit, canary_principal_id="tl-" + "7" * 32)
+                    elif outcome == "pool-control2-expire-fresh":
+                        permit = replace(
+                            permit, expires_at_ns=monotonic_ns() + 500_000_000
+                        )
+                    if outcome in {
+                        "pool-control2-late-host-loss",
+                        "pool-control2-pidfd-before-reply",
+                    }:
+                        complete_control2 = (
+                            system_bus.HomeBrokerControlService._complete_control2
+                        )
+
+                        def lose_before_reply(service, ingress, message, result):
+                            assert result == (2, "started", "none")
+                            if outcome == "pool-control2-late-host-loss":
+                                lose_registry()
+                            else:
+                                gateway_exited.set()
+                            return complete_control2(service, ingress, message, result)
+
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_complete_control2",
+                            lose_before_reply,
+                        )
+                    if outcome == "pool-control2":
+                        with pytest.raises(dbus.DBusException, match="service_stale"):
+                            gateway.send_message_with_reply_and_block(
+                                _control2_request(system_bus.BUS_INTERFACE), 2
+                            )
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(permit, "2" * 32, attempt)
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                replace(permit, release=replace(SPEC)),
+                                _ACTIVATION_ID,
+                                attempt,
+                            )
+                        with pytest.raises(dbus.DBusException) as absent:
+                            _call_control2(gateway)
+                        assert (
+                            absent.value.get_dbus_name()
+                            == "org.freedesktop.DBus.Error.UnknownMethod"
+                        )
+                        send_start = (
+                            seqpacket._ConnectedAgentStartSender.send_agent_start
+                        )
+                        send_reply = system_bus.HomeBrokerControlService._reply_control2
+
+                        def audit_start_send(sender, payload, home_fd, *, deadline_ns):
+                            assert not gateway_closed and guarded_checks
+                            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+                            return send_start(
+                                sender, payload, home_fd, deadline_ns=deadline_ns
+                            )
+
+                        def audit_reply(service, message, result):
+                            if result == (2, "started", "none"):
+                                assert GLib.MainContext.default().is_owner()
+                                assert not gateway_closed and guarded_checks
+                                assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+                                assert not manager.reference_held
+                            return send_reply(service, message, result)
+
+                        monkeypatch.setattr(
+                            seqpacket._ConnectedAgentStartSender,
+                            "send_agent_start",
+                            audit_start_send,
+                        )
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_reply_control2",
+                            audit_reply,
+                        )
+                    completion = broker._arm_control2(permit, _ACTIVATION_ID, attempt)
+                    if outcome == "pool-control2":
+                        _assert_unclaimed_rejections(private_bus, broker, gateway)
+                    if outcome in fresh_control2:
+                        if outcome == "pool-control2-close-fresh":
+                            broker.close()
+                        assert completion.wait(3)
+                        assert observer_connection.closes == 1
+                        assert job_closes == [manager.job_sender]
+                        assert (
+                            not job_handoffs and not accept_attempts and not opened_home
+                        )
+                        assert (
+                            not manager.observe_methods and not manager.gateway_methods
+                        )
+                        assert not gateway_fds and listener.fileno() >= 0
+                        return
+                    if outcome == "pool-control2-canary":
+                        assert _call_control2(gateway) == unavailable
+                        assert completion.wait(3)
+                        assert (
+                            not job_handoffs and not accept_attempts and not opened_home
+                        )
+                        assert not manager.observe_methods
+                        assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
+                        return
                 if outcome == "close-fresh":
                     begin_worker = Event()
 
@@ -917,9 +1323,18 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     assert os.fstat(parent_fd).st_ino == parent_identity.ino
                     return
                 else:
-                    root_result = pool.submit(attempt.run)
+                    if control2:
+                        if outcome in name_losses:
+                            gateway.send_message(_control2_request())
+                        else:
+                            root_result = _start_control2(gateway)
+                    else:
+                        root_result = pool.submit(attempt.run)
                     subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
                     assert manager.reference_held
+                    if outcome == "pool-control2":
+                        assert _call_control2(gateway) == unavailable
+                        assert not root_result.done()
 
                     packet = encode_chpb_message(_CLAIM)
                     if outcome in before_dispatch:
@@ -934,6 +1349,31 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         assert not job_handoffs and not accept_attempts
                         if outcome == "cancel-before-start":
                             attempt.close()
+                        elif outcome in name_losses:
+                            revoked = Event()
+                            close_attempt = attempt.close
+
+                            def signal_revocation():
+                                try:
+                                    close_attempt()
+                                finally:
+                                    revoked.set()
+
+                            monkeypatch.setattr(attempt, "close", signal_revocation)
+                            if outcome == "pool-control2-gateway-loss":
+                                gateway.close()
+                            else:
+                                replacement_owner = dbus.bus.BusConnection(
+                                    private_bus.address
+                                )
+                                assert (
+                                    replacement_owner.request_name(system_bus.BUS_NAME)
+                                    == dbus.bus.REQUEST_NAME_REPLY_IN_QUEUE
+                                )
+                                broker._bus.release_name(system_bus.BUS_NAME)
+                            assert revoked.wait(3)
+                        elif outcome == "pool-control2-pidfd-before-start":
+                            gateway_exited.set()
                         else:
                             lose_registry()
                         manager.reply(subscribe)
@@ -1049,7 +1489,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 _assert_no_agent_start_reply(agent_end)
 
                     if outcome in denies_claim:
-                        assert root_result.result(timeout=3) == unavailable
+                        if outcome in name_losses:
+                            assert completion.wait(3)
+                        else:
+                            assert root_result.result(timeout=3) == unavailable
                         assert len(job_handoffs) == (
                             0 if outcome in before_dispatch else 1
                         )
@@ -1069,6 +1512,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         assert not any(
                             call[0] == "pidfd_open" for call in socket_process.calls
                         )
+                        readable = select.poll()
+                        readable.register(agent_end, select.POLLIN)
+                        assert readable.poll(3_000)
                         assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
                         if not committed_loss:
                             assert not root_result.done() and manager.reference_held
@@ -1081,10 +1527,20 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 reply_active_state(manager, "active")
                         expected = (
                             (2, "started", "none")
-                            if outcome in {"early-claim", "pool-selection"}
+                            if outcome
+                            in {"early-claim", "pool-selection", "pool-control2"}
                             else unavailable
                         )
                         assert root_result.result(timeout=3) == expected
+                        if control2:
+                            assert completion.wait(3)
+                            assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
+                            with pytest.raises(dbus.DBusException) as replay:
+                                _call_control2(gateway)
+                            assert (
+                                replay.value.get_dbus_name()
+                                == "org.freedesktop.DBus.Error.UnknownMethod"
+                            )
 
                     with pytest.raises(Empty):
                         manager.calls.get_nowait()
@@ -1142,15 +1598,30 @@ def test_private_root_owner_runs_one_prepared_attempt(
                 if foreign is not None and foreign.poll() is None:
                     foreign.kill()
                     foreign.communicate(timeout=3)
+                if broker is not None:
+                    broker.close()
                 if root_result is not None:
                     root_result.result(timeout=8)
+                if completion is not None:
+                    assert completion.wait(8)
+                    assert host.snapshot().active_principals_or_agents == 0
+                    assert len(gateway_fds) == (0 if outcome in fresh_control2 else 1)
+                    assert gateway_closed == gateway_fds
+                if replacement_owner is not None:
+                    replacement_owner.close()
+                if gateway is not None and gateway.get_is_connected():
+                    _on_dispatch(gateway.close)
+                if broker is not None:
+                    _on_dispatch(lambda: None)
+                    assert not broker._bus.get_is_connected()
             finally:
                 if pool_lock_fd is not None:
                     os.close(pool_lock_fd)
                 if parent_fd is not None:
                     os.close(parent_fd)
                 os.close(root_fd)
-                host.end_principal_or_agent(activity)
+                if activity is not None:
+                    host.end_principal_or_agent(activity)
 
     expected_accepts = 0 if outcome in before_accept else 1
     assert len(accept_attempts) == expected_accepts

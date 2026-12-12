@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, replace, field as dataclass_field
 import ctypes
 from functools import partial
 from hashlib import sha256
@@ -15,17 +15,21 @@ import re
 import select
 import socket
 import stat
-from threading import Lock, Thread, current_thread, main_thread
+from threading import Event, Lock, Thread, current_thread, main_thread
 from time import monotonic_ns
 from typing import Callable, Iterator, Literal, Protocol, TypeGuard
 
 import dbus
 import dbus.service
 from dbus.lowlevel import (
+    HANDLER_RESULT_HANDLED,
+    HANDLER_RESULT_NOT_YET_HANDLED,
+    ErrorMessage,
     MESSAGE_TYPE_METHOD_CALL,
     MESSAGE_TYPE_METHOD_RETURN,
     Message,
     MethodCallMessage,
+    MethodReturnMessage,
 )
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
@@ -2346,6 +2350,7 @@ class _Control2GatewayInvocationPermit(_NonTransferable):
 class _Control2RequesterEvidence(_NonTransferable):
     permit: _Control2GatewayInvocationPermit
     observed_at_ns: int
+    _pidfd: int | None
 
 
 def _control2_boot_id() -> str:
@@ -2495,6 +2500,7 @@ def _qualify_control2_requester(
     release: ControlReleaseSpecV2,
     *,
     deadline_ns: int,
+    pidfd_owner: ExitStack | None = None,
 ) -> _Control2RequesterEvidence:
     """Observe the approved gateway off-dispatch. Borrow the owner's buses.
 
@@ -2567,7 +2573,11 @@ def _qualify_control2_requester(
         check_authority()
         pid = check_credentials()
         borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
-        with borrow_fd(_lease_control2_requester_pidfd(pid)) as pidfd:
+        owner = ExitStack() if pidfd_owner is None else nullcontext(pidfd_owner)
+        with owner as leases:
+            pidfd = leases.enter_context(
+                borrow_fd(_lease_control2_requester_pidfd(pid))
+            )
             service = observer._service(permit.unit_name, deadline_ns)
             if service != permit.service or service.started_at_ns > _pid1_now(
                 deadline_ns
@@ -2593,6 +2603,7 @@ def _qualify_control2_requester(
         result = object.__new__(_Control2RequesterEvidence)
         object.__setattr__(result, "permit", permit)
         object.__setattr__(result, "observed_at_ns", observed_at)
+        object.__setattr__(result, "_pidfd", pidfd if pidfd_owner is not None else None)
         return result
     except RootSystemBusError:
         raise
@@ -2774,7 +2785,7 @@ class _RootAgentStartAttempt(_NonTransferable):
     def __init__(
         self,
         source: _RootAgentStartSource,
-        activity: RootRuntimeActivityOwnership,
+        activity: RootRuntimeActivityOwnership | None,
         resources: _RootAgentStartResources,
         pin: _Pid1QualifiedUnitReleasePin,
         enforcement: _SeqpacketEnforcementOperations,
@@ -2785,7 +2796,10 @@ class _RootAgentStartAttempt(_NonTransferable):
         listener: socket.socket,
     ) -> None:
         if (
-            type(activity) is not RootRuntimeActivityOwnership
+            (
+                activity is not None
+                and type(activity) is not RootRuntimeActivityOwnership
+            )
             or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
         ):
@@ -2805,6 +2819,30 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._used = False
         self._closed = False
         self._job_adapter: _DBusSystemdJobConnection | None = None
+        self._control2: _Control2Ingress | None = None
+
+    def _bind_control2(
+        self, ingress: _Control2Ingress, activity: RootRuntimeActivityOwnership
+    ) -> None:
+        with self._lock:
+            if self._closed or self._used or self._activity is not None:
+                _fail("root_agent_start_attempt_invalid")
+            self._control2 = ingress
+            self._activity = activity
+            self._deadline_ns = ingress.deadline_ns
+
+    def _require_binding(
+        self, binding: PendingStartBinding, release: ControlReleaseSpecV2
+    ) -> None:
+        if type(binding) is not PendingStartBinding or binding.release is not release:
+            _fail("root_agent_start_binding_invalid")
+        ingress = self._control2
+        if ingress is not None and (
+            binding.logical_principal_id != ingress.permit.canary_principal_id
+            or type(binding.identity) is not BrokerIdentity
+            or binding.identity.agent_id != ingress.permit.canary_principal_id
+        ):
+            _fail("root_agent_start_binding_invalid")
 
     def close(self) -> None:
         """Synchronously revoke an uncommitted claim without waiting for cleanup."""
@@ -2842,6 +2880,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 or activity.begin_epoch != record.begin_epoch
             ):
                 _fail("root_agent_start_activity_invalid")
+            if self._control2 is not None:
+                self._control2.require_live_locked(host)
             yield
 
     def _run_job(
@@ -2916,11 +2956,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._require_submission(pending)
             post = reference.read_post_start()
             current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
-            if (
-                type(current) is not PendingStartBinding
-                or current.release is not reference.release
-            ):
-                _fail("root_agent_start_binding_invalid")
+            self._require_binding(current, reference.release)
             self._require_submission(pending)
             serve_connected_agent_start_once(
                 connection,
@@ -2979,11 +3015,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_listener()
         with self._source.lease_current_selection(deadline_ns=deadline_ns):
             binding = self._source.read_current_binding(deadline_ns=deadline_ns)
-            if (
-                type(binding) is not PendingStartBinding
-                or binding.release is not self._pin.release
-            ):
-                _fail("root_agent_start_binding_invalid")
+            self._require_binding(binding, self._pin.release)
             mcs_pair = binding.identity.mcs_pair
             with (
                 self._observer.lease_start_unit(
@@ -3012,7 +3044,12 @@ class _RootAgentStartAttempt(_NonTransferable):
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
             return _unavailable_dynamic_teamlead_control2_result()
         with self._lock:
-            if self._used or self._closed or not self._resources._take():
+            if (
+                self._used
+                or self._closed
+                or self._activity is None
+                or not self._resources._take()
+            ):
                 return _unavailable_dynamic_teamlead_control2_result()
             self._used = True
         try:
@@ -3655,14 +3692,51 @@ def _issue_attestation(
     return attestation
 
 
+@dataclass(slots=True)
+class _Control2Ingress:
+    """One prepared attempt, synchronized by the owning Root host lock."""
+
+    permit: _Control2GatewayInvocationPermit
+    attempt: _RootAgentStartAttempt
+    deadline_ns: int
+    resources: ExitStack = dataclass_field(default_factory=ExitStack)
+    pidfd_owner: ExitStack = dataclass_field(default_factory=ExitStack)
+    done: Event = dataclass_field(default_factory=Event)
+    activity: RootRuntimeActivityOwnership | None = None
+    poller: select.poll | None = None
+    match: dbus.connection.SignalMatch | None = None
+    message_filter: Callable | None = None
+    timer: GLib.Source | None = None
+    arming: bool = True
+    claimed: bool = False
+    revoked: bool = False
+    finishing: bool = False
+
+    def require_live_locked(
+        self, host: FleetRootRuntimeHost, *, qualified: bool = True
+    ) -> None:
+        if (
+            self.revoked
+            or not host._reconciled
+            or host._admission_stopped
+            or host._host_generation != self.permit.host_generation
+            or host._participant_generation != self.permit.admission.generation
+            or (qualified and (self.poller is None or self.poller.poll(0)))
+        ):
+            _fail("control2_requester_stale")
+        _pid1_now(self.deadline_ns)
+
+
 class HomeBrokerControlService(dbus.service.Object):
-    """Canonical synchronous system-bus admission service."""
+    """Canonical system-bus admission service."""
 
     __slots__ = (
         "_active",
         "_bus",
         "_closed",
         "_consumer",
+        "_control2",
+        "_control2_only",
         "_credential_reader",
         "_generation",
         "_host",
@@ -3686,12 +3760,14 @@ class HomeBrokerControlService(dbus.service.Object):
         private_bus_address: str | None = None,
         _operations: _PeerOperations | None = None,
         _credential_reader: Callable[[str], object] | None = None,
+        _control2_only: bool = False,
     ) -> None:
         if (
             type(host) is not FleetRootRuntimeHost
             or type(generation) is not int
             or not 1 <= generation <= MAX_CHPB_GENERATION
             or type(consumer) is not TrustedPrincipalGrantConsumer
+            or type(_control2_only) is not bool
         ):
             _fail("service_configuration_invalid")
         try:
@@ -3735,6 +3811,8 @@ class HomeBrokerControlService(dbus.service.Object):
         self._loop = GLib.MainLoop()
         self._active = True
         self._closed = False
+        self._control2: _Control2Ingress | None = None
+        self._control2_only = _control2_only
         daemon = dbus.Interface(bus.get_object(_DBUS_NAME, _DBUS_PATH), _DBUS_INTERFACE)
         self._credential_reader = (
             _credential_reader
@@ -3746,30 +3824,318 @@ class HomeBrokerControlService(dbus.service.Object):
             self._operations = _LinuxPeerOperations(self._system_bus)
         else:
             self._operations = _operations
-        super().__init__(bus_name=name, object_path=BUS_PATH)
-        self._signal = bus.add_signal_receiver(
-            self._name_owner_changed,
-            signal_name="NameOwnerChanged",
-            dbus_interface=_DBUS_INTERFACE,
-            bus_name=_DBUS_NAME,
-            path=_DBUS_PATH,
-            arg0=BUS_NAME,
-        )
-        consumer._bind_service(self)
+        context = GLib.MainContext.default() if _control2_only else None
+        if context is not None and not context.acquire():
+            bus.close()
+            if self._system_bus is not None:
+                self._system_bus.close()
+            _fail("control2_dispatch_context_unavailable")
+        try:
+            super().__init__(bus_name=name, object_path=BUS_PATH)
+            self._signal = bus.add_signal_receiver(
+                self._name_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface=_DBUS_INTERFACE,
+                bus_name=_DBUS_NAME,
+                path=_DBUS_PATH,
+                arg0=BUS_NAME,
+            )
+            consumer._bind_service(self)
+        finally:
+            if context is not None:
+                context.release()
 
     def run(self) -> None:
         if not self._active:
             _fail("service_stale")
         self._loop.run()
 
+    def _arm_control2(
+        self,
+        permit: _Control2GatewayInvocationPermit,
+        activation_id: str,
+        attempt: _RootAgentStartAttempt,
+    ) -> Event:
+        """Arm one externally prepared attempt; retain borrowed inputs until done."""
+        if (
+            not self._control2_only
+            or GLib.MainContext.default().is_owner()
+            or type(attempt) is not _RootAgentStartAttempt
+            or type(attempt._source) is not _RootRegistryAgentStartSource
+            or attempt._observer._host is not self._host
+            or attempt._activity is not None
+            or type(permit) is not _Control2GatewayInvocationPermit
+            or type(activation_id) is not str
+            or activation_id != permit.activation_id
+            or permit.admission
+            != RootHostParticipantBinding(
+                RootHostParticipant.SYSTEM_BUS_ADMISSION, self._generation
+            )
+        ):
+            _fail("control2_ingress_invalid")
+        deadline_ns = _control2_permit_deadline(
+            permit, attempt._pin.release, attempt._deadline_ns
+        )
+        _require_control2_admission(self._host, permit)
+        _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
+        ingress = _Control2Ingress(permit, attempt, deadline_ns)
+        with self._host._lock:
+            if (
+                not self._active
+                or self._closed
+                or self._control2 is not None
+                or self._host._counts[_ActivityKind.PRINCIPAL_OR_AGENT.value]
+            ):
+                _fail("control2_ingress_invalid")
+            self._control2 = ingress
+        try:
+            ingress.resources.enter_context(attempt._resources)
+            ingress.match = self._bus.add_signal_receiver(
+                partial(self._control2_gateway_changed, ingress),
+                signal_name="NameOwnerChanged",
+                dbus_interface=_DBUS_INTERFACE,
+                bus_name=_DBUS_NAME,
+                path=_DBUS_PATH,
+                arg0=permit.gateway_sender,
+            )
+            self._bus.call_on_disconnection(self._control2_disconnected)
+            ingress.message_filter = self._control2_message
+            self._bus.add_message_filter(ingress.message_filter)
+            _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
+            remaining_ns = deadline_ns - _pid1_now(deadline_ns)
+            ingress.timer = GLib.timeout_source_new(
+                (remaining_ns + 999_999) // 1_000_000
+            )
+            ingress.timer.set_callback(lambda *_: self._expire_control2(ingress))
+            ingress.timer.attach()
+            with self._host._lock:
+                if not self._active or self._closed:
+                    _fail("control2_ingress_invalid")
+                ingress.require_live_locked(self._host, qualified=False)
+                ingress.arming = False
+            return ingress.done
+        except BaseException:
+            with self._host._lock:
+                ingress.arming = False
+            self._revoke_control2(ingress)
+            raise
+
+    def _control2_gateway_changed(
+        self, ingress: _Control2Ingress, name: str, old_owner: str, new_owner: str
+    ) -> None:
+        sender = ingress.permit.gateway_sender
+        if name == sender and old_owner == sender and new_owner != sender:
+            self._revoke_control2(ingress)
+
+    def _control2_disconnected(self, connection: dbus.bus.BusConnection) -> None:
+        if connection is self._bus:
+            self._lose_participant()
+
+    def _expire_control2(self, ingress: _Control2Ingress) -> bool:
+        self._revoke_control2(ingress)
+        return GLib.SOURCE_REMOVE
+
+    def _dispatch_control2_cleanup(self, callback: Callable, *args: object) -> None:
+        context = GLib.MainContext.default()
+        if not context.acquire():
+            GLib.idle_add(callback, *args)
+            return
+        try:
+            callback(*args)
+        finally:
+            context.release()
+
+    def _revoke_control2(self, ingress: _Control2Ingress) -> None:
+        with self._host._lock:
+            ingress.revoked = True
+            close_now = not ingress.arming and not ingress.claimed
+        try:
+            ingress.attempt.close()
+        finally:
+            if close_now:
+                self._dispatch_control2_cleanup(self._finish_control2, ingress)
+
+    def _control2_message(
+        self, connection: dbus.bus.BusConnection, message: Message
+    ) -> int:
+        ingress = self._control2
+        if (
+            ingress is None
+            or connection is not self._bus
+            or type(message) is not MethodCallMessage
+            or message.get_path() != BUS_PATH
+            or message.get_member() != BUS_METHOD
+        ):
+            return HANDLER_RESULT_NOT_YET_HANDLED
+        interface = message.get_interface()
+        if interface not in (
+            BUS_INTERFACE,
+            ingress.permit.release.system_bus_interface,
+        ):
+            return HANDLER_RESULT_NOT_YET_HANDLED
+        # The public filter receives this call before dbus.service decodes its body.
+        if message.get_no_reply():
+            return HANDLER_RESULT_HANDLED
+        if interface == BUS_INTERFACE:
+            try:
+                error = RootSystemBusError("service_stale")
+                self._bus.send_message(
+                    ErrorMessage(
+                        message, error.get_dbus_name(), error.get_dbus_message()
+                    )
+                )
+            except Exception:
+                pass
+            return HANDLER_RESULT_HANDLED
+        if (
+            message.get_destination() != BUS_NAME
+            or message.get_sender() != ingress.permit.gateway_sender
+            or message.get_signature()
+            or message.get_allow_interactive_authorization()
+            or message.get_serial() <= 0
+        ):
+            self._reply_control2(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+            return HANDLER_RESULT_HANDLED
+        # Commit a single authenticated-sender request to qualification. A late
+        # revocation cannot admit another claimant while this worker unwinds.
+        try:
+            with self._host._lock:
+                if (
+                    not self._active
+                    or self._closed
+                    or ingress.arming
+                    or ingress.claimed
+                ):
+                    _fail("control2_ingress_unavailable")
+                ingress.require_live_locked(self._host, qualified=False)
+                ingress.claimed = True
+        except RootSystemBusError:
+            self._reply_control2(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+        else:
+            try:
+                Thread(
+                    target=self._run_control2,
+                    args=(ingress, message),
+                    name="hive-control2-start",
+                ).start()
+            except Exception:
+                self._complete_control2(
+                    ingress, message, _unavailable_dynamic_teamlead_control2_result()
+                )
+        return HANDLER_RESULT_HANDLED
+
+    def _run_control2(
+        self, ingress: _Control2Ingress, message: MethodCallMessage
+    ) -> None:
+        result = _unavailable_dynamic_teamlead_control2_result()
+        try:
+            with self._host._lock:
+                ingress.require_live_locked(self._host, qualified=False)
+            ingress.activity = self._host.begin_principal_or_agent()
+            attempt = ingress.attempt
+            evidence = _qualify_control2_requester(
+                ingress.permit,
+                self._bus,
+                message,
+                attempt._observer,
+                attempt._pin.release,
+                deadline_ns=ingress.deadline_ns,
+                pidfd_owner=ingress.pidfd_owner,
+            )
+            if evidence.permit is not ingress.permit or evidence._pidfd is None:
+                _fail("control2_ingress_invalid")
+            poller = select.poll()
+            poller.register(evidence._pidfd, select.POLLIN)
+            with self._host._lock:
+                ingress.poller = poller
+                ingress.require_live_locked(self._host)
+            attempt._bind_control2(ingress, ingress.activity)
+            result = attempt.run()
+        except Exception:
+            pass
+        finally:
+            GLib.idle_add(self._complete_control2, ingress, message, result)
+
+    def _reply_control2(
+        self, message: MethodCallMessage, result: tuple[int, str, str]
+    ) -> None:
+        try:
+            reply = MethodReturnMessage(message)
+            reply.append(*result, signature="uss")
+            self._bus.send_message(reply)
+        except Exception:
+            pass
+
+    def _complete_control2(
+        self,
+        ingress: _Control2Ingress,
+        message: MethodCallMessage,
+        result: tuple[int, str, str],
+    ) -> bool:
+        try:
+            if ingress.activity is not None:
+                activity, ingress.activity = ingress.activity, None
+                self._host.end_principal_or_agent(activity)
+            # Commit the reply in the dispatch turn under the same revocation
+            # lock. The D-Bus send is outside this lock and is never retried.
+            with self._host._lock:
+                ingress.require_live_locked(self._host)
+        except Exception:
+            result = _unavailable_dynamic_teamlead_control2_result()
+        try:
+            if self._active and not self._closed and self._bus.get_is_connected():
+                self._reply_control2(message, result)
+        finally:
+            self._finish_control2(ingress)
+        return GLib.SOURCE_REMOVE
+
+    def _finish_control2(self, ingress: _Control2Ingress) -> None:
+        with self._host._lock:
+            if ingress.finishing:
+                return
+            ingress.finishing = True
+            timer, ingress.timer = ingress.timer, None
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(ingress.resources.close)
+                cleanup.callback(ingress.pidfd_owner.close)
+                if ingress.activity is not None:
+                    cleanup.callback(
+                        self._host.end_principal_or_agent, ingress.activity
+                    )
+                if ingress.match is not None:
+                    cleanup.callback(ingress.match.remove)
+                if ingress.message_filter is not None:
+                    cleanup.callback(
+                        self._bus.remove_message_filter, ingress.message_filter
+                    )
+                if timer is not None:
+                    cleanup.callback(timer.destroy)
+        except Exception:
+            pass
+        finally:
+            ingress.done.set()
+            if self._closed and not self._bus.get_is_connected():
+                self._loop.quit()
+
     def _name_owner_changed(self, _name, old_owner, new_owner) -> None:
-        if str(old_owner) == self._bus.get_unique_name() and not str(new_owner):
+        unique = self._bus.get_unique_name()
+        if str(old_owner) == unique and (
+            not str(new_owner)
+            or (self._control2 is not None and str(new_owner) != unique)
+        ):
             self._lose_participant()
 
     def _lose_participant(self) -> None:
         if not self._active:
             return
         self._active = False
+        if self._control2 is not None:
+            self._revoke_control2(self._control2)
         self._clear_issuance()
         cleanup_failed = False
         try:
@@ -3790,7 +4156,6 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def close(self) -> None:
         if self._closed:
-            self._loop.quit()
             return
         self._closed = True
         participant_cleanup_failed = False
@@ -3799,6 +4164,14 @@ class HomeBrokerControlService(dbus.service.Object):
                 self._lose_participant()
             except RootSystemBusError:
                 participant_cleanup_failed = True
+        if self._control2_only:
+            self._dispatch_control2_cleanup(
+                self._close_service, participant_cleanup_failed
+            )
+        else:
+            self._close_service(participant_cleanup_failed)
+
+    def _close_service(self, participant_cleanup_failed: bool) -> None:
         try:
             self._signal.remove()
         except Exception:
@@ -3812,11 +4185,12 @@ class HomeBrokerControlService(dbus.service.Object):
         except Exception:
             pass
         self._name = None
-        self._loop.quit()
         try:
             self._bus.close()
         except Exception:
             pass
+        if self._control2 is None or self._control2.done.is_set():
+            self._loop.quit()
         consumer_cleanup_failed = False
         try:
             self._consumer.close()
@@ -3893,7 +4267,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 self._issued = None
 
     def _handle_start(self, sender: str) -> None:
-        if not self._active:
+        if not self._active or self._control2_only:
             _fail("service_stale")
         state = self._host.snapshot()
         if not state.reconciled or state.participant_generation != self._generation:

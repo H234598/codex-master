@@ -966,6 +966,7 @@ def test_trusted_principal_grant_consumer_surface_is_narrow() -> None:
         "private_bus_address",
         "_operations",
         "_credential_reader",
+        "_control2_only",
     )
 
 
@@ -5477,7 +5478,7 @@ def test_control2_result_codec_has_no_runtime_or_dbus_side_effect(
     assert calls == []
 
 
-def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
+def test_control1_method_and_single_bus_registration_remain_p1_identical() -> None:
     source_path = Path(system_bus.__file__)
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -5486,10 +5487,15 @@ def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "HomeBrokerControlService"
     )
-    service_source = ast.get_source_segment(source, service)
-    assert service_source is not None
-    assert hashlib.sha256((service_source + "\n").encode("utf-8")).hexdigest() == (
-        "049b3e859bc86893275be81b3ae2f922e3750fe1ec24e52539b6c86202ac33bf"
+    method = next(
+        node
+        for node in service.body
+        if isinstance(node, ast.FunctionDef) and node.name == system_bus.BUS_METHOD
+    )
+    method_source = ast.get_source_segment(source, method)
+    assert method_source is not None
+    assert hashlib.sha256((method_source + "\n").encode("utf-8")).hexdigest() == (
+        "ecfcfe28378287022c63b1ffd88f99b4e1214355dca143ae42f7828b59f6630a"
     )
     control1_lines = "".join(
         line
@@ -5526,7 +5532,6 @@ def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
     ]
     assert len(method_decorators) == 1
     assert len(bus_name_calls) == 1
-    assert "HomeBrokerControl2" not in source
     assert "serve_mcp" not in source
 
 
