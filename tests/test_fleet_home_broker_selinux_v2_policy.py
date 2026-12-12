@@ -15,6 +15,7 @@ RUNTIME = "the_hive_home_broker_runtime_t"
 CHPB = "the_hive_home_broker_socket_t"
 STDIO = "the_hive_home_broker_stdio_t"
 HOME = "the_hive_agent_home_t"
+RELAY_BINDING = "the_hive_v1_openai_binding_t"
 
 
 def _rules() -> set[tuple[str, str, str, str]]:
@@ -58,7 +59,7 @@ def test_v2_socket_boundaries() -> None:
     assert (AGENT, BROKER, "fd", "use") in rules
 
 
-def test_v2_home_and_relay_boundaries() -> None:
+def test_v2_home_boundaries() -> None:
     rules = _rules()
     policy = POLICY.with_suffix(".te").read_text()
     assert f"typeattribute {AGENT} mcs_constrained_type;" in policy
@@ -68,11 +69,36 @@ def test_v2_home_and_relay_boundaries() -> None:
         (BROKER, HOME, "dir", "search"),
     }
     assert (AGENT, HOME, "file", "write") in rules
-    assert {rule for rule in rules if rule[0] == RELAY} == {
-        (RELAY, "the_hive_v1_openai_relay_exec_t", "file", "entrypoint"),
+
+
+def test_v2_relay_reads_only_its_typed_runtime_credential() -> None:
+    rules = _rules()
+    policy = POLICY.with_suffix(".te").read_text()
+    assert (
+        f'type_transition init_t var_run_t:file {RELAY_BINDING} "v1-openai-binding";'
+        in policy
+    )
+    assert {rule for rule in rules if rule[:3] == (RELAY, RELAY_BINDING, "file")} == {
+        (RELAY, RELAY_BINDING, "file", permission)
+        for permission in ("getattr", "open", "read")
     }
+    assert not {rule for rule in rules if rule[:3] == (RELAY, "init_var_run_t", "file")}
+    assert (RELAY, "kernel_t", "unix_dgram_socket", "sendto") in rules
+    assert (RELAY, "bin_t", "file", "execute_no_trans") not in rules
+
+
+def test_v2_relay_inherits_a_separate_tcp_listener() -> None:
+    rules = _rules()
+    assert {rule for rule in rules if rule[:3] == ("init_t", RELAY, "tcp_socket")} == {
+        ("init_t", RELAY, "tcp_socket", permission)
+        for permission in ("bind", "create", "listen", "read", "setopt", "write")
+    }
+    assert (RELAY, "self", "tcp_socket", "accept") in rules
+    assert (RELAY, "self", "tcp_socket", "bind") not in rules
     assert not {
-        rule for rule in rules if rule[2] in {"capability", "filesystem", "tcp_socket"}
+        rule
+        for rule in rules
+        if rule[2] == "capability" or (rule[0] == AGENT and rule[2] == "tcp_socket")
     }
 
 
@@ -82,6 +108,10 @@ def test_v2_exact_file_contexts() -> None:
     assert r"/run/the-hive-home-broker/v1-stdio\.sock -s " in contexts
     assert "/run/the-hive-home-broker -d " in contexts
     assert "/usr/libexec/the-hive-v1-openai-relay -- " in contexts
+    assert (
+        r"/run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- "
+        f"system_u:object_r:{RELAY_BINDING}:s0" in contexts
+    )
     assert "the-hive-home-broker\\.sock" not in contexts
     assert "/run/the-hive-agent/home" not in contexts
 
