@@ -4,6 +4,7 @@ Description=The Hive V2 agent launcher
 [Service]
 Type=exec
 DynamicUser=yes
+Slice=system.slice
 SupplementaryGroups=the-hive-broker
 StateDirectory=the-hive-agent-%I
 StateDirectoryMode=0700

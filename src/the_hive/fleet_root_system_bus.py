@@ -34,7 +34,10 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
-from the_hive.fleet_agent_launch_service_v2 import AgentLauncherPreparationV2
+from the_hive.fleet_agent_launch_service_v2 import (
+    AgentLauncherPreparationV2,
+    pidfs_identity,
+)
 from the_hive.fleet_agent_stdio_v2 import (
     _V1StdioListener,
     _require_open_peer,
@@ -3120,7 +3123,7 @@ class _RootAgentStartAttempt(_NonTransferable):
 
         borrow = partial(_borrow_pid1_fd, deadline, set())
         with borrow(observer._process.lease_pidfd(service.main_pid)) as pidfd:
-            process, cgroup = observer._checked_main_process(
+            observer._checked_main_process(
                 unit,
                 service,
                 pidfd,
@@ -3135,8 +3138,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 relay.release_manifest_sha256,
                 binding.identity.mcs_pair,
                 service.main_pid,
-                process.start_time,
-                *cgroup,
+                *pidfs_identity(pidfd),
                 binding.executable,
                 stdio.native_executable_mode,
                 deadline,

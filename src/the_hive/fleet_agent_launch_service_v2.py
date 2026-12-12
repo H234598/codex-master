@@ -1,5 +1,6 @@
 """Bind the installed V2 launcher to its independently prepared Boot scope."""
 
+import ctypes
 from dataclasses import dataclass
 from hashlib import sha256
 import json
@@ -37,7 +38,7 @@ _INVOCATION = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_PREPARATION_BYTES = 2048
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
-_BROKER_CGROUP = "/system.slice/the-hive-home-broker.service"
+_PID_FS_MAGIC = 0x50494446
 _BROKER_LABEL = b"system_u:system_r:the_hive_home_broker_t:s0\0"
 _LAUNCH_CREDENTIAL = "v1-agent-start"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -53,9 +54,8 @@ class AgentLauncherPreparationV2:
     release_sha256: str
     mcs_pair: str
     broker_pid: int
-    broker_start_ticks: int
-    broker_cgroup_device: int
-    broker_cgroup_inode: int
+    broker_pidfd_device: int
+    broker_pidfd_inode: int
     executable: AgentStartExecutablePin
     executable_mode: int
     deadline_ns: int
@@ -73,9 +73,8 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
             raise LauncherError("agent launch preparation invalid")
     for value, minimum, maximum in (
         (prepared.broker_pid, 1, 2**31 - 1),
-        (prepared.broker_start_ticks, 1, MAX_CHPB_GENERATION),
-        (prepared.broker_cgroup_device, 0, 2**64 - 1),
-        (prepared.broker_cgroup_inode, 1, 2**64 - 1),
+        (prepared.broker_pidfd_device, 0, 2**64 - 1),
+        (prepared.broker_pidfd_inode, 1, 2**64 - 1),
         (prepared.deadline_ns, 1, MAX_CHPB_GENERATION),
     ):
         if type(value) is not int or not minimum <= value <= maximum:
@@ -99,9 +98,8 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
         "release_sha256": prepared.release_sha256,
         "mcs_pair": prepared.mcs_pair,
         "broker_pid": prepared.broker_pid,
-        "broker_start_ticks": prepared.broker_start_ticks,
-        "broker_cgroup_device": prepared.broker_cgroup_device,
-        "broker_cgroup_inode": prepared.broker_cgroup_inode,
+        "broker_pidfd_device": prepared.broker_pidfd_device,
+        "broker_pidfd_inode": prepared.broker_pidfd_inode,
         "executable_path": executable.path,
         "executable_sha256": executable.fingerprint,
         "executable_mode": prepared.executable_mode,
@@ -126,9 +124,8 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
             release_sha256=fields["release_sha256"],
             mcs_pair=fields["mcs_pair"],
             broker_pid=fields["broker_pid"],
-            broker_start_ticks=fields["broker_start_ticks"],
-            broker_cgroup_device=fields["broker_cgroup_device"],
-            broker_cgroup_inode=fields["broker_cgroup_inode"],
+            broker_pidfd_device=fields["broker_pidfd_device"],
+            broker_pidfd_inode=fields["broker_pidfd_inode"],
             executable=AgentStartExecutablePin(
                 fields["executable_path"], fields["executable_sha256"]
             ),
@@ -186,15 +183,22 @@ def _process_cgroup(path: Path, expected: str) -> tuple[int, int]:
         return info.st_dev, info.st_ino
 
 
-def _root_broker_start_ticks(path: Path) -> int:
-    raw = (path / "stat").read_bytes()
-    name_end = raw.rfind(b") ")
-    if name_end < 0:
-        raise LauncherError("agent launch broker identity unconfirmed")
-    try:
-        return int(raw[name_end + 2 :].split()[19])
-    except (IndexError, ValueError):
-        raise LauncherError("agent launch broker identity unconfirmed") from None
+def pidfs_identity(pidfd: int) -> tuple[int, int]:
+    # f_type is the leading native long in Linux LP64 struct statfs. The
+    # buffer is larger than the native structure on both launcher architectures.
+    if sys.platform != "linux" or ctypes.sizeof(ctypes.c_long) != 8:
+        raise LauncherError("agent launch pidfs identity unavailable")
+    filesystem = (ctypes.c_long * 32)()
+    libc = ctypes.CDLL(None, use_errno=True)
+    if (
+        libc.fstatfs(pidfd, ctypes.byref(filesystem)) != 0
+        or filesystem[0] != _PID_FS_MAGIC
+    ):
+        raise LauncherError("agent launch pidfs identity unavailable")
+    info = os.fstat(pidfd)
+    if info.st_ino <= 0:
+        raise LauncherError("agent launch pidfs identity unavailable")
+    return info.st_dev, info.st_ino
 
 
 def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
@@ -259,12 +263,9 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             if identity is not responder or deadline_ns != prepared.deadline_ns:
                 return False
             _require_live_responder_pidfd(pidfd, responder.pid)
-            broker = Path("/proc") / str(responder.pid)
-            if (
-                _root_broker_start_ticks(broker) != prepared.broker_start_ticks
-                or _process_cgroup(broker, _BROKER_CGROUP)
-                != (prepared.broker_cgroup_device, prepared.broker_cgroup_inode)
-                or _root_broker_start_ticks(broker) != prepared.broker_start_ticks
+            if pidfs_identity(pidfd) != (
+                prepared.broker_pidfd_device,
+                prepared.broker_pidfd_inode,
             ):
                 return False
             _require_live_responder_pidfd(pidfd, responder.pid)

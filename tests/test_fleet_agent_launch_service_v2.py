@@ -1,9 +1,11 @@
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import subprocess
+import sys
 from time import monotonic_ns
 
 import pytest
@@ -23,9 +25,8 @@ def prepared():
         release_sha256=sha256(encode_control_release_v2(SPEC)).hexdigest(),
         mcs_pair="c1,c9",
         broker_pid=13,
-        broker_start_ticks=23,
-        broker_cgroup_device=7,
-        broker_cgroup_inode=9,
+        broker_pidfd_device=7,
+        broker_pidfd_inode=9,
         executable=AgentStartExecutablePin("/usr/local/bin/codex-native", "b" * 64),
         executable_mode=0o755,
         deadline_ns=monotonic_ns() + 10_000_000_000,
@@ -52,6 +53,30 @@ def test_launcher_preparation_closes_unapproved_scope(prepared, changes):
     ).encode("ascii")
     with pytest.raises(launcher.LauncherError, match="preparation invalid"):
         launcher.decode_agent_launcher_preparation(altered)
+
+
+def test_real_pidfs_identity_is_stable_and_distinct_for_another_process():
+    with (
+        subprocess.Popen(
+            [sys.executable, "-ISB", "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE,
+        ) as child,
+        ExitStack() as descriptors,
+    ):
+        first = os.pidfd_open(os.getpid())
+        descriptors.callback(os.close, first)
+        second = os.pidfd_open(os.getpid())
+        descriptors.callback(os.close, second)
+        other = os.pidfd_open(child.pid)
+        descriptors.callback(os.close, other)
+        try:
+            identity = launcher.pidfs_identity(first)
+        except launcher.LauncherError:
+            pytest.skip("pidfs is required for this process identity test")
+        assert identity == launcher.pidfs_identity(second)
+        assert identity != launcher.pidfs_identity(other)
+        with pytest.raises(launcher.LauncherError, match="pidfs identity unavailable"):
+            launcher.pidfs_identity(0)
 
 
 @pytest.mark.parametrize("drift", (None, "boot", "release", "mcs", "deadline"))

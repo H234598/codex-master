@@ -674,8 +674,8 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     @contextmanager
     def credential(prepared, directory, group):
         assert (directory, group) == (stdio.directory, stdio.group_id)
-        assert prepared.broker_pid == os.getpid() and prepared.broker_start_ticks == 27
-        assert (prepared.broker_cgroup_device, prepared.broker_cgroup_inode) == (7, 9)
+        assert prepared.broker_pid == os.getpid()
+        assert (prepared.broker_pidfd_device, prepared.broker_pidfd_inode) == (11, 19)
         assert prepared.activation_id == relay.activation_id
         assert prepared.executable is executable
         observed.append("credential")
@@ -695,6 +695,7 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
         DirectoryIdentity(1, 2, 0o40750), 17, "v1", relay, 0o755
     )
     monkeypatch.setenv("INVOCATION_ID", invocation)
+    monkeypatch.setattr(system_bus, "pidfs_identity", lambda fd: (11, 19))
     monkeypatch.setattr(system_bus, "lease_v1_agent_launcher_credential", credential)
     with attempt._lease_launcher_stdio(binding, stdio, relay, listener()) as channel:
         assert channel == "listener"
