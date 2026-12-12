@@ -1,0 +1,401 @@
+"""One CONNECT tunnel from the already qualified GPT1 canary listener."""
+
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+import errno
+import ipaddress
+import select
+import socket
+import ssl
+from threading import Event
+from time import monotonic_ns
+
+_HOSTS = {b"chatgpt.com:443": "chatgpt.com", b"auth.openai.com:443": "auth.openai.com"}
+_CONNECTED = b"HTTP/1.1 200 Connection Established\r\n\r\n"
+_HEADER_LIMIT = 4096
+_HELLO_LIMIT = 65536
+_COPY_SIZE = 16384
+_POLL_MS = 50
+_SETUP_NS = 5_000_000_000
+_MAX_DNS_ANSWERS = 16
+_ENCRYPTED_SNI_EXTENSIONS = {0xFE0D, 0xFFCE}
+_V4_SPECIAL = tuple(
+    ipaddress.IPv4Network(prefix) for prefix in ("192.0.0.0/24", "192.88.99.0/24")
+)
+_V6_GLOBAL_UNICAST = ipaddress.IPv6Network("2000::/3")
+_V6_TUNNEL_PREFIXES = tuple(
+    ipaddress.IPv6Network(prefix) for prefix in ("2001::/32", "2002::/16")
+)
+
+_Address = ipaddress.IPv4Address | ipaddress.IPv6Address
+_Resolver = Callable[[str, int, Event], tuple[str, ...]]
+
+
+class CanaryProxyError(ValueError):
+    """The one accepted connection closed without authorizing further traffic."""
+
+
+def _remaining_ms(deadline_ns: int, cancelled: Event) -> int:
+    if type(deadline_ns) is not int or cancelled.is_set():
+        raise CanaryProxyError("closed")
+    remaining_ns = deadline_ns - monotonic_ns()
+    if remaining_ns <= 0:
+        raise CanaryProxyError("closed")
+    return min(_POLL_MS, (remaining_ns + 999_999) // 1_000_000)
+
+
+def _events(poller: select.poll, deadline_ns: int, cancelled: Event) -> dict[int, int]:
+    while True:
+        ready = poller.poll(_remaining_ms(deadline_ns, cancelled))
+        _remaining_ms(deadline_ns, cancelled)
+        if ready:
+            return dict(ready)
+
+
+def _require_client_open(client: socket.socket) -> None:
+    closed = select.POLLRDHUP | select.POLLHUP | select.POLLERR | select.POLLNVAL
+    poller = select.poll()
+    poller.register(client, closed)
+    if any(events & closed for _, events in poller.poll(0)):
+        raise CanaryProxyError("closed")
+
+
+def _receive(
+    client: socket.socket, limit: int, deadline_ns: int, cancelled: Event
+) -> bytes:
+    poller = select.poll()
+    poller.register(client, select.POLLIN)
+    while True:
+        _events(poller, deadline_ns, cancelled)
+        try:
+            return client.recv(limit)
+        except BlockingIOError:
+            continue
+
+
+def _send(
+    connection: socket.socket, data: bytes, deadline_ns: int, cancelled: Event
+) -> None:
+    poller = select.poll()
+    poller.register(connection, select.POLLOUT)
+    view = memoryview(data)
+    while view:
+        _events(poller, deadline_ns, cancelled)
+        try:
+            sent = connection.send(view)
+        except BlockingIOError:
+            continue
+        if not sent:
+            raise CanaryProxyError("transport_unavailable")
+        view = view[sent:]
+
+
+def _read_connect(client: socket.socket, deadline_ns: int, cancelled: Event) -> str:
+    data = bytearray()
+    while b"\r\n\r\n" not in data:
+        if len(data) >= _HEADER_LIMIT:
+            raise CanaryProxyError("connect_invalid")
+        block = _receive(client, _HEADER_LIMIT - len(data), deadline_ns, cancelled)
+        if not block:
+            raise CanaryProxyError("connect_invalid")
+        data.extend(block)
+
+    header, _, extra = data.partition(b"\r\n\r\n")
+    first, *lines = bytes(header).split(b"\r\n")
+    parts = first.split(b" ")
+    if extra or len(parts) != 3 or parts[0] != b"CONNECT" or parts[2] != b"HTTP/1.1":
+        raise CanaryProxyError("connect_invalid")
+    authority = parts[1]
+    if authority not in _HOSTS:
+        raise CanaryProxyError("connect_invalid")
+
+    headers: dict[bytes, bytes] = {}
+    for line in lines:
+        name, separator, value = line.partition(b":")
+        name = name.lower()
+        value = value.strip(b" ")
+        if (
+            not separator
+            or name not in {b"host", b"user-agent", b"connection", b"proxy-connection"}
+            or name in headers
+            or not value
+            or any(not 32 <= byte <= 126 for byte in value)
+            or (
+                name in {b"connection", b"proxy-connection"}
+                and value.lower() != b"keep-alive"
+            )
+        ):
+            raise CanaryProxyError("connect_invalid")
+        headers[name] = value
+    if headers.get(b"host") != authority:
+        raise CanaryProxyError("connect_invalid")
+    return _HOSTS[authority]
+
+
+def _read_exact(
+    client: socket.socket, size: int, deadline_ns: int, cancelled: Event
+) -> bytes:
+    data = bytearray()
+    while len(data) < size:
+        block = _receive(client, size - len(data), deadline_ns, cancelled)
+        if not block:
+            raise CanaryProxyError("client_hello_invalid")
+        data.extend(block)
+    return bytes(data)
+
+
+def _read_client_hello(
+    client: socket.socket, deadline_ns: int, cancelled: Event
+) -> tuple[bytes, bytes]:
+    wire = bytearray()
+    handshake = bytearray()
+    message_size = None
+    while message_size is None or len(handshake) < message_size:
+        header = _read_exact(client, 5, deadline_ns, cancelled)
+        record_size = int.from_bytes(header[3:], "big")
+        if (
+            header[:2] != b"\x16\x03"
+            or header[2] not in (1, 2, 3)
+            or not 1 <= record_size <= _COPY_SIZE
+            or len(wire) + 5 + record_size > _HELLO_LIMIT
+        ):
+            raise CanaryProxyError("client_hello_invalid")
+        contents = _read_exact(client, record_size, deadline_ns, cancelled)
+        wire.extend(header)
+        wire.extend(contents)
+        handshake.extend(contents)
+        if message_size is None and len(handshake) >= 4:
+            message_size = 4 + int.from_bytes(handshake[1:4], "big")
+            if handshake[0] != 1 or not 4 < message_size <= _HELLO_LIMIT:
+                raise CanaryProxyError("client_hello_invalid")
+    if len(handshake) != message_size:
+        raise CanaryProxyError("client_hello_invalid")
+    return bytes(wire), bytes(handshake[4:])
+
+
+def _require_visible_sni(hello: bytes, expected: str) -> None:
+    # Parse only the length-delimited ClientHello structure to inventory extensions.
+    # OpenSSL does the protocol and server-name parsing separately.
+    def vector(start: int, width: int) -> tuple[int, int]:
+        begin = start + width
+        if begin > len(hello):
+            raise CanaryProxyError("client_hello_invalid")
+        end = begin + int.from_bytes(hello[start:begin], "big")
+        if end > len(hello):
+            raise CanaryProxyError("client_hello_invalid")
+        return begin, end
+
+    # Skip legacy version and random, then session ID, ciphers and compression.
+    _, offset = vector(34, 1)
+    _, offset = vector(offset, 2)
+    _, offset = vector(offset, 1)
+    offset, extensions_end = vector(offset, 2)
+    if extensions_end != len(hello):
+        raise CanaryProxyError("client_hello_invalid")
+    seen: set[int] = set()
+    while offset < extensions_end:
+        if offset + 4 > extensions_end:
+            raise CanaryProxyError("client_hello_invalid")
+        extension = int.from_bytes(hello[offset : offset + 2], "big")
+        if extension in seen or extension in _ENCRYPTED_SNI_EXTENSIONS:
+            raise CanaryProxyError("client_hello_invalid")
+        seen.add(extension)
+        value, offset = vector(offset + 2, 2)
+        if extension == 0:
+            hostname = expected.encode("ascii")
+            entry = b"\x00" + len(hostname).to_bytes(2, "big") + hostname
+            if hello[value:offset] != len(entry).to_bytes(2, "big") + entry:
+                raise CanaryProxyError("client_hello_invalid")
+    if 0 not in seen:
+        raise CanaryProxyError("client_hello_invalid")
+
+
+def _verify_sni(wire: bytes, hello: bytes, expected: str) -> None:
+    _require_visible_sni(hello, expected)
+    observed = None
+
+    def inspect_name(_connection, name, _context):
+        nonlocal observed
+        observed = name
+        return ssl.ALERT_DESCRIPTION_UNRECOGNIZED_NAME
+
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    context.sni_callback = inspect_name
+    incoming = ssl.MemoryBIO()
+    connection = context.wrap_bio(incoming, ssl.MemoryBIO(), server_side=True)
+    incoming.write(wire)
+    try:
+        connection.do_handshake()
+    except ssl.SSLError:
+        if observed == expected:
+            return
+    raise CanaryProxyError("client_hello_invalid")
+
+
+def _qualified_address(
+    resolve: _Resolver, host: str, deadline_ns: int, cancelled: Event
+) -> _Address:
+    _remaining_ms(deadline_ns, cancelled)
+    try:
+        answers = resolve(host, deadline_ns, cancelled)
+    except Exception:
+        raise CanaryProxyError("upstream_unavailable") from None
+    _remaining_ms(deadline_ns, cancelled)
+    if type(answers) is not tuple or not 1 <= len(answers) <= _MAX_DNS_ANSWERS:
+        raise CanaryProxyError("upstream_unavailable")
+    qualified = []
+    for value in answers:
+        try:
+            if type(value) is not str or len(value) > 39 or "%" in value:
+                raise ValueError
+            address = ipaddress.ip_address(value)
+        except ValueError:
+            raise CanaryProxyError("upstream_unavailable") from None
+        if (
+            not address.is_global
+            or address.is_private
+            or address.is_loopback
+            or address.is_link_local
+            or address.is_multicast
+            or address.is_unspecified
+            or address.is_reserved
+            or (
+                isinstance(address, ipaddress.IPv4Address)
+                and any(address in network for network in _V4_SPECIAL)
+            )
+            or (
+                isinstance(address, ipaddress.IPv6Address)
+                and (
+                    address not in _V6_GLOBAL_UNICAST
+                    or any(address in network for network in _V6_TUNNEL_PREFIXES)
+                )
+            )
+        ):
+            raise CanaryProxyError("upstream_unavailable")
+        qualified.append(address)
+    return qualified[0]
+
+
+@contextmanager
+def _dial(
+    address: _Address, deadline_ns: int, cancelled: Event
+) -> Iterator[socket.socket]:
+    family = socket.AF_INET if address.version == 4 else socket.AF_INET6
+    with socket.socket(family, socket.SOCK_STREAM) as outlet:
+        outlet.setblocking(False)
+        _remaining_ms(deadline_ns, cancelled)
+        status = outlet.connect_ex((str(address), 443))
+        if status in {
+            errno.EINPROGRESS,
+            errno.EWOULDBLOCK,
+            errno.EALREADY,
+            errno.EINTR,
+        }:
+            poller = select.poll()
+            poller.register(outlet, select.POLLOUT)
+            _events(poller, deadline_ns, cancelled)
+            status = outlet.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+        if status:
+            raise CanaryProxyError("upstream_unavailable")
+        _remaining_ms(deadline_ns, cancelled)
+        yield outlet
+
+
+@dataclass
+class _Direction:
+    source: socket.socket
+    destination: socket.socket
+    pending: bytes = b""
+    eof: bool = False
+
+    def register(self, interest: dict[int, int]) -> None:
+        if self.eof:
+            return
+        if self.pending:
+            descriptor = self.destination.fileno()
+            event = select.POLLOUT
+        else:
+            descriptor = self.source.fileno()
+            event = select.POLLIN
+        interest[descriptor] = interest.get(descriptor, 0) | event
+
+    def advance(self, ready: dict[int, int]) -> None:
+        if self.eof:
+            return
+        try:
+            if self.pending and self.destination.fileno() in ready:
+                sent = self.destination.send(self.pending)
+                if not sent:
+                    raise CanaryProxyError("transport_unavailable")
+                self.pending = self.pending[sent:]
+            elif not self.pending and self.source.fileno() in ready:
+                self.pending = self.source.recv(_COPY_SIZE)
+                if not self.pending:
+                    self.eof = True
+                    self.destination.shutdown(socket.SHUT_WR)
+        except BlockingIOError:
+            pass
+
+
+def _forward(
+    client: socket.socket, outlet: socket.socket, deadline_ns: int, cancelled: Event
+) -> None:
+    directions = (_Direction(client, outlet), _Direction(outlet, client))
+    while not all(direction.eof for direction in directions):
+        interest: dict[int, int] = {}
+        for direction in directions:
+            direction.register(interest)
+        poller = select.poll()
+        for descriptor, events in interest.items():
+            poller.register(descriptor, events)
+        ready = _events(poller, deadline_ns, cancelled)
+        for direction in directions:
+            _remaining_ms(deadline_ns, cancelled)
+            direction.advance(ready)
+
+
+def relay_openai_canary_connection(
+    client: socket.socket,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+    resolve: _Resolver,
+) -> None:
+    """Consume one TCP socket accepted by the owner's qualified v1 listener.
+
+    The owner bounds concurrent handlers, keeps the invocation and listener
+    qualified, and supplies a resolver that honors the passed deadline and
+    cancellation. The resolver returns numeric addresses for the given fixed
+    hostname, ordered by preference. This function owns both connection ends.
+    """
+    if type(client) is not socket.socket:
+        raise CanaryProxyError("socket_invalid")
+    try:
+        with client:
+            _remaining_ms(deadline_ns, cancelled)
+            if (
+                client.family != socket.AF_INET
+                or client.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+                != socket.SOCK_STREAM
+                or client.get_inheritable()
+                or client.getsockname()[0] != "127.0.0.1"
+                or client.getpeername()[0] != "127.0.0.1"
+            ):
+                raise CanaryProxyError("socket_invalid")
+            client.setblocking(False)
+            setup_deadline = min(deadline_ns, monotonic_ns() + _SETUP_NS)
+            host = _read_connect(client, setup_deadline, cancelled)
+            # CONNECT clients wait for this status before sending the TLS hello.
+            _send(client, _CONNECTED, setup_deadline, cancelled)
+            wire, hello = _read_client_hello(client, setup_deadline, cancelled)
+            _verify_sni(wire, hello, host)
+            _require_client_open(client)
+            address = _qualified_address(resolve, host, setup_deadline, cancelled)
+            _require_client_open(client)
+            with _dial(address, setup_deadline, cancelled) as outlet:
+                _require_client_open(client)
+                _send(outlet, wire, setup_deadline, cancelled)
+                _forward(client, outlet, deadline_ns, cancelled)
+    except OSError:
+        raise CanaryProxyError("transport_unavailable") from None

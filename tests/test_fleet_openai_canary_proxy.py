@@ -1,0 +1,414 @@
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+import ipaddress
+import socket
+import ssl
+import subprocess
+from threading import Event
+from time import monotonic_ns
+
+import pytest
+
+from the_hive import fleet_openai_canary_proxy as proxy
+
+
+def _request(authority=b"chatgpt.com:443", headers=b""):
+    return (
+        b"CONNECT "
+        + authority
+        + b" HTTP/1.1\r\nHost: "
+        + authority
+        + b"\r\n"
+        + headers
+        + b"\r\n"
+    )
+
+
+def _hello(host):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.check_hostname = False
+    context.verify_mode = ssl.CERT_NONE
+    output = ssl.MemoryBIO()
+    connection = context.wrap_bio(ssl.MemoryBIO(), output, server_hostname=host)
+    with pytest.raises(ssl.SSLWantReadError):
+        connection.do_handshake()
+    return output.read()
+
+
+def _status(connection):
+    received = bytearray()
+    while not received.endswith(b"\r\n\r\n"):
+        block = connection.recv(1)
+        assert block
+        received.extend(block)
+    assert received == b"HTTP/1.1 200 Connection Established\r\n\r\n"
+
+
+def _assert_closed(connection):
+    try:
+        assert connection.recv(4096) == b""
+    except ConnectionResetError:
+        pass
+
+
+def _no_upstream(*_args):
+    pytest.fail("the relay reached the upstream boundary")
+
+
+@contextmanager
+def _relay(monkeypatch, *, resolve=_no_upstream, dial=_no_upstream, seconds=2):
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        client = socket.create_connection(listener.getsockname(), timeout=2)
+        owner_socket, _ = listener.accept()
+    with owner_socket, client, ThreadPoolExecutor(1) as workers:
+        client.settimeout(2)
+        cancelled = Event()
+        monkeypatch.setattr(proxy, "_dial", dial)
+        result = workers.submit(
+            proxy.relay_openai_canary_connection,
+            owner_socket,
+            deadline_ns=monotonic_ns() + int(seconds * 1e9),
+            cancelled=cancelled,
+            resolve=resolve,
+        )
+        try:
+            yield client, result, cancelled
+        finally:
+            cancelled.set()
+    assert owner_socket.fileno() == -1
+
+
+@pytest.mark.parametrize(
+    "wire_request",
+    [
+        _request(b"other.example:443"),
+        _request(b"chatgpt.com:444"),
+        _request(b"1.1.1.1:443"),
+        _request(b"[2606:4700::1111]:443"),
+        _request(b"chatgpt.com.:443"),
+        _request(b"chatgpt.com:0443"),
+        _request(headers=b"Proxy-Authorization: Basic REDACTED\r\n"),
+        _request(headers=b"Authorization: Bearer REDACTED\r\n"),
+        _request(headers=b"Content-Length: 1\r\n") + b"x",
+        _request(headers=b"Transfer-Encoding: chunked\r\n"),
+        _request(headers=b"Host: chatgpt.com:443\r\n"),
+        _request(headers=b" User-Agent: folded\r\n"),
+        _request(headers=b"User-Agent: " + b"a" * 4096 + b"\r\n"),
+        _request().replace(b"CONNECT", b"GET"),
+        _request().replace(b"Host: chatgpt.com:443", b"Host: auth.openai.com:443"),
+    ],
+)
+def test_connect_denial_never_resolves_or_opens_upstream(monkeypatch, wire_request):
+    with _relay(monkeypatch) as (client, result, _):
+        client.sendall(wire_request)
+        with pytest.raises(proxy.CanaryProxyError, match="connect_invalid"):
+            result.result(2)
+        _assert_closed(client)
+
+
+@pytest.mark.parametrize("host", [None, "auth.openai.com", "other.example"])
+def test_missing_or_different_sni_closes_without_sending_local_tls_alert(
+    monkeypatch, host
+):
+    with _relay(monkeypatch) as (client, result, _):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello(host))
+        with pytest.raises(proxy.CanaryProxyError, match="client_hello_invalid"):
+            result.result(2)
+        _assert_closed(client)
+
+
+def _hello_with_extension(extension, value):
+    original = _hello("chatgpt.com")
+    body = original[9:]
+    cursor = 35 + body[34]
+    cursor += 2 + int.from_bytes(body[cursor : cursor + 2], "big")
+    cursor += 1 + body[cursor]
+    extensions = body[cursor + 2 :]
+    assert len(extensions) == int.from_bytes(body[cursor : cursor + 2], "big")
+    extensions += extension.to_bytes(2, "big") + len(value).to_bytes(2, "big") + value
+    body = body[:cursor] + len(extensions).to_bytes(2, "big") + extensions
+    handshake = b"\x01" + len(body).to_bytes(3, "big") + body
+    return b"".join(
+        original[:3] + len(part).to_bytes(2, "big") + part
+        for part in (handshake[:-2], handshake[-2:])
+    )
+
+
+@pytest.mark.parametrize("extension", [0xFE0D, 0xFFCE])
+def test_encrypted_sni_extension_after_visible_name_denied_across_records(
+    monkeypatch, extension
+):
+    with _relay(monkeypatch) as (client, result, _):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello_with_extension(extension, b"opaque"))
+        with pytest.raises(proxy.CanaryProxyError, match="client_hello_invalid"):
+            result.result(2)
+        _assert_closed(client)
+
+
+def test_owner_cancel_during_resolution_prevents_numeric_connect(monkeypatch):
+    resolver_entered = Event()
+
+    def resolve(host, _deadline, cancelled):
+        assert host == "chatgpt.com"
+        resolver_entered.set()
+        assert cancelled.wait(1)
+        return ("8.8.8.8",)
+
+    with _relay(monkeypatch, resolve=resolve) as (client, result, cancelled):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello("chatgpt.com"))
+        assert resolver_entered.wait(1)
+        cancelled.set()
+        with pytest.raises(proxy.CanaryProxyError, match="closed"):
+            result.result(2)
+        _assert_closed(client)
+
+
+def test_client_close_during_resolution_prevents_numeric_connect(monkeypatch):
+    resolver_entered = Event()
+    continue_resolution = Event()
+
+    def resolve(host, _deadline, _cancelled):
+        assert host == "chatgpt.com"
+        resolver_entered.set()
+        assert continue_resolution.wait(1)
+        return ("8.8.8.8",)
+
+    with _relay(monkeypatch, resolve=resolve) as (client, result, _):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello("chatgpt.com"))
+        assert resolver_entered.wait(1)
+        client.shutdown(socket.SHUT_RDWR)
+        client.close()
+        continue_resolution.set()
+        with pytest.raises(proxy.CanaryProxyError, match="closed"):
+            result.result(2)
+
+
+@pytest.mark.parametrize(
+    "addresses",
+    [
+        (),
+        ("8.8.8.8", "127.0.0.1"),
+        ("10.0.0.1",),
+        ("169.254.1.1",),
+        ("224.0.0.1",),
+        ("0.0.0.0",),
+        ("240.0.0.1",),
+        ("100.64.1.1",),
+        ("::ffff:8.8.8.8",),
+        ("64:ff9b::a00:1",),
+        ("fe80::1%lo",),
+        ("::",),
+        ("ff02::1",),
+        ("fd00::1",),
+        ("2001:db8::1",),
+    ],
+)
+def test_every_dns_address_is_qualified_before_any_outbound_connection(
+    monkeypatch, addresses
+):
+    def resolve(host, _deadline, _cancelled):
+        assert host == "chatgpt.com"
+        return addresses
+
+    with _relay(monkeypatch, resolve=resolve) as (client, result, _):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello("chatgpt.com"))
+        with pytest.raises(proxy.CanaryProxyError, match="upstream_unavailable"):
+            result.result(2)
+        _assert_closed(client)
+
+
+def test_transient_resolution_failure_has_no_dial_or_retry(monkeypatch):
+    attempted = []
+
+    def resolve(host, _deadline, _cancelled):
+        attempted.append(host)
+        raise socket.gaierror(socket.EAI_AGAIN)
+
+    with _relay(monkeypatch, resolve=resolve) as (client, result, _):
+        client.sendall(_request(b"auth.openai.com:443"))
+        _status(client)
+        client.sendall(_hello("auth.openai.com"))
+        with pytest.raises(proxy.CanaryProxyError, match="upstream_unavailable"):
+            result.result(2)
+        _assert_closed(client)
+    assert attempted == ["auth.openai.com"]
+
+
+def test_partial_client_hello_is_bounded_by_owner_deadline(monkeypatch):
+    with _relay(monkeypatch, seconds=0.25) as (client, result, _):
+        client.sendall(_request())
+        _status(client)
+        client.sendall(_hello("chatgpt.com")[:13])
+        with pytest.raises(proxy.CanaryProxyError, match="closed"):
+            result.result(2)
+        _assert_closed(client)
+
+
+def test_fragmented_tls_records_relay_original_bytes_and_owner_closes(monkeypatch):
+    client_hello = _hello("chatgpt.com")
+    assert len(client_hello) == 5 + int.from_bytes(client_hello[3:5], "big")
+    payload = client_hello[5:]
+    fragments = (payload[:11], payload[11:45], payload[45:])
+    original = b"".join(
+        client_hello[:3] + len(fragment).to_bytes(2, "big") + fragment
+        for fragment in fragments
+    )
+    upstream, remote = socket.socketpair()
+    with upstream, remote:
+        remote.settimeout(2)
+
+        def dial(address, _deadline, _cancelled):
+            assert address == ipaddress.ip_address("8.8.8.8")
+            upstream.setblocking(False)
+            return upstream
+
+        with _relay(monkeypatch, resolve=lambda *_: ("8.8.8.8",), dial=dial) as (
+            client,
+            result,
+            cancelled,
+        ):
+            client.sendall(_request(headers=b"Proxy-Connection: Keep-Alive\r\n"))
+            _status(client)
+            for fragment in (original[:1], original[1:12], original[12:]):
+                client.sendall(fragment)
+            received = bytearray()
+            while len(received) < len(original):
+                data = remote.recv(len(original) - len(received))
+                assert data
+                received.extend(data)
+            assert received == original
+            remote.sendall(b"opaque-response")
+            assert client.recv(4096) == b"opaque-response"
+            cancelled.set()
+            with pytest.raises(proxy.CanaryProxyError, match="closed"):
+                result.result(2)
+            assert remote.recv(4096) == client.recv(4096) == b""
+            assert upstream.fileno() == -1
+
+
+def test_real_tls_round_trip_keeps_certificate_and_data_end_to_end(
+    monkeypatch, tmp_path
+):
+    cert = tmp_path / "cert.pem"
+    key = tmp_path / "key.pem"
+    subprocess.run(
+        [
+            "openssl",
+            "req",
+            "-x509",
+            "-newkey",
+            "ec",
+            "-pkeyopt",
+            "ec_paramgen_curve:prime256v1",
+            "-nodes",
+            "-days",
+            "1",
+            "-subj",
+            "/CN=chatgpt.com",
+            "-addext",
+            "subjectAltName=DNS:chatgpt.com",
+            "-keyout",
+            str(key),
+            "-out",
+            str(cert),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=5,
+    )
+    server = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server.load_cert_chain(cert, key)
+    client_context = ssl.create_default_context(cafile=str(cert))
+    upstream, remote = socket.socketpair()
+
+    def dial(address, _deadline, _cancelled):
+        assert address == ipaddress.ip_address("2606:4700::1111")
+        upstream.setblocking(False)
+        return upstream
+
+    def serve_tls():
+        with server.wrap_socket(remote, server_side=True) as peer:
+            assert peer.recv(4096) == b"synthetic request"
+            peer.sendall(b"synthetic response")
+            peer.unwrap().close()
+
+    with upstream, remote, ThreadPoolExecutor(1) as worker:
+        remote.settimeout(2)
+        remote_result = worker.submit(serve_tls)
+        with _relay(
+            monkeypatch, resolve=lambda *_: ("2606:4700::1111",), dial=dial
+        ) as (client, result, _):
+            client.sendall(_request())
+            _status(client)
+            with client_context.wrap_socket(
+                client, server_hostname="chatgpt.com"
+            ) as tls:
+                assert tls.getpeercert()["subjectAltName"] == (("DNS", "chatgpt.com"),)
+                tls.sendall(b"synthetic request")
+                assert tls.recv(4096) == b"synthetic response"
+                tls.unwrap().close()
+            remote_result.result(2)
+            assert result.result(2) is None
+
+
+def test_native_dial_uses_validated_numeric_address_and_fixed_https_port(monkeypatch):
+    make_socket = socket.socket
+    observed = []
+
+    with make_socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(1)
+        listener.settimeout(2)
+
+        class LocalDial:
+            def __init__(self, family, kind):
+                observed.append((family, kind))
+                self.raw = make_socket(socket.AF_INET, socket.SOCK_STREAM)
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.raw.close()
+
+            def setblocking(self, value):
+                self.raw.setblocking(value)
+
+            def connect_ex(self, endpoint):
+                observed.append(endpoint)
+                return self.raw.connect_ex(listener.getsockname())
+
+            def getsockopt(self, *args):
+                return self.raw.getsockopt(*args)
+
+            def fileno(self):
+                return self.raw.fileno()
+
+        monkeypatch.setattr(socket, "socket", LocalDial)
+        with proxy._dial(
+            ipaddress.ip_address("2606:4700::1111"),
+            monotonic_ns() + 2_000_000_000,
+            Event(),
+        ) as outlet:
+            # accept() constructs its own socket using the global constructor.
+            monkeypatch.setattr(socket, "socket", make_socket)
+            connection, _ = listener.accept()
+            with connection:
+                assert outlet.raw.getpeername() == listener.getsockname()
+                assert observed == [
+                    (socket.AF_INET6, socket.SOCK_STREAM),
+                    ("2606:4700::1111", 443),
+                ]
+        assert outlet.raw.fileno() == -1
