@@ -229,11 +229,18 @@ def _lease_exchange(
         _readback_error()
     exchange = _NativeReadbackExchange(channel, credentials, deadline_ns, cancelled)
     previous = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED)
+    previous_timeout = channel.gettimeout()
     try:
+        # A positive Python socket timeout adds a userspace poll even when
+        # send() has MSG_DONTWAIT. The exclusive lease owns polling here.
+        channel.setblocking(False)
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         yield exchange
     finally:
-        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, previous)
+        try:
+            channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, previous)
+        finally:
+            channel.settimeout(previous_timeout)
 
 
 def _initialize(

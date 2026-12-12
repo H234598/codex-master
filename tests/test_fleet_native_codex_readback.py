@@ -30,10 +30,12 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
     kernel_credentials, drift
 ):
     channel, peer = socket.socketpair()
+    channel.settimeout(0.75)
     authorization = []
 
     @contextmanager
     def authorize():
+        assert channel.gettimeout() == 0.0
         authorization.append("checked")
         if drift == "revoked":
             raise NativeCodexReadbackError("owner revoked")
@@ -139,6 +141,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
         future.result(3)
         assert authorization == ["checked"]
         assert channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) == 0
+        assert channel.gettimeout() == 0.75
 
 
 @pytest.mark.parametrize("reported_thread", ("one-thread", "wrong-thread"))
