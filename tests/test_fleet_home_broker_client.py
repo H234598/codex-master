@@ -1066,31 +1066,55 @@ def test_agent_start_frame_owner_closes_fd_when_client_frame_adoption_is_interru
     expected = agent_start_expectation()
     interruption = KeyboardInterrupt()
 
+    def interrupt_at_store(code, offset):
+        if code is observer_code and offset in frame_stores and operations.received:
+            raise interruption
+
     def interrupt(frame, event, _arg):
         if frame.f_code is observer_code:
             if event == "call":
                 frame.f_trace_opcodes = True
-            elif (
-                event == "opcode"
-                and frame.f_lasti in frame_stores
-                and operations.received
-            ):
-                raise interruption
+            elif event == "opcode":
+                interrupt_at_store(frame.f_code, frame.f_lasti)
         return interrupt
 
-    previous_trace = sys.gettrace()
     calling_frame = sys._getframe()
-    previous_opcode_tracing = calling_frame.f_trace_opcodes
-    with pytest.raises(KeyboardInterrupt) as caught:
-        # Python 3.12 enables opcode events only if a frame requested them first.
+
+    @contextmanager
+    def instrument_adoption():
+        monitoring = getattr(sys, "monitoring", None)
+        if monitoring is not None:
+            tool_id = next(
+                index for index in range(6) if monitoring.get_tool(index) is None
+            )
+            event = monitoring.events.INSTRUCTION
+            monitoring.use_tool_id(tool_id, "agent-start-frame-adoption-test")
+            try:
+                monitoring.register_callback(tool_id, event, interrupt_at_store)
+                monitoring.set_local_events(tool_id, observer_code, event)
+                yield
+            finally:
+                monitoring.set_local_events(tool_id, observer_code, 0)
+                monitoring.register_callback(tool_id, event, None)
+                monitoring.free_tool_id(tool_id)
+            return
+
+        previous_trace = sys.gettrace()
+        previous_opcode_tracing = calling_frame.f_trace_opcodes
         calling_frame.f_trace_opcodes = True
         sys.settrace(interrupt)
         try:
-            with observer(agent_start_claim(), expected, operations):
-                pytest.fail("the caller received a result after interrupted adoption")
+            yield
         finally:
             sys.settrace(previous_trace)
             calling_frame.f_trace_opcodes = previous_opcode_tracing
+
+    with (
+        pytest.raises(KeyboardInterrupt) as caught,
+        instrument_adoption(),
+        observer(agent_start_claim(), expected, operations),
+    ):
+        pytest.fail("the caller received a result after interrupted adoption")
 
     assert caught.value is interruption
     assert operations.fstat_calls == []
