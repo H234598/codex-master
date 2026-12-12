@@ -1509,9 +1509,11 @@ def test_seqpacket_source_limits_socket_io_to_the_approved_paths() -> None:
     assert len(pidfd_cleanup_calls) == 1
     permitted_calls = set(pidfd_cleanup_calls)
     agent_start_io = {
+        "_check_activation_pidfd_id": {"close"},
         "lease_agent_start_listener": {"socket", "setblocking", "close"},
         "_wait_agent_start_io": {"poll"},
         "send_agent_start": {"sendmsg"},
+        "serve_connected_agent_start_once": {"fileno", "close"},
     }
     for function in ast.walk(tree):
         if isinstance(function, ast.FunctionDef) and function.name in agent_start_io:
@@ -3111,6 +3113,7 @@ def test_agent_start_peer_reattestation_rejects_inexact_full_peersec(context):
         "valid_without_pidfdid",
         "wrong_pid",
         "wrong_pidfd_id",
+        "wrong_pidfd_id_ignored",
         "wrong_count",
         "wrong_name",
         "wrong_address",
@@ -3148,12 +3151,18 @@ os.environ.update(
     LISTEN_FDS="01" if mode == "wrong_count" else "1",
     LISTEN_FDNAMES="unexpected" if mode == "wrong_name" else "the-hive-home-broker.socket",
 )
-if mode in {"valid", "wrong_pidfd_id"}:
+if mode in {"valid", "wrong_pidfd_id", "wrong_pidfd_id_ignored"}:
     pidfd = os.pidfd_open(os.getpid())
     try:
-        os.environ["LISTEN_PIDFDID"] = str(os.fstat(pidfd).st_ino + int(mode == "wrong_pidfd_id"))
+        os.environ["LISTEN_PIDFDID"] = str(os.fstat(pidfd).st_ino + int(mode != "valid"))
     finally:
         os.close(pidfd)
+
+if mode == "wrong_pidfd_id_ignored":
+    def old_library():
+        os.set_inheritable(3, False)
+        return 1
+    seqpacket._claim_systemd_listen_fds = old_library
 
 try:
     with seqpacket.lease_agent_start_listener() as adopted:
@@ -3202,6 +3211,8 @@ else:
         "unexpected_rights",
         "truncated",
         "wrong_peer",
+        "queued_after_malformed",
+        "queued_after_rights",
     ],
 )
 def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
@@ -3300,7 +3311,7 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
         )
 
     try:
-        with left, right:
+        with left, right, ThreadPoolExecutor(max_workers=2) as pool:
             if exchange != "valid":
                 packet = {
                     "malformed": b"not CHPB",
@@ -3308,22 +3319,33 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
                     "unexpected_rights": encode_chpb_message(claim),
                     "truncated": b"x" * (MAX_CHPB_MESSAGE_BYTES + 2),
                     "wrong_peer": encode_chpb_message(claim),
+                    "queued_after_malformed": b"not CHPB",
+                    "queued_after_rights": encode_chpb_message(claim),
                 }[exchange]
                 rights = (
                     [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [home_fd]))]
-                    if exchange == "unexpected_rights"
+                    if exchange in {"unexpected_rights", "queued_after_rights"}
                     else []
                 )
                 assert left.sendmsg([packet], rights, socket.MSG_DONTWAIT) == len(
                     packet
                 )
+                if exchange.startswith("queued_"):
+                    queued = encode_chpb_message(claim)
+                    assert left.send(queued, socket.MSG_DONTWAIT) == len(queued)
                 with pytest.raises(
                     (SeqpacketPeerError, seqpacket.SeqpacketAgentStartError)
                 ):
-                    serve()
+                    pool.submit(serve).result(timeout=5)
                 assert closed == []
-                with pytest.raises(BlockingIOError):
-                    left.recv(1, socket.MSG_DONTWAIT)
+                assert right.fileno() == -1
+                if exchange.startswith("queued_"):
+                    with pytest.raises((OSError, seqpacket.SeqpacketAgentStartError)):
+                        pool.submit(serve).result(timeout=5)
+                try:
+                    assert left.recv(1, socket.MSG_DONTWAIT) == b""
+                except ConnectionResetError:
+                    pass
                 return
 
             expected = AgentStartExpectation(
@@ -3337,22 +3359,56 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
                 home,
             )
             agent = SeqpacketAgentStartClientOperations(left, deadline_ns=deadline)
-            with ThreadPoolExecutor(max_workers=1) as pool:
-                root_result = pool.submit(serve)
+            root_result = pool.submit(serve)
+
+            def receive():
                 with receive_attested_agent_start(claim, expected, agent) as result:
                     assert result.envelope == root_result.result(timeout=5)
                     copy_fd = result.fd
+                    assert right.fileno() == -1
                     assert os.get_inheritable(copy_fd) is False
                     assert agent.fstat(copy_fd).ino == home.ino
                 with pytest.raises(OSError):
                     os.fstat(copy_fd)
+
+            pool.submit(receive).result(timeout=5)
             assert observed_endpoints == [right]
             assert closed == [home_fd]
-            with pytest.raises(BlockingIOError):
-                left.recv(1, socket.MSG_DONTWAIT)
+            assert left.recv(1, socket.MSG_DONTWAIT) == b""
     finally:
         pending.abort()
         assert closed == [home_fd]
+
+
+def test_agent_start_root_main_thread_rejection_still_closes_transferred_socket():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        with pytest.raises(seqpacket.SeqpacketAgentStartError, match="worker"):
+            seqpacket.serve_connected_agent_start_once(
+                right,
+                None,
+                None,
+                None,
+                None,
+                None,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+        assert right.fileno() == -1
+        assert left.recv(1, socket.MSG_DONTWAIT) == b""
+
+
+@pytest.mark.parametrize("value", ["", "0", "01", "+1", "١", "1 ", "9" * 21])
+def test_agent_start_rejects_noncanonical_pidfd_id_before_opening_a_probe(
+    value, monkeypatch
+):
+    def forbidden(*_args):
+        pytest.fail("invalid PIDFDID reached a descriptor operation")
+
+    monkeypatch.setattr(
+        seqpacket, "os", SimpleNamespace(fstat=forbidden, pidfd_open=forbidden)
+    )
+    with pytest.raises(seqpacket.SeqpacketAgentStartError, match="PIDFDID"):
+        seqpacket._check_activation_pidfd_id(value)
 
 
 @pytest.mark.parametrize(

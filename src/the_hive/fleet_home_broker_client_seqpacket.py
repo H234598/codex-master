@@ -25,7 +25,9 @@ from the_hive.fleet_home_broker_protocol import (
     encode_chpb_message,
 )
 from the_hive.fleet_home_broker_seqpacket import (
+    SeqpacketAgentStartError,
     _remaining_agent_start_ns,
+    _require_agent_start_worker,
     _require_connected_agent_start_socket,
     _wait_agent_start_io,
 )
@@ -198,21 +200,24 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
     """Use one exclusive socket already authenticated as the accepting Root broker.
 
     The caller keeps the connection open through this exchange and closes it
-    afterwards. The transport owns all rights delivered with the reply.
+    afterwards. Enter the lease on a dedicated non-main worker. Handle process
+    signals on the main thread and cancel the exchange at its cooperative
+    deadline checks. The transport owns the recorded rights through lease exit.
     """
 
     def __init__(self, connection: socket.socket, *, deadline_ns: int) -> None:
-        try:
-            _require_connected_agent_start_socket(connection)
-            _remaining_agent_start_ns(deadline_ns)
-        except (ValueError, OSError) as exc:
-            raise BrokerClientError("agent start connection is invalid") from exc
         self._connection = connection
         self._deadline_ns = deadline_ns
         self._one_exchange = Lock()
 
     @contextmanager
     def lease_frame(self, claim: AgentStartClaim) -> Iterator[AgentStartFrame]:
+        try:
+            _require_agent_start_worker()
+        except SeqpacketAgentStartError as exc:
+            raise BrokerClientError(
+                "agent start exchange requires a cooperative I/O worker"
+            ) from exc
         if not self._one_exchange.acquire(blocking=False):
             raise BrokerClientError(
                 "agent start connection has already exchanged a claim"
@@ -223,7 +228,11 @@ class SeqpacketAgentStartClientOperations(AgentStartClientOperations):
             if type(claim) is not AgentStartClaim:
                 raise BrokerClientError("agent start claim has the wrong type")
             payload = encode_chpb_message(claim)
-            _require_connected_agent_start_socket(self._connection)
+            try:
+                _remaining_agent_start_ns(self._deadline_ns)
+                _require_connected_agent_start_socket(self._connection)
+            except (ValueError, OSError) as exc:
+                raise BrokerClientError("agent start connection is invalid") from exc
             _wait_agent_start_io(self._connection, select.POLLOUT, self._deadline_ns)
             sent = self._connection.sendmsg(
                 [payload], [], socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL

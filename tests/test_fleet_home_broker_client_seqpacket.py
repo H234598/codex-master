@@ -1,5 +1,7 @@
 from array import array
+from concurrent.futures import ThreadPoolExecutor
 import copy
+from functools import wraps
 import os
 import pickle
 import socket
@@ -39,6 +41,41 @@ AGENT_CLAIM = AgentStartClaim(
 )
 
 
+def _on_agent_start_worker(test):
+    @wraps(test)
+    def run(*args, **kwargs):
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            return pool.submit(test, *args, **kwargs).result(timeout=5)
+
+    return run
+
+
+def test_agent_start_main_thread_rejects_exchange_before_sending_claim():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        right.send(b"queued reply")
+        transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+            left,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+        with (
+            pytest.raises(BrokerClientError, match="worker"),
+            transport.lease_frame(AGENT_CLAIM),
+        ):
+            pytest.fail("the main thread entered the receive path")
+        with pytest.raises(BlockingIOError):
+            right.recv(1, socket.MSG_DONTWAIT)
+
+        def receive_on_worker():
+            with transport.lease_frame(AGENT_CLAIM) as frame:
+                assert frame.payload == b"queued reply"
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pool.submit(receive_on_worker).result(timeout=5)
+        assert right.recv(4096, socket.MSG_DONTWAIT) == encode_chpb_message(AGENT_CLAIM)
+
+
+@_on_agent_start_worker
 def test_agent_start_concrete_client_owns_cloexec_right_until_lease_exit(tmp_path):
     source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -81,6 +118,7 @@ def test_agent_start_concrete_client_owns_cloexec_right_until_lease_exit(tmp_pat
 
 
 @pytest.mark.parametrize("count", [2, 8])
+@_on_agent_start_worker
 def test_agent_start_concrete_client_exposes_and_releases_extra_or_truncated_rights(
     tmp_path, count
 ):
@@ -112,15 +150,19 @@ def test_agent_start_concrete_client_exposes_and_releases_extra_or_truncated_rig
 
 
 @pytest.mark.parametrize("kind", [socket.SOCK_STREAM, socket.SOCK_DGRAM])
+@_on_agent_start_worker
 def test_agent_start_concrete_client_requires_connected_seqpacket(kind):
     left, right = socket.socketpair(socket.AF_UNIX, kind)
-    with left, right, pytest.raises(BrokerClientError):
-        client_seqpacket.SeqpacketAgentStartClientOperations(
+    with left, right:
+        transport = client_seqpacket.SeqpacketAgentStartClientOperations(
             left,
             deadline_ns=monotonic_ns() + 2_000_000_000,
         )
+        with pytest.raises(BrokerClientError), transport.lease_frame(AGENT_CLAIM):
+            pytest.fail("the lease accepted a different socket type")
 
 
+@_on_agent_start_worker
 def test_agent_start_concrete_client_rejects_stream_fd_with_seqpacket_constructor_metadata():
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
     with (
@@ -130,13 +172,15 @@ def test_agent_start_concrete_client_rejects_stream_fd_with_seqpacket_constructo
         ) as disguised,
     ):
         assert disguised.type is socket.SOCK_SEQPACKET
-        with pytest.raises(BrokerClientError):
-            client_seqpacket.SeqpacketAgentStartClientOperations(
-                disguised,
-                deadline_ns=monotonic_ns() + 2_000_000_000,
-            )
+        transport = client_seqpacket.SeqpacketAgentStartClientOperations(
+            disguised,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+        with pytest.raises(BrokerClientError), transport.lease_frame(AGENT_CLAIM):
+            pytest.fail("the lease trusted synthetic constructor metadata")
 
 
+@_on_agent_start_worker
 def test_agent_start_concrete_client_closes_known_rights_if_response_expires(
     tmp_path, monkeypatch
 ):
@@ -154,8 +198,15 @@ def test_agent_start_concrete_client_closes_known_rights_if_response_expires(
                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [source]))],
             )
 
-            def expired(_deadline):
-                raise TimeoutError("expired after recvmsg")
+            check_deadline = client_seqpacket._remaining_agent_start_ns
+            checks = 0
+
+            def expired(deadline):
+                nonlocal checks
+                checks += 1
+                if checks == 2:
+                    raise TimeoutError("expired after recvmsg")
+                return check_deadline(deadline)
 
             monkeypatch.setattr(client_seqpacket, "_remaining_agent_start_ns", expired)
             with pytest.raises(TimeoutError), transport.lease_frame(AGENT_CLAIM):
@@ -165,6 +216,7 @@ def test_agent_start_concrete_client_closes_known_rights_if_response_expires(
         os.close(source)
 
 
+@_on_agent_start_worker
 def test_agent_start_duplicate_and_partial_rights_cleanup_preserves_primary_error(
     monkeypatch,
 ):
@@ -213,6 +265,7 @@ def test_agent_start_duplicate_and_partial_rights_cleanup_preserves_primary_erro
 @pytest.mark.parametrize(
     "outcome", [0, BlockingIOError(), InterruptedError(), TimeoutError()]
 )
+@_on_agent_start_worker
 def test_agent_start_concrete_client_never_retries_unconfirmed_claim_send(
     outcome, monkeypatch
 ):

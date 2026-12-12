@@ -13,6 +13,7 @@ import socket
 import stat
 import struct
 import sys
+from threading import current_thread, main_thread
 from time import monotonic_ns
 from typing import Iterator, Protocol
 
@@ -545,6 +546,43 @@ def _claim_systemd_listen_fds() -> int:
     return claim(1)
 
 
+def _check_activation_pidfd_id(value: str | None) -> None:
+    if value is None:
+        return
+    if (
+        type(value) is not str
+        or len(value) > 20
+        or not value.isascii()
+        or not value.isdecimal()
+        or value.startswith("0")
+    ):
+        raise SeqpacketAgentStartError("agent start activation PIDFDID is invalid")
+
+    probe_fd = None
+    failure = None
+    try:
+        # An absent slot must not be allocated to the independent PIDFD probe.
+        os.fstat(_ACTIVATION_FD)
+        probe_fd = os.pidfd_open(os.getpid())
+        if str(os.fstat(probe_fd).st_ino) != value:
+            raise SeqpacketAgentStartError(
+                "agent start activation PIDFDID does not match"
+            )
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if probe_fd is not None:
+            try:
+                os.close(probe_fd)
+            except BaseException:
+                if failure is None:
+                    raise
+                BaseException.add_note(
+                    failure, "agent start activation PIDFD probe cleanup failed"
+                )
+
+
 @contextmanager
 def lease_agent_start_listener() -> Iterator[socket.socket]:
     """Own the authenticated activation listener for the context lifetime."""
@@ -561,6 +599,7 @@ def lease_agent_start_listener() -> Iterator[socket.socket]:
                 raise SeqpacketAgentStartError(
                     "agent start activation metadata is invalid"
                 )
+            _check_activation_pidfd_id(os.environ.get("LISTEN_PIDFDID"))
             count = _claim_systemd_listen_fds()
         finally:
             # libsystemd clears the C environment, independently of Python's mirror.
@@ -623,6 +662,13 @@ def _require_connected_agent_start_socket(connection: socket.socket) -> None:
         raise SeqpacketAgentStartError("agent start peer is unavailable") from exc
 
 
+def _require_agent_start_worker() -> None:
+    if current_thread() is main_thread():
+        raise SeqpacketAgentStartError(
+            "agent start exchange requires a cooperative I/O worker"
+        )
+
+
 def _remaining_agent_start_ns(deadline_ns: int) -> int:
     now = monotonic_ns()
     if type(deadline_ns) is not int or not now < deadline_ns <= MAX_CHPB_GENERATION:
@@ -672,55 +718,79 @@ def serve_connected_agent_start_once(
     *,
     deadline_ns: int,
 ) -> AgentStartEnvelope:
-    """Serve one claim on the Root owner's exclusive accepted connection.
+    """Consume one exclusive accepted socket and serve one AgentStart claim.
 
-    Run on the caller's dedicated worker with cooperative deadline handling.
-    The caller closes the connection after this exchange.
+    The caller transfers the socket to the cooperative I/O worker. The exchange
+    closes it on every outcome. The caller owns pending-start cancellation
+    until peer proof succeeds and the validated claim reaches PendingStart.
     """
 
-    if (
-        type(pending) is not PendingStart
-        or type(current) is not PendingStartBinding
-        or type(post) is not Pid1PostStart
-    ):
-        raise SeqpacketAgentStartError(
-            "agent start exchange has invalid trusted inputs"
-        )
-    _require_connected_agent_start_socket(connection)
-    _wait_agent_start_io(connection, select.POLLIN, deadline_ns)
-    peer = reattest_connected_pre_envelope_agent_start_peer(
-        connection,
-        enforcement_operations,
-        linux_operations,
-        current.identity.mcs_pair,
-        post.main_process,
-    )
-    _remaining_agent_start_ns(deadline_ns)
+    if type(connection) is not socket.socket or connection.fileno() < 0:
+        raise SeqpacketAgentStartError("agent start requires an open accepted socket")
+    failure = None
     try:
-        payload, ancillary, flags, _ = connection.recvmsg(
-            MAX_CHPB_MESSAGE_BYTES + 1, 0, socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        _require_agent_start_worker()
+        if (
+            type(pending) is not PendingStart
+            or type(current) is not PendingStartBinding
+            or type(post) is not Pid1PostStart
+        ):
+            raise SeqpacketAgentStartError(
+                "agent start exchange has invalid trusted inputs"
+            )
+        _require_connected_agent_start_socket(connection)
+        _wait_agent_start_io(connection, select.POLLIN, deadline_ns)
+        peer = reattest_connected_pre_envelope_agent_start_peer(
+            connection,
+            enforcement_operations,
+            linux_operations,
+            current.identity.mcs_pair,
+            post.main_process,
         )
-    except OSError as exc:
-        raise SeqpacketAgentStartError("agent start claim receive failed") from exc
-    if (
-        type(payload) is not bytes
-        or not 1 <= len(payload) <= MAX_CHPB_MESSAGE_BYTES
-        or type(ancillary) is not list
-        or ancillary
-        or type(flags) is not int
-        or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-    ):
-        raise SeqpacketAgentStartError("agent start claim frame is invalid")
-    try:
-        claim = decode_chpb_message(payload)
-    except ValueError as exc:
-        raise SeqpacketAgentStartError("agent start claim is invalid") from exc
-    if type(claim) is not AgentStartClaim:
-        raise SeqpacketAgentStartError("agent start frame has the wrong kind")
-    _remaining_agent_start_ns(deadline_ns)
-    return pending.claim(
-        claim, current, post, peer, _ConnectedAgentStartSender(connection, deadline_ns)
-    )
+        _remaining_agent_start_ns(deadline_ns)
+        try:
+            payload, ancillary, flags, _ = connection.recvmsg(
+                MAX_CHPB_MESSAGE_BYTES + 1,
+                0,
+                socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+            )
+        except OSError as exc:
+            raise SeqpacketAgentStartError("agent start claim receive failed") from exc
+        if (
+            type(payload) is not bytes
+            or not 1 <= len(payload) <= MAX_CHPB_MESSAGE_BYTES
+            or type(ancillary) is not list
+            or ancillary
+            or type(flags) is not int
+            or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        ):
+            raise SeqpacketAgentStartError("agent start claim frame is invalid")
+        try:
+            claim = decode_chpb_message(payload)
+        except ValueError as exc:
+            raise SeqpacketAgentStartError("agent start claim is invalid") from exc
+        if type(claim) is not AgentStartClaim:
+            raise SeqpacketAgentStartError("agent start frame has the wrong kind")
+        _remaining_agent_start_ns(deadline_ns)
+        return pending.claim(
+            claim,
+            current,
+            post,
+            peer,
+            _ConnectedAgentStartSender(connection, deadline_ns),
+        )
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        try:
+            connection.close()
+        except BaseException:
+            if failure is None:
+                raise
+            BaseException.add_note(
+                failure, "agent start accepted socket cleanup failed"
+            )
 
 
 __all__ = (
