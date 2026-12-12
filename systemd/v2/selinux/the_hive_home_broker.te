@@ -138,6 +138,7 @@ allow system_dbusd_t the_hive_home_broker_t:dbus send_msg;
 allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:dir { getattr search };
 allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:file { getattr open read };
 allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:process getattr;
+allow the_hive_home_broker_t cgroup_t:dir { getattr search };
 allow the_hive_home_broker_t init_t:dbus send_msg;
 allow init_t the_hive_home_broker_t:dbus send_msg;
 allow init_t the_hive_v2_managed_unit_t:file { getattr ioctl map open read };

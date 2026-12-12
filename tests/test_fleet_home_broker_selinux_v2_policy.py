@@ -21,15 +21,15 @@ RELAY_BINDING = "the_hive_v1_openai_binding_t"
 def _rules() -> set[tuple[str, str, str, str]]:
     policy = POLICY.with_suffix(".te").read_text()
     rules = set()
-    for line in policy.splitlines():
-        if line.startswith("allow "):
-            match = re.fullmatch(r"allow (\w+) (\w+):(\w+) (.*);", line)
-            assert match is not None, line
-            origin, target, kind, permissions = match.groups()
-            rules.update(
-                (origin, target, kind, name)
-                for name in permissions.strip("{} ").split()
-            )
+    for statement in re.findall(r"^allow [^;]+;", policy, re.MULTILINE):
+        match = re.fullmatch(r"allow (\w+) (\w+|\{[^}]+\}):(\w+) ([^;]+);", statement)
+        assert match is not None, statement
+        origin, targets, kind, permissions = match.groups()
+        rules.update(
+            (origin, target, kind, permission)
+            for target in targets.strip("{} ").split()
+            for permission in permissions.strip("{} ").split()
+        )
     return rules
 
 
@@ -76,6 +76,13 @@ def test_v2_home_boundaries() -> None:
         for rule in rules
         if rule[:2] == (AGENT, BROKER)
         and rule[2] in {"dir", "file", "lnk_file", "process"}
+    }
+
+
+def test_v2_broker_only_observes_cgroup_directory_identity() -> None:
+    assert {rule for rule in _rules() if rule[:2] == (BROKER, "cgroup_t")} == {
+        (BROKER, "cgroup_t", "dir", "getattr"),
+        (BROKER, "cgroup_t", "dir", "search"),
     }
 
 
