@@ -22,7 +22,8 @@ from the_hive.fleet_home_broker_seqpacket import _lease_systemd_activated_socket
 from the_hive.fleet_openai_canary_relay_service import (
     _BOOT_ID,
     _BOOT_ID_PATH,
-    _notify_ready,
+    _manager_status,
+    _notify_manager,
     _read_systemd_binding,
     _SHA256,
 )
@@ -162,8 +163,9 @@ def run_gateway(release_sha256: str) -> None:
             deadline_ns=binding.deadline_ns,
         ) as control:
             control._exchange._verify_owners()
-            print(f"HIVE_CONTROL2_GATEWAY={gateway_owner}", flush=True)
-            _notify_ready()
+            _notify_manager(
+                b"READY=1\n" + _manager_status("HIVE_CONTROL2_GATEWAY", gateway_owner)
+            )
             peer = binding.mcp_peer
             expected = _CREDENTIALS.pack(peer.pid, peer.uid, peer.gid)
             while True:

@@ -206,14 +206,27 @@ def test_credential_reader_closes_prior_descriptors_on_allocation_failure(
 
 
 @pytest.mark.parametrize("cookie", (17, 0))
-def test_namespace_witness_reports_the_kernel_cookie(monkeypatch, capsys, cookie):
+def test_namespace_witness_reports_the_kernel_cookie(monkeypatch, cookie):
+    invocation_id = "a" * 32
+    observed = []
+    monkeypatch.setenv("INVOCATION_ID", invocation_id)
+    monkeypatch.setattr(
+        relay,
+        "_notify_manager",
+        lambda payload, **options: observed.append((payload, options)),
+    )
     monkeypatch.setattr(
         relay, "_socket_network_namespace_cookie", lambda _socket: cookie
     )
     if cookie == 0:
         with pytest.raises(relay.CanaryProxyError, match="relay_namespace_unavailable"):
             relay.report_namespace_cookie()
-        assert not capsys.readouterr().out
+        assert not observed
     else:
         assert relay.report_namespace_cookie() == 0
-        assert capsys.readouterr().out == "HIVE_V1_AGENT_NAMESPACE=17\n"
+        assert observed == [
+            (
+                f"STATUS=HIVE_V1_AGENT_NAMESPACE={invocation_id}:17".encode(),
+                {"confirm": True},
+            )
+        ]

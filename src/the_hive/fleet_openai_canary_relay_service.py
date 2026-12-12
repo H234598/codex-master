@@ -29,6 +29,7 @@ _LIMIT = 1024
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
+_INVOCATION_ID = re.compile(r"[0-9a-f]{32}")
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -221,12 +222,30 @@ def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding
     return binding
 
 
-def _notify_ready() -> None:
-    notify = ctypes.CDLL("libsystemd.so.0").sd_notify
+def _manager_status(name: str, value: str) -> bytes:
+    invocation = os.environ.get("INVOCATION_ID", "")
+    if _INVOCATION_ID.fullmatch(invocation) is None or invocation == "0" * 32:
+        raise CanaryProxyError("relay_invocation_unavailable")
+    return f"STATUS={name}={invocation}:{value}".encode("ascii")
+
+
+def _notify_manager(payload: bytes, *, confirm: bool = False) -> None:
+    library = ctypes.CDLL("libsystemd.so.0")
+    notify = library.sd_notify
     notify.argtypes = (ctypes.c_int, ctypes.c_char_p)
     notify.restype = ctypes.c_int
-    if notify(1, b"READY=1") <= 0:
+    if notify(0 if confirm else 1, payload) <= 0:
         raise CanaryProxyError("relay_readiness_unavailable")
+    if confirm:
+        barrier = library.sd_notify_barrier
+        barrier.argtypes = (ctypes.c_int, ctypes.c_uint64)
+        barrier.restype = ctypes.c_int
+        if barrier(1, 2_000_000) <= 0:
+            raise CanaryProxyError("relay_readiness_unavailable")
+
+
+def _notify_ready() -> None:
+    _notify_manager(b"READY=1")
 
 
 def report_namespace_cookie() -> int:
@@ -235,7 +254,9 @@ def report_namespace_cookie() -> int:
         cookie = _socket_network_namespace_cookie(witness)
     if not 1 <= cookie < 2**64:
         raise CanaryProxyError("relay_namespace_unavailable")
-    print(f"HIVE_V1_AGENT_NAMESPACE={cookie}", flush=True)
+    _notify_manager(
+        _manager_status("HIVE_V1_AGENT_NAMESPACE", str(cookie)), confirm=True
+    )
     return 0
 
 

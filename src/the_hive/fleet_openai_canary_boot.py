@@ -5,7 +5,6 @@ from contextlib import AbstractContextManager, contextmanager, nullcontext
 import ctypes
 from dataclasses import dataclass
 from hashlib import sha256
-import json
 import os
 import re
 import stat
@@ -34,7 +33,6 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_openai_canary_proxy import CanaryProxyError
 from the_hive.fleet_openai_canary_relay_service import (
     OpenAICanaryRelayBinding,
-    _BOOT_ID,
     _BOOT_ID_PATH,
     encode_openai_canary_relay_binding,
 )
@@ -56,9 +54,11 @@ _GATEWAY_UNIT = "the-hive-control-gateway.service"
 _GATEWAY_SOCKET_UNIT = "the-hive-control-gateway.socket"
 _FEDORA_SERVICE_DROP_IN = "/usr/lib/systemd/system/service.d/10-timeout-abort.conf"
 _SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
-_MESSAGE = re.compile(r"HIVE_V1_AGENT_NAMESPACE=([1-9][0-9]{0,19})", re.ASCII)
+_NAMESPACE_MESSAGE = re.compile(
+    r"HIVE_V1_AGENT_NAMESPACE=([0-9a-f]{32}):([1-9][0-9]{0,19})", re.ASCII
+)
 _GATEWAY_MESSAGE = re.compile(
-    r"HIVE_CONTROL2_GATEWAY=(:[0-9]{1,16}\.[0-9]{1,16})", re.ASCII
+    r"HIVE_CONTROL2_GATEWAY=([0-9a-f]{32}):(:[0-9]{1,16}\.[0-9]{1,16})", re.ASCII
 )
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _OUTPUT_LIMIT = 8192
@@ -89,6 +89,7 @@ class _BootUnitState:
     substate: str
     invocation: str
     job_present: bool
+    status_text: str = ""
 
 
 def _boot_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
@@ -127,7 +128,10 @@ def _systemctl(deadline_ns: int, *arguments: str) -> bytes:
 
 
 def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitState:
-    properties = "--property=" + ",".join(_UNIT_PROPERTIES)
+    keys = _UNIT_PROPERTIES
+    if unit.name in (_NAMESPACE_UNIT, _GATEWAY_UNIT):
+        keys += ("StatusText",)
+    properties = "--property=" + ",".join(keys)
     raw = _systemctl(deadline_ns, "show", properties, "--", unit.name)
     try:
         fields = {}
@@ -137,7 +141,7 @@ def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitS
                 raise ValueError
             fields[name] = value
         if (
-            set(fields) != set(_UNIT_PROPERTIES)
+            set(fields) != set(keys)
             or fields["Id"] != unit.name
             or fields["LoadState"] != "loaded"
             or fields["FragmentPath"] != unit.fragment
@@ -151,7 +155,13 @@ def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitS
         )
         if invocation and _INVOCATION_ID.fullmatch(invocation) is None:
             raise ValueError
-        return _BootUnitState(active, substate, invocation, bool(fields["Job"]))
+        return _BootUnitState(
+            active,
+            substate,
+            invocation,
+            bool(fields["Job"]),
+            fields.get("StatusText", ""),
+        )
     except ValueError:
         raise CanaryProxyError("relay_boot_unit_unverified") from None
 
@@ -238,117 +248,18 @@ def _qualify_boot_units(
     return units
 
 
-def _boot_stdout_message(
-    output: bytes, unit: str, boot_id: str, invocation_id: str
-) -> str:
-    boot = boot_id.replace("-", "")
-    try:
-        (line,) = output.splitlines()
-        fields = json.loads(line)
-        message = fields["MESSAGE"]
-        if (
-            fields["_BOOT_ID"] != boot
-            or fields["_SYSTEMD_INVOCATION_ID"] != invocation_id
-            or fields["_SYSTEMD_UNIT"] != unit
-            or fields["_TRANSPORT"] != "stdout"
-            or type(message) is not str
-        ):
-            raise ValueError
-        return message
-    except (ValueError, KeyError, TypeError, RecursionError):
-        raise CanaryProxyError("relay_boot_witness_invalid") from None
-
-
-def _namespace_cookie(output: bytes, boot_id: str, invocation_id: str) -> int:
-    message = _boot_stdout_message(output, _NAMESPACE_UNIT, boot_id, invocation_id)
-    match = _MESSAGE.fullmatch(message)
-    if match is None or int(match[1]) >= 2**64:
+def _namespace_cookie(witness: _BootUnitState) -> int:
+    match = _NAMESPACE_MESSAGE.fullmatch(witness.status_text)
+    if match is None or match[1] != witness.invocation or int(match[2]) >= 2**64:
         raise CanaryProxyError("relay_boot_witness_invalid")
-    return int(match[1])
+    return int(match[2])
 
 
-def _read_boot_invocation_stdout(
-    unit: str,
-    *,
-    boot_id: str,
-    invocation_id: str,
-    deadline_ns: int,
-) -> bytes:
-    if (
-        os.geteuid() != 0
-        or type(boot_id) is not str
-        or _BOOT_ID.fullmatch(boot_id) is None
-        or type(invocation_id) is not str
-        or _INVOCATION_ID.fullmatch(invocation_id) is None
-        or invocation_id == "0" * 32
-        or type(deadline_ns) is not int
-        or not 1 <= deadline_ns < 2**63
-    ):
-        raise CanaryProxyError("relay_boot_witness_invalid")
-    remaining = deadline_ns - monotonic_ns()
-    if remaining <= 0:
-        raise CanaryProxyError("relay_boot_witness_expired")
-    try:
-        if _BOOT_ID_PATH.read_text(encoding="ascii") != boot_id + "\n":
-            raise CanaryProxyError("relay_boot_witness_invalid")
-        result = subprocess.run(
-            (
-                "/usr/bin/journalctl",
-                "--system",
-                "--quiet",
-                "--no-pager",
-                "--lines=2",
-                "--output=json",
-                "--output-fields=MESSAGE,_BOOT_ID,_SYSTEMD_INVOCATION_ID,_SYSTEMD_UNIT,_TRANSPORT",
-                f"_BOOT_ID={boot_id.replace('-', '')}",
-                f"_SYSTEMD_INVOCATION_ID={invocation_id}",
-                f"_SYSTEMD_UNIT={unit}",
-                "_TRANSPORT=stdout",
-            ),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"LC_ALL": "C"},
-            close_fds=True,
-            check=True,
-            timeout=remaining / 10**9,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise CanaryProxyError("relay_boot_witness_unavailable") from None
-    if len(result.stdout) > _OUTPUT_LIMIT or deadline_ns <= monotonic_ns():
-        raise CanaryProxyError("relay_boot_witness_unavailable")
-    return result.stdout
-
-
-def read_openai_canary_namespace_witness(
-    *, boot_id: str, invocation_id: str, deadline_ns: int
-) -> int:
-    """Read the stdout record for precisely the PID1-attested Boot invocation."""
-    output = _read_boot_invocation_stdout(
-        _NAMESPACE_UNIT,
-        boot_id=boot_id,
-        invocation_id=invocation_id,
-        deadline_ns=deadline_ns,
-    )
-    return _namespace_cookie(output, boot_id, invocation_id)
-
-
-def read_v1_gateway_owner(*, boot_id: str, invocation_id: str, deadline_ns: int) -> str:
-    """Recover the D-Bus name reported by the precise Gateway invocation."""
-    try:
-        output = _read_boot_invocation_stdout(
-            _GATEWAY_UNIT,
-            boot_id=boot_id,
-            invocation_id=invocation_id,
-            deadline_ns=deadline_ns,
-        )
-        message = _boot_stdout_message(output, _GATEWAY_UNIT, boot_id, invocation_id)
-        match = _GATEWAY_MESSAGE.fullmatch(message)
-        if match is None:
-            raise ValueError
-        return match[1]
-    except ValueError:
-        raise CanaryProxyError("gateway_boot_witness_invalid") from None
+def _gateway_owner(gateway: _BootUnitState) -> str:
+    match = _GATEWAY_MESSAGE.fullmatch(gateway.status_text)
+    if match is None or match[1] != gateway.invocation:
+        raise CanaryProxyError("gateway_boot_witness_invalid")
+    return match[2]
 
 
 def _is_credential(parent: int, name: str, opened: os.stat_result) -> bool:
@@ -633,13 +544,7 @@ def lease_openai_canary_boot_attempt(
     listener_unit, namespace_unit, relay_unit = units
     with _lease_invocation(listener_unit, "listening", deadline_ns) as listener:
         with _lease_invocation(namespace_unit, "exited", deadline_ns) as witness:
-            # Flush stdout records before reading the exact manager invocation.
-            _boot_command(deadline_ns, ("/usr/bin/journalctl", "--system", "--sync"))
-            cookie = read_openai_canary_namespace_witness(
-                boot_id=approval.boot_id,
-                invocation_id=witness.invocation,
-                deadline_ns=deadline_ns,
-            )
+            cookie = _namespace_cookie(witness)
         binding = OpenAICanaryRelayBinding(
             approval.activation_id,
             approval.boot_id,
@@ -708,8 +613,4 @@ def lease_v1_gateway_boot_attempt(
             preparation=lease_v1_gateway_credential(binding, directory, group_id),
         ) as running,
     ):
-        yield read_v1_gateway_owner(
-            boot_id=binding.boot_id,
-            invocation_id=running.invocation,
-            deadline_ns=binding.deadline_ns,
-        )
+        yield _gateway_owner(running)

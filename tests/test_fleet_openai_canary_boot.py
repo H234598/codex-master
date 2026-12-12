@@ -1,4 +1,3 @@
-import json
 import os
 from time import monotonic_ns
 
@@ -7,40 +6,32 @@ import pytest
 from the_hive import fleet_openai_canary_boot as boot
 
 
-BOOT_ID = "00000000-0000-0000-0000-000000000001"
 INVOCATION_ID = "b" * 32
 
 
-def _record(**changes):
-    fields = {
-        "_BOOT_ID": BOOT_ID.replace("-", ""),
-        "_SYSTEMD_INVOCATION_ID": INVOCATION_ID,
-        "_SYSTEMD_UNIT": "the-hive-v1-openai-namespace.service",
-        "_TRANSPORT": "stdout",
-        "MESSAGE": "HIVE_V1_AGENT_NAMESPACE=17",
-    }
-    fields.update(changes)
-    return json.dumps(fields).encode("ascii") + b"\n"
-
-
 @pytest.mark.parametrize(
-    "output",
+    "status",
     (
-        _record(_BOOT_ID="7" * 32),
-        _record(_SYSTEMD_INVOCATION_ID="8" * 32),
-        _record(_SYSTEMD_UNIT="other.service"),
-        _record(_TRANSPORT="journal"),
-        _record(MESSAGE="HIVE_V1_AGENT_NAMESPACE=0"),
-        _record(MESSAGE=f"HIVE_V1_AGENT_NAMESPACE={2**64}"),
-        _record(MESSAGE=["HIVE_V1_AGENT_NAMESPACE=17"]),
-        _record() + _record(),
-        b"",
+        f"HIVE_V1_AGENT_NAMESPACE={'8' * 32}:17",
+        f"HIVE_V1_AGENT_NAMESPACE={INVOCATION_ID}:0",
+        f"HIVE_V1_AGENT_NAMESPACE={INVOCATION_ID}:{2**64}",
+        f"HIVE_V1_AGENT_NAMESPACE={INVOCATION_ID}:17\nsecond line",
+        "",
     ),
 )
-def test_namespace_witness_must_be_the_unique_boot_stdout_record(output):
-    assert boot._namespace_cookie(_record(), BOOT_ID, INVOCATION_ID) == 17
+def test_namespace_witness_must_match_the_fresh_manager_invocation(status):
+    valid = boot._BootUnitState(
+        "active",
+        "exited",
+        INVOCATION_ID,
+        False,
+        f"HIVE_V1_AGENT_NAMESPACE={INVOCATION_ID}:17",
+    )
+    assert boot._namespace_cookie(valid) == 17
     with pytest.raises(boot.CanaryProxyError, match="relay_boot_witness_invalid"):
-        boot._namespace_cookie(output, BOOT_ID, INVOCATION_ID)
+        boot._namespace_cookie(
+            boot._BootUnitState("active", "exited", INVOCATION_ID, False, status)
+        )
 
 
 @pytest.mark.parametrize(
@@ -64,6 +55,7 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
             reported_drop_in = "/etc/systemd/system/foreign.conf"
         elif drift == "vendor" and name.endswith(".service"):
             reported_drop_in = boot._FEDORA_SERVICE_DROP_IN
+        status_text = "StatusText=\n" if name == boot._NAMESPACE_UNIT else ""
         return (
             f"Id={name}\n"
             "LoadState=loaded\n"
@@ -73,6 +65,7 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
             f"FragmentPath=/usr/lib/systemd/system/{name}\n"
             f"DropInPaths={reported_drop_in}\n"
             "Job=\n"
+            f"{status_text}"
         ).encode("ascii")
 
     monkeypatch.setattr(boot.os, "geteuid", lambda: 0)
@@ -98,25 +91,23 @@ def test_boot_binds_only_the_attested_inactive_relay_units(monkeypatch, drift):
         assert manager_calls == ([] if drift == "missing_asset" else [names[0]])
 
 
-def test_gateway_owner_must_be_the_unique_record_of_the_approved_invocation(
-    monkeypatch,
-):
-    correct = _record(
-        _SYSTEMD_UNIT=boot._GATEWAY_UNIT, MESSAGE="HIVE_CONTROL2_GATEWAY=:1.42"
-    )
-    arguments = dict(
-        boot_id=BOOT_ID, invocation_id=INVOCATION_ID, deadline_ns=monotonic_ns() + 10**9
-    )
-    monkeypatch.setattr(
-        boot, "_read_boot_invocation_stdout", lambda *_args, **_kw: correct
-    )
-    assert boot.read_v1_gateway_owner(**arguments) == ":1.42"
-    for output in (correct + correct, _record(MESSAGE="HIVE_CONTROL2_GATEWAY=:1.42")):
-        monkeypatch.setattr(
-            boot, "_read_boot_invocation_stdout", lambda *_args, **_kw: output
+def test_gateway_owner_must_match_the_fresh_manager_invocation():
+    current = f"HIVE_CONTROL2_GATEWAY={INVOCATION_ID}::1.42"
+    assert (
+        boot._gateway_owner(
+            boot._BootUnitState("active", "running", INVOCATION_ID, False, current)
         )
+        == ":1.42"
+    )
+    for status in (
+        current + "\n" + current,
+        f"HIVE_CONTROL2_GATEWAY={'8' * 32}::1.42",
+        "",
+    ):
         with pytest.raises(boot.CanaryProxyError, match="gateway_boot_witness_invalid"):
-            boot.read_v1_gateway_owner(**arguments)
+            boot._gateway_owner(
+                boot._BootUnitState("active", "running", INVOCATION_ID, False, status)
+            )
 
 
 def test_cleanup_targets_the_owned_inode_after_rename_or_collision(tmp_path):
