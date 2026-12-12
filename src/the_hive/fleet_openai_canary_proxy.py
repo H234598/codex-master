@@ -5,9 +5,11 @@ from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
 import ipaddress
+import json
 import select
 import socket
 import ssl
+import struct
 from threading import Event
 from time import monotonic_ns
 
@@ -19,6 +21,19 @@ _COPY_SIZE = 16384
 _POLL_MS = 50
 _SETUP_NS = 5_000_000_000
 _MAX_DNS_ANSWERS = 16
+_RESOLVER_PATH = "/run/systemd/resolve/io.systemd.Resolve"
+# The manager created the listener in systemd-resolved-varlink.socket.
+_RESOLVER_PEER = (1, 0, 0)
+_PEER_CREDENTIALS = struct.Struct("=iII")
+_DNS_REPLY_LIMIT = 8192
+_DNS_PROTOCOL = 1
+# Unicast DNS, no search suffixes, synthetic answers, local zones, trust-anchor
+# answers, or stale data. Live DNS answers and ordinary unexpired cache remain.
+_DNS_QUERY_FLAGS = (
+    _DNS_PROTOCOL | (1 << 8) | (1 << 11) | (1 << 13) | (1 << 14) | (1 << 24)
+)
+_DNS_ALLOWED_ORIGIN = (1 << 20) | (1 << 23)
+_DNS_OTHER_ORIGIN = (1 << 19) | (1 << 21) | (1 << 22) | (1 << 27)
 _ENCRYPTED_SNI_EXTENSIONS = {0xFE0D, 0xFFCE}
 _V4_SPECIAL = tuple(
     ipaddress.IPv4Network(prefix) for prefix in ("192.0.0.0/24", "192.88.99.0/24")
@@ -277,6 +292,136 @@ def _qualified_address(
     return qualified[0]
 
 
+def _connect(
+    outlet: socket.socket,
+    destination: str | tuple[str, int],
+    deadline_ns: int,
+    cancelled: Event,
+) -> None:
+    _remaining_ms(deadline_ns, cancelled)
+    status = outlet.connect_ex(destination)
+    if status in {errno.EINPROGRESS, errno.EWOULDBLOCK, errno.EALREADY, errno.EINTR}:
+        poller = select.poll()
+        poller.register(outlet, select.POLLOUT)
+        _events(poller, deadline_ns, cancelled)
+        status = outlet.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
+    if status:
+        raise CanaryProxyError("upstream_unavailable")
+    _remaining_ms(deadline_ns, cancelled)
+
+
+def _dns_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise CanaryProxyError("resolver_unavailable")
+        result[key] = value
+    return result
+
+
+def _resolve_ipv4_reply(raw: bytes) -> tuple[str, ...]:
+    response = json.loads(raw, object_pairs_hook=_dns_object)
+    if type(response) is not dict or set(response) != {"parameters"}:
+        raise CanaryProxyError("resolver_unavailable")
+    parameters = response["parameters"]
+    if type(parameters) is not dict or set(parameters) != {
+        "addresses",
+        "name",
+        "flags",
+    }:
+        raise CanaryProxyError("resolver_unavailable")
+    flags = parameters["flags"]
+    addresses = parameters["addresses"]
+    # A CNAME's canonical reply name may differ. Only the attached numeric
+    # addresses are used. The original CONNECT host and SNI stay unchanged.
+    if (
+        type(parameters["name"]) is not str
+        or not 1 <= len(parameters["name"]) <= 255
+        or type(flags) is not int
+        or not 0 <= flags < 2**64
+        or flags & 0x1F != _DNS_PROTOCOL
+        or not flags & _DNS_ALLOWED_ORIGIN
+        or flags & _DNS_OTHER_ORIGIN
+        or type(addresses) is not list
+        or not 1 <= len(addresses) <= _MAX_DNS_ANSWERS
+    ):
+        raise CanaryProxyError("resolver_unavailable")
+    result = []
+    for answer in addresses:
+        if type(answer) is not dict or set(answer) - {"ifindex"} != {
+            "family",
+            "address",
+        }:
+            raise CanaryProxyError("resolver_unavailable")
+        ifindex = answer.get("ifindex")
+        if (
+            type(answer["family"]) is not int
+            or answer["family"] != socket.AF_INET
+            or (
+                ifindex is not None
+                and (type(ifindex) is not int or not 0 <= ifindex < 2**31)
+            )
+            or type(answer["address"]) is not list
+            or len(answer["address"]) != 4
+            or any(
+                type(octet) is not int or not 0 <= octet <= 255
+                for octet in answer["address"]
+            )
+        ):
+            raise CanaryProxyError("resolver_unavailable")
+        result.append(str(ipaddress.IPv4Address(bytes(answer["address"]))))
+    return tuple(result)
+
+
+def resolve_openai_canary_ipv4(
+    host: str, deadline_ns: int, cancelled: Event
+) -> tuple[str, ...]:
+    """Resolve one fixed hostname through the system manager's local resolver."""
+    if type(host) is not str or host not in _HOSTS.values():
+        raise CanaryProxyError("resolver_unavailable")
+    request = (
+        json.dumps(
+            {
+                "method": "io.systemd.Resolve.ResolveHostname",
+                "parameters": {
+                    "name": host + ".",
+                    "family": socket.AF_INET,
+                    "flags": _DNS_QUERY_FLAGS,
+                },
+            },
+            separators=(",", ":"),
+        ).encode("ascii")
+        + b"\0"
+    )
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as resolver:
+            resolver.setblocking(False)
+            _connect(resolver, _RESOLVER_PATH, deadline_ns, cancelled)
+            credentials = resolver.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS.size
+            )
+            if _PEER_CREDENTIALS.unpack(credentials) != _RESOLVER_PEER:
+                raise CanaryProxyError("resolver_unavailable")
+            _send(resolver, request, deadline_ns, cancelled)
+            reply = bytearray()
+            while len(reply) < _DNS_REPLY_LIMIT:
+                block = _receive(
+                    resolver, _DNS_REPLY_LIMIT - len(reply), deadline_ns, cancelled
+                )
+                if not block:
+                    break
+                reply.extend(block)
+                terminator = reply.find(0)
+                if terminator >= 0:
+                    if terminator == len(reply) - 1:
+                        _remaining_ms(deadline_ns, cancelled)
+                        return _resolve_ipv4_reply(bytes(reply[:-1]))
+                    break
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise CanaryProxyError("resolver_unavailable") from None
+    raise CanaryProxyError("resolver_unavailable")
+
+
 @contextmanager
 def _dial(
     address: _Address, deadline_ns: int, cancelled: Event
@@ -284,21 +429,7 @@ def _dial(
     family = socket.AF_INET if address.version == 4 else socket.AF_INET6
     with socket.socket(family, socket.SOCK_STREAM) as outlet:
         outlet.setblocking(False)
-        _remaining_ms(deadline_ns, cancelled)
-        status = outlet.connect_ex((str(address), 443))
-        if status in {
-            errno.EINPROGRESS,
-            errno.EWOULDBLOCK,
-            errno.EALREADY,
-            errno.EINTR,
-        }:
-            poller = select.poll()
-            poller.register(outlet, select.POLLOUT)
-            _events(poller, deadline_ns, cancelled)
-            status = outlet.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR)
-        if status:
-            raise CanaryProxyError("upstream_unavailable")
-        _remaining_ms(deadline_ns, cancelled)
+        _connect(outlet, (str(address), 443), deadline_ns, cancelled)
         yield outlet
 
 

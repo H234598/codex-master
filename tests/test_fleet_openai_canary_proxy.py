@@ -1,6 +1,8 @@
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ipaddress
+import json
+import os
 import socket
 import ssl
 import subprocess
@@ -53,6 +55,138 @@ def _assert_closed(connection):
 
 def _no_upstream(*_args):
     pytest.fail("the relay reached the upstream boundary")
+
+
+@contextmanager
+def _private_resolver(monkeypatch, tmp_path, *, authenticate=True):
+    endpoint = str(tmp_path / "resolve")
+    # Unix socket paths have a 108-byte kernel limit. Use an abstract endpoint
+    # if pytest's bound workspace path would exceed it.
+    if len(os.fsencode(endpoint)) >= 108:
+        endpoint = f"\0hive-resolve-{os.getpid()}-{monotonic_ns()}"
+    monkeypatch.setattr(proxy, "_RESOLVER_PATH", endpoint)
+    if authenticate:
+        monkeypatch.setattr(
+            proxy, "_RESOLVER_PEER", (os.getpid(), os.getuid(), os.getgid())
+        )
+    with socket.socket(socket.AF_UNIX) as listener, ThreadPoolExecutor(1) as pool:
+        listener.bind(endpoint)
+        listener.listen(1)
+        listener.settimeout(2)
+        yield listener, pool
+
+
+def _read_dns_query(connection):
+    query = bytearray()
+    while not query.endswith(b"\0"):
+        block = connection.recv(4096)
+        assert block and len(query) < 4096
+        query.extend(block)
+    return json.loads(query[:-1])
+
+
+def test_native_resolver_exact_query_and_fragmented_reply(monkeypatch, tmp_path):
+    with _private_resolver(monkeypatch, tmp_path) as (listener, pool):
+        response = pool.submit(
+            proxy.resolve_openai_canary_ipv4,
+            "auth.openai.com",
+            monotonic_ns() + 2_000_000_000,
+            Event(),
+        )
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            assert _read_dns_query(peer) == {
+                "method": "io.systemd.Resolve.ResolveHostname",
+                "parameters": {
+                    "name": "auth.openai.com.",
+                    "family": socket.AF_INET,
+                    "flags": 16804097,
+                },
+            }
+            peer.sendall(b'{"parameters":{"name":"canonical.example","flags":8388609,')
+            peer.sendall(
+                b'"addresses":[{"family":2,"ifindex":3,"address":[1,1,1,1]},'
+                b'{"family":2,"address":[8,8,8,8]}]}}\0'
+            )
+        assert response.result(2) == ("1.1.1.1", "8.8.8.8")
+
+
+def test_native_resolver_rejects_wrong_kernel_peer_before_sending(
+    monkeypatch, tmp_path
+):
+    with _private_resolver(monkeypatch, tmp_path, authenticate=False) as (
+        listener,
+        pool,
+    ):
+        response = pool.submit(
+            proxy.resolve_openai_canary_ipv4,
+            "chatgpt.com",
+            monotonic_ns() + 2_000_000_000,
+            Event(),
+        )
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            assert peer.recv(4096) == b""
+        with pytest.raises(proxy.CanaryProxyError, match="resolver_unavailable"):
+            response.result(2)
+
+
+@pytest.mark.parametrize("stop", ("cancel", "deadline"))
+def test_native_resolver_closes_stalled_connection(monkeypatch, tmp_path, stop):
+    with _private_resolver(monkeypatch, tmp_path) as (listener, pool):
+        cancelled = Event()
+        timeout_ns = 100_000_000 if stop == "deadline" else 2_000_000_000
+        response = pool.submit(
+            proxy.resolve_openai_canary_ipv4,
+            "chatgpt.com",
+            monotonic_ns() + timeout_ns,
+            cancelled,
+        )
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            _read_dns_query(peer)
+            if stop == "cancel":
+                cancelled.set()
+            with pytest.raises(proxy.CanaryProxyError, match="resolver_unavailable"):
+                response.result(2)
+            assert peer.recv(4096) == b""
+
+
+@pytest.mark.parametrize(
+    "reply",
+    (
+        b'{"error":"io.systemd.Resolve.DNSError"}\0',
+        b'{"parameters":{},"parameters":{}}\0',
+        b"{}\0{}\0",
+        b"x" * 8192,
+        b'{"parameters":{"name":"example","flags":8912897,"addresses":'
+        b'[{"family":2,"ifindex":3,"address":[8,8,8,8]}]}}\0',
+        b'{"parameters":{"name":"example","flags":8388611,"addresses":'
+        b'[{"family":2,"ifindex":3,"address":[8,8,8,8]}]}}\0',
+        b'{"parameters":{"name":"example","flags":8388609,"addresses":'
+        b'[{"family":2,"ifindex":3,"address":[true,1,1,1]}]}}\0',
+        b'{"parameters":{"name":"example","flags":8388609,"addresses":'
+        b'[{"family":10,"ifindex":3,"address":[8,8,8,8]}]}}\0',
+    ),
+)
+def test_native_resolver_denies_invalid_reply(monkeypatch, tmp_path, reply):
+    with _private_resolver(monkeypatch, tmp_path) as (listener, pool):
+        response = pool.submit(
+            proxy.resolve_openai_canary_ipv4,
+            "chatgpt.com",
+            monotonic_ns() + 2_000_000_000,
+            Event(),
+        )
+        peer, _ = listener.accept()
+        with peer:
+            peer.settimeout(2)
+            _read_dns_query(peer)
+            peer.sendall(reply)
+        with pytest.raises(proxy.CanaryProxyError, match="resolver_unavailable"):
+            response.result(2)
 
 
 @contextmanager
