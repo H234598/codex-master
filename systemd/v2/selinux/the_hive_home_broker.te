@@ -3,6 +3,7 @@ module the_hive_home_broker 2.0;
 require {
     type bin_t;
     type cgroup_t;
+    type fs_t;
     type http_port_t;
     type init_t;
     type init_var_run_t;
@@ -168,7 +169,7 @@ allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create g
 
 # The prepare owner adds the exact MCS categories after attesting the Home.
 allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };
-allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr map open read rename setattr unlink write };
+allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr lock map open read rename setattr unlink write };
 allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 
 # Systemd creates the SEQPACKET listener with the broker service context.
@@ -235,7 +236,7 @@ allow the_hive_agent_t the_hive_home_broker_package_t:file { getattr open read }
 allow the_hive_agent_t the_hive_home_broker_package_t:lnk_file { getattr read };
 allow the_hive_agent_t cgroup_t:dir { getattr search };
 allow the_hive_agent_t init_t:unix_stream_socket { getattr read write };
-allow the_hive_agent_t tmpfs_t:filesystem getattr;
+allow the_hive_agent_t { fs_t tmpfs_t }:filesystem getattr;
 allow the_hive_agent_t pidfs_t:filesystem getattr;
 # The launcher makes an unconnected socket solely for SO_NETNS_COOKIE.
 allow the_hive_agent_t self:tcp_socket { create getopt };
