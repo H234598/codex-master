@@ -889,6 +889,10 @@ def test_staged_generation_extracts_exact_four_roles_and_leaves_borrow_open(tmp_
         for members in entries.values()
         for name, mode, content in members
     }
+    expected_files["codex-master-control-release-v2.json"] = (0o644, release.manifest)
+    expected_files.update(
+        {bundle.filename: (0o644, bundle.raw) for bundle in release.bundles}
+    )
     observed_files = {}
     for entry in destination.rglob("*"):
         info = entry.lstat()

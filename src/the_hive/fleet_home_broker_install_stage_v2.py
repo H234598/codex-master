@@ -14,11 +14,13 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadMemberV2,
     ReleasePayloadSourceV2,
     ReleaseRoleArchiveV2,
+    encode_control_release_v2,
     verify_control_release_payload_v2,
 )
 
 
 _DIRECTORY_MODE = 0o700
+_MANIFEST_NAME = "codex-master-control-release-v2.json"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_NOFOLLOW | os.O_CLOEXEC
 _READ_SIZE = 64 * 1024
@@ -89,6 +91,15 @@ def _verified_tree(
                     member.mode,
                     archive.read(member.relative_path),
                 )
+    # Keep the canonical installation inputs with their extracted members.
+    # The boot owner can later bind live unit files to the immutable ZIP bytes.
+    tree[()][_MANIFEST_NAME] = ReleasePayloadSourceV2(
+        _MANIFEST_NAME, 0o644, encode_control_release_v2(release)
+    )
+    for bundle in bundles:
+        tree[()][bundle.filename] = ReleasePayloadSourceV2(
+            bundle.filename, 0o644, bundle.raw
+        )
     return tree
 
 
