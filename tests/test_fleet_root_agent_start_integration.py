@@ -1152,31 +1152,38 @@ def test_private_root_owner_runs_one_prepared_attempt(
 
         monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", prepare_stdio)
 
-        class Port:
-            def verify_v1_stdio(
-                self, stream, *, post, selection, mcs_pair, deadline_ns, cancelled
-            ):
-                assert not host._lock.locked()
-                assert not cancelled.is_set()
-                assert deadline_ns > monotonic_ns()
-                assert post.main_process == PidfdIdentity(_PID, _START_TICKS)
-                assert (post.agent_uid, post.agent_gid, mcs_pair) == (_UID, _GID, MCS)
-                assert selection == AgentStartCodexSelection("gpt-6-sol", "low")
-                (leased,) = observer_process.open_fds
-                assert _pidfd_key(leased) == manager.pidfd_key
-                assert not stdio_path.exists() and manager.reference_held
-                stdio_connections.append(stream)
-                stream.sendall(b"proof")
-                if outcome == "pool-stdio-failed-job":
-                    assert cancelled.wait(3)
-                    return False
-                assert stream.recv(8) == b"ok"
-                observed_stdio.append(selection)
-                return outcome in {"pool-stdio-ready", "pool-stdio-peer-closed"}
+        def verify_v1_stdio(
+            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled
+        ):
+            from the_hive.fleet_native_codex_readback import (
+                NativeCodexReadback,
+                NativeCodexReadbackError,
+            )
+
+            assert not host._lock.locked()
+            assert not cancelled.is_set()
+            assert deadline_ns > monotonic_ns()
+            assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
+            assert selection == AgentStartCodexSelection("gpt-6-sol", "low")
+            (leased,) = observer_process.open_fds
+            assert _pidfd_key(leased) == manager.pidfd_key
+            assert not stdio_path.exists() and manager.reference_held
+            stdio_connections.append(stream)
+            stream.sendall(b"proof")
+            if outcome == "pool-stdio-failed-job":
+                assert cancelled.wait(3)
+                raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
+            assert stream.recv(8) == b"ok"
+            observed_stdio.append(selection)
+            if outcome not in {"pool-stdio-ready", "pool-stdio-peer-closed"}:
+                raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
+            return NativeCodexReadback(selection.model, selection.reasoning, True)
+
+        monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
 
         group = _GID + 1 if outcome == "pool-stdio-unavailable" else _GID
         stdio_port = system_bus._RootV1StdioHandoff(
-            pin, group, selection.logical_principal_id, Port()
+            pin, group, selection.logical_principal_id
         )
 
     def agent_client():

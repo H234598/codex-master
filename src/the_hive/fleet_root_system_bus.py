@@ -119,6 +119,7 @@ from the_hive.fleet_home_broker_seqpacket import (
     serve_connected_agent_start_once,
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
+from the_hive.fleet_native_codex_readback import proof_readback
 from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -2796,30 +2797,11 @@ class _RootAgentStartResources(_NonTransferable):
                 cleanup.callback(self.job_bus.close)
 
 
-class _RootV1StdioPort(Protocol):
-    def verify_v1_stdio(
-        self,
-        stream: socket.socket,
-        *,
-        post: Pid1PostStart,
-        selection: AgentStartCodexSelection,
-        mcs_pair: str,
-        deadline_ns: int,
-        cancelled: Event,
-    ) -> bool:
-        """Confirm exact readback within the deadline and honor cancellation.
-
-        The caller owns the borrowed stream and closes it after the attempt.
-        """
-        ...
-
-
 @dataclass(frozen=True, slots=True, repr=False)
 class _RootV1StdioHandoff:
     directory: DirectoryIdentity
     group_id: int
     logical_principal_id: str
-    port: _RootV1StdioPort
 
 
 class _RootAgentStartAttempt(_NonTransferable):
@@ -3056,7 +3038,6 @@ class _RootAgentStartAttempt(_NonTransferable):
             type(stdio) is not _RootV1StdioHandoff
             or type(stdio.logical_principal_id) is not str
             or stdio.logical_principal_id != binding.logical_principal_id
-            or not callable(getattr(stdio.port, "verify_v1_stdio", None))
         ):
             _fail("root_agent_stdio_binding_invalid")
         return lease_v1_stdio_listener(
@@ -3086,18 +3067,14 @@ class _RootAgentStartAttempt(_NonTransferable):
         )
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
         self._require_active()
-        if (
-            stdio.port.verify_v1_stdio(
-                stream,
-                post=post,
-                selection=envelope.codex_selection,
-                mcs_pair=envelope.principal.mcs_pair,
-                deadline_ns=self._deadline_ns,
-                cancelled=self._stdio_cancelled,
-            )
-            is not True
-        ):
-            _fail("root_agent_stdio_readback_unconfirmed")
+        proof_readback(
+            stream,
+            (post.main_process.pid, post.agent_uid, post.agent_gid),
+            envelope.codex_selection,
+            envelope.principal.mcs_pair,
+            deadline_ns=self._deadline_ns,
+            cancelled=self._stdio_cancelled,
+        )
         self._require_active()
         return stream
 
