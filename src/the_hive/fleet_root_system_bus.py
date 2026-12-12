@@ -93,7 +93,6 @@ from the_hive.fleet_home_broker_runtime import (
     _validate_release_spec,
 )
 from the_hive.fleet_home_broker_seqpacket import (
-    _require_connected_agent_start_socket,
     _SeqpacketEnforcementOperations,
     serve_connected_agent_start_once,
 )
@@ -2261,25 +2260,22 @@ class _RootAgentStartSource(Protocol):
 
 
 class _RootAgentStartResources(_NonTransferable):
-    """Caller lease for the three exclusive connections until worker adoption."""
+    """Caller lease for the two exclusive buses until worker adoption."""
 
     def __init__(
         self,
         observer: _Pid1StartObserver,
         job_bus: dbus.bus.BusConnection,
-        connection: socket.socket,
     ) -> None:
         if (
             type(observer) is not _Pid1StartObserver
             or observer._reference_attempted
             or type(job_bus) not in (dbus.bus.BusConnection, dbus.SystemBus)
             or observer._connection is job_bus
-            or type(connection) is not socket.socket
         ):
             _fail("root_agent_start_resources_invalid")
         self.observer = observer
         self.job_bus = job_bus
-        self.connection = connection
         self._lock = Lock()
         self._entered = False
         self._available = False
@@ -2304,15 +2300,16 @@ class _RootAgentStartResources(_NonTransferable):
             with ExitStack() as cleanup:
                 cleanup.callback(self.observer._connection.close)
                 cleanup.callback(self.job_bus.close)
-                cleanup.callback(self.connection.close)
 
 
 class _RootAgentStartAttempt(_NonTransferable):
     """One private attempt for the Root service's authorized selection.
 
-    The caller keeps its connection lease open until a valid run transfers
-    ownership. It keeps the Root activity live and invokes close on shutdown
-    or name loss. Run on a cooperative worker outside the dispatcher.
+    The caller transfers the exclusive buses on a valid run and retains the
+    prequalified activation listener lease and sole-acceptor responsibility
+    until this attempt joins. It keeps the Root activity live and invokes
+    close on shutdown or name loss. The I/O worker uses cooperative
+    cancellation outside the dispatcher.
     """
 
     def __init__(
@@ -2326,6 +2323,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         home_operations: PendingStartOperations,
         *,
         deadline_ns: int,
+        listener: socket.socket,
     ) -> None:
         if (
             type(activity) is not RootRuntimeActivityOwnership
@@ -2339,7 +2337,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._observer = resources.observer
         self._pin = pin
         self._job_bus = resources.job_bus
-        self._connection = resources.connection
+        self._listener = listener
         self._enforcement = enforcement
         self._linux_operations = linux_operations
         self._home_operations = home_operations
@@ -2402,14 +2400,34 @@ class _RootAgentStartAttempt(_NonTransferable):
             adapter.close()
             raise
 
-    def _wait_for_claim(self, pending: PendingStart) -> None:
+    def _require_listener(self) -> None:
+        listener = self._listener
+        if (
+            type(listener) is not socket.socket
+            or listener.family is not socket.AF_UNIX
+            or listener.type is not socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN)
+            != socket.AF_UNIX
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+            != socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+            or listener.getblocking()
+            or os.get_blocking(listener.fileno())
+        ):
+            _fail("root_agent_start_listener_invalid")
+
+    def _require_submission(self, pending: PendingStart) -> int:
+        pending.wait_for_submission(deadline_ns=self._deadline_ns)
+        self._require_active()
+        return self._deadline_ns - _pid1_now(self._deadline_ns)
+
+    def _wait_for_input(self, connection: socket.socket, pending: PendingStart) -> None:
         poller = select.poll()
-        poller.register(self._connection, select.POLLIN)
+        poller.register(connection, select.POLLIN)
         while True:
-            pending.wait_for_submission(deadline_ns=self._deadline_ns)
-            self._require_active()
-            remaining = self._deadline_ns - _pid1_now(self._deadline_ns)
-            # Recheck revocation without closing a socket owned by the send path.
+            remaining = self._require_submission(pending)
+            # Check cooperative revocation while borrowing the listener or
+            # while the worker still owns the accepted socket.
             events = poller.poll(min((remaining + 999_999) // 1_000_000, 50))
             if not events:
                 continue
@@ -2417,6 +2435,58 @@ class _RootAgentStartAttempt(_NonTransferable):
             if not flags & select.POLLIN or flags & (select.POLLERR | select.POLLNVAL):
                 _fail("root_agent_start_socket_unavailable")
             return
+
+    def _serve_claim(
+        self, reference: _Pid1UnitReference, pending: PendingStart
+    ) -> None:
+        self._wait_for_input(self._listener, pending)
+        connection = None
+        failure = None
+        try:
+            # Serialize the one nonblocking accept with close, pending
+            # cancellation and Root authority loss in that lock order.
+            with self._lock:
+                if self._closed:
+                    _fail("root_agent_start_attempt_closed")
+                with pending._lease_submitted_accept(deadline_ns=self._deadline_ns):
+                    _pid1_now(self._deadline_ns)
+                    connection, _ = self._listener.accept()
+            self._require_submission(pending)
+            connection.setblocking(False)
+            self._wait_for_input(connection, pending)
+            self._require_submission(pending)
+            post = reference.read_post_start()
+            current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
+            if (
+                type(current) is not PendingStartBinding
+                or current.release is not reference.release
+            ):
+                _fail("root_agent_start_binding_invalid")
+            self._require_submission(pending)
+            serve_connected_agent_start_once(
+                connection,
+                self._enforcement,
+                self._linux_operations,
+                pending,
+                current,
+                post,
+                deadline_ns=self._deadline_ns,
+            )
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            # The one-shot exchange closes the socket on every outcome after
+            # adoption. Before that, the accepting worker owns the live fd.
+            if connection is not None and connection.fileno() >= 0:
+                try:
+                    connection.close()
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "root agent start socket cleanup failed"
+                    )
 
     def _run_prepared(
         self, reference: _Pid1UnitReference, pending: PendingStart, mcs_pair: str
@@ -2431,28 +2501,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                     if self._closed:
                         _fail("root_agent_start_attempt_closed")
                 job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
-                self._wait_for_claim(pending)
-                pending.wait_for_submission(deadline_ns=self._deadline_ns)
-                self._require_active()
-                post = reference.read_post_start()
-                current = self._source.read_current_binding(
-                    deadline_ns=self._deadline_ns
-                )
-                if (
-                    type(current) is not PendingStartBinding
-                    or current.release is not reference.release
-                ):
-                    _fail("root_agent_start_binding_invalid")
-                self._require_active()
-                serve_connected_agent_start_once(
-                    self._connection,
-                    self._enforcement,
-                    self._linux_operations,
-                    pending,
-                    current,
-                    post,
-                    deadline_ns=self._deadline_ns,
-                )
+                self._serve_claim(reference, pending)
                 job.result(
                     timeout=(self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
                 )
@@ -2468,7 +2517,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         deadline_ns = self._deadline_ns
         self._require_active()
         _pid1_now(deadline_ns)
-        _require_connected_agent_start_socket(self._connection)
+        self._require_listener()
         binding = self._source.read_current_binding(deadline_ns=deadline_ns)
         if (
             type(binding) is not PendingStartBinding
@@ -2506,16 +2555,15 @@ class _RootAgentStartAttempt(_NonTransferable):
                 return _unavailable_dynamic_teamlead_control2_result()
             self._used = True
         try:
-            with self._connection:
+            try:
+                self._run()
+            finally:
                 try:
-                    self._run()
+                    if not self._observer._reference_attempted:
+                        self._observer._connection.close()
                 finally:
-                    try:
-                        if not self._observer._reference_attempted:
-                            self._observer._connection.close()
-                    finally:
-                        if self._job_adapter is None:
-                            self._job_bus.close()
+                    if self._job_adapter is None:
+                        self._job_bus.close()
             with self._lock:
                 if self._closed:
                     return _unavailable_dynamic_teamlead_control2_result()
