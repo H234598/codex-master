@@ -1,7 +1,7 @@
 """Prepare the verified V2 release in the installer owner's private directory."""
 
 from collections.abc import Iterator
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 from io import BytesIO
@@ -73,6 +73,14 @@ class _ControlReleaseHostAsset:
     member: ReleasePayloadSourceV2 = field(repr=False)
 
 
+@dataclass(frozen=True, slots=True)
+class _ControlReleaseHostAssetPin:
+    target: str
+    identity: _Identity
+    mode: int
+    sha256: str
+
+
 def _control_release_host_assets(
     prepared: _PreparedControlReleaseGeneration, *, canary_mcs_pair: str
 ) -> tuple[_ControlReleaseHostAsset, ...]:
@@ -118,6 +126,91 @@ def _control_release_host_assets(
     except (KeyError, ValueError):
         raise _InstallStageError("release_host_assets_unverified") from None
     return tuple(sorted(assets, key=lambda asset: asset.target))
+
+
+def _read_host_asset_pin(
+    root_fd: int, asset: _ControlReleaseHostAsset, owner: _Identity
+) -> _ControlReleaseHostAssetPin:
+    *directories, name = asset.target.removeprefix("/").split("/")
+    paths = []
+    with ExitStack() as lease:
+        parent_fd = root_fd
+        for component in directories:
+            child_fd = lease.enter_context(
+                _open_at(parent_fd, component, _DIRECTORY_FLAGS)
+            )
+            directory = os.fstat(child_fd)
+            if (
+                not stat.S_ISDIR(directory.st_mode)
+                or (directory.st_uid, directory.st_gid) != owner
+                or directory.st_mode & 0o022
+            ):
+                raise _InstallStageError("release_host_assets_unverified")
+            paths.append((parent_fd, component, directory))
+            parent_fd = child_fd
+        with _open_at(parent_fd, name, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK) as fd:
+            member = asset.member
+            before = _require_file(fd, owner, member)
+            expected = memoryview(member.data)
+            while expected:
+                data = os.read(fd, min(_READ_SIZE, len(expected)))
+                if not data or data != expected[: len(data)]:
+                    raise _InstallStageError("release_host_assets_unverified")
+                expected = expected[len(data) :]
+            if os.read(fd, 1):
+                raise _InstallStageError("release_host_assets_unverified")
+
+            def stamp(info: os.stat_result) -> tuple[int, ...]:
+                return (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_mode,
+                    info.st_uid,
+                    info.st_gid,
+                    info.st_nlink,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                )
+
+            if stamp(before) != stamp(os.fstat(fd)) or stamp(before) != stamp(
+                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            ):
+                raise _InstallStageError("release_host_assets_unverified")
+        for prefix_fd, component, directory in paths:
+            current = os.stat(component, dir_fd=prefix_fd, follow_symlinks=False)
+            if _identity(current) != _identity(directory) or (
+                current.st_mode,
+                current.st_uid,
+                current.st_gid,
+            ) != (directory.st_mode, directory.st_uid, directory.st_gid):
+                raise _InstallStageError("release_host_assets_unverified")
+    return _ControlReleaseHostAssetPin(
+        asset.target, _identity(before), member.mode, sha256(member.data).hexdigest()
+    )
+
+
+def _attest_control_release_host_assets(
+    root_fd: int,
+    prepared: _PreparedControlReleaseGeneration,
+    *,
+    canary_mcs_pair: str,
+) -> tuple[_ControlReleaseHostAssetPin, ...]:
+    """Verify installed assets from the pinned filesystem view of the owner."""
+    assets = _control_release_host_assets(prepared, canary_mcs_pair=canary_mcs_pair)
+    owner = (0, 0)
+    try:
+        root = os.fstat(root_fd)
+        if (
+            (os.geteuid(), os.getegid()) != owner
+            or not stat.S_ISDIR(root.st_mode)
+            or (root.st_uid, root.st_gid) != owner
+            or root.st_mode & 0o022
+        ):
+            raise _InstallStageError("release_host_assets_unverified")
+        return tuple(_read_host_asset_pin(root_fd, asset, owner) for asset in assets)
+    except OSError:
+        raise _InstallStageError("release_host_assets_unverified") from None
 
 
 def _verified_tree(

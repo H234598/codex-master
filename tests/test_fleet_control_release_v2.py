@@ -694,6 +694,29 @@ def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
     )
     with pytest.raises(stage._InstallStageError, match="stage_canary_instance_invalid"):
         stage._control_release_host_assets(prepared, canary_mcs_pair="../another")
+    root = tmp_path / "host-root"
+    target = root / agent.target.removeprefix("/")
+    target.parent.mkdir(parents=True)
+    target.write_bytes(agent.member.data)
+    target.chmod(agent.member.mode)
+    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        owner = (os.geteuid(), os.getegid())
+        pin = stage._read_host_asset_pin(root_fd, agent, owner)
+        assert pin.identity == (target.stat().st_dev, target.stat().st_ino)
+        assert pin.sha256 == hashlib.sha256(agent.member.data).hexdigest()
+        target.write_bytes(b"x" * len(agent.member.data))
+        with pytest.raises(
+            stage._InstallStageError, match="release_host_assets_unverified"
+        ):
+            stage._read_host_asset_pin(root_fd, agent, owner)
+        target.write_bytes(agent.member.data)
+        target.rename(target.with_suffix(".approved"))
+        target.symlink_to(target.with_suffix(".approved").name)
+        with pytest.raises(OSError):
+            stage._read_host_asset_pin(root_fd, agent, owner)
+    finally:
+        os.close(root_fd)
     assert fleet_control_release_v2.verify_systemd_units_payload(
         old.spec, old_raw["systemd_units"]
     ) == fleet_control_release_v2.verify_systemd_units_payload(
