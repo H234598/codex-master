@@ -1,7 +1,7 @@
 """Private, one-shot Home FD handoff for a future Control2 composition.
 
-Only the trusted preparation owner, dispatcher and post-start observers supply
-these values. Nothing in this module accepts MCP or CHPB request fields.
+The preparation owner, dispatcher and post-start observers supply authority.
+The already framed AgentStart claim supplies reply correlation.
 """
 
 from __future__ import annotations
@@ -21,11 +21,23 @@ from the_hive.fleet_home_broker_linux import (
     _validate_pidfd_identity,
 )
 from the_hive.fleet_home_broker_protocol import (
+    CHPB_PROTOCOL,
     MAX_CHPB_GENERATION,
+    AgentStartClaim,
+    AgentStartEnvelope,
+    AgentStartEnvironmentProjection,
+    AgentStartExecutablePin,
+    AgentStartHomePreparation,
+    BindingExpectation,
+    ChpbMessageKind,
     DirectoryIdentity,
     PrincipalBinding,
+    _AGENT_START_ENVIRONMENT,
     _digest,
+    _validate_executable_pin,
     agent_unit_name_for_mcs,
+    encode_chpb_message,
+    validate_chpb_message,
     validate_principal_binding,
 )
 
@@ -58,6 +70,7 @@ class PendingStartBinding:
     preparation_ref: str
     backing_uid: int
     backing_gid: int
+    executable: AgentStartExecutablePin
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -98,16 +111,6 @@ class Pid1PostStart:
     main_process: PidfdIdentity
 
 
-@dataclass(frozen=True, slots=True, repr=False)
-class ClaimedStart:
-    """The sender owns home_fd from a successful claim onward."""
-
-    binding: PendingStartBinding
-    unit_name: str
-    principal: PrincipalBinding
-    home_fd: int
-
-
 class PendingStartOperations(Protocol):
     def monotonic_ns(self) -> int: ...
 
@@ -116,10 +119,24 @@ class PendingStartOperations(Protocol):
     def close(self, fd: int) -> None: ...
 
 
+class PendingStartSender(Protocol):
+    def send_agent_start(
+        self, payload: bytes, home_fd: int, *, deadline_ns: int
+    ) -> int:
+        """Send one packet by the deadline, borrowing the Home FD until return.
+
+        Use the FD only during this call. The record closes it. Send at most
+        once and return the packet byte count.
+        """
+        ...
+
+
 class _Phase(Enum):
     PREPARED = auto()
     SUBMITTED = auto()
     CLAIMING = auto()
+    CANCELLED = auto()
+    SENDING = auto()
     TERMINAL = auto()
 
 
@@ -188,10 +205,16 @@ def _prepare_unit(binding: PendingStartBinding, pre: Pid1PreStart) -> str:
         unit_name = agent_unit_name_for_mcs(binding.identity.mcs_pair)
         _validate_directory_identity(binding.home)
         _digest(binding.preparation_ref, 64)
+        _validate_executable_pin(binding.executable)
         if type(pre) is Pid1PreStart and pre.prior_invocation_id is not None:
             _digest(pre.prior_invocation_id, 32)
     except ValueError:
         raise PendingStartError("pending_start_preparation_invalid") from None
+    if (
+        binding.executable.path == binding.release.launcher_path
+        or binding.executable.fingerprint != binding.identity.executable_fingerprint
+    ):
+        raise PendingStartError("pending_start_executable_binding_invalid")
     if (
         type(pre) is not Pid1PreStart
         or type(pre.unit_name) is not str
@@ -299,7 +322,7 @@ class PendingStart:
             self._prepared_at_ns = prepared_at_ns
             self._operations = operations
             self._lock = Lock()
-            self._phase = _Phase.PREPARED
+            self._state: tuple[_Phase, object | None] = (_Phase.PREPARED, None)
             self._submitted_at_ns: int | None = None
         except BaseException:
             _close(operations, home_fd)
@@ -318,11 +341,33 @@ class PendingStart:
     def unit_name(self) -> str:
         return self._unit_name
 
-    def _terminate_locked(self) -> int | None:
-        self._phase = _Phase.TERMINAL
-        fd = self._home_fd
-        self._home_fd = None
-        return fd
+    def _cancel_locked(self, attempt: object) -> bool:
+        phase, owner = self._state
+        if phase is _Phase.CLAIMING:
+            self._state = (_Phase.CANCELLED, owner)
+            return True
+        if phase in (_Phase.PREPARED, _Phase.SUBMITTED):
+            self._state = (_Phase.CANCELLED, attempt)
+            return True
+        return False
+
+    def _finish_attempt(
+        self, attempt: object, failure: BaseException | None = None
+    ) -> None:
+        # Cancellation preserves the attempt's token until its owner closes the FD.
+        if self._state[1] is not attempt:
+            return
+        try:
+            if self._home_fd is not None:
+                _close(self._operations, self._home_fd)
+        except BaseException:
+            if failure is None:
+                raise
+            BaseException.add_note(failure, "pending start Home FD cleanup failed")
+        finally:
+            with self._lock:
+                self._home_fd = None
+                self._state = (_Phase.TERMINAL, None)
 
     def mark_submitted(self, unit_name: str, *, submitted_at_ns: int) -> None:
         """Record actual StartUnit submission from the trusted send boundary.
@@ -345,45 +390,53 @@ class PendingStart:
         except BaseException:
             self.abort()
             raise
-        with self._lock:
-            if self._phase is _Phase.PREPARED:
-                self._submitted_at_ns = submitted_at_ns
-                self._phase = _Phase.SUBMITTED
-                return
-            fd = self._terminate_locked()
-        if fd is not None:
-            _close(self._operations, fd)
-        raise PendingStartError("pending_start_submission_phase")
-
-    def _begin_claim(self) -> tuple[int, int]:
-        with self._lock:
-            fd = self._home_fd
-            submitted_at_ns = self._submitted_at_ns
-            if (
-                self._phase is _Phase.SUBMITTED
-                and fd is not None
-                and submitted_at_ns is not None
-            ):
-                # The claim thread borrows no shared descriptor. It owns this
-                # FD until it either closes it or hands it to the sender.
-                self._home_fd = None
-                self._phase = _Phase.CLAIMING
-                return fd, submitted_at_ns
-            fd = self._terminate_locked()
-        if fd is not None:
-            _close(self._operations, fd)
-        raise PendingStartError("pending_start_claim_phase")
+        attempt = object()
+        failure = None
+        try:
+            with self._lock:
+                if self._state[0] is _Phase.PREPARED:
+                    self._submitted_at_ns = submitted_at_ns
+                    self._state = (_Phase.SUBMITTED, None)
+                    return
+                self._cancel_locked(attempt)
+            raise PendingStartError("pending_start_submission_phase")
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            self._finish_attempt(attempt, failure)
 
     def claim(
         self,
+        request: AgentStartClaim,
         current: PendingStartBinding,
         post: Pid1PostStart,
         peer: AgentStartPeerObservation,
-    ) -> ClaimedStart:
-        """Claim once against the current trusted selection and two observations."""
+        sender: PendingStartSender,
+    ) -> AgentStartEnvelope:
+        """Validate one claim and send a single reply with the record-owned FD."""
 
-        fd, submitted_at_ns = self._begin_claim()
+        attempt = object()
+        failure = None
         try:
+            with self._lock:
+                phase = self._state[0]
+                if phase is _Phase.SENDING:
+                    raise PendingStartError("pending_start_send_committed")
+                if phase is not _Phase.SUBMITTED:
+                    self._cancel_locked(attempt)
+                    raise PendingStartError("pending_start_claim_phase")
+                self._state = (_Phase.CLAIMING, attempt)
+                fd = self._home_fd
+                submitted_at_ns = self._submitted_at_ns
+            if fd is None or submitted_at_ns is None:
+                raise PendingStartError("pending_start_claim_phase")
+            if type(request) is not AgentStartClaim:
+                raise PendingStartError("pending_start_claim_invalid")
+            try:
+                validate_chpb_message(request)
+            except ValueError:
+                raise PendingStartError("pending_start_claim_invalid") from None
             now = _clock(self._operations)
             if now >= self._deadline_ns:
                 raise PendingStartError("pending_start_expired")
@@ -412,27 +465,76 @@ class PendingStart:
                 raise PendingStartError("pending_start_invocation_stale")
             _require_peer(peer, post, principal)
             _require_home(self._operations, fd, self._binding)
-            result = ClaimedStart(self._binding, self._unit_name, principal, fd)
+            result = self._envelope(request, current, principal)
+            try:
+                payload = encode_chpb_message(result)
+            except ValueError:
+                raise PendingStartError("pending_start_envelope_invalid") from None
             if _clock(self._operations) >= self._deadline_ns:
                 raise PendingStartError("pending_start_expired")
             with self._lock:
-                if self._phase is not _Phase.CLAIMING:
+                if self._state != (_Phase.CLAIMING, attempt):
                     raise PendingStartError("pending_start_claim_cancelled")
-                self._phase = _Phase.TERMINAL
-        except BaseException:
-            with self._lock:
-                self._phase = _Phase.TERMINAL
-            _close(self._operations, fd)
+                self._state = (_Phase.SENDING, attempt)
+            try:
+                sent = sender.send_agent_start(
+                    payload, fd, deadline_ns=self._deadline_ns
+                )
+            except Exception as exc:
+                raise PendingStartError("pending_start_send_outcome_unknown") from exc
+            if type(sent) is not int or sent != len(payload):
+                raise PendingStartError("pending_start_send_outcome_unknown")
+            return result
+        except BaseException as exc:
+            failure = exc
             raise
-        return result
+        finally:
+            self._finish_attempt(attempt, failure)
+
+    def _envelope(
+        self,
+        request: AgentStartClaim,
+        current: PendingStartBinding,
+        principal: PrincipalBinding,
+    ) -> AgentStartEnvelope:
+        identity = current.identity
+        return AgentStartEnvelope(
+            protocol=CHPB_PROTOCOL,
+            kind=ChpbMessageKind.AGENT_START_ENVELOPE,
+            request_id=request.request_id,
+            release=current.release,
+            release_payload_version=current.release.payload_version,
+            snapshot_generation=current.snapshot_generation,
+            principal=principal,
+            expected=BindingExpectation(
+                principal.agent_id,
+                principal.manifest_generation,
+                principal.unit_generation,
+                identity.policy_generation,
+                identity.projection_digest,
+                principal.fencing_epoch,
+            ),
+            unit_name=self._unit_name,
+            identity=identity,
+            executable=current.executable,
+            environment=AgentStartEnvironmentProjection(_AGENT_START_ENVIRONMENT),
+            home_preparation=AgentStartHomePreparation(
+                current.home, current.preparation_ref
+            ),
+        )
+
+    def _cancel(self) -> bool:
+        attempt = object()
+        try:
+            with self._lock:
+                return self._cancel_locked(attempt)
+        finally:
+            self._finish_attempt(attempt)
 
     def abort(self) -> None:
-        """Terminate and close, or leave cleanup to the in-flight claim thread."""
+        """Request cancellation before the send gate."""
 
-        with self._lock:
-            fd = self._terminate_locked()
-        if fd is not None:
-            _close(self._operations, fd)
+        self._cancel()
 
     def disconnect(self) -> None:
         """Terminate after loss of the claimant or the owning start connection."""
@@ -440,14 +542,11 @@ class PendingStart:
         self.abort()
 
     def expire(self) -> bool:
-        """Terminate if the caller-provided deadline has elapsed."""
+        """Report whether an elapsed deadline cancelled an uncommitted attempt."""
 
         try:
             now = _clock(self._operations)
         except BaseException:
             self.abort()
             raise
-        if now < self._deadline_ns:
-            return False
-        self.abort()
-        return True
+        return now >= self._deadline_ns and self._cancel()

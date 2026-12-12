@@ -1,7 +1,12 @@
+from array import array
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 import copy
 from dataclasses import replace
+import dis
 import os
+import socket
+import sys
 from threading import Event
 
 import pytest
@@ -18,12 +23,29 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadDigestV2,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_home_broker_client import (
+    AgentStartCmsg,
+    AgentStartExpectation,
+    AgentStartFrame,
+    receive_attested_agent_start,
+)
 from the_hive.fleet_home_broker_linux import (
     AgentStartPeerObservation,
     FdStat,
     PidfdIdentity,
 )
-from the_hive.fleet_home_broker_protocol import DirectoryIdentity, PrincipalBinding
+from the_hive.fleet_home_broker_protocol import (
+    MAX_CHPB_MESSAGE_BYTES,
+    AgentStartClaim,
+    AgentStartExecutablePin,
+    AgentStartHomePreparation,
+    BindingExpectation,
+    ChpbMessageKind,
+    DirectoryIdentity,
+    PrincipalBinding,
+    decode_chpb_message,
+    encode_chpb_message,
+)
 
 
 UNIT = r"the-hive-agent@c1\x2cc9.service"
@@ -31,6 +53,7 @@ PRIOR = "a" * 32
 INVOCATION = "b" * 32
 HOME = DirectoryIdentity(10, 20, 0o40700)
 PRINCIPAL_ID = "tl-" + "a" * 32
+CLAIM = AgentStartClaim("CHPB/2", ChpbMessageKind.AGENT_START_CLAIM, "e" * 32)
 
 
 class Operations:
@@ -57,6 +80,19 @@ class Operations:
             raise OSError("close reporting failure")
 
 
+class Sender:
+    def __init__(self, send=None):
+        self.calls = []
+        self.send = send
+
+    def send_agent_start(self, payload, home_fd, *, deadline_ns):
+        os.fstat(home_fd)
+        self.calls.append((payload, home_fd, deadline_ns))
+        if self.send is not None:
+            return self.send(payload, home_fd, deadline_ns)
+        return len(payload)
+
+
 @pytest.fixture
 def case():
     release = ControlReleaseSpecV2(
@@ -79,7 +115,15 @@ def case():
     )
     broker = BrokerIdentity(PRINCIPAL_ID, 5, "c1,c9", "slot", 6, "b" * 64, "c" * 64, 7)
     binding = PendingStartBinding(
-        release, 8, PRINCIPAL_ID, broker, HOME, "d" * 64, 0, 0
+        release,
+        8,
+        PRINCIPAL_ID,
+        broker,
+        HOME,
+        "d" * 64,
+        0,
+        0,
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "c" * 64),
     )
     return (
         binding,
@@ -131,11 +175,15 @@ def submit(record, io, *, unit=UNIT, sent_at=30):
     record.mark_submitted(unit, submitted_at_ns=sent_at)
 
 
-def claim(record, case, *, binding=None, post=None, peer=None):
+def claim(
+    record, case, *, binding=None, post=None, peer=None, request=CLAIM, sender=None
+):
     return record.claim(
+        request,
         case[0] if binding is None else binding,
         case[2] if post is None else post,
         case[3] if peer is None else peer,
+        Sender() if sender is None else sender,
     )
 
 
@@ -146,25 +194,105 @@ def assert_closed_once(io):
         os.fstat(fd)
 
 
+def test_interrupted_claim_fd_observation_leaves_no_gap_in_record_ownership(case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    target = record.claim.__code__
+    fd_stores = {
+        instruction.offset
+        for instruction in dis.get_instructions(target)
+        if instruction.opname == "STORE_FAST" and instruction.argval == "fd"
+    }
+    assert fd_stores
+    interruption = KeyboardInterrupt()
+
+    def interrupt(frame, event, _arg):
+        if frame.f_code is target:
+            if event in {"call", "line"}:
+                frame.f_trace_opcodes = True
+            elif event == "opcode" and frame.f_lasti in fd_stores:
+                raise interruption
+        return interrupt
+
+    previous_trace = sys.gettrace()
+    calling_frame = sys._getframe()
+    previous_opcode_tracing = calling_frame.f_trace_opcodes
+    with pytest.raises(KeyboardInterrupt) as caught:
+        calling_frame.f_trace_opcodes = True
+        sys.settrace(interrupt)
+        try:
+            claim(record, case)
+        finally:
+            sys.settrace(previous_trace)
+            calling_frame.f_trace_opcodes = previous_opcode_tracing
+
+    assert caught.value is interruption
+    assert_closed_once(io)
+
+
+def test_record_closes_home_before_marking_claim_terminal(case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    sender = Sender()
+    target = record._finish_attempt.__code__
+    terminal_before_close = []
+
+    def observe(frame, event, _arg):
+        if (
+            frame.f_code is target
+            and event == "line"
+            and record._state[0].name == "TERMINAL"
+            and not io[0].closed
+        ):
+            terminal_before_close.append(frame.f_lineno)
+        return observe
+
+    previous_trace = sys.gettrace()
+    sys.settrace(observe)
+    try:
+        claim(record, case, sender=sender)
+    finally:
+        sys.settrace(previous_trace)
+
+    assert terminal_before_close == []
+    assert len(sender.calls) == 1
+    assert_closed_once(io)
+
+
 @pytest.mark.parametrize("prior", [PRIOR, None])
-def test_claim_moves_live_fd_to_sender_during_start(prior, case, io):
+def test_claim_sends_correlated_bound_envelope_while_record_owns_home_fd(
+    prior, case, io
+):
     record = prepare(case, io, pre=replace(case[1], prior_invocation_id=prior))
     assert record.unit_name == UNIT
     submit(record, io)
-    result = claim(record, case)
+    sender = Sender()
+    result = claim(record, case, sender=sender)
     operations, fd = io
-    assert result.home_fd == fd
-    assert result.binding == case[0]
+    assert sender.calls == [(encode_chpb_message(result), fd, 100)]
+    assert result.request_id == CLAIM.request_id
+    assert result.kind is ChpbMessageKind.AGENT_START_ENVELOPE
+    assert result.release == case[0].release
+    assert result.release_payload_version == case[0].release.payload_version
+    assert result.snapshot_generation == case[0].snapshot_generation
+    assert result.executable == case[0].executable
+    assert result.identity == case[0].identity
+    assert result.home_preparation == AgentStartHomePreparation(HOME, "d" * 64)
     assert result.unit_name == UNIT
     assert result.principal == PrincipalBinding(
         PRINCIPAL_ID, 5, 50, 30, 40, INVOCATION, "c1,c9", 7
+    )
+    assert result.expected == BindingExpectation(PRINCIPAL_ID, 5, 50, 6, "b" * 64, 7)
+    assert result.environment.values == tuple(
+        (name, "/run/the-hive-agent/home")
+        for name in ("CODEX_HOME", "GEMINI_CLI_HOME", "HOME")
     )
     record.abort()
     record.disconnect()
     with pytest.raises(PendingStartError):
         claim(record, case)
-    assert operations.closed == []
-    os.fstat(result.home_fd)
+    assert operations.closed == [fd]
+    assert_closed_once(io)
 
 
 def test_claim_without_submitted_start_consumes_record(case, io):
@@ -190,6 +318,7 @@ def test_claim_without_submitted_start_consumes_record(case, io):
         "preparation",
         "home",
         "backing_owner",
+        "executable",
     ],
 )
 def test_claim_binding_drift_is_terminal(delta, case, io):
@@ -222,6 +351,12 @@ def test_claim_binding_drift_is_terminal(delta, case, io):
         "preparation": replace(binding, preparation_ref="e" * 64),
         "home": replace(binding, home=replace(binding.home, ino=21)),
         "backing_owner": replace(binding, backing_uid=65534),
+        "executable": replace(
+            binding,
+            executable=replace(
+                binding.executable, path="/usr/libexec/the-hive/other-entry"
+            ),
+        ),
     }[delta]
     record = prepare(case, io)
     submit(record, io)
@@ -438,8 +573,9 @@ def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
                 assert record.expire()
 
     operations.before_stat = hold_fstat
+    sender = Sender()
     with ThreadPoolExecutor(max_workers=2) as pool:
-        first = pool.submit(claim, record, case)
+        first = pool.submit(claim, record, case, sender=sender)
         try:
             assert reading.wait(5)
             pool.submit(intervene).result(timeout=2)
@@ -449,6 +585,274 @@ def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
             release.set()
         with pytest.raises(PendingStartError):
             first.result(timeout=2)
+    assert sender.calls == []
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize(
+    "other", ["duplicate", "duplicate_submit", "abort", "disconnect", "expiry"]
+)
+def test_committed_send_keeps_home_fd_live_until_sender_returns(other, case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    operations, fd = io
+    sending, resume = Event(), Event()
+
+    def hold_send(payload, home_fd, deadline_ns):
+        assert home_fd == fd
+        assert deadline_ns == 100
+        sending.set()
+        if not resume.wait(5):
+            pytest.fail("the test did not release its bounded send")
+        os.fstat(home_fd)
+        return len(payload)
+
+    def intervene():
+        if other == "duplicate":
+            with pytest.raises(PendingStartError, match="pending_start_send_committed"):
+                claim(record, case, sender=second_sender)
+        elif other == "duplicate_submit":
+            with pytest.raises(PendingStartError):
+                submit(record, io)
+        elif other == "expiry":
+            operations.now = 100
+            assert record.expire() is False
+        else:
+            assert getattr(record, other)() is None
+
+    sender, second_sender = Sender(hold_send), Sender()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(claim, record, case, sender=sender)
+        try:
+            assert sending.wait(5)
+            pool.submit(intervene).result(timeout=2)
+            assert operations.closed == []
+            os.fstat(fd)
+        finally:
+            resume.set()
+        result = first.result(timeout=2)
+    assert result.request_id == CLAIM.request_id
+    assert len(sender.calls) == 1
+    assert second_sender.calls == []
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize(
+    "incoming_claim",
+    [
+        None,
+        {"request_id": CLAIM.request_id},
+        replace(CLAIM, request_id="E" * 32),
+        replace(CLAIM, protocol="CHPB/1"),
+        replace(CLAIM, kind=ChpbMessageKind.ATTEST_HOME),
+    ],
+)
+def test_local_claim_validation_rejects_noncanonical_or_wrong_typed_request(
+    incoming_claim, case, io
+):
+    record = prepare(case, io)
+    submit(record, io)
+    sender = Sender()
+
+    with pytest.raises(PendingStartError, match="pending_start_claim_invalid"):
+        claim(record, case, request=incoming_claim, sender=sender)
+
+    assert sender.calls == []
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("change", ["bootstrap", "fingerprint", "not_a_pin"])
+def test_prepare_requires_a_valid_local_package_pin_matching_identity(change, case, io):
+    binding = case[0]
+    pin = {
+        "bootstrap": replace(binding.executable, path=binding.release.launcher_path),
+        "fingerprint": replace(binding.executable, fingerprint="f" * 64),
+        "not_a_pin": (binding.executable.path, binding.executable.fingerprint),
+    }[change]
+
+    with pytest.raises(PendingStartError):
+        prepare(case, io, binding=replace(binding, executable=pin))
+
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("reported", [None, False, -1, 0, "bytes", "short", "overlong"])
+def test_sender_requires_exact_full_packet_count_without_retry(reported, case, io):
+    record = prepare(case, io)
+    submit(record, io)
+
+    def report(payload, _fd, _deadline):
+        if reported == "short":
+            return len(payload) - 1
+        if reported == "overlong":
+            return len(payload) + 1
+        return reported
+
+    sender = Sender(report)
+    with pytest.raises(PendingStartError, match="pending_start_send_outcome_unknown"):
+        claim(record, case, sender=sender)
+    with pytest.raises(PendingStartError):
+        claim(record, case, sender=sender)
+    assert len(sender.calls) == 1
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("failure", [OSError("send failed"), KeyboardInterrupt()])
+def test_sender_failure_is_terminal_and_cleanup_preserves_primary_error(
+    failure, case, io
+):
+    record = prepare(case, io)
+    submit(record, io)
+    io[0].close_fails = True
+
+    def fail(_payload, _fd, _deadline):
+        raise failure
+
+    sender = Sender(fail)
+    if isinstance(failure, Exception):
+        with pytest.raises(
+            PendingStartError, match="pending_start_send_outcome_unknown"
+        ) as caught:
+            claim(record, case, sender=sender)
+        assert caught.value.__cause__ is failure
+    else:
+        with pytest.raises(KeyboardInterrupt) as caught:
+            claim(record, case, sender=sender)
+        assert caught.value is failure
+    record.abort()
+    with pytest.raises(PendingStartError):
+        claim(record, case, sender=sender)
+    assert len(sender.calls) == 1
+    assert_closed_once(io)
+
+
+def test_pre_send_failure_remains_primary_if_home_close_fails(case, io):
+    record = prepare(case, io)
+    submit(record, io)
+    io[0].close_fails = True
+    sender = Sender()
+    with pytest.raises(PendingStartError, match="pending_start_peer_mismatch"):
+        claim(record, case, peer=replace(case[3], uid=case[3].uid + 1), sender=sender)
+    assert sender.calls == []
+    assert_closed_once(io)
+
+
+def test_synthetic_seqpacket_claim_sends_one_home_right_and_client_borrows_a_cloexec_copy(
+    case,
+    io,
+):
+    operations, fd = io
+    os.fchmod(fd, 0o700)
+
+    def actual_stat(home_fd):
+        current = os.fstat(home_fd)
+        return FdStat(
+            current.st_dev,
+            current.st_ino,
+            current.st_mode,
+            current.st_uid,
+            current.st_gid,
+        )
+
+    operations.stat = status = actual_stat(fd)
+    home = DirectoryIdentity(status.dev, status.ino, status.mode)
+    binding = replace(
+        case[0], home=home, backing_uid=status.uid, backing_gid=status.gid
+    )
+    record = prepare(case, io, binding=binding)
+    submit(record, io)
+    expected = AgentStartExpectation(
+        binding.release,
+        UNIT,
+        "c1,c9",
+        INVOCATION,
+        30,
+        40,
+        binding.executable,
+        home,
+    )
+    outgoing, incoming = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    cmsg_size = array("i").itemsize
+    clients_closed = []
+
+    with outgoing, incoming:
+
+        def send_packet(payload, home_fd, deadline_ns):
+            assert operations.now < deadline_ns
+            return incoming.sendmsg(
+                [payload],
+                [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [home_fd]))],
+                socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL,
+            )
+
+        sender = Sender(send_packet)
+
+        class ClientTransport:
+            fstat = staticmethod(actual_stat)
+
+            @contextmanager
+            def lease_frame(self, request):
+                encoded = encode_chpb_message(request)
+                assert outgoing.send(
+                    encoded, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL
+                ) == len(encoded)
+                claim_bytes, ancillary, flags, _ = incoming.recvmsg(
+                    MAX_CHPB_MESSAGE_BYTES + 1, 0, socket.MSG_DONTWAIT
+                )
+                assert not ancillary and not flags & (
+                    socket.MSG_TRUNC | socket.MSG_CTRUNC
+                )
+                assert claim_bytes == encoded
+                claim(
+                    record,
+                    case,
+                    binding=binding,
+                    request=decode_chpb_message(claim_bytes),
+                    sender=sender,
+                )
+                assert_closed_once(io)
+
+                received_fds = []
+                try:
+                    payload, control, flags, _ = outgoing.recvmsg(
+                        MAX_CHPB_MESSAGE_BYTES + 1,
+                        socket.CMSG_SPACE(cmsg_size),
+                        socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC,
+                    )
+                    cmsgs = []
+                    for level, kind, data in control:
+                        numbers = array("i")
+                        numbers.frombytes(data)
+                        received_fds.extend(numbers)
+                        cmsgs.append(AgentStartCmsg(level, kind, tuple(numbers)))
+                    assert len(cmsgs) == 1 and len(received_fds) == 1
+                    assert not os.get_inheritable(received_fds[0])
+                    yield AgentStartFrame(
+                        payload,
+                        tuple(cmsgs),
+                        bool(flags & socket.MSG_TRUNC),
+                        bool(flags & socket.MSG_CTRUNC),
+                    )
+                finally:
+                    for received_fd in received_fds:
+                        clients_closed.append(received_fd)
+                        os.close(received_fd)
+
+        with receive_attested_agent_start(
+            CLAIM, expected, ClientTransport()
+        ) as response:
+            received_fd = response.fd
+            assert response.envelope.request_id == CLAIM.request_id
+            assert response.envelope.home_preparation.directory == home
+            assert actual_stat(received_fd) == status
+            assert clients_closed == []
+        assert clients_closed == [received_fd]
+        with pytest.raises(OSError):
+            os.fstat(received_fd)
+        with pytest.raises(BlockingIOError):
+            outgoing.recv(1, socket.MSG_DONTWAIT)
+
+    assert len(sender.calls) == 1
     assert_closed_once(io)
 
 
@@ -481,7 +885,8 @@ def test_expiry_check_before_deadline_keeps_record_available(case, io):
     record = prepare(case, io)
     assert not record.expire()
     submit(record, io)
-    assert claim(record, case).home_fd == io[1]
+    assert claim(record, case).home_preparation.directory == HOME
+    assert_closed_once(io)
 
 
 def test_prepare_can_expire_during_fstat(case, io):
@@ -504,7 +909,8 @@ def test_same_preparation_accepts_independently_observed_dynamic_identity(
     submit(record, io)
     post = replace(case[2], agent_uid=runtime_id, agent_gid=runtime_id)
     peer = replace(case[3], uid=runtime_id, gid=runtime_id)
-    assert claim(record, case, post=post, peer=peer).home_fd == io[1]
+    assert claim(record, case, post=post, peer=peer).home_preparation.directory == HOME
+    assert_closed_once(io)
 
 
 @pytest.mark.parametrize("field", ["agent_uid", "agent_gid"])
@@ -536,8 +942,8 @@ def test_nobody_owned_home_is_pinned_independently_of_the_runtime_ids(case, io):
     record = prepare(case, io, binding=binding)
     submit(record, io)
     result = claim(record, case, binding=binding)
-    assert result.home_fd == io[1]
-    assert result.binding == binding
+    assert result.home_preparation.directory == binding.home
+    assert_closed_once(io)
 
 
 @pytest.mark.parametrize("field", ["uid", "gid"])
