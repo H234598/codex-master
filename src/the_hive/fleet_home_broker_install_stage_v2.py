@@ -228,14 +228,19 @@ def _install_host_asset_projection(
         with ExitStack() as lease:
             missing = []
             pins = {}
+            parents = {}
             for asset in assets:
                 *directories, name = asset.target.removeprefix("/").split("/")
-                parent = root_fd
-                for component in directories:
-                    parent = lease.enter_context(
-                        _open_at(parent, component, _DIRECTORY_FLAGS)
-                    )
-                    _require_host_asset_directory(parent, owner)
+                path = tuple(directories)
+                if path not in parents:
+                    parent = root_fd
+                    for component in directories:
+                        parent = lease.enter_context(
+                            _open_at(parent, component, _DIRECTORY_FLAGS)
+                        )
+                        _require_host_asset_directory(parent, owner)
+                    parents[path] = parent
+                parent = parents[path]
                 try:
                     os.stat(name, dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
@@ -266,9 +271,12 @@ def _install_host_asset_projection(
                         else:
                             if _identity(remains) == identity:
                                 os.unlink(temporary, dir_fd=parent)
-                    os.fsync(parent)
                     pins[asset.target] = identity
 
+            # A previous invocation may have renamed an asset without flushing
+            # its parent. Confirm durability for reused and newly written names.
+            for parent in parents.values():
+                os.fsync(parent)
             result = tuple(
                 _read_host_asset_pin(root_fd, asset, owner) for asset in assets
             )

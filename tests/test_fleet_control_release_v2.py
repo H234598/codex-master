@@ -670,6 +670,39 @@ def test_host_asset_install_checks_all_existing_files_before_publishing(tmp_path
         os.close(root_fd)
 
 
+def test_host_asset_install_retry_flushes_an_existing_published_name(
+    tmp_path, monkeypatch
+):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    member = stage.ReleasePayloadSourceV2("broker", 0o555, b"verified contents")
+    asset = stage._ControlReleaseHostAsset("/broker", member)
+    target = tmp_path / "broker"
+    owner = (os.geteuid(), os.getegid())
+    fsync = os.fsync
+    flush_attempts = []
+
+    def interrupt_first_parent_flush(fd):
+        if stat.S_ISDIR(os.fstat(fd).st_mode):
+            flush_attempts.append(target.stat().st_ino)
+            if len(flush_attempts) == 1:
+                raise OSError("simulated directory flush failure after rename")
+        fsync(fd)
+
+    monkeypatch.setattr(stage.os, "fsync", interrupt_first_parent_flush)
+    root_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        with pytest.raises(
+            stage._InstallStageError, match="release_host_assets_unverified"
+        ):
+            stage._install_host_asset_projection(root_fd, (asset,), owner)
+        (installed,) = stage._install_host_asset_projection(root_fd, (asset,), owner)
+        assert flush_attempts == [installed.identity[1], installed.identity[1]]
+        assert target.read_bytes() == member.data
+    finally:
+        os.close(root_fd)
+
+
 def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
     from the_hive import fleet_home_broker_install_stage_v2 as stage
 
