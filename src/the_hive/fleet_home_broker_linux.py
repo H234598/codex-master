@@ -520,11 +520,16 @@ def _close_agent_start_fds(
         closed.add(fd)
         try:
             operations.close(fd)
-        except Exception as exc:
-            if first_error is None:
+        except BaseException as exc:
+            # Finish closing the other FDs even when one close is interrupted.
+            if first_error is None or (
+                isinstance(first_error, Exception) and not isinstance(exc, Exception)
+            ):
                 first_error = exc
-    if first_error is not None:
+    if isinstance(first_error, Exception):
         raise LinuxBoundaryError("agent start fd close failed") from first_error
+    if first_error is not None:
+        raise first_error
 
 
 def _fail_agent_start_cleanup(
@@ -702,6 +707,12 @@ def _observe_agent_start_peer(
             "agent start peer boundary operation failed",
             exc,
         )
+    except BaseException as exc:
+        try:
+            _close_agent_start_fds(operations, owned_fds)
+        except BaseException:
+            BaseException.add_note(exc, "agent start fd cleanup failed")
+        raise
     _close_agent_start_fds(operations, owned_fds)
 
 

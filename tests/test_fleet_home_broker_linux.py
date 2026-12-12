@@ -206,6 +206,7 @@ class FakeOperations:
 
     def close(self, fd):
         self.calls.append(("close", fd))
+        self._raise_if_configured(f"close_{fd}")
 
     def pidfd_open(self, pid, flags):
         self.calls.append(("pidfd_open", pid, flags))
@@ -1036,6 +1037,77 @@ def test_envelope_reader_checks_envelope_binding_after_successful_peer_observati
 
 
 @pytest.mark.parametrize(
+    ("interruption", "close_error"),
+    [
+        (KeyboardInterrupt(), None),
+        (SystemExit(3), OSError("close failed")),
+        (GeneratorExit(), KeyboardInterrupt()),
+    ],
+)
+def test_agent_start_observation_closes_owned_fds_when_interrupted_at_yield(
+    interruption,
+    close_error,
+):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        operation_errors={f"close_{PROC_FD}": close_error},
+    )
+
+    with pytest.raises(type(interruption)) as caught:
+        with linux._observe_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_SELINUX_CONTEXT,
+            expected_main=EXPECTED_PID_IDENTITY,
+        ):
+            raise interruption
+
+    assert caught.value is interruption
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+        ("close", PID_FD),
+    ]
+
+
+def test_agent_start_observation_attempts_all_closes_when_a_close_is_interrupted():
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    interruption = KeyboardInterrupt()
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        operation_errors={f"close_{PROC_FD}": interruption},
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+        )
+
+    assert caught.value is interruption
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+        ("close", PID_FD),
+    ]
+
+
+@pytest.mark.parametrize(
     ("fd_changes", "expected_operation_names", "expected_closes"),
     (
         (
@@ -1144,11 +1216,10 @@ def test_agent_start_rejects_invalid_acquired_fd_before_use_or_close(
 
 
 def test_agent_start_reader_failure_closes_three_unique_owned_fds_once_in_lifo_order():
-    operations = FakeOperations(
-        operation_errors={"read_proc_control_group": OSError("read failed")}
-    )
+    read_error = OSError("read failed")
+    operations = FakeOperations(operation_errors={"read_proc_control_group": read_error})
 
-    with pytest.raises(LinuxBoundaryError):
+    with pytest.raises(LinuxBoundaryError) as caught:
         observe_agent_start_peer(
             operations,
             PEER_PID,
@@ -1158,6 +1229,7 @@ def test_agent_start_reader_failure_closes_three_unique_owned_fds_once_in_lifo_o
             EXPECTED_SELINUX_CONTEXT,
         )
 
+    assert caught.value.__cause__ is read_error
     closes = [call for call in operations.calls if call[0] == "close"]
     assert closes == [
         ("close", CGROUP_FD),
