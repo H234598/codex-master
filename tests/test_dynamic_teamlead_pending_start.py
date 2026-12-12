@@ -171,8 +171,9 @@ def prepare(case, io, *, binding=None, pre=None, deadline=100):
 
 def submit(record, io, *, unit=UNIT, sent_at=30):
     operations, _ = io
+    operations.now = sent_at
+    record._dispatch_start(unit, ready=lambda: True, handoff=lambda: True)
     operations.now = 32
-    record.mark_submitted(unit, submitted_at_ns=sent_at)
 
 
 def claim(
@@ -403,7 +404,9 @@ def test_post_start_requires_valid_typed_main_process(main_process, case, io):
     submit(record, io)
     post = replace(case[2], main_process=main_process)
 
-    with pytest.raises(PendingStartError, match="pending_start_pid1_observation_invalid"):
+    with pytest.raises(
+        PendingStartError, match="pending_start_pid1_observation_invalid"
+    ):
         claim(record, case, post=post)
 
     assert_closed_once(io)
@@ -518,10 +521,10 @@ def test_deadline_is_enforced_at_each_transition(stage, case, io):
         record = prepare(case, io, deadline=32)
         with pytest.raises(PendingStartError):
             if stage == "submit":
-                submit(record, io)
+                submit(record, io, sent_at=32)
             else:
                 io[0].now = 30
-                record.mark_submitted(UNIT, submitted_at_ns=30)
+                record._dispatch_start(UNIT, ready=lambda: True, handoff=lambda: True)
                 io[0].now = 32
                 claim(record, case)
     assert_closed_once(io)
@@ -967,4 +970,49 @@ def test_prepare_rejects_legacy_or_noncanonical_logical_id(legacy_id, case, io):
     )
     with pytest.raises(PendingStartError):
         prepare(case, io, binding=binding)
+    assert_closed_once(io)
+
+
+def test_wait_for_submission_times_out_without_consuming_prepared_record(case, io):
+    record = prepare(case, io)
+    with pytest.raises(PendingStartError, match="submission_timeout"):
+        record.wait_for_submission(deadline_ns=20)
+    assert not io[0].closed
+    io[0].now = 30
+    record._dispatch_start(UNIT, ready=lambda: True, handoff=lambda: True)
+    io[0].now = 32
+    assert record.wait_for_submission(deadline_ns=40) == 30
+    assert claim(record, case).request_id == CLAIM.request_id
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize(
+    "outcome", ["unconfirmed", "exception", "interrupt", "expired"]
+)
+def test_failed_dispatch_is_terminal_without_publishing_or_retrying(outcome, case, io):
+    record = prepare(case, io)
+    io[0].now = 30
+    calls = []
+
+    def handoff():
+        calls.append("handoff")
+        if outcome == "exception":
+            raise OSError("unknown transport outcome")
+        if outcome == "interrupt":
+            raise KeyboardInterrupt
+        if outcome == "expired":
+            io[0].now = 100
+            return True
+        return False
+
+    error = {"exception": OSError, "interrupt": KeyboardInterrupt}.get(
+        outcome, PendingStartError
+    )
+    with pytest.raises(error):
+        record._dispatch_start(UNIT, ready=lambda: True, handoff=handoff)
+    with pytest.raises(PendingStartError):
+        record.wait_for_submission(deadline_ns=100)
+    with pytest.raises(PendingStartError):
+        record._dispatch_start(UNIT, ready=lambda: True, handoff=handoff)
+    assert calls == ["handoff"]
     assert_closed_once(io)

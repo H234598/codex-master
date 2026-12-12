@@ -21,6 +21,7 @@ from dbus.lowlevel import (
 )
 from gi.repository import GLib
 
+from the_hive.dynamic_teamlead_pending_start import PendingStart
 from the_hive.dynamic_teamlead_systemd_job import (
     _Failure,
     _JobRemoved,
@@ -53,7 +54,14 @@ class _DBusSystemdJobConnection:
     before shutting down the loop.
     """
 
-    def __init__(self, bus: BusConnection, owner: str, mcs_pair: str) -> None:
+    def __init__(
+        self,
+        bus: BusConnection,
+        owner: str,
+        mcs_pair: str,
+        *,
+        pending_start: PendingStart | None = None,
+    ) -> None:
         if (
             type(owner) is not str
             or len(owner) > 255
@@ -61,6 +69,12 @@ class _DBusSystemdJobConnection:
         ):
             raise ValueError(_INVALID)
         self._unit = _unit_for_mcs(mcs_pair)
+        if pending_start is not None and (
+            type(pending_start) is not PendingStart
+            or pending_start.unit_name != self._unit
+        ):
+            raise ValueError(_INVALID)
+        self._pending_start = pending_start
         self._owner = owner
         self._job_match = (
             f"type='signal',sender='{owner}',path='{_MANAGER_PATH}',"
@@ -416,13 +430,36 @@ class _DBusSystemdJobConnection:
         ):
             self._finish()
             return
-        pending = self._bus.send_message_with_reply(
-            message,
-            delivered,
-            timeout_s=min(remaining, 2_147_483),
-            require_main_loop=True,
-        )
-        self._pending = (token, pending)
+
+        def send() -> PendingCall:
+            return self._bus.send_message_with_reply(
+                message,
+                delivered,
+                timeout_s=min(remaining, 2_147_483),
+                require_main_loop=True,
+            )
+
+        pending_start = self._pending_start if member == "StartUnit" else None
+        if pending_start is None:
+            self._pending = (token, send())
+            return
+
+        def handoff() -> bool:
+            pending = send()
+            if type(pending) is not PendingCall:
+                return False
+            self._pending = (token, pending)
+            serial = message.get_serial()
+            return type(serial) is int and serial > 0 and self._usable("started")
+
+        def ready() -> bool:
+            return self._usable("started") and self._bus.get_is_connected()
+
+        try:
+            pending_start._dispatch_start(self._unit, ready=ready, handoff=handoff)
+        except BaseException:
+            self._finish()
+            raise
 
     def _signal(self, _bus: BusConnection, message: Message) -> int:
         if message.get_type() != MESSAGE_TYPE_SIGNAL:
@@ -493,6 +530,16 @@ class _DBusSystemdJobConnection:
 
         def cleanup() -> bool:
             self._cleanup_ok = self._release_resources()
+            if self._pending_start is not None and (
+                completed is None
+                or not self._cleanup_ok
+                or self._close_requested.is_set()
+                or monotonic() >= self._deadline
+            ):
+                try:
+                    self._pending_start.abort()
+                except Exception:
+                    self._cleanup_ok = False
             self._cleanup_done.set()
             try:
                 if (

@@ -6,9 +6,10 @@ The already framed AgentStart claim supplies reply correlation.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum, auto
-from threading import Lock
+from threading import TIMEOUT_MAX, Event, Lock
 from typing import Protocol
 
 from the_hive.fleet_control_release_v2 import ControlReleaseSpecV2
@@ -322,6 +323,7 @@ class PendingStart:
             self._prepared_at_ns = prepared_at_ns
             self._operations = operations
             self._lock = Lock()
+            self._submission_resolved = Event()
             self._state: tuple[_Phase, object | None] = (_Phase.PREPARED, None)
             self._submitted_at_ns: int | None = None
         except BaseException:
@@ -348,6 +350,7 @@ class PendingStart:
             return True
         if phase in (_Phase.PREPARED, _Phase.SUBMITTED):
             self._state = (_Phase.CANCELLED, attempt)
+            self._submission_resolved.set()
             return True
         return False
 
@@ -369,42 +372,65 @@ class PendingStart:
                 self._home_fd = None
                 self._state = (_Phase.TERMINAL, None)
 
-    def mark_submitted(self, unit_name: str, *, submitted_at_ns: int) -> None:
-        """Record actual StartUnit submission from the trusted send boundary.
+    def _dispatch_start(
+        self, unit_name: str, *, ready: Callable[[], bool], handoff: Callable[[], bool]
+    ) -> None:
+        """Gate the exclusive transport's single nonblocking StartUnit handoff."""
 
-        The dispatcher calls immediately once the message has been submitted
-        to PID 1, without waiting for the reply or job. A local queue event
-        cannot supply this timestamp.
-        """
-
-        try:
-            now = _clock(self._operations)
-            if (
-                type(unit_name) is not str
-                or unit_name != self._unit_name
-                or not _is_timestamp(submitted_at_ns)
-                or not self._prepared_at_ns <= submitted_at_ns <= now
-                or now >= self._deadline_ns
-            ):
-                raise PendingStartError("pending_start_submission_invalid")
-        except BaseException:
-            self.abort()
-            raise
         attempt = object()
         failure = None
         try:
             with self._lock:
-                if self._state[0] is _Phase.PREPARED:
+                if self._state[0] is not _Phase.PREPARED:
+                    self._cancel_locked(attempt)
+                    raise PendingStartError("pending_start_submission_phase")
+                try:
+                    if (
+                        type(unit_name) is not str
+                        or unit_name != self._unit_name
+                        or ready() is not True
+                    ):
+                        raise PendingStartError("pending_start_submission_invalid")
+                    submitted_at_ns = _clock(self._operations)
+                    if not self._prepared_at_ns <= submitted_at_ns < self._deadline_ns:
+                        raise PendingStartError("pending_start_submission_invalid")
+                    if handoff() is not True:
+                        raise PendingStartError("pending_start_submission_unconfirmed")
+                    now = _clock(self._operations)
+                    if not submitted_at_ns <= now < self._deadline_ns:
+                        raise PendingStartError("pending_start_submission_invalid")
                     self._submitted_at_ns = submitted_at_ns
                     self._state = (_Phase.SUBMITTED, None)
-                    return
-                self._cancel_locked(attempt)
-            raise PendingStartError("pending_start_submission_phase")
+                    self._submission_resolved.set()
+                except BaseException:
+                    self._cancel_locked(attempt)
+                    raise
         except BaseException as exc:
             failure = exc
             raise
         finally:
             self._finish_attempt(attempt, failure)
+
+    def wait_for_submission(self, *, deadline_ns: int) -> int:
+        """Wait on the dedicated listener worker before observing PID1.
+
+        The caller supplies an absolute deadline in the same monotonic clock
+        domain. Timing out does not consume a preparation.
+        """
+        if not _is_timestamp(deadline_ns):
+            raise PendingStartError("pending_start_deadline_invalid")
+        deadline_ns = min(deadline_ns, self._deadline_ns)
+        remaining = deadline_ns - _clock(self._operations)
+        if remaining <= 0 or not self._submission_resolved.wait(
+            min(remaining, int(TIMEOUT_MAX) * 1_000_000_000) / 1_000_000_000
+        ):
+            raise PendingStartError("pending_start_submission_timeout")
+        with self._lock:
+            if _clock(self._operations) >= deadline_ns:
+                raise PendingStartError("pending_start_submission_timeout")
+            if self._state[0] is not _Phase.SUBMITTED or self._submitted_at_ns is None:
+                raise PendingStartError("pending_start_submission_unavailable")
+            return self._submitted_at_ns
 
     def claim(
         self,

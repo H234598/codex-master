@@ -3265,8 +3265,10 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
         deadline_ns=deadline,
         operations=operations,
     )
-    submitted = monotonic_ns()
-    pending.mark_submitted(template.unit_name, submitted_at_ns=submitted)
+    pending._dispatch_start(
+        template.unit_name, ready=lambda: True, handoff=lambda: True
+    )
+    submitted = pending.wait_for_submission(deadline_ns=deadline)
     post = Pid1PostStart(
         template.unit_name,
         PRINCIPAL.invocation_id,

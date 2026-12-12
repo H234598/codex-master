@@ -1,15 +1,17 @@
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from queue import Empty, Queue
 from secrets import token_hex
 import subprocess
 from threading import Event, Thread
-from time import monotonic
+from time import monotonic, monotonic_ns
 
 import dbus
 from dbus.lowlevel import (
     HANDLER_RESULT_HANDLED,
     HANDLER_RESULT_NOT_YET_HANDLED,
     MESSAGE_TYPE_METHOD_CALL,
+    MethodCallMessage,
     MethodReturnMessage,
     SignalMessage,
 )
@@ -17,7 +19,16 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 import pytest
 
+from the_hive.dynamic_teamlead_pending_start import PendingStartError
 from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
+
+from test_dynamic_teamlead_pending_start import (
+    CLAIM,
+    assert_closed_once,
+    claim,
+    prepare,
+)
+from test_dynamic_teamlead_pending_start import case as case, io as io
 
 
 MANAGER = "org.freedesktop.systemd1.Manager"
@@ -118,10 +129,10 @@ def private_manager():
             daemon.wait(timeout=5)
 
 
-def connection(manager):
+def connection(manager, **kwargs):
     from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
 
-    return _DBusSystemdJobConnection(manager.client, manager.owner, MCS)
+    return _DBusSystemdJobConnection(manager.client, manager.owner, MCS, **kwargs)
 
 
 def start_request(manager, worker, operations):
@@ -452,3 +463,162 @@ def test_close_barrier_respects_deadline_during_cleanup(private_manager, monkeyp
         assert adapter.close_and_wait(monotonic() + 2) is True
         with pytest.raises(ValueError, match="dynamic_teamlead_systemd_job_invalid"):
             start.result(timeout=2)
+
+
+@pytest.fixture
+def bound_pending(case, io):
+    io[0].monotonic_ns = monotonic_ns
+    binding, pre, *_ = case
+    binding = replace(binding, identity=replace(binding.identity, mcs_pair=MCS))
+    pre = replace(pre, unit_name=UNIT, observed_at_ns=monotonic_ns())
+    record = prepare(
+        case, io, binding=binding, pre=pre, deadline=monotonic_ns() + 5_000_000_000
+    )
+    try:
+        yield record, binding
+    finally:
+        record.abort()
+
+
+def test_listener_gets_handoff_timestamp_before_start_reply_or_job(
+    private_manager, bound_pending, case, monkeypatch
+):
+    manager = private_manager
+    record, binding = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    native_send = manager.client.send_message_with_reply
+    clock_after = []
+    serials = []
+    native_called = Event()
+    release_handoff = Event()
+
+    def send(message, *args, **kwargs):
+        if message.get_member() != "StartUnit":
+            return native_send(message, *args, **kwargs)
+        clock_after.append(monotonic_ns())
+        result = native_send(message, *args, **kwargs)
+        serials.append(message.get_serial())
+        native_called.set()
+        assert release_handoff.wait(2)
+        return result
+
+    monkeypatch.setattr(manager.client, "send_message_with_reply", send)
+    with ThreadPoolExecutor() as worker:
+        start = worker.submit(operations.start_unit, UNIT, "fail")
+        subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        before = monotonic_ns()
+        manager.reply(subscribe)
+        try:
+            assert native_called.wait(2)
+            with pytest.raises(PendingStartError, match="submission_timeout"):
+                worker.submit(
+                    record.wait_for_submission, deadline_ns=monotonic_ns() + 20_000_000
+                ).result(timeout=1)
+            waiter = worker.submit(
+                record.wait_for_submission,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+        finally:
+            release_handoff.set()
+        request = manager.expect(MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail")
+        submitted_at = waiter.result(timeout=2)
+        assert before <= submitted_at <= clock_after[0]
+        assert serials == [request.get_serial()]
+        assert serials[0] > 0
+        assert not start.done()
+        post = replace(case[2], unit_name=UNIT, started_at_ns=monotonic_ns())
+        peer = replace(
+            case[3],
+            unit_name=UNIT,
+            mcs_pair=MCS,
+            selinux_context=f"system_u:system_r:the_hive_agent_t:s0:{MCS}",
+        )
+        envelope = worker.submit(
+            claim, record, case, binding=binding, post=post, peer=peer
+        ).result(timeout=2)
+        assert envelope.request_id == CLAIM.request_id
+        assert not start.done()
+        manager.reply(request, "o", JOB_PATH)
+        manager.removed()
+        assert start.result(timeout=2) is None
+
+
+def test_pending_cancellation_before_handoff_prevents_start(
+    private_manager, bound_pending
+):
+    manager = private_manager
+    record, _ = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=2)
+    with ThreadPoolExecutor() as worker:
+        start = worker.submit(operations.start_unit, UNIT, "fail")
+        subscribe = manager.expect(MANAGER_PATH, MANAGER, "Subscribe", "")
+        record.abort()
+        manager.reply(subscribe)
+        with pytest.raises(ValueError):
+            start.result(timeout=2)
+        with pytest.raises(Empty):
+            manager.calls.get(timeout=0.05)
+
+
+def test_wrong_mcs_pending_is_rejected_before_connection_side_effects(
+    private_manager, case, io
+):
+    record = prepare(case, io)
+    try:
+        with pytest.raises(ValueError):
+            connection(private_manager, pending_start=record)
+        assert private_manager.client.get_is_connected()
+    finally:
+        record.abort()
+
+
+@pytest.mark.parametrize(
+    "outcome", ["wrong_pending_call", "wrong_serial", "job_timeout"]
+)
+def test_private_start_latch_does_not_make_an_uncertain_attempt_retryable(
+    private_manager, bound_pending, io, monkeypatch, outcome
+):
+    from the_hive import dynamic_teamlead_systemd_dbus as transport
+
+    manager = private_manager
+    record, _ = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=1)
+    native_send = manager.client.send_message_with_reply
+    attempts = []
+
+    class WrongSerial(transport.MethodCallMessage):
+        def get_serial(self):
+            return 0
+
+    def send(message, *args, **kwargs):
+        pending = native_send(message, *args, **kwargs)
+        if message.get_member() != "StartUnit":
+            return pending
+        attempts.append(MethodCallMessage.get_serial(message))
+        if outcome == "wrong_pending_call":
+            return None
+        return pending
+
+    monkeypatch.setattr(manager.client, "send_message_with_reply", send)
+    if outcome == "wrong_serial":
+        monkeypatch.setattr(transport, "MethodCallMessage", WrongSerial)
+    with ThreadPoolExecutor() as worker:
+        start, _ = start_request(manager, worker, operations)
+        if outcome == "job_timeout":
+            assert (
+                record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000) > 0
+            )
+        with pytest.raises(ValueError):
+            start.result(timeout=2)
+        assert adapter.close_and_wait(monotonic() + 2)
+        with pytest.raises(PendingStartError, match="submission_unavailable"):
+            record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000)
+        with pytest.raises(ValueError):
+            operations.start_unit(UNIT, "fail")
+        with pytest.raises(Empty):
+            manager.calls.get(timeout=0.05)
+    assert len(attempts) == 1
+    assert_closed_once(io)
