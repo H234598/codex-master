@@ -351,3 +351,60 @@ def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_pat
         "StateDirectory: the-hive-agent-c1,c9",
         "SELinuxContext: system_u:system_r:the_hive_agent_t:s0:c1,c9",
     }.issubset(loaded)
+
+
+def test_v2_openai_network_overlay_matches_the_scoped_relay():
+    import tomllib
+
+    from the_hive.fleet_openai_canary_proxy import (
+        OPENAI_CANARY_ACTIVATION_NAME,
+        OPENAI_CANARY_LISTEN_ADDRESS,
+    )
+
+    profiles = REPO_ROOT / "systemd/v2/openai-canary"
+    drop_in = _parse_unit(profiles / "agent.conf")
+    listener = _parse_unit(profiles / OPENAI_CANARY_ACTIVATION_NAME)
+    service_name, _, _ = OPENAI_CANARY_ACTIVATION_NAME.rpartition(".")
+    relay = _parse_unit(profiles / (service_name + ".service"))
+    assert drop_in["Unit"] == {
+        "BindsTo": [OPENAI_CANARY_ACTIVATION_NAME],
+        "After": [OPENAI_CANARY_ACTIVATION_NAME],
+        "JoinsNamespaceOf": [OPENAI_CANARY_ACTIVATION_NAME],
+    }
+    assert drop_in["Service"] == {
+        "PrivateNetwork": ["yes"],
+        "RestrictAddressFamilies": ["", "AF_UNIX AF_INET"],
+        "SocketBindDeny": ["any"],
+        "BindReadOnlyPaths": [
+            "/etc/the-hive/home-broker/openai-gpt1-requirements.toml:"
+            "/etc/codex/requirements.toml"
+        ],
+    }
+    assert listener["Socket"] == {
+        "ListenStream": ["{}:{}".format(*OPENAI_CANARY_LISTEN_ADDRESS)],
+        "PrivateNetwork": ["yes"],
+        "Backlog": ["2"],
+        "FileDescriptorName": [OPENAI_CANARY_ACTIVATION_NAME],
+        "Service": [service_name + ".service"],
+        "Accept": ["no"],
+    }
+    assert "Install" not in listener and "Install" not in relay
+    assert relay["Unit"]["BindsTo"] == [OPENAI_CANARY_ACTIVATION_NAME]
+    assert relay["Service"]["Sockets"] == [OPENAI_CANARY_ACTIVATION_NAME]
+    assert relay["Service"]["ExecStart"] == ["/usr/libexec/" + service_name]
+    assert relay["Service"]["DynamicUser"] == ["yes"]
+    assert relay["Service"]["CapabilityBoundingSet"] == [""]
+    assert relay["Service"]["AmbientCapabilities"] == [""]
+    assert relay["Service"]["RestrictAddressFamilies"] == ["AF_UNIX AF_INET"]
+    assert "PrivateNetwork" not in relay["Service"]
+    with (profiles / "openai-gpt1-requirements.toml").open("rb") as policy:
+        assert tomllib.load(policy) == {
+            "allowed_approval_policies": ["never"],
+            "allowed_sandbox_modes": ["read-only"],
+            "application": {
+                "network": {
+                    "enabled": True,
+                    "domains": {"chatgpt.com": "allow", "auth.openai.com": "allow"},
+                }
+            },
+        }
