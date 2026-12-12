@@ -90,8 +90,11 @@ allow the_hive_home_broker_t the_hive_home_broker_exec_t:file entrypoint;
 allow the_hive_agent_t the_hive_agent_exec_t:file entrypoint;
 allow the_hive_v1_openai_relay_t the_hive_v1_openai_relay_exec_t:file entrypoint;
 
+allow the_hive_home_broker_t bin_t:file { execute map };
+allow the_hive_home_broker_t the_hive_home_broker_exec_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_package_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_package_t:file { getattr map open read };
+allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr read };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
 allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
 allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };
@@ -105,8 +108,9 @@ allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 # Systemd creates the SEQPACKET listener with the broker service context.
 # Linux mediates it through unix_stream_socket, separately from the path label.
 type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
-# PID 1 binds the broker's one ReadWritePaths directory in its service mount namespace.
+# PID 1 binds the broker's ReadWritePaths and StateDirectory into its service namespace.
 allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr mounton remove_name search write };
+allow init_t the_hive_home_broker_state_t:dir mounton;
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
 allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
