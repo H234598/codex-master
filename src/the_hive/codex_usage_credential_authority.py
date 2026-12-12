@@ -594,7 +594,7 @@ class CodexUsageCredentialAuthority:
         home_fd: int,
         home_identity: DirectoryIdentity,
     ) -> ProfileCredentialBinding:
-        """Stage the qualified GPT1 access credential without refresh authority."""
+        """Stage GPT1 access without refresh authority in the caller's exclusive Home stage."""
         _validate_openai_profile_batch((qualification,))
         expected_binding = _binding_id(expected_binding)
         if (
@@ -609,9 +609,15 @@ class CodexUsageCredentialAuthority:
         with self._lock:
             self._require_open()
             descriptor = None
+            stage_fd = None
             try:
                 backing_id = _STATE_DIRECTORY_BACKING_ID
-                home = _directory_metadata(os.fstat(home_fd), backing_id, backing_id)
+                stage_fd = os.open(
+                    ".",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=home_fd,
+                )
+                home = _directory_metadata(os.fstat(stage_fd), backing_id, backing_id)
                 if DirectoryIdentity(home[0], home[1], home[2]) != home_identity:
                     _fail("credential_stage_unverified")
                 binding, descriptor = self._binding_and_fd(qualification.profile_id)
@@ -634,29 +640,64 @@ class CodexUsageCredentialAuthority:
                     _fail("credential_binding_mismatch")
                 document = _qualify_openai_profile_auth(auth, qualification)
                 tokens = document["tokens"]
+                last_refresh = document.get("last_refresh")
                 if (
                     type(tokens) is not dict
                     or not tokens.get("id_token")
-                    or not document.get("last_refresh")
+                    or not last_refresh
                 ):
                     _fail("credential_canary_managed_auth_incomplete")
+                retained = {
+                    name: tokens[name]
+                    for name in ("access_token", "account_id", "id_token")
+                }
+                refresh_token = tokens["refresh_token"]
+                if any(
+                    refresh_token in value
+                    for value in (*retained.values(), last_refresh)
+                ):
+                    _fail("credential_canary_refresh_token_aliased")
                 # Codex's managed file decoder requires the field. Leaving it
                 # empty keeps token rotation with the existing profile owner.
-                tokens["refresh_token"] = ""
+                retained["refresh_token"] = ""
+                managed_auth = {
+                    "auth_mode": "chatgpt",
+                    "OPENAI_API_KEY": None,
+                    "last_refresh": last_refresh,
+                    "tokens": retained,
+                }
                 projected = (
-                    json.dumps(document, ensure_ascii=True, separators=(",", ":"))
+                    json.dumps(managed_auth, ensure_ascii=True, separators=(",", ":"))
                     + "\n"
                 ).encode("ascii")
                 filesystem = LocalFleetHomeV2Filesystem()
-                filesystem.write_file_at(
-                    home_fd, "auth.json", projected, 0o600, backing_id, backing_id
-                )
-                filesystem.fsync_directory(home_fd)
+                with filesystem.lease_written_file_at(
+                    stage_fd, "auth.json", projected, 0o600, backing_id, backing_id
+                ) as written:
+                    expected_file = filesystem.identity_from_stat(os.fstat(written))
+                    filesystem.fsync_directory(stage_fd)
+                    readback = os.open(
+                        "auth.json",
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        dir_fd=stage_fd,
+                    )
+                    try:
+                        if (
+                            filesystem.identity_from_stat(os.fstat(readback))
+                            != expected_file
+                            or os.pread(readback, len(projected) + 1, 0) != projected
+                            or filesystem.identity_at(stage_fd, "auth.json")
+                            != expected_file
+                        ):
+                            _fail("credential_stage_unverified")
+                    finally:
+                        os.close(readback)
                 return ProfileCredentialBinding(qualification.profile_id, binding)
             except (OSError, FleetHomeV2CutoverError):
                 _fail("credential_stage_unverified")
             finally:
                 _close(descriptor)
+                _close(stage_fd)
 
     def close(self) -> None:
         with self._lock:

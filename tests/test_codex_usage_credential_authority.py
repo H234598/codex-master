@@ -992,7 +992,7 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     )
     backing_id = authority_module._STATE_DIRECTORY_BACKING_ID
     directory_metadata = authority_module._directory_metadata
-    write_file_at = authority_module.LocalFleetHomeV2Filesystem.write_file_at
+    write_file_at = authority_module.LocalFleetHomeV2Filesystem.lease_written_file_at
 
     def directory_with_test_backing_ids(value, uid, gid):
         if (value.st_dev, value.st_ino) == (identity.dev, identity.ino):
@@ -1011,7 +1011,7 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     )
     monkeypatch.setattr(
         authority_module.LocalFleetHomeV2Filesystem,
-        "write_file_at",
+        "lease_written_file_at",
         write_with_test_backing_ids,
     )
     monkeypatch.setattr(authority_module.os, "geteuid", lambda: 0)
@@ -1045,14 +1045,47 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
             authority.materialize_v1_canary_auth(
                 entry, "hmac-sha256:" + "0" * 64, stage_fd, identity
             )
+        aliased = json.loads(raw)
+        aliased["tokens"]["id_token"] = aliased["tokens"]["refresh_token"]
+        source.write_bytes(json.dumps(aliased).encode())
+        with pytest.raises(
+            CredentialAuthorityError, match="credential_canary_refresh_token_aliased"
+        ):
+            authority.materialize_v1_canary_auth(
+                entry, authority.attest("GPT1").binding_id, stage_fd, identity
+            )
+        source.write_bytes(raw)
         assert not projected.exists()
 
-        assert (
-            authority.materialize_v1_canary_auth(
-                entry, expected.binding_id, stage_fd, identity
-            )
-            == expected
-        )
+        foreign = tmp_path / "foreign"
+        _private_directory(foreign)
+        foreign_fd = os.open(foreign, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        original_fd = os.dup(stage_fd)
+        bind_source = CodexUsageCredentialAuthority._binding_and_fd
+
+        def reassign_borrowed_descriptor(owner, profile):
+            binding_and_fd = bind_source(owner, profile)
+            os.dup2(foreign_fd, stage_fd)
+            return binding_and_fd
+
+        try:
+            with monkeypatch.context() as descriptor_race:
+                descriptor_race.setattr(
+                    CodexUsageCredentialAuthority,
+                    "_binding_and_fd",
+                    reassign_borrowed_descriptor,
+                )
+                assert (
+                    authority.materialize_v1_canary_auth(
+                        entry, expected.binding_id, stage_fd, identity
+                    )
+                    == expected
+                )
+        finally:
+            os.dup2(original_fd, stage_fd)
+            os.close(original_fd)
+            os.close(foreign_fd)
+        assert not (foreign / "auth.json").exists()
         projected_metadata = projected.stat()
         assert projected_metadata.st_mode & 0o777 == 0o600
         assert (projected_metadata.st_uid, projected_metadata.st_gid) == (
@@ -1069,6 +1102,30 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
                 entry, expected.binding_id, stage_fd, identity
             )
         assert projected.stat().st_ino == projected_metadata.st_ino
+
+        projected.unlink()
+        displaced = stage / "displaced"
+        sync_directory = authority_module.LocalFleetHomeV2Filesystem.fsync_directory
+
+        def reassign_named_file(parent):
+            projected.rename(displaced)
+            _private_file(projected, b"foreign fixture")
+            sync_directory(parent)
+
+        with monkeypatch.context() as file_race:
+            file_race.setattr(
+                authority_module.LocalFleetHomeV2Filesystem,
+                "fsync_directory",
+                staticmethod(reassign_named_file),
+            )
+            with pytest.raises(
+                CredentialAuthorityError, match="credential_stage_unverified"
+            ):
+                authority.materialize_v1_canary_auth(
+                    entry, expected.binding_id, stage_fd, identity
+                )
+        assert projected.read_bytes() == b"foreign fixture"
+        assert json.loads(displaced.read_bytes()) == source_document
     finally:
         os.close(stage_fd)
         authority.close()
