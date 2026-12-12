@@ -15,7 +15,7 @@ import re
 import select
 import socket
 import stat
-from threading import Lock, current_thread, main_thread
+from threading import Lock, Thread, current_thread, main_thread
 from time import monotonic_ns
 from typing import Callable, Iterator, Literal, Protocol, TypeGuard
 
@@ -29,6 +29,7 @@ import the_hive.fleet_home_broker_runtime as broker_runtime
 from the_hive.dynamic_teamlead import (
     DynamicTeamleadRequest,
     ProfileBinding,
+    prepare_dynamic_teamlead,
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_a3_runner import (
@@ -37,7 +38,11 @@ from the_hive.dynamic_teamlead_a3_runner import (
     RootDynamicTeamleadRunnerPermit,
     RootDynamicTeamleadStartComposition,
 )
-from the_hive.dynamic_teamlead_a3_registry import FleetV2RegistryOperations
+from the_hive.dynamic_teamlead_a3_registry import (
+    FleetV2RegistryOperations,
+    RootFleetV2RegistryStore,
+    _decode_pool_snapshot,
+)
 from the_hive.dynamic_teamlead_a3_runtime_provider import (
     DynamicTeamleadA3RuntimeContext,
     build_root_owned_dynamic_teamlead_start_port,
@@ -107,6 +112,7 @@ from the_hive.fleet_root_runtime_host import (
     _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
+from the_hive.hive.state import _ExistingReadContext
 
 
 BUS_NAME = "org.the_hive.HomeBrokerControl"
@@ -2249,14 +2255,113 @@ class _Pid1StartObserver:
 class _RootAgentStartSource(Protocol):
     """The authorized Root selection and prepared Home owner.
 
-    Both operations use the attempt's cooperative monotonic deadline.
+    The attempt owns the selection lease on its cooperative I/O worker.
     """
+
+    def lease_current_selection(
+        self, *, deadline_ns: int
+    ) -> AbstractContextManager[None]: ...
+
+    def verify_current_selection(self, *, deadline_ns: int) -> None: ...
 
     def read_current_binding(self, *, deadline_ns: int) -> PendingStartBinding: ...
 
     def lease_home_parent(
         self, *, deadline_ns: int
     ) -> AbstractContextManager[tuple[int, DirectoryIdentity]]: ...
+
+
+class _RootRegistryAgentStartSource(_NonTransferable):
+    """Borrow the preparation and pin its Pool selection on the attempt worker.
+
+    The privileged caller retains its exclusive prepared parent lease until
+    the attempt joins. The shared Registry lease blocks its cooperating CAS
+    writer until the worker finishes the job, claim and prepared Home cleanup.
+    """
+
+    def __init__(
+        self,
+        registry: RootFleetV2RegistryStore,
+        selection: DynamicTeamleadRequest,
+        profile: ProfileBinding,
+        binding: PendingStartBinding,
+        parent_fd: int,
+        parent_identity: DirectoryIdentity,
+    ) -> None:
+        if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+        self._registry = registry
+        self._selection = selection
+        self._profile = profile
+        self._binding = binding
+        self._parent_fd = parent_fd
+        self._parent_identity = parent_identity
+        self._use_lock = Lock()
+        self._used = False
+        self._owner: tuple[int, Thread] | None = None
+        self._registry_bytes: bytes | None = None
+
+    def lease_current_selection(self, *, deadline_ns: int) -> _ExistingReadContext:
+        return _ExistingReadContext(self._current_selection(deadline_ns))
+
+    @contextmanager
+    def _current_selection(self, deadline_ns: int) -> Iterator[None]:
+        thread = current_thread()
+        if thread is main_thread() or GLib.MainContext.default().is_owner():
+            _fail("root_agent_start_selection_owner_invalid")
+        _pid1_now(deadline_ns)
+        with self._use_lock:
+            if self._used:
+                _fail("root_agent_start_selection_already_used")
+            self._used = True
+        with self._registry._lease_current_snapshot() as snapshot:
+            plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
+            binding = self._binding
+            if (
+                type(binding) is not PendingStartBinding
+                or type(binding.identity) is not BrokerIdentity
+                or type(binding.snapshot_generation) is not int
+                or binding.snapshot_generation != snapshot.generation
+                or type(binding.logical_principal_id) is not str
+                or binding.logical_principal_id != plan.principal.principal_id
+                or type(binding.identity.agent_id) is not str
+                or binding.identity.agent_id != plan.principal.principal_id
+            ):
+                _fail("root_agent_start_selection_invalid")
+            raw = self._registry._read_bytes()
+            if _decode_pool_snapshot(raw) != snapshot:
+                _fail("root_agent_start_selection_changed")
+            _pid1_now(deadline_ns)
+            self._owner = (os.getpid(), thread)
+            self._registry_bytes = raw
+            try:
+                yield
+            finally:
+                self._registry_bytes = None
+                self._owner = None
+
+    def _require_owner(self, deadline_ns: int) -> None:
+        _pid1_now(deadline_ns)
+        if self._owner != (os.getpid(), current_thread()):
+            _fail("root_agent_start_selection_owner_invalid")
+
+    def verify_current_selection(self, *, deadline_ns: int) -> None:
+        self._require_owner(deadline_ns)
+        if self._registry._read_bytes() != self._registry_bytes:
+            _fail("root_agent_start_selection_changed")
+        self._registry._state._verify_held_existing_locks()
+        _pid1_now(deadline_ns)
+
+    def read_current_binding(self, *, deadline_ns: int) -> PendingStartBinding:
+        self.verify_current_selection(deadline_ns=deadline_ns)
+        return self._binding
+
+    @contextmanager
+    def lease_home_parent(
+        self, *, deadline_ns: int
+    ) -> Iterator[tuple[int, DirectoryIdentity]]:
+        self._require_owner(deadline_ns)
+        yield self._parent_fd, self._parent_identity
 
 
 class _RootAgentStartResources(_NonTransferable):
@@ -2518,34 +2623,36 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
         _pid1_now(deadline_ns)
         self._require_listener()
-        binding = self._source.read_current_binding(deadline_ns=deadline_ns)
-        if (
-            type(binding) is not PendingStartBinding
-            or binding.release is not self._pin.release
-        ):
-            _fail("root_agent_start_binding_invalid")
-        mcs_pair = binding.identity.mcs_pair
-        with (
-            self._observer.lease_start_unit(
-                mcs_pair, self._pin, deadline_ns=deadline_ns
-            ) as reference,
-            self._source.lease_home_parent(deadline_ns=deadline_ns) as (
-                parent_fd,
-                parent_identity,
-            ),
-            PendingStart._from_prepared_state_directory(
-                binding,
-                reference.pre_start,
-                parent_fd,
-                parent_identity,
-                deadline_ns=deadline_ns,
-                operations=self._home_operations,
-                effect_guard=self._effect_guard,
-            ) as pending,
-        ):
-            self._require_active()
-            reference.require_pre_start_current()
-            self._run_prepared(reference, pending, mcs_pair)
+        with self._source.lease_current_selection(deadline_ns=deadline_ns):
+            binding = self._source.read_current_binding(deadline_ns=deadline_ns)
+            if (
+                type(binding) is not PendingStartBinding
+                or binding.release is not self._pin.release
+            ):
+                _fail("root_agent_start_binding_invalid")
+            mcs_pair = binding.identity.mcs_pair
+            with (
+                self._observer.lease_start_unit(
+                    mcs_pair, self._pin, deadline_ns=deadline_ns
+                ) as reference,
+                self._source.lease_home_parent(deadline_ns=deadline_ns) as (
+                    parent_fd,
+                    parent_identity,
+                ),
+                PendingStart._from_prepared_state_directory(
+                    binding,
+                    reference.pre_start,
+                    parent_fd,
+                    parent_identity,
+                    deadline_ns=deadline_ns,
+                    operations=self._home_operations,
+                    effect_guard=self._effect_guard,
+                ) as pending,
+            ):
+                self._require_active()
+                reference.require_pre_start_current()
+                self._source.verify_current_selection(deadline_ns=deadline_ns)
+                self._run_prepared(reference, pending, mcs_pair)
 
     def run(self) -> tuple[int, str, str]:
         if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
