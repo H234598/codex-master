@@ -1,6 +1,7 @@
 """Run the fixed, systemd-activated v1/GPT1 canary relay."""
 
-from contextlib import ExitStack
+from collections.abc import Iterator
+from contextlib import contextmanager
 import ctypes
 from dataclasses import dataclass
 import json
@@ -18,7 +19,8 @@ from the_hive.fleet_openai_canary_proxy import (
     serve_activated_openai_canary_attempt,
 )
 
-_CREDENTIALS = "/run/credentials/the-hive-v1-openai-relay.service"
+_UNIT = "the-hive-v1-openai-relay.service"
+_CREDENTIALS = f"/run/credentials/{_UNIT}"
 _CREDENTIAL = "v1-openai-binding"
 _LIMIT = 1024
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
@@ -72,45 +74,53 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
     )
 
 
+@contextmanager
+def _open(path: str, flags: int, parent: int | None = None) -> Iterator[int]:
+    descriptor = os.open(path, flags, dir_fd=parent)
+    try:
+        yield descriptor
+    finally:
+        os.close(descriptor)
+
+
+def _require_root_directory(fd: int) -> None:
+    info = os.fstat(fd)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise CanaryProxyError("relay_credential_unavailable")
+
+
 def _read_systemd_binding() -> bytes:
     if os.environ.get("CREDENTIALS_DIRECTORY") != _CREDENTIALS:
         raise CanaryProxyError("relay_credential_unavailable")
-    with ExitStack() as descriptors:
-        parent = os.open("/", _DIRECTORY_FLAGS)
-        descriptors.callback(os.close, parent)
-        parts = Path(_CREDENTIALS).parts[1:]
-        for component in parts[:-1]:
-            parent = os.open(component, _DIRECTORY_FLAGS, dir_fd=parent)
-            descriptors.callback(os.close, parent)
-            info = os.fstat(parent)
-            if info.st_uid != 0 or info.st_mode & 0o022:
-                raise CanaryProxyError("relay_credential_unavailable")
-
-        directory = os.open(parts[-1], _DIRECTORY_FLAGS, dir_fd=parent)
-        descriptors.callback(os.close, directory)
+    with (
+        _open("/", _DIRECTORY_FLAGS) as root,
+        _open("run", _DIRECTORY_FLAGS, root) as run,
+        _open("credentials", _DIRECTORY_FLAGS, run) as credentials,
+    ):
+        for parent in (root, run, credentials):
+            _require_root_directory(parent)
         allowed_uids = {0, os.geteuid()}
-        if (
-            os.fstat(directory).st_uid not in allowed_uids
-            or not os.fstatvfs(directory).f_flag & os.ST_RDONLY
-        ):
-            raise CanaryProxyError("relay_credential_unavailable")
-
-        fd = os.open(_CREDENTIAL, _FILE_FLAGS, dir_fd=directory)
-        with os.fdopen(fd, "rb") as credential:
-            info = os.fstat(fd)
+        with _open(_UNIT, _DIRECTORY_FLAGS, credentials) as directory:
             if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid not in allowed_uids
-                or stat.S_IMODE(info.st_mode) not in {0o400, 0o440}
-                or info.st_nlink != 1
-                or not 0 < info.st_size <= _LIMIT
-                or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                os.fstat(directory).st_uid not in allowed_uids
+                or not os.fstatvfs(directory).f_flag & os.ST_RDONLY
             ):
                 raise CanaryProxyError("relay_credential_unavailable")
-            raw = credential.read(_LIMIT + 1)
-            if len(raw) != info.st_size:
-                raise CanaryProxyError("relay_credential_unavailable")
-            return raw
+            with _open(_CREDENTIAL, _FILE_FLAGS, directory) as fd:
+                info = os.fstat(fd)
+                if (
+                    not stat.S_ISREG(info.st_mode)
+                    or info.st_uid not in allowed_uids
+                    or stat.S_IMODE(info.st_mode) not in {0o400, 0o440}
+                    or info.st_nlink != 1
+                    or not 0 < info.st_size <= _LIMIT
+                    or not os.fstatvfs(fd).f_flag & os.ST_RDONLY
+                ):
+                    raise CanaryProxyError("relay_credential_unavailable")
+                raw = os.pread(fd, _LIMIT + 1, 0)
+                if len(raw) != info.st_size:
+                    raise CanaryProxyError("relay_credential_unavailable")
+                return raw
 
 
 def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding:
@@ -144,26 +154,40 @@ def _notify_ready() -> None:
         raise CanaryProxyError("relay_readiness_unavailable")
 
 
+@contextmanager
+def _stop_signal(signum: signal.Signals, handler) -> Iterator[None]:
+    previous = signal.signal(signum, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signum, previous)
+
+
 def main(release_sha256: str) -> int:
     """Enter only through the installed wrapper with its verified release."""
     cancelled = Event()
+    stop_requested = False
 
     def stop(_signal: int, _frame: object) -> None:
-        cancelled.set()
+        # A Python signal may interrupt the main thread while it holds the
+        # cancellation event's lock. Only latch here and let the owner cancel.
+        nonlocal stop_requested
+        stop_requested = True
+
+    def stopping() -> bool:
+        return stop_requested
 
     try:
-        with ExitStack() as handlers:
-            for signum in (signal.SIGTERM, signal.SIGINT):
-                previous = signal.signal(signum, stop)
-                handlers.callback(signal.signal, signum, previous)
+        with _stop_signal(signal.SIGTERM, stop), _stop_signal(signal.SIGINT, stop):
             binding = _decode_binding(_read_systemd_binding(), release_sha256)
             serve_activated_openai_canary_attempt(
                 expected_agent_namespace_cookie=binding.agent_namespace_cookie,
                 deadline_ns=binding.deadline_ns,
                 cancelled=cancelled,
                 ready=_notify_ready,
+                stopping=stopping,
             )
         return 0
-    except (OSError, ValueError):
+    except (OSError, RuntimeError, ValueError):
         sys.stderr.write("the-hive v1 OpenAI relay unavailable\n")
         return 78

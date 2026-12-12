@@ -1,7 +1,7 @@
 """Attempt-scoped CONNECT tunnels for the already qualified GPT1 canary."""
 
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from contextlib import contextmanager
 from dataclasses import dataclass
 import errno
@@ -549,11 +549,9 @@ def relay_openai_canary_connection(
 
 
 def _run_relay_worker(
-    listener: socket.socket, deadline_ns: int, cancelled: Event
+    listener: socket.socket, poller: select.poll, deadline_ns: int, cancelled: Event
 ) -> None:
     try:
-        poller = select.poll()
-        poller.register(listener, select.POLLIN)
         while True:
             try:
                 ready = _events(poller, deadline_ns, cancelled)
@@ -586,6 +584,7 @@ def serve_openai_canary_attempt(
     deadline_ns: int,
     cancelled: Event,
     ready: Callable[[], None] | None = None,
+    stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Consume one exclusively transferred activation listener for one attempt.
 
@@ -625,18 +624,40 @@ def serve_openai_canary_attempt(
         except CanaryProxyError:
             return
 
-        if ready is not None:
-            ready()
+        launch = Event()
+
+        def relay(poller: select.poll) -> None:
+            launch.wait()
+            if not cancelled.is_set():
+                _run_relay_worker(listener, poller, deadline_ns, cancelled)
+
         with ThreadPoolExecutor(max_workers=_RELAY_WORKERS) as workers:
             try:
-                running = [
-                    workers.submit(_run_relay_worker, listener, deadline_ns, cancelled)
-                    for _ in range(_RELAY_WORKERS)
-                ]
-                for worker in running:
-                    worker.result()
+                running = set()
+                for _ in range(_RELAY_WORKERS):
+                    poller = select.poll()
+                    poller.register(listener, select.POLLIN)
+                    running.add(workers.submit(relay, poller))
+                if stopping is not None and stopping():
+                    return
+                try:
+                    _remaining_ms(deadline_ns, cancelled)
+                except CanaryProxyError:
+                    return
+                if ready is not None:
+                    ready()
+                launch.set()
+                while running:
+                    if stopping is not None and stopping():
+                        break
+                    done, running = wait(
+                        running, timeout=_POLL_MS / 1000, return_when=FIRST_COMPLETED
+                    )
+                    for worker in done:
+                        worker.result()
             finally:
                 cancelled.set()
+                launch.set()
 
 
 def _socket_network_namespace_cookie(connection: socket.socket) -> int:
@@ -652,6 +673,7 @@ def serve_activated_openai_canary_attempt(
     deadline_ns: int,
     cancelled: Event,
     ready: Callable[[], None] | None = None,
+    stopping: Callable[[], bool] | None = None,
 ) -> None:
     """Claim the live socket for the independent Boot owner's v1/GPT1 scope."""
     if (
@@ -675,7 +697,11 @@ def serve_activated_openai_canary_attempt(
                 ):
                     raise CanaryProxyError("activation_scope_invalid")
             serve_openai_canary_attempt(
-                listener, deadline_ns=deadline_ns, cancelled=cancelled, ready=ready
+                listener,
+                deadline_ns=deadline_ns,
+                cancelled=cancelled,
+                ready=ready,
+                stopping=stopping,
             )
     except (ValueError, OSError, struct.error):
         raise CanaryProxyError("activation_unavailable") from None

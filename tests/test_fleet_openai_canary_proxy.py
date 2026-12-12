@@ -244,11 +244,12 @@ def test_activation_binds_the_independent_agent_namespace(monkeypatch, scope):
                 return listener_cookie
             return actual_cookie(sock)
 
-        def serve(supplied, *, deadline_ns, cancelled, ready):
+        def serve(supplied, *, deadline_ns, cancelled, ready, stopping):
             assert supplied is listener
             assert deadline_ns > monotonic_ns()
             assert not cancelled.is_set()
             assert ready is None
+            assert stopping is None
             seen.append("serve")
 
         monkeypatch.setattr(proxy, "_lease_systemd_activated_socket", claim)
@@ -638,6 +639,54 @@ def _attempt_listener(*, address=("127.0.0.1", 39777), listening=True):
         if listening:
             listener.listen(4)
         yield listener
+
+
+def test_readiness_waits_for_both_workers_and_partial_launch_closes(monkeypatch):
+    events = []
+
+    class FailStartingSecondWorker(ThreadPoolExecutor):
+        def submit(self, worker, *args):
+            if events:
+                raise RuntimeError("could not start second worker")
+            events.append("submitted")
+            return super().submit(worker, *args)
+
+    monkeypatch.setattr(proxy, "ThreadPoolExecutor", FailStartingSecondWorker)
+    monkeypatch.setattr(
+        proxy, "_run_relay_worker", lambda *args: events.append("worker")
+    )
+    cancelled = Event()
+    with _attempt_listener() as listener:
+        with pytest.raises(RuntimeError, match="second worker"):
+            proxy.serve_openai_canary_attempt(
+                listener,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+                cancelled=cancelled,
+                ready=lambda: events.append("ready"),
+            )
+        assert listener.fileno() == -1
+    assert events == ["submitted"]
+    assert cancelled.is_set()
+
+
+def test_attempt_bridges_main_thread_stop_after_readiness():
+    ready = Event()
+    stopping = Event()
+    cancelled = Event()
+    with _attempt_listener() as listener, ThreadPoolExecutor(1) as owner:
+        result = owner.submit(
+            proxy.serve_openai_canary_attempt,
+            listener,
+            deadline_ns=monotonic_ns() + 10_000_000_000,
+            cancelled=cancelled,
+            ready=ready.set,
+            stopping=stopping.is_set,
+        )
+        assert ready.wait(2)
+        stopping.set()
+        result.result(2)
+        assert cancelled.is_set()
+        assert listener.fileno() == -1
 
 
 @contextmanager

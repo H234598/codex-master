@@ -1,8 +1,10 @@
 from dataclasses import replace
 import json
+import os
 from pathlib import Path
 import signal
 from time import monotonic_ns
+from types import SimpleNamespace
 
 import pytest
 
@@ -60,13 +62,21 @@ def test_credential_must_match_live_boot_release_and_deadline(binding, field):
 def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypatch):
     events = []
 
-    def serve(*, expected_agent_namespace_cookie, deadline_ns, cancelled, ready):
+    def serve(
+        *, expected_agent_namespace_cookie, deadline_ns, cancelled, ready, stopping
+    ):
         assert expected_agent_namespace_cookie == binding.agent_namespace_cookie
         assert deadline_ns == binding.deadline_ns
         assert not cancelled.is_set()
+        assert not stopping()
         events.append("validated")
         ready()
-        signal.raise_signal(signal.SIGTERM)
+        # A signal can interrupt the real owner under the Event's lock.
+        with cancelled._cond:
+            signal.raise_signal(signal.SIGTERM)
+            assert not cancelled.is_set()
+        assert stopping()
+        cancelled.set()
         assert cancelled.is_set()
 
     monkeypatch.setattr(relay, "serve_activated_openai_canary_attempt", serve)
@@ -91,3 +101,30 @@ def test_unqualified_credential_never_claims_socket(monkeypatch, capsys):
     monkeypatch.setattr(relay, "serve_activated_openai_canary_attempt", unexpected)
     assert relay.main("b" * 64) == 78
     assert capsys.readouterr().err == "the-hive v1 OpenAI relay unavailable\n"
+
+
+@pytest.mark.parametrize("fail_on", (1, 2, 3, 4))
+def test_credential_reader_closes_prior_descriptors_on_allocation_failure(
+    monkeypatch, tmp_path, fail_on
+):
+    real_open = os.open
+    descriptors = []
+
+    def open_next(_path, flags, *, dir_fd=None):
+        if len(descriptors) == fail_on:
+            raise MemoryError
+        descriptor = real_open(tmp_path, flags)
+        descriptors.append(descriptor)
+        return descriptor
+
+    monkeypatch.setenv("CREDENTIALS_DIRECTORY", relay._CREDENTIALS)
+    monkeypatch.setattr(relay.os, "open", open_next)
+    monkeypatch.setattr(relay, "_require_root_directory", lambda _fd: None)
+    monkeypatch.setattr(
+        relay.os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY)
+    )
+    with pytest.raises(MemoryError):
+        relay._read_systemd_binding()
+    for descriptor in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
