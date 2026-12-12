@@ -778,8 +778,12 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
         assert not bus_checks
 
 
+@pytest.mark.parametrize(
+    "completion", ("clean", "no-proof", "cleanup-failed", "same-invocation")
+)
 def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
     monkeypatch,
+    completion,
 ):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -814,14 +818,21 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     )
     queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
     calls = []
+    proof = system_bus._RootNativeCanaryProof(
+        system_bus.NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "thread"),
+        "4" * 32,
+        ("4" if completion == "same-invocation" else "5") * 32,
+    )
 
     @contextmanager
     def gateway(_receipt, binding, *_args, manager=None):
         assert _receipt is receipt and binding.mcp_peer is queen
         assert manager is None
         calls.append("gateway ready")
-        yield ":1.31"
-        calls.append("gateway lease returned")
+        try:
+            yield ":1.31"
+        finally:
+            calls.append("gateway lease returned")
 
     def arm(_service, _permit, _receipt, _attempt):
         assert (_service, _permit, _receipt, _attempt) == (
@@ -832,6 +843,14 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         )
         calls.append("root armed")
         done = Event()
+        broker._control2 = system_bus._Control2Ingress(
+            permit,
+            attempt,
+            attempt._deadline_ns,
+            done=done,
+            cleanup_confirmed=completion != "cleanup-failed",
+            queued_proof=None if completion == "no-proof" else proof,
+        )
         done.set()
         return done
 
@@ -850,8 +869,10 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert calls == ["gateway ready", "root armed"]
             calls.append("client connected")
             os.write(writable, b"finished")
-            yield
-            calls.append("client lease returned")
+            try:
+                yield
+            finally:
+                calls.append("client lease returned")
 
         monkeypatch.setattr(
             system_bus,
@@ -868,7 +889,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         monkeypatch.setattr(system_bus, "_lease_control2_requester_pidfd", pidfd)
         monkeypatch.setattr(system_bus, "pidfs_identity", lambda _: (1, 42))
         monkeypatch.setattr(system_bus.HomeBrokerControlService, "_arm_control2", arm)
-        system_bus._run_approved_v1_control2_gateway(
+        args = (
             broker,
             attempt,
             receipt,
@@ -878,6 +899,13 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             DirectoryIdentity(1, 2, 0o40750),
             17,
         )
+        if completion == "clean":
+            assert system_bus._run_approved_v1_control2_gateway(*args) is proof
+        else:
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="control2_gateway_boot_unconfirmed"
+            ):
+                system_bus._run_approved_v1_control2_gateway(*args)
     finally:
         os.close(writable)
         os.close(readable)
@@ -888,6 +916,60 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         "client lease returned",
         "gateway lease returned",
     ]
+
+
+@pytest.mark.parametrize("failure", (None, "revoked", "reply", "serial", "cleanup"))
+def test_root_records_completion_only_for_the_queued_successful_reply(failure):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host, broker._active, broker._closed = host, True, False
+    native = system_bus.NativeCodexCanaryProof("gpt-6-sol", "low", True, True, "thread")
+    proof = system_bus._RootNativeCanaryProof(native, "4" * 32, "5" * 32)
+    replies = []
+
+    def send(reply):
+        if failure == "reply":
+            raise RuntimeError("could not queue reply")
+        replies.append(reply)
+        return 0 if failure == "serial" else 12
+
+    def cleanup_error():
+        raise RuntimeError("cleanup failed")
+
+    broker._bus = SimpleNamespace(send_message=send)
+    state = host.snapshot()
+    permit = SimpleNamespace(
+        host_generation=state.host_generation,
+        admission=SimpleNamespace(generation=state.participant_generation),
+    )
+    ingress = system_bus._Control2Ingress(
+        permit,
+        SimpleNamespace(_canary_proof=proof),
+        monotonic_ns() + 2_000_000_000,
+        poller=SimpleNamespace(poll=lambda _: []),
+        revoked=failure == "revoked",
+    )
+    if failure == "cleanup":
+        ingress.resources.callback(cleanup_error)
+    broker._control2 = ingress
+    context = GLib.MainContext.default()
+    assert context.acquire()
+    try:
+        assert broker._commit_control2_reply(ingress, "started", "unavailable")
+        broker._drain_control2_reply(ingress)
+        broker._finish_control2(ingress)
+    finally:
+        context.release()
+    assert ingress.done.is_set()
+    assert ingress.cleanup_confirmed == (failure != "cleanup")
+    assert replies == (
+        []
+        if failure == "reply"
+        else ["unavailable" if failure == "revoked" else "started"]
+    )
+    assert ingress.queued_proof is (
+        None if failure in {"revoked", "reply", "serial"} else proof
+    )
 
 
 @pytest.mark.parametrize("prep_matches", [True, False])
@@ -945,6 +1027,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         SPEC, system_bus.agent_unit_name_for_mcs(MCS), PID1_FRAGMENT, PID1_DROP_INS
     )
     calls = []
+    proof = object()
 
     @contextmanager
     def bus(*, mainloop=None):
@@ -981,6 +1064,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         assert attempt._source is source and attempt._linux_operations is None
         assert attempt._stdio.openai_relay == "relay binding"
         calls.append("gateway processed")
+        return proof
 
     monkeypatch.setattr(
         system_bus._RootAgentStartAttempt, "_lease_native_system_bus", staticmethod(bus)
@@ -1024,7 +1108,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
                 work.result(timeout=3)
             assert not calls
             return
-        work.result(timeout=3)
+        assert work.result(timeout=3) is proof
     assert calls == [
         "bus acquired",
         "bus acquired",

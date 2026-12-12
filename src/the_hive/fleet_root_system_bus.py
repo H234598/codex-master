@@ -3265,6 +3265,7 @@ class _RootV1StdioHandoff:
 class _RootNativeCanaryProof:
     native: NativeCodexCanaryProof
     invocation_id: str
+    turn_invocation_id: str | None = None
 
 
 class _RootAgentStartAttempt(_NonTransferable):
@@ -3996,7 +3997,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                     or confirmed.invocation_id == proof.invocation_id
                 ):
                     _fail("root_agent_resume_unconfirmed")
-                return confirmed
+                return replace(confirmed, turn_invocation_id=proof.invocation_id)
 
     @staticmethod
     @contextmanager
@@ -4644,6 +4645,9 @@ class _Control2Ingress:
     poller: select.poll | None = None
     reply_owner: Thread | None = None
     reply: MethodReturnMessage | None = None
+    reply_proof: _RootNativeCanaryProof | None = None
+    queued_proof: _RootNativeCanaryProof | None = None
+    cleanup_confirmed: bool = False
     match: dbus.connection.SignalMatch | None = None
     message_filter: Callable | None = None
     timer: GLib.Source | None = None
@@ -5086,6 +5090,7 @@ class HomeBrokerControlService(dbus.service.Object):
                         pass
                     else:
                         ingress.reply = success
+                        ingress.reply_proof = ingress.attempt._canary_proof
             # This one-shot handoff linearizes the selected reply against
             # revocation. Only this GLib owner may drain the committed packet.
             ingress.reply_owner = owner
@@ -5098,11 +5103,16 @@ class HomeBrokerControlService(dbus.service.Object):
             if ingress.reply_owner is not current_thread():
                 return
             reply, ingress.reply = ingress.reply, None
+            proof, ingress.reply_proof = ingress.reply_proof, None
         if reply is not None:
             try:
-                self._bus.send_message(reply)
+                serial = self._bus.send_message(reply)
             except Exception:
                 pass
+            else:
+                if proof is not None and type(serial) is int and serial > 0:
+                    with self._host._lock:
+                        ingress.queued_proof = proof
 
     def _complete_control2(
         self,
@@ -5160,6 +5170,9 @@ class HomeBrokerControlService(dbus.service.Object):
                     cleanup.callback(timer.destroy)
         except Exception:
             pass
+        else:
+            with self._host._lock:
+                ingress.cleanup_confirmed = True
         finally:
             ingress.done.set()
             if self._closed and not self._bus.get_is_connected():
@@ -5376,7 +5389,7 @@ def _run_approved_v1_control2_gateway(
     group_id: int,
     *,
     manager: _BootSystemdOperations | None = None,
-) -> None:
+) -> _RootNativeCanaryProof:
     """Keep the Root, Gateway and existing Queen scope for the single trigger."""
     if (
         type(service) is not HomeBrokerControlService
@@ -5435,6 +5448,24 @@ def _run_approved_v1_control2_gateway(
             ):
                 if not done.wait((deadline - _pid1_now(deadline)) / 10**9):
                     _fail("control2_gateway_boot_unconfirmed")
+                with service._host._lock:
+                    ingress = service._control2
+                    if (
+                        ingress is None
+                        or ingress.attempt is not attempt
+                        or ingress.done is not done
+                        or not ingress.cleanup_confirmed
+                    ):
+                        _fail("control2_gateway_boot_unconfirmed")
+                    proof = ingress.queued_proof
+                    if (
+                        type(proof) is not _RootNativeCanaryProof
+                        or proof.turn_invocation_id is None
+                        or proof.turn_invocation_id == proof.invocation_id
+                        or (proof.native.model, proof.native.reasoning)
+                        != (plan.request.model, plan.request.reasoning)
+                    ):
+                        _fail("control2_gateway_boot_unconfirmed")
                 poller = select.poll()
                 poller.register(pidfd, select.POLLIN)
                 while True:
@@ -5442,7 +5473,7 @@ def _run_approved_v1_control2_gateway(
                     ready = poller.poll(min(1000, (remaining + 999_999) // 1_000_000))
                     if ready:
                         if ready[0][1] & select.POLLIN:
-                            return
+                            return proof
                         _fail("control2_gateway_boot_unconfirmed")
 
 
@@ -5463,7 +5494,7 @@ def _run_prepared_v1_boot_activation(
     broker_group: int,
     native_executable_mode: int,
     deadline_ns: int,
-) -> None:
+) -> _RootNativeCanaryProof:
     """Keep the verified v1 relay, Root worker, and Queen gateway in one scope."""
     if (
         type(service) is not HomeBrokerControlService
@@ -5551,7 +5582,7 @@ def _run_prepared_v1_boot_activation(
                     native_executable_mode,
                 ),
             )
-            _run_approved_v1_control2_gateway(
+            return _run_approved_v1_control2_gateway(
                 service,
                 attempt,
                 receipt,
