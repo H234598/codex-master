@@ -6,6 +6,7 @@ import re
 from collections.abc import Callable
 from contextlib import AbstractContextManager
 from dataclasses import dataclass
+from enum import Enum, auto
 from math import isfinite
 from threading import TIMEOUT_MAX, Condition, Lock
 from time import monotonic
@@ -33,7 +34,13 @@ class _JobRemoved:
     result: str
 
 
+class _StartStatus(Enum):
+    FAILED = auto()
+
+
 _Reply: TypeAlias = Callable[[object], None]
+_StartReply: TypeAlias = Callable[[object], _StartStatus | None]
+_JobObserver: TypeAlias = Callable[[_JobRemoved], _StartStatus | None]
 _Failure: TypeAlias = Callable[[], None]
 
 
@@ -48,7 +55,9 @@ class _SystemdJobConnection(Protocol):
     None for Subscribe, an object-path string for StartUnit, and the
     org.freedesktop.systemd1.Unit ActiveState string for the exact fixed unit.
     The transport rejects malformed wire signatures and foreign replies and
-    reports failure without forwarding exceptions or error bodies.
+    reports failure without forwarding exceptions or error bodies. A start
+    callback can report a rejected start once existing JobRemoved evidence
+    has been correlated against the exact StartUnit reply.
 
     Method calls only enqueue work. A separate dispatcher delivers callbacks
     and honors the shared absolute monotonic deadline before sending queued
@@ -65,7 +74,7 @@ class _SystemdJobConnection(Protocol):
         self,
         owner: str,
         deadline: float,
-        on_job: Callable[[_JobRemoved], None],
+        on_job: _JobObserver,
         on_failure: _Failure,
     ) -> AbstractContextManager[None]: ...
 
@@ -79,7 +88,7 @@ class _SystemdJobConnection(Protocol):
         unit: str,
         mode: Literal["fail"],
         deadline: float,
-        on_reply: _Reply,
+        on_reply: _StartReply,
         on_failure: _Failure,
     ) -> None: ...
 
@@ -168,10 +177,10 @@ class _StartObservation(_Observation):
             self._request_sent = True
             return True
 
-    def started(self, reply: object) -> None:
+    def started(self, reply: object) -> _StartStatus | None:
         with self.condition:
             if self.closed or self.failed:
-                return
+                return None
             job_id = _job_id(reply)
             if job_id is None or self._job_id is not None:
                 self.failed = True
@@ -185,8 +194,9 @@ class _StartObservation(_Observation):
                             break
                 self._early.clear()
             self.condition.notify_all()
+            return _StartStatus.FAILED if self.failed else None
 
-    def removed(self, signal: _JobRemoved) -> None:
+    def removed(self, signal: _JobRemoved) -> _StartStatus | None:
         with self.condition:
             if (
                 self.closed
@@ -200,7 +210,7 @@ class _StartObservation(_Observation):
                 or type(signal.job_id) is not int
                 or signal.job_id != _job_id(signal.job_path)
             ):
-                return
+                return None
 
             done = type(signal.result) is str and signal.result == "done"
             if self._job_id is None:
@@ -212,6 +222,7 @@ class _StartObservation(_Observation):
                 self._done = done
                 self.failed = not done
             self.condition.notify_all()
+            return _StartStatus.FAILED if self.failed else None
 
     def wait_for_job(self) -> bool:
         return self.wait(lambda: self._done)

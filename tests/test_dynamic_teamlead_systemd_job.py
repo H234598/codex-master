@@ -8,6 +8,7 @@ import pytest
 from the_hive import dynamic_teamlead_systemd_job
 from the_hive.dynamic_teamlead_systemd_job import (
     _JobRemoved,
+    _StartStatus,
     _SystemdJobOperations,
 )
 
@@ -213,20 +214,26 @@ def test_rejects_malformed_start_reply_even_with_completed_signal(malformed_repl
 @pytest.mark.parametrize("result", ["failed", "timeout", "canceled", False])
 def test_rejects_matching_job_result_other_than_exact_done(signal_first, result):
     bus = Connection()
+    outcomes = []
 
     def start(reply, failure):
         failed = replace(JOB, result=result)
+        unrelated = replace(failed, job_id=71, job_path=JOB_PATH[:-2] + "71")
+        outcomes.append(bus.on_job(unrelated))
         if signal_first:
-            bus.on_job(failed)
-        reply(JOB_PATH)
-        if not signal_first:
-            bus.on_job(failed)
+            outcomes.append(bus.on_job(failed))
+            outcomes.append(reply(JOB_PATH))
+        else:
+            outcomes.append(reply(JOB_PATH))
+            outcomes.append(bus.on_job(unrelated))
+            outcomes.append(bus.on_job(failed))
 
     bus.start_behavior = start
     adapter = operations(bus)
     assert_rejected(lambda: adapter.start_unit(UNIT, "fail"))
     assert_rejected(lambda: adapter.unit_is_active(UNIT))
     assert bus.calls[-1] == ("remove",)
+    assert outcomes == [None] * (2 if signal_first else 3) + [_StartStatus.FAILED]
 
 
 def test_fails_closed_when_relevant_early_observations_exceed_buffer():

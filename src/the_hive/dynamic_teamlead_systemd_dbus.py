@@ -24,10 +24,13 @@ from gi.repository import GLib
 from the_hive.dynamic_teamlead_pending_start import PendingStart
 from the_hive.dynamic_teamlead_systemd_job import (
     _Failure,
+    _JobObserver,
     _JobRemoved,
     _MANAGER_INTERFACE,
     _MANAGER_PATH,
     _Reply,
+    _StartReply,
+    _StartStatus,
     _UNIQUE_BUS_NAME,
 )
 from the_hive.dynamic_teamlead_systemd_runner import _unit_for_mcs
@@ -89,8 +92,9 @@ class _DBusSystemdJobConnection:
         self._close_requested = Event()
         self._cleanup_done = Event()
         self._cleanup_ok = False
+        self._pending_cleanup_ok = True
         self._failure: _Failure | None = None
-        self._on_job: Callable[[_JobRemoved], None] | None = None
+        self._on_job: _JobObserver | None = None
         self._filter_installed = False
         self._filter = self._signal
         self._job_match_installed = False
@@ -113,7 +117,7 @@ class _DBusSystemdJobConnection:
         self,
         owner: str,
         deadline: float,
-        on_job: Callable[[_JobRemoved], None],
+        on_job: _JobObserver,
         on_failure: _Failure,
     ) -> Iterator[None]:
         if GLib.MainContext.default().is_owner():
@@ -168,13 +172,15 @@ class _DBusSystemdJobConnection:
         unit: str,
         mode: Literal["fail"],
         deadline: float,
-        on_reply: _Reply,
+        on_reply: _StartReply,
         on_failure: _Failure,
     ) -> None:
         def started(reply: Message) -> None:
             (path,) = reply.get_args_list()
             self._phase = "replied"
-            on_reply(str(path))
+            outcome = on_reply(str(path))
+            if outcome is _StartStatus.FAILED and self._pending_start is not None:
+                self._finish()
 
         def start() -> None:
             if unit != self._unit or mode != "fail":
@@ -194,7 +200,7 @@ class _DBusSystemdJobConnection:
         on_failure: _Failure,
     ) -> None:
         def state(value: str) -> None:
-            self._finish(lambda: on_reply(value))
+            self._finish(lambda: on_reply(value), keep_pending=value == "active")
 
         def get_properties(reply: Message) -> None:
             (object_path,) = reply.get_args_list()
@@ -245,6 +251,7 @@ class _DBusSystemdJobConnection:
     def close(self) -> None:
         """Invalidate dispatch immediately and arrange cleanup on the dispatcher."""
         self._close_requested.set()
+        self._invalidate_pending_start()
         if self._lock.acquire(blocking=False):
             try:
                 self._finish()
@@ -289,6 +296,7 @@ class _DBusSystemdJobConnection:
                 or deadline != self._deadline
                 or not self._usable(phase)
             ):
+                self._invalidate_pending_start()
                 failure()
                 return
             self._failure = failure
@@ -507,7 +515,7 @@ class _DBusSystemdJobConnection:
             == (self._owner, _MANAGER_INTERFACE, _MANAGER_PATH, "JobRemoved", "uoss")
         ):
             job_id, job_path, unit, result = message.get_args_list()
-            self._on_job(
+            outcome = self._on_job(
                 _JobRemoved(
                     str(sender),
                     str(interface),
@@ -518,10 +526,34 @@ class _DBusSystemdJobConnection:
                     str(result),
                 )
             )
+            if outcome is _StartStatus.FAILED and self._pending_start is not None:
+                self._finish()
 
-    def _finish(self, completed: Callable[[], None] | None = None) -> None:
+    def _invalidate_pending_start(self) -> None:
+        pending = self._pending_start
+        if pending is None or not pending._invalidate_transport():
+            return
+
+        def close_home() -> bool:
+            try:
+                pending.abort()
+            except Exception:
+                self._pending_cleanup_ok = False
+            return GLib.SOURCE_REMOVE
+
+        # Authorization has already been revoked under the record lock.
+        GLib.idle_add(close_home)
+
+    def _finish(
+        self,
+        completed: Callable[[], None] | None = None,
+        *,
+        keep_pending: bool = False,
+    ) -> None:
         if self._phase == "closed":
             return
+        if not keep_pending:
+            self._invalidate_pending_start()
         self._phase = "closed"
         self._ready.set()
         failure = self._failure
@@ -529,25 +561,18 @@ class _DBusSystemdJobConnection:
         self._on_job = None
 
         def cleanup() -> bool:
-            self._cleanup_ok = self._release_resources()
-            if self._pending_start is not None and (
-                completed is None
-                or not self._cleanup_ok
-                or self._close_requested.is_set()
-                or monotonic() >= self._deadline
-            ):
-                try:
-                    self._pending_start.abort()
-                except Exception:
-                    self._cleanup_ok = False
+            self._cleanup_ok = self._release_resources() and self._pending_cleanup_ok
+            successful = (
+                self._cleanup_ok
+                and completed is not None
+                and not self._close_requested.is_set()
+                and monotonic() < self._deadline
+            )
+            if not successful:
+                self._invalidate_pending_start()
             self._cleanup_done.set()
             try:
-                if (
-                    self._cleanup_ok
-                    and completed is not None
-                    and not self._close_requested.is_set()
-                    and monotonic() < self._deadline
-                ):
+                if successful and completed is not None:
                     completed()
                 elif failure is not None:
                     failure()

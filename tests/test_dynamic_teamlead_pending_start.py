@@ -543,7 +543,15 @@ def test_close_failure_consumes_record_without_retrying_fd_number(case, io):
 
 @pytest.mark.parametrize(
     "other",
-    ["duplicate", "duplicate_submit", "abort", "disconnect", "expiry", "clock_passed"],
+    [
+        "duplicate",
+        "duplicate_submit",
+        "abort",
+        "disconnect",
+        "expiry",
+        "clock_passed",
+        "transport",
+    ],
 )
 def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
     other, case, io
@@ -570,6 +578,8 @@ def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
             record.abort()
         elif other == "disconnect":
             record.disconnect()
+        elif other == "transport":
+            assert record._invalidate_transport() is False
         else:
             operations.now = 100
             if other == "expiry":
@@ -593,7 +603,8 @@ def test_during_blocked_fstat_other_thread_progresses_without_losing_fd(
 
 
 @pytest.mark.parametrize(
-    "other", ["duplicate", "duplicate_submit", "abort", "disconnect", "expiry"]
+    "other",
+    ["duplicate", "duplicate_submit", "abort", "disconnect", "expiry", "transport"],
 )
 def test_committed_send_keeps_home_fd_live_until_sender_returns(other, case, io):
     record = prepare(case, io)
@@ -620,6 +631,8 @@ def test_committed_send_keeps_home_fd_live_until_sender_returns(other, case, io)
         elif other == "expiry":
             operations.now = 100
             assert record.expire() is False
+        elif other == "transport":
+            assert record._invalidate_transport() is False
         else:
             assert getattr(record, other)() is None
 
@@ -1015,4 +1028,25 @@ def test_failed_dispatch_is_terminal_without_publishing_or_retrying(outcome, cas
     with pytest.raises(PendingStartError):
         record._dispatch_start(UNIT, ready=lambda: True, handoff=handoff)
     assert calls == ["handoff"]
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("submitted", [False, True])
+def test_transport_invalidation_revokes_before_the_record_owner_closes(
+    case, io, submitted
+):
+    record = prepare(case, io)
+    if submitted:
+        submit(record, io)
+    assert record._invalidate_transport() is True
+    assert record._invalidate_transport() is False
+    assert io[0].closed == []
+    os.fstat(io[1])
+    with pytest.raises(PendingStartError, match="submission_unavailable"):
+        record.wait_for_submission(deadline_ns=50)
+    with pytest.raises(PendingStartError, match="claim_phase"):
+        claim(record, case)
+    assert io[0].closed == []
+    record.abort()
+    record.abort()
     assert_closed_once(io)

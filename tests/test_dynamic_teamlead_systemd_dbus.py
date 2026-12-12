@@ -79,12 +79,13 @@ class PrivateManager:
         message.append(*arguments, signature=signature)
         self.manager.send_message(message)
 
-    def removed(self, *, foreign=False, signature="uoss"):
+    def removed(self, *, foreign=False, signature="uoss", job_id=23, result="done"):
         signal = SignalMessage(MANAGER_PATH, MANAGER, "JobRemoved")
         if foreign:
             # Directed signals reach the client even without a match.
             signal.set_destination(self.client.get_unique_name())
-        signal.append(23, JOB_PATH, UNIT, "done", signature=signature)
+        job_path = f"{MANAGER_PATH}/job/{job_id}"
+        signal.append(job_id, job_path, UNIT, result, signature=signature)
         (self.foreign if foreign else self.manager).send_message(signal)
 
     def close(self):
@@ -622,3 +623,94 @@ def test_private_start_latch_does_not_make_an_uncertain_attempt_retryable(
             manager.calls.get(timeout=0.05)
     assert len(attempts) == 1
     assert_closed_once(io)
+
+
+def reply_active_state(manager, value):
+    get_unit = manager.expect(MANAGER_PATH, MANAGER, "GetUnit", "s", UNIT)
+    manager.reply(get_unit, "o", UNIT_PATH)
+    get_id = manager.expect(UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "Id")
+    manager.reply(get_id, "v", dbus.String(UNIT, variant_level=1))
+    get_state = manager.expect(
+        UNIT_PATH, PROPERTIES, "Get", "ss", SYSTEMD + ".Unit", "ActiveState"
+    )
+    manager.reply(get_state, "v", dbus.String(value, variant_level=1))
+
+
+@pytest.mark.parametrize(
+    "failure", ["close", "inactive", "failed_job", "early_failed_job"]
+)
+def test_pending_claim_is_denied_before_delayed_transport_cleanup(
+    private_manager, bound_pending, case, monkeypatch, failure
+):
+    manager = private_manager
+    record, binding = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    native_remove = manager.client.remove_message_filter
+    cleaning = Event()
+    release_cleanup = Event()
+
+    def hold_cleanup(message_filter):
+        cleaning.set()
+        try:
+            assert release_cleanup.wait(2)
+        finally:
+            native_remove(message_filter)
+
+    monkeypatch.setattr(manager.client, "remove_message_filter", hold_cleanup)
+    with ThreadPoolExecutor() as worker:
+        start, request = start_request(manager, worker, operations)
+        assert record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000)
+        try:
+            if failure == "early_failed_job":
+                manager.removed(result="failed")
+                manager.reply(request, "o", JOB_PATH)
+            elif failure == "failed_job":
+                manager.reply(request, "o", JOB_PATH)
+                manager.removed(result="failed")
+            elif failure == "close":
+                adapter.close()
+            else:
+                manager.reply(request, "o", JOB_PATH)
+                manager.removed()
+                assert start.result(timeout=2) is None
+                active = worker.submit(operations.unit_is_active, UNIT)
+                reply_active_state(manager, "inactive")
+
+            assert cleaning.wait(1), "known failure did not start teardown"
+            post = replace(case[2], unit_name=UNIT, started_at_ns=monotonic_ns())
+            peer = replace(
+                case[3],
+                unit_name=UNIT,
+                mcs_pair=MCS,
+                selinux_context=f"system_u:system_r:the_hive_agent_t:s0:{MCS}",
+            )
+            with pytest.raises(PendingStartError, match="claim_phase"):
+                claim(record, case, binding=binding, post=post, peer=peer)
+        finally:
+            release_cleanup.set()
+        if failure == "inactive":
+            assert active.result(timeout=2) is False
+        else:
+            with pytest.raises(ValueError):
+                start.result(timeout=2)
+
+
+def test_exact_active_completion_retains_submission_after_unrelated_job_failure(
+    private_manager, bound_pending
+):
+    manager = private_manager
+    record, _ = bound_pending
+    adapter = connection(manager, pending_start=record)
+    operations = _SystemdJobOperations(adapter, MCS, manager.owner, timeout=4)
+    with ThreadPoolExecutor() as worker:
+        start, request = start_request(manager, worker, operations)
+        manager.removed(job_id=71, result="failed")
+        manager.reply(request, "o", JOB_PATH)
+        manager.removed(job_id=72, result="failed")
+        manager.removed()
+        assert start.result(timeout=2) is None
+        active = worker.submit(operations.unit_is_active, UNIT)
+        reply_active_state(manager, "active")
+        assert active.result(timeout=2) is True
+        assert record.wait_for_submission(deadline_ns=monotonic_ns() + 500_000_000)
