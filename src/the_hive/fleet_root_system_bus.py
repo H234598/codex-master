@@ -3908,24 +3908,28 @@ class HomeBrokerControlService(dbus.service.Object):
         )
         _require_control2_admission(self._host, permit)
         _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
-        try:
-            claimed_binding = _activation_journal._claim_activation_receipt(
-                activation_receipt
-            )
-        except _activation_journal._InstallActivationError:
-            _fail("control2_ingress_invalid")
-        if claimed_binding is not activation:
-            _fail("control2_ingress_invalid")
         ingress = _Control2Ingress(permit, attempt, deadline_ns)
-        attempt._activation_binding = claimed_binding
         with self._host._lock:
             if (
                 not self._active
                 or self._closed
                 or self._control2 is not None
                 or self._host._counts[_ActivityKind.PRINCIPAL_OR_AGENT.value]
+                or not self._host._reconciled
+                or self._host._admission_stopped
+                or self._host._host_generation != permit.host_generation
+                or self._host._participant_generation != permit.admission.generation
             ):
                 _fail("control2_ingress_invalid")
+            try:
+                claimed_binding = _activation_journal._claim_activation_receipt(
+                    activation_receipt
+                )
+            except _activation_journal._InstallActivationError:
+                _fail("control2_ingress_invalid")
+            if claimed_binding is not activation:
+                _fail("control2_ingress_invalid")
+            attempt._activation_binding = claimed_binding
             self._control2 = ingress
         try:
             ingress.resources.enter_context(attempt._resources)

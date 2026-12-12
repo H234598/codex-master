@@ -1329,6 +1329,12 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 activation_receipt,
                                 attempt,
                             )
+                        with broker._host._lock:
+                            broker._control2 = object()
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(permit, activation_receipt, attempt)
+                        with broker._host._lock:
+                            broker._control2 = None
                         with pytest.raises(dbus.DBusException) as absent:
                             _call_control2(gateway, permit.service_sender)
                         assert (

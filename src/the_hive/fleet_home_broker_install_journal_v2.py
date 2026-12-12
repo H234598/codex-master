@@ -2,19 +2,19 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from hashlib import sha256
 import json
 import os
-from pathlib import Path, PurePosixPath
 import re
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path, PurePosixPath
 from threading import Lock
 
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     encode_control_release_v2,
 )
-from the_hive.fleet_registry import MAX_GENERATION, _RUNTIME_PRINCIPAL_ID_RE
+from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE, MAX_GENERATION
 from the_hive.hive.state import HiveStateStore
 
 
@@ -22,8 +22,6 @@ _JOURNAL = PurePosixPath("install-journal-v2.json")
 _MAX_JOURNAL_BYTES = 4096
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _ACTIVATION_ID = re.compile(r"[0-9a-f]{32}")
-_ISSUED_RECEIPTS: dict[int, tuple[object, int]] = {}
-_RECEIPT_LOCK = Lock()
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 
 
@@ -65,6 +63,9 @@ class _V1ActivationConsumption:
     binding: _V1ActivationBinding
     approved_sha256: str
     consumed_sha256: str
+    _issued_pid: int = field(init=False, repr=False, compare=False)
+    _claim_lock: object = field(init=False, repr=False, compare=False)
+    _claimed: bool = field(init=False, repr=False, compare=False)
 
     def __reduce_ex__(self, _protocol: int) -> object:
         raise TypeError("activation consumption receipt is non-transferable")
@@ -80,12 +81,25 @@ def _claim_activation_receipt(receipt: object) -> _V1ActivationBinding:
     """Atomically claim an issued, same-process receipt exactly once."""
     if type(receipt) is not _V1ActivationConsumption:
         raise _InstallActivationError("install_activation_receipt_invalid")
-    with _RECEIPT_LOCK:
-        issued = _ISSUED_RECEIPTS.get(id(receipt))
-        if issued is None or issued[0] is not receipt or issued[1] != os.getpid():
+    # Check process identity before touching the inherited lock: after fork it
+    # may have been held by a thread that no longer exists in the child.
+    if getattr(receipt, "_issued_pid", None) != os.getpid():
+        raise _InstallActivationError("install_activation_receipt_invalid")
+    guard = getattr(receipt, "_claim_lock", None)
+    binding = getattr(receipt, "binding", None)
+    if (
+        guard is None
+        or not callable(getattr(guard, "acquire", None))
+        or not callable(getattr(guard, "release", None))
+        or type(binding) is not _V1ActivationBinding
+        or getattr(receipt, "_claimed", None) is not False
+    ):
+        raise _InstallActivationError("install_activation_receipt_invalid")
+    with guard:
+        if getattr(receipt, "_claimed", None) is not False:
             raise _InstallActivationError("install_activation_receipt_invalid")
-        del _ISSUED_RECEIPTS[id(receipt)]
-    return receipt.binding
+        object.__setattr__(receipt, "_claimed", True)
+    return binding
 
 
 def _valid_identity(identity: object) -> bool:
@@ -230,6 +244,7 @@ class _V2InstallActivationJournal:
         object.__setattr__(receipt, "binding", binding)
         object.__setattr__(receipt, "approved_sha256", expected_approved_sha256)
         object.__setattr__(receipt, "consumed_sha256", sha256(consumed).hexdigest())
-        with _RECEIPT_LOCK:
-            _ISSUED_RECEIPTS[id(receipt)] = (receipt, os.getpid())
+        object.__setattr__(receipt, "_issued_pid", os.getpid())
+        object.__setattr__(receipt, "_claim_lock", Lock())
+        object.__setattr__(receipt, "_claimed", False)
         return receipt

@@ -417,6 +417,10 @@ def test_activation_receipt_claim_is_exact_one_shot_and_nontransferable(prepared
         copy.copy(receipt)
     with pytest.raises(TypeError):
         copy.deepcopy(receipt)
+    forged = object.__new__(journal._V1ActivationConsumption)
+    with pytest.raises(journal._InstallActivationError) as caught:
+        journal._claim_activation_receipt(forged)
+    assert caught.value.code == "install_activation_receipt_invalid"
 
 
 def _claim_in_fork(receipt, outcomes):
@@ -432,13 +436,15 @@ def test_activation_receipt_from_parent_process_is_denied_in_fork(prepared_insta
     receipt = _consume(root, owner, approved)
     context = multiprocessing.get_context("fork")
     with closing(context.Queue()) as outcomes:
+        receipt._claim_lock.acquire()
         process = context.Process(target=_claim_in_fork, args=(receipt, outcomes))
         process.start()
         try:
-            assert outcomes.get(timeout=5) == "install_activation_receipt_invalid"
-            process.join(5)
+            assert outcomes.get(timeout=2) == "install_activation_receipt_invalid"
+            process.join(2)
             assert process.exitcode == 0
         finally:
+            receipt._claim_lock.release()
             if process.is_alive():
                 process.kill()
                 process.join()
