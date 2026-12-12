@@ -84,11 +84,7 @@ from test_fleet_root_system_bus import (
     PID1_FRAGMENT,
     Pid1ProcessOperations,
     Pid1RawReply,
-    ScriptedOperations,
-    _consumer_for,
-    raw_credentials,
     reconciled_host,
-    release_spec,
 )
 from test_fleet_root_system_bus import private_bus as private_bus
 
@@ -1293,11 +1289,8 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         system_bus.HomeBrokerControlService,
                         host,
                         GENERATION,
-                        release_spec(),
-                        _consumer_for(private_bus),
+                        SPEC,
                         private_bus_address=private_bus.address,
-                        _operations=ScriptedOperations(),
-                        _credential_reader=lambda _sender: raw_credentials(),
                         _control2_only=True,
                     )
                     permit = _gateway_permit(

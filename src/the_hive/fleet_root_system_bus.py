@@ -3907,8 +3907,8 @@ class HomeBrokerControlService(dbus.service.Object):
         self,
         host: FleetRootRuntimeHost,
         generation: int,
-        release: BrokerReleaseSpec,
-        consumer: TrustedPrincipalGrantConsumer,
+        release: BrokerReleaseSpec | ControlReleaseSpecV2,
+        consumer: TrustedPrincipalGrantConsumer | None = None,
         *,
         private_bus_address: str | None = None,
         _operations: _PeerOperations | None = None,
@@ -3919,19 +3919,29 @@ class HomeBrokerControlService(dbus.service.Object):
             type(host) is not FleetRootRuntimeHost
             or type(generation) is not int
             or not 1 <= generation <= MAX_CHPB_GENERATION
-            or type(consumer) is not TrustedPrincipalGrantConsumer
             or type(_control2_only) is not bool
         ):
             _fail("service_configuration_invalid")
         try:
-            _validate_release_spec(release)
+            if _control2_only:
+                if (
+                    consumer is not None
+                    or _operations is not None
+                    or _credential_reader is not None
+                ):
+                    _fail("service_configuration_invalid")
+                _validate_agent_start_release(release)
+            else:
+                if type(consumer) is not TrustedPrincipalGrantConsumer:
+                    _fail("service_configuration_invalid")
+                _validate_release_spec(release)
+                if (
+                    release.system_bus_name != BUS_NAME
+                    or release.system_bus_path != BUS_PATH
+                    or release.system_bus_interface != BUS_INTERFACE
+                ):
+                    _fail("service_configuration_invalid")
         except Exception:
-            _fail("service_configuration_invalid")
-        if (
-            release.system_bus_name != BUS_NAME
-            or release.system_bus_path != BUS_PATH
-            or release.system_bus_interface != BUS_INTERFACE
-        ):
             _fail("service_configuration_invalid")
         mainloop = DBusGMainLoop()
         self._system_bus = None
@@ -3966,17 +3976,17 @@ class HomeBrokerControlService(dbus.service.Object):
         self._closed = False
         self._control2: _Control2Ingress | None = None
         self._control2_only = _control2_only
-        daemon = dbus.Interface(bus.get_object(_DBUS_NAME, _DBUS_PATH), _DBUS_INTERFACE)
-        self._credential_reader = (
-            _credential_reader
-            if _credential_reader is not None
-            else daemon.GetConnectionCredentials
-        )
-        if _operations is None:
-            self._system_bus = dbus.SystemBus(private=True)
-            self._operations = _LinuxPeerOperations(self._system_bus)
-        else:
-            self._operations = _operations
+        self._credential_reader = _credential_reader
+        self._operations = _operations
+        if not _control2_only:
+            daemon = dbus.Interface(
+                bus.get_object(_DBUS_NAME, _DBUS_PATH), _DBUS_INTERFACE
+            )
+            if self._credential_reader is None:
+                self._credential_reader = daemon.GetConnectionCredentials
+            if self._operations is None:
+                self._system_bus = dbus.SystemBus(private=True)
+                self._operations = _LinuxPeerOperations(self._system_bus)
         context = GLib.MainContext.default() if _control2_only else None
         if context is not None and not context.acquire():
             bus.close()
@@ -3997,7 +4007,8 @@ class HomeBrokerControlService(dbus.service.Object):
                 path=_DBUS_PATH,
                 arg0=BUS_NAME,
             )
-            consumer._bind_service(self)
+            if consumer is not None:
+                consumer._bind_service(self)
         finally:
             if context is not None:
                 context.release()
@@ -4022,6 +4033,7 @@ class HomeBrokerControlService(dbus.service.Object):
             or attempt._observer._host is not self._host
             or attempt._activity is not None
             or type(permit) is not _Control2GatewayInvocationPermit
+            or permit.release is not self._release
             or permit.admission
             != RootHostParticipantBinding(
                 RootHostParticipant.SYSTEM_BUS_ADMISSION, self._generation
@@ -4365,7 +4377,8 @@ class HomeBrokerControlService(dbus.service.Object):
         self._clear_issuance()
         cleanup_failed = False
         try:
-            self._consumer._release_active(self)
+            if self._consumer is not None:
+                self._consumer._release_active(self)
         except RootSystemBusError:
             cleanup_failed = True
         try:
@@ -4420,7 +4433,8 @@ class HomeBrokerControlService(dbus.service.Object):
             self._loop.quit()
         consumer_cleanup_failed = False
         try:
-            self._consumer.close()
+            if self._consumer is not None:
+                self._consumer.close()
         except RootSystemBusError:
             consumer_cleanup_failed = True
         if self._system_bus is not None:
@@ -4451,7 +4465,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 and issued.attestation is attestation
                 and issued.ownership is ownership
             )
-        if not valid:
+        if not valid or self._consumer is None:
             _fail("handoff_invalid")
         try:
             self._consumer._consume_from_service(
@@ -4494,7 +4508,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 self._issued = None
 
     def _handle_start(self, sender: str) -> None:
-        if not self._active or self._control2_only:
+        if not self._active or self._control2_only or self._consumer is None:
             _fail("service_stale")
         state = self._host.snapshot()
         if not state.reconciled or state.participant_generation != self._generation:

@@ -2205,6 +2205,19 @@ def test_private_bus_surface_name_and_empty_signature(
         assert not loop_thread.is_alive()
 
 
+def test_control2_rejects_legacy_release_before_claiming_the_bus(private_bus):
+    assert_code(
+        "service_configuration_invalid",
+        lambda: HomeBrokerControlService(
+            reconciled_host(),
+            GENERATION,
+            release_spec(),
+            private_bus_address=private_bus.address,
+            _control2_only=True,
+        ),
+    )
+
+
 def test_unknown_bus_boundary_blocks_before_begin(
     private_bus: PrivateBus,
 ) -> None:
