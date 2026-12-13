@@ -1,5 +1,6 @@
 """Reversible first installation of the inactive V2 broker's host files."""
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
@@ -8,6 +9,7 @@ import os
 import re
 from secrets import token_hex
 import stat
+from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
@@ -31,12 +33,27 @@ from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2CutoverError,
     LocalFleetHomeV2Filesystem,
 )
+from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
+from the_hive.fleet_openai_canary_boot import _systemctl
+from the_hive.fleet_openai_canary_proxy import CanaryProxyError
 
 
 _RECEIPT = "host-assets-v2.json"
 _LIMIT = 16 * 1024
 _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
 _ROLLBACK_SUFFIX = ".rollback"
+_AGENT_TEMPLATE = "the-hive-agent@.service"
+_AGENT_INSTANCES = "the-hive-agent@*.service"
+_MASKED_UNITS = (
+    "the-hive-home-broker.service",
+    "the-hive-home-broker.socket",
+    "the-hive-control-gateway.service",
+    "the-hive-control-gateway.socket",
+    "the-hive-v1-openai-relay.service",
+    "the-hive-v1-openai-relay.socket",
+    "the-hive-v1-openai-namespace.service",
+    _AGENT_TEMPLATE,
+)
 
 
 def _encoded(value: dict) -> bytes:
@@ -111,6 +128,84 @@ def _lease_parent(root: int, target: str, owner: tuple[int, int]):
         yield directory, name
 
 
+def _mask_pins(root: int, owner: tuple[int, int]) -> tuple:
+    with _lease_parent(root, "/run/systemd/system/placeholder", owner) as (parent, _):
+        pins = [_identity(os.fstat(parent))]
+        for unit in _MASKED_UNITS:
+            mask = os.stat(unit, dir_fd=parent, follow_symlinks=False)
+            if (
+                not stat.S_ISLNK(mask.st_mode)
+                or (mask.st_uid, mask.st_gid) != owner
+                or mask.st_nlink != 1
+                or os.readlink(unit, dir_fd=parent) != "/dev/null"
+                or _host_file_stamp(mask) != _host_file_stamp(
+                    os.stat(unit, dir_fd=parent, follow_symlinks=False)
+                )
+            ):
+                raise _InstallStageError("host_asset_runtime_masks_unverified")
+            pins.append(_host_file_stamp(mask))
+        return tuple(pins)
+
+
+def _check_systemd_inactivity(canary_mcs_pair: str) -> None:
+    deadline = monotonic_ns() + 10_000_000_000
+    expected = (*_MASKED_UNITS[:-1], agent_unit_name_for_mcs(canary_mcs_pair))
+    states = _systemctl(
+        deadline,
+        "show",
+        "--property=Id,LoadState,ActiveState,SubState",
+        "--",
+        *expected,
+    )
+    seen = set()
+    for block in states.decode("ascii").strip().split("\n\n"):
+        fields = {}
+        for line in block.splitlines():
+            key, separator, value = line.partition("=")
+            if not separator or key in fields:
+                raise _InstallStageError("host_asset_units_not_quiescent")
+            fields[key] = value
+        name = fields.pop("Id", None)
+        if name in seen or fields != {
+            "LoadState": "masked", "ActiveState": "inactive", "SubState": "dead"
+        }:
+            raise _InstallStageError("host_asset_units_not_quiescent")
+        seen.add(name)
+    if seen != set(expected):
+        raise _InstallStageError("host_asset_units_not_quiescent")
+
+    patterns = (*_MASKED_UNITS, _AGENT_INSTANCES)
+    loaded = _systemctl(
+        deadline, "list-units", "--all", "--plain", "--no-legend", "--", *patterns
+    )
+    for line in loaded.decode("ascii").splitlines():
+        if line.split(maxsplit=4)[2:4] != ["inactive", "dead"]:
+            raise _InstallStageError("host_asset_units_not_quiescent")
+    if _systemctl(deadline, "list-jobs", "--no-legend", "--", *patterns).strip():
+        raise _InstallStageError("host_asset_units_not_quiescent")
+    unit_files = _systemctl(
+        deadline, "list-unit-files", "--no-legend", "--", _AGENT_INSTANCES
+    )
+    for line in unit_files.decode("ascii").splitlines():
+        fields = line.split()
+        if len(fields) < 2 or fields[1] not in ("masked", "masked-runtime"):
+            raise _InstallStageError("host_asset_agent_override_unverified")
+
+
+@contextmanager
+def _lease_masked_units(root: int, owner: tuple[int, int], canary_mcs_pair: str):
+    observed = _mask_pins(root, owner)
+    _check_systemd_inactivity(canary_mcs_pair)
+
+    def require_masks():
+        if _mask_pins(root, owner) != observed:
+            raise _InstallStageError("host_asset_runtime_masks_unverified")
+
+    require_masks()
+    yield require_masks
+    require_masks()
+
+
 def _located_asset(
     root: int, owner: tuple[int, int], asset: _ControlReleaseHostAsset, record: dict
 ) -> str | None:
@@ -167,6 +262,7 @@ def _host_asset_transaction(
     *,
     expected_manifest_sha256: str,
     rollback: bool = False,
+    require_quiescence: Callable[[], None] | None = None,
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Record each new inode durably before renaming it to a system path."""
     _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
@@ -186,6 +282,7 @@ def _host_asset_transaction(
     state = _read_receipt(journal, owner)
     if state is None:
         if rollback:
+            os.fsync(journal)
             return ()
         state = {"scope": scope, "owned": {}}
         _write_receipt(journal, owner, state)
@@ -211,6 +308,8 @@ def _host_asset_transaction(
 
     if rollback:
         for target, record in reversed(tuple(owned.items())):
+            if require_quiescence is not None:
+                require_quiescence()
             _rollback_asset(root, owner, by_target[target], record)
         os.unlink(_RECEIPT, dir_fd=journal)
         os.fsync(journal)
@@ -225,6 +324,8 @@ def _host_asset_transaction(
             "parent": list(_identity(os.fstat(parent))),
         }
         _write_receipt(journal, owner, state)
+        if require_quiescence is not None:
+            require_quiescence()
 
     return _install_host_asset_projection(
         root, assets, owner, before_publication=record_publication
@@ -239,8 +340,8 @@ def apply_prepared_control_release_v2_host_assets(
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Apply or undo the verified, inactive first release's fixed host files.
 
-    The exclusive Root operator provisions the relevant parent directories
-    and holds the broker and agents inactive.
+    The exclusive Root operator provisions the relevant parent directories and
+    keeps the fixed units runtime-masked for the duration of this operation.
     """
     owner = (0, 0)
     if (
@@ -270,13 +371,18 @@ def apply_prepared_control_release_v2_host_assets(
                     _, tree = _require_published_generation(
                         generations, expected_manifest_sha256, owner
                     )
-                return _host_asset_transaction(
-                    root,
-                    journal,
-                    _project_control_release_host_assets(tree, canary_mcs_pair),
-                    owner,
-                    expected_manifest_sha256=expected_manifest_sha256,
-                    rollback=rollback,
-                )
-    except (OSError, FleetHomeV2CutoverError, json.JSONDecodeError):
+                assets = _project_control_release_host_assets(tree, canary_mcs_pair)
+                with _lease_masked_units(root, owner, canary_mcs_pair) as require_masks:
+                    return _host_asset_transaction(
+                        root,
+                        journal,
+                        assets,
+                        owner,
+                        expected_manifest_sha256=expected_manifest_sha256,
+                        rollback=rollback,
+                        require_quiescence=require_masks,
+                    )
+    except (
+        OSError, FleetHomeV2CutoverError, json.JSONDecodeError, CanaryProxyError, UnicodeError
+    ):
         raise _InstallStageError("host_asset_transaction_unconfirmed") from None

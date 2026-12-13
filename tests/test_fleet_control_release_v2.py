@@ -764,7 +764,17 @@ def test_host_asset_recovery_removes_only_the_files_owned_by_the_install(
                         )
                 assert not last.exists() and len(list(target.glob("*.rollback"))) == 1
             host_install._host_asset_transaction(*args, rollback=True, **options)
-            host_install._host_asset_transaction(*args, rollback=True, **options)
+            fsyncs = []
+            sync = os.fsync
+
+            def note_fsync(fd):
+                fsyncs.append(fd)
+                sync(fd)
+
+            with monkeypatch.context() as patch:
+                patch.setattr(os, "fsync", note_fsync)
+                host_install._host_asset_transaction(*args, rollback=True, **options)
+            assert fsyncs == [journal_fd]
             assert not first.exists() and not last.exists()
             assert not list(target.glob("*.rollback"))
             assert inherited.stat().st_ino == original.st_ino
@@ -804,6 +814,34 @@ def test_host_asset_recovery_preserves_replaced_identical_inode_and_other_files(
             assert b.stat().st_ino == fresh_inode
         finally:
             os.close(root_fd)
+
+
+@pytest.mark.parametrize("blocked", [None, "loaded", "job", "instance"])
+def test_host_asset_install_checks_effective_systemd_masks_and_job_set(
+    monkeypatch, blocked
+):
+    from the_hive import fleet_home_broker_install_host_v2 as host_install
+
+    def manager(_deadline, operation, *args):
+        if operation == "show":
+            return "\n\n".join(
+                f"Id={unit}\nLoadState=masked\nActiveState=inactive\nSubState=dead"
+                for unit in args[2:]
+            ).encode()
+        if operation == "list-units" and blocked == "loaded":
+            return b"the-hive-home-broker.socket masked active listening Broker Socket\n"
+        if operation == "list-jobs" and blocked == "job":
+            return b"42 the-hive-home-broker.socket start waiting\n"
+        if operation == "list-unit-files" and blocked == "instance":
+            return b"the-hive-agent@c1.service enabled enabled\n"
+        return b""
+
+    monkeypatch.setattr(host_install, "_systemctl", manager)
+    if blocked is None:
+        host_install._check_systemd_inactivity("c1,c9")
+    else:
+        with pytest.raises(host_install._InstallStageError):
+            host_install._check_systemd_inactivity("c1,c9")
 
 
 def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
