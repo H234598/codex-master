@@ -3,9 +3,12 @@
 from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
+import errno
+import fcntl
 import os
 from pathlib import Path
 import re
+import struct
 
 from the_hive.fleet_home_broker_install_layout_v2 import _broker_gid
 from the_hive.fleet_home_broker_install_stage_v2 import (
@@ -30,6 +33,9 @@ _OWNER = (0, 0)
 _XATTR = "security.selinux"
 _CONTEXT = re.compile(r"[A-Za-z0-9_:,.-]{1,256}")
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+_VOLUME_UUID = re.compile(r"[0-9a-f]{32}")
+_BTRFS_IOC_FS_INFO = 0x8400941F
+_BTRFS_IOC_GET_SUBVOL_INFO = 0x81F8943C
 _Visit = Callable[[str, int, os.stat_result], None]
 
 
@@ -39,6 +45,7 @@ class _RetainedLabel:
     mode: int
     observed: str
     required: str
+    state_volume: tuple[str, int, str] | None = None
 
 
 def _read_label(descriptor: int) -> str:
@@ -56,6 +63,25 @@ def _label_boot_id() -> str:
     if _BOOT_ID.fullmatch(boot) is None:
         raise _InstallStageError("host_retained_label_boot_unverified")
     return boot
+
+
+def _state_volume(descriptor: int) -> tuple[str, int, str] | None:
+    # Linux btrfs.h exposes the volume and subvolume IDs at these offsets.
+    filesystem = bytearray(1024)
+    try:
+        fcntl.ioctl(descriptor, _BTRFS_IOC_FS_INFO, filesystem, True)
+    except OSError as error:
+        if error.errno == errno.ENOTTY:
+            return None
+        raise
+    subvolume = bytearray(504)
+    fcntl.ioctl(descriptor, _BTRFS_IOC_GET_SUBVOL_INFO, subvolume, True)
+    fs_uuid = filesystem[16:32]
+    subvol_uuid = subvolume[296:312]
+    tree_id = struct.unpack_from("=Q", subvolume)[0]
+    if not any(fs_uuid) or not any(subvol_uuid) or tree_id == 0:
+        return None
+    return fs_uuid.hex(), tree_id, subvol_uuid.hex()
 
 
 def _require_named_package_root(root: int, package_root: int) -> None:
@@ -164,6 +190,7 @@ def _read_retained_labels(
             info.st_mode,
             _read_label(descriptor),
             required,
+            _state_volume(descriptor) if path == _STATE_PATH else None,
         )
 
     _visit_retained_nodes(
@@ -194,24 +221,40 @@ def _verify_retained_label_receipt(
 def _validate_retained_label_record(record: object) -> None:
     if (
         type(record) is not dict
-        or record.keys() != {"boot_id", "nodes"}
+        or record.keys() != {"boot_id", "nodes", "state_volume"}
         or type(record["boot_id"]) is not str
         or _BOOT_ID.fullmatch(record["boot_id"]) is None
         or type(record["nodes"]) is not dict
     ):
         raise _InstallStageError("host_retained_label_receipt_unverified")
-    runtime = record["nodes"].get(_RUNTIME_PATH)
-    if (
-        type(runtime) is not list
-        or len(runtime) != 3
-        or type(runtime[0]) is not list
-        or len(runtime[0]) != 2
-        or any(type(value) is not int or value < 0 for value in runtime[0])
-        or type(runtime[1]) is not str
-        or _CONTEXT.fullmatch(runtime[1]) is None
-        or runtime[2] != _RUNTIME_CONTEXT
+    volume = record["state_volume"]
+    if volume is not None and (
+        type(volume) is not list
+        or len(volume) != 3
+        or type(volume[1]) is not int
+        or volume[1] <= 0
+        or any(
+            type(value) is not str or _VOLUME_UUID.fullmatch(value) is None
+            for value in (volume[0], volume[2])
+        )
     ):
         raise _InstallStageError("host_retained_label_receipt_unverified")
+    for path, required in (
+        (_STATE_PATH, _STATE_CONTEXT),
+        (_RUNTIME_PATH, _RUNTIME_CONTEXT),
+    ):
+        node = record["nodes"].get(path)
+        if (
+            type(node) is not list
+            or len(node) != 3
+            or type(node[0]) is not list
+            or len(node[0]) != 2
+            or any(type(value) is not int or value < 0 for value in node[0])
+            or type(node[1]) is not str
+            or _CONTEXT.fullmatch(node[1]) is None
+            or node[2] != required
+        ):
+            raise _InstallStageError("host_retained_label_receipt_unverified")
 
 
 def _reconcile_retained_labels(
@@ -264,6 +307,21 @@ def _restore_retained_labels(
     if not same_boot:
         # The current boot's runtime inode falls outside this transaction.
         nodes = {path: node for path, node in nodes.items() if path != _RUNTIME_PATH}
+        observed = _read_retained_labels(
+            root, package_root, digest, tree, include_runtime=False
+        )
+        state = observed[_STATE_PATH]
+        volume = record["state_volume"]
+        live_volume = (
+            list(state.state_volume) if state.state_volume is not None else None
+        )
+        if volume != live_volume:
+            raise _InstallStageError("host_retained_label_receipt_unverified")
+        if volume is not None:
+            pin, original, required = nodes[_STATE_PATH]
+            if pin[1] != state.identity[1]:
+                raise _InstallStageError("host_retained_label_receipt_unverified")
+            nodes[_STATE_PATH] = [list(state.identity), original, required]
     _reconcile_retained_labels(
         root,
         package_root,

@@ -12,6 +12,7 @@ import stat
 from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_labels_v2 import (
+    _STATE_PATH,
     _label_boot_id,
     _read_retained_labels,
     _reconcile_retained_labels,
@@ -692,8 +693,12 @@ def apply_prepared_control_release_v2_host_configuration(
                     ):
                         raise _InstallStageError("host_policy_file_contexts_changed")
                     if record["retained"] is None:
+                        state_volume = observed[_STATE_PATH].state_volume
                         record["retained"] = {
                             "boot_id": boot_id,
+                            "state_volume": (
+                                list(state_volume) if state_volume is not None else None
+                            ),
                             "nodes": {
                                 path: [list(entry.identity), entry.observed, entry.required]
                                 for path, entry in observed.items()
