@@ -64,6 +64,7 @@ class PreparedFleetRegistryV2Migration:
     quiescence_before: RegistryV2QuiescenceEvidence
     quiescence_after: RegistryV2QuiescenceEvidence
     profile_bindings: tuple[tuple[str, ProfileCredentialBinding], ...]
+    deferred_profile_accounts: frozenset[str]
     _seal: object = field(init=False, repr=False, compare=False)
 
     def __init__(self, *_args: object, **_kwargs: object) -> None:
@@ -122,6 +123,7 @@ def _new_prepared(
     quiescence_before: RegistryV2QuiescenceEvidence,
     quiescence_after: RegistryV2QuiescenceEvidence,
     profile_bindings: tuple[tuple[str, ProfileCredentialBinding], ...],
+    deferred_profile_accounts: frozenset[str],
 ) -> PreparedFleetRegistryV2Migration:
     prepared = object.__new__(PreparedFleetRegistryV2Migration)
     object.__setattr__(prepared, "source", source)
@@ -131,6 +133,7 @@ def _new_prepared(
     object.__setattr__(prepared, "quiescence_before", quiescence_before)
     object.__setattr__(prepared, "quiescence_after", quiescence_after)
     object.__setattr__(prepared, "profile_bindings", profile_bindings)
+    object.__setattr__(prepared, "deferred_profile_accounts", deferred_profile_accounts)
     object.__setattr__(prepared, "_seal", _PREPARED_CAPABILITY_SEAL)
     return prepared
 
@@ -264,6 +267,7 @@ def _materialize_candidate(
     source: FleetSnapshot,
     profile_bindings: object,
     runtime_principals: object,
+    deferred_profile_accounts: frozenset[str],
 ) -> FleetSnapshotV2:
     if (
         not isinstance(profile_bindings, Mapping)
@@ -281,7 +285,12 @@ def _materialize_candidate(
         for account in source.accounts
         if account.provider is Provider.OPENAI_CHATGPT
     }
-    if set(bindings) != openai_account_ids:
+    if (
+        type(deferred_profile_accounts) is not frozenset
+        or any(type(account_id) is not str for account_id in deferred_profile_accounts)
+        or not deferred_profile_accounts <= openai_account_ids
+        or set(bindings) != openai_account_ids - deferred_profile_accounts
+    ):
         _fail("invalid_migration_binding")
     principals_by_account: dict[str, FleetRuntimePrincipalV2] = {}
     principal_ids: set[str] = set()
@@ -295,13 +304,17 @@ def _materialize_candidate(
             _fail("invalid_runtime_principal")
         principals_by_account[principal.account_id] = principal
         principal_ids.add(principal.principal_id)
-    if set(principals_by_account) != openai_account_ids:
+    if set(principals_by_account) != set(bindings):
+        _fail("invalid_runtime_principal")
+    if deferred_profile_accounts and not any(
+        principal.enabled for principal in principals_by_account.values()
+    ):
         _fail("invalid_runtime_principal")
 
     candidate_accounts: list[FleetAccountV2] = []
     for account in source.accounts:
         binding_id = None
-        if account.account_id in openai_account_ids:
+        if account.account_id in bindings:
             binding = bindings[account.account_id]
             principal = principals_by_account[account.account_id]
             if (
@@ -321,7 +334,10 @@ def _materialize_candidate(
                 auth_kind=account.auth_kind,
                 secret_state=account.secret_state,
                 limit_state=account.limit_state,
-                enabled=account.enabled,
+                enabled=(
+                    account.enabled
+                    and account.account_id not in deferred_profile_accounts
+                ),
                 reset_at_utc=account.reset_at_utc,
                 last_probe_at_utc=account.last_probe_at_utc,
                 limit_reason=account.limit_reason,
@@ -362,8 +378,13 @@ def prepare_fleet_registry_v2_migration(
     profile_bindings: object,
     runtime_principals: object,
     quiescence_probe: Callable[[], RegistryV2QuiescenceEvidence],
+    deferred_profile_accounts: frozenset[str] = frozenset(),
 ) -> PreparedFleetRegistryV2Migration:
-    """Prepare, but never write, one exact V1 to pool-only V2 transition."""
+    """Prepare one V1 to pool-only V2 transition without writing either registry.
+
+    An explicitly deferred OpenAI account remains in the V2 registry in a
+    disabled state. The installer must verify that it has no existing Homes.
+    """
 
     validated_source = _validated_source(source, expected_generation)
     source_payload = _canonical_bytes(validated_source)
@@ -375,7 +396,7 @@ def prepare_fleet_registry_v2_migration(
     )
     copied_bindings = _copy_profile_bindings(profile_bindings)
     candidate = _materialize_candidate(
-        validated_source, copied_bindings, runtime_principals
+        validated_source, copied_bindings, runtime_principals, deferred_profile_accounts
     )
     candidate_digest = _digest(_canonical_bytes(candidate))
     after = _observe(
@@ -393,6 +414,7 @@ def prepare_fleet_registry_v2_migration(
         quiescence_before=before,
         quiescence_after=after,
         profile_bindings=tuple(sorted(copied_bindings.items())),
+        deferred_profile_accounts=deferred_profile_accounts,
     )
 
 
@@ -428,6 +450,7 @@ def _validated_prepared(
             prepared.source,
             stored_bindings,
             prepared.candidate.runtime_principals,
+            prepared.deferred_profile_accounts,
         )
         if rematerialized_candidate != prepared.candidate:
             _fail("prepared_integrity_invalid")

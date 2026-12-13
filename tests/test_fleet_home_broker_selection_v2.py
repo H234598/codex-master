@@ -154,6 +154,41 @@ def test_legacy_source_reader_refuses_a_replaced_lock(tmp_path):
                 pytest.fail("the replaced lock qualified the legacy registry")
 
 
+def test_deferred_account_homes_hold_the_legacy_pool_lock_and_recheck_absence(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    pool = tmp_path / "pool"
+    pool.mkdir(mode=0o700)
+    marker = pool / ".codex-fleet-pool.json"
+    marker.touch(mode=0o600)
+    marker.write_bytes(b'{\n  "kind": "codex_master_fleet_pool",\n  "schema_version": 1\n}\n')
+    lock_name = f"pool-root-{sha256(b'/pool').hexdigest()}.lock"
+    pool_lock = tmp_path / "locks" / lock_name
+    pool_lock.touch(mode=0o600)
+    homes = selection.LegacyFleetHomesPin(
+        PurePosixPath("/pool"), _identity(pool), _identity(pool_lock)
+    )
+    rejected = "pool_selection_deferred_home_scope_unverified"
+
+    with _directory(tmp_path) as root:
+        with selection._lease_deferred_legacy_homes(root, pin, homes, ("a1", "a2")) as check:
+            with pool_lock.open("rb") as contender:
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            (pool / "a2").symlink_to("missing")
+            with pytest.raises(selection._InstallStageError, match=rejected):
+                check()
+            (pool / "a2").unlink()
+            check()
+        with pool_lock.open("rb") as incumbent:
+            fcntl.flock(incumbent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            with pytest.raises(selection._InstallStageError, match=rejected):
+                with selection._lease_deferred_legacy_homes(root, pin, homes, ("a1",)):
+                    pytest.fail("the installer entered while a Home writer held the pool lock")
+
+
 @pytest.fixture
 def release_selection(tmp_path):
     from the_hive import fleet_home_broker_selection_v2 as selection

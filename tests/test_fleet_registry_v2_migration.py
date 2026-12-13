@@ -559,6 +559,46 @@ def test_recovery_restores_exact_v1_content_at_monotonic_generation() -> None:
     assert PROFILE_ID not in rendered
 
 
+def test_prepare_retains_unmaterialized_account_without_enabling_it() -> None:
+    source = source_snapshot()
+    existing = next(account for account in source.accounts if account.account_id == ACCOUNT_ID)
+    deferred_id = "openai-registered-only"
+    deferred = replace(existing, account_id=deferred_id, label="Registered only")
+    registered_series = replace(
+        source.series[0], prefix="a", provider=Provider.OPENAI_CHATGPT,
+        account_id=deferred_id, model="gpt-6-sol",
+    )
+    source = normalize_fleet_document(
+        fleet_document(replace(source, accounts=(*source.accounts, deferred),
+                               series=(registered_series, *source.series)))
+    )
+    assert type(source) is FleetSnapshot
+    inputs = {
+        "expected_generation": source.generation,
+        "profile_bindings": {ACCOUNT_ID: ProfileCredentialBinding(PROFILE_ID, BINDING_ID)},
+        "runtime_principals": (runtime_principal(model="gpt-6-sol", reasoning="low"),),
+        "quiescence_probe": lambda: quiescence(source),
+    }
+
+    with pytest.raises(RegistryV2MigrationError, match="invalid_migration_binding"):
+        prepare_fleet_registry_v2_migration(source, **inputs)
+    with pytest.raises(RegistryV2MigrationError, match="invalid_migration_binding"):
+        prepare_fleet_registry_v2_migration(
+            source, deferred_profile_accounts=frozenset({deferred_id, "gemini-secondary"}),
+            **inputs,
+        )
+
+    prepared = prepare_fleet_registry_v2_migration(
+        source, deferred_profile_accounts=frozenset({deferred_id}), **inputs
+    )
+    parked = next(account for account in prepared.candidate.accounts if account.account_id == deferred_id)
+    assert (parked.enabled, parked.credential_binding_id) == (False, None)
+    assert prepared.candidate.runtime_principals == inputs["runtime_principals"]
+    assert prepared.candidate.series == ()
+    rollback = _recover(prepared)
+    assert rollback.candidate == replace(source, generation=source.generation + 2)
+
+
 def test_recovery_calls_same_probe_exactly_twice() -> None:
     prepared = _prepared()
     calls = 0

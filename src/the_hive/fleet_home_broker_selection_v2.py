@@ -73,6 +73,7 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     FleetSnapshot,
+    build_inventory,
     normalize_fleet_document,
 )
 from the_hive.fleet_registry_v2_migration import (
@@ -86,7 +87,12 @@ from the_hive.fleet_root_runtime_host import (
 )
 
 
+_DEFERRED_HOME_ERROR = "pool_selection_deferred_home_scope_unverified"
 _LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
+_LEGACY_POOL_MARKER_NAME = ".codex-fleet-pool.json"
+_LEGACY_POOL_MARKER = (
+    b'{\n  "kind": "codex_master_fleet_pool",\n  "schema_version": 1\n}\n'
+)
 _POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
 _PROFILE_BINDINGS_ERROR = "pool_selection_profile_bindings_unverified"
 _ROLLBACK_RECEIPT_ERROR = "host_asset_receipt_unverified"
@@ -104,6 +110,13 @@ class LegacyFleetSourcePin:
     registry_sha256: str
     admission_directory_identity: tuple[int, int]
     admission_lock_identity: tuple[int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyFleetHomesPin:
+    directory: PurePosixPath
+    directory_identity: tuple[int, int]
+    lock_identity: tuple[int, int]
 
 
 def _legacy_source_metadata(
@@ -245,6 +258,89 @@ def _lease_legacy_source(
             read_source()
         finally:
             active = False
+
+
+@contextmanager
+def _lease_deferred_legacy_homes(
+    root: int,
+    legacy: LegacyFleetSourcePin,
+    homes: LegacyFleetHomesPin | None,
+    home_ids: tuple[str, ...],
+) -> Iterator[Callable[[], None]]:
+    if (
+        type(homes) is not LegacyFleetHomesPin
+        or type(homes.directory) is not PurePosixPath
+        or homes.directory.anchor != "/"
+        or len(homes.directory.parts) <= 1
+        or ".." in homes.directory.parts
+    ):
+        raise _InstallStageError(_DEFERRED_HOME_ERROR)
+
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    lock_dir = legacy.directory.parent / "locks"
+    with ExitStack() as lease:
+        try:
+            path_digest = sha256(str(homes.directory).encode("utf-8")).hexdigest()
+            lock_name = f"pool-root-{path_digest}.lock"
+            pool = lease.enter_context(
+                _legacy_directory_view(
+                    root, homes.directory, legacy, homes.directory_identity
+                )
+            )
+            locks = lease.enter_context(
+                _legacy_directory_view(
+                    root, lock_dir, legacy, legacy.admission_directory_identity
+                )
+            )
+            lock = lease.enter_context(_open_at(locks, lock_name, flags))
+            _legacy_source_metadata(os.fstat(lock), legacy, homes.lock_identity)
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            marker = lease.enter_context(_open_at(pool, _LEGACY_POOL_MARKER_NAME, flags))
+            marker_identity = _identity(os.fstat(marker))
+        except (OSError, ValueError):
+            raise _InstallStageError(_DEFERRED_HOME_ERROR) from None
+
+        def verify_absence() -> None:
+            try:
+                with (
+                    _legacy_directory_view(
+                        root, homes.directory, legacy, homes.directory_identity
+                    ) as named_pool,
+                    _legacy_directory_view(
+                        root, lock_dir, legacy, legacy.admission_directory_identity
+                    ) as named_locks,
+                ):
+                    _legacy_source_metadata(
+                        os.stat(lock_name, dir_fd=named_locks, follow_symlinks=False),
+                        legacy,
+                        homes.lock_identity,
+                    )
+                    _legacy_source_metadata(os.fstat(marker), legacy, marker_identity)
+                    _legacy_source_metadata(
+                        os.stat(
+                            _LEGACY_POOL_MARKER_NAME,
+                            dir_fd=named_pool,
+                            follow_symlinks=False,
+                        ),
+                        legacy,
+                        marker_identity,
+                    )
+                    if (
+                        os.pread(marker, len(_LEGACY_POOL_MARKER) + 1, 0)
+                        != _LEGACY_POOL_MARKER
+                    ):
+                        raise _InstallStageError(_DEFERRED_HOME_ERROR)
+                    for home_id in home_ids:
+                        try:
+                            os.stat(home_id, dir_fd=named_pool, follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        raise _InstallStageError(_DEFERRED_HOME_ERROR)
+            except (OSError, ValueError):
+                raise _InstallStageError(_DEFERRED_HOME_ERROR) from None
+
+        verify_absence()
+        yield verify_absence
 
 
 def _recorded_pool_pointer(receipt: dict | None) -> tuple[str, tuple[int, int]] | None:
@@ -534,6 +630,7 @@ def apply_prepared_control_release_pool_selection(
     prepared: object,
     host: FleetRootRuntimeHost,
     window: RootQuiescenceWindow,
+    legacy_homes: LegacyFleetHomesPin | None = None,
     credential_authority: CodexUsageCredentialAuthority | None = None,
     profile_qualifications: tuple[_OpenAIProfileQualificationInput, ...] = (),
     rollback: bool = False,
@@ -572,6 +669,19 @@ def apply_prepared_control_release_pool_selection(
     ):
         _require_pid1_view(root)
         read_source = locks.enter_context(_lease_legacy_source(root, legacy))
+        verify_deferred_homes = None
+        if not rollback and migration.deferred_profile_accounts:
+            inventory = build_inventory(migration.source, Path("."))
+            deferred_home_ids = tuple(
+                agent.agent_id
+                for agent in inventory.agents.values()
+                if agent.account_id in migration.deferred_profile_accounts
+            )
+            verify_deferred_homes = locks.enter_context(
+                _lease_deferred_legacy_homes(
+                    root, legacy, legacy_homes, deferred_home_ids
+                )
+            )
         state = journal_owner._state
         locks.enter_context(
             state.existing_pinned_locked(
@@ -649,6 +759,8 @@ def apply_prepared_control_release_pool_selection(
                 or host._probe_quiescence_locked(window) != migration.quiescence_after
             ):
                 raise _InstallStageError("pool_selection_scope_unverified")
+            if verify_deferred_homes is not None:
+                verify_deferred_homes()
             if not rollback:
                 _require_prepared_profile_bindings(
                     credential_authority, profile_qualifications, migration.profile_bindings
