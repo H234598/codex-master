@@ -228,6 +228,8 @@ def test_selection_reuses_the_same_committed_pool_and_reverts_it(release_selecti
         "foreign_pool",
         "older_receipt_without_admission",
         "older_same_boot_receipt",
+        "same_non_btrfs_admission",
+        "renumbered_non_btrfs_admission",
     ],
 )
 def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
@@ -260,6 +262,8 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
     }
     if change == "unproven_volume":
         scope["legacy_source"]["volume"] = None
+    if change in {"same_non_btrfs_admission", "renumbered_non_btrfs_admission"}:
+        scope["legacy_admission"]["volume"] = None
     transition(scope=scope)
     receipt = current.parent / ".install-v2" / "host-pool-selection-v2.json"
     previous = json.loads(receipt.read_bytes())
@@ -268,6 +272,8 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
         authority["boot"] = previous_boot
     if change != "older_same_boot_receipt":
         for group in ("state_source", "legacy_source", "legacy_admission"):
+            if group == "legacy_admission" and change == "same_non_btrfs_admission":
+                continue
             for identity in authority[group]["objects"]:
                 identity[0] += 1
         for identity in previous["owned"]["/state/registry.json"].values():
@@ -289,7 +295,12 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
         json.dumps(previous, sort_keys=True, separators=(",", ":")) + "\n"
     )
 
-    if change in {"device_only", "older_receipt_without_admission", "older_same_boot_receipt"}:
+    if change in {
+        "device_only",
+        "older_receipt_without_admission",
+        "older_same_boot_receipt",
+        "same_non_btrfs_admission",
+    }:
         transition(rollback=True, scope=scope)
         assert not current.is_symlink() and not registry.exists()
         assert not receipt.exists()

@@ -289,7 +289,6 @@ def _rollback_source_device(previous: object, current: dict) -> tuple[int, int]:
     if (
         type(previous) is not dict
         or previous.keys() != current.keys()
-        or current["volume"] is None
         or previous["volume"] != current["volume"]
     ):
         raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
@@ -299,6 +298,7 @@ def _rollback_source_device(previous: object, current: dict) -> tuple[int, int]:
         type(old_objects) is not list
         or len(old_objects) != len(new_objects)
         or not all(_valid_identity(pin) for pin in old_objects)
+        or (current["volume"] is None and old_objects != new_objects)
     ):
         raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
     devices = old_objects[0][0], new_objects[0][0]
