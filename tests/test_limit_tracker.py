@@ -291,17 +291,20 @@ class EvidenceTree:
             {
                 "authorities": [
                     {
-                        "account_id": payload_value["accounts"][0]["account_id"],
+                        "account_id": account["account_id"],
                         "allowed_lifecycles": ["persistent", "session"],
                         "allowed_model_families": ["sol", "terra"],
-                        "hive_available": True,
-                        "long_running_leadership_eligible": True,
-                        "persistent_leadership_eligible": True,
+                        "hive_available": account["status"] != "api_key",
+                        "long_running_leadership_eligible": account["status"] != "api_key",
+                        "persistent_leadership_eligible": account["status"] != "api_key",
                         "pool_id": "openai",
                         "provider": "openai",
                         "reasoning_maximum": "max",
                         "reasoning_minimum": "low",
                     }
+                    for account in sorted(
+                        payload_value["accounts"], key=lambda record: record["account_id"]
+                    )
                 ],
                 "expires_at": (
                     datetime.fromisoformat(
@@ -929,6 +932,33 @@ def test_status_only_accounts_are_valid_but_not_automatic(
     result = read(evidence)
     assert result.status == "partial"
     assert not result.automatic_decisions_allowed
+
+
+@pytest.mark.parametrize("include_subscription", (True, False))
+def test_api_key_keeps_subscription_forecast_and_has_no_automatic_action(
+    evidence: EvidenceTree, monkeypatch: pytest.MonkeyPatch, include_subscription: bool
+) -> None:
+    payload = document()
+    (subscription,) = payload["accounts"]
+    api = {
+        "account_id": "synthetic-api",
+        "freshness": dict(subscription["freshness"], stale=True),
+        "limits": [],
+        "status": "api_key",
+        "tracker_evidence": [],
+    }
+    payload["accounts"] = [subscription, api] if include_subscription else [api]
+    evidence.publish(payload)
+    monkeypatch.setattr(limit_tracker, "_production_paths", evidence.paths)
+    monkeypatch.setattr(limit_tracker, "_utc_now", lambda: NOW)
+
+    result = read(evidence)
+    assert result.status == ("complete" if include_subscription else "partial")
+    assert result.automatic_decisions_allowed is include_subscription
+    preferred = limit_tracker.evaluate_account("synthetic-api")
+    assert preferred["status"] == "partial"
+    assert preferred["recommended_action"] == "flex"
+    assert "main" not in preferred
 
 
 @pytest.mark.parametrize("account_id", ["contains space", "path/account"])
