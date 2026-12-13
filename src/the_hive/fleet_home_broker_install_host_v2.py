@@ -11,6 +11,11 @@ from secrets import token_hex
 import stat
 from time import monotonic_ns
 
+from the_hive.fleet_home_broker_install_labels_v2 import (
+    _read_retained_labels,
+    _reconcile_retained_labels,
+    _verify_retained_label_receipt,
+)
 from the_hive.fleet_home_broker_install_layout_v2 import (
     _provision_host_layout,
     _require_effective_layout_rules,
@@ -59,6 +64,7 @@ from the_hive.fleet_root_system_commands import (
 _RECEIPT = "host-assets-v2.json"
 _POLICY_RECEIPT = "host-policy-v2.json"
 _LIMIT = 16 * 1024
+_POLICY_RECEIPT_LIMIT = 8 * 1024 * 1024
 _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
 _ROLLBACK_SUFFIX = ".rollback"
 _AGENT_TEMPLATE = "the-hive-agent@.service"
@@ -84,7 +90,11 @@ def _encoded(value: dict) -> bytes:
 
 
 def _read_receipt(
-    directory: int, owner: tuple[int, int], *, name: str = _RECEIPT
+    directory: int,
+    owner: tuple[int, int],
+    *,
+    name: str = _RECEIPT,
+    limit: int = _LIMIT,
 ) -> dict | None:
     flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
     try:
@@ -97,10 +107,10 @@ def _read_receipt(
             info.st_mode != (stat.S_IFREG | 0o600)
             or (info.st_uid, info.st_gid) != owner
             or info.st_nlink != 1
-            or not 0 < info.st_size <= _LIMIT
+            or not 0 < info.st_size <= limit
         ):
             raise _InstallStageError("host_asset_receipt_unverified")
-        raw = os.pread(fd, _LIMIT + 1, 0)
+        raw = os.pread(fd, info.st_size + 1, 0)
         named = os.stat(name, dir_fd=directory, follow_symlinks=False)
         if (
             len(raw) != info.st_size
@@ -117,21 +127,28 @@ def _read_receipt(
 
 
 def _write_receipt(
-    directory: int, owner: tuple[int, int], value: dict, *, name: str = _RECEIPT
+    directory: int,
+    owner: tuple[int, int],
+    value: dict,
+    *,
+    name: str = _RECEIPT,
+    limit: int = _LIMIT,
 ) -> None:
     raw = _encoded(value)
-    if len(raw) > _LIMIT:
+    if len(raw) > limit:
         raise _InstallStageError("host_asset_receipt_unverified")
     temporary = ".host-assets-v2-" + token_hex(16)
     filesystem = LocalFleetHomeV2Filesystem()
-    with filesystem.lease_written_file_at(directory, temporary, raw, 0o600, *owner) as fd:
+    with filesystem.lease_written_file_at(
+        directory, temporary, raw, 0o600, *owner
+    ) as fd:
         expected = _identity(os.fstat(fd))
         st = os.stat(temporary, dir_fd=directory, follow_symlinks=False)
         if _identity(st) != expected:
             raise _InstallStageError("host_asset_receipt_unverified")
         os.replace(temporary, name, src_dir_fd=directory, dst_dir_fd=directory)
         os.fsync(directory)
-    if _read_receipt(directory, owner, name=name) != value:
+    if _read_receipt(directory, owner, name=name, limit=limit) != value:
         raise _InstallStageError("host_asset_receipt_unverified")
 
 
@@ -370,8 +387,9 @@ def _lease_prepared_host_install(expected_manifest_sha256: str, canary_mcs_pair:
         raise _InstallStageError("host_asset_receipt_unverified")
     try:
         with (
-            _open_at(None, "/proc/1/root", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
-            as root,
+            _open_at(
+                None, "/proc/1/root", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+            ) as root,
             _open_at(root, "usr", _DIRECTORY_FLAGS) as usr,
             _open_at(usr, "lib", _DIRECTORY_FLAGS) as lib,
         ):
@@ -379,20 +397,29 @@ def _lease_prepared_host_install(expected_manifest_sha256: str, canary_mcs_pair:
                 _require_host_asset_directory(path, owner)
             with (
                 _open_at(lib, "the-hive-home-broker", _DIRECTORY_FLAGS) as base,
-                _lease_installation(base, _identity(os.fstat(base)), owner)
-                as (install, journal, _),
+                _lease_installation(base, _identity(os.fstat(base)), owner) as (
+                    install,
+                    journal,
+                    _,
+                ),
             ):
                 if _read_pointer_at(install, "current-v2", owner) is not None:
-                    raise _InstallStageError("host_asset_recovery_requires_inactive_release")
+                    raise _InstallStageError(
+                        "host_asset_recovery_requires_inactive_release"
+                    )
                 with _open_at(install, "generations", _DIRECTORY_FLAGS) as generations:
                     _, tree = _require_published_generation(
                         generations, expected_manifest_sha256, owner
                     )
                 assets = _project_control_release_host_assets(tree, canary_mcs_pair)
                 with _lease_masked_units(root, owner, canary_mcs_pair) as require_masks:
-                    yield root, journal, assets, tree, require_masks
+                    yield root, install, journal, assets, tree, require_masks
     except (
-        OSError, FleetHomeV2CutoverError, json.JSONDecodeError, _SystemCommandError, UnicodeError
+        OSError,
+        FleetHomeV2CutoverError,
+        json.JSONDecodeError,
+        _SystemCommandError,
+        UnicodeError,
     ):
         raise _InstallStageError("host_asset_transaction_unconfirmed") from None
 
@@ -408,12 +435,18 @@ def apply_prepared_control_release_v2_host_assets(
         raise _InstallStageError("host_asset_receipt_unverified")
     with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
         root,
+        _,
         journal,
         assets,
         _,
         require_masks,
     ):
-        if _read_receipt(journal, (0, 0), name=_POLICY_RECEIPT) is not None:
+        if (
+            _read_receipt(
+                journal, (0, 0), name=_POLICY_RECEIPT, limit=_POLICY_RECEIPT_LIMIT
+            )
+            is not None
+        ):
             raise _InstallStageError("host_policy_transaction_required")
         return _host_asset_transaction(
             root,
@@ -465,11 +498,18 @@ def _require_pid1_view(root: int) -> tuple[int, int]:
 
 
 def prepare_control_release_v2_host_layout(
-    *, expected_manifest_sha256: str, canary_mcs_pair: str,
+    *,
+    expected_manifest_sha256: str,
+    canary_mcs_pair: str,
 ) -> None:
     """Prepare the systemd group and directories before the release transaction."""
     with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
-        root, _, _, tree, require_masks,
+        root,
+        _,
+        _,
+        _,
+        tree,
+        require_masks,
     ):
         _require_pid1_view(root)
         _provision_host_layout(root, tree, canary_mcs_pair, require_masks)
@@ -481,11 +521,16 @@ def apply_prepared_control_release_v2_host_configuration(
     canary_mcs_pair: str,
     rollback: bool = False,
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
-    """Install or undo the first inactive release's files and SELinux module."""
+    """Install or undo the first inactive release's files, labels and SELinux module."""
     if type(rollback) is not bool:
         raise _InstallStageError("host_asset_receipt_unverified")
     with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
-        root, journal, assets, tree, require_masks,
+        root,
+        package_root,
+        journal,
+        assets,
+        tree,
+        require_masks,
     ):
         root_identity = _require_pid1_view(root)
         if not rollback:
@@ -494,7 +539,10 @@ def apply_prepared_control_release_v2_host_configuration(
         policy_members = tree.get(("systemd", "selinux"), {})
         package = policy_members.get(_POLICY_PACKAGE)
         profile = policy_members.get(_POLICY_FILE_CONTEXTS)
-        if any(member is None or member.mode != 0o644 or not member.data for member in (package, profile)):
+        if any(
+            member is None or member.mode != 0o644 or not member.data
+            for member in (package, profile)
+        ):
             raise _InstallStageError("host_policy_package_unverified")
         owner = (0, 0)
         scope = {
@@ -503,21 +551,67 @@ def apply_prepared_control_release_v2_host_configuration(
             "package": sha256(package.data).hexdigest(),
         }
 
-        def transact_files(labeled, *, undo: bool) -> tuple[_ControlReleaseHostAssetPin, ...]:
+        def transact_files(
+            labeled, *, undo: bool
+        ) -> tuple[_ControlReleaseHostAssetPin, ...]:
             return _host_asset_transaction(
-                root, journal, labeled, owner,
+                root,
+                journal,
+                labeled,
+                owner,
                 expected_manifest_sha256=expected_manifest_sha256,
-                rollback=undo, require_quiescence=require_masks,
+                rollback=undo,
+                require_quiescence=require_masks,
+            )
+
+        def read_policy_record() -> dict | None:
+            record = _read_receipt(
+                journal, owner, name=_POLICY_RECEIPT, limit=_POLICY_RECEIPT_LIMIT
+            )
+            if record is None:
+                return None
+            if set(record) == {"scope", "contexts"}:
+                record["retained"] = (
+                    None  # Older inactive installations changed only host assets.
+                )
+            if (
+                set(record) != {"scope", "contexts", "retained"}
+                or record["scope"] != scope
+            ):
+                raise _InstallStageError("host_policy_receipt_unverified")
+            if record["contexts"] is None and record["retained"] is not None:
+                raise _InstallStageError("host_policy_receipt_unverified")
+            return record
+
+        def write_policy_record(record: dict) -> None:
+            _write_receipt(
+                journal,
+                owner,
+                record,
+                name=_POLICY_RECEIPT,
+                limit=_POLICY_RECEIPT_LIMIT,
             )
 
         def revert(store) -> None:
-            record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
-            if record is None or set(record) != {"scope", "contexts"} or record["scope"] != scope:
+            record = read_policy_record()
+            if record is None:
                 raise _InstallStageError("host_policy_receipt_unverified")
             store.contains(scope["package"])
             require_masks()
+            if record["retained"] is not None:
+                _reconcile_retained_labels(
+                    root,
+                    package_root,
+                    expected_manifest_sha256,
+                    tree,
+                    record["retained"],
+                    require_masks,
+                    rollback=True,
+                )
             if record["contexts"] is not None:
-                transact_files(_labeled_host_assets(assets, record["contexts"]), undo=True)
+                transact_files(
+                    _labeled_host_assets(assets, record["contexts"]), undo=True
+                )
             elif _read_receipt(journal, owner) is not None:
                 raise _InstallStageError("host_policy_receipt_unverified")
             require_masks()
@@ -531,22 +625,22 @@ def apply_prepared_control_release_v2_host_configuration(
         with _lease_file_context_api(root) as selinux:
             try:
                 with _lease_policy_store() as store:
-                    record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
+                    record = read_policy_record()
                     if record is None:
                         if (
                             _read_receipt(journal, owner) is not None
                             or store.contains(scope["package"])
                             or _policy_loaded()
                         ):
-                            raise _InstallStageError("host_policy_existing_configuration_unowned")
+                            raise _InstallStageError(
+                                "host_policy_existing_configuration_unowned"
+                            )
                         if rollback:
                             os.fsync(journal)
                             return ()
                         require_masks()
-                        record = {"scope": scope, "contexts": None}
-                        _write_receipt(journal, owner, record, name=_POLICY_RECEIPT)
-                    elif set(record) != {"scope", "contexts"} or record["scope"] != scope:
-                        raise _InstallStageError("host_policy_receipt_unverified")
+                        record = {"scope": scope, "contexts": None, "retained": None}
+                        write_policy_record(record)
 
                     if rollback:
                         revert(store)
@@ -560,31 +654,83 @@ def apply_prepared_control_release_v2_host_configuration(
 
                     require_masks()
                     store.change(journal, package.data, install=True)
-                    resolved = _policy_file_contexts(
-                        selinux, journal, profile.data,
-                        {asset.target: asset.member.mode for asset in assets},
+                    observed = _read_retained_labels(
+                        root, package_root, expected_manifest_sha256, tree
                     )
-                    labeled = _labeled_host_assets(assets, resolved)
-                    if record["contexts"] is None:
-                        record = {"scope": scope, "contexts": resolved}
-                        _write_receipt(journal, owner, record, name=_POLICY_RECEIPT)
-                    elif record["contexts"] != resolved:
+                    resolved = _policy_file_contexts(
+                        selinux,
+                        journal,
+                        profile.data,
+                        {
+                            asset.target: stat.S_IFREG | asset.member.mode
+                            for asset in assets
+                        }
+                        | {path: entry.mode for path, entry in observed.items()},
+                        required={
+                            path: entry.required for path, entry in observed.items()
+                        },
+                    )
+                    file_contexts = {
+                        asset.target: resolved[asset.target] for asset in assets
+                    }
+                    labeled = _labeled_host_assets(assets, file_contexts)
+                    if (
+                        record["contexts"] is not None
+                        and record["contexts"] != file_contexts
+                    ):
                         raise _InstallStageError("host_policy_file_contexts_changed")
+                    if record["retained"] is None:
+                        record["retained"] = {
+                            path: [list(entry.identity), entry.observed, entry.required]
+                            for path, entry in observed.items()
+                        }
+                        record["contexts"] = file_contexts
+                        write_policy_record(record)
+                    _verify_retained_label_receipt(observed, record["retained"])
 
                     require_masks()
                     pins = transact_files(labeled, undo=False)
                     _require_effective_layout_rules(root)
+                    _reconcile_retained_labels(
+                        root,
+                        package_root,
+                        expected_manifest_sha256,
+                        tree,
+                        record["retained"],
+                        require_masks,
+                        rollback=False,
+                    )
                     require_masks()
                     _reload_host_configuration(canary_mcs_pair)
                     require_masks()
                     if _attest_host_asset_projection(root, labeled) != pins:
                         raise _InstallStageError("host_policy_file_contexts_unverified")
+                    confirmed = _read_retained_labels(
+                        root, package_root, expected_manifest_sha256, tree
+                    )
+                    _verify_retained_label_receipt(confirmed, record["retained"])
+                    if any(
+                        entry.observed != entry.required for entry in confirmed.values()
+                    ):
+                        raise _InstallStageError("host_retained_label_unverified")
                     return pins
-            except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
+            except (
+                _InstallStageError,
+                _SystemCommandError,
+                FleetHomeV2CutoverError,
+                OSError,
+            ):
                 if admitted:
                     try:
                         with _lease_policy_store() as store:
                             revert(store)
-                    except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
-                        raise _InstallStageError("host_configuration_rollback_unconfirmed") from None
+                    except (
+                        _InstallStageError,
+                        _SystemCommandError,
+                        FleetHomeV2CutoverError,
+                        OSError,
+                    ):
+                        raise _InstallStageError(
+                            "host_configuration_rollback_unconfirmed"
+                        ) from None
                 raise

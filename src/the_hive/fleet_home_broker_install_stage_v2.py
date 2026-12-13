@@ -512,6 +512,7 @@ def _read_back(
     root_mode: int = _DIRECTORY_MODE,
     *,
     device: int | None = None,
+    visit: Callable[[tuple[str, ...], int, os.stat_result], None] | None = None,
 ) -> None:
     mode = child_mode if path else root_mode
     pin = _identity(os.fstat(descriptor)) if pins is None else pins[path]
@@ -532,6 +533,7 @@ def _read_back(
                     child_mode,
                     root_mode,
                     device=directory.st_dev,
+                    visit=visit,
                 )
         else:
             # Avoid blocking even if the name was replaced by a FIFO.
@@ -552,9 +554,13 @@ def _read_back(
                 after = _require_file(child, owner, source)
                 if before.st_ctime_ns != after.st_ctime_ns:
                     raise _InstallStageError("stage_readback_unconfirmed")
+                if visit is not None:
+                    visit(child_path, child, after)
     after = _require_directory(descriptor, owner, pin, mode)
     if directory.st_ctime_ns != after.st_ctime_ns:
         raise _InstallStageError("stage_readback_unconfirmed")
+    if visit is not None:
+        visit(path, descriptor, after)
 
 
 def _prepare_generation(

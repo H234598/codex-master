@@ -9,7 +9,6 @@ from importlib import import_module
 from importlib.machinery import PathFinder
 import os
 import site
-import stat
 import sys
 from tempfile import TemporaryDirectory
 from types import ModuleType
@@ -260,8 +259,19 @@ def _lease_policy_store() -> Iterator[_PolicyStore]:
 
 
 def _policy_file_contexts(
-    selinux: ModuleType, journal: int, profile: bytes, modes: dict[str, int]
+    selinux: ModuleType,
+    journal: int,
+    profile: bytes,
+    modes: dict[str, int],
+    *,
+    required: dict[str, str] | None = None,
 ) -> dict[str, str]:
+    required = {
+        "/usr/lib/systemd/system/the-hive-home-broker.service": _POLICY_CONTEXT.decode(
+            "ascii"
+        ),
+        **(required or {}),
+    }
     with ExitStack() as lease:
         path = lease.enter_context(
             _lease_policy_input(journal, "file_contexts", profile)
@@ -279,7 +289,6 @@ def _policy_file_contexts(
         lease.callback(selinux.selabel_close, effective)
         result = {}
         for target, mode in modes.items():
-            mode = stat.S_IFREG | mode
             status, label = selinux.selabel_lookup_raw(effective, target, mode)
             if status != 0 or not label or not label.isascii():
                 raise _InstallStageError("host_policy_file_contexts_unverified")
@@ -288,13 +297,14 @@ def _policy_file_contexts(
                     packaged, target, mode
                 )
             except FileNotFoundError:
-                pass  # The release leaves this host path to the OS file-context policy.
+                if target in required:
+                    raise _InstallStageError(
+                        "host_policy_file_contexts_unverified"
+                    ) from None
             else:
                 if package_status != 0 or label != expected:
                     raise _InstallStageError("host_policy_file_contexts_conflict")
             result[target] = label
-        if result.get("/usr/lib/systemd/system/the-hive-home-broker.service") != (
-            _POLICY_CONTEXT.decode("ascii")
-        ):
+        if any(result.get(path) != label for path, label in required.items()):
             raise _InstallStageError("host_policy_file_contexts_unverified")
         return result
