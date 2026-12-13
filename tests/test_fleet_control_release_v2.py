@@ -1493,3 +1493,99 @@ def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path
             )
         assert pointer.readlink() == target
         assert not (base / target).exists()
+
+
+@pytest.mark.parametrize(
+    ("boot_changed", "drift", "accepted"),
+    [
+        (True, None, True),
+        (False, None, False),
+        (True, "filesystem", False),
+        (True, "subvolume_id", False),
+        (True, "subvolume_uuid", False),
+        (True, "inode", False),
+    ],
+)
+def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
+    monkeypatch, boot_changed, drift, accepted
+):
+    from the_hive import fleet_home_broker_install_labels_v2 as labels
+
+    previous_boot = "00000000-0000-0000-0000-000000000001"
+    next_boot = "00000000-0000-0000-0000-000000000002"
+    monkeypatch.setattr(
+        labels, "_label_boot_id", lambda: next_boot if boot_changed else previous_boot
+    )
+    saved_volume = ("a" * 32, 257, "b" * 32)
+    filesystem, subvolume_id, subvolume_uuid = saved_volume
+    live_volume = (
+        "c" * 32 if drift == "filesystem" else filesystem,
+        258 if drift == "subvolume_id" else subvolume_id,
+        "d" * 32 if drift == "subvolume_uuid" else subvolume_uuid,
+    )
+    saved_state_pin = [52, 2207]
+    live_state_pin = (51, 2208 if drift == "inode" else 2207)
+    runtime = labels._RetainedLabel(
+        (28, 1800), 0o40750, labels._RUNTIME_CONTEXT, labels._RUNTIME_CONTEXT
+    )
+    state = labels._RetainedLabel(
+        live_state_pin,
+        0o40700,
+        labels._STATE_CONTEXT,
+        labels._STATE_CONTEXT,
+        live_volume,
+    )
+    record = {
+        "boot_id": previous_boot,
+        "state_volume": list(saved_volume),
+        "nodes": {
+            labels._STATE_PATH: [
+                saved_state_pin,
+                "system_u:object_r:var_lib_t:s0",
+                state.required,
+            ],
+            labels._RUNTIME_PATH: [[28, 1800], runtime.required, runtime.required],
+        },
+    }
+
+    def observe(*_args, include_runtime):
+        observed = {labels._STATE_PATH: state}
+        if include_runtime:
+            observed[labels._RUNTIME_PATH] = runtime
+        return observed
+
+    reconciled = []
+
+    def reconcile(
+        _root,
+        _package,
+        _digest,
+        _tree,
+        nodes,
+        _quiescence,
+        *,
+        rollback,
+        include_runtime,
+    ):
+        assert rollback
+        labels._verify_retained_label_receipt(
+            observe(include_runtime=include_runtime), nodes
+        )
+        reconciled.append((nodes, include_runtime))
+
+    monkeypatch.setattr(labels, "_read_retained_labels", observe)
+    monkeypatch.setattr(labels, "_reconcile_retained_labels", reconcile)
+    if not accepted:
+        with pytest.raises(
+            labels._InstallStageError, match="host_retained_label_receipt_unverified"
+        ):
+            labels._restore_retained_labels(
+                0, 0, "test-release", {}, record, lambda: None
+            )
+        assert not reconciled
+    else:
+        labels._restore_retained_labels(0, 0, "test-release", {}, record, lambda: None)
+        [(nodes, include_runtime)] = reconciled
+        assert not include_runtime and labels._RUNTIME_PATH not in nodes
+        assert nodes[labels._STATE_PATH][0] == list(live_state_pin)
+    assert record["nodes"][labels._STATE_PATH][0] == saved_state_pin
