@@ -5755,6 +5755,8 @@ def _run_prepared_v1_boot_activation(
 
 
 _V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
+_V1_BOOT_WITNESS = "v1-activation-spent"
+_TMPFS_MAGIC = 0x01021994
 _V1_BOOT_FIELDS = frozenset(
     (
         "schema_version",
@@ -5763,6 +5765,7 @@ _V1_BOOT_FIELDS = frozenset(
         "state_root_identity",
         "state_lock_identity",
         "broker_group",
+        "runtime_directory",
         "credential_binding_id",
         "staged_auth_sha256",
         "backend_account_sha256",
@@ -5870,6 +5873,78 @@ def _lease_installed_v1_home_parent(
 
 
 @contextmanager
+def _lease_installed_v1_runtime(
+    root_fd: int, broker_group: int
+) -> Iterator[tuple[int, DirectoryIdentity]]:
+    """Keep the one-use witness on the boot filesystem, outside install state."""
+    process = _NativePid1ProcessOperations()
+    runtime_name = DIRECTORY_PATH.rsplit("/", 1)[-1]
+    with (
+        process._lease(_openat2, root_fd, "run", _DIRECTORY_FLAGS) as run,
+        process._lease(
+            _openat2, run, runtime_name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        ) as runtime,
+    ):
+        run_info, info = os.fstat(run), os.fstat(runtime)
+        path_info = os.stat(runtime_name, dir_fd=run, follow_symlinks=False)
+        # f_type is the leading native long in Linux LP64 struct statfs.
+        fs = (ctypes.c_long * 32)()
+        libc = ctypes.CDLL(None, use_errno=True)
+        if (
+            ctypes.sizeof(ctypes.c_long) != 8
+            or libc.fstatfs(runtime, ctypes.byref(fs)) != 0
+            or fs[0] != _TMPFS_MAGIC
+            or (run_info.st_uid, run_info.st_gid) != (0, 0)
+            or run_info.st_mode & 0o022
+            or run_info.st_dev != info.st_dev
+            or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)
+            or (info.st_uid, info.st_gid) != (0, broker_group)
+            or info.st_mode != (stat.S_IFDIR | 0o750)
+        ):
+            _fail("control2_boot_witness_unavailable")
+        yield runtime, DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+
+def _record_installed_v1_boot_witness(
+    runtime: int, boot_id: str, approved_sha256: str
+) -> None:
+    """Spend the boot before changing the independently restorable journal."""
+    record = f"{boot_id} {approved_sha256}\n".encode("ascii")
+    try:
+        descriptor = os.open(
+            _V1_BOOT_WITNESS,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o400,
+            dir_fd=runtime,
+        )
+    except FileExistsError:
+        _fail("control2_boot_activation_already_witnessed")
+    except OSError:
+        _fail("control2_boot_witness_unavailable")
+    try:
+        before = os.fstat(descriptor)
+        if (
+            before.st_mode != (stat.S_IFREG | 0o400)
+            or (before.st_uid, before.st_gid) != (os.geteuid(), os.getegid())
+            or before.st_nlink != 1
+            or os.write(descriptor, record) != len(record)
+        ):
+            _fail("control2_boot_witness_unavailable")
+        os.fsync(descriptor)
+        os.fsync(runtime)
+        named = os.stat(_V1_BOOT_WITNESS, dir_fd=runtime, follow_symlinks=False)
+        if (
+            (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino)
+            or os.pread(descriptor, len(record) + 1, 0) != record
+        ):
+            _fail("control2_boot_witness_unavailable")
+    except OSError:
+        _fail("control2_boot_witness_unavailable")
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
 def _installed_v1_start_effect(
     service: HomeBrokerControlService, cancelled: Event
 ) -> Iterator[None]:
@@ -5951,6 +6026,9 @@ def _run_installed_v1_activation(
     home_parent = _validate_directory_identity(
         DirectoryIdentity(**inputs["home_parent"])
     )
+    runtime_pin = _validate_directory_identity(
+        DirectoryIdentity(**inputs["runtime_directory"])
+    )
     binding = PendingStartBinding(
         release,
         approval.registry_generation,
@@ -5974,8 +6052,12 @@ def _run_installed_v1_activation(
         _lease_control2_requester_pidfd(peer.pid) as peer_fd,
         _NativePid1ProcessOperations().lease_system_root() as root_fd,
         _lease_installed_v1_home_parent(root_fd, binding, home_parent) as parent_fd,
+        _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, runtime),
     ):
-        if pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode):
+        if runtime != runtime_pin or pidfs_identity(peer_fd) != (
+            peer.pidfs_device,
+            peer.pidfs_inode,
+        ):
             _fail("control2_boot_activation_invalid")
         manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
         observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
@@ -6045,12 +6127,7 @@ def _run_installed_v1_activation(
         ) or agent_state.job_present:
             _fail("control2_boot_activation_invalid")
 
-        runtime = os.stat(DIRECTORY_PATH, follow_symlinks=False)
-        if (
-            runtime.st_mode != (stat.S_IFDIR | 0o750)
-            or (runtime.st_uid, runtime.st_gid) != (0, broker_group)
-            or cancelled.is_set()
-        ):
+        if cancelled.is_set():
             _fail("control2_boot_activation_invalid")
         source = _RootRegistryAgentStartSource(
             registry, plan.request, profile, binding, parent_fd, home_parent
@@ -6060,6 +6137,7 @@ def _run_installed_v1_activation(
         _require_control2_pidfd(peer_fd, peer.pid)
         if cancelled.is_set():
             _fail("control2_boot_activation_invalid")
+        _record_installed_v1_boot_witness(runtime_fd, boot_id, approved_sha256)
         receipt = journal.consume(approval, expected_approved_sha256=approved_sha256)
         proof = _run_prepared_v1_boot_activation(
             service,
@@ -6073,9 +6151,7 @@ def _run_installed_v1_activation(
             gateway_units=gateway,
             gateway_helper=helper,
             mcp_peer=peer,
-            runtime_directory=DirectoryIdentity(
-                runtime.st_dev, runtime.st_ino, runtime.st_mode
-            ),
+            runtime_directory=runtime,
             broker_group=broker_group,
             native_executable_mode=executable_mode,
             staged_auth_sha256=staged_auth_sha256,

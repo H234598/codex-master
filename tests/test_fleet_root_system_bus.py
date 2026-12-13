@@ -14,6 +14,7 @@ from pathlib import Path
 import pickle
 import select
 import socket
+import stat
 import subprocess
 import sys
 from threading import Event, Thread
@@ -3876,6 +3877,39 @@ def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
             os.close(writable)
             os.close(readable)
     assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("interrupt_first_write", (False, True))
+def test_root_boot_witness_blocks_another_approval_after_any_creation(
+    tmp_path, monkeypatch, interrupt_first_write
+):
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    approved = "a" * 64
+    witness = tmp_path / "v1-activation-spent"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def interrupted_write(*_args):
+        raise OSError("test interruption after exclusive create")
+
+    try:
+        if interrupt_first_write:
+            with monkeypatch.context() as patch:
+                patch.setattr(system_bus.os, "write", interrupted_write)
+                with pytest.raises(RootSystemBusError) as failed:
+                    system_bus._record_installed_v1_boot_witness(directory, boot, approved)
+                assert failed.value.code == "control2_boot_witness_unavailable"
+            assert witness.read_bytes() == b""
+        else:
+            system_bus._record_installed_v1_boot_witness(directory, boot, approved)
+            assert witness.read_text() == f"{boot} {approved}\n"
+        identity = witness.stat()
+        assert stat.S_IMODE(identity.st_mode) == 0o400
+        with pytest.raises(RootSystemBusError) as repeated:
+            system_bus._record_installed_v1_boot_witness(directory, boot, "b" * 64)
+        assert repeated.value.code == "control2_boot_activation_already_witnessed"
+        assert witness.stat() == identity
+    finally:
+        os.close(directory)
 
 
 def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_job(

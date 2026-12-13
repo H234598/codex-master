@@ -50,6 +50,8 @@ type the_hive_home_broker_state_t;
 typeattribute the_hive_home_broker_state_t file_type;
 type the_hive_home_broker_runtime_t;
 typeattribute the_hive_home_broker_runtime_t file_type;
+type the_hive_v1_activation_spent_t;
+typeattribute the_hive_v1_activation_spent_t file_type;
 type the_hive_home_broker_socket_t;
 typeattribute the_hive_home_broker_socket_t file_type;
 type the_hive_home_broker_stdio_t;
@@ -130,7 +132,11 @@ allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr r
 allow the_hive_home_broker_t security_t:file { getattr open read };
 allow the_hive_home_broker_t init_t:unix_stream_socket { getattr read write };
 allow the_hive_home_broker_t pidfs_t:filesystem getattr;
+allow the_hive_home_broker_t tmpfs_t:filesystem getattr;
+allow the_hive_home_broker_t var_run_t:dir { getattr search };
 allow the_hive_home_broker_t the_hive_home_broker_runtime_t:file { create getattr open read relabelfrom setattr unlink write };
+type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:file the_hive_v1_activation_spent_t "v1-activation-spent";
+allow the_hive_home_broker_t the_hive_v1_activation_spent_t:file { create getattr open read write };
 allow the_hive_home_broker_t {
     the_hive_v1_openai_binding_source_t
     the_hive_v1_agent_binding_source_t

@@ -141,6 +141,7 @@ def prepare_installed_v1_boot(
         process.lease_pidfd(queen_mcp_peer.pid) as peer,
         root._RootAgentStartAttempt._lease_native_system_bus() as bus,
         root._lease_installed_v1_home_parent(pid1_root, pending, home_parent),
+        root._lease_installed_v1_runtime(pid1_root, broker_group) as (_, runtime),
     ):
         info = os.fstat(installed)
         release, installed_assets, archive = (
@@ -281,6 +282,7 @@ def prepare_installed_v1_boot(
             "state_root_identity": owner.root_identity,
             "state_lock_identity": owner.lock_identity,
             "broker_group": broker_group,
+            "runtime_directory": asdict(runtime),
             "credential_binding_id": profile.credential_binding_id,
             "staged_auth_sha256": staged_auth.auth_sha256,
             "backend_account_sha256": staged_auth.account_sha256,
