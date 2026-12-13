@@ -3,7 +3,6 @@
 
 import argparse
 from contextlib import contextmanager
-import ctypes
 import fcntl
 from hashlib import sha256
 import json
@@ -113,24 +112,12 @@ def _configure_host(archives, expected_manifest_sha256, canary_mcs_pair, *, roll
 
 
 @contextmanager
-def _operator_diagnostics():
-    """Keep policy-manager diagnostics out of the operator's JSON receipt."""
-    flush_native = ctypes.CDLL(None).fflush
-    flush_native.argtypes = (ctypes.c_void_p,)
-    flush_native.restype = ctypes.c_int
+def _operator_receipt():
+    """Reserve the original output for JSON and redirect diagnostics until exit."""
     sys.stdout.flush()
-    flush_native(None)
-    stdout = os.dup(1)
-    try:
+    with os.fdopen(os.dup(1), "w", encoding="utf-8") as receipt:
         os.dup2(2, 1)
-        try:
-            yield
-        finally:
-            sys.stdout.flush()
-            flush_native(None)
-    finally:
-        os.dup2(stdout, 1)
-        os.close(stdout)
+        yield receipt
 
 
 def main():
@@ -164,31 +151,32 @@ def main():
         return 0
 
     rollback = args.phase == "host-rollback"
-    try:
-        with _operator_diagnostics():
+    with _operator_receipt() as receipt:
+        try:
             pins = _configure_host(
                 archives, args.manifest_sha256, args.canary_mcs_pair, rollback=rollback
             )
-    except (OSError, ValueError, ImportError, RuntimeError) as err:
-        result = {"status": "broker_install_host_configuration_unconfirmed"}
-        reason = str(err)
-        if type(err).__name__ == "_InstallStageError" and re.fullmatch(
-            r"[a-z0-9_]{1,96}", reason
-        ):
-            result["reason"] = reason
-        print(json.dumps(result))
-        return 1
-    print(
-        json.dumps(
-            {
-                "status": "broker_install_host_rolled_back"
-                if rollback
-                else "broker_install_host_prepared",
-                "generation": args.manifest_sha256,
-                "asset_count": len(pins),
-            }
+        except (OSError, ValueError, ImportError, RuntimeError) as err:
+            result = {"status": "broker_install_host_configuration_unconfirmed"}
+            reason = str(err)
+            if type(err).__name__ == "_InstallStageError" and re.fullmatch(
+                r"[a-z0-9_]{1,96}", reason
+            ):
+                result["reason"] = reason
+            print(json.dumps(result), file=receipt)
+            return 1
+        print(
+            json.dumps(
+                {
+                    "status": "broker_install_host_rolled_back"
+                    if rollback
+                    else "broker_install_host_prepared",
+                    "generation": args.manifest_sha256,
+                    "asset_count": len(pins),
+                }
+            ),
+            file=receipt,
         )
-    )
     return 0
 
 

@@ -1404,7 +1404,8 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
         read_approved(str(tmp_path), digest)
 
 
-def test_root_entry_keeps_native_policy_diagnostics_out_of_json():
+@pytest.mark.parametrize("broken_stderr", (False, True))
+def test_root_entry_keeps_native_policy_diagnostics_out_of_json(broken_stderr):
     script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
     program = """
 import ctypes
@@ -1413,20 +1414,33 @@ import runpy
 import sys
 
 operator = runpy.run_path(sys.argv[1])
-with operator['_operator_diagnostics']():
-    print('Python diagnostic')
-    os.write(1, b'file descriptor diagnostic\\n')
+broken = sys.argv[2] == 'True'
+if broken:
+    reader, writer = os.pipe()
+    os.close(reader)
+    os.dup2(writer, 2)
+    os.close(writer)
+with operator['_operator_receipt']() as receipt:
+    if not broken:
+        print('Python diagnostic')
+    try:
+        os.write(1, b'file descriptor diagnostic\\n')
+    except BrokenPipeError:
+        assert broken
     ctypes.CDLL(None).puts(b'native diagnostic')
-print('{"status":"prepared"}')
+    print('{"status":"prepared"}', file=receipt)
 """
     result = subprocess.run(
-        [sys.executable, "-ISB", "-c", program, str(script)],
+        [sys.executable, "-ISB", "-c", program, str(script), str(broken_stderr)],
         check=True, capture_output=True, text=True, timeout=10,
     )
     assert json.loads(result.stdout) == {"status": "prepared"}
-    assert set(result.stderr.splitlines()) == {
-        "Python diagnostic", "file descriptor diagnostic", "native diagnostic",
-    }
+    if broken_stderr:
+        assert result.stderr == ""
+    else:
+        assert set(result.stderr.splitlines()) == {
+            "Python diagnostic", "file descriptor diagnostic", "native diagnostic",
+        }
 
 
 def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path):
