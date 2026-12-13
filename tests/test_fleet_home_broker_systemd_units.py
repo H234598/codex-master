@@ -245,6 +245,7 @@ def test_v2_broker_inherits_the_socket_and_can_use_only_the_prepared_runtime_pat
         "SupplementaryGroups": [BROKER_GROUP],
         "ReadWritePaths": [DIRECTORY_PATH],
         "StandardOutput": ["journal"],
+        "OpenFile": [f"{DIRECTORY_PATH}/legacy-admission.lock:legacy-admission:read-only,graceful"],
     }
 
 
