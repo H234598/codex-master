@@ -4830,6 +4830,7 @@ class _Control2Ingress:
     ) -> None:
         if (
             self.revoked
+            or self.finishing
             or not host._reconciled
             or host._admission_stopped
             or host._host_generation != self.permit.host_generation
@@ -5045,10 +5046,7 @@ class HomeBrokerControlService(dbus.service.Object):
         )
         _require_control2_admission(self._host, permit)
         _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
-        mcp_poller = select.poll()
-        mcp_poller.register(mcp_pidfd, select.POLLIN)
-        ingress = _Control2Ingress(permit, attempt, deadline_ns, mcp_poller)
-        with self._host._lock:
+        with ExitStack() as descriptors, self._host._lock:
             if (
                 not self._active
                 or self._closed
@@ -5060,6 +5058,13 @@ class HomeBrokerControlService(dbus.service.Object):
                 or self._host._participant_generation != permit.admission.generation
             ):
                 _fail("control2_ingress_invalid")
+            # The ingress can still be unwinding after the boot worker has
+            # closed its copy, for example if client binding publication fails.
+            ingress_pidfd = os.dup(mcp_pidfd)
+            descriptors.callback(os.close, ingress_pidfd)
+            mcp_poller = select.poll()
+            mcp_poller.register(ingress_pidfd, select.POLLIN)
+            ingress = _Control2Ingress(permit, attempt, deadline_ns, mcp_poller)
             ingress.require_live_locked(self._host, qualified=False)
             try:
                 claimed_binding = _activation_journal._claim_activation_receipt(
@@ -5070,6 +5075,7 @@ class HomeBrokerControlService(dbus.service.Object):
             if claimed_binding is not activation:
                 _fail("control2_ingress_invalid")
             attempt._activation_binding = claimed_binding
+            ingress.pidfd_owner = descriptors.pop_all()
             self._control2 = ingress
         try:
             ingress.resources.enter_context(attempt._resources)
