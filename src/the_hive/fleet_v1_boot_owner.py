@@ -78,11 +78,18 @@ def _require_installed_v1_selection(
             legacy = _require_selected_v1_stage(
                 install, receipts, owner, release, boot, registry_sha256, stage
             )
-            locked.enter_context(_lease_legacy_source(pid1_root, legacy))
+            read_legacy_source = locked.enter_context(_lease_legacy_source(pid1_root, legacy))
             _require_protected_v1_stage(pid1_root, owner, stage)
         except (OSError, _InstallStageError):
             root._fail("control2_boot_activation_selection_mismatch")
-        yield
+
+        def verify_legacy_source() -> None:
+            try:
+                read_legacy_source()
+            except _InstallStageError:
+                root._fail("control2_boot_activation_selection_mismatch")
+
+        yield verify_legacy_source
 
 
 @contextmanager
@@ -463,7 +470,7 @@ def publish_installed_v1_boot(
             binding.boot_id,
             binding.registry_sha256,
             selected_stage,
-        ),
+        ) as verify_legacy_source,
         _lease_matching_activation_registry(store, owner, binding),
     ):
         state_info = os.fstat(pid1_state)
@@ -487,6 +494,7 @@ def publish_installed_v1_boot(
         root._require_control2_pidfd(peer_fd, peer.pid)
         root._pid1_now(inputs["deadline_ns"])
         if configured is None:
+            verify_legacy_source()
             try:
                 store.publish_initial_approval(
                     binding,
@@ -508,5 +516,6 @@ def publish_installed_v1_boot(
             root._fail("control2_boot_activation_invalid")
         root._require_control2_pidfd(peer_fd, peer.pid)
         root._pid1_now(inputs["deadline_ns"])
+        verify_legacy_source()
         (published,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
         return published

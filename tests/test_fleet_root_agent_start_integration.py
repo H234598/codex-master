@@ -676,6 +676,8 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
         ("spent-in-this-boot", []),
         ("wrong-selected-stage", []),
         ("registry-changed-after-preview", []),
+        ("legacy-drift-before-approval", []),
+        ("legacy-drift-before-config", ["approve", "read-approved"]),
     ],
 )
 def test_install_owner_publishes_only_the_bound_boot_preparation(
@@ -815,7 +817,15 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     def verify_selection(*_args):
         if state == "wrong-selected-stage":
             raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
-        yield
+
+        def verify_legacy_source():
+            if state == "legacy-drift-before-approval" or (
+                state == "legacy-drift-before-config" and "read-approved" in calls
+            ):
+                raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+
+        yield verify_legacy_source
+
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
     if state == "spent-in-this-boot":
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
@@ -845,6 +855,8 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             "spent-in-this-boot": system_bus.RootSystemBusError,
             "wrong-selected-stage": system_bus.RootSystemBusError,
             "registry-changed-after-preview": system_bus.RootSystemBusError,
+            "legacy-drift-before-approval": system_bus.RootSystemBusError,
+            "legacy-drift-before-config": system_bus.RootSystemBusError,
         }
         error = errors.get(state)
         with pytest.raises(error) if error else nullcontext():
