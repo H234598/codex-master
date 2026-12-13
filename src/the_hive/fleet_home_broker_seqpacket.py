@@ -593,6 +593,7 @@ def _lock_legacy_admission(fd: int, expected: tuple[int, int, int, int]) -> None
             (info.st_dev, info.st_ino, info.st_uid, info.st_gid) != expected
             or info.st_mode != (stat.S_IFREG | 0o600)
             or info.st_nlink != 1
+            or info.st_size != 0
             or os.get_inheritable(fd)
             or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
         ):

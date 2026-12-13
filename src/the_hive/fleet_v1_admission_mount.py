@@ -113,7 +113,8 @@ def publish_admission_mount(
     """Expose the held lock inode to PID 1 without a lookup in the user's tree."""
     try:
         _pid1_runtime(runtime_fd)
-        if not _legacy_file(os.fstat(source_fd), expected):
+        source = os.fstat(source_fd)
+        if not _legacy_file(source, expected) or source.st_size != 0:
             raise LegacyAdmissionMountError("legacy_admission_mount_unverified")
         try:
             target = os.open(_LEGACY_ADMISSION_FILE, _PATH_FLAGS, dir_fd=runtime_fd)

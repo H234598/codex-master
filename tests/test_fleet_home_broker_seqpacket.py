@@ -3206,7 +3206,7 @@ else:
     )
 
 
-@pytest.mark.parametrize("mode", ["valid", "busy", "wrong-inode", "writeable"])
+@pytest.mark.parametrize("mode", ["valid", "busy", "wrong-inode", "writeable", "nonempty"])
 def test_agent_start_listener_owns_legacy_admission_with_the_socket(tmp_path, mode):
     program = r"""
 import errno
@@ -3218,8 +3218,9 @@ import the_hive.fleet_home_broker_seqpacket as seqpacket
 
 mode = sys.argv[1]
 legacy = "admission"
-with open(legacy, "xb"):
-    pass
+with open(legacy, "xb") as content:
+    if mode == "nonempty":
+        content.write(b"unexpected data")
 os.chmod(legacy, 0o600)
 with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as native:
     native.bind("broker")

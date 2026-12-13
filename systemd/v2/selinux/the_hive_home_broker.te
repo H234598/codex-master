@@ -201,9 +201,10 @@ allow systemd_tmpfiles_t the_hive_home_broker_runtime_t:dir { create getattr set
 allow init_t the_hive_home_broker_state_t:dir mounton;
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
-# The existing legacy admission lock is opened read-only by PID 1 and
-# verified by inode. The broker may lock the FD but cannot open the home path.
-allow the_hive_home_broker_t gconf_home_t:file { getattr lock };
+# PID 1 passes the read-only FD for the empty legacy admission lock. SELinux
+# checks read permission for the inherited FD. The broker verifies the inode
+# and locks it without reading data or opening the home path.
+allow the_hive_home_broker_t gconf_home_t:file { getattr lock read };
 allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
 allow the_hive_agent_t the_hive_home_broker_runtime_t:dir search;
 allow the_hive_agent_t the_hive_home_broker_socket_t:sock_file write;
