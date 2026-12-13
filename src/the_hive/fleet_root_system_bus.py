@@ -4806,6 +4806,7 @@ class _Control2Ingress:
     permit: _Control2GatewayInvocationPermit
     attempt: _RootAgentStartAttempt
     deadline_ns: int
+    mcp_poller: select.poll
     resources: ExitStack = dataclass_field(default_factory=ExitStack)
     pidfd_owner: ExitStack = dataclass_field(default_factory=ExitStack)
     done: Event = dataclass_field(default_factory=Event)
@@ -4833,6 +4834,7 @@ class _Control2Ingress:
             or host._admission_stopped
             or host._host_generation != self.permit.host_generation
             or host._participant_generation != self.permit.admission.generation
+            or self.mcp_poller.poll(0)
             or (qualified and (self.poller is None or self.poller.poll(0)))
         ):
             _fail("control2_requester_stale")
@@ -5002,6 +5004,8 @@ class HomeBrokerControlService(dbus.service.Object):
         permit: _Control2GatewayInvocationPermit,
         activation_receipt: object,
         attempt: _RootAgentStartAttempt,
+        *,
+        mcp_pidfd: int,
     ) -> Event:
         """Arm one externally prepared attempt; retain borrowed inputs until done."""
         if (
@@ -5009,6 +5013,8 @@ class HomeBrokerControlService(dbus.service.Object):
             or GLib.MainContext.default().is_owner()
             or type(attempt) is not _RootAgentStartAttempt
             or type(attempt._source) is not _RootRegistryAgentStartSource
+            or not _pid1_fd_valid(mcp_pidfd)
+            or os.get_inheritable(mcp_pidfd)
             or attempt._observer._host is not self._host
             or attempt._activity is not None
             or attempt._resume_proof is not None
@@ -5039,7 +5045,9 @@ class HomeBrokerControlService(dbus.service.Object):
         )
         _require_control2_admission(self._host, permit)
         _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
-        ingress = _Control2Ingress(permit, attempt, deadline_ns)
+        mcp_poller = select.poll()
+        mcp_poller.register(mcp_pidfd, select.POLLIN)
+        ingress = _Control2Ingress(permit, attempt, deadline_ns, mcp_poller)
         with self._host._lock:
             if (
                 not self._active
@@ -5052,6 +5060,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 or self._host._participant_generation != permit.admission.generation
             ):
                 _fail("control2_ingress_invalid")
+            ingress.require_live_locked(self._host, qualified=False)
             try:
                 claimed_binding = _activation_journal._claim_activation_receipt(
                     activation_receipt
@@ -5559,6 +5568,7 @@ def _run_approved_v1_control2_gateway(
     directory: DirectoryIdentity,
     group_id: int,
     *,
+    mcp_pidfd: int,
     manager: _BootSystemdOperations | None = None,
 ) -> _RootNativeCanaryProof:
     """Keep the Root, Gateway and existing Queen scope for the single trigger."""
@@ -5613,7 +5623,7 @@ def _run_approved_v1_control2_gateway(
                 *pidfs_identity(pidfd),
             )
             binding = GatewayMCPBinding(activation.boot_id, peer, mcp_peer, deadline)
-            done = service._arm_control2(permit, receipt, attempt)
+            done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
             with lease_v1_gateway_client_binding(
                 binding, activation, directory, group_id
             ):
@@ -5661,6 +5671,7 @@ def _run_prepared_v1_boot_activation(
     gateway_units: tuple[OpenAICanaryInstalledUnit, ...],
     gateway_helper: _Pid1UnitFileSpec,
     mcp_peer: GatewaySocketPeer,
+    mcp_pidfd: int,
     runtime_directory: DirectoryIdentity,
     broker_group: int,
     native_executable_mode: int,
@@ -5766,6 +5777,7 @@ def _run_prepared_v1_boot_activation(
                 gateway_helper,
                 runtime_directory,
                 broker_group,
+                mcp_pidfd=mcp_pidfd,
                 manager=manager,
             )
 
@@ -5965,7 +5977,7 @@ def _record_installed_v1_boot_witness(
 
 @contextmanager
 def _installed_v1_start_effect(
-    service: HomeBrokerControlService, cancelled: Event
+    service: HomeBrokerControlService, cancelled: Event, mcp_pidfd: int
 ) -> Iterator[None]:
     with service._host._lock:
         if (
@@ -5977,6 +5989,10 @@ def _installed_v1_start_effect(
             or service._host._participant_generation != service._generation
         ):
             raise _BootStartNotSubmitted("control2_boot_activation_invalid")
+        try:
+            _NativePid1ProcessOperations().require_alive(mcp_pidfd)
+        except RootSystemBusError:
+            raise _BootStartNotSubmitted("control2_requester_stale") from None
         yield
 
 
@@ -6176,12 +6192,15 @@ def _run_installed_v1_activation(
             gateway_units=gateway,
             gateway_helper=helper,
             mcp_peer=peer,
+            mcp_pidfd=peer_fd,
             runtime_directory=runtime,
             broker_group=broker_group,
             native_executable_mode=executable_mode,
             staged_auth_sha256=staged_auth_sha256,
             deadline_ns=deadline,
-            start_guard=partial(_installed_v1_start_effect, service, cancelled),
+            start_guard=partial(
+                _installed_v1_start_effect, service, cancelled, peer_fd
+            ),
         )
     return _RootNativeCompletion(proof, receipt, profile, backend_account_sha256)
 

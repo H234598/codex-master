@@ -723,9 +723,18 @@ def test_native_boot_bus_leaves_disconnect_cleanup_with_its_owner(monkeypatch):
     assert calls == [("exit_on_disconnect", False), "closed"]
 
 
-@pytest.mark.parametrize("revocation", ("signal", "closed", "deadline"))
+@pytest.fixture
+def live_mcp_pidfd():
+    fd = os.pidfd_open(os.getpid())
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("revocation", ("signal", "closed", "deadline", "mcp-exited"))
 def test_installed_boot_revocation_prevents_new_unit_submission(
-    monkeypatch, revocation
+    monkeypatch, revocation, live_mcp_pidfd
 ):
     host = reconciled_host()
     cancelled = Event()
@@ -737,6 +746,15 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
     )
     if revocation == "signal":
         cancelled.set()
+    if revocation == "mcp-exited":
+
+        def exited(_self, fd):
+            assert fd == live_mcp_pidfd
+            system_bus._fail("peer_exited")
+
+        monkeypatch.setattr(
+            system_bus._NativePid1ProcessOperations, "require_alive", exited
+        )
     submitted = []
 
     def submit(*args):
@@ -745,7 +763,7 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
 
     manager = system_bus._Pid1BootManager(
         SimpleNamespace(_owner=":1.1", _read=submit),
-        lambda: system_bus._installed_v1_start_effect(service, cancelled),
+        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
     )
     monkeypatch.setattr(
         manager,
@@ -771,7 +789,9 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
     assert submitted == ["StopUnit"]
 
 
-def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(monkeypatch):
+def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(
+    monkeypatch, live_mcp_pidfd
+):
     host = reconciled_host()
     cancelled = Event()
     service = SimpleNamespace(
@@ -823,7 +843,8 @@ def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(monkeyp
         _owner=":1.1", _connection=SimpleNamespace(send_message_with_reply=enqueue)
     )
     manager = system_bus._Pid1BootManager(
-        observer, lambda: system_bus._installed_v1_start_effect(service, cancelled)
+        observer,
+        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
     )
     monkeypatch.setattr(system_bus, "MethodCallMessage", request_factory)
     monkeypatch.setattr(
@@ -1150,6 +1171,7 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
 def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
     monkeypatch,
     completion,
+    live_mcp_pidfd,
 ):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -1202,7 +1224,8 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         finally:
             calls.append("gateway lease returned")
 
-    def arm(_service, _permit, _receipt, _attempt):
+    def arm(_service, _permit, _receipt, _attempt, *, mcp_pidfd):
+        assert mcp_pidfd == live_mcp_pidfd
         assert (_service, _permit, _receipt, _attempt) == (
             broker,
             permit,
@@ -1215,6 +1238,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             permit,
             attempt,
             attempt._deadline_ns,
+            mcp_poller=SimpleNamespace(poll=lambda _: []),
             done=done,
             cleanup_confirmed=completion != "cleanup-failed",
             queued_proof=None if completion == "no-proof" else proof,
@@ -1283,7 +1307,12 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             17,
         )
         if completion == "clean":
-            assert system_bus._run_approved_v1_control2_gateway(*args) is proof
+            assert (
+                system_bus._run_approved_v1_control2_gateway(
+                    *args, mcp_pidfd=live_mcp_pidfd
+                )
+                is proof
+            )
         else:
             with pytest.raises(
                 system_bus.RootSystemBusError,
@@ -1293,7 +1322,9 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
                     else "control2_gateway_boot_unconfirmed"
                 ),
             ):
-                system_bus._run_approved_v1_control2_gateway(*args)
+                system_bus._run_approved_v1_control2_gateway(
+                    *args, mcp_pidfd=live_mcp_pidfd
+                )
     finally:
         os.close(writable)
         os.close(readable)
@@ -1376,7 +1407,9 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
     }
 
 
-@pytest.mark.parametrize("failure", (None, "revoked", "reply", "serial", "cleanup"))
+@pytest.mark.parametrize(
+    "failure", (None, "revoked", "mcp-exited", "reply", "serial", "cleanup")
+)
 def test_root_records_completion_only_for_the_queued_successful_reply(failure):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -1406,6 +1439,9 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         permit,
         SimpleNamespace(_canary_proof=proof),
         monotonic_ns() + 2_000_000_000,
+        mcp_poller=SimpleNamespace(
+            poll=lambda _: [(42, select.POLLIN)] if failure == "mcp-exited" else []
+        ),
         poller=SimpleNamespace(poll=lambda _: []),
         revoked=failure == "revoked",
     )
@@ -1422,19 +1458,17 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         context.release()
     assert ingress.done.is_set()
     assert ingress.cleanup_confirmed == (failure != "cleanup")
-    assert replies == (
-        []
-        if failure == "reply"
-        else ["unavailable" if failure == "revoked" else "started"]
-    )
+    requester_stale = failure in {"revoked", "mcp-exited"}
+    expected_reply = "unavailable" if requester_stale else "started"
+    assert replies == ([] if failure == "reply" else [expected_reply])
     assert ingress.queued_proof is (
-        None if failure in {"revoked", "reply", "serial"} else proof
+        None if requester_stale or failure in {"reply", "serial"} else proof
     )
 
 
 @pytest.mark.parametrize("prep_matches", [True, False])
 def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
-    monkeypatch, private_bus, prep_matches
+    monkeypatch, private_bus, prep_matches, live_mcp_pidfd
 ):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
@@ -1512,8 +1546,9 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         finally:
             calls.append("relay released")
 
-    def gateway(service, attempt, actual_receipt, *args, manager):
+    def gateway(service, attempt, actual_receipt, *args, manager, mcp_pidfd):
         assert service is broker and actual_receipt is receipt
+        assert mcp_pidfd == live_mcp_pidfd
         assert type(manager) is system_bus._Pid1BootManager
         assert calls == [
             "bus acquired",
@@ -1556,6 +1591,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
             gateway_units=(),
             gateway_helper=object(),
             mcp_peer=system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21),
+            mcp_pidfd=live_mcp_pidfd,
             runtime_directory=directory,
             broker_group=17,
             native_executable_mode=0o755,
@@ -2126,7 +2162,13 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
     ],
 )
 def test_private_root_owner_runs_one_prepared_attempt(
-    attempt_authority, private_bus, tmp_path, tmp_path_factory, monkeypatch, outcome
+    attempt_authority,
+    private_bus,
+    tmp_path,
+    tmp_path_factory,
+    monkeypatch,
+    outcome,
+    live_mcp_pidfd,
 ):
     manager = attempt_authority
     control2 = outcome.startswith("pool-control2")
@@ -2825,7 +2867,9 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         )
                         _assert_no_legacy_wire(gateway)
                         with pytest.raises(system_bus.RootSystemBusError):
-                            broker._arm_control2(permit, "2" * 32, attempt)
+                            broker._arm_control2(
+                                permit, "2" * 32, attempt, mcp_pidfd=live_mcp_pidfd
+                            )
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(
                                 permit,
@@ -2833,17 +2877,22 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                     activation_journal._V1ActivationConsumption
                                 ),
                                 attempt,
+                                mcp_pidfd=live_mcp_pidfd,
                             )
                         with pytest.raises(system_bus.RootSystemBusError):
                             broker._arm_control2(
                                 replace(permit, release=replace(SPEC)),
                                 activation_receipt,
                                 attempt,
+                                mcp_pidfd=live_mcp_pidfd,
                             )
                         with broker._host._lock:
                             broker._control2 = object()
                         with pytest.raises(system_bus.RootSystemBusError):
-                            broker._arm_control2(permit, activation_receipt, attempt)
+                            broker._arm_control2(
+                                permit, activation_receipt, attempt,
+                                mcp_pidfd=live_mcp_pidfd,
+                            )
                         with broker._host._lock:
                             broker._control2 = None
                         with pytest.raises(dbus.DBusException) as absent:
@@ -2904,7 +2953,11 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             system_bus, "_require_control2_bus", pause_after_filter
                         )
                         arm = pool.submit(
-                            broker._arm_control2, permit, activation_receipt, attempt
+                            broker._arm_control2,
+                            permit,
+                            activation_receipt,
+                            attempt,
+                            mcp_pidfd=live_mcp_pidfd,
                         )
                         try:
                             assert arming.wait(3)
@@ -2920,7 +2973,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         _assert_unclaimed_rejections(private_bus, broker, gateway)
                     else:
                         completion = broker._arm_control2(
-                            permit, activation_receipt, attempt
+                            permit, activation_receipt, attempt, mcp_pidfd=live_mcp_pidfd
                         )
                     if outcome in fresh_control2:
                         if outcome == "pool-control2-close-fresh":
