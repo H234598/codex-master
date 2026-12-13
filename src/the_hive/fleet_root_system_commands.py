@@ -13,17 +13,21 @@ def _run_system_command(
     arguments: tuple[str, ...],
     *,
     output_limit: int = 8192,
+    systemd_diagnostics: bool = False,
 ) -> bytes:
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
         raise _SystemCommandError("expired")
+    environment = {"LC_ALL": "C"}
+    if systemd_diagnostics:
+        environment.update(SYSTEMD_LOG_LEVEL="debug", SYSTEMD_LOG_TARGET="console")
     try:
         result = subprocess.run(
             arguments,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"LC_ALL": "C"},
+            stderr=subprocess.STDOUT if systemd_diagnostics else subprocess.DEVNULL,
+            env=environment,
             close_fds=True,
             check=True,
             timeout=remaining / 10**9,

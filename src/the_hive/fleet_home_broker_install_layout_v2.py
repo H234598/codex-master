@@ -136,13 +136,12 @@ def _require_unshadowed_layout(root: int) -> None:
 def _require_effective_layout_rules(root: int) -> None:
     _require_unshadowed_layout(root)
     deadline = monotonic_ns() + 15_000_000_000
-    for tool, directory, rule, resource in (
-        ("systemd-sysusers", "sysusers.d", _GROUP_RULE, _GROUP),
+    for tool, directory, rule in (
+        ("systemd-sysusers", "sysusers.d", _GROUP_RULE),
         (
             "systemd-tmpfiles",
             "tmpfiles.d",
             _directory_rule(*_RUNTIME_DIRECTORY),
-            _RUNTIME_DIRECTORY[0].encode("ascii"),
         ),
     ):
         raw = _run_system_command(
@@ -162,15 +161,26 @@ def _require_effective_layout_rules(root: int) -> None:
                 continue
             if own_config:
                 own_rules.append(stripped)
-            else:
+            elif directory == "sysusers.d":
                 field = stripped.split(maxsplit=2)[1:2]
-                if (
-                    field
-                    and field[0].strip(b"\"'").replace(b"%t/", b"/run/") == resource
-                ):
+                if field and field[0].strip(b"\"'") == _GROUP:
                     raise _InstallStageError("host_layout_boot_rule_conflict")
         if own_rules != [rule.encode("ascii")]:
             raise _InstallStageError("host_layout_boot_rule_unverified")
+
+    # Let tmpfiles normalize escapes, specifiers and redundant separators.
+    runtime = _RUNTIME_DIRECTORY[0]
+    diagnostic = _run_system_command(
+        deadline,
+        ("/usr/bin/systemd-tmpfiles", "--create", "--dry-run", f"--prefix={runtime}"),
+        output_limit=256 * 1024,
+        systemd_diagnostics=True,
+    )
+    suffix = f' matches include prefix "{runtime}".'.encode("ascii")
+    selected = [line for line in diagnostic.splitlines() if line.endswith(suffix)]
+    expected = f'Entry "{runtime}"'.encode("ascii") + suffix
+    if selected != [expected]:
+        raise _InstallStageError("host_layout_boot_rule_conflict")
 
 
 def _require_host_layout(root: int, canary_mcs_pair: str) -> None:
