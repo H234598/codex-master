@@ -75,6 +75,10 @@ from the_hive.fleet_home_broker_protocol import (
     agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+from the_hive.fleet_legacy_admission_fence import (
+    LegacyAdmissionFenceError,
+    lease_legacy_admission_fence,
+)
 from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, remove_admission_mount
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
@@ -800,6 +804,11 @@ def apply_prepared_control_release_pool_selection(
         ExitStack() as locks,
     ):
         _require_pid1_view(root)
+        if rollback:
+            try:
+                locks.enter_context(lease_legacy_admission_fence(install))
+            except LegacyAdmissionFenceError:
+                raise _InstallStageError("pool_selection_scope_unverified") from None
         read_source, _ = locks.enter_context(_lease_legacy_source(root, legacy))
         verify_deferred_homes = None
         if not rollback and migration.deferred_profile_accounts:

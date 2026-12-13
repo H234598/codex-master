@@ -343,6 +343,10 @@ from the_hive.hive.dispatch import (
     request_cooperative_pause,
 )
 from the_hive.hive.events import HiveEventError, HiveEventStore
+from the_hive.fleet_legacy_admission_fence import (
+    LegacyAdmissionFenceError,
+    lease_legacy_admission_fence,
+)
 from the_hive.hive.hourly_probe import probe_capacity_lock, read_probe_gate
 from the_hive.hive.messages import HiveMessage
 from the_hive.hive.repositories import (
@@ -40393,6 +40397,16 @@ def native_agent_registry_lock(
 
 
 @contextlib.contextmanager
+def _legacy_capacity_lease() -> Iterator[None]:
+    with contextlib.ExitStack() as lease:
+        try:
+            lease.enter_context(lease_legacy_admission_fence())
+        except LegacyAdmissionFenceError as error:
+            raise AgentError("legacy_installation_fence_unavailable") from error
+        yield
+
+
+@contextlib.contextmanager
 def spawn_admission_lock() -> Any:
     held_locks = _SPAWN_ADMISSION_LOCK_STACK.get()
     if "spawn-admission" in held_locks:
@@ -40401,7 +40415,7 @@ def spawn_admission_lock() -> Any:
     ensure_private_dir(STATE_ROOT)
     ensure_private_dir(LOCK_DIR)
     lock_path = LOCK_DIR / "spawn-admission.lock"
-    with open_private_regular_update(lock_path) as fh:
+    with _legacy_capacity_lease(), open_private_regular_update(lock_path) as fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         except OSError as exc:
@@ -45367,16 +45381,13 @@ def hive_capacity_probe_guard(operation: str) -> Any:
     state, so red/stale publication cannot race an admitted sink.
     """
 
-    try:
-        capacity_lock = probe_capacity_lock()
-        capacity_lock.__enter__()
-    except (OSError, ValueError):
-        _require_hive_probe_result(operation=operation, gate=None)
-        raise AssertionError("unreachable")
-    try:
+    with _legacy_capacity_lease(), contextlib.ExitStack() as lease:
+        try:
+            lease.enter_context(probe_capacity_lock())
+        except (OSError, ValueError):
+            _require_hive_probe_result(operation=operation, gate=None)
+            raise AssertionError("unreachable")
         yield require_hive_probe_for_spawn(operation=operation)
-    finally:
-        capacity_lock.__exit__(*sys.exc_info())
 
 
 def _runtime_decision(allowed: bool, reason_code: str) -> RuntimeGateDecision:

@@ -278,6 +278,31 @@ def _green_hive_probe_for_server_unit_contracts(
     )
 
 
+def test_legacy_capacity_sink_holds_the_root_install_directory_until_the_effect(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    from the_hive import fleet_legacy_admission_fence as fence
+
+    package = tmp_path / "package"
+    package.mkdir(mode=0o755)
+    monkeypatch.setattr(fence, "_PACKAGE_ROOT", package)
+
+    fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # The production helper verifies the Root owner. This test substitutes
+        # only that metadata check so it can exercise the real flock as a user.
+        monkeypatch.setattr(
+            fence, "_verify_package_directory", lambda fd: (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
+        )
+        with server_module.hive_capacity_probe_guard("agent_start"):
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
 def test_prerequisite_legacy_capacity_denies_when_pid1_has_the_v2_admission_mount(
     tmp_path, monkeypatch
 ):

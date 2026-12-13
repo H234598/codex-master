@@ -49,6 +49,10 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_openai_canary_boot_units,
     qualify_v1_gateway_boot_units,
 )
+from the_hive.fleet_legacy_admission_fence import (
+    LegacyAdmissionFenceError,
+    lease_legacy_admission_fence,
+)
 from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, publish_admission_mount
 from the_hive.fleet_v1_boot_preparation import (
     _SELINUX_CONTEXT,
@@ -63,7 +67,13 @@ from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
 
 @contextmanager
 def _require_installed_v1_selection(
-    pid1_root: int, release: str, boot: str, registry_sha256: str, stage: dict
+    pid1_root: int,
+    release: str,
+    boot: str,
+    registry_sha256: str,
+    stage: dict,
+    *,
+    publish: bool = False,
 ):
     owner = (0, 0)
     with ExitStack() as locked:
@@ -73,6 +83,8 @@ def _require_installed_v1_selection(
                     pid1_root, "/usr/lib/the-hive-home-broker/.install-v2", owner
                 )
             )
+            if publish:
+                locked.enter_context(lease_legacy_admission_fence(install))
             receipts = locked.enter_context(
                 _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
@@ -84,7 +96,7 @@ def _require_installed_v1_selection(
                 _lease_legacy_source(pid1_root, legacy)
             )
             _require_protected_v1_stage(pid1_root, owner, stage)
-        except (OSError, _InstallStageError):
+        except (OSError, _InstallStageError, LegacyAdmissionFenceError):
             root._fail("control2_boot_activation_selection_mismatch")
 
         def verify_legacy_source() -> None:
@@ -475,6 +487,7 @@ def publish_installed_v1_boot(
             binding.boot_id,
             binding.registry_sha256,
             selected_stage,
+            publish=True,
         ) as (verify_legacy_source, legacy, admission_fd),
         _lease_matching_activation_registry(store, owner, binding),
     ):

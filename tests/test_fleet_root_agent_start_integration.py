@@ -821,7 +821,8 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         present = None
     monkeypatch.setattr(boot_owner, "read_v1_boot_preparation", lambda _: present)
     @contextmanager
-    def verify_selection(*_args):
+    def verify_selection(*_args, publish=False):
+        assert publish
         if state == "wrong-selected-stage":
             raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
 
