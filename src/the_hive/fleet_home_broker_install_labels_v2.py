@@ -10,15 +10,20 @@ from pathlib import Path
 import re
 import struct
 
+from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_layout_v2 import _broker_gid
 from the_hive.fleet_home_broker_install_stage_v2 import (
+    _ControlReleaseHostAsset,
     _DIRECTORY_FLAGS,
+    _FILE_FLAGS,
     _InstallStageError,
     _StageTree,
+    _host_file_stamp,
     _identity,
     _open_at,
     _read_back,
     _require_directory,
+    _require_file,
     _require_host_asset_directory,
 )
 
@@ -29,6 +34,11 @@ _RUNTIME_PATH = "/run/the-hive-home-broker"
 _RUNTIME_CONTEXT = "system_u:object_r:the_hive_home_broker_runtime_t:s0"
 _STATE_PATH = "/var/lib/codex-master-home-broker"
 _STATE_CONTEXT = "system_u:object_r:the_hive_home_broker_state_t:s0"
+_STATE_LOCK_NAME = ".hive-state.lock"
+_STATE_LOCK_PATH = f"{_STATE_PATH}/{_STATE_LOCK_NAME}"
+_STATE_LOCK_ASSET = _ControlReleaseHostAsset(
+    _STATE_LOCK_PATH, ReleasePayloadSourceV2(_STATE_LOCK_NAME, 0o600, b"")
+)
 _OWNER = (0, 0)
 _XATTR = "security.selinux"
 _CONTEXT = re.compile(r"[A-Za-z0-9_:,.-]{1,256}")
@@ -104,6 +114,7 @@ def _visit_retained_nodes(
     visit: _Visit,
     *,
     include_runtime: bool,
+    include_state_lock: bool,
 ) -> None:
     _require_named_package_root(root, package_root)
     group = _broker_gid()
@@ -127,6 +138,23 @@ def _visit_retained_nodes(
             pin = _identity(os.fstat(directory))
             info = _require_directory(directory, owner, pin, mode)
             visit(path, directory, info)
+            if path == _STATE_PATH and include_state_lock:
+                with _open_at(
+                    directory, _STATE_LOCK_NAME, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK
+                ) as lock:
+                    lock_info = _require_file(lock, _OWNER, _STATE_LOCK_ASSET.member)
+                    if lock_info.st_dev != info.st_dev:
+                        raise _InstallStageError("host_retained_label_unverified")
+                    visit(_STATE_LOCK_PATH, lock, lock_info)
+                    opened = _require_file(lock, _OWNER, _STATE_LOCK_ASSET.member)
+                    named_lock = os.stat(
+                        _STATE_LOCK_NAME, dir_fd=directory, follow_symlinks=False
+                    )
+                    if (
+                        _identity(opened) != _identity(lock_info)
+                        or _host_file_stamp(named_lock) != _host_file_stamp(opened)
+                    ):
+                        raise _InstallStageError("host_retained_label_unverified")
             if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != pin:
                 raise _InstallStageError("host_retained_label_unverified")
 
@@ -177,12 +205,14 @@ def _read_retained_labels(
     tree: _StageTree,
     *,
     include_runtime: bool = True,
+    include_state_lock: bool = True,
 ) -> dict[str, _RetainedLabel]:
     observed = {}
 
     def observe(path, descriptor, info):
         required = {
             _STATE_PATH: _STATE_CONTEXT,
+            _STATE_LOCK_PATH: _STATE_CONTEXT,
             _RUNTIME_PATH: _RUNTIME_CONTEXT,
         }.get(path, _PACKAGE_CONTEXT)
         observed[path] = _RetainedLabel(
@@ -194,7 +224,9 @@ def _read_retained_labels(
         )
 
     _visit_retained_nodes(
-        root, package_root, digest, tree, observe, include_runtime=include_runtime
+        root, package_root, digest, tree, observe,
+        include_runtime=include_runtime,
+        include_state_lock=include_state_lock,
     )
     return observed
 
@@ -239,10 +271,13 @@ def _validate_retained_label_record(record: object) -> None:
         )
     ):
         raise _InstallStageError("host_retained_label_receipt_unverified")
-    for path, required in (
-        (_STATE_PATH, _STATE_CONTEXT),
-        (_RUNTIME_PATH, _RUNTIME_CONTEXT),
-    ):
+    required_nodes = {
+        _STATE_PATH: _STATE_CONTEXT,
+        _RUNTIME_PATH: _RUNTIME_CONTEXT,
+    }
+    if _STATE_LOCK_PATH in record["nodes"]:
+        required_nodes[_STATE_LOCK_PATH] = _STATE_CONTEXT
+    for path, required in required_nodes.items():
         node = record["nodes"].get(path)
         if (
             type(node) is not list
@@ -267,10 +302,13 @@ def _reconcile_retained_labels(
     *,
     rollback: bool,
     include_runtime: bool = True,
+    include_state_lock: bool = True,
 ) -> None:
     # Validate the entire recorded scope before changing any of its labels.
     observed = _read_retained_labels(
-        root, package_root, digest, tree, include_runtime=include_runtime
+        root, package_root, digest, tree,
+        include_runtime=include_runtime,
+        include_state_lock=include_state_lock,
     )
     _verify_retained_label_receipt(observed, receipt)
 
@@ -290,7 +328,9 @@ def _reconcile_retained_labels(
             raise _InstallStageError("host_retained_label_unverified")
 
     _visit_retained_nodes(
-        root, package_root, digest, tree, reconcile, include_runtime=include_runtime
+        root, package_root, digest, tree, reconcile,
+        include_runtime=include_runtime,
+        include_state_lock=include_state_lock,
     )
 
 
@@ -304,11 +344,14 @@ def _restore_retained_labels(
 ) -> None:
     nodes = record["nodes"]
     same_boot = record["boot_id"] == _label_boot_id()
+    include_state_lock = _STATE_LOCK_PATH in nodes
     if not same_boot:
         # The current boot's runtime inode falls outside this transaction.
         nodes = {path: node for path, node in nodes.items() if path != _RUNTIME_PATH}
         observed = _read_retained_labels(
-            root, package_root, digest, tree, include_runtime=False
+            root, package_root, digest, tree,
+            include_runtime=False,
+            include_state_lock=include_state_lock,
         )
         state = observed[_STATE_PATH]
         volume = record["state_volume"]
@@ -318,10 +361,16 @@ def _restore_retained_labels(
         if volume != live_volume:
             raise _InstallStageError("host_retained_label_receipt_unverified")
         if volume is not None:
-            pin, original, required = nodes[_STATE_PATH]
-            if pin[1] != state.identity[1]:
-                raise _InstallStageError("host_retained_label_receipt_unverified")
-            nodes[_STATE_PATH] = [list(state.identity), original, required]
+            previous_device = nodes[_STATE_PATH][0][0]
+            state_paths = (
+                (_STATE_PATH, _STATE_LOCK_PATH) if include_state_lock else (_STATE_PATH,)
+            )
+            for path in state_paths:
+                pin, original, required = nodes[path]
+                live = observed[path].identity
+                if pin != [previous_device, live[1]] or live[0] != state.identity[0]:
+                    raise _InstallStageError("host_retained_label_receipt_unverified")
+                nodes[path] = [list(live), original, required]
     _reconcile_retained_labels(
         root,
         package_root,
@@ -331,4 +380,5 @@ def _restore_retained_labels(
         require_quiescence,
         rollback=True,
         include_runtime=same_boot,
+        include_state_lock=include_state_lock,
     )

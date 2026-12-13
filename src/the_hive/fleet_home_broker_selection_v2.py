@@ -35,6 +35,7 @@ from the_hive.fleet_home_broker_install_journal_v2 import (
 from the_hive.fleet_home_broker_install_labels_v2 import (
     _BOOT_ID,
     _STATE_CONTEXT,
+    _STATE_LOCK_PATH,
     _STATE_PATH,
     _label_boot_id,
     _read_retained_labels,
@@ -420,6 +421,7 @@ def _require_selected_host_assets(
     tree: dict,
     release: str,
     canary_mcs_pair: str,
+    state_owner: _InstallJournalOwner,
 ) -> None:
     _require_host_layout(root, canary_mcs_pair)
     _require_effective_layout_rules(root)
@@ -444,7 +446,11 @@ def _require_selected_host_assets(
         raise _InstallStageError("pool_selection_host_policy_unverified")
     observed = _read_retained_labels(root, install, release, tree)
     _verify_retained_label_receipt(observed, retained["nodes"])
-    if any(label.observed != label.required for label in observed.values()):
+    if (
+        observed[_STATE_PATH].identity != state_owner.root_identity
+        or observed[_STATE_LOCK_PATH].identity != state_owner.lock_identity
+        or any(label.observed != label.required for label in observed.values())
+    ):
         raise _InstallStageError("pool_selection_host_policy_unverified")
     with _lease_policy_store() as store:
         if not store.contains(policy_digest):
@@ -497,16 +503,6 @@ def apply_prepared_control_release_pool_selection(
         ExitStack() as locks,
     ):
         _require_pid1_view(root)
-        if not rollback:
-            _require_selected_host_assets(
-                root,
-                install,
-                journal,
-                assets,
-                tree,
-                expected_manifest_sha256,
-                canary_mcs_pair,
-            )
         read_source = locks.enter_context(_lease_legacy_source(root, legacy))
         state = journal_owner._state
         locks.enter_context(
@@ -516,6 +512,17 @@ def apply_prepared_control_release_pool_selection(
         )
         locks.enter_context(host._lock)
 
+        if not rollback:
+            _require_selected_host_assets(
+                root,
+                install,
+                journal,
+                assets,
+                tree,
+                expected_manifest_sha256,
+                canary_mcs_pair,
+                state_owner,
+            )
         with (
             _legacy_directory_view(root, legacy) as legacy_directory,
             _lease_parent(root, asset.target, owner) as (state_directory, _),

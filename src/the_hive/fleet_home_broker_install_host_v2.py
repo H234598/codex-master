@@ -6,12 +6,15 @@ from dataclasses import replace
 from hashlib import sha256
 import json
 import os
+from pathlib import Path
 import re
 from secrets import token_hex
 import stat
 from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_labels_v2 import (
+    _STATE_LOCK_ASSET,
+    _STATE_LOCK_PATH,
     _STATE_PATH,
     _label_boot_id,
     _read_retained_labels,
@@ -64,6 +67,7 @@ from the_hive.fleet_root_system_commands import (
     _SystemCommandError,
     _systemctl_arguments,
 )
+from the_hive.hive.state import HiveStateError, HiveStateStore
 
 
 _RECEIPT = "host-assets-v2.json"
@@ -547,7 +551,7 @@ def prepare_control_release_v2_host_layout(
     expected_manifest_sha256: str,
     canary_mcs_pair: str,
 ) -> None:
-    """Prepare the systemd group and directories before the release transaction."""
+    """Prepare the systemd group, directories, and broker's state lock."""
     with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
         root,
         _,
@@ -558,6 +562,18 @@ def prepare_control_release_v2_host_layout(
     ):
         _require_pid1_view(root)
         _provision_host_layout(root, tree, canary_mcs_pair, require_masks)
+        require_masks()
+        owner = (os.geteuid(), os.getegid())
+        (pin,) = _install_host_asset_projection(
+            root,
+            (_STATE_LOCK_ASSET,),
+            owner,
+            before_publication=lambda *_: require_masks(),
+        )
+        with _lease_parent(root, pin.target, owner) as (parent, _):
+            if pin.identity[0] != os.fstat(parent).st_dev:
+                raise _InstallStageError("host_state_lock_unverified")
+        require_masks()
 
 
 def apply_prepared_control_release_v2_host_configuration(
@@ -569,13 +585,11 @@ def apply_prepared_control_release_v2_host_configuration(
     """Install or undo the first inactive release's files, labels and SELinux module."""
     if type(rollback) is not bool:
         raise _InstallStageError("host_asset_receipt_unverified")
-    with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
-        root,
-        package_root,
-        journal,
-        assets,
-        tree,
-        require_masks,
+    with (
+        _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
+            root, package_root, journal, assets, tree, verify_masks
+        ),
+        ExitStack() as state_lock,
     ):
         root_identity = _require_pid1_view(root)
         if not rollback:
@@ -595,6 +609,15 @@ def apply_prepared_control_release_v2_host_configuration(
             "release": expected_manifest_sha256,
             "package": sha256(package.data).hexdigest(),
         }
+        state = None
+
+        def require_masks() -> None:
+            verify_masks()
+            if state is not None:
+                try:
+                    state._verify_held_existing_locks()
+                except HiveStateError:
+                    raise _InstallStageError("host_state_lock_unverified") from None
 
         def transact_files(
             labeled, *, undo: bool
@@ -638,6 +661,20 @@ def apply_prepared_control_release_v2_host_configuration(
                 name=_POLICY_RECEIPT,
                 limit=_POLICY_RECEIPT_LIMIT,
             )
+
+        existing = read_policy_record()
+        retained = existing["retained"] if existing is not None else None
+        if not rollback or (retained is not None and _STATE_LOCK_PATH in retained["nodes"]):
+            try:
+                pin = _read_host_asset_pin(root, _STATE_LOCK_ASSET, owner)
+                state = HiveStateStore(Path(_STATE_PATH), create=False)
+                state_lock.enter_context(
+                    state.existing_pinned_locked(
+                        pin.identity, exclusive=True, nonblocking=True
+                    )
+                )
+            except (OSError, HiveStateError):
+                raise _InstallStageError("host_state_lock_unverified") from None
 
         def revert(store) -> None:
             record = read_policy_record()

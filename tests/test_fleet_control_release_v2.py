@@ -1504,6 +1504,9 @@ def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path
         (True, "subvolume_id", False),
         (True, "subvolume_uuid", False),
         (True, "inode", False),
+        (True, "lock_inode", False),
+        (True, "lock_device", False),
+        (True, "preexisting_receipt", True),
     ],
 )
 def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
@@ -1535,6 +1538,13 @@ def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
         labels._STATE_CONTEXT,
         live_volume,
     )
+    saved_lock_pin = [52, 2209]
+    live_lock = labels._RetainedLabel(
+        (50 if drift == "lock_device" else 51, 2210 if drift == "lock_inode" else 2209),
+        stat.S_IFREG | 0o600,
+        labels._STATE_CONTEXT,
+        labels._STATE_CONTEXT,
+    )
     record = {
         "boot_id": previous_boot,
         "state_volume": list(saved_volume),
@@ -1547,11 +1557,19 @@ def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
             labels._RUNTIME_PATH: [[28, 1800], runtime.required, runtime.required],
         },
     }
+    if drift != "preexisting_receipt":
+        record["nodes"][labels._STATE_LOCK_PATH] = [
+            saved_lock_pin,
+            "system_u:object_r:var_lib_t:s0",
+            live_lock.required,
+        ]
 
-    def observe(*_args, include_runtime):
+    def observe(*_args, include_runtime, include_state_lock=True):
         observed = {labels._STATE_PATH: state}
         if include_runtime:
             observed[labels._RUNTIME_PATH] = runtime
+        if include_state_lock:
+            observed[labels._STATE_LOCK_PATH] = live_lock
         return observed
 
     reconciled = []
@@ -1566,10 +1584,12 @@ def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
         *,
         rollback,
         include_runtime,
+        include_state_lock=True,
     ):
         assert rollback
         labels._verify_retained_label_receipt(
-            observe(include_runtime=include_runtime), nodes
+            observe(include_runtime=include_runtime, include_state_lock=include_state_lock),
+            nodes,
         )
         reconciled.append((nodes, include_runtime))
 
@@ -1588,4 +1608,45 @@ def test_install_owner_only_rebinds_the_same_btrfs_state_inode(
         [(nodes, include_runtime)] = reconciled
         assert not include_runtime and labels._RUNTIME_PATH not in nodes
         assert nodes[labels._STATE_PATH][0] == list(live_state_pin)
+        if drift == "preexisting_receipt":
+            assert labels._STATE_LOCK_PATH not in nodes
+        else:
+            assert nodes[labels._STATE_LOCK_PATH][0] == list(live_lock.identity)
+            assert record["nodes"][labels._STATE_LOCK_PATH][0] == saved_lock_pin
     assert record["nodes"][labels._STATE_PATH][0] == saved_state_pin
+
+
+def test_host_prerequisites_provision_one_durable_state_lock(tmp_path, monkeypatch):
+    from the_hive import fleet_home_broker_install_host_v2 as host
+
+    state = tmp_path / "var/lib/codex-master-home-broker"
+    state.mkdir(parents=True, mode=0o700)
+    lock = state / ".hive-state.lock"
+    masks = []
+
+    @contextmanager
+    def prepared(*_args):
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            yield fd, None, None, (), {}, lambda: masks.append(lock.exists())
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(host, "_lease_prepared_host_install", prepared)
+    monkeypatch.setattr(host, "_require_pid1_view", lambda _fd: None)
+    monkeypatch.setattr(host, "_provision_host_layout", lambda *_args: None)
+    arguments = dict(expected_manifest_sha256="9" * 64, canary_mcs_pair="c17,c83")
+    host.prepare_control_release_v2_host_layout(**arguments)
+
+    created = lock.lstat()
+    assert masks[0] is False and masks[-1] is True
+    assert created.st_mode == stat.S_IFREG | 0o600
+    assert created.st_nlink == 1 and created.st_size == 0
+    host.prepare_control_release_v2_host_layout(**arguments)
+    assert lock.lstat().st_ino == created.st_ino
+
+    lock.write_bytes(b"unexpected state")
+    with pytest.raises(host._InstallStageError, match="stage_file_unverified"):
+        host.prepare_control_release_v2_host_layout(**arguments)
+    assert lock.read_bytes() == b"unexpected state"
+    assert lock.lstat().st_ino == created.st_ino
