@@ -7751,6 +7751,22 @@ def _effective_cpu_count() -> int | None:
     return None
 
 
+def _tmux_reports_no_sessions(completed: subprocess.CompletedProcess[str]) -> bool:
+    return (
+        type(completed.returncode) is int
+        and completed.returncode == 1
+        and isinstance(completed.stdout, str)
+        and completed.stdout == ""
+        and isinstance(completed.stderr, str)
+        and re.fullmatch(
+            r"(?:no sessions|no server running on [^\r\n]+|"
+            r"error connecting to [^\r\n]+ \(No such file or directory\))\n?",
+            completed.stderr,
+        )
+        is not None
+    )
+
+
 def _managed_tmux_session_ids() -> frozenset[str] | None:
     try:
         snapshot, _registry_backed = effective_observation_inventory()
@@ -7771,26 +7787,13 @@ def _managed_tmux_session_ids() -> frozenset[str] | None:
             completed = run_tmux(
                 ["list-sessions", "-F", "#{session_name}"], check=False
             )
-            if completed.returncode != 0:
-                if not (
-                    type(completed.returncode) is int
-                    and completed.returncode == 1
-                    and isinstance(completed.stdout, str)
-                    and completed.stdout == ""
-                    and isinstance(completed.stderr, str)
-                    and re.fullmatch(
-                        r"(?:no sessions|no server running on [^\r\n]+|"
-                        r"error connecting to [^\r\n]+ \(No such file or directory\))\n?",
-                        completed.stderr,
-                    )
-                ):
-                    return None
-            else:
-                listed_sessions.update(
-                    line.strip()
-                    for line in completed.stdout.splitlines()
-                    if line.strip()
-                )
+            if completed.returncode != 0 and not _tmux_reports_no_sessions(completed):
+                return None
+            listed_sessions.update(
+                line.strip()
+                for line in completed.stdout.splitlines()
+                if line.strip()
+            )
         for session in private_sessions:
             if tmux_alive(session, snapshot=snapshot):
                 listed_sessions.add(session)
@@ -39777,7 +39780,7 @@ def managed_applet_inventory(
         check=False,
         timeout=APPLET_TMUX_TIMEOUT_SECONDS,
     )
-    if inventory.returncode != 0:
+    if inventory.returncode != 0 and not _tmux_reports_no_sessions(inventory):
         raise AgentError("applet status backend unavailable")
     session_to_agent = {
         agent_config(agent, selected)["session"]: agent
