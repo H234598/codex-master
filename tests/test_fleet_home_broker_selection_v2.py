@@ -1,0 +1,217 @@
+from contextlib import contextmanager
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+
+import pytest
+
+from the_hive.fleet_registry import fleet_document
+
+from test_fleet_control_release_v2 import (
+    _offline_build,
+    _release_sources,
+    _release_stage,
+)
+from test_fleet_root_runtime_host import source_snapshot
+
+
+@contextmanager
+def _directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _identity(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino
+
+
+def _legacy_source(root):
+    legacy = root / "legacy"
+    legacy.mkdir(mode=0o700)
+    for name in ("mutation.lock", "registry.lock", "registry.json"):
+        (legacy / name).touch(mode=0o600)
+    snapshot = source_snapshot()
+    raw = json.dumps(fleet_document(snapshot)).encode()
+    (legacy / "registry.json").write_bytes(raw)
+    return legacy, snapshot, raw
+
+
+def _source_pin(selection, legacy, raw):
+    return selection.LegacyFleetSourcePin(
+        directory=PurePosixPath("/legacy"),
+        owner=(os.geteuid(), os.getegid()),
+        directory_identity=_identity(legacy),
+        mutation_lock_identity=_identity(legacy / "mutation.lock"),
+        registry_lock_identity=_identity(legacy / "registry.lock"),
+        registry_identity=_identity(legacy / "registry.json"),
+        registry_sha256=sha256(raw).hexdigest(),
+    )
+
+
+def test_legacy_source_reader_holds_both_existing_writer_locks(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, snapshot, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    with _directory(tmp_path) as root:
+        with selection._lease_legacy_source(root, pin) as read_source:
+            assert read_source() == snapshot
+            for name in ("mutation.lock", "registry.lock"):
+                with (legacy / name).open("rb") as contender:
+                    with pytest.raises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with (legacy / "registry.lock").open("rb") as contender:
+            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_legacy_source_reader_detects_content_change_at_the_same_generation(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, snapshot, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    with _directory(tmp_path) as root:
+        with pytest.raises(
+            selection._InstallStageError, match="legacy_registry_source_unverified"
+        ):
+            with selection._lease_legacy_source(root, pin) as read_source:
+                assert read_source() == snapshot
+                updated = json.loads(raw)
+                updated["series"][0]["count"] += 1
+                (legacy / "registry.json").write_text(json.dumps(updated))
+                read_source()
+
+
+def test_legacy_source_reader_refuses_a_replaced_lock(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    lock = legacy / "registry.lock"
+    lock.rename(legacy / "saved")
+    lock.touch(mode=0o600)
+    with _directory(tmp_path) as root:
+        with pytest.raises(
+            selection._InstallStageError, match="legacy_registry_source_unverified"
+        ):
+            with selection._lease_legacy_source(root, pin):
+                pytest.fail("the replaced lock qualified the legacy registry")
+
+
+@pytest.fixture
+def release_selection(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+    from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+
+    release = _offline_build(_release_sources())
+    digest = sha256(release.manifest).hexdigest()
+    package = tmp_path / "package"
+    state = tmp_path / "state"
+    state.mkdir(mode=0o700)
+    owner = (os.geteuid(), os.getegid())
+    asset = stage._ControlReleaseHostAsset(
+        "/state/registry.json", ReleasePayloadSourceV2("registry.json", 0o600, b"pool")
+    )
+    with _release_stage(package) as (base, base_identity), _directory(tmp_path) as root:
+        os.fchmod(base, 0o755)
+        stage._install_approved_generation(
+            base,
+            base_identity,
+            release.manifest,
+            release.bundles,
+            expected_manifest_sha256=digest,
+            owner=owner,
+        )
+        with stage._lease_installation(base, base_identity, owner) as (
+            base,
+            journal,
+            _,
+        ):
+
+            def transition(*, rollback=False, scope=None):
+                return selection._transition_pool_selection(
+                    root,
+                    base,
+                    journal,
+                    owner,
+                    digest,
+                    asset,
+                    scope={"legacy": "approved"} if scope is None else scope,
+                    require_quiescence=lambda: None,
+                    rollback=rollback,
+                )
+
+            yield transition, package / "current-v2", state / "registry.json", digest
+
+
+def test_selection_reuses_the_same_committed_pool_and_reverts_it(release_selection):
+    transition, current, registry, digest = release_selection
+
+    transition()
+    original = _identity(registry)
+    assert current.readlink() == Path("generations") / digest
+    assert registry.read_bytes() == b"pool"
+    transition()
+    assert _identity(registry) == original
+
+    transition(rollback=True)
+    assert not current.is_symlink() and not registry.exists()
+    transition(rollback=True)
+
+
+def test_selection_can_revert_a_pool_if_pointer_publication_was_interrupted(
+    release_selection, monkeypatch
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, _ = release_selection
+
+    def interrupt(*_args, **_kwargs):
+        raise selection._InstallStageError("interrupted_selection")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selection, "_switch_active_generation", interrupt)
+        with pytest.raises(selection._InstallStageError, match="interrupted_selection"):
+            transition()
+    assert not current.is_symlink() and registry.read_bytes() == b"pool"
+    transition(rollback=True)
+    assert not current.is_symlink() and not registry.exists()
+
+
+def test_selection_keeps_the_pointer_when_the_owned_pool_was_replaced(
+    release_selection,
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, digest = release_selection
+    transition()
+    retained = registry.with_name("retained")
+    registry.rename(retained)
+    registry.touch(mode=0o600)
+    registry.write_bytes(b"pool")
+
+    with pytest.raises(
+        selection._InstallStageError, match="host_asset_recovery_conflict"
+    ):
+        transition(rollback=True)
+    assert current.readlink() == Path("generations") / digest
+    assert registry.read_bytes() == retained.read_bytes() == b"pool"
+
+
+def test_selection_cannot_claim_an_unrecorded_current_pointer(release_selection):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, digest = release_selection
+    current.symlink_to(Path("generations") / digest)
+    with pytest.raises(
+        selection._InstallStageError, match="pool_selection_receipt_unverified"
+    ):
+        transition()
+    assert current.readlink() == Path("generations") / digest
+    assert not registry.exists()

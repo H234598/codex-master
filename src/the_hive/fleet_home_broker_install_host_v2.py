@@ -67,6 +67,7 @@ from the_hive.fleet_root_system_commands import (
 
 _RECEIPT = "host-assets-v2.json"
 _POLICY_RECEIPT = "host-policy-v2.json"
+_POOL_SELECTION_RECEIPT = "host-pool-selection-v2.json"
 _LIMIT = 16 * 1024
 _POLICY_RECEIPT_LIMIT = 8 * 1024 * 1024
 _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
@@ -311,6 +312,9 @@ def _host_asset_transaction(
     expected_manifest_sha256: str,
     rollback: bool = False,
     require_quiescence: Callable[[], None] | None = None,
+    receipt_name: str = _RECEIPT,
+    authority: dict | None = None,
+    before_rollback: Callable[[], None] | None = None,
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Record each new inode durably before renaming it to a system path."""
     _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
@@ -327,13 +331,15 @@ def _host_asset_transaction(
             for asset in assets
         ],
     }
-    state = _read_receipt(journal, owner)
+    if authority is not None:
+        scope["authority"] = authority
+    state = _read_receipt(journal, owner, name=receipt_name)
     if state is None:
         if rollback:
             os.fsync(journal)
             return ()
         state = {"scope": scope, "owned": {}}
-        _write_receipt(journal, owner, state)
+        _write_receipt(journal, owner, state, name=receipt_name)
     if set(state) != {"scope", "owned"} or state["scope"] != scope:
         raise _InstallStageError("host_asset_receipt_unverified")
     owned = state["owned"]
@@ -355,11 +361,13 @@ def _host_asset_transaction(
             raise _InstallStageError("host_asset_recovery_required")
 
     if rollback:
+        if before_rollback is not None:
+            before_rollback()
         for target, record in reversed(tuple(owned.items())):
             if require_quiescence is not None:
                 require_quiescence()
             _rollback_asset(root, owner, by_target[target], record)
-        os.unlink(_RECEIPT, dir_fd=journal)
+        os.unlink(receipt_name, dir_fd=journal)
         os.fsync(journal)
         return ()
 
@@ -371,7 +379,7 @@ def _host_asset_transaction(
             "file": list(identity),
             "parent": list(_identity(os.fstat(parent))),
         }
-        _write_receipt(journal, owner, state)
+        _write_receipt(journal, owner, state, name=receipt_name)
         if require_quiescence is not None:
             require_quiescence()
 
@@ -381,7 +389,12 @@ def _host_asset_transaction(
 
 
 @contextmanager
-def _lease_prepared_host_install(expected_manifest_sha256: str, canary_mcs_pair: str):
+def _lease_prepared_host_install(
+    expected_manifest_sha256: str,
+    canary_mcs_pair: str,
+    *,
+    for_pool_selection: bool = False,
+):
     owner = (0, 0)
     if (
         (os.geteuid(), os.getegid()) != owner
@@ -407,7 +420,11 @@ def _lease_prepared_host_install(expected_manifest_sha256: str, canary_mcs_pair:
                     _,
                 ),
             ):
-                if _read_pointer_at(install, "current-v2", owner) is not None:
+                if not for_pool_selection and (
+                    _read_pointer_at(install, "current-v2", owner) is not None
+                    or _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
+                    is not None
+                ):
                     raise _InstallStageError(
                         "host_asset_recovery_requires_inactive_release"
                     )

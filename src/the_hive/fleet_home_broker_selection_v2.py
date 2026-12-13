@@ -1,0 +1,388 @@
+"""Root install owner for selecting the first V2 pool and release."""
+
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import fcntl
+from hashlib import sha256
+import json
+import os
+from pathlib import Path, PurePosixPath
+import re
+import stat
+
+from the_hive.dynamic_teamlead_a3_registry import _unique_registry_object
+from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.fleet_home_broker_install_host_v2 import (
+    _POLICY_RECEIPT,
+    _POLICY_RECEIPT_LIMIT,
+    _POOL_SELECTION_RECEIPT,
+    _host_asset_transaction,
+    _labeled_host_assets,
+    _lease_prepared_host_install,
+    _read_receipt,
+    _require_pid1_view,
+)
+from the_hive.fleet_home_broker_install_journal_v2 import (
+    _InstallJournalOwner,
+    _V2InstallActivationJournal,
+)
+from the_hive.fleet_home_broker_install_labels_v2 import (
+    _STATE_CONTEXT,
+    _STATE_PATH,
+    _label_boot_id,
+    _read_retained_labels,
+    _validate_retained_label_record,
+    _verify_retained_label_receipt,
+)
+from the_hive.fleet_home_broker_install_layout_v2 import (
+    _require_effective_layout_rules,
+    _require_host_layout,
+)
+from the_hive.fleet_home_broker_install_selinux_v2 import (
+    _POLICY_PACKAGE,
+    _lease_policy_store,
+)
+from the_hive.fleet_home_broker_install_stage_v2 import (
+    _CURRENT_POINTER,
+    _DIRECTORY_FLAGS,
+    _ControlReleaseHostAsset,
+    _InstallStageError,
+    _attest_host_asset_projection,
+    _identity,
+    _open_at,
+    _read_host_asset_pin,
+    _read_pointer_at,
+    _switch_active_generation,
+)
+from the_hive.fleet_registry import (
+    MAX_DOCUMENT_BYTES,
+    FleetSnapshot,
+    normalize_fleet_document,
+)
+from the_hive.fleet_registry_v2_migration import (
+    RegistryV2MigrationError,
+    _validated_prepared,
+)
+from the_hive.fleet_root_runtime_host import (
+    FleetRootRuntimeHost,
+    FleetRootRuntimeHostError,
+    RootQuiescenceWindow,
+)
+
+
+_LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
+
+
+@dataclass(frozen=True, slots=True)
+class LegacyFleetSourcePin:
+    directory: PurePosixPath
+    owner: tuple[int, int]
+    directory_identity: tuple[int, int]
+    mutation_lock_identity: tuple[int, int]
+    registry_lock_identity: tuple[int, int]
+    registry_identity: tuple[int, int]
+    registry_sha256: str
+
+
+def _legacy_source_metadata(
+    info: os.stat_result,
+    pin: LegacyFleetSourcePin,
+    identity: tuple[int, int],
+    *,
+    directory: bool = False,
+) -> None:
+    if (
+        _identity(info) != identity
+        or (info.st_uid, info.st_gid) != pin.owner
+        or (
+            stat.S_IFMT(info.st_mode),
+            stat.S_IMODE(info.st_mode),
+        )
+        != ((stat.S_IFDIR, 0o700) if directory else (stat.S_IFREG, 0o600))
+        or (not directory and info.st_nlink != 1)
+    ):
+        raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+
+
+@contextmanager
+def _legacy_directory_view(root: int, pin: LegacyFleetSourcePin) -> Iterator[int]:
+    with ExitStack() as descriptors:
+        parent = root
+        for component in pin.directory.parts[1:]:
+            parent = descriptors.enter_context(
+                _open_at(parent, component, _DIRECTORY_FLAGS)
+            )
+        _legacy_source_metadata(
+            os.fstat(parent), pin, pin.directory_identity, directory=True
+        )
+        yield parent
+
+
+@contextmanager
+def _lease_legacy_source(
+    root: int, pin: LegacyFleetSourcePin
+) -> Iterator[Callable[[], FleetSnapshot]]:
+    """Keep the original V1 mutation and registry locks through selection."""
+    if (
+        type(pin) is not LegacyFleetSourcePin
+        or type(pin.directory) is not PurePosixPath
+        or pin.directory.anchor != "/"
+        or len(pin.directory.parts) <= 1
+        or ".." in pin.directory.parts
+        or type(pin.registry_sha256) is not str
+        or re.fullmatch(r"[a-f0-9]{64}", pin.registry_sha256) is None
+    ):
+        raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+    files = (
+        ("mutation.lock", pin.mutation_lock_identity),
+        ("registry.lock", pin.registry_lock_identity),
+        ("registry.json", pin.registry_identity),
+    )
+    if len({identity for _, identity in files}) != len(files):
+        raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    with _legacy_directory_view(root, pin) as directory, ExitStack() as descriptors:
+        opened = {}
+        try:
+            for name, identity in files:
+                fd = descriptors.enter_context(_open_at(directory, name, flags))
+                _legacy_source_metadata(os.fstat(fd), pin, identity)
+                if name != "registry.json":
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                opened[name] = fd
+        except OSError:
+            raise _InstallStageError(_LEGACY_SOURCE_ERROR) from None
+
+        active = True
+
+        def read_source() -> FleetSnapshot:
+            if not active:
+                raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+            try:
+                registry = opened["registry.json"]
+                before = os.fstat(registry)
+                raw = os.pread(registry, MAX_DOCUMENT_BYTES + 1, 0)
+                after = os.fstat(registry)
+                if (
+                    not 0 < len(raw) <= MAX_DOCUMENT_BYTES
+                    or before.st_size != len(raw)
+                    or after.st_size != len(raw)
+                    or before.st_ctime_ns != after.st_ctime_ns
+                    or sha256(raw).hexdigest() != pin.registry_sha256
+                ):
+                    raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+                with _legacy_directory_view(root, pin) as named:
+                    for name, identity in files:
+                        _legacy_source_metadata(os.fstat(opened[name]), pin, identity)
+                        _legacy_source_metadata(
+                            os.stat(name, dir_fd=named, follow_symlinks=False),
+                            pin,
+                            identity,
+                        )
+                snapshot = normalize_fleet_document(
+                    json.loads(raw, object_pairs_hook=_unique_registry_object)
+                )
+                if type(snapshot) is not FleetSnapshot:
+                    raise _InstallStageError(_LEGACY_SOURCE_ERROR)
+                return snapshot
+            except (OSError, ValueError, RecursionError):
+                raise _InstallStageError(_LEGACY_SOURCE_ERROR) from None
+
+        read_source()
+        try:
+            yield read_source
+            read_source()
+        finally:
+            active = False
+
+
+def _transition_pool_selection(
+    root: int,
+    install: int,
+    journal: int,
+    owner: tuple[int, int],
+    release: str,
+    asset: _ControlReleaseHostAsset,
+    *,
+    scope: dict,
+    require_quiescence: Callable[[], None],
+    rollback: bool,
+) -> None:
+    """Use the package pointer as the commit point while both owners are locked."""
+    require_quiescence()
+    current = _read_pointer_at(install, _CURRENT_POINTER, owner)
+    receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
+    if current is not None and (current[0] != release or receipt is None):
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    if current is not None:
+        _read_host_asset_pin(root, asset, owner)
+
+    def unselect():
+        require_quiescence()
+        if _read_pointer_at(install, _CURRENT_POINTER, owner) != current:
+            raise _InstallStageError("stage_pointer_precondition_failed")
+        if current is not None:
+            _switch_active_generation(
+                install, _identity(os.fstat(install)), release, None, owner=owner
+            )
+
+    _host_asset_transaction(
+        root,
+        journal,
+        (asset,),
+        owner,
+        expected_manifest_sha256=release,
+        rollback=rollback,
+        require_quiescence=require_quiescence,
+        receipt_name=_POOL_SELECTION_RECEIPT,
+        authority=scope,
+        before_rollback=unselect if rollback else None,
+    )
+    if not rollback and current is None:
+        require_quiescence()
+        _switch_active_generation(
+            install, _identity(os.fstat(install)), None, release, owner=owner
+        )
+
+
+def _require_selected_host_assets(
+    root: int,
+    install: int,
+    journal: int,
+    assets: tuple,
+    tree: dict,
+    release: str,
+    canary_mcs_pair: str,
+) -> None:
+    _require_host_layout(root, canary_mcs_pair)
+    _require_effective_layout_rules(root)
+    package = tree.get(("systemd", "selinux"), {}).get(_POLICY_PACKAGE)
+    if package is None:
+        raise _InstallStageError("pool_selection_host_policy_unverified")
+    owner = (0, 0)
+    policy_digest = sha256(package.data).hexdigest()
+    scope = {
+        "root": list(_identity(os.fstat(root))),
+        "release": release,
+        "package": policy_digest,
+    }
+    receipt = _read_receipt(
+        journal, owner, name=_POLICY_RECEIPT, limit=_POLICY_RECEIPT_LIMIT
+    )
+    if receipt is None or receipt.get("scope") != scope:
+        raise _InstallStageError("pool_selection_host_policy_unverified")
+    retained = receipt.get("retained")
+    _validate_retained_label_record(retained)
+    if retained["boot_id"] != _label_boot_id():
+        raise _InstallStageError("pool_selection_host_policy_unverified")
+    observed = _read_retained_labels(root, install, release, tree)
+    _verify_retained_label_receipt(observed, retained["nodes"])
+    if any(label.observed != label.required for label in observed.values()):
+        raise _InstallStageError("pool_selection_host_policy_unverified")
+    with _lease_policy_store() as store:
+        if not store.contains(policy_digest):
+            raise _InstallStageError("pool_selection_host_policy_unverified")
+    _attest_host_asset_projection(
+        root, _labeled_host_assets(assets, receipt.get("contexts"))
+    )
+
+
+def apply_prepared_control_release_pool_selection(
+    *,
+    expected_manifest_sha256: str,
+    canary_mcs_pair: str,
+    legacy: LegacyFleetSourcePin,
+    state_owner: _InstallJournalOwner,
+    prepared: object,
+    host: FleetRootRuntimeHost | None = None,
+    window: RootQuiescenceWindow | None = None,
+    rollback: bool = False,
+) -> None:
+    """Select the first pool under both owner locks while all V2 units are masked.
+
+    The caller holds the actual admission stop. Installed units are enabled
+    and the V1 owner retired only by the surrounding release procedure.
+    """
+    owner = (0, 0)
+    if (
+        (os.geteuid(), os.getegid()) != owner
+        or type(legacy) is not LegacyFleetSourcePin
+        or type(rollback) is not bool
+        or (not rollback and type(host) is not FleetRootRuntimeHost)
+    ):
+        raise _InstallStageError("pool_selection_scope_unverified")
+    try:
+        migration, encoded = _validated_prepared(prepared)
+        if len(encoded) > MAX_DOCUMENT_BYTES:
+            raise _InstallStageError("pool_selection_scope_unverified")
+    except RegistryV2MigrationError:
+        raise _InstallStageError("pool_selection_scope_unverified") from None
+    journal_owner = _V2InstallActivationJournal(Path(_STATE_PATH), owner=state_owner)
+    asset = _ControlReleaseHostAsset(
+        f"{_STATE_PATH}/registry.json",
+        ReleasePayloadSourceV2("registry.json", 0o600, encoded),
+        _STATE_CONTEXT.encode("ascii"),
+    )
+    scope = {
+        "legacy_root": list(legacy.directory_identity),
+        "legacy_locks": [
+            list(legacy.mutation_lock_identity),
+            list(legacy.registry_lock_identity),
+        ],
+        "legacy_file": list(legacy.registry_identity),
+        "legacy_bytes": legacy.registry_sha256,
+        "legacy_snapshot": migration.source_digest,
+        "state_root": list(state_owner.root_identity),
+        "state_lock": list(state_owner.lock_identity),
+    }
+    with (
+        _lease_prepared_host_install(
+            expected_manifest_sha256, canary_mcs_pair, for_pool_selection=True
+        ) as (root, install, journal, assets, tree, require_masks),
+        ExitStack() as locks,
+    ):
+        _require_pid1_view(root)
+        if not rollback:
+            _require_selected_host_assets(
+                root,
+                install,
+                journal,
+                assets,
+                tree,
+                expected_manifest_sha256,
+                canary_mcs_pair,
+            )
+            read_source = locks.enter_context(_lease_legacy_source(root, legacy))
+        state = journal_owner._state
+        locks.enter_context(
+            state.existing_pinned_locked(
+                state_owner.lock_identity, exclusive=True, nonblocking=True
+            )
+        )
+        if not rollback:
+            locks.enter_context(host._lock)
+
+        def verify_owners():
+            require_masks()
+            state._verify_held_existing_locks()
+            if not rollback and (
+                read_source() != migration.source
+                or host._probe_quiescence_locked(window) != migration.quiescence_after
+            ):
+                raise _InstallStageError("pool_selection_scope_unverified")
+
+        try:
+            _transition_pool_selection(
+                root,
+                install,
+                journal,
+                owner,
+                expected_manifest_sha256,
+                asset,
+                scope=scope,
+                require_quiescence=verify_owners,
+                rollback=rollback,
+            )
+        except FleetRootRuntimeHostError:
+            raise _InstallStageError("pool_selection_scope_unverified") from None
