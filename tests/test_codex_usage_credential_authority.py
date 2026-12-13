@@ -714,7 +714,12 @@ def test_operator_qualifies_distinct_openai_profiles_using_one_raw_read_per_file
     tmp_path, monkeypatch
 ):
     profiles_root, key_path, first = _authority_layout(tmp_path)
-    first_raw = _openai_fixture("fixture-backend-first")
+    first_document = json.loads(_openai_fixture("fixture-backend-first"))
+    first_document["tokens"].update(
+        login_owner_id="completed-login",
+        oauth_provenance={"issuer": "https://auth.openai.com", "client_id": "fixture-client"},
+    )
+    first_raw = json.dumps(first_document).encode()
     second_raw = _openai_fixture(
         "fixture-backend-second", can_refresh=False, mode="oauth"
     )
@@ -759,6 +764,31 @@ def test_operator_qualifies_distinct_openai_profiles_using_one_raw_read_per_file
             assert binding.binding_id == f"hmac-sha256:{digest}"
         assert "fixture-backend" not in repr(results)
         assert "fixture-access-token" not in repr(results)
+        with pytest.raises(CredentialAuthorityError, match="invalid_auth_json"):
+            validate_openai_auth_json(first_raw, expected_account_id="fixture-backend-first")
+    finally:
+        authority.close()
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"login_owner_id": []},
+        {"oauth_provenance": {"issuer": "https://auth.openai.com"}},
+        {"oauth_provenance": {"issuer": "https://auth.openai.com", "client_id": False}},
+        {"unknown_login_field": "fixture-value"},
+    ],
+)
+def test_operator_rejects_malformed_or_unknown_profile_login_metadata(tmp_path, metadata):
+    profiles_root, key_path, auth = _authority_layout(tmp_path)
+    document = json.loads(_openai_fixture("fixture-backend-first"))
+    document["tokens"].update(metadata)
+    auth.write_bytes(json.dumps(document).encode())
+    authority = _open_authority(profiles_root, key_path)
+    entry = _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True)
+    try:
+        with pytest.raises(CredentialAuthorityError, match="invalid_auth_json"):
+            authority._qualify_openai_profile_batch((entry,))
     finally:
         authority.close()
 
@@ -979,7 +1009,11 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     profiles_root, key_path, _ = _authority_layout(tmp_path)
     source_document = json.loads(_openai_fixture("fixture-backend-first"))
     source_document["last_refresh"] = "2026-12-12T20:20:00Z"
-    source_document["tokens"]["id_token"] = "fixture-id-token"
+    source_document["tokens"].update(
+        id_token="fixture-id-token",
+        login_owner_id="completed-login",
+        oauth_provenance={"issuer": "https://auth.openai.com", "client_id": "fixture-client"},
+    )
     raw = json.dumps(source_document).encode()
     source = _add_batch_profile(profiles_root, "GPT1", raw)
     authority = _open_authority(profiles_root, key_path)
@@ -1132,6 +1166,8 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
         )
         assert source.read_bytes() == raw
         source_document["tokens"]["refresh_token"] = ""
+        del source_document["tokens"]["login_owner_id"]
+        del source_document["tokens"]["oauth_provenance"]
         assert json.loads(projected.read_bytes()) == source_document
         with pytest.raises(
             CredentialAuthorityError, match="credential_stage_unverified"

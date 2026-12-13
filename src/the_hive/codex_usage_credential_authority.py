@@ -35,6 +35,7 @@ _PROVIDER = "openai_chatgpt"
 _STATE_DIRECTORY_BACKING_ID = 65534
 _AUTH_FIELDS = frozenset({"OPENAI_API_KEY", "auth_mode", "last_refresh", "tokens"})
 _TOKEN_FIELDS = frozenset({"access_token", "account_id", "id_token", "refresh_token"})
+_PROFILE_LOGIN_FIELDS = frozenset({"login_owner_id", "oauth_provenance"})
 _ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}\Z")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -218,6 +219,26 @@ def validate_openai_auth_json(
 ) -> bytes:
     """Validate account identity and return bounded canonical credential JSON."""
 
+    return _validate_openai_auth_json(
+        value, expected_account_id=expected_account_id, profile_source=False
+    )
+
+
+def _validate_profile_login_metadata(tokens: dict[str, object]) -> None:
+    login_owner = tokens.pop("login_owner_id", None)
+    if login_owner is not None:
+        _auth_text(login_owner, maximum=256)
+    provenance = tokens.pop("oauth_provenance", None)
+    if provenance is not None:
+        if type(provenance) is not dict or set(provenance) != {"issuer", "client_id"}:
+            _fail("invalid_auth_json")
+        _auth_text(provenance["issuer"], maximum=512)
+        _auth_text(provenance["client_id"], maximum=256)
+
+
+def _validate_openai_auth_json(
+    value: bytes | bytearray, *, expected_account_id: str, profile_source: bool
+) -> bytes:
     if (
         type(value) not in {bytes, bytearray}
         or not 1 <= len(value) <= MAX_AUTH_BYTES
@@ -246,10 +267,11 @@ def validate_openai_auth_json(
     ):
         _fail("invalid_auth_json")
     tokens = document["tokens"]
-    if not {"access_token", "account_id"}.issubset(tokens) or not set(tokens).issubset(
-        _TOKEN_FIELDS
-    ):
+    allowed_tokens = _TOKEN_FIELDS | _PROFILE_LOGIN_FIELDS if profile_source else _TOKEN_FIELDS
+    if not {"access_token", "account_id"}.issubset(tokens) or not set(tokens) <= allowed_tokens:
         _fail("invalid_auth_json")
+    if profile_source:
+        _validate_profile_login_metadata(tokens)
     account_id = _auth_text(tokens["account_id"], maximum=256)
     if _ACCOUNT_ID_RE.fullmatch(account_id) is None:
         _fail("invalid_auth_json")
@@ -315,11 +337,12 @@ def _validate_openai_profile_batch(
 def _qualify_openai_profile_auth(
     auth_bytes: bytes, entry: _OpenAIProfileQualificationInput
 ) -> dict[str, object]:
-    # Parse the canonical result only for the extra batch requirements. The
-    # binding itself is still computed from the untouched FD-pinned bytes.
+    # Keep Codex's login metadata with its profile owner. The HMAC still binds
+    # the complete, untouched bytes from the profile descriptor.
     document = json.loads(
-        validate_openai_auth_json(
-            auth_bytes, expected_account_id=entry.expected_backend_account_id
+        _validate_openai_auth_json(
+            auth_bytes, expected_account_id=entry.expected_backend_account_id,
+            profile_source=True,
         )
     )
     if document.get("OPENAI_API_KEY") is not None:
