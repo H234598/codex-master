@@ -1212,6 +1212,12 @@ def test_install_owner_stages_approved_package_without_changing_current(tmp_path
                 *args, expected_manifest_sha256="e" * 64, owner=owner
             )
         assert not list(base.iterdir())
+        with stage._lease_installation(descriptor, identity, owner):
+            with pytest.raises(stage._InstallStageError, match="stage_install_owner_busy"):
+                stage._install_approved_generation(
+                    *args, expected_manifest_sha256=digest, owner=owner
+                )
+        assert not (base / "generations").exists()
 
         assert stage._install_approved_generation(
             *args, expected_manifest_sha256=digest, owner=owner
@@ -1252,3 +1258,27 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
     (tmp_path / "codex-master-control-v2-systemd-units.zip").write_bytes(b"other")
     with pytest.raises(ValueError):
         read_approved(str(tmp_path), digest)
+
+
+def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    release = _offline_build(_release_sources())
+    digest = hashlib.sha256(release.manifest).hexdigest()
+    base = tmp_path / "installed"
+    with _release_stage(base) as (descriptor, identity):
+        os.fchmod(descriptor, 0o755)
+        pointer = base / "current-v2"
+        target = Path("generations") / digest
+        pointer.symlink_to(target)
+        with pytest.raises(stage._InstallStageError, match="stage_pointer_precondition"):
+            stage._install_approved_generation(
+                descriptor,
+                identity,
+                release.manifest,
+                release.bundles,
+                expected_manifest_sha256=digest,
+                owner=(os.geteuid(), os.getegid()),
+            )
+        assert pointer.readlink() == target
+        assert not (base / target).exists()

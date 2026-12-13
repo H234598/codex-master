@@ -873,7 +873,12 @@ def _members_of_pinned_bundles(
 
 @contextmanager
 def _install_child(
-    parent: int, name: str, mode: int, owner: _Identity, *, previous_mode: int | None = None
+    parent: int,
+    name: str,
+    mode: int,
+    owner: _Identity,
+    *,
+    previous_mode: int | None = None,
 ) -> Iterator[tuple[int, _Identity]]:
     created = False
     try:
@@ -887,7 +892,8 @@ def _install_child(
         if created:
             os.fchmod(child, mode)
             os.fsync(child)
-        expected_mode = previous_mode if stat.S_IMODE(info.st_mode) == previous_mode else mode
+        observed_mode = stat.S_IMODE(os.fstat(child).st_mode)
+        expected_mode = observed_mode if observed_mode == previous_mode else mode
         _require_directory(child, owner, identity, expected_mode)
         if (
             info.st_dev != os.fstat(parent).st_dev
@@ -899,6 +905,30 @@ def _install_child(
         yield child, identity
         if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
             raise _InstallStageError("stage_directory_unverified")
+
+
+@contextmanager
+def _lease_installation(
+    base_fd: int, base_identity: _Identity, owner: _Identity
+) -> Iterator[tuple[int, int, _Identity]]:
+    if (os.geteuid(), os.getegid()) != owner:
+        raise _InstallStageError("stage_directory_unverified")
+    # A new file description makes separate calls mutually exclusive even if
+    # they were given the same borrowed directory descriptor.
+    with _open_at(base_fd, ".", _DIRECTORY_FLAGS) as base:
+        mode = stat.S_IMODE(os.fstat(base).st_mode)
+        if mode not in (0o555, _PUBLISHED_DIRECTORY_MODE):
+            raise _InstallStageError("stage_directory_unverified")
+        _require_directory(base, owner, base_identity, mode)
+        with _install_child(base, ".install-v2", _DIRECTORY_MODE, owner) as (
+            staging,
+            staging_identity,
+        ):
+            try:
+                fcntl.flock(staging, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise _InstallStageError("stage_install_owner_busy") from None
+            yield base, staging, staging_identity
 
 
 def _install_approved_generation(
@@ -928,25 +958,21 @@ def _install_approved_generation(
 
     digest = expected_manifest_sha256
     try:
-        with _open_at(base_fd, ".", _DIRECTORY_FLAGS) as base:
-            mode = stat.S_IMODE(os.fstat(base).st_mode)
-            if mode not in (0o555, _PUBLISHED_DIRECTORY_MODE):
-                raise _InstallStageError("stage_directory_unverified")
-            _require_directory(base, owner, base_identity, mode)
-            try:
-                fcntl.flock(base, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except BlockingIOError:
-                raise _InstallStageError("stage_install_owner_busy") from None
-            with (
-                _install_child(base, "generations", _PUBLISHED_DIRECTORY_MODE, owner)
-                as (generations, generations_identity),
-                _install_child(base, ".install-v2", _DIRECTORY_MODE, owner)
-                as (staging, staging_identity),
+        with _lease_installation(base_fd, base_identity, owner) as (
+            base,
+            staging,
+            staging_identity,
+        ):
+            current = _read_pointer_at(base, _CURRENT_POINTER, owner)
+            with _install_child(base, "generations", _PUBLISHED_DIRECTORY_MODE, owner) as (
+                generations,
+                generations_identity,
             ):
                 try:
                     os.stat(digest, dir_fd=generations, follow_symlinks=False)
                 except FileNotFoundError:
-                    pass
+                    if current is not None and current[0] == digest:
+                        raise _InstallStageError("stage_pointer_precondition_failed")
                 else:
                     _require_published_generation(generations, digest, owner)
                     os.fsync(generations)
@@ -964,6 +990,8 @@ def _install_approved_generation(
                         owner=owner,
                         publish_ready=True,
                     )
+                    if _read_pointer_at(base, _CURRENT_POINTER, owner) != current:
+                        raise _InstallStageError("stage_pointer_precondition_failed")
                     return _publish_prepared_generation(
                         prepared,
                         staging,
@@ -1176,7 +1204,7 @@ def switch_control_release_v2_generation(
     expected_current: str | None,
     incoming: str | None,
 ) -> None:
-    """Switch or restore the active pointer under the exclusive install lock.
+    """Switch or restore the active pointer using the package owner's lock.
 
     The install owner qualifies the rollback target and persists the intended
     transition first. This operation fully revalidates the incoming generation.
@@ -1185,8 +1213,10 @@ def switch_control_release_v2_generation(
     An absent incoming generation restores the uninstalled pointer state.
     """
     try:
-        _switch_active_generation(
-            base_fd, base_identity, expected_current, incoming, owner=(0, 0)
-        )
+        owner = (0, 0)
+        with _lease_installation(base_fd, base_identity, owner) as (base, _, _):
+            _switch_active_generation(
+                base, base_identity, expected_current, incoming, owner=owner
+            )
     except (OSError, FleetHomeV2CutoverError):
         raise _InstallStageError("stage_pointer_switch_unconfirmed") from None
