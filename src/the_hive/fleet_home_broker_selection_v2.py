@@ -83,6 +83,7 @@ from the_hive.fleet_root_runtime_host import (
 _LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
 _POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
 _ROLLBACK_RECEIPT_ERROR = "host_asset_receipt_unverified"
+_SPAWN_ADMISSION_LOCK = "spawn-admission.lock"
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,6 +95,8 @@ class LegacyFleetSourcePin:
     registry_lock_identity: tuple[int, int]
     registry_identity: tuple[int, int]
     registry_sha256: str
+    admission_directory_identity: tuple[int, int]
+    admission_lock_identity: tuple[int, int]
 
 
 def _legacy_source_metadata(
@@ -117,15 +120,20 @@ def _legacy_source_metadata(
 
 
 @contextmanager
-def _legacy_directory_view(root: int, pin: LegacyFleetSourcePin) -> Iterator[int]:
+def _legacy_directory_view(
+    root: int,
+    path: PurePosixPath,
+    pin: LegacyFleetSourcePin,
+    identity: tuple[int, int],
+) -> Iterator[int]:
     with ExitStack() as descriptors:
         parent = root
-        for component in pin.directory.parts[1:]:
+        for component in path.parts[1:]:
             parent = descriptors.enter_context(
                 _open_at(parent, component, _DIRECTORY_FLAGS)
             )
         _legacy_source_metadata(
-            os.fstat(parent), pin, pin.directory_identity, directory=True
+            os.fstat(parent), pin, identity, directory=True
         )
         yield parent
 
@@ -134,29 +142,47 @@ def _legacy_directory_view(root: int, pin: LegacyFleetSourcePin) -> Iterator[int
 def _lease_legacy_source(
     root: int, pin: LegacyFleetSourcePin
 ) -> Iterator[Callable[[], FleetSnapshot]]:
-    """Keep the original V1 mutation and registry locks through selection."""
+    """Keep the V1 writers and spawn admission stopped through selection."""
     if (
         type(pin) is not LegacyFleetSourcePin
         or type(pin.directory) is not PurePosixPath
         or pin.directory.anchor != "/"
         or len(pin.directory.parts) <= 1
+        or pin.directory.name != "fleet"
         or ".." in pin.directory.parts
         or type(pin.registry_sha256) is not str
         or re.fullmatch(r"[a-f0-9]{64}", pin.registry_sha256) is None
     ):
         raise _InstallStageError(_LEGACY_SOURCE_ERROR)
-    files = (
-        ("mutation.lock", pin.mutation_lock_identity),
-        ("registry.lock", pin.registry_lock_identity),
-        ("registry.json", pin.registry_identity),
+    paths = (
+        (pin.directory, pin.directory_identity),
+        (pin.directory.parent / "locks", pin.admission_directory_identity),
     )
-    if len({identity for _, identity in files}) != len(files):
+    files = (
+        (0, "mutation.lock", pin.mutation_lock_identity),
+        (0, "registry.lock", pin.registry_lock_identity),
+        (0, "registry.json", pin.registry_identity),
+        (1, _SPAWN_ADMISSION_LOCK, pin.admission_lock_identity),
+    )
+    if (
+        pin.directory_identity == pin.admission_directory_identity
+        or len({identity for _, _, identity in files}) != len(files)
+    ):
         raise _InstallStageError(_LEGACY_SOURCE_ERROR)
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-    with _legacy_directory_view(root, pin) as directory, ExitStack() as descriptors:
+    with ExitStack() as descriptors:
         opened = {}
         try:
-            for name, identity in files:
+            directories = tuple(
+                descriptors.enter_context(
+                    _legacy_directory_view(root, path, pin, identity)
+                )
+                for path, identity in paths
+            )
+            for index, name, identity in files:
+                directory = directories[index]
+                if identity[0] != os.fstat(directory).st_dev:
+                    raise _InstallStageError(_LEGACY_SOURCE_ERROR)
                 fd = descriptors.enter_context(_open_at(directory, name, flags))
                 _legacy_source_metadata(os.fstat(fd), pin, identity)
                 if name != "registry.json":
@@ -183,11 +209,17 @@ def _lease_legacy_source(
                     or sha256(raw).hexdigest() != pin.registry_sha256
                 ):
                     raise _InstallStageError(_LEGACY_SOURCE_ERROR)
-                with _legacy_directory_view(root, pin) as named:
-                    for name, identity in files:
+                with ExitStack() as views:
+                    named = tuple(
+                        views.enter_context(
+                            _legacy_directory_view(root, path, pin, identity)
+                        )
+                        for path, identity in paths
+                    )
+                    for index, name, identity in files:
                         _legacy_source_metadata(os.fstat(opened[name]), pin, identity)
                         _legacy_source_metadata(
-                            os.stat(name, dir_fd=named, follow_symlinks=False),
+                            os.stat(name, dir_fd=named[index], follow_symlinks=False),
                             pin,
                             identity,
                         )
@@ -292,17 +324,25 @@ def _rebind_pool_rollback(receipt: dict, expected: dict, target: str) -> dict:
     if (
         type(boot) is not str
         or _BOOT_ID.fullmatch(boot) is None
-        or boot == current.get("boot")
     ):
         raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
 
-    rebound = {**previous, "boot": current["boot"]}
-    _rollback_source_device(previous.get("legacy_source"), current["legacy_source"])
-    rebound["legacy_source"] = current["legacy_source"]
-    old_device, device = _rollback_source_device(
-        previous.get("state_source"), current["state_source"]
-    )
-    rebound["state_source"] = current["state_source"]
+    rebound = dict(previous)
+    if "legacy_admission" in current and "legacy_admission" not in previous:
+        # Older receipts did not record the admission lock. The current caller
+        # still holds and verifies the real legacy lock before any rollback.
+        rebound["legacy_admission"] = current["legacy_admission"]
+    state_device = current["state_source"]["objects"][0][0]
+    old_device = device = state_device
+    if boot != current["boot"]:
+        groups = ("legacy_source", "legacy_admission", "state_source")
+        for field in groups:
+            if field in previous and field in current:
+                devices = _rollback_source_device(previous[field], current[field])
+                rebound[field] = current[field]
+                if field == "state_source":
+                    old_device, device = devices
+        rebound["boot"] = current["boot"]
     if {**previous_scope, "authority": rebound} != expected:
         raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
 
@@ -410,6 +450,7 @@ def _transition_pool_selection(
     if current is None:
         if _read_pointer_at(install, marker[0], owner) != expected:
             raise _InstallStageError("pool_selection_receipt_unverified")
+        require_quiescence()
         filesystem.rename_noreplace_at(install, marker[0], _CURRENT_POINTER)
     _confirm_pointer(install, owner, expected)
 
@@ -526,12 +567,21 @@ def apply_prepared_control_release_pool_selection(
                 state_owner,
             )
         with (
-            _legacy_directory_view(root, legacy) as legacy_directory,
+            _legacy_directory_view(
+                root, legacy.directory, legacy, legacy.directory_identity
+            ) as legacy_directory,
+            _legacy_directory_view(
+                root,
+                legacy.directory.parent / "locks",
+                legacy,
+                legacy.admission_directory_identity,
+            ) as admission_directory,
             _lease_parent(root, asset.target, owner) as (state_directory, _),
         ):
             if _identity(os.fstat(state_directory)) != state_owner.root_identity:
                 raise _InstallStageError("pool_selection_scope_unverified")
             legacy_volume = _state_volume(legacy_directory)
+            admission_volume = _state_volume(admission_directory)
             state_volume = _state_volume(state_directory)
         scope = {
             "boot": _label_boot_id(),
@@ -548,6 +598,15 @@ def apply_prepared_control_release_pool_selection(
             },
             "legacy_bytes": legacy.registry_sha256,
             "legacy_snapshot": migration.source_digest,
+            "legacy_admission": {
+                "volume": (
+                    list(admission_volume) if admission_volume is not None else None
+                ),
+                "objects": [
+                    list(legacy.admission_directory_identity),
+                    list(legacy.admission_lock_identity),
+                ],
+            },
             "state_source": {
                 "volume": list(state_volume) if state_volume is not None else None,
                 "objects": [

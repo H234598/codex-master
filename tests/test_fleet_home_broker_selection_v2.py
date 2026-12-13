@@ -32,8 +32,11 @@ def _identity(path):
 
 
 def _legacy_source(root):
-    legacy = root / "legacy"
+    legacy = root / "fleet"
     legacy.mkdir(mode=0o700)
+    locks = root / "locks"
+    locks.mkdir(mode=0o700)
+    (locks / "spawn-admission.lock").touch(mode=0o600)
     for name in ("mutation.lock", "registry.lock", "registry.json"):
         (legacy / name).touch(mode=0o600)
     snapshot = source_snapshot()
@@ -44,30 +47,78 @@ def _legacy_source(root):
 
 def _source_pin(selection, legacy, raw):
     return selection.LegacyFleetSourcePin(
-        directory=PurePosixPath("/legacy"),
+        directory=PurePosixPath("/fleet"),
         owner=(os.geteuid(), os.getegid()),
         directory_identity=_identity(legacy),
         mutation_lock_identity=_identity(legacy / "mutation.lock"),
         registry_lock_identity=_identity(legacy / "registry.lock"),
         registry_identity=_identity(legacy / "registry.json"),
         registry_sha256=sha256(raw).hexdigest(),
+        admission_directory_identity=_identity(legacy.parent / "locks"),
+        admission_lock_identity=_identity(legacy.parent / "locks" / "spawn-admission.lock"),
     )
 
 
-def test_legacy_source_reader_holds_both_existing_writer_locks(tmp_path):
+def test_legacy_source_reader_holds_writer_and_spawn_admission_locks(tmp_path):
     from the_hive import fleet_home_broker_selection_v2 as selection
 
     legacy, snapshot, raw = _legacy_source(tmp_path)
     pin = _source_pin(selection, legacy, raw)
+    admission = tmp_path / "locks" / "spawn-admission.lock"
+    lock_paths = (legacy / "mutation.lock", legacy / "registry.lock", admission)
     with _directory(tmp_path) as root:
         with selection._lease_legacy_source(root, pin) as read_source:
             assert read_source() == snapshot
-            for name in ("mutation.lock", "registry.lock"):
-                with (legacy / name).open("rb") as contender:
+            for path in lock_paths:
+                with path.open("rb") as contender:
                     with pytest.raises(BlockingIOError):
                         fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        with (legacy / "registry.lock").open("rb") as contender:
-            fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for path in lock_paths:
+            with path.open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def test_legacy_source_reader_refuses_when_spawn_admission_is_held(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    admission = tmp_path / "locks" / "spawn-admission.lock"
+    with _directory(tmp_path) as root, admission.open("rb") as incumbent:
+        fcntl.flock(incumbent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(
+            selection._InstallStageError, match="legacy_registry_source_unverified"
+        ):
+            with selection._lease_legacy_source(root, pin):
+                pytest.fail("the migration entered while a legacy start held admission")
+        for name in ("mutation.lock", "registry.lock"):
+            with (legacy / name).open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+@pytest.mark.parametrize("replace_directory", [False, True])
+def test_legacy_source_reader_rechecks_admission_identity(tmp_path, replace_directory):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    legacy, snapshot, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    locks = tmp_path / "locks"
+    admission = locks / "spawn-admission.lock"
+    with _directory(tmp_path) as root:
+        with pytest.raises(
+            selection._InstallStageError, match="legacy_registry_source_unverified"
+        ):
+            with selection._lease_legacy_source(root, pin) as read_source:
+                assert read_source() == snapshot
+                if replace_directory:
+                    replacement = locks.with_name("displaced")
+                    locks.rename(replacement)
+                    locks.mkdir(mode=0o700)
+                    (replacement / admission.name).rename(admission)
+                else:
+                    admission.rename(admission.with_name("displaced"))
+                    admission.touch(mode=0o600)
+                read_source()
 
 
 def test_legacy_source_reader_detects_content_change_at_the_same_generation(tmp_path):
@@ -172,8 +223,11 @@ def test_selection_reuses_the_same_committed_pool_and_reverts_it(release_selecti
         "same_boot",
         "other_subvolume",
         "other_legacy_inode",
+        "other_admission_inode",
         "unproven_volume",
         "foreign_pool",
+        "older_receipt_without_admission",
+        "older_same_boot_receipt",
     ],
 )
 def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
@@ -187,7 +241,7 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
     state_device, state_inode = _identity(registry.parent)
     scope = {
         "boot": boot,
-        "legacy_path": "/legacy",
+        "legacy_path": "/fleet",
         "legacy_owner": [1000, 1000],
         "legacy_source": {
             "volume": ["1" * 32, 258, "2" * 32],
@@ -195,6 +249,10 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
         },
         "legacy_bytes": "3" * 64,
         "legacy_snapshot": "4" * 64,
+        "legacy_admission": {
+            "volume": ["1" * 32, 258, "2" * 32],
+            "objects": [[108, 310], [108, 311]],
+        },
         "state_source": {
             "volume": ["1" * 32, 259, "5" * 32],
             "objects": [[state_device, state_inode], [state_device, state_inode + 1]],
@@ -206,18 +264,23 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
     receipt = current.parent / ".install-v2" / "host-pool-selection-v2.json"
     previous = json.loads(receipt.read_bytes())
     authority = previous["scope"]["authority"]
-    if change != "same_boot":
+    if change not in {"same_boot", "older_same_boot_receipt"}:
         authority["boot"] = previous_boot
-    for group in ("state_source", "legacy_source"):
-        for identity in authority[group]["objects"]:
-            identity[0] += 1
-    for identity in previous["owned"]["/state/registry.json"].values():
-        if type(identity) is list:
-            identity[0] += 1
+    if change != "older_same_boot_receipt":
+        for group in ("state_source", "legacy_source", "legacy_admission"):
+            for identity in authority[group]["objects"]:
+                identity[0] += 1
+        for identity in previous["owned"]["/state/registry.json"].values():
+            if type(identity) is list:
+                identity[0] += 1
+    if change in {"older_receipt_without_admission", "older_same_boot_receipt"}:
+        del authority["legacy_admission"]
     if change == "other_subvolume":
         authority["state_source"]["volume"][2] = "6" * 32
     if change == "other_legacy_inode":
         authority["legacy_source"]["objects"][1][1] += 1
+    if change == "other_admission_inode":
+        authority["legacy_admission"]["objects"][1][1] += 1
     if change == "foreign_pool":
         registry.rename(registry.with_name("displaced"))
         registry.touch(mode=0o600)
@@ -226,7 +289,7 @@ def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
         json.dumps(previous, sort_keys=True, separators=(",", ":")) + "\n"
     )
 
-    if change == "device_only":
+    if change in {"device_only", "older_receipt_without_admission", "older_same_boot_receipt"}:
         transition(rollback=True, scope=scope)
         assert not current.is_symlink() and not registry.exists()
         assert not receipt.exists()
