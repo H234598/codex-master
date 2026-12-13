@@ -12,6 +12,8 @@ from pathlib import Path
 import pickle
 import runpy
 import stat
+import subprocess
+import sys
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
 import pytest
@@ -1400,6 +1402,31 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
     (tmp_path / "codex-master-control-v2-systemd-units.zip").write_bytes(b"other")
     with pytest.raises(ValueError):
         read_approved(str(tmp_path), digest)
+
+
+def test_root_entry_keeps_native_policy_diagnostics_out_of_json():
+    script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
+    program = """
+import ctypes
+import os
+import runpy
+import sys
+
+operator = runpy.run_path(sys.argv[1])
+with operator['_operator_diagnostics']():
+    print('Python diagnostic')
+    os.write(1, b'file descriptor diagnostic\\n')
+    ctypes.CDLL(None).puts(b'native diagnostic')
+print('{"status":"prepared"}')
+"""
+    result = subprocess.run(
+        [sys.executable, "-ISB", "-c", program, str(script)],
+        check=True, capture_output=True, text=True, timeout=10,
+    )
+    assert json.loads(result.stdout) == {"status": "prepared"}
+    assert set(result.stderr.splitlines()) == {
+        "Python diagnostic", "file descriptor diagnostic", "native diagnostic",
+    }
 
 
 def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path):

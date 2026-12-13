@@ -3,6 +3,7 @@
 
 import argparse
 from contextlib import contextmanager
+import ctypes
 import fcntl
 from hashlib import sha256
 import json
@@ -111,6 +112,27 @@ def _configure_host(archives, expected_manifest_sha256, canary_mcs_pair, *, roll
         )
 
 
+@contextmanager
+def _operator_diagnostics():
+    """Keep policy-manager diagnostics out of the operator's JSON receipt."""
+    flush_native = ctypes.CDLL(None).fflush
+    flush_native.argtypes = (ctypes.c_void_p,)
+    flush_native.restype = ctypes.c_int
+    sys.stdout.flush()
+    flush_native(None)
+    stdout = os.dup(1)
+    try:
+        os.dup2(2, 1)
+        try:
+            yield
+        finally:
+            sys.stdout.flush()
+            flush_native(None)
+    finally:
+        os.dup2(stdout, 1)
+        os.close(stdout)
+
+
 def main():
     parser = argparse.ArgumentParser(prog="the-hive-home-broker-release-v2")
     parser.add_argument("phase", choices=("prepare", "host-install", "host-rollback"))
@@ -143,9 +165,10 @@ def main():
 
     rollback = args.phase == "host-rollback"
     try:
-        pins = _configure_host(
-            archives, args.manifest_sha256, args.canary_mcs_pair, rollback=rollback
-        )
+        with _operator_diagnostics():
+            pins = _configure_host(
+                archives, args.manifest_sha256, args.canary_mcs_pair, rollback=rollback
+            )
     except (OSError, ValueError, ImportError, RuntimeError) as err:
         result = {"status": "broker_install_host_configuration_unconfirmed"}
         reason = str(err)
