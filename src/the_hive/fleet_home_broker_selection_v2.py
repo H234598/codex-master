@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path, PurePosixPath
 import re
+from secrets import token_hex
 import stat
 
 from the_hive.dynamic_teamlead_a3_registry import _unique_registry_object
@@ -22,6 +23,8 @@ from the_hive.fleet_home_broker_install_host_v2 import (
     _lease_prepared_host_install,
     _read_receipt,
     _require_pid1_view,
+    _valid_identity,
+    _write_receipt,
 )
 from the_hive.fleet_home_broker_install_journal_v2 import (
     _InstallJournalOwner,
@@ -53,8 +56,8 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _open_at,
     _read_host_asset_pin,
     _read_pointer_at,
-    _switch_active_generation,
 )
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     FleetSnapshot,
@@ -72,6 +75,7 @@ from the_hive.fleet_root_runtime_host import (
 
 
 _LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
+_POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -197,6 +201,51 @@ def _lease_legacy_source(
             active = False
 
 
+def _recorded_pool_pointer(receipt: dict | None) -> tuple[str, tuple[int, int]] | None:
+    if receipt is None or "pointer" not in receipt:
+        return None
+    pointer = receipt["pointer"]
+    if (
+        type(pointer) is not dict
+        or set(pointer) != {"stage", "identity"}
+        or type(pointer["stage"]) is not str
+        or _POOL_POINTER_NAME.fullmatch(pointer["stage"]) is None
+        or not _valid_identity(pointer["identity"])
+    ):
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    return pointer["stage"], tuple(pointer["identity"])
+
+
+def _confirm_pointer(
+    install: int,
+    owner: tuple[int, int],
+    current: tuple[str, tuple[int, int]] | None,
+) -> None:
+    os.fsync(install)
+    if _read_pointer_at(install, _CURRENT_POINTER, owner) != current:
+        raise _InstallStageError("stage_pointer_switch_unconfirmed")
+
+
+def _write_pending_pool_pointer(
+    install: int,
+    journal: int,
+    owner: tuple[int, int],
+    release: str,
+) -> tuple[str, tuple[int, int]]:
+    receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
+    if receipt is None:
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    stage = "current-v2.pool-" + token_hex(16)
+    os.symlink(f"generations/{release}", stage, dir_fd=install)
+    staged = _read_pointer_at(install, stage, owner)
+    if staged is None or staged[0] != release:
+        raise _InstallStageError("stage_pointer_unverified")
+    os.fsync(install)
+    receipt["pointer"] = {"stage": stage, "identity": list(staged[1])}
+    _write_receipt(journal, owner, receipt, name=_POOL_SELECTION_RECEIPT)
+    return stage, staged[1]
+
+
 def _transition_pool_selection(
     root: int,
     install: int,
@@ -213,19 +262,34 @@ def _transition_pool_selection(
     require_quiescence()
     current = _read_pointer_at(install, _CURRENT_POINTER, owner)
     receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
-    if current is not None and (current[0] != release or receipt is None):
+    marker = _recorded_pool_pointer(receipt)
+    expected = (release, marker[1]) if marker is not None else None
+    staged = _read_pointer_at(install, marker[0], owner) if marker is not None else None
+    if (
+        (current is not None and current != expected)
+        or (staged is not None and staged != expected)
+        or (current is not None and staged is not None)
+    ):
         raise _InstallStageError("pool_selection_receipt_unverified")
     if current is not None:
         _read_host_asset_pin(root, asset, owner)
+    filesystem = LocalFleetHomeV2Filesystem()
 
     def unselect():
         require_quiescence()
         if _read_pointer_at(install, _CURRENT_POINTER, owner) != current:
             raise _InstallStageError("stage_pointer_precondition_failed")
         if current is not None:
-            _switch_active_generation(
-                install, _identity(os.fstat(install)), release, None, owner=owner
-            )
+            assert marker is not None
+            filesystem.rename_noreplace_at(install, _CURRENT_POINTER, marker[0])
+        _confirm_pointer(install, owner, None)
+        if marker is not None:
+            retired = _read_pointer_at(install, marker[0], owner)
+            if retired is not None:
+                if retired != expected:
+                    raise _InstallStageError("pool_selection_receipt_unverified")
+                os.unlink(marker[0], dir_fd=install)
+                _confirm_pointer(install, owner, None)
 
     _host_asset_transaction(
         root,
@@ -239,11 +303,17 @@ def _transition_pool_selection(
         authority=scope,
         before_rollback=unselect if rollback else None,
     )
-    if not rollback and current is None:
-        require_quiescence()
-        _switch_active_generation(
-            install, _identity(os.fstat(install)), None, release, owner=owner
-        )
+    if rollback:
+        return
+    require_quiescence()
+    if current is None:
+        if marker is None or staged is None:
+            marker = _write_pending_pool_pointer(install, journal, owner, release)
+        expected = (release, marker[1])
+        if _read_pointer_at(install, marker[0], owner) != expected:
+            raise _InstallStageError("pool_selection_receipt_unverified")
+        filesystem.rename_noreplace_at(install, marker[0], _CURRENT_POINTER)
+    _confirm_pointer(install, owner, expected)
 
 
 def _require_selected_host_assets(
@@ -295,8 +365,8 @@ def apply_prepared_control_release_pool_selection(
     legacy: LegacyFleetSourcePin,
     state_owner: _InstallJournalOwner,
     prepared: object,
-    host: FleetRootRuntimeHost | None = None,
-    window: RootQuiescenceWindow | None = None,
+    host: FleetRootRuntimeHost,
+    window: RootQuiescenceWindow,
     rollback: bool = False,
 ) -> None:
     """Select the first pool under both owner locks while all V2 units are masked.
@@ -309,7 +379,7 @@ def apply_prepared_control_release_pool_selection(
         (os.geteuid(), os.getegid()) != owner
         or type(legacy) is not LegacyFleetSourcePin
         or type(rollback) is not bool
-        or (not rollback and type(host) is not FleetRootRuntimeHost)
+        or type(host) is not FleetRootRuntimeHost
     ):
         raise _InstallStageError("pool_selection_scope_unverified")
     try:
@@ -353,20 +423,19 @@ def apply_prepared_control_release_pool_selection(
                 expected_manifest_sha256,
                 canary_mcs_pair,
             )
-            read_source = locks.enter_context(_lease_legacy_source(root, legacy))
+        read_source = locks.enter_context(_lease_legacy_source(root, legacy))
         state = journal_owner._state
         locks.enter_context(
             state.existing_pinned_locked(
                 state_owner.lock_identity, exclusive=True, nonblocking=True
             )
         )
-        if not rollback:
-            locks.enter_context(host._lock)
+        locks.enter_context(host._lock)
 
         def verify_owners():
             require_masks()
             state._verify_held_existing_locks()
-            if not rollback and (
+            if (
                 read_source() != migration.source
                 or host._probe_quiescence_locked(window) != migration.quiescence_after
             ):

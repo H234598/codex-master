@@ -40,6 +40,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAssetPin,
     _DIRECTORY_FLAGS,
     _GENERATION_DIGEST,
+    _POOL_SELECTION_RECEIPT,
     _InstallStageError,
     _host_file_stamp,
     _identity,
@@ -67,7 +68,6 @@ from the_hive.fleet_root_system_commands import (
 
 _RECEIPT = "host-assets-v2.json"
 _POLICY_RECEIPT = "host-policy-v2.json"
-_POOL_SELECTION_RECEIPT = "host-pool-selection-v2.json"
 _LIMIT = 16 * 1024
 _POLICY_RECEIPT_LIMIT = 8 * 1024 * 1024
 _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
@@ -340,7 +340,10 @@ def _host_asset_transaction(
             return ()
         state = {"scope": scope, "owned": {}}
         _write_receipt(journal, owner, state, name=receipt_name)
-    if set(state) != {"scope", "owned"} or state["scope"] != scope:
+    fields = {"scope", "owned"}
+    if receipt_name == _POOL_SELECTION_RECEIPT and "pointer" in state:
+        fields.add("pointer")
+    if set(state) != fields or state["scope"] != scope:
         raise _InstallStageError("host_asset_receipt_unverified")
     owned = state["owned"]
     by_target = {asset.target: asset for asset in assets}

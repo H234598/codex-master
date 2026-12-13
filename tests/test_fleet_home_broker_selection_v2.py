@@ -172,11 +172,17 @@ def test_selection_can_revert_a_pool_if_pointer_publication_was_interrupted(
 
     transition, current, registry, _ = release_selection
 
-    def interrupt(*_args, **_kwargs):
-        raise selection._InstallStageError("interrupted_selection")
+    rename = selection.LocalFleetHomeV2Filesystem.rename_noreplace_at
+
+    def interrupt(filesystem, directory, source, target):
+        if target == "current-v2":
+            raise selection._InstallStageError("interrupted_selection")
+        rename(filesystem, directory, source, target)
 
     with monkeypatch.context() as patch:
-        patch.setattr(selection, "_switch_active_generation", interrupt)
+        patch.setattr(
+            selection.LocalFleetHomeV2Filesystem, "rename_noreplace_at", interrupt
+        )
         with pytest.raises(selection._InstallStageError, match="interrupted_selection"):
             transition()
     assert not current.is_symlink() and registry.read_bytes() == b"pool"
@@ -215,3 +221,56 @@ def test_selection_cannot_claim_an_unrecorded_current_pointer(release_selection)
         transition()
     assert current.readlink() == Path("generations") / digest
     assert not registry.exists()
+
+
+def test_rollback_preserves_a_foreign_pointer_to_the_same_release(release_selection):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, digest = release_selection
+    transition()
+    current.rename(current.with_name("displaced"))
+    current.symlink_to(Path("generations") / digest)
+    foreign = _identity(current)
+
+    with pytest.raises(
+        selection._InstallStageError, match="pool_selection_receipt_unverified"
+    ):
+        transition(rollback=True)
+
+    assert _identity(current) == foreign
+    assert registry.read_bytes() == b"pool"
+
+
+def test_rollback_retry_confirms_pointer_absence_before_removing_the_pool(
+    release_selection, monkeypatch
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, _ = release_selection
+    transition()
+    install = _identity(current.parent)
+    fsync = os.fsync
+    confirmations = []
+
+    def interrupt(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == install and not current.is_symlink():
+            raise OSError("interrupted directory confirmation")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selection.os, "fsync", interrupt)
+        with pytest.raises((OSError, selection._InstallStageError)):
+            transition(rollback=True)
+    assert not current.is_symlink() and registry.read_bytes() == b"pool"
+
+    def confirm(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == install:
+            confirmations.append((current.is_symlink(), registry.exists()))
+        fsync(fd)
+
+    monkeypatch.setattr(selection.os, "fsync", confirm)
+    transition(rollback=True)
+    assert (False, True) in confirmations
+    assert not current.is_symlink() and not registry.exists()

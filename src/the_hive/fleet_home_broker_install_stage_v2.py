@@ -45,6 +45,7 @@ _READ_SIZE = 64 * 1024
 _STAGE_NAME = re.compile(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}", re.ASCII)
 _GENERATION_DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _CURRENT_POINTER = "current-v2"
+_POOL_SELECTION_RECEIPT = "host-pool-selection-v2.json"
 _PREPARATION = object()
 _Identity = tuple[int, int]
 _StageTree = dict[tuple[str, ...], dict[str, ReleasePayloadSourceV2 | None]]
@@ -1234,7 +1235,13 @@ def switch_control_release_v2_generation(
     """
     try:
         owner = (0, 0)
-        with _lease_installation(base_fd, base_identity, owner) as (base, _, _):
+        with _lease_installation(base_fd, base_identity, owner) as (base, journal, _):
+            try:
+                os.stat(_POOL_SELECTION_RECEIPT, dir_fd=journal, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                raise _InstallStageError("stage_pool_selection_requires_owner")
             _switch_active_generation(
                 base, base_identity, expected_current, incoming, owner=owner
             )
