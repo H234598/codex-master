@@ -624,6 +624,7 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         ("consumed", ["approve", "read-approved"]),
         ("different-config", []),
         ("spent-in-this-boot", []),
+        ("wrong-selected-stage", []),
     ],
 )
 def test_install_owner_publishes_only_the_bound_boot_preparation(
@@ -650,6 +651,11 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         state_lock_identity=list(owner.lock_identity),
         runtime_directory={"dev": 1, "ino": 23, "mode": 0o40750},
         broker_group=17,
+        credential_binding_id="hmac-sha256:" + "d" * 64,
+        identity={"mcs_pair": "c17,c83"},
+        home={"dev": 1, "ino": 92, "mode": 0o40700},
+        staged_auth_sha256="e" * 64,
+        backend_account_sha256="f" * 64,
         mcp_peer={
             "pid": 17,
             "uid": 1000,
@@ -721,6 +727,12 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     else:
         present = None
     monkeypatch.setattr(boot_owner, "read_v1_boot_preparation", lambda _: present)
+    @contextmanager
+    def verify_selection(*_args):
+        if state == "wrong-selected-stage":
+            raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+        yield
+    monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
     if state == "spent-in-this-boot":
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
     runtime_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
@@ -747,6 +759,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             "consumed": activation_journal._InstallActivationError,
             "different-config": system_bus.RootSystemBusError,
             "spent-in-this-boot": system_bus.RootSystemBusError,
+            "wrong-selected-stage": system_bus.RootSystemBusError,
         }
         error = errors.get(state)
         with pytest.raises(error) if error else nullcontext():

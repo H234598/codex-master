@@ -1,7 +1,9 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
+import fcntl
 from hashlib import sha256
 import os
 import stat
@@ -14,15 +16,29 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.codex_usage_credential_authority import _StagedV1CanaryAuth
+from the_hive.codex_usage_credential_authority import (
+    ProfileCredentialBinding,
+    _StagedV1CanaryAuth,
+)
 from the_hive.fleet_agent_launcher import _check_v2_program
-from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.fleet_control_release_v2 import (
+    ReleasePayloadSourceV2,
+    encode_control_release_v2,
+)
+from the_hive.fleet_home_broker_install_host_v2 import _lease_parent
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
     _ControlReleaseHostAssetPin,
+    _InstallStageError,
     _attest_active_control_release_with_systemd_archive,
     _install_host_asset_projection,
+    _open_at,
     _read_host_asset_pin,
+)
+from the_hive.fleet_home_broker_selection_v2 import (
+    _require_protected_v1_stage,
+    _require_selected_v1_stage,
+    _v1_stage_scope,
 )
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
@@ -37,6 +53,31 @@ from the_hive.fleet_v1_boot_preparation import (
     v1_boot_inputs_sha256,
 )
 from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
+
+
+@contextmanager
+def _require_installed_v1_selection(
+    pid1_root: int, release: str, boot: str, registry_sha256: str, stage: dict
+):
+    owner = (0, 0)
+    with ExitStack() as locked:
+        try:
+            install, name = locked.enter_context(
+                _lease_parent(
+                    pid1_root, "/usr/lib/the-hive-home-broker/.install-v2", owner
+                )
+            )
+            receipts = locked.enter_context(
+                _open_at(install, name, root._DIRECTORY_FLAGS)
+            )
+            fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
+            _require_selected_v1_stage(
+                install, receipts, owner, release, boot, registry_sha256, stage
+            )
+            _require_protected_v1_stage(pid1_root, owner, stage)
+        except (OSError, _InstallStageError):
+            root._fail("control2_boot_activation_selection_mismatch")
+        yield
 
 
 def prepare_installed_v1_boot(
@@ -60,8 +101,7 @@ def prepare_installed_v1_boot(
     The Home and Queen owners supply their qualified binding and peer. The
     installed state, active release, PID1 view and fresh quota are rechecked
     here. PID1 may load the installed unit definitions to expose their paths.
-    The caller retains the install lease and rollback witness through approval
-    and publication.
+    Publication rechecks the selected stage under the shared install lock.
     """
     if (
         (os.geteuid(), os.getegid()) != (0, 0)
@@ -82,16 +122,15 @@ def prepare_installed_v1_boot(
         >= (quota.expires_at - wall_time).total_seconds() * 10**9
     ):
         root._fail("control2_boot_activation_invalid")
-    if (
-        type(staged_auth) is not _StagedV1CanaryAuth
-        or staged_auth.home != pending.home
-        or staged_auth.mcs_pair != pending.identity.mcs_pair
-        or staged_auth.profile.profile_id != profile.profile_id
-        or staged_auth.profile.binding_id != profile.credential_binding_id
-        or not root._valid_v1_auth_digests(
-            staged_auth.auth_sha256, staged_auth.account_sha256
+    if type(staged_auth) is not _StagedV1CanaryAuth or staged_auth.home != pending.home:
+        root._fail("control2_boot_activation_invalid")
+    try:
+        selected_stage = _v1_stage_scope(
+            staged_auth,
+            ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
+            pending.identity.mcs_pair,
         )
-    ):
+    except _InstallStageError:
         root._fail("control2_boot_activation_invalid")
     initial = host.snapshot()
     if (
@@ -168,6 +207,14 @@ def prepare_installed_v1_boot(
             != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode)
         ):
             root._fail("control2_boot_activation_invalid")
+        with _require_installed_v1_selection(
+            pid1_root,
+            expected_manifest_sha256,
+            boot,
+            sha256(raw_registry).hexdigest(),
+            selected_stage,
+        ):
+            pass
         with (
             process.lease_proc_root() as proc_root,
             process.lease_proc_pid(proc_root, queen_mcp_peer.pid) as proc,
@@ -346,6 +393,19 @@ def publish_installed_v1_boot(
 
     peer = GatewaySocketPeer(**inputs["mcp_peer"])
     require_gateway_socket_peer(peer)
+    try:
+        profile = ProfileCredentialBinding("GPT1", inputs["credential_binding_id"])
+        mcs_pair = inputs["identity"]["mcs_pair"]
+        staged_auth = _StagedV1CanaryAuth(
+            profile,
+            root.DirectoryIdentity(**inputs["home"]),
+            mcs_pair,
+            inputs["staged_auth_sha256"],
+            inputs["backend_account_sha256"],
+        )
+        selected_stage = _v1_stage_scope(staged_auth, profile, mcs_pair)
+    except (KeyError, TypeError, _InstallStageError):
+        root._fail("control2_boot_activation_invalid")
     store = journal._V2InstallActivationJournal(root._V1_BOOT_STATE_ROOT, owner=owner)
     asset = _ControlReleaseHostAsset(
         "/etc/the-hive/home-broker/v1-boot.json",
@@ -365,6 +425,13 @@ def publish_installed_v1_boot(
         root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]) as (
             runtime_fd,
             runtime,
+        ),
+        _require_installed_v1_selection(
+            pid1_root,
+            sha256(encode_control_release_v2(binding.release)).hexdigest(),
+            binding.boot_id,
+            binding.registry_sha256,
+            selected_stage,
         ),
     ):
         state_info = os.fstat(pid1_state)

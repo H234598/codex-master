@@ -519,7 +519,14 @@ def _program_stat(observed: os.stat_result) -> tuple[int, ...]:
 def _check_v2_staged_auth(
     home_fd: int, pins: _AgentStartLocalPins, mcs_pair: str
 ) -> None:
-    digest = pins.staged_auth_sha256
+    _check_v2_staged_auth_file(
+        home_fd, pins.staged_auth_sha256, mcs_pair, owner=(pins.uid, pins.gid)
+    )
+
+
+def _check_v2_staged_auth_file(
+    home_fd: int, digest: str | None, mcs_pair: str, *, owner: tuple[int, int]
+) -> None:
     if type(digest) is not str or _SHA256.fullmatch(digest) is None:
         _fail("agent start staged auth pin is invalid")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -528,7 +535,7 @@ def _check_v2_staged_auth(
         status = os.fstat(candidate)
         if (
             status.st_mode != (stat.S_IFREG | 0o400)
-            or (status.st_uid, status.st_gid) != (pins.uid, pins.gid)
+            or (status.st_uid, status.st_gid) != owner
             or status.st_nlink != 1
             or not 1 <= status.st_size <= MAX_AUTH_BYTES
             or not _has_v1_gpt1_auth_context(candidate, mcs_pair)

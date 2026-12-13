@@ -13,12 +13,12 @@ from secrets import token_hex
 import stat
 
 from the_hive.codex_usage_credential_authority import (
-    CodexUsageCredentialAuthority,
-    CredentialAuthorityError,
     ProfileCredentialBinding,
-    _OpenAIProfileQualificationInput,
+    _StagedV1CanaryAuth,
+    _STATE_DIRECTORY_BACKING_ID,
 )
 from the_hive.dynamic_teamlead_a3_registry import _unique_registry_object
+from the_hive.fleet_agent_launcher import _check_v2_staged_auth_file
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_host_v2 import (
     _POLICY_RECEIPT,
@@ -68,6 +68,11 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _open_at,
     _read_host_asset_pin,
     _read_pointer_at,
+    _require_directory,
+)
+from the_hive.fleet_home_broker_protocol import (
+    DirectoryIdentity,
+    agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_registry import (
@@ -94,9 +99,9 @@ _LEGACY_POOL_MARKER = (
     b'{\n  "kind": "codex_master_fleet_pool",\n  "schema_version": 1\n}\n'
 )
 _POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
-_PROFILE_BINDINGS_ERROR = "pool_selection_profile_bindings_unverified"
 _ROLLBACK_RECEIPT_ERROR = "host_asset_receipt_unverified"
 _SPAWN_ADMISSION_LOCK = "spawn-admission.lock"
+_V1_STAGE_ERROR = "pool_selection_v1_stage_unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -431,6 +436,9 @@ def _rebind_pool_rollback(receipt: dict, expected: dict, target: str) -> dict:
         raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
 
     rebound = dict(previous)
+    if "v1_stage" not in current:
+        # Rollback owns the selected registry and pointer regardless of auth.
+        rebound.pop("v1_stage", None)
     if "legacy_admission" in current and "legacy_admission" not in previous:
         # Older receipts did not record the admission lock. The current caller
         # still holds and verifies the real legacy lock before any rollback.
@@ -606,19 +614,97 @@ def _require_selected_host_assets(
     )
 
 
-def _require_prepared_profile_bindings(
-    authority: CodexUsageCredentialAuthority | None,
-    qualifications: tuple[_OpenAIProfileQualificationInput, ...],
-    prepared_bindings: tuple[tuple[str, ProfileCredentialBinding], ...],
-) -> None:
-    if type(authority) is not CodexUsageCredentialAuthority:
-        raise _InstallStageError(_PROFILE_BINDINGS_ERROR)
+def _v1_stage_scope(
+    staged: _StagedV1CanaryAuth | None,
+    profile: ProfileCredentialBinding,
+    mcs_pair: str,
+) -> dict:
+    if (
+        type(staged) is not _StagedV1CanaryAuth
+        or type(profile) is not ProfileCredentialBinding
+        or type(staged.profile) is not ProfileCredentialBinding
+        or profile.profile_id != "GPT1"
+        or type(profile.binding_id) is not str
+        or re.fullmatch(r"hmac-sha256:[a-f0-9]{64}", profile.binding_id) is None
+        or staged.profile != profile
+        or staged.mcs_pair != mcs_pair
+        or type(staged.home) is not DirectoryIdentity
+        or type(staged.home.mode) is not int
+        or staged.home.mode != (stat.S_IFDIR | 0o700)
+        or not _valid_identity([staged.home.dev, staged.home.ino])
+        or any(
+            type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+            for digest in (staged.auth_sha256, staged.account_sha256)
+        )
+    ):
+        raise _InstallStageError(_V1_STAGE_ERROR)
+    return {
+        "profile": profile.profile_id,
+        "credential_binding_id": profile.binding_id,
+        "home": [staged.home.dev, staged.home.ino, staged.home.mode],
+        "mcs_pair": mcs_pair,
+        "auth_sha256": staged.auth_sha256,
+        "account_sha256": staged.account_sha256,
+    }
+
+
+def _require_protected_v1_stage(root: int, owner: tuple[int, int], stage: dict) -> None:
+    mcs_pair = stage["mcs_pair"]
+    backing_owner = (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
     try:
-        current_bindings = authority._qualify_openai_profile_batch(qualifications)
-    except CredentialAuthorityError:
-        raise _InstallStageError(_PROFILE_BINDINGS_ERROR) from None
-    if tuple(sorted(current_bindings)) != prepared_bindings:
-        raise _InstallStageError(_PROFILE_BINDINGS_ERROR)
+        target = agent_start_home_path_for_mcs(mcs_pair)
+        with (
+            _lease_parent(root, target, owner) as (parent, name),
+            _open_at(parent, name, _DIRECTORY_FLAGS) as home,
+        ):
+            parent_stat = os.fstat(parent)
+            if parent_stat.st_mode != (stat.S_IFDIR | 0o700):
+                raise _InstallStageError(_V1_STAGE_ERROR)
+            dev, ino, _ = stage["home"]
+            _require_directory(home, backing_owner, (dev, ino), 0o700)
+            _check_v2_staged_auth_file(
+                home, stage["auth_sha256"], mcs_pair, owner=backing_owner
+            )
+            current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            if _identity(current) != (dev, ino):
+                raise _InstallStageError(_V1_STAGE_ERROR)
+    except (OSError, ValueError):
+        raise _InstallStageError(_V1_STAGE_ERROR) from None
+
+
+def _require_selected_v1_stage(
+    install: int,
+    journal: int,
+    owner: tuple[int, int],
+    release: str,
+    boot: str,
+    registry_sha256: str,
+    stage: dict,
+) -> None:
+    try:
+        _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
+        receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
+        marker = _recorded_pool_pointer(receipt)
+        if receipt is None or marker is None:
+            raise _InstallStageError(_V1_STAGE_ERROR)
+        scope = receipt["scope"]
+        registry_target = [
+            f"{_STATE_PATH}/registry.json",
+            0o600,
+            registry_sha256,
+            _STATE_CONTEXT.encode("ascii").hex(),
+        ]
+        if (
+            scope["release"] != release
+            or scope["authority"]["boot"] != boot
+            or scope["authority"]["v1_stage"] != stage
+            or scope["targets"] != [registry_target]
+            or _read_pointer_at(install, _CURRENT_POINTER, owner)
+            != (release, marker[1])
+        ):
+            raise _InstallStageError(_V1_STAGE_ERROR)
+    except (KeyError, OSError, TypeError, ValueError):
+        raise _InstallStageError(_V1_STAGE_ERROR) from None
 
 
 def apply_prepared_control_release_pool_selection(
@@ -631,15 +717,14 @@ def apply_prepared_control_release_pool_selection(
     host: FleetRootRuntimeHost,
     window: RootQuiescenceWindow,
     legacy_homes: LegacyFleetHomesPin | None = None,
-    credential_authority: CodexUsageCredentialAuthority | None = None,
-    profile_qualifications: tuple[_OpenAIProfileQualificationInput, ...] = (),
+    staged_auth: _StagedV1CanaryAuth | None = None,
     rollback: bool = False,
 ) -> None:
     """Select the first pool under both owner locks while all V2 units are masked.
 
-    The caller holds the actual admission stop and supplies the trusted
-    credential authority and account mapping for selection. Rollback uses
-    the recorded pool and does not depend on current credentials.
+    The caller holds the actual admission stop and supplies the protected
+    GPT1 stage used by the one authorized activation. Rollback uses the
+    recorded pool and does not depend on current credentials.
     """
     owner = (0, 0)
     if (
@@ -655,6 +740,22 @@ def apply_prepared_control_release_pool_selection(
             raise _InstallStageError("pool_selection_scope_unverified")
     except RegistryV2MigrationError:
         raise _InstallStageError("pool_selection_scope_unverified") from None
+    canary_stage = None
+    if not rollback:
+        enabled = tuple(
+            principal
+            for principal in migration.candidate.runtime_principals
+            if principal.enabled
+        )
+        if len(enabled) != 1:
+            raise _InstallStageError(_V1_STAGE_ERROR)
+        canary_stage = _v1_stage_scope(
+            staged_auth,
+            ProfileCredentialBinding(
+                enabled[0].profile_id, enabled[0].credential_binding_id
+            ),
+            canary_mcs_pair,
+        )
     journal_owner = _V2InstallActivationJournal(Path(_STATE_PATH), owner=state_owner)
     asset = _ControlReleaseHostAsset(
         f"{_STATE_PATH}/registry.json",
@@ -750,6 +851,8 @@ def apply_prepared_control_release_pool_selection(
                 ],
             },
         }
+        if canary_stage is not None:
+            scope["v1_stage"] = canary_stage
 
         def verify_owners():
             require_masks()
@@ -761,10 +864,8 @@ def apply_prepared_control_release_pool_selection(
                 raise _InstallStageError("pool_selection_scope_unverified")
             if verify_deferred_homes is not None:
                 verify_deferred_homes()
-            if not rollback:
-                _require_prepared_profile_bindings(
-                    credential_authority, profile_qualifications, migration.profile_bindings
-                )
+            if canary_stage is not None:
+                _require_protected_v1_stage(root, owner, canary_stage)
 
         try:
             _transition_pool_selection(

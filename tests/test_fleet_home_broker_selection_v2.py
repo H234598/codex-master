@@ -1,4 +1,5 @@
 from contextlib import contextmanager
+from dataclasses import replace
 import fcntl
 from hashlib import sha256
 import json
@@ -249,6 +250,62 @@ def test_selection_reuses_the_same_committed_pool_and_reverts_it(release_selecti
     transition(rollback=True)
     assert not current.is_symlink() and not registry.exists()
     transition(rollback=True)
+
+
+def test_boot_owner_requires_the_selected_canary_stage_and_pointer(tmp_path):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+    from the_hive.codex_usage_credential_authority import (
+        ProfileCredentialBinding,
+        _StagedV1CanaryAuth,
+    )
+    from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+
+    profile = ProfileCredentialBinding("GPT1", "hmac-sha256:" + "1" * 64)
+    home = DirectoryIdentity(9, 47, 0o40700)
+    staged = _StagedV1CanaryAuth(profile, home, "c17,c83", "2" * 64, "3" * 64)
+    stage_scope = selection._v1_stage_scope(staged, profile, "c17,c83")
+    owner = (os.geteuid(), os.getegid())
+    release = "a" * 64
+    registry = "b" * 64
+    boot = "b71110fb-cbd6-4f3d-b192-249bbce4df8c"
+    journal = tmp_path / ".install-v2"
+    journal.mkdir(mode=0o700)
+    pointer = tmp_path / "current-v2"
+    pointer.symlink_to(f"generations/{release}")
+    marker = "current-v2.pool-" + "c" * 32
+    receipt = {
+        "scope": {
+            "release": release,
+            "targets": [[
+                f"{selection._STATE_PATH}/registry.json", 0o600, registry,
+                selection._STATE_CONTEXT.encode("ascii").hex(),
+            ]],
+            "authority": {"boot": boot, "v1_stage": stage_scope},
+        },
+        "pointer": {"stage": marker, "identity": list(_identity(pointer))},
+    }
+
+    with _directory(tmp_path) as install, _directory(journal) as receipts:
+        selection._write_receipt(
+            receipts, owner, receipt, name=selection._POOL_SELECTION_RECEIPT
+        )
+        selection._require_selected_v1_stage(
+            install, receipts, owner, release, boot, registry, stage_scope
+        )
+        rejected = "pool_selection_v1_stage_unverified"
+        with pytest.raises(selection._InstallStageError, match=rejected):
+            selection._v1_stage_scope(staged, replace(profile, profile_id="other"), "c17,c83")
+        with pytest.raises(selection._InstallStageError, match=rejected):
+            selection._require_selected_v1_stage(
+                install, receipts, owner, release, boot, registry,
+                {**stage_scope, "auth_sha256": "4" * 64},
+            )
+        pointer.rename(tmp_path / "displaced")
+        pointer.symlink_to(f"generations/{release}")
+        with pytest.raises(selection._InstallStageError, match=rejected):
+            selection._require_selected_v1_stage(
+                install, receipts, owner, release, boot, registry, stage_scope
+            )
 
 
 @pytest.mark.parametrize(
