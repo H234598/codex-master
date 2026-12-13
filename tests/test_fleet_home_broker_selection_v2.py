@@ -274,3 +274,44 @@ def test_rollback_retry_confirms_pointer_absence_before_removing_the_pool(
     transition(rollback=True)
     assert (False, True) in confirmations
     assert not current.is_symlink() and not registry.exists()
+
+
+def test_select_retry_confirms_pointer_receipt_before_publishing_the_pointer(
+    release_selection, monkeypatch
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, digest = release_selection
+    journal = current.parent / ".install-v2"
+    receipt = journal / "host-pool-selection-v2.json"
+    journal_identity = _identity(journal)
+    fsync = os.fsync
+    confirmed = []
+
+    def interrupt(fd):
+        info = os.fstat(fd)
+        if (
+            (info.st_dev, info.st_ino) == journal_identity
+            and receipt.exists()
+            and "pointer" in json.loads(receipt.read_bytes())
+        ):
+            raise OSError("interrupted pointer receipt confirmation")
+        fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(selection.os, "fsync", interrupt)
+        with pytest.raises((OSError, selection._InstallStageError)):
+            transition()
+    assert not current.is_symlink() and registry.read_bytes() == b"pool"
+    assert "pointer" in json.loads(receipt.read_bytes())
+
+    def confirm(fd):
+        info = os.fstat(fd)
+        if (info.st_dev, info.st_ino) == journal_identity:
+            confirmed.append(not current.is_symlink())
+        fsync(fd)
+
+    monkeypatch.setattr(selection.os, "fsync", confirm)
+    transition()
+    assert True in confirmed
+    assert current.readlink() == Path("generations") / digest

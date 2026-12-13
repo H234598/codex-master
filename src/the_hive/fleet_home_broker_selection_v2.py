@@ -18,6 +18,7 @@ from the_hive.fleet_home_broker_install_host_v2 import (
     _POLICY_RECEIPT,
     _POLICY_RECEIPT_LIMIT,
     _POOL_SELECTION_RECEIPT,
+    _host_asset_scope,
     _host_asset_transaction,
     _labeled_host_assets,
     _lease_prepared_host_install,
@@ -306,10 +307,23 @@ def _transition_pool_selection(
     if rollback:
         return
     require_quiescence()
+    if current is None and (marker is None or staged is None):
+        marker = _write_pending_pool_pointer(install, journal, owner, release)
+    if marker is None:
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
+    if (
+        receipt is None
+        or receipt.get("scope")
+        != _host_asset_scope(root, (asset,), owner, release, scope)
+        or _recorded_pool_pointer(receipt) != marker
+    ):
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    os.fsync(journal)
+    if _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT) != receipt:
+        raise _InstallStageError("pool_selection_receipt_unverified")
+    expected = (release, marker[1])
     if current is None:
-        if marker is None or staged is None:
-            marker = _write_pending_pool_pointer(install, journal, owner, release)
-        expected = (release, marker[1])
         if _read_pointer_at(install, marker[0], owner) != expected:
             raise _InstallStageError("pool_selection_receipt_unverified")
         filesystem.rename_noreplace_at(install, marker[0], _CURRENT_POINTER)

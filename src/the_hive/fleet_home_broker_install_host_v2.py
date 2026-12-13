@@ -303,6 +303,31 @@ def _rollback_asset(
         os.fsync(parent)
 
 
+def _host_asset_scope(
+    root: int,
+    assets: tuple[_ControlReleaseHostAsset, ...],
+    owner: tuple[int, int],
+    release: str,
+    authority: dict | None,
+) -> dict:
+    scope = {
+        "root": list(_identity(_require_host_asset_directory(root, owner))),
+        "release": release,
+        "targets": [
+            [
+                asset.target,
+                asset.member.mode,
+                sha256(asset.member.data).hexdigest(),
+                asset.selinux_context.hex() if asset.selinux_context is not None else None,
+            ]
+            for asset in assets
+        ],
+    }
+    if authority is not None:
+        scope["authority"] = authority
+    return scope
+
+
 def _host_asset_transaction(
     root: int,
     journal: int,
@@ -318,21 +343,7 @@ def _host_asset_transaction(
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Record each new inode durably before renaming it to a system path."""
     _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
-    scope = {
-        "root": list(_identity(_require_host_asset_directory(root, owner))),
-        "release": expected_manifest_sha256,
-        "targets": [
-            [
-                asset.target,
-                asset.member.mode,
-                sha256(asset.member.data).hexdigest(),
-                asset.selinux_context.hex() if asset.selinux_context is not None else None,
-            ]
-            for asset in assets
-        ],
-    }
-    if authority is not None:
-        scope["authority"] = authority
+    scope = _host_asset_scope(root, assets, owner, expected_manifest_sha256, authority)
     state = _read_receipt(journal, owner, name=receipt_name)
     if state is None:
         if rollback:
