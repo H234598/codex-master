@@ -2490,7 +2490,25 @@ def test_private_root_owner_runs_one_prepared_attempt(
     monkeypatch,
     outcome,
     live_mcp_pidfd,
+    request,
 ):
+    if outcome in {
+        "early-claim",
+        "failed-job",
+        "pool-control2",
+        "pool-control2-host-loss-after-reply-commit",
+        "pool-control2-late-host-loss",
+        "pool-control2-pidfd-before-reply",
+        "pool-selection",
+        "pool-stdio-cancel",
+        "pool-stdio-failed-job",
+        "pool-stdio-negative",
+        "pool-stdio-peer-closed",
+        "pool-stdio-ready",
+        "registry-loss-after-send-commit",
+        "teardown",
+    }:
+        request.getfixturevalue("require_agent_start_packet_label")
     manager = attempt_authority
     control2 = outcome.startswith("pool-control2")
     stdio = outcome.startswith("pool-stdio-")

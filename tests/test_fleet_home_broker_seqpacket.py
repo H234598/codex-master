@@ -3298,7 +3298,10 @@ def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
     monkeypatch,
     tmp_path,
     exchange,
+    request,
 ):
+    if exchange == "valid":
+        request.getfixturevalue("require_agent_start_packet_label")
     template = agent_start_envelope()
     claim = AgentStartClaim(CHPB_PROTOCOL, ChpbMessageKind.AGENT_START_CLAIM, "d" * 32)
     home_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)

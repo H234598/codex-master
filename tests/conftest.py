@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import os
 import runpy
+import socket
 import stat
 from pathlib import Path
 import subprocess
@@ -11,6 +13,35 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 _TEST_MANIFEST_COMMIT = "a" * 40
+
+
+@pytest.fixture(scope="session")
+def agent_start_packet_label_supported() -> bool:
+    """Observe whether the Linux kernel attaches security labels to Unix packets."""
+    receiver, sender = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with receiver, sender:
+        try:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSSEC, 1)
+        except AttributeError:
+            pytest.skip("Python does not expose SO_PASSSEC")
+        except OSError as error:
+            if error.errno in {errno.ENOPROTOOPT, errno.EOPNOTSUPP}:
+                pytest.skip("this kernel does not accept SO_PASSSEC")
+            raise
+        sender.sendall(b"x")
+        payload, ancillary, flags, _ = receiver.recvmsg(1, socket.CMSG_SPACE(4096))
+        assert payload == b"x" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        security_type = getattr(socket, "SCM_SECURITY", 3)
+        return any(
+            level == socket.SOL_SOCKET and kind == security_type and data
+            for level, kind, data in ancillary
+        )
+
+
+@pytest.fixture
+def require_agent_start_packet_label(agent_start_packet_label_supported: bool) -> None:
+    if not agent_start_packet_label_supported:
+        pytest.skip("Unix seqpacket peer security labels are unavailable on this kernel")
 
 
 @pytest.fixture

@@ -109,6 +109,32 @@ def test_agent_start_concrete_client_rejects_an_unauthenticated_reply():
             pytest.fail("an unauthenticated reply reached the frame lease")
 
 
+@_on_agent_start_worker
+def test_agent_start_refuses_a_kernel_reply_without_packet_security(
+    tmp_path, agent_start_packet_label_supported
+):
+    if agent_start_packet_label_supported:
+        pytest.skip("this kernel supplies Unix seqpacket peer security labels")
+
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right, _reply_to_claim(right, b"reply", [source]):
+            baseline = len(os.listdir("/proc/self/fd"))
+            transport = _agent_transport(
+                left, deadline_ns=monotonic_ns() + 2_000_000_000
+            )
+            with (
+                pytest.raises(BrokerClientError, match="ancillary data is incomplete"),
+                transport.lease_frame(AGENT_CLAIM),
+            ):
+                pytest.fail("the unlabelled broker response exposed a Home descriptor")
+            assert len(os.listdir("/proc/self/fd")) == baseline
+            assert os.fstat(source).st_ino == tmp_path.stat().st_ino
+    finally:
+        os.close(source)
+
+
 def test_agent_start_main_thread_rejects_exchange_before_sending_claim():
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     with left, right:
@@ -126,6 +152,7 @@ def test_agent_start_main_thread_rejects_exchange_before_sending_claim():
             right.recv(1, socket.MSG_DONTWAIT)
 
 
+@pytest.mark.usefixtures("require_agent_start_packet_label")
 @_on_agent_start_worker
 def test_agent_start_concrete_client_owns_both_cloexec_fds_until_lease_exit(tmp_path):
     source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -188,7 +215,10 @@ def test_agent_start_concrete_client_denies_bad_rights_or_truncation(
     payload,
     count,
     reason,
+    request,
 ):
+    if reason == "descriptor count":
+        request.getfixturevalue("require_agent_start_packet_label")
     source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
     left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
     try:
@@ -209,6 +239,7 @@ def test_agent_start_concrete_client_denies_bad_rights_or_truncation(
 
 
 @pytest.mark.parametrize("field", ["uid", "gid", "security_label"])
+@pytest.mark.usefixtures("require_agent_start_packet_label")
 @_on_agent_start_worker
 def test_agent_start_concrete_client_rejects_foreign_numeric_or_full_label(
     tmp_path, field
@@ -292,6 +323,7 @@ def test_agent_start_rejects_negative_verifier_before_claim_and_closes_pidfd(
         os.close(source)
 
 
+@pytest.mark.usefixtures("require_agent_start_packet_label")
 @_on_agent_start_worker
 def test_agent_start_concrete_client_rejects_an_authenticated_replay(tmp_path):
     source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
@@ -374,7 +406,10 @@ def test_agent_start_preclaim_pidfd_pins_exact_native_responder(
     tmp_path,
     monkeypatch,
     outcome,
+    request,
 ):
+    if outcome in {"expected-child", "foreign-child"}:
+        request.getfixturevalue("require_agent_start_packet_label")
     mode = {
         "expected-child": "reply-hold",
         "foreign-child": "hold",
@@ -474,6 +509,7 @@ def test_agent_start_preclaim_pidfd_pins_exact_native_responder(
         ("duplicate", "ancillary data is invalid"),
         ("wrong-level", "ancillary data is invalid"),
         ("alias", "descriptor is invalid"),
+        ("missing-label", "ancillary data is incomplete"),
     ],
 )
 @_on_agent_start_worker
@@ -503,6 +539,8 @@ def test_agent_start_concrete_client_rejects_malformed_kernel_evidence(
         control.append(control[2])
     if case == "wrong-level":
         control.append((1234, 3, b"unrecognized"))
+    if case == "missing-label":
+        del control[1]
     connection = SimpleNamespace(
         sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
         recvmsg=lambda *_args: (b"payload", control, 0, None),
