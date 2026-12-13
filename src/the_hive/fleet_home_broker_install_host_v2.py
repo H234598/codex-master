@@ -2,20 +2,24 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
-import ctypes
 from dataclasses import replace
-import errno
 from hashlib import sha256
 import json
 import os
 import re
 from secrets import token_hex
 import stat
-import subprocess
-from tempfile import TemporaryDirectory
 from time import monotonic_ns
 
+from the_hive.fleet_home_broker_install_selinux_v2 import (
+    _POLICY_PACKAGE,
+    _lease_policy_apis,
+    _lease_policy_store,
+    _policy_file_contexts,
+    _policy_loaded,
+)
 from the_hive.fleet_home_broker_install_stage_v2 import (
+    _attest_host_asset_projection,
     _ControlReleaseHostAsset,
     _ControlReleaseHostAssetPin,
     _DIRECTORY_FLAGS,
@@ -44,10 +48,6 @@ from the_hive.fleet_openai_canary_proxy import CanaryProxyError
 
 _RECEIPT = "host-assets-v2.json"
 _POLICY_RECEIPT = "host-policy-v2.json"
-_POLICY_MODULE = "the_hive_home_broker"
-_POLICY_PACKAGE = _POLICY_MODULE + ".pp"
-_POLICY_CONTEXT = b"system_u:object_r:the_hive_v2_broker_unit_t:s0"
-_POLICY_PRIORITIES = ("-X", "400")
 _LIMIT = 16 * 1024
 _TEMPORARY = re.compile(r"\.the-hive-v2-[0-9a-f]{32}")
 _ROLLBACK_SUFFIX = ".rollback"
@@ -412,86 +412,6 @@ def apply_prepared_control_release_v2_host_assets(
         )
 
 
-def _policy_loaded() -> bool:
-    selinux = ctypes.CDLL("libselinux.so.1", use_errno=True)
-    if selinux.security_getenforce() != 1:
-        raise _InstallStageError("host_policy_requires_enforcing_selinux")
-    ctypes.set_errno(0)
-    if selinux.security_check_context_raw(_POLICY_CONTEXT) == 0:
-        return True
-    if ctypes.get_errno() == errno.EINVAL:
-        return False
-    raise _InstallStageError("host_policy_kernel_readback_unverified")
-
-
-def _policy_command(*arguments: str, scratch: int | None = None) -> bytes:
-    try:
-        result = subprocess.run(
-            ("/usr/bin/semodule", *arguments),
-            cwd=f"/proc/self/fd/{scratch}" if scratch is not None else "/",
-            pass_fds=(scratch,) if scratch is not None else (),
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"LC_ALL": "C"},
-            timeout=90,
-            check=True,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise _InstallStageError("host_policy_semodule_unconfirmed") from None
-    if len(result.stdout) > 1024 * 1024:
-        raise _InstallStageError("host_policy_store_readback_unverified")
-    return result.stdout
-
-
-@contextmanager
-def _policy_scratch(journal: int):
-    with TemporaryDirectory(prefix="policy-", dir=f"/proc/self/fd/{journal}") as path:
-        with _open_at(None, path, _DIRECTORY_FLAGS) as scratch:
-            _require_directory(scratch, (0, 0), _identity(os.fstat(scratch)), 0o700)
-            yield scratch
-
-
-def _policy_in_store(journal: int, package: bytes) -> bool:
-    records = [
-        fields for line in _policy_command("-lfull").splitlines()
-        if len(fields := line.split()) >= 2 and fields[1] == _POLICY_MODULE.encode()
-    ]
-    if not records:
-        return False
-    if records != [[b"400", _POLICY_MODULE.encode(), b"pp"]]:
-        raise _InstallStageError("host_policy_store_conflict")
-    with _policy_scratch(journal) as scratch:
-        _policy_command(*_POLICY_PRIORITIES, "-H", "-E", _POLICY_MODULE, scratch=scratch)
-        flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | os.O_NOFOLLOW
-        with _open_at(scratch, _POLICY_PACKAGE, flags) as fd:
-            info = os.fstat(fd)
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or (info.st_uid, info.st_gid) != (0, 0)
-                or info.st_nlink != 1
-                or info.st_size != len(package)
-                or os.pread(fd, len(package) + 1, 0) != package
-            ):
-                raise _InstallStageError("host_policy_store_conflict")
-    return True
-
-
-def _change_policy(journal: int, package: bytes, *, install: bool) -> None:
-    present = _policy_in_store(journal, package)
-    if install and not present:
-        with _policy_scratch(journal) as scratch:
-            filesystem = LocalFleetHomeV2Filesystem()
-            filesystem.write_file_at(scratch, _POLICY_PACKAGE, package, 0o600, 0, 0)
-            _policy_command(*_POLICY_PRIORITIES, "-i", _POLICY_PACKAGE, scratch=scratch)
-    elif not install and present:
-        _policy_command(*_POLICY_PRIORITIES, "-r", _POLICY_MODULE)
-    elif _policy_loaded() != install:
-        _policy_command("-B")
-    if _policy_in_store(journal, package) != install or _policy_loaded() != install:
-        raise _InstallStageError("host_policy_effect_unconfirmed")
-
-
 def _reload_host_configuration(canary_mcs_pair: str) -> None:
     deadline = monotonic_ns() + 30_000_000_000
     _systemctl(deadline, "daemon-reload")
@@ -500,6 +420,24 @@ def _reload_host_configuration(canary_mcs_pair: str) -> None:
         "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig",
     ))
     _check_systemd_inactivity(canary_mcs_pair)
+
+
+def _labeled_host_assets(
+    assets: tuple[_ControlReleaseHostAsset, ...], contexts: object,
+) -> tuple[_ControlReleaseHostAsset, ...]:
+    if (
+        type(contexts) is not dict
+        or contexts.keys() != {asset.target for asset in assets}
+        or any(
+            type(label) is not str or re.fullmatch(r"[A-Za-z0-9_:,.-]{1,256}", label) is None
+            for label in contexts.values()
+        )
+    ):
+        raise _InstallStageError("host_policy_file_contexts_unverified")
+    return tuple(
+        replace(asset, selinux_context=contexts[asset.target].encode("ascii"))
+        for asset in assets
+    )
 
 
 def apply_prepared_control_release_v2_host_configuration(
@@ -524,62 +462,92 @@ def apply_prepared_control_release_v2_host_configuration(
         if package is None or package.mode != 0o644 or not package.data:
             raise _InstallStageError("host_policy_package_unverified")
         owner = (0, 0)
-        claim = {
+        scope = {
             "root": list(root_identity),
             "release": expected_manifest_sha256,
             "package": sha256(package.data).hexdigest(),
         }
-        record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
-        if record is None:
-            if (
-                _read_receipt(journal, owner) is not None
-                or _policy_in_store(journal, package.data)
-                or _policy_loaded()
-            ):
-                raise _InstallStageError("host_policy_existing_configuration_unowned")
-            if rollback:
-                os.fsync(journal)
-                return ()
-            require_masks()
-            _write_receipt(journal, owner, claim, name=_POLICY_RECEIPT)
-        elif record != claim:
-            raise _InstallStageError("host_policy_receipt_unverified")
-        else:
-            _policy_in_store(journal, package.data)
-            _policy_loaded()
 
-        def transact_files(undo: bool) -> tuple[_ControlReleaseHostAssetPin, ...]:
+        def transact_files(labeled, *, undo: bool) -> tuple[_ControlReleaseHostAssetPin, ...]:
             return _host_asset_transaction(
-                root, journal, assets, owner,
+                root, journal, labeled, owner,
                 expected_manifest_sha256=expected_manifest_sha256,
                 rollback=undo, require_quiescence=require_masks,
             )
 
-        def revert() -> None:
+        def revert(store) -> None:
+            record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
+            if record is None or set(record) != {"scope", "contexts"} or record["scope"] != scope:
+                raise _InstallStageError("host_policy_receipt_unverified")
+            store.contains(scope["package"])
             require_masks()
-            _change_policy(journal, package.data, install=False)
-            transact_files(True)
+            if record["contexts"] is not None:
+                transact_files(_labeled_host_assets(assets, record["contexts"]), undo=True)
+            elif _read_receipt(journal, owner) is not None:
+                raise _InstallStageError("host_policy_receipt_unverified")
             require_masks()
+            store.change(journal, package.data, install=False)
             _reload_host_configuration(canary_mcs_pair)
             require_masks()
             os.unlink(_POLICY_RECEIPT, dir_fd=journal)
             os.fsync(journal)
 
-        if rollback:
-            revert()
-            return ()
-        try:
-            require_masks()
-            pins = transact_files(False)
-            require_masks()
-            _change_policy(journal, package.data, install=True)
-            require_masks()
-            _reload_host_configuration(canary_mcs_pair)
-            require_masks()
-            return pins
-        except (_InstallStageError, CanaryProxyError, FleetHomeV2CutoverError, OSError):
+        admitted = False
+        with _lease_policy_apis(root) as (selinux, semanage):
             try:
-                revert()
+                with _lease_policy_store(semanage) as store:
+                    record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
+                    if record is None:
+                        if (
+                            _read_receipt(journal, owner) is not None
+                            or store.contains(scope["package"])
+                            or _policy_loaded()
+                        ):
+                            raise _InstallStageError("host_policy_existing_configuration_unowned")
+                        if rollback:
+                            os.fsync(journal)
+                            return ()
+                        require_masks()
+                        record = {"scope": scope, "contexts": None}
+                        _write_receipt(journal, owner, record, name=_POLICY_RECEIPT)
+                    elif set(record) != {"scope", "contexts"} or record["scope"] != scope:
+                        raise _InstallStageError("host_policy_receipt_unverified")
+
+                    if rollback:
+                        revert(store)
+                        return ()
+                    if record["contexts"] is not None:
+                        _labeled_host_assets(assets, record["contexts"])
+                    elif _read_receipt(journal, owner) is not None:
+                        raise _InstallStageError("host_policy_receipt_unverified")
+                    store.contains(scope["package"])
+                    admitted = True
+
+                    require_masks()
+                    store.change(journal, package.data, install=True)
+                    resolved = _policy_file_contexts(
+                        selinux, {asset.target: asset.member.mode for asset in assets}
+                    )
+                    labeled = _labeled_host_assets(assets, resolved)
+                    if record["contexts"] is None:
+                        record = {"scope": scope, "contexts": resolved}
+                        _write_receipt(journal, owner, record, name=_POLICY_RECEIPT)
+                    elif record["contexts"] != resolved:
+                        raise _InstallStageError("host_policy_file_contexts_changed")
+
+                    require_masks()
+                    pins = transact_files(labeled, undo=False)
+                    require_masks()
+                    _reload_host_configuration(canary_mcs_pair)
+                    require_masks()
+                    if _attest_host_asset_projection(root, labeled) != pins:
+                        raise _InstallStageError("host_policy_file_contexts_unverified")
+                    return pins
             except (_InstallStageError, CanaryProxyError, FleetHomeV2CutoverError, OSError):
-                raise _InstallStageError("host_configuration_rollback_unconfirmed") from None
-            raise
+                if admitted:
+                    try:
+                        with _lease_policy_store(semanage) as store:
+                            revert(store)
+                    except (_InstallStageError, CanaryProxyError, FleetHomeV2CutoverError, OSError):
+                        raise _InstallStageError("host_configuration_rollback_unconfirmed") from None
+                raise

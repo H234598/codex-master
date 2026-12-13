@@ -1,7 +1,8 @@
 #!/usr/bin/python3 -ISB
-"""Root operator entry point for preparing an approved Home Broker V2 package."""
+"""Root operator entry point for staging an inactive Home Broker V2 release."""
 
 import argparse
+from contextlib import contextmanager
 import fcntl
 from hashlib import sha256
 import json
@@ -63,7 +64,8 @@ def _read_approved_release(path, expected_manifest_sha256):
         os.close(directory)
 
 
-def _prepare_package(manifest, archives, expected_manifest_sha256):
+@contextmanager
+def _lease_approved_runtime(archives):
     fd = os.memfd_create(
         "the-hive-approved-runtime", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
     )
@@ -72,7 +74,18 @@ def _prepare_package(manifest, archives, expected_manifest_sha256):
             stream.write(archives["python_runtime"])
         seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
         fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals | fcntl.F_SEAL_SEAL)
-        sys.path.insert(0, f"/proc/self/fd/{fd}/src")
+        approved_path = f"/proc/self/fd/{fd}/src"
+        sys.path.insert(0, approved_path)
+        try:
+            yield
+        finally:
+            sys.path.remove(approved_path)
+    finally:
+        os.close(fd)
+
+
+def _prepare_package(manifest, archives, expected_manifest_sha256):
+    with _lease_approved_runtime(archives):
         from the_hive.fleet_control_release_v2 import ReleaseRoleArchiveV2
         from the_hive.fleet_home_broker_install_stage_v2 import (
             install_approved_control_release_v2_package,
@@ -83,16 +96,30 @@ def _prepare_package(manifest, archives, expected_manifest_sha256):
             tuple(ReleaseRoleArchiveV2(role, raw) for role, raw in archives.items()),
             expected_manifest_sha256=expected_manifest_sha256,
         )
-    finally:
-        os.close(fd)
+
+
+def _configure_host(archives, expected_manifest_sha256, canary_mcs_pair, *, rollback):
+    with _lease_approved_runtime(archives):
+        from the_hive.fleet_home_broker_install_host_v2 import (
+            apply_prepared_control_release_v2_host_configuration,
+        )
+
+        return apply_prepared_control_release_v2_host_configuration(
+            expected_manifest_sha256=expected_manifest_sha256,
+            canary_mcs_pair=canary_mcs_pair,
+            rollback=rollback,
+        )
 
 
 def main():
     parser = argparse.ArgumentParser(prog="the-hive-home-broker-release-v2")
-    parser.add_argument("phase", choices=("prepare",))
+    parser.add_argument("phase", choices=("prepare", "host-install", "host-rollback"))
     parser.add_argument("--artifact-dir", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--canary-mcs-pair")
     args = parser.parse_args()
+    if args.phase != "prepare" and args.canary_mcs_pair is None:
+        parser.error("--canary-mcs-pair is required for host installation and rollback")
     if (os.geteuid(), os.getegid()) != (0, 0) or not sys.flags.isolated:
         print(json.dumps({"status": "broker_install_owner_required"}))
         return 1
@@ -103,12 +130,42 @@ def main():
     except (OSError, ValueError, KeyError, TypeError, RecursionError):
         print(json.dumps({"status": "broker_install_release_unverified"}))
         return 1
+    if args.phase == "prepare":
+        try:
+            generation = _prepare_package(manifest, archives, args.manifest_sha256)
+        except (OSError, ValueError, ImportError, RuntimeError):
+            print(json.dumps({"status": "broker_install_prepare_unconfirmed"}))
+            return 1
+        print(
+            json.dumps({"status": "broker_install_prepared", "generation": generation})
+        )
+        return 0
+
+    rollback = args.phase == "host-rollback"
     try:
-        generation = _prepare_package(manifest, archives, args.manifest_sha256)
-    except (OSError, ValueError, ImportError, RuntimeError):
-        print(json.dumps({"status": "broker_install_prepare_unconfirmed"}))
+        pins = _configure_host(
+            archives, args.manifest_sha256, args.canary_mcs_pair, rollback=rollback
+        )
+    except (OSError, ValueError, ImportError, RuntimeError) as err:
+        result = {"status": "broker_install_host_configuration_unconfirmed"}
+        reason = str(err)
+        if type(err).__name__ == "_InstallStageError" and re.fullmatch(
+            r"[a-z0-9_]{1,96}", reason
+        ):
+            result["reason"] = reason
+        print(json.dumps(result))
         return 1
-    print(json.dumps({"status": "broker_install_prepared", "generation": generation}))
+    print(
+        json.dumps(
+            {
+                "status": "broker_install_host_rolled_back"
+                if rollback
+                else "broker_install_host_prepared",
+                "generation": args.manifest_sha256,
+                "asset_count": len(pins),
+            }
+        )
+    )
     return 0
 
 
