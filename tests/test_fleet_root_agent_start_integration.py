@@ -1006,6 +1006,44 @@ def test_native_boot_bus_leaves_disconnect_cleanup_with_its_owner(monkeypatch):
     assert calls == [("exit_on_disconnect", False), "closed"]
 
 
+@pytest.mark.parametrize("owns_context", (True, False))
+@pytest.mark.parametrize("finish_ingress", (True, False))
+def test_control2_dispatch_runs_only_the_selected_cleanup(
+    monkeypatch, owns_context, finish_ingress
+):
+    calls = []
+    queued = []
+    context = SimpleNamespace(
+        acquire=lambda: owns_context,
+        release=lambda: calls.append("released"),
+    )
+    monkeypatch.setattr(
+        system_bus.GLib, "MainContext", SimpleNamespace(default=lambda: context)
+    )
+    monkeypatch.setattr(system_bus.GLib, "idle_add", queued.append)
+    service = SimpleNamespace(
+        _finish_control2=lambda ingress: calls.append(("finish", ingress)),
+        _close_service=lambda failed: calls.append(("close", failed)),
+    )
+    dispatch = system_bus.HomeBrokerControlService._dispatch_control2_cleanup
+    if finish_ingress:
+        ingress = object()
+        dispatch(service, ingress)
+        expected = ("finish", ingress)
+    else:
+        dispatch(service, participant_cleanup_failed=True)
+        expected = ("close", True)
+
+    if owns_context:
+        assert not queued
+        assert calls == [expected, "released"]
+    else:
+        assert calls == []
+        (cleanup,) = queued
+        cleanup()
+        assert calls == [expected]
+
+
 @pytest.fixture
 def live_mcp_pidfd():
     fd = os.pidfd_open(os.getpid())

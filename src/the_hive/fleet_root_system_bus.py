@@ -5126,13 +5126,22 @@ class HomeBrokerControlService(dbus.service.Object):
         self._revoke_control2(ingress)
         return GLib.SOURCE_REMOVE
 
-    def _dispatch_control2_cleanup(self, callback: Callable, *args: object) -> None:
+    def _dispatch_control2_cleanup(
+        self,
+        ingress: _Control2Ingress | None = None,
+        *,
+        participant_cleanup_failed: bool = False,
+    ) -> None:
+        if ingress is None:
+            cleanup = partial(self._close_service, participant_cleanup_failed)
+        else:
+            cleanup = partial(self._finish_control2, ingress)
         context = GLib.MainContext.default()
         if not context.acquire():
-            GLib.idle_add(callback, *args)
+            GLib.idle_add(cleanup)
             return
         try:
-            callback(*args)
+            cleanup()
         finally:
             context.release()
 
@@ -5144,7 +5153,7 @@ class HomeBrokerControlService(dbus.service.Object):
             ingress.attempt.close()
         finally:
             if close_now:
-                self._dispatch_control2_cleanup(self._finish_control2, ingress)
+                self._dispatch_control2_cleanup(ingress)
 
     def _control2_message(
         self, connection: dbus.bus.BusConnection, message: Message
@@ -5413,7 +5422,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 participant_cleanup_failed = True
         if self._control2_only:
             self._dispatch_control2_cleanup(
-                self._close_service, participant_cleanup_failed
+                participant_cleanup_failed=participant_cleanup_failed
             )
         else:
             self._close_service(participant_cleanup_failed)
