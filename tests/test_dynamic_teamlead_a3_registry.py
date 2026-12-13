@@ -26,7 +26,12 @@ from the_hive.fleet_registry import (
 from the_hive.fleet_registry_v2_migration import prepare_fleet_registry_v2_migration
 
 from test_dynamic_teamlead_coordinator import account, snapshot as coordination_snapshot
-from test_fleet_root_runtime_host import runtime_principal, stopped_window
+from test_fleet_root_runtime_host import (
+    reconciled_host,
+    runtime_principal,
+    source_snapshot,
+    stopped_window,
+)
 
 
 class InMemoryStore:
@@ -332,6 +337,42 @@ def stopped_registry_migration():
         quiescence_probe=lambda: host.probe_quiescence(window),
     )
     return host, window, prepared
+
+
+def test_root_initializer_reserves_deferred_accounts_for_the_installer(pool_state):
+    source = source_snapshot()
+    principal = replace(runtime_principal(), model="gpt-6-sol", reasoning="low")
+    primary = next(
+        account for account in source.accounts if account.account_id == principal.account_id
+    )
+    deferred = replace(primary, account_id="openai-registered-only")
+    source = replace(source, accounts=(*source.accounts, deferred))
+    host = reconciled_host()
+    window = host.open_quiescence_window(host.stop_admission(), source)
+    prepared = prepare_fleet_registry_v2_migration(
+        source,
+        expected_generation=source.generation,
+        profile_bindings={
+            principal.account_id: ProfileCredentialBinding(
+                principal.profile_id, principal.credential_binding_id
+            )
+        },
+        runtime_principals=(principal,),
+        quiescence_probe=lambda: host.probe_quiescence(window),
+        deferred_profile_accounts=frozenset({deferred.account_id}),
+    )
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+    lock = _lock_identity(pool_state)
+    with pytest.raises(
+        registry.RootFleetV2RegistryError,
+        match="fleet_v2_registry_deferred_accounts_require_installer",
+    ):
+        _root_store(pool_state).initialize_migrated_snapshot(
+            prepared, host=host, window=window
+        )
+    assert not registry_path.exists()
+    assert _lock_identity(pool_state) == lock
 
 
 def test_root_initializes_the_prepared_pool_without_replacing_its_existing_lock(

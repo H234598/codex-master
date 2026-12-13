@@ -120,6 +120,10 @@ class RootFleetV2RegistryStore:
             ) from None
         if len(encoded) > MAX_DOCUMENT_BYTES:
             raise RootFleetV2RegistryError("fleet_v2_registry_candidate_invalid")
+        if migration.deferred_profile_accounts:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_deferred_accounts_require_installer"
+            )
         if type(host) is not FleetRootRuntimeHost:
             raise RootFleetV2RegistryError("fleet_v2_registry_migration_quiescence")
 
