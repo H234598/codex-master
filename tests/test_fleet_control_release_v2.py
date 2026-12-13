@@ -1406,6 +1406,47 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
         read_approved(str(tmp_path), digest)
 
 
+@pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="requires Linux memfd")
+def test_root_entry_loads_pool_selection_from_sealed_runtime(tmp_path):
+    root = Path(__file__).parents[1]
+    script = root / "scripts/the-hive-home-broker-release-v2"
+    sources = _release_sources()
+    sources["python_runtime"] = (
+        ("bin/the-hive-home-broker", 0o755, b"#!/usr/bin/python3\n"),
+        *(
+            (path.relative_to(root).as_posix(), 0o644, path.read_bytes())
+            for path in (root / "src/the_hive").rglob("*.py")
+        ),
+    )
+    release = _offline_build(sources)
+    (tmp_path / "codex-master-control-release-v2.json").write_bytes(release.manifest)
+    for bundle in release.bundles:
+        (tmp_path / bundle.filename).write_bytes(bundle.raw)
+
+    program = """
+import runpy
+import sys
+
+operator = runpy.run_path(sys.argv[1])
+_, archives = operator['_read_approved_release'](sys.argv[2], sys.argv[3])
+with operator['_lease_approved_runtime'](archives):
+    from the_hive.fleet_home_broker_selection_v2 import apply_prepared_control_release_pool_selection
+    from the_hive.selection import TaskKind
+
+assert callable(apply_prepared_control_release_pool_selection)
+assert TaskKind.SIMPLE.value == 'simple'
+assert TaskKind.__module__ == 'the_hive._selection_legacy'
+"""
+    result = subprocess.run(
+        [
+            sys.executable, "-ISB", "-c", program, str(script), str(tmp_path),
+            hashlib.sha256(release.manifest).hexdigest(),
+        ],
+        capture_output=True, text=True, timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+
+
 @pytest.mark.parametrize("broken_stderr", (False, True))
 def test_root_entry_keeps_native_policy_diagnostics_out_of_json(broken_stderr):
     script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
