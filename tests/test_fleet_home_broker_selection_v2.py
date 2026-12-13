@@ -68,7 +68,7 @@ def test_legacy_source_reader_holds_writer_and_spawn_admission_locks(tmp_path):
     admission = tmp_path / "locks" / "spawn-admission.lock"
     lock_paths = (legacy / "mutation.lock", legacy / "registry.lock", admission)
     with _directory(tmp_path) as root:
-        with selection._lease_legacy_source(root, pin) as read_source:
+        with selection._lease_legacy_source(root, pin) as (read_source, _):
             assert read_source() == snapshot
             for path in lock_paths:
                 with path.open("rb") as contender:
@@ -109,7 +109,7 @@ def test_legacy_source_reader_rechecks_admission_identity(tmp_path, replace_dire
         with pytest.raises(
             selection._InstallStageError, match="legacy_registry_source_unverified"
         ):
-            with selection._lease_legacy_source(root, pin) as read_source:
+            with selection._lease_legacy_source(root, pin) as (read_source, _):
                 assert read_source() == snapshot
                 if replace_directory:
                     replacement = locks.with_name("displaced")
@@ -131,7 +131,7 @@ def test_legacy_source_reader_detects_content_change_at_the_same_generation(tmp_
         with pytest.raises(
             selection._InstallStageError, match="legacy_registry_source_unverified"
         ):
-            with selection._lease_legacy_source(root, pin) as read_source:
+            with selection._lease_legacy_source(root, pin) as (read_source, _):
                 assert read_source() == snapshot
                 updated = json.loads(raw)
                 updated["series"][0]["count"] += 1

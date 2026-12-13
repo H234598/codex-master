@@ -9,7 +9,6 @@ import stat
 from the_hive.fleet_openai_canary_relay_service import _open
 
 _NAME = "v1-boot.json"
-_LEGACY_ADMISSION_ALIAS = "legacy-admission.lock"
 _SELINUX_CONTEXT = b"system_u:object_r:the_hive_home_broker_config_t:s0"
 _MAX_BYTES = 16_384
 _SHA256 = re.compile(r"[0-9a-f]{64}")

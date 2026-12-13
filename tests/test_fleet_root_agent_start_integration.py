@@ -835,13 +835,17 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
             owner=(1000, 1000),
         )
-        yield verify_legacy_source, legacy
+        yield verify_legacy_source, legacy, 19
 
-    def publish_alias(fd, legacy):
-        assert fd == runtime_fd and locked
-        assert legacy.admission_lock_identity + legacy.owner == (1, 23, 1000, 1000)
+    def publish_mount(destination_fd, source_fd, identity):
+        assert destination_fd == runtime_fd and source_fd == 19 and locked
+        assert identity == (1, 23, 1000, 1000)
 
-    monkeypatch.setattr(boot_owner, "_publish_legacy_admission_alias", publish_alias)
+    def obsolete_alias(*_args):
+        pytest.fail("the install owner followed the legacy path instead of using its lease")
+
+    monkeypatch.setattr(boot_owner, "publish_admission_mount", publish_mount, raising=False)
+    monkeypatch.setattr(boot_owner, "_publish_legacy_admission_alias", obsolete_alias, raising=False)
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
     if state == "spent-in-this-boot":
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()

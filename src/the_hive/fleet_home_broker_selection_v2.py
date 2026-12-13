@@ -75,6 +75,7 @@ from the_hive.fleet_home_broker_protocol import (
     agent_start_home_path_for_mcs,
 )
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, remove_admission_mount
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     FleetSnapshot,
@@ -166,7 +167,7 @@ def _legacy_directory_view(
 @contextmanager
 def _lease_legacy_source(
     root: int, pin: LegacyFleetSourcePin
-) -> Iterator[Callable[[], FleetSnapshot]]:
+) -> Iterator[tuple[Callable[[], FleetSnapshot], int]]:
     """Keep the V1 writers and spawn admission stopped through selection."""
     if (
         type(pin) is not LegacyFleetSourcePin
@@ -259,7 +260,7 @@ def _lease_legacy_source(
 
         read_source()
         try:
-            yield read_source
+            yield read_source, opened[_SPAWN_ADMISSION_LOCK]
             read_source()
         finally:
             active = False
@@ -490,6 +491,7 @@ def _transition_pool_selection(
     scope: dict,
     require_quiescence: Callable[[], None],
     rollback: bool,
+    remove_boot_admission: Callable[[], None] | None = None,
 ) -> None:
     """Use the package pointer as the commit point while both owners are locked."""
     require_quiescence()
@@ -512,6 +514,8 @@ def _transition_pool_selection(
         require_quiescence()
         if _read_pointer_at(install, _CURRENT_POINTER, owner) != current:
             raise _InstallStageError("stage_pointer_precondition_failed")
+        if remove_boot_admission is not None:
+            remove_boot_admission()
         if current is not None:
             assert marker is not None
             filesystem.rename_noreplace_at(install, _CURRENT_POINTER, marker[0])
@@ -796,7 +800,7 @@ def apply_prepared_control_release_pool_selection(
         ExitStack() as locks,
     ):
         _require_pid1_view(root)
-        read_source = locks.enter_context(_lease_legacy_source(root, legacy))
+        read_source, _ = locks.enter_context(_lease_legacy_source(root, legacy))
         verify_deferred_homes = None
         if not rollback and migration.deferred_profile_accounts:
             inventory = build_inventory(migration.source, Path("."))
@@ -894,6 +898,22 @@ def apply_prepared_control_release_pool_selection(
             if canary_stage is not None:
                 _require_protected_v1_stage(root, owner, canary_stage)
 
+        def remove_boot_admission() -> None:
+            try:
+                with (
+                    _open_at(root, "run", _DIRECTORY_FLAGS) as run,
+                    _open_at(
+                        run,
+                        "the-hive-home-broker",
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    ) as runtime,
+                ):
+                    remove_admission_mount(runtime, legacy.admission_lock_identity + legacy.owner)
+            except FileNotFoundError:
+                return
+            except (OSError, LegacyAdmissionMountError):
+                raise _InstallStageError("pool_selection_scope_unverified") from None
+
         try:
             _transition_pool_selection(
                 root,
@@ -905,6 +925,7 @@ def apply_prepared_control_release_pool_selection(
                 scope=scope,
                 require_quiescence=verify_owners,
                 rollback=rollback,
+                remove_boot_admission=remove_boot_admission if rollback else None,
             )
         except FleetRootRuntimeHostError:
             raise _InstallStageError("pool_selection_scope_unverified") from None
