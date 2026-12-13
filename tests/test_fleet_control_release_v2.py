@@ -1650,3 +1650,91 @@ def test_host_prerequisites_provision_one_durable_state_lock(tmp_path, monkeypat
         host.prepare_control_release_v2_host_layout(**arguments)
     assert lock.read_bytes() == b"unexpected state"
     assert lock.lstat().st_ino == created.st_ino
+
+
+@pytest.mark.parametrize(
+    ("mode", "expected"),
+    [
+        ("old_receipt_install", "host_retained_state_lock_requires_rollback"),
+        ("rebound_lock_install", "host_state_lock_unverified"),
+        ("interrupted_rollback", "host_state_lock_unverified"),
+    ],
+)
+def test_host_policy_refuses_unqualified_lock_before_policy_store(
+    monkeypatch, mode, expected
+):
+    from the_hive import fleet_home_broker_install_host_v2 as host
+
+    boot = "00000000-0000-0000-0000-000000000001"
+    release = "7" * 64
+    package = fleet_control_release_v2.ReleasePayloadSourceV2(
+        host._POLICY_PACKAGE, 0o644, b"package"
+    )
+    contexts = fleet_control_release_v2.ReleasePayloadSourceV2(
+        host._POLICY_FILE_CONTEXTS, 0o644, b"contexts"
+    )
+    tree = {("systemd", "selinux"): {
+        host._POLICY_PACKAGE: package,
+        host._POLICY_FILE_CONTEXTS: contexts,
+    }}
+    retained = {
+        "boot_id": boot,
+        "state_volume": None,
+        "nodes": {
+            host._STATE_PATH: [[10, 4], "system_u:object_r:var_lib_t:s0",
+                               "system_u:object_r:the_hive_home_broker_state_t:s0"],
+            "/run/the-hive-home-broker": [
+                [11, 5], "system_u:object_r:var_run_t:s0",
+                "system_u:object_r:the_hive_home_broker_runtime_t:s0",
+            ],
+        },
+    }
+    receipt = {
+        "scope": {"root": [7, 41], "release": release,
+                  "package": hashlib.sha256(package.data).hexdigest()},
+        "contexts": {},
+        "retained": retained,
+    }
+    if mode != "old_receipt_install":
+        receipt["state_lock"] = {
+            "boot_id": boot, "root": [10, 4], "lock": [10, 5], "volume": None
+        }
+        retained["nodes"][host._STATE_LOCK_PATH] = [
+            [10, 5], "system_u:object_r:var_lib_t:s0",
+            "system_u:object_r:the_hive_home_broker_state_t:s0",
+        ]
+    rollback = mode == "interrupted_rollback"
+    if rollback:
+        receipt.update(contexts=None, retained=None)
+
+    @contextmanager
+    def prepared(*_args):
+        yield 1, 2, 3, (), tree, lambda: None
+
+    def invalid_lock(*_args, **_kwargs):
+        if mode == "old_receipt_install":
+            pytest.fail("the old receipt attempted to acquire a new lock")
+        if mode == "interrupted_rollback":
+            raise BlockingIOError("state lock busy")
+        return lambda: None, {
+            "boot_id": boot, "root": [10, 4], "lock": [10, 6], "volume": None
+        }
+
+    def unexpected_effect(*_args, **_kwargs):
+        pytest.fail("the unqualified lock reached the SELinux owner")
+
+    monkeypatch.setattr(host, "_lease_prepared_host_install", prepared)
+    monkeypatch.setattr(host, "_require_host_layout", lambda *_args: None)
+    monkeypatch.setattr(host, "_require_unshadowed_layout", lambda *_args: None)
+    monkeypatch.setattr(host, "_require_pid1_view", lambda _fd: (7, 41))
+    monkeypatch.setattr(host, "_read_receipt", lambda *_args, **_kwargs: receipt)
+    monkeypatch.setattr(host, "_label_boot_id", lambda: boot)
+    monkeypatch.setattr(host, "_lease_policy_state_owner", invalid_lock, raising=False)
+    monkeypatch.setattr(host, "_lease_file_context_api", unexpected_effect)
+
+    with pytest.raises(host._InstallStageError, match=expected):
+        host.apply_prepared_control_release_v2_host_configuration(
+            expected_manifest_sha256=release,
+            canary_mcs_pair="c17,c83",
+            rollback=rollback,
+        )

@@ -24,6 +24,7 @@ from the_hive.fleet_home_broker_install_host_v2 import (
     _labeled_host_assets,
     _lease_prepared_host_install,
     _read_receipt,
+    _validate_policy_state_binding,
     _require_pid1_view,
     _valid_identity,
     _write_receipt,
@@ -442,6 +443,7 @@ def _require_selected_host_assets(
         raise _InstallStageError("pool_selection_host_policy_unverified")
     retained = receipt.get("retained")
     _validate_retained_label_record(retained)
+    _validate_policy_state_binding(receipt.get("state_lock"), retained)
     if retained["boot_id"] != _label_boot_id():
         raise _InstallStageError("pool_selection_host_policy_unverified")
     observed = _read_retained_labels(root, install, release, tree)

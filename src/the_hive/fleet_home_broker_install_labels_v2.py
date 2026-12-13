@@ -250,6 +250,19 @@ def _verify_retained_label_receipt(
             raise _InstallStageError("host_retained_label_receipt_unverified")
 
 
+def _valid_state_volume(volume: object) -> bool:
+    return volume is None or (
+        type(volume) is list
+        and len(volume) == 3
+        and type(volume[1]) is int
+        and volume[1] > 0
+        and all(
+            type(value) is str and _VOLUME_UUID.fullmatch(value) is not None
+            for value in (volume[0], volume[2])
+        )
+    )
+
+
 def _validate_retained_label_record(record: object) -> None:
     if (
         type(record) is not dict
@@ -259,17 +272,7 @@ def _validate_retained_label_record(record: object) -> None:
         or type(record["nodes"]) is not dict
     ):
         raise _InstallStageError("host_retained_label_receipt_unverified")
-    volume = record["state_volume"]
-    if volume is not None and (
-        type(volume) is not list
-        or len(volume) != 3
-        or type(volume[1]) is not int
-        or volume[1] <= 0
-        or any(
-            type(value) is not str or _VOLUME_UUID.fullmatch(value) is None
-            for value in (volume[0], volume[2])
-        )
-    ):
+    if not _valid_state_volume(record["state_volume"]):
         raise _InstallStageError("host_retained_label_receipt_unverified")
     required_nodes = {
         _STATE_PATH: _STATE_CONTEXT,

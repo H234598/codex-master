@@ -3,16 +3,17 @@
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+import fcntl
 from hashlib import sha256
 import json
 import os
-from pathlib import Path
 import re
 from secrets import token_hex
 import stat
 from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_labels_v2 import (
+    _BOOT_ID,
     _STATE_LOCK_ASSET,
     _STATE_LOCK_PATH,
     _STATE_PATH,
@@ -20,6 +21,8 @@ from the_hive.fleet_home_broker_install_labels_v2 import (
     _read_retained_labels,
     _reconcile_retained_labels,
     _restore_retained_labels,
+    _state_volume,
+    _valid_state_volume,
     _validate_retained_label_record,
     _verify_retained_label_receipt,
 )
@@ -42,6 +45,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
     _ControlReleaseHostAssetPin,
     _DIRECTORY_FLAGS,
+    _FILE_FLAGS,
     _GENERATION_DIGEST,
     _POOL_SELECTION_RECEIPT,
     _InstallStageError,
@@ -67,7 +71,6 @@ from the_hive.fleet_root_system_commands import (
     _SystemCommandError,
     _systemctl_arguments,
 )
-from the_hive.hive.state import HiveStateError, HiveStateStore
 
 
 _RECEIPT = "host-assets-v2.json"
@@ -576,6 +579,74 @@ def prepare_control_release_v2_host_layout(
         require_masks()
 
 
+def _lease_policy_state_owner(
+    root: int, leases: ExitStack, owner: tuple[int, int]
+) -> tuple[Callable[[], None], dict]:
+    pin = _read_host_asset_pin(root, _STATE_LOCK_ASSET, owner)
+    directory, name = leases.enter_context(_lease_parent(root, pin.target, owner))
+    directory_pin = _identity(os.fstat(directory))
+    lock = leases.enter_context(
+        _open_at(directory, name, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK)
+    )
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+    def verify_state_lock() -> None:
+        with _lease_parent(root, pin.target, owner) as (current, _):
+            _require_directory(current, owner, directory_pin, 0o700)
+            if (
+                pin.identity[0] != directory_pin[0]
+                or _identity(os.fstat(lock)) != pin.identity
+                or _read_host_asset_pin(root, _STATE_LOCK_ASSET, owner) != pin
+            ):
+                raise _InstallStageError("host_state_lock_unverified")
+
+    verify_state_lock()
+    volume = _state_volume(directory)
+    return verify_state_lock, {
+        "boot_id": _label_boot_id(),
+        "root": list(directory_pin),
+        "lock": list(pin.identity),
+        "volume": list(volume) if volume is not None else None,
+    }
+
+
+def _validate_policy_state_binding(binding: object, retained: dict | None) -> None:
+    if (
+        type(binding) is not dict
+        or binding.keys() != {"boot_id", "root", "lock", "volume"}
+        or type(binding["boot_id"]) is not str
+        or _BOOT_ID.fullmatch(binding["boot_id"]) is None
+        or not _valid_identity(binding["root"])
+        or not _valid_identity(binding["lock"])
+        or binding["root"][0] != binding["lock"][0]
+        or binding["root"] == binding["lock"]
+        or not _valid_state_volume(binding["volume"])
+    ):
+        raise _InstallStageError("host_policy_receipt_unverified")
+    if retained is not None and (
+        binding["boot_id"] != retained["boot_id"]
+        or binding["volume"] != retained["state_volume"]
+        or _STATE_LOCK_PATH not in retained["nodes"]
+        or binding["lock"] != retained["nodes"][_STATE_LOCK_PATH][0]
+        or binding["root"] != retained["nodes"][_STATE_PATH][0]
+    ):
+        raise _InstallStageError("host_policy_receipt_unverified")
+
+
+def _require_policy_state_binding(recorded: dict, live: dict, *, rollback: bool) -> None:
+    if recorded == live:
+        return
+    if (
+        not rollback
+        or recorded["boot_id"] == live["boot_id"]
+        or live["volume"] is None
+        or recorded["volume"] != live["volume"]
+        or recorded["root"][1] != live["root"][1]
+        or recorded["lock"][1] != live["lock"][1]
+    ):
+        raise _InstallStageError("host_state_lock_unverified")
+
+
 def apply_prepared_control_release_v2_host_configuration(
     *,
     expected_manifest_sha256: str,
@@ -609,15 +680,12 @@ def apply_prepared_control_release_v2_host_configuration(
             "release": expected_manifest_sha256,
             "package": sha256(package.data).hexdigest(),
         }
-        state = None
+        verify_state_lock = None
 
         def require_masks() -> None:
             verify_masks()
-            if state is not None:
-                try:
-                    state._verify_held_existing_locks()
-                except HiveStateError:
-                    raise _InstallStageError("host_state_lock_unverified") from None
+            if verify_state_lock is not None:
+                verify_state_lock()
 
         def transact_files(
             labeled, *, undo: bool
@@ -642,8 +710,9 @@ def apply_prepared_control_release_v2_host_configuration(
                 record["retained"] = (
                     None  # Older inactive installations changed only host assets.
                 )
+            required = {"scope", "contexts", "retained"}
             if (
-                set(record) != {"scope", "contexts", "retained"}
+                record.keys() not in (required, required | {"state_lock"})
                 or record["scope"] != scope
             ):
                 raise _InstallStageError("host_policy_receipt_unverified")
@@ -651,6 +720,13 @@ def apply_prepared_control_release_v2_host_configuration(
                 raise _InstallStageError("host_policy_receipt_unverified")
             if record["retained"] is not None:
                 _validate_retained_label_record(record["retained"])
+            if "state_lock" in record:
+                _validate_policy_state_binding(record["state_lock"], record["retained"])
+            elif (
+                record["retained"] is not None
+                and _STATE_LOCK_PATH in record["retained"]["nodes"]
+            ):
+                raise _InstallStageError("host_policy_receipt_unverified")
             return record
 
         def write_policy_record(record: dict) -> None:
@@ -663,23 +739,32 @@ def apply_prepared_control_release_v2_host_configuration(
             )
 
         existing = read_policy_record()
-        retained = existing["retained"] if existing is not None else None
-        if not rollback or (retained is not None and _STATE_LOCK_PATH in retained["nodes"]):
+        bound_lock = existing.get("state_lock") if existing is not None else None
+        if not rollback and existing is not None:
+            if bound_lock is None:
+                raise _InstallStageError("host_retained_state_lock_requires_rollback")
+            if bound_lock["boot_id"] != _label_boot_id():
+                raise _InstallStageError("host_retained_label_restart_requires_rollback")
+        live_lock = None
+        if not rollback or bound_lock is not None:
             try:
-                pin = _read_host_asset_pin(root, _STATE_LOCK_ASSET, owner)
-                state = HiveStateStore(Path(_STATE_PATH), create=False)
-                state_lock.enter_context(
-                    state.existing_pinned_locked(
-                        pin.identity, exclusive=True, nonblocking=True
-                    )
+                verify_state_lock, live_lock = _lease_policy_state_owner(
+                    root, state_lock, owner
                 )
-            except (OSError, HiveStateError):
+            except OSError:
                 raise _InstallStageError("host_state_lock_unverified") from None
+            if bound_lock is not None:
+                _require_policy_state_binding(bound_lock, live_lock, rollback=rollback)
 
         def revert(store) -> None:
             record = read_policy_record()
             if record is None:
                 raise _InstallStageError("host_policy_receipt_unverified")
+            recorded_lock = record.get("state_lock")
+            if (recorded_lock is None) != (live_lock is None):
+                raise _InstallStageError("host_state_lock_unverified")
+            if recorded_lock is not None:
+                _require_policy_state_binding(recorded_lock, live_lock, rollback=rollback)
             store.contains(scope["package"])
             require_masks()
             if record["retained"] is not None:
@@ -709,6 +794,8 @@ def apply_prepared_control_release_v2_host_configuration(
             try:
                 with _lease_policy_store() as store:
                     record = read_policy_record()
+                    if record != existing:
+                        raise _InstallStageError("host_policy_receipt_unverified")
                     if record is None:
                         if (
                             _read_receipt(journal, owner) is not None
@@ -722,20 +809,20 @@ def apply_prepared_control_release_v2_host_configuration(
                             os.fsync(journal)
                             return ()
                         require_masks()
-                        record = {"scope": scope, "contexts": None, "retained": None}
+                        record = {
+                            "scope": scope,
+                            "contexts": None,
+                            "retained": None,
+                            "state_lock": live_lock,
+                        }
                         write_policy_record(record)
+                    os.fsync(journal)
+                    if read_policy_record() != record:
+                        raise _InstallStageError("host_policy_receipt_unverified")
 
                     if rollback:
                         revert(store)
                         return ()
-                    boot_id = _label_boot_id()
-                    if (
-                        record["retained"] is not None
-                        and record["retained"]["boot_id"] != boot_id
-                    ):
-                        raise _InstallStageError(
-                            "host_retained_label_restart_requires_rollback"
-                        )
                     if record["contexts"] is not None:
                         _labeled_host_assets(assets, record["contexts"])
                     elif _read_receipt(journal, owner) is not None:
@@ -773,7 +860,7 @@ def apply_prepared_control_release_v2_host_configuration(
                     if record["retained"] is None:
                         state_volume = observed[_STATE_PATH].state_volume
                         record["retained"] = {
-                            "boot_id": boot_id,
+                            "boot_id": live_lock["boot_id"],
                             "state_volume": (
                                 list(state_volume) if state_volume is not None else None
                             ),
@@ -783,6 +870,7 @@ def apply_prepared_control_release_v2_host_configuration(
                             },
                         }
                         record["contexts"] = file_contexts
+                        _validate_policy_state_binding(live_lock, record["retained"])
                         write_policy_record(record)
                     retained_nodes = record["retained"]["nodes"]
                     _verify_retained_label_receipt(observed, retained_nodes)
