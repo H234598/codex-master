@@ -816,7 +816,7 @@ def test_host_asset_recovery_preserves_replaced_identical_inode_and_other_files(
             os.close(root_fd)
 
 
-@pytest.mark.parametrize("blocked", [None, "loaded", "job", "instance"])
+@pytest.mark.parametrize("blocked", [None, "active", "still_loaded", "job", "instance"])
 def test_host_asset_install_checks_effective_systemd_masks_and_job_set(
     monkeypatch, blocked
 ):
@@ -828,8 +828,10 @@ def test_host_asset_install_checks_effective_systemd_masks_and_job_set(
                 f"Id={unit}\nLoadState=masked\nActiveState=inactive\nSubState=dead"
                 for unit in args[2:]
             ).encode()
-        if operation == "list-units" and blocked == "loaded":
+        if operation == "list-units" and blocked == "active":
             return b"the-hive-home-broker.socket masked active listening Broker Socket\n"
+        if operation == "list-units" and blocked == "still_loaded":
+            return b"the-hive-agent@other.service loaded inactive dead Previously loaded\n"
         if operation == "list-jobs" and blocked == "job":
             return b"42 the-hive-home-broker.socket start waiting\n"
         if operation == "list-unit-files" and blocked == "instance":

@@ -179,7 +179,7 @@ def _check_systemd_inactivity(canary_mcs_pair: str) -> None:
         deadline, "list-units", "--all", "--plain", "--no-legend", "--", *patterns
     )
     for line in loaded.decode("ascii").splitlines():
-        if line.split(maxsplit=4)[2:4] != ["inactive", "dead"]:
+        if line.split(maxsplit=4)[1:4] != ["masked", "inactive", "dead"]:
             raise _InstallStageError("host_asset_units_not_quiescent")
     if _systemctl(deadline, "list-jobs", "--no-legend", "--", *patterns).strip():
         raise _InstallStageError("host_asset_units_not_quiescent")
