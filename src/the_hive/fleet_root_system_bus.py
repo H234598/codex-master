@@ -2390,38 +2390,54 @@ class _Pid1StartObserver:
                 or not _pid1_fd_valid(pidfd)
             ):
                 _fail("pid1_invocation_completion_invalid")
-            poller = select.poll()
-            poller.register(pidfd, select.POLLIN)
-            while not cancelled.is_set():
-                remaining = deadline_ns - _pid1_now(deadline_ns)
-                events = poller.poll(min(50, (remaining + 999_999) // 1_000_000))
-                if events:
-                    if not events[0][1] & select.POLLIN:
-                        _fail("pid1_invocation_completion_invalid")
-                    break
-            while not cancelled.is_set():
-                path = self._get_unit(post.unit_name, deadline_ns)
-                invocation = _pid1_invocation(
-                    self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
-                    allow_empty=False,
-                )
-                if path != reference._path or invocation != post.invocation_id:
-                    _fail("pid1_unit_drift")
-                state = self._property(
-                    path, _UNIT_INTERFACE, "ActiveState", deadline_ns
-                )
-                if type(state) is not dbus.String:
+            self._wait_for_invocation_completion(
+                post.unit_name,
+                reference._path,
+                post.invocation_id,
+                pidfd,
+                deadline_ns,
+                cancelled,
+            )
+            self._check_released_unit_files(reference._path, reference._pin, deadline_ns)
+            self._finish_read(reference._generation, deadline_ns)
+
+    def _wait_for_invocation_completion(
+        self,
+        unit: str,
+        expected_path: str,
+        expected_invocation: str,
+        pidfd: int,
+        deadline_ns: int,
+        cancelled: Event,
+    ) -> None:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        while not cancelled.is_set():
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            events = poller.poll(min(50, (remaining + 999_999) // 1_000_000))
+            if events:
+                if not events[0][1] & select.POLLIN:
                     _fail("pid1_invocation_completion_invalid")
-                if state == "inactive":
-                    self._require_completed_invocation(path, deadline_ns)
-                    self._check_released_unit_files(path, reference._pin, deadline_ns)
-                    self._finish_read(reference._generation, deadline_ns)
-                    return
-                if state not in ("active", "deactivating"):
-                    _fail("pid1_invocation_completion_invalid")
-                remaining = deadline_ns - _pid1_now(deadline_ns)
-                cancelled.wait(min(0.05, remaining / 10**9))
-            _fail("pid1_invocation_completion_cancelled")
+                break
+        while not cancelled.is_set():
+            path = self._get_unit(unit, deadline_ns)
+            invocation = _pid1_invocation(
+                self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+                allow_empty=False,
+            )
+            if path != expected_path or invocation != expected_invocation:
+                _fail("pid1_unit_drift")
+            state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
+            if type(state) is not dbus.String:
+                _fail("pid1_invocation_completion_invalid")
+            if state == "inactive":
+                self._require_completed_invocation(path, deadline_ns)
+                return
+            if state not in ("active", "deactivating"):
+                _fail("pid1_invocation_completion_invalid")
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            cancelled.wait(min(0.05, remaining / 10**9))
+        _fail("pid1_invocation_completion_cancelled")
 
     @contextmanager
     def _lease_referenced_post_start(
@@ -5621,15 +5637,15 @@ def _run_approved_v1_control2_gateway(
                         != (plan.request.model, plan.request.reasoning)
                     ):
                         _fail("control2_gateway_boot_unconfirmed")
-                poller = select.poll()
-                poller.register(pidfd, select.POLLIN)
-                while True:
-                    remaining = deadline - _pid1_now(deadline)
-                    ready = poller.poll(min(1000, (remaining + 999_999) // 1_000_000))
-                    if ready:
-                        if ready[0][1] & select.POLLIN:
-                            return proof
-                        _fail("control2_gateway_boot_unconfirmed")
+                observer._wait_for_invocation_completion(
+                    _CONTROL2_GATEWAY_UNIT,
+                    permit.service.object_path,
+                    permit.service.invocation_id,
+                    pidfd,
+                    deadline,
+                    Event(),
+                )
+                return proof
 
 
 def _run_prepared_v1_boot_activation(

@@ -18,6 +18,7 @@ _CREDENTIALS = Struct("=iII")
 _REQUEST = b"\x02\x00"
 _STARTED = b"\x02\x01"
 _UNAVAILABLE = b"\x02\x02"
+_ACKNOWLEDGED = b"\x02\x03"
 
 
 class GatewaySocketError(ValueError):
@@ -174,11 +175,12 @@ class _GatewayExchange:
         self._used = True
         _send(self._channel, self._pidfd, _REQUEST, self._deadline_ns)
         reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
+        if reply not in (_STARTED, _UNAVAILABLE):
+            _fail()
+        _send(self._channel, self._pidfd, _ACKNOWLEDGED, self._deadline_ns)
         if reply == _STARTED:
             return 2, "started", "none"
-        if reply == _UNAVAILABLE:
-            return 2, "unavailable", "dynamic_teamlead_runtime_unavailable"
-        _fail()
+        return 2, "unavailable", "dynamic_teamlead_runtime_unavailable"
 
 
 @contextmanager
@@ -215,3 +217,5 @@ def serve_gateway_socket_start_once(
             else _UNAVAILABLE
         )
         _send(channel, pidfd, response, deadline_ns)
+        if _receive(channel, peer, pidfd, deadline_ns) != _ACKNOWLEDGED:
+            _fail()

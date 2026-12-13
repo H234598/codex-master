@@ -71,6 +71,43 @@ def test_gateway_relays_one_fixed_start_through_existing_control(
     assert calls == ["one argument-free start"]
 
 
+@pytest.mark.parametrize("acknowledgement", (b"\x02\x03", b"\x02\x00", None))
+def test_gateway_stays_available_until_the_bound_client_acknowledges(
+    kernel_peer, gateway_pair, acknowledgement
+):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+    calls = []
+
+    class RootExchange:
+        def call_start_dynamic_teamlead(self):
+            calls.append(True)
+            return 2, "started", "none"
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            serve_gateway_socket_start_once,
+            gateway,
+            kernel_peer,
+            SystemBusDynamicTeamleadStartControl(RootExchange()),
+            deadline_ns=deadline,
+        )
+        client.settimeout(1)
+        client.sendall(b"\x02\x00")
+        assert client.recv(2) == b"\x02\x01"
+        assert not future.done()
+        if acknowledgement is None:
+            client.close()
+        else:
+            client.sendall(acknowledgement)
+        if acknowledgement == b"\x02\x03":
+            future.result(2)
+        else:
+            with pytest.raises(GatewaySocketError, match="gateway_socket_unavailable"):
+                future.result(2)
+    assert calls == [True]
+
+
 @pytest.mark.parametrize("drift", ("uid", "pidfs", "frame"))
 def test_gateway_refuses_unbound_peer_or_arbitrary_frame(
     kernel_peer, gateway_pair, drift

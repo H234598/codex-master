@@ -1145,7 +1145,7 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
 
 
 @pytest.mark.parametrize(
-    "completion", ("clean", "no-proof", "cleanup-failed", "same-invocation")
+    "completion", ("clean", "no-proof", "cleanup-failed", "same-invocation", "gateway-failed")
 )
 def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
     monkeypatch,
@@ -1179,7 +1179,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     )
     object.__setattr__(receipt, "binding", activation)
     permit = SimpleNamespace(
-        service=SimpleNamespace(main_pid=38),
+        service=SimpleNamespace(main_pid=38, object_path="/gateway", invocation_id="6" * 32),
         process=SimpleNamespace(effective_uid=1000, effective_gid=1000),
     )
     queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
@@ -1224,6 +1224,21 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
 
     readable, writable = os.pipe2(os.O_CLOEXEC)
     try:
+
+        def verify_gateway_completion(unit, path, invocation, fd, deadline, cancelled):
+            assert (unit, path, invocation) == (
+                "the-hive-control-gateway.service",
+                permit.service.object_path,
+                permit.service.invocation_id,
+            )
+            assert fd == readable
+            assert deadline == attempt._deadline_ns
+            assert not cancelled.is_set()
+            calls.append("gateway completion checked")
+            if completion == "gateway-failed":
+                raise system_bus.RootSystemBusError("pid1_invocation_completion_invalid")
+
+        attempt._observer._wait_for_invocation_completion = verify_gateway_completion
 
         @contextmanager
         def pidfd(pid):
@@ -1271,7 +1286,12 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert system_bus._run_approved_v1_control2_gateway(*args) is proof
         else:
             with pytest.raises(
-                system_bus.RootSystemBusError, match="control2_gateway_boot_unconfirmed"
+                system_bus.RootSystemBusError,
+                match=(
+                    "pid1_invocation_completion_invalid"
+                    if completion == "gateway-failed"
+                    else "control2_gateway_boot_unconfirmed"
+                ),
             ):
                 system_bus._run_approved_v1_control2_gateway(*args)
     finally:
@@ -1281,6 +1301,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         "gateway ready",
         "root armed",
         "client connected",
+        *(["gateway completion checked"] if completion in ("clean", "gateway-failed") else []),
         "client lease returned",
         "gateway lease returned",
     ]
