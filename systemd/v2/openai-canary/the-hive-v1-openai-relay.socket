@@ -1,0 +1,10 @@
+[Unit]
+Description=The Hive private GPT1 canary socket
+
+[Socket]
+ListenStream=127.0.0.1:39777
+PrivateNetwork=yes
+Backlog=2
+FileDescriptorName=the-hive-v1-openai-relay.socket
+Service=the-hive-v1-openai-relay.service
+Accept=no

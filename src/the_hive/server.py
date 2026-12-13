@@ -287,7 +287,7 @@ from the_hive.fleet_runners import (
     probe_provider_models,
     validate_gemini_probe_model,
 )
-from the_hive.masterjet_runtime import MasterjetRuntime
+from the_hive.masterjet_runtime import DynamicTeamleadStartControl, MasterjetRuntime
 from the_hive.selection import (
     AdmissionMode,
     AdmissionPolicy,
@@ -42287,6 +42287,7 @@ def handle_rpc(
     *,
     enforce_master_role: bool = False,
     autonomous_runtime_surface: bool = False,
+    runtime: MasterjetRuntime | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         raise AgentError("RPC message must be an object")
@@ -42394,15 +42395,37 @@ def handle_rpc(
                 raise MasterjetAdminError(
                     problem.code, public_admin_result(problem)
                 ) from None
-            payload = (
-                runtime_status()
-                if name == "runtime_status"
-                else (
-                    call_tool(name, args, principal_class=principal_class)
-                    if principal_class is not None
-                    else call_tool(name, args)
-                )
-            )
+            if name == "runtime_status":
+                payload = runtime_status()
+            elif name == "dynamic_teamlead_start":
+                # The gateway lease is local to this process. A Live Control
+                # trigger still requires the regular, current Queen check.
+                if principal_class != "koenigin":
+                    raise AgentError("verified Queen role required")
+                if message_id is None:
+                    return reply(rpc_error(message_id, -32600, "Invalid Request"))
+                if runtime is None:
+                    from the_hive.dynamic_teamlead_gateway_mcp import (
+                        lease_installed_gateway_start_control,
+                    )
+
+                    with lease_installed_gateway_start_control() as gateway:
+                        payload = call_tool(
+                            name,
+                            args,
+                            principal_class=principal_class,
+                            runtime=(
+                                MasterjetRuntime(gateway) if gateway is not None else None
+                            ),
+                        )
+                else:
+                    payload = call_tool(
+                        name, args, principal_class=principal_class, runtime=runtime
+                    )
+            elif principal_class is not None:
+                payload = call_tool(name, args, principal_class=principal_class)
+            else:
+                payload = call_tool(name, args)
             text = json.dumps(payload, indent=2, sort_keys=True)
             return reply(
                 rpc_result(
@@ -42805,8 +42828,14 @@ def _sterile_runtime_surface_response(
     return rpc_error(message_id, -32000, "teamleader authorization required")
 
 
-def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
-    """Serve MCP with a startup inventory scoped to this server lifetime."""
+def serve_mcp(
+    *,
+    autonomous_runtime_surface: bool = False,
+    dynamic_teamlead_control_lease: (
+        contextlib.AbstractContextManager[DynamicTeamleadStartControl] | None
+    ) = None,
+) -> int:
+    """Serve MCP and borrow any prepared gateway only for this server lifetime."""
 
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
@@ -42818,13 +42847,22 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
                 pass
         from the_hive.native_owner_dispatch import native_owner_scope
         with native_owner_scope():
-            return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
+            if autonomous_runtime_surface or dynamic_teamlead_control_lease is None:
+                return _serve_mcp_impl(
+                    autonomous_runtime_surface=autonomous_runtime_surface
+                )
+            with dynamic_teamlead_control_lease as control:
+                return _serve_mcp_impl(runtime=MasterjetRuntime(control))
     finally:
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
 
 
-def _serve_mcp_impl(*, autonomous_runtime_surface: bool = False) -> int:
+def _serve_mcp_impl(
+    *,
+    autonomous_runtime_surface: bool = False,
+    runtime: MasterjetRuntime | None = None,
+) -> int:
     global _FLEET_STARTUP_ERROR
     initialized_regular_surface = False
     while True:
@@ -42845,7 +42883,11 @@ def _serve_mcp_impl(*, autonomous_runtime_surface: bool = False) -> int:
                     _FLEET_STARTUP_ERROR = None
                     _publish_startup_fleet_inventory()
                     initialized_regular_surface = True
-                response = handle_rpc(msg, enforce_master_role=True)
+                response = (
+                    handle_rpc(msg, enforce_master_role=True, runtime=runtime)
+                    if runtime is not None
+                    else handle_rpc(msg, enforce_master_role=True)
+                )
             if response is not None:
                 write_message(response)
         except (UnicodeDecodeError, json.JSONDecodeError):

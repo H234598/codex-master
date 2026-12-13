@@ -484,32 +484,35 @@ class FleetRootRuntimeHost:
 
     def probe_quiescence(self, window: object) -> RegistryV2QuiescenceEvidence:
         with self._lock:
-            if not self._reconciled:
-                raise FleetRootRuntimeHostError("host_unreconciled")
-            record = self._window_record_locked(window)
-            if not self._admission_stopped or not self._admission_matches_locked(
-                record.admission
-            ):
-                raise FleetRootRuntimeHostError("admission_open")
-            if record.invalidated or self._epoch != window.window_epoch:
-                raise FleetRootRuntimeHostError("quiescence_epoch_drift")
-            if any(self._counts):
-                raise FleetRootRuntimeHostError("activity_present")
-            source, generation, digest, payload = _canonical_source(record.source)
-            if (
-                source is not record.source
-                or generation != record.source_generation
-                or digest != record.source_digest
-                or payload != record.source_payload
-            ):
-                raise FleetRootRuntimeHostError("registry_source_invalid")
-            return RegistryV2QuiescenceEvidence(
-                record.source_generation,
-                record.source_digest,
-                self._epoch,
-                True,
-                *self._counts,
-            )
+            return self._probe_quiescence_locked(window)
+
+    def _probe_quiescence_locked(self, window: object) -> RegistryV2QuiescenceEvidence:
+        if not self._reconciled:
+            raise FleetRootRuntimeHostError("host_unreconciled")
+        record = self._window_record_locked(window)
+        if not self._admission_stopped or not self._admission_matches_locked(
+            record.admission
+        ):
+            raise FleetRootRuntimeHostError("admission_open")
+        if record.invalidated or self._epoch != window.window_epoch:
+            raise FleetRootRuntimeHostError("quiescence_epoch_drift")
+        if any(self._counts):
+            raise FleetRootRuntimeHostError("activity_present")
+        source, generation, digest, payload = _canonical_source(record.source)
+        if (
+            source is not record.source
+            or generation != record.source_generation
+            or digest != record.source_digest
+            or payload != record.source_payload
+        ):
+            raise FleetRootRuntimeHostError("registry_source_invalid")
+        return RegistryV2QuiescenceEvidence(
+            record.source_generation,
+            record.source_digest,
+            self._epoch,
+            True,
+            *self._counts,
+        )
 
     def close_quiescence_window(self, window: object) -> int:
         with self._lock:

@@ -1,0 +1,15 @@
+[Unit]
+Description=The Hive V2 home broker socket
+AssertPathIsDirectory=/run/the-hive-home-broker
+AssertPathIsSymbolicLink=!/run/the-hive-home-broker
+
+[Socket]
+ListenSequentialPacket=/run/the-hive-home-broker/broker.sock
+SocketUser=root
+SocketGroup=the-hive-broker
+SocketMode=0660
+DirectoryMode=0750
+FileDescriptorName=the-hive-home-broker.socket
+Service=the-hive-home-broker.service
+Accept=no
+RemoveOnStop=yes

@@ -1,0 +1,179 @@
+"""Use the one protected Gateway binding from the selected Queen MCP process."""
+
+from collections.abc import Iterator
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+import json
+import os
+from pathlib import Path
+import re
+import socket
+import stat
+from time import monotonic_ns
+
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketError,
+    GatewaySocketPeer,
+    lease_gateway_socket_start_control,
+    require_gateway_socket_peer,
+)
+from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
+from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+
+_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
+_BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
+_RUNTIME_PARENT = "the-hive-home-broker"
+_CLIENT_BINDING = "v1-control-client.json"
+_GATEWAY_SOCKET = "control-gateway.sock"
+_LIMIT = 1024
+_DIR_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GatewayMCPBinding:
+    boot_id: str
+    gateway: GatewaySocketPeer
+    mcp: GatewaySocketPeer
+    deadline_ns: int
+
+
+def _peer_fields(peer: GatewaySocketPeer) -> list[int]:
+    require_gateway_socket_peer(peer)
+    return [peer.pid, peer.uid, peer.gid, peer.pidfs_device, peer.pidfs_inode]
+
+
+def encode_gateway_mcp_binding(binding: GatewayMCPBinding) -> bytes:
+    if (
+        type(binding) is not GatewayMCPBinding
+        or type(binding.boot_id) is not str
+        or _BOOT_ID.fullmatch(binding.boot_id) is None
+        or type(binding.deadline_ns) is not int
+        or not 1 <= binding.deadline_ns < 2**63
+    ):
+        raise GatewaySocketError("gateway_client_binding_invalid")
+    document = {
+        "schema_version": 1,
+        "boot_id": binding.boot_id,
+        "gateway": _peer_fields(binding.gateway),
+        "mcp": _peer_fields(binding.mcp),
+        "deadline_ns": binding.deadline_ns,
+    }
+    return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "ascii"
+    )
+
+
+def _decode_gateway_mcp_binding(raw: bytes) -> GatewayMCPBinding:
+    try:
+        document = json.loads(raw.decode("ascii"))
+        binding = GatewayMCPBinding(
+            document["boot_id"],
+            GatewaySocketPeer(*document["gateway"]),
+            GatewaySocketPeer(*document["mcp"]),
+            document["deadline_ns"],
+        )
+        if raw == encode_gateway_mcp_binding(binding):
+            return binding
+    except (ValueError, KeyError, TypeError, RecursionError):
+        pass
+    raise GatewaySocketError("gateway_client_binding_invalid")
+
+
+def _open_root_dir(lease: ExitStack, part: str, parent: int | None = None) -> int:
+    descriptor = os.open(part, _DIR_FLAGS, dir_fd=parent)
+    lease.callback(os.close, descriptor)
+    info = os.fstat(descriptor)
+    if info.st_uid != 0 or info.st_mode & 0o022:
+        raise GatewaySocketError("gateway_client_binding_invalid")
+    return descriptor
+
+
+def _read_client_binding(runtime: int) -> GatewayMCPBinding:
+    descriptor = os.open(_CLIENT_BINDING, _FILE_FLAGS, dir_fd=runtime)
+    try:
+        before = os.fstat(descriptor)
+        if (
+            not stat.S_ISREG(before.st_mode)
+            or before.st_uid != 0
+            or stat.S_IMODE(before.st_mode) != 0o444
+            or before.st_nlink != 1
+            or not 0 < before.st_size <= _LIMIT
+        ):
+            raise GatewaySocketError("gateway_client_binding_invalid")
+        raw = os.pread(descriptor, _LIMIT + 1, 0)
+        current = os.stat(_CLIENT_BINDING, dir_fd=runtime, follow_symlinks=False)
+        if len(raw) != before.st_size or (
+            current.st_dev,
+            current.st_ino,
+            current.st_ctime_ns,
+        ) != (before.st_dev, before.st_ino, before.st_ctime_ns):
+            raise GatewaySocketError("gateway_client_binding_invalid")
+        return _decode_gateway_mcp_binding(raw)
+    finally:
+        os.close(descriptor)
+
+
+def _require_current_mcp(binding: GatewayMCPBinding) -> None:
+    mcp = binding.mcp
+    if (
+        (os.getpid(), os.geteuid(), os.getegid()) != (mcp.pid, mcp.uid, mcp.gid)
+        or _BOOT_ID_PATH.read_text(encoding="ascii") != binding.boot_id + "\n"
+        or monotonic_ns() >= binding.deadline_ns
+    ):
+        raise GatewaySocketError("gateway_client_binding_invalid")
+    pidfd = os.pidfd_open(mcp.pid)
+    try:
+        if pidfs_identity(pidfd) != (mcp.pidfs_device, mcp.pidfs_inode):
+            raise GatewaySocketError("gateway_client_binding_invalid")
+    finally:
+        os.close(pidfd)
+
+
+def _connect_gateway(runtime: int, endpoint: socket.socket, deadline_ns: int) -> None:
+    before = os.stat(_GATEWAY_SOCKET, dir_fd=runtime, follow_symlinks=False)
+    remaining = deadline_ns - monotonic_ns()
+    if (
+        not stat.S_ISSOCK(before.st_mode)
+        or before.st_uid != 0
+        or stat.S_IMODE(before.st_mode) != 0o660
+        or before.st_nlink != 1
+        or remaining <= 0
+    ):
+        raise GatewaySocketError("gateway_client_binding_invalid")
+    endpoint.settimeout(remaining / 10**9)
+    endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+    endpoint.connect(f"/proc/self/fd/{runtime}/{_GATEWAY_SOCKET}")
+    after = os.stat(_GATEWAY_SOCKET, dir_fd=runtime, follow_symlinks=False)
+    if (before.st_dev, before.st_ino, before.st_ctime_ns) != (
+        after.st_dev,
+        after.st_ino,
+        after.st_ctime_ns,
+    ) or monotonic_ns() >= deadline_ns:
+        raise GatewaySocketError("gateway_client_binding_invalid")
+
+
+@contextmanager
+def lease_installed_gateway_start_control() -> Iterator[
+    SystemBusDynamicTeamleadStartControl | None
+]:
+    """Lease the live Gateway if this process has the owner's current binding."""
+    with ExitStack() as lease:
+        try:
+            root = _open_root_dir(lease, "/")
+            run = _open_root_dir(lease, "run", root)
+            runtime = _open_root_dir(lease, _RUNTIME_PARENT, run)
+            binding = _read_client_binding(runtime)
+            _require_current_mcp(binding)
+            endpoint = lease.enter_context(
+                socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            )
+            _connect_gateway(runtime, endpoint, binding.deadline_ns)
+            control = lease.enter_context(
+                lease_gateway_socket_start_control(
+                    endpoint, binding.gateway, deadline_ns=binding.deadline_ns
+                )
+            )
+        except (OSError, ValueError):
+            control = None
+        yield control

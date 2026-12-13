@@ -184,7 +184,9 @@ def test_no_production_callable_accepts_injected_authority_capability() -> None:
                 continue
             arguments = node.args.posonlyargs + node.args.args + node.args.kwonlyargs
             names = [argument.arg.lower() for argument in arguments]
-            assert not any(term in name for name in names for term in forbidden), (
+            # D-Bus gateway bindings carry process and unit identity.
+            authority_names = [name.removeprefix("gateway_") for name in names]
+            assert not any(term in name for name in authority_names for term in forbidden), (
                 relative,
                 node.name,
                 names,

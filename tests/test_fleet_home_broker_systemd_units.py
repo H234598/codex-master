@@ -202,3 +202,219 @@ def test_agent_template_has_dynamic_user_launcher_contract_without_activation_ed
     assert not any(
         token in unit_text for token in ("slot", "mcs", "uid", "policy", "fallback")
     )
+
+
+V2_UNITS = REPO_ROOT / "systemd/v2/system"
+
+
+def test_v2_socket_holds_only_the_prepared_broker_listener():
+    from the_hive.fleet_home_broker_system import (
+        BROKER_GROUP,
+        DIRECTORY_PATH,
+        SOCKET_PATH,
+    )
+
+    unit = _parse_unit(V2_UNITS / SOCKET_UNIT.name)
+
+    assert set(unit) == {"Unit", "Socket"}
+    assert unit["Unit"]["AssertPathIsDirectory"] == [DIRECTORY_PATH]
+    assert unit["Unit"]["AssertPathIsSymbolicLink"] == [f"!{DIRECTORY_PATH}"]
+    assert unit["Socket"] == {
+        "ListenSequentialPacket": [SOCKET_PATH],
+        "SocketUser": ["root"],
+        "SocketGroup": [BROKER_GROUP],
+        "SocketMode": ["0660"],
+        "DirectoryMode": ["0750"],
+        "FileDescriptorName": [SOCKET_UNIT.name],
+        "Service": [BROKER_UNIT.name],
+        "Accept": ["no"],
+        "RemoveOnStop": ["yes"],
+    }
+
+
+def test_v2_broker_inherits_the_socket_and_can_use_only_the_prepared_runtime_path():
+    from the_hive.fleet_home_broker_system import BROKER_GROUP, DIRECTORY_PATH
+
+    unit = _parse_unit(V2_UNITS / BROKER_UNIT.name)
+
+    assert set(unit) == {"Unit", "Service"}
+    assert set(unit["Unit"]) == {"Description", "Requires"}
+    assert unit["Unit"]["Requires"] == [SOCKET_UNIT.name]
+    assert unit["Service"] == _parse_unit(BROKER_UNIT)["Service"] | {
+        "Sockets": [SOCKET_UNIT.name],
+        "SupplementaryGroups": [BROKER_GROUP],
+        "ReadWritePaths": [DIRECTORY_PATH],
+        "StandardOutput": ["journal"],
+        "OpenFile": [f"{DIRECTORY_PATH}/legacy-admission.lock:legacy-admission:read-only,graceful"],
+    }
+
+
+def test_v2_dynamic_agent_uses_mcs_bound_home_and_has_no_network_or_activation_grant():
+    from the_hive.fleet_home_broker_system import BROKER_GROUP
+
+    unit = _parse_unit(V2_UNITS / AGENT_UNIT.name)
+
+    assert set(unit) == {"Unit", "Service"}
+    assert set(unit["Unit"]) == {"Description"}
+    assert unit["Service"] == _parse_unit(AGENT_UNIT)["Service"] | {
+        "ExecStart": ["/usr/libexec/the-hive-agent-launcher %I"],
+        "Slice": ["system.slice"],
+        "SupplementaryGroups": [BROKER_GROUP],
+        "StateDirectory": ["the-hive-agent-%I"],
+        "StateDirectoryMode": ["0700"],
+        "SELinuxContext": ["system_u:system_r:the_hive_agent_t:s0:%I"],
+    }
+
+
+def test_v2_offline_systemd_loads_one_listener_and_expands_the_agent_mcs(tmp_path):
+    import os
+    import shutil
+    import subprocess
+
+    import pytest
+
+    analyze = shutil.which("systemd-analyze")
+    if analyze is None:
+        pytest.skip("systemd-analyze is needed for the offline loader probe")
+
+    version = subprocess.run(
+        [analyze, "--version"], check=True, capture_output=True, text=True, timeout=5
+    )
+    if "+SELINUX" not in version.stdout.split():
+        pytest.skip(
+            "systemd must be built with SELinux support to test context expansion"
+        )
+
+    units = tmp_path / "etc/systemd/system"
+    units.mkdir(parents=True)
+    for name in (SOCKET_UNIT.name, BROKER_UNIT.name, AGENT_UNIT.name):
+        shutil.copyfile(V2_UNITS / name, units / name)
+    for unit in (
+        "sysinit.target",
+        "basic.target",
+        "shutdown.target",
+        "sockets.target",
+        "local-fs.target",
+        "system.slice",
+        "-.slice",
+    ):
+        (units / unit).write_text("[Unit]\nDescription=Offline fixture dependency\n")
+
+    (tmp_path / "run/the-hive-home-broker").mkdir(parents=True, mode=0o750)
+    libexec = tmp_path / "usr/libexec"
+    libexec.mkdir(parents=True)
+    # verify only checks that the fixed paths are executable in this fixture.
+    for executable in ("the-hive-home-broker", "the-hive-agent-launcher"):
+        path = libexec / executable
+        path.touch()
+        path.chmod(0o755)
+
+    result = subprocess.run(
+        [
+            analyze,
+            "verify",
+            f"--root={tmp_path}",
+            "--generators=no",
+            "--man=no",
+            "--recursive-errors=no",
+            str(units / SOCKET_UNIT.name),
+            str(units / BROKER_UNIT.name),
+            str(units / r"the-hive-agent@c1\x2cc9.service"),
+        ],
+        env={
+            **os.environ,
+            "DBUS_SYSTEM_BUS_ADDRESS": "unix:path=/dev/null",
+            "LC_ALL": "C",
+            "SYSTEMD_LOG_LEVEL": "debug",
+            "SYSTEMD_LOG_TARGET": "console",
+            "SYSTEMD_UNIT_PATH": "/etc/systemd/system",
+            "TMPDIR": str(tmp_path),
+        },
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    )
+    loaded = [line.strip() for line in (result.stdout + result.stderr).splitlines()]
+    assert [line for line in loaded if line.startswith("ListenSequentialPacket:")] == [
+        "ListenSequentialPacket: /run/the-hive-home-broker/broker.sock"
+    ]
+    assert [line for line in loaded if line.startswith("FileDescriptorName:")] == [
+        "FileDescriptorName: the-hive-home-broker.socket"
+    ]
+    assert any(
+        line.startswith("AssertPathIsDirectory: /run/the-hive-home-broker ")
+        for line in loaded
+    )
+    assert any(
+        line.startswith("AssertPathIsSymbolicLink: !/run/the-hive-home-broker ")
+        for line in loaded
+    )
+    assert {
+        "ReadWritePaths: /run/the-hive-home-broker",
+        "StateDirectory: the-hive-agent-c1,c9",
+        "SELinuxContext: system_u:system_r:the_hive_agent_t:s0:c1,c9",
+    }.issubset(loaded)
+
+
+def test_v2_openai_network_overlay_matches_the_scoped_relay():
+    import tomllib
+
+    from the_hive.fleet_openai_canary_proxy import (
+        OPENAI_CANARY_ACTIVATION_NAME,
+        OPENAI_CANARY_LISTEN_ADDRESS,
+    )
+
+    profiles = REPO_ROOT / "systemd/v2/openai-canary"
+    drop_in = _parse_unit(profiles / "agent.conf")
+    listener = _parse_unit(profiles / OPENAI_CANARY_ACTIVATION_NAME)
+    service_name, _, _ = OPENAI_CANARY_ACTIVATION_NAME.rpartition(".")
+    relay = _parse_unit(profiles / (service_name + ".service"))
+    assert drop_in["Unit"] == {
+        "BindsTo": [OPENAI_CANARY_ACTIVATION_NAME],
+        "After": [OPENAI_CANARY_ACTIVATION_NAME],
+        "JoinsNamespaceOf": [OPENAI_CANARY_ACTIVATION_NAME],
+    }
+    assert drop_in["Service"] == {
+        "PrivateNetwork": ["yes"],
+        "LoadCredential": [
+            "v1-agent-start:/run/the-hive-home-broker/v1-agent-start.json",
+            "the-hive-v1-ca-bundle.pem:/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+        ],
+        "RestrictAddressFamilies": ["", "AF_UNIX AF_INET"],
+        "SocketBindDeny": ["any"],
+        "IPAddressDeny": ["any"],
+        "IPAddressAllow": ["127.0.0.1/32"],
+        "BindReadOnlyPaths": [
+            "/etc/the-hive/home-broker/openai-gpt1-requirements.toml:"
+            "/etc/codex/requirements.toml"
+        ],
+    }
+    assert listener["Socket"] == {
+        "ListenStream": ["{}:{}".format(*OPENAI_CANARY_LISTEN_ADDRESS)],
+        "PrivateNetwork": ["yes"],
+        "Backlog": ["2"],
+        "FileDescriptorName": [OPENAI_CANARY_ACTIVATION_NAME],
+        "Service": [service_name + ".service"],
+        "Accept": ["no"],
+    }
+    assert "Install" not in listener and "Install" not in relay
+    assert relay["Unit"]["BindsTo"] == [OPENAI_CANARY_ACTIVATION_NAME]
+    assert relay["Service"]["Sockets"] == [OPENAI_CANARY_ACTIVATION_NAME]
+    assert relay["Service"]["ExecStart"] == ["/usr/libexec/" + service_name]
+    assert relay["Service"]["DynamicUser"] == ["yes"]
+    assert relay["Service"]["CapabilityBoundingSet"] == [""]
+    assert relay["Service"]["AmbientCapabilities"] == [""]
+    assert relay["Service"]["RestrictAddressFamilies"] == ["AF_UNIX AF_INET"]
+    assert "PrivateNetwork" not in relay["Service"]
+    with (profiles / "openai-gpt1-requirements.toml").open("rb") as policy:
+        assert tomllib.load(policy) == {
+            "allowed_approval_policies": ["never"],
+            "allowed_sandbox_modes": ["read-only"],
+            "application": {
+                "network": {
+                    "enabled": True,
+                    "domains": {"chatgpt.com": "allow", "auth.openai.com": "allow"},
+                }
+            },
+        }

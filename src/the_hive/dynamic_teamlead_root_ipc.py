@@ -1,7 +1,25 @@
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Protocol
+import re
+from threading import current_thread
+from time import monotonic_ns
+from typing import TYPE_CHECKING, Protocol
+
+from the_hive.fleet_control_release_v2 import _SYSTEM_BUS_INTERFACE, _SYSTEM_BUS_METHOD
+
+if TYPE_CHECKING:
+    import dbus
+    from dbus.lowlevel import MethodCallMessage
+
+_BUS_NAME = "org.the_hive.HomeBrokerControl"
+_BUS_PATH = "/org/the_hive/HomeBrokerControl"
+_DBUS_NAME = "org.freedesktop.DBus"
+_DBUS_PATH = "/org/freedesktop/DBus"
+_BUS_ID = re.compile(r"[0-9a-f]{32}")
+_UNIQUE_NAME = re.compile(r":[0-9]+\.[0-9]+")
 
 
 class RootControlExchangeOperations(Protocol):
@@ -87,7 +105,154 @@ class SystemBusDynamicTeamleadStartControl:
         return "SystemBusDynamicTeamleadStartControl(<redacted>)"
 
 
+class _StartControlBusExchange:
+    """One bounded attempt on the gateway owner's exclusive connection."""
+
+    def __init__(
+        self,
+        connection: dbus.bus.BusConnection,
+        bus_id: str,
+        gateway_owner: str,
+        root_owner: str,
+        deadline_ns: int,
+    ) -> None:
+        self._connection = connection
+        self._bus_id = bus_id
+        self._gateway_owner = gateway_owner
+        self._root_owner = root_owner
+        self._deadline_ns = deadline_ns
+        self._thread = current_thread()
+        self._used = False
+
+    def _timeout(self) -> float:
+        remaining_ns = self._deadline_ns - monotonic_ns()
+        if remaining_ns <= 0:
+            raise TimeoutError
+        return min(remaining_ns / 1e9, 2_147_483)
+
+    def _reply(
+        self, request: MethodCallMessage, sender: str, signature: str
+    ) -> tuple[object, ...]:
+        from dbus.lowlevel import MESSAGE_TYPE_METHOD_RETURN
+
+        reply = self._connection.send_message_with_reply_and_block(
+            request, self._timeout()
+        )
+        self._timeout()
+        if (
+            reply.get_sender() != sender
+            or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+            or reply.get_signature() != signature
+            or reply.get_destination() != self._gateway_owner
+            or reply.get_reply_serial() != request.get_serial()
+            or request.get_serial() == 0
+        ):
+            raise ValueError
+        args = reply.get_args_list(byte_arrays=True)
+        if type(args) is not list:
+            raise ValueError
+        return tuple(args)
+
+    def _verify_owners(self) -> None:
+        import dbus
+        from dbus.lowlevel import MethodCallMessage
+
+        if (
+            not self._connection.get_is_connected()
+            or self._connection.get_unique_name() != self._gateway_owner
+        ):
+            raise ValueError
+        for method, argument, expected in (
+            ("GetId", None, self._bus_id),
+            ("GetNameOwner", self._gateway_owner, self._gateway_owner),
+            ("GetNameOwner", _BUS_NAME, self._root_owner),
+        ):
+            query = MethodCallMessage(
+                destination=_DBUS_NAME,
+                path=_DBUS_PATH,
+                interface=_DBUS_NAME,
+                method=method,
+            )
+            if argument is not None:
+                query.append(argument, signature="s")
+            values = self._reply(query, _DBUS_NAME, "s")
+            if (
+                len(values) != 1
+                or type(values[0]) is not dbus.String
+                or values[0] != expected
+            ):
+                raise ValueError
+
+    def call_start_dynamic_teamlead(self) -> tuple[object, ...]:
+        import dbus
+        from dbus.lowlevel import MethodCallMessage
+
+        if current_thread() is not self._thread or self._used:
+            return ()
+        # Consume eligibility before any daemon query. A failed or ambiguous
+        # handoff cannot be retried on this gateway lease.
+        self._used = True
+        if (
+            type(self._connection) not in (dbus.bus.BusConnection, dbus.SystemBus)
+            or type(self._bus_id) is not str
+            or _BUS_ID.fullmatch(self._bus_id) is None
+            or type(self._deadline_ns) is not int
+            or any(
+                type(name) is not str
+                or len(name) > 255
+                or _UNIQUE_NAME.fullmatch(name) is None
+                for name in (self._gateway_owner, self._root_owner)
+            )
+            or self._gateway_owner == self._root_owner
+        ):
+            return ()
+        self._verify_owners()
+        request = MethodCallMessage(
+            destination=self._root_owner,
+            path=_BUS_PATH,
+            interface=_SYSTEM_BUS_INTERFACE,
+            method=_SYSTEM_BUS_METHOD,
+        )
+        request.set_auto_start(False)
+        reply = self._reply(request, self._root_owner, "uss")
+        if (
+            len(reply) != 3
+            or type(reply[0]) is not dbus.UInt32
+            or type(reply[1]) is not dbus.String
+            or type(reply[2]) is not dbus.String
+        ):
+            return ()
+        self._verify_owners()
+        self._timeout()
+        return int(reply[0]), str(reply[1]), str(reply[2])
+
+
+@contextmanager
+def lease_system_bus_start_control(
+    connection: dbus.bus.BusConnection,
+    *,
+    bus_id: str,
+    gateway_owner: str,
+    root_owner: str,
+    deadline_ns: int,
+) -> Iterator[SystemBusDynamicTeamleadStartControl]:
+    """Borrow the already authorized gateway bus for one start on this thread.
+
+    The caller holds the exclusive connection lease throughout this context and
+    closes it through its existing owner. The three bus pins come from that
+    owner independently of the start request and of any wire response.
+    """
+    exchange = _StartControlBusExchange(
+        connection, bus_id, gateway_owner, root_owner, deadline_ns
+    )
+    try:
+        yield SystemBusDynamicTeamleadStartControl(exchange)
+    finally:
+        exchange._used = True
+
+
 __all__ = (
     "RootControlExchangeOperations",
     "SystemBusDynamicTeamleadStartControl",
+    "lease_system_bus_start_control",
 )

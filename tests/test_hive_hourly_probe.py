@@ -498,7 +498,8 @@ def runtime_layout(tmp_path: Path) -> RuntimeLayout:
         "hook_abi_v1_core.py",
         "hook_session_pin_store.py",
         "pricing_inventory.py",
-        "selection.py",
+        "_selection_legacy.py",
+        "selection/__init__.py",
         "selection_service.py",
         "server.py",
     ):

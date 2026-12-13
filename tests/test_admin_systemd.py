@@ -282,9 +282,8 @@ def test_wheel_contract_contains_installer_units_and_static_account_layout() -> 
 def test_systemd_tree_has_no_legacy_product_identifier() -> None:
     """Rename break: R3 bytes must not retain old product identifiers.
 
-    The explicitly deferred D83/R4 state roots remain index-bound in this
-    slice, so remove only those exact state-root components before checking
-    the delivered R3 files.
+    Deferred state roots and manifest-bound V2 filenames keep their recorded
+    names. Exclude only the corresponding paths and declarations.
     """
 
     systemd_root = ROOT / "systemd"
@@ -299,19 +298,25 @@ def test_systemd_tree_has_no_legacy_product_identifier() -> None:
         "codex-master-host-agent",
         "codex-master-admin",
     )
-    deferred_r4_instance_id_lines = {
-        "the-hive-watchdog.service": "Environment=CODEX_MASTER_MCP_INSTANCE_ID=the-hive-watchdog",
-        "the-hive-goddess-report.service": "Environment=CODEX_MASTER_MCP_INSTANCE_ID=the-hive-goddess-report",
+    retained_declarations = {
+        "user/the-hive-watchdog.service": (
+            "Environment=CODEX_MASTER_MCP_INSTANCE_ID=the-hive-watchdog",
+        ),
+        "user/the-hive-goddess-report.service": (
+            "Environment=CODEX_MASTER_MCP_INSTANCE_ID=the-hive-goddess-report",
+        ),
+        "v2/libexec/the_hive_bootstrap.py": (
+            '_MANIFEST = "codex-master-control-release-v2.json"',
+            '_PYTHON_ARCHIVE = "codex-master-control-v2-python-runtime.zip"',
+        ),
     }
 
     def r3_text(path: Path) -> str:
         text = path.read_text(encoding="utf-8")
         for component in deferred_r4_state_components:
             text = text.replace(component, "<deferred-r4-state>")
-        instance_id_line = deferred_r4_instance_id_lines.get(path.name)
-        if instance_id_line is not None:
-            text = text.replace(instance_id_line, "<deferred-r4-instance-id>")
-        return text
+        allowed_lines = retained_declarations.get(path.relative_to(systemd_root).as_posix(), ())
+        return "\n".join(line for line in text.splitlines() if line not in allowed_lines)
 
     assert all(
         token not in path.relative_to(systemd_root).as_posix()

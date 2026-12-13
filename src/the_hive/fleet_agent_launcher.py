@@ -2,15 +2,31 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
+import os
+import platform
 import re
+import stat
+import struct
 from typing import Protocol
 
-from the_hive.fleet_home_broker_client import AttestedHome
+from the_hive.codex_usage_credential_authority import (
+    MAX_AUTH_BYTES,
+    _has_v1_gpt1_auth_context,
+)
+from the_hive.fleet_home_broker_client import (
+    AgentStartExpectation,
+    AttestedAgentStart,
+    AttestedHome,
+    _validate_agent_start_expectation,
+)
 from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_home_broker_linux import FdStat
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartEnvelope,
     BindingExpectation,
     BrokerReply,
     BrokerResultCode,
@@ -21,6 +37,9 @@ from the_hive.fleet_home_broker_protocol import (
     PrincipalBinding,
     TransactionBinding,
     TransactionStatus,
+    agent_start_home_path_for_mcs,
+    AgentStartExecutablePin,
+    validate_agent_start_codex_selection,
     validate_chpb_message,
     validate_principal_binding,
     validate_transaction_binding,
@@ -315,6 +334,340 @@ def prepare_agent_launch(
     if failure is not None:
         raise failure
     return plan
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AgentStartLocalPins:
+    """Independent ownership, package mode and staged credential pins."""
+
+    uid: int
+    gid: int
+    executable_mode: int
+    staged_auth_sha256: str | None = None
+
+    def __repr__(self) -> str:
+        return "<AgentStartLocalPins redacted>"
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AgentStartLaunchPlan:
+    """Use these descriptors only inside their preparation context."""
+
+    executable_fd: int
+    home_fd: int
+    argv: tuple[str, ...]
+    environment: tuple[tuple[str, str], ...]
+
+    def __repr__(self) -> str:
+        return "<AgentStartLaunchPlan redacted>"
+
+
+_ELF64 = struct.Struct("<16sHHIQQQIHHHHHH")
+_ELF64_SEGMENT = struct.Struct("<IIQQQQQQ")
+_ELF_MACHINE = {"x86_64": 62, "aarch64": 183}
+_PROGRAM_READ_SIZE = 1024 * 1024
+
+
+def _validate_v2_launch_inputs(
+    expected: AgentStartExpectation,
+    attested: AttestedAgentStart,
+    pins: _AgentStartLocalPins,
+) -> AgentStartEnvelope:
+    _validate_agent_start_expectation(expected)
+    if (
+        type(attested) is not AttestedAgentStart
+        or type(attested.fd) is not int
+        or attested.fd < 0
+        or type(attested.envelope) is not AgentStartEnvelope
+    ):
+        _fail("agent start attestation is invalid")
+    envelope = attested.envelope
+    validate_chpb_message(envelope)
+    principal = envelope.principal
+    observed = AgentStartExpectation(
+        envelope.release,
+        envelope.unit_name,
+        principal.mcs_pair,
+        principal.invocation_id,
+        principal.cgroup_dev,
+        principal.cgroup_ino,
+        envelope.executable,
+        envelope.home_preparation.directory,
+    )
+    if observed != expected:
+        _fail("agent start launch binding drifted")
+    if (
+        type(pins) is not _AgentStartLocalPins
+        or any(
+            type(value) is not int or not 1 <= value < 2**32 - 1
+            for value in (pins.uid, pins.gid)
+        )
+        or type(pins.executable_mode) is not int
+        or not 0 <= pins.executable_mode <= 0o777
+        or pins.executable_mode & 0o022
+        or not pins.executable_mode & 0o001
+    ):
+        _fail("agent start local pins are invalid")
+    if (
+        os.getuid() != pins.uid
+        or os.geteuid() != pins.uid
+        or os.getgid() != pins.gid
+        or os.getegid() != pins.gid
+    ):
+        _fail("agent start DynamicUser identity drifted")
+    return envelope
+
+
+@contextmanager
+def _lease_v2_fd(
+    path: str, flags: int, reserved: set[int], *, parent_fd: int | None = None
+) -> Iterator[int]:
+    fd = None
+    owned = False
+    failure = None
+    try:
+        fd = os.open(path, flags, dir_fd=parent_fd)
+        if type(fd) is not int or fd < 0 or fd in reserved:
+            _fail("agent start opened descriptor is invalid")
+        owned = True
+        reserved.add(fd)
+        if os.get_inheritable(fd):
+            _fail("agent start opened descriptor is inheritable")
+        yield fd
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if type(fd) is int and fd >= 0 and (owned or fd not in reserved):
+            try:
+                reserved.discard(fd)
+            finally:
+                try:
+                    os.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "agent start descriptor cleanup failed"
+                    )
+
+
+def _require_v2_program_parent(fd: int) -> None:
+    observed = os.fstat(fd)
+    if (
+        not stat.S_ISDIR(observed.st_mode)
+        or (observed.st_uid, observed.st_gid) != (0, 0)
+        or observed.st_mode & 0o022
+    ):
+        _fail("agent start executable parent is untrusted")
+
+
+@contextmanager
+def _lease_v2_path(path: str, reserved: set[int], *, program: bool) -> Iterator[int]:
+    base_flags = os.O_CLOEXEC | os.O_NOFOLLOW
+    directory_flags = base_flags | os.O_PATH | os.O_DIRECTORY
+    parts = path.split("/")[1:]
+    with ExitStack() as parents:
+        parent_fd = parents.enter_context(_lease_v2_fd("/", directory_flags, reserved))
+        for part in parts[:-1]:
+            if program:
+                _require_v2_program_parent(parent_fd)
+            parent_fd = parents.enter_context(
+                _lease_v2_fd(part, directory_flags, reserved, parent_fd=parent_fd)
+            )
+        if program:
+            _require_v2_program_parent(parent_fd)
+            flags = base_flags | os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY
+        else:
+            flags = directory_flags
+        with _lease_v2_fd(parts[-1], flags, reserved, parent_fd=parent_fd) as fd:
+            parents.close()
+            yield fd
+
+
+def _check_v2_home(
+    scm_fd: int, path_fd: int, expected: DirectoryIdentity, pins: _AgentStartLocalPins
+) -> None:
+    scm = os.fstat(scm_fd)
+    local = os.fstat(path_fd)
+    if (
+        os.get_inheritable(scm_fd)
+        or DirectoryIdentity(scm.st_dev, scm.st_ino, scm.st_mode) != expected
+    ):
+        _fail("agent start SCM Home identity drifted")
+    if DirectoryIdentity(local.st_dev, local.st_ino, local.st_mode) != expected or (
+        local.st_uid,
+        local.st_gid,
+    ) != (pins.uid, pins.gid):
+        _fail("agent start projected Home identity drifted")
+
+
+def _program_stat(observed: os.stat_result) -> tuple[int, ...]:
+    return (
+        observed.st_dev,
+        observed.st_ino,
+        observed.st_mode,
+        observed.st_uid,
+        observed.st_gid,
+        observed.st_size,
+        observed.st_mtime_ns,
+        observed.st_ctime_ns,
+        observed.st_nlink,
+    )
+
+
+def _check_v2_staged_auth(
+    home_fd: int, pins: _AgentStartLocalPins, mcs_pair: str
+) -> None:
+    _check_v2_staged_auth_file(
+        home_fd, pins.staged_auth_sha256, mcs_pair, owner=(pins.uid, pins.gid)
+    )
+
+
+def _check_v2_staged_auth_file(
+    home_fd: int, digest: str | None, mcs_pair: str, *, owner: tuple[int, int]
+) -> None:
+    if type(digest) is not str or _SHA256.fullmatch(digest) is None:
+        _fail("agent start staged auth pin is invalid")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    candidate = os.open("auth.json", flags, dir_fd=home_fd)
+    try:
+        status = os.fstat(candidate)
+        if (
+            status.st_mode != (stat.S_IFREG | 0o400)
+            or (status.st_uid, status.st_gid) != owner
+            or status.st_nlink != 1
+            or not 1 <= status.st_size <= MAX_AUTH_BYTES
+            or not _has_v1_gpt1_auth_context(candidate, mcs_pair)
+        ):
+            _fail("agent start staged auth is untrusted")
+        data = os.pread(candidate, MAX_AUTH_BYTES + 1, 0)
+        identity = _program_stat(status)
+        if (
+            len(data) != status.st_size
+            or sha256(data).hexdigest() != digest
+            or _program_stat(os.fstat(candidate)) != identity
+        ):
+            _fail("agent start staged auth pin drifted")
+        current = os.open("auth.json", flags, dir_fd=home_fd)
+        try:
+            if _program_stat(os.fstat(current)) != identity:
+                _fail("agent start staged auth pin drifted")
+        finally:
+            os.close(current)
+    finally:
+        os.close(candidate)
+
+
+def _check_v2_program(fd: int, executable: AgentStartExecutablePin, mode: int) -> None:
+    before = os.fstat(fd)
+    if (
+        not stat.S_ISREG(before.st_mode)
+        or (before.st_uid, before.st_gid) != (0, 0)
+        or stat.S_IMODE(before.st_mode) != mode
+        or before.st_nlink < 1
+    ):
+        _fail("agent start executable file is untrusted")
+    header = os.pread(fd, _ELF64.size, 0)
+    if len(header) != _ELF64.size:
+        _fail("agent start executable is not a native ELF program")
+    ident, kind, machine, version, entry, phoff, _, _, ehsize, phentsize, phnum, *_ = (
+        _ELF64.unpack(header)
+    )
+    if (
+        ident[:7] != b"\x7fELF\x02\x01\x01"
+        or kind not in (2, 3)
+        or machine != _ELF_MACHINE.get(platform.machine())
+        or version != 1
+        or entry == 0
+        or ehsize != _ELF64.size
+        or phentsize != _ELF64_SEGMENT.size
+        or not 1 <= phnum < 65535
+        or phoff < _ELF64.size
+        or phoff + phentsize * phnum > before.st_size
+    ):
+        _fail("agent start executable is not a native ELF program")
+
+    segments = os.pread(fd, phentsize * phnum, phoff)
+    if len(segments) != phentsize * phnum or not any(
+        kind == 1
+        and flags & 1
+        and address <= entry < address + filesz
+        and filesz <= memsz
+        and offset + filesz <= before.st_size
+        for kind, flags, offset, address, _, filesz, memsz, _ in _ELF64_SEGMENT.iter_unpack(
+            segments
+        )
+    ):
+        _fail("agent start executable has no native entry segment")
+
+    digest = sha256(header)
+    for offset in range(len(header), before.st_size, _PROGRAM_READ_SIZE):
+        size = min(_PROGRAM_READ_SIZE, before.st_size - offset)
+        data = os.pread(fd, size, offset)
+        if len(data) != size:
+            _fail("agent start executable changed during verification")
+        digest.update(data)
+    if (
+        _program_stat(os.fstat(fd)) != _program_stat(before)
+        or digest.hexdigest() != executable.fingerprint
+    ):
+        _fail("agent start executable pin drifted")
+
+
+@contextmanager
+def _prepare_agent_start_launch(
+    expected: AgentStartExpectation,
+    attested: AttestedAgentStart,
+    *,
+    pins: _AgentStartLocalPins,
+) -> Iterator[_AgentStartLaunchPlan]:
+    """Prepare a fixed V2 launch from verified local pins and the live reply lease.
+
+    The caller retains the authenticated reply lease through this context.
+    The installation and PID 1 evidence owners supply the independent pins.
+    """
+    entered = False
+    try:
+        envelope = _validate_v2_launch_inputs(expected, attested, pins)
+        reserved = {attested.fd}
+        home_path = agent_start_home_path_for_mcs(expected.mcs_pair)
+        with _lease_v2_path(home_path, reserved, program=False) as home_fd:
+            _check_v2_home(attested.fd, home_fd, expected.home_directory, pins)
+            with _lease_v2_path(
+                expected.executable.path, reserved, program=True
+            ) as executable_fd:
+                _check_v2_program(
+                    executable_fd, expected.executable, pins.executable_mode
+                )
+                _check_v2_home(attested.fd, home_fd, expected.home_directory, pins)
+                selection = validate_agent_start_codex_selection(
+                    envelope.codex_selection
+                )
+                argv = (
+                    expected.executable.path,
+                    "--no-daemon",
+                    "-c",
+                    'model="gpt-6-sol"',
+                    "-c",
+                    f'model_reasoning_effort="{selection.reasoning}"',
+                    "-c",
+                    'cli_auth_credentials_store="file"',
+                    "app-server",
+                    "--listen",
+                    "stdio://",
+                )
+                plan = _AgentStartLaunchPlan(
+                    executable_fd, home_fd, argv, envelope.environment.values
+                )
+                entered = True
+                yield plan
+    except Exception as exc:
+        if entered:
+            raise
+        if isinstance(exc, LauncherError):
+            raise exc from None
+        raise LauncherError("agent start launch attestation failed") from None
 
 
 __all__ = [

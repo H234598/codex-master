@@ -1,0 +1,317 @@
+module the_hive_home_broker 2.0;
+
+require {
+    type bin_t;
+    type cgroup_t;
+    type ephemeral_port_t;
+    type fs_t;
+    type gconf_home_t;
+    type http_port_t;
+    type init_t;
+    type init_var_run_t;
+    type kernel_t;
+    type node_t;
+    type pidfs_t;
+    type security_t;
+    type system_dbusd_t;
+    type system_dbusd_var_run_t;
+    type systemd_tmpfiles_t;
+    type systemd_unit_file_t;
+    type tmpfs_t;
+    type var_run_t;
+    attribute domain;
+    attribute file_type;
+    attribute exec_type;
+    attribute mcs_constrained_type;
+    role system_r;
+    class process { getattr transition };
+    class process2 nnp_transition;
+    class file { append create entrypoint execute execute_no_trans getattr ioctl lock map open read relabelfrom relabelto rename setattr unlink write };
+    class dir { add_name create getattr ioctl mounton open read remove_name rename rmdir search setattr write };
+    class sock_file { create getattr setattr unlink write };
+    class unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
+    class fd use;
+    class dbus { acquire_svc send_msg };
+    class service { start status stop };
+    class filesystem getattr;
+    class lnk_file { create getattr read unlink };
+    class tcp_socket { accept bind connect create getattr getopt listen name_connect node_bind read setopt shutdown write };
+    class unix_dgram_socket { create getopt sendto setopt write };
+}
+
+type the_hive_home_broker_t;
+typeattribute the_hive_home_broker_t domain;
+type the_hive_home_broker_exec_t;
+typeattribute the_hive_home_broker_exec_t exec_type;
+typeattribute the_hive_home_broker_exec_t file_type;
+type the_hive_home_broker_package_t;
+typeattribute the_hive_home_broker_package_t file_type;
+type the_hive_home_broker_config_t;
+typeattribute the_hive_home_broker_config_t file_type;
+type the_hive_home_broker_state_t;
+typeattribute the_hive_home_broker_state_t file_type;
+type the_hive_home_broker_runtime_t;
+typeattribute the_hive_home_broker_runtime_t file_type;
+type the_hive_v1_activation_spent_t;
+typeattribute the_hive_v1_activation_spent_t file_type;
+type the_hive_home_broker_socket_t;
+typeattribute the_hive_home_broker_socket_t file_type;
+type the_hive_home_broker_stdio_t;
+typeattribute the_hive_home_broker_stdio_t file_type;
+type the_hive_v2_managed_unit_t;
+typeattribute the_hive_v2_managed_unit_t file_type;
+type the_hive_v2_broker_unit_t;
+typeattribute the_hive_v2_broker_unit_t file_type;
+
+# Control2 already pins this domain. Gateway transport policy is separate.
+type the_hive_control_t;
+typeattribute the_hive_control_t domain;
+type the_hive_control_gateway_exec_t;
+typeattribute the_hive_control_gateway_exec_t exec_type;
+typeattribute the_hive_control_gateway_exec_t file_type;
+type the_hive_control_gateway_socket_t;
+typeattribute the_hive_control_gateway_socket_t file_type;
+type the_hive_control_gateway_binding_source_t;
+typeattribute the_hive_control_gateway_binding_source_t file_type;
+type the_hive_control_gateway_binding_t;
+typeattribute the_hive_control_gateway_binding_t file_type;
+type the_hive_control_gateway_client_t;
+typeattribute the_hive_control_gateway_client_t file_type;
+
+type the_hive_agent_t;
+typeattribute the_hive_agent_t domain;
+typeattribute the_hive_agent_t mcs_constrained_type;
+type the_hive_agent_exec_t;
+typeattribute the_hive_agent_exec_t exec_type;
+typeattribute the_hive_agent_exec_t file_type;
+type the_hive_v1_codex_exec_t;
+typeattribute the_hive_v1_codex_exec_t file_type;
+typeattribute the_hive_v1_codex_exec_t exec_type;
+type the_hive_agent_home_t;
+typeattribute the_hive_agent_home_t file_type;
+type the_hive_v1_gpt1_auth_t;
+typeattribute the_hive_v1_gpt1_auth_t file_type;
+type the_hive_v1_agent_binding_source_t;
+typeattribute the_hive_v1_agent_binding_source_t file_type;
+type the_hive_v1_agent_binding_t;
+typeattribute the_hive_v1_agent_binding_t file_type;
+type the_hive_v1_ca_bundle_t;
+typeattribute the_hive_v1_ca_bundle_t file_type;
+
+type the_hive_v1_openai_relay_t;
+typeattribute the_hive_v1_openai_relay_t domain;
+type the_hive_v1_openai_relay_exec_t;
+typeattribute the_hive_v1_openai_relay_exec_t exec_type;
+typeattribute the_hive_v1_openai_relay_exec_t file_type;
+type the_hive_v1_openai_binding_t;
+typeattribute the_hive_v1_openai_binding_t file_type;
+type the_hive_v1_openai_binding_source_t;
+typeattribute the_hive_v1_openai_binding_source_t file_type;
+
+role system_r types { the_hive_home_broker_t the_hive_agent_t the_hive_v1_openai_relay_t the_hive_control_t };
+
+type_transition init_t the_hive_home_broker_exec_t:process the_hive_home_broker_t;
+type_transition init_t the_hive_agent_exec_t:process the_hive_agent_t;
+type_transition init_t the_hive_v1_openai_relay_exec_t:process the_hive_v1_openai_relay_t;
+allow init_t the_hive_home_broker_t:process transition;
+allow init_t the_hive_agent_t:process transition;
+allow init_t the_hive_v1_openai_relay_t:process transition;
+allow init_t the_hive_home_broker_t:process2 nnp_transition;
+allow init_t the_hive_agent_t:process2 nnp_transition;
+allow init_t the_hive_v1_openai_relay_t:process2 nnp_transition;
+allow init_t the_hive_home_broker_exec_t:file { execute getattr map open read };
+allow init_t the_hive_agent_exec_t:file { execute getattr map open read };
+allow init_t the_hive_v1_openai_relay_exec_t:file { execute getattr map open read };
+allow the_hive_home_broker_t the_hive_home_broker_exec_t:file entrypoint;
+allow the_hive_agent_t the_hive_agent_exec_t:file entrypoint;
+allow the_hive_v1_openai_relay_t the_hive_v1_openai_relay_exec_t:file entrypoint;
+
+allow the_hive_home_broker_t bin_t:file { execute map };
+allow the_hive_home_broker_t the_hive_home_broker_exec_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_home_broker_t the_hive_home_broker_package_t:file { getattr map open read };
+allow the_hive_home_broker_t the_hive_home_broker_package_t:lnk_file { getattr read };
+allow the_hive_home_broker_t security_t:file { getattr open read };
+allow the_hive_home_broker_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_home_broker_t pidfs_t:filesystem getattr;
+allow the_hive_home_broker_t tmpfs_t:filesystem getattr;
+allow the_hive_home_broker_t var_run_t:dir { getattr search };
+allow the_hive_home_broker_t the_hive_home_broker_runtime_t:file { create getattr open read relabelfrom setattr unlink write };
+type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:file the_hive_v1_activation_spent_t "v1-activation-spent";
+allow the_hive_home_broker_t the_hive_v1_activation_spent_t:file { create getattr open read write };
+allow the_hive_home_broker_t {
+    the_hive_v1_openai_binding_source_t
+    the_hive_v1_agent_binding_source_t
+    the_hive_control_gateway_binding_source_t
+    the_hive_control_gateway_client_t
+}:file { getattr open read relabelto rename setattr unlink write };
+
+# The fixed Root endpoint registers only its separately labeled system-bus name.
+allow the_hive_home_broker_t system_dbusd_var_run_t:dir search;
+allow the_hive_home_broker_t system_dbusd_var_run_t:sock_file write;
+allow the_hive_home_broker_t system_dbusd_t:unix_stream_socket connectto;
+allow the_hive_home_broker_t self:dbus acquire_svc;
+allow the_hive_home_broker_t system_dbusd_t:dbus send_msg;
+allow system_dbusd_t the_hive_home_broker_t:dbus send_msg;
+# The broker rechecks the kernel-bound Gateway and agent PIDs and asks PID1
+# for its own systemd observations. It does not execute systemctl.
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:dir { getattr search };
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:file { getattr open read };
+allow the_hive_home_broker_t { the_hive_control_t the_hive_agent_t }:process getattr;
+allow the_hive_home_broker_t cgroup_t:dir { getattr search };
+allow the_hive_home_broker_t init_t:dbus send_msg;
+allow init_t the_hive_home_broker_t:dbus send_msg;
+allow init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file { getattr ioctl map open read };
+# The service manager probes regular Unit files with TCGETS2 while reading.
+allowxperm init_t { the_hive_v2_managed_unit_t the_hive_v2_broker_unit_t }:file ioctl 0x542a;
+# The native launcher handoff verifies the broker invocation in PID1.
+allow the_hive_home_broker_t the_hive_v2_broker_unit_t:service status;
+# Read back the live broker process label through its pinned process descriptor.
+allow the_hive_home_broker_t self:process getattr;
+allow the_hive_home_broker_t the_hive_v2_managed_unit_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_v2_managed_unit_t:service { start status stop };
+# The broker rechecks the digest of the installed Gateway and the configured
+# drop-ins, including the distributor's unmodified systemd service drop-in.
+allow the_hive_home_broker_t the_hive_control_gateway_exec_t:file { getattr open read };
+allow the_hive_home_broker_t systemd_unit_file_t:dir search;
+allow the_hive_home_broker_t systemd_unit_file_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_home_broker_config_t:dir { getattr open read search };
+allow the_hive_home_broker_t the_hive_home_broker_config_t:file { getattr open read };
+allow the_hive_home_broker_t the_hive_home_broker_state_t:dir { add_name getattr open read remove_name search setattr write };
+allow the_hive_home_broker_t the_hive_home_broker_state_t:file { append create getattr lock open read rename setattr unlink write };
+
+# The prepare owner adds the exact MCS categories after attesting the Home.
+allow the_hive_agent_t the_hive_agent_home_t:dir { add_name create getattr open read remove_name rename rmdir search setattr write };
+allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr lock map open read rename setattr unlink write };
+# The credential owner labels only the access-only GPT1 file with the exact
+# agent MCS pair. Codex reopens its name after exec, so this domain must not
+# modify, relabel, unlink or replace the file.
+allow the_hive_agent_t the_hive_v1_gpt1_auth_t:file { getattr open read };
+# Codex creates temporary links to its argv[0] helper entry points in HOME.
+allow the_hive_agent_t the_hive_agent_home_t:lnk_file { create getattr read unlink };
+allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
+
+# Systemd creates the SEQPACKET listener with the broker service context.
+# Linux mediates it through unix_stream_socket, separately from the path label.
+type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
+# PID 1 binds the broker's ReadWritePaths and StateDirectory into its service namespace.
+allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr mounton remove_name search write };
+# The boot-time tmpfiles service creates the root-owned broker directory in /run.
+allow systemd_tmpfiles_t the_hive_home_broker_runtime_t:dir { create getattr setattr };
+allow init_t the_hive_home_broker_state_t:dir mounton;
+allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
+allow the_hive_home_broker_t init_t:fd use;
+# PID 1 passes the read-only FD for the empty legacy admission lock. SELinux
+# checks read permission for the inherited FD. The broker verifies the inode
+# and locks it without reading data or opening the home path.
+allow the_hive_home_broker_t gconf_home_t:file { getattr lock read };
+allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
+allow the_hive_agent_t the_hive_home_broker_runtime_t:dir search;
+allow the_hive_agent_t the_hive_home_broker_socket_t:sock_file write;
+allow the_hive_agent_t self:unix_stream_socket { connect create getattr getopt read setopt shutdown write };
+allow the_hive_agent_t the_hive_home_broker_t:fd use;
+
+# The broker uses its own socket domain for both activation and native stdio.
+type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_stdio_t "v1-stdio.sock";
+# The boot owner opens and synchronizes this directory for atomic credentials.
+allow the_hive_home_broker_t the_hive_home_broker_runtime_t:dir { add_name getattr open read remove_name search write };
+allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink };
+allow the_hive_home_broker_t self:unix_stream_socket { accept bind create getattr getopt listen read setopt shutdown write };
+allow the_hive_agent_t the_hive_home_broker_stdio_t:sock_file write;
+allow the_hive_agent_t the_hive_home_broker_t:unix_stream_socket connectto;
+
+# Python maps the shebang interpreter and reads the verified release closure.
+allow the_hive_v1_openai_relay_t bin_t:file { execute map };
+allow the_hive_v1_openai_relay_t the_hive_v1_openai_relay_exec_t:file { getattr open read };
+allow the_hive_v1_openai_relay_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_v1_openai_relay_t the_hive_home_broker_package_t:file { getattr open read };
+allow the_hive_v1_openai_relay_t the_hive_home_broker_package_t:lnk_file { getattr read };
+
+# The systemd unit binds the loopback listener in the private canary namespace.
+# SocketBindDeny=any prevents the service itself from binding a new socket.
+allow init_t the_hive_v1_openai_relay_t:tcp_socket { bind create listen read setopt write };
+allow the_hive_v1_openai_relay_t node_t:tcp_socket node_bind;
+# The verified relay installs its mandatory Landlock port restriction before
+# claiming the listener. Fedora's http_port_t includes ports other than 443.
+allow the_hive_v1_openai_relay_t self:tcp_socket { accept connect create getattr getopt read shutdown write };
+allow the_hive_v1_openai_relay_t http_port_t:tcp_socket name_connect;
+allow the_hive_v1_openai_relay_t init_t:fd use;
+allow the_hive_v1_openai_relay_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_v1_openai_relay_t pidfs_t:filesystem getattr;
+allow the_hive_v1_openai_relay_t tmpfs_t:filesystem getattr;
+
+# Read the private systemd credential copy and send readiness to PID1.
+type_transition init_t var_run_t:file the_hive_v1_openai_binding_t "v1-openai-binding";
+allow init_t the_hive_v1_openai_binding_source_t:file { getattr open read };
+allow init_t the_hive_v1_openai_binding_t:file { create getattr open read setattr unlink write };
+allow the_hive_v1_openai_relay_t the_hive_v1_openai_binding_t:file { getattr open read };
+allow the_hive_v1_openai_relay_t init_var_run_t:dir search;
+allow the_hive_v1_openai_relay_t init_var_run_t:sock_file write;
+allow the_hive_v1_openai_relay_t self:unix_dgram_socket { create getopt setopt write };
+allow the_hive_v1_openai_relay_t kernel_t:unix_dgram_socket sendto;
+
+# The launcher reads its verified release, its own execution directory, and
+# the private copy made by PID1 from the published credential.
+allow the_hive_agent_t bin_t:file { execute map };
+allow the_hive_agent_t the_hive_agent_exec_t:file { getattr open read };
+# The bound Codex ELF runs by descriptor in the same agent domain.
+allow the_hive_agent_t the_hive_v1_codex_exec_t:file { execute execute_no_trans getattr map open read };
+allow the_hive_agent_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_agent_t the_hive_home_broker_package_t:file { getattr open read };
+allow the_hive_agent_t the_hive_home_broker_package_t:lnk_file { getattr read };
+allow the_hive_agent_t cgroup_t:dir { getattr search };
+allow the_hive_agent_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_agent_t { fs_t tmpfs_t }:filesystem getattr;
+allow the_hive_agent_t pidfs_t:filesystem getattr;
+# The v1 drop-in restricts the address to loopback in the attested private
+# namespace. Before exec the launcher limits the connection to the relay port.
+allow the_hive_agent_t self:tcp_socket { connect create getattr getopt read setopt shutdown write };
+allow the_hive_agent_t ephemeral_port_t:tcp_socket name_connect;
+type_transition init_t var_run_t:file the_hive_v1_agent_binding_t "v1-agent-start";
+type_transition init_t var_run_t:file the_hive_v1_ca_bundle_t "the-hive-v1-ca-bundle.pem";
+allow init_t the_hive_v1_agent_binding_source_t:file { getattr open read };
+allow init_t { the_hive_v1_agent_binding_t the_hive_v1_ca_bundle_t }:file { create getattr open read setattr unlink write };
+allow the_hive_agent_t { the_hive_v1_agent_binding_t the_hive_v1_ca_bundle_t }:file { getattr open read };
+
+# Linux mediates SCM_RIGHTS reception of an O_PATH Home FD as a base
+# directory ioctl check. Limit extended permission to the unused command 0x0000.
+allow the_hive_agent_t the_hive_agent_home_t:dir ioctl;
+allowxperm the_hive_agent_t the_hive_agent_home_t:dir ioctl 0x0000;
+
+# The separate Gateway accepts a single kernel-bound MCP request and speaks Control2.
+type_transition init_t the_hive_control_gateway_exec_t:process the_hive_control_t;
+allow init_t the_hive_control_t:process transition;
+allow init_t the_hive_control_t:process2 nnp_transition;
+allow init_t the_hive_control_gateway_exec_t:file { execute getattr map open read };
+allow the_hive_control_t the_hive_control_gateway_exec_t:file { entrypoint getattr open read };
+allow the_hive_control_t bin_t:file { execute map };
+allow the_hive_control_t the_hive_home_broker_package_t:dir { getattr open read search };
+allow the_hive_control_t the_hive_home_broker_package_t:file { getattr open read };
+allow the_hive_control_t the_hive_home_broker_package_t:lnk_file { getattr read };
+
+type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_control_gateway_socket_t "control-gateway.sock";
+allow init_t the_hive_control_gateway_socket_t:sock_file { create getattr setattr unlink write };
+allow init_t the_hive_control_t:unix_stream_socket { bind create listen setopt };
+allow the_hive_control_t init_t:fd use;
+allow the_hive_control_t init_t:unix_stream_socket { getattr read write };
+allow the_hive_control_t the_hive_home_broker_runtime_t:dir search;
+allow the_hive_control_t self:unix_stream_socket { accept connect create getattr getopt read setopt shutdown write };
+allow the_hive_control_t pidfs_t:filesystem getattr;
+allow the_hive_control_t tmpfs_t:filesystem getattr;
+
+type_transition init_t var_run_t:file the_hive_control_gateway_binding_t "v1-control-gateway";
+allow init_t the_hive_control_gateway_binding_source_t:file { getattr open read };
+allow init_t the_hive_control_gateway_binding_t:file { create getattr open read setattr unlink write };
+allow the_hive_control_t the_hive_control_gateway_binding_t:file { getattr open read };
+allow the_hive_control_t init_var_run_t:dir search;
+allow the_hive_control_t init_var_run_t:sock_file write;
+allow the_hive_control_t self:unix_dgram_socket { create getopt setopt write };
+allow the_hive_control_t kernel_t:unix_dgram_socket sendto;
+
+allow the_hive_control_t system_dbusd_var_run_t:dir search;
+allow the_hive_control_t system_dbusd_var_run_t:sock_file write;
+allow the_hive_control_t system_dbusd_t:unix_stream_socket connectto;
+allow the_hive_control_t system_dbusd_t:dbus send_msg;
+allow system_dbusd_t the_hive_control_t:dbus send_msg;
+allow the_hive_control_t the_hive_home_broker_t:dbus send_msg;
+allow the_hive_home_broker_t the_hive_control_t:dbus send_msg;

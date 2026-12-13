@@ -1,22 +1,41 @@
+from array import array
 import ast
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from inspect import unwrap
+import os
 import socket
 from pathlib import Path
+from types import SimpleNamespace
+from time import monotonic_ns
 
 import struct
+import subprocess
+import sys
 from typing import get_type_hints
 
 import pytest
 
 import the_hive.fleet_home_broker_seqpacket as seqpacket
 import the_hive.fleet_home_broker_wal as wal
+from the_hive.dynamic_teamlead_pending_start import (
+    PendingStart,
+    PendingStartBinding,
+    Pid1PostStart,
+    Pid1PreStart,
+)
+from the_hive.fleet_home_broker_client import AgentStartExpectation, receive_attested_agent_start
 from the_hive.fleet_home_broker_dispatch import BrokerDispatchCommand
-from the_hive.fleet_home_broker_linux import FdStat, PidfdIdentity
+from the_hive.fleet_home_broker_linux import AgentStartPeerObservation, FdStat, PidfdIdentity
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     MAX_CHPB_MESSAGE_BYTES,
     CHPB_PROTOCOL,
     AttestHomeRequest,
@@ -34,7 +53,6 @@ from the_hive.fleet_home_broker_protocol import (
     DeprovisionHomeRequest,
     DirectoryIdentity,
     GetTerminalResultRequest,
-    HomeAttestation,
     PolicyBinding,
     PrincipalBinding,
     ProvisionHomeRequest,
@@ -57,6 +75,8 @@ from the_hive.fleet_home_broker_seqpacket import (
     reattest_seqpacket_peer,
 )
 from the_hive.fleet_home_broker_wal import append_status, encode_status_payload
+
+from test_fleet_home_broker_client_seqpacket import _agent_transport
 
 
 PEER_PID = 1234
@@ -98,20 +118,6 @@ def release_spec(**changes: object) -> BrokerReleaseSpec:
 
 
 def agent_start_envelope() -> AgentStartEnvelope:
-    binding = TransactionBinding(
-        ChpbTransactionOperation.PROVISION,
-        "2" * 32,
-        "3" * 32,
-        PRINCIPAL,
-        PolicyBinding(7, "a" * 64),
-    )
-    attestation = HomeAttestation(
-        binding,
-        "/run/the-hive-agent/home",
-        DirectoryIdentity(0, 1, 0o40700),
-        "a" * 64,
-        "c0,c1",
-    )
     release = ControlReleaseSpecV2(
         2,
         "0.10.5",
@@ -138,15 +144,16 @@ def agent_start_envelope() -> AgentStartEnvelope:
         BindingExpectation("bee_1", 3, 9, 7, "a" * 64, 4),
         "the-hive-agent@c0\\x2cc1.service",
         BrokerIdentity("bee_1", 3, "c0,c1", "slot-1", 7, "a" * 64, "b" * 64, 4),
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "b" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", "/run/the-hive-agent/home"),
-                ("GEMINI_CLI_HOME", "/run/the-hive-agent/home"),
-                ("HOME", "/run/the-hive-agent/home"),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("HOME", "/var/lib/private/the-hive-agent-c0,c1"),
             )
         ),
-        attestation,
+        AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
 
 
@@ -202,6 +209,9 @@ class RecordingConnectedSocket:
         peername_error: BaseException | None = None,
         peercred_error: BaseException | None = None,
         peersec_error: BaseException | None = None,
+        peerpidfd_option: int = 77,
+        peerpidfd: object = PID_FD,
+        peerpidfd_error: BaseException | None = None,
         recv_result: object = (b"raw-chpb2-candidate", [], 0, object()),
         recv_error: BaseException | None = None,
     ) -> None:
@@ -214,6 +224,9 @@ class RecordingConnectedSocket:
         self._peername_error = peername_error
         self._peercred_error = peercred_error
         self._peersec_error = peersec_error
+        self._peerpidfd_option = peerpidfd_option
+        self._peerpidfd = peerpidfd
+        self._peerpidfd_error = peerpidfd_error
         self._recv_result = recv_result
         self._recv_error = recv_error
 
@@ -233,7 +246,7 @@ class RecordingConnectedSocket:
             raise self._peername_error
         return self._peername
 
-    def getsockopt(self, level: object, option: object, buflen: object) -> object:
+    def getsockopt(self, level: object, option: object, buflen: object = None) -> object:
         self._events.append(("getsockopt", level, option, buflen))
         if option is socket.SO_PEERCRED:
             if self._peercred_error is not None:
@@ -243,6 +256,10 @@ class RecordingConnectedSocket:
             if self._peersec_error is not None:
                 raise self._peersec_error
             return self._peersec
+        if option == self._peerpidfd_option:
+            if self._peerpidfd_error is not None:
+                raise self._peerpidfd_error
+            return self._peerpidfd
         raise AssertionError(option)
 
     def recvmsg(self, bufsize: object, ancbufsize: object) -> object:
@@ -1418,15 +1435,21 @@ def test_public_surface_is_exact() -> None:
         "SeqpacketRouteCode",
         "SeqpacketRouteError",
         "SeqpacketPeerError",
+        "SeqpacketAgentStartError",
         "SeqpacketPeerOperations",
+        "PreEnvelopeSeqpacketPeerOperations",
         "admit_connected_seqpacket_peer",
         "receive_admitted_seqpacket_request",
         "reattest_agent_start_peer",
+        "reattest_pre_envelope_agent_start_peer",
+        "reattest_connected_pre_envelope_agent_start_peer",
         "reattest_seqpacket_peer",
+        "lease_agent_start_listener",
+        "serve_connected_agent_start_once",
     )
 
 
-def test_seqpacket_source_has_no_live_transport_or_authority_calls() -> None:
+def test_seqpacket_source_limits_socket_io_to_the_approved_paths() -> None:
     source = Path(seqpacket.__file__).read_text()
     tree = ast.parse(source)
 
@@ -1469,6 +1492,42 @@ def test_seqpacket_source_has_no_live_transport_or_authority_calls() -> None:
     assert [alias.name for alias in dispatch_imports[0].names] == [
         "BrokerDispatchCommand"
     ]
+
+    socket_adapter = next(
+        node
+        for node in tree.body
+        if isinstance(node, ast.ClassDef)
+        and node.name == "_ConnectedSeqpacketSocketOptions"
+    )
+    acquire_pidfd = next(
+        node
+        for node in socket_adapter.body
+        if isinstance(node, ast.FunctionDef) and node.name == "acquire_peer_pidfd"
+    )
+    pidfd_cleanup_calls = [
+        node
+        for node in ast.walk(acquire_pidfd)
+        if isinstance(node, ast.Call) and ast.unparse(node) == "os.close(fd)"
+    ]
+    assert len(pidfd_cleanup_calls) == 1
+    permitted_calls = set(pidfd_cleanup_calls)
+    agent_start_io = {
+        "_check_activation_pidfd_id": {"close"},
+        "_lease_systemd_activated_socket": {"socket", "close"},
+        "lease_agent_start_listener": {"setblocking"},
+        "_wait_agent_start_io": {"poll"},
+        "send_agent_start": {"sendmsg"},
+        "serve_connected_agent_start_once": {"fileno", "close"},
+    }
+    for function in ast.walk(tree):
+        if isinstance(function, ast.FunctionDef) and function.name in agent_start_io:
+            permitted_calls.update(
+                node
+                for node in ast.walk(function)
+                if isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr in agent_start_io[function.name]
+            )
 
     forbidden_call_names = {
         "socket",
@@ -1520,7 +1579,7 @@ def test_seqpacket_source_has_no_live_transport_or_authority_calls() -> None:
                 if isinstance(node.func, ast.Attribute)
                 else (node.func.id if isinstance(node.func, ast.Name) else None)
             )
-            assert called_name not in forbidden_call_names
+            assert called_name not in forbidden_call_names or node in permitted_calls
 
     receive_functions = [
         node
@@ -1723,23 +1782,24 @@ def test_seqpacket_source_has_no_live_transport_or_authority_calls() -> None:
 
     getpeername_calls = [
         node
-        for node in ast.walk(tree)
+        for node in ast.walk(socket_adapter)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "getpeername"
     ]
     getsockopt_calls = [
         node
-        for node in ast.walk(tree)
+        for node in ast.walk(socket_adapter)
         if isinstance(node, ast.Call)
         and isinstance(node.func, ast.Attribute)
         and node.func.attr == "getsockopt"
     ]
     assert len(getpeername_calls) == 1
-    assert len(getsockopt_calls) == 2
+    assert len(getsockopt_calls) == 3
     assert [ast.unparse(node) for node in getsockopt_calls] == [
         "self._connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER_CREDENTIALS.size)",
         "self._connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, _MAX_SO_PEERSEC_BYTES)",
+        "self._connection.getsockopt(socket.SOL_SOCKET, _peer_pidfd_socket_option())",
     ]
 
     source_terms = (
@@ -1747,7 +1807,6 @@ def test_seqpacket_source_has_no_live_transport_or_authority_calls() -> None:
         "BrokerPeer",
         "BrokerTransportResponse",
         "ChpbMessage",
-        "SCM_RIGHTS",
         "ResourceEvidenceV2",
         "StartGrant",
     )
@@ -2635,6 +2694,362 @@ def test_agent_start_peer_reattestation_binds_so_peercred_and_peersec():
     assert result.selinux_context == EXPECTED_LABEL[:-1].decode("utf-8")
     assert ("peer_credentials",) in events
     assert ("peer_security_context",) in events
+    assert ("pidfd_open", PEER_PID, 0) in events
+
+
+class RecordingPreEnvelopeOperations(RecordingOperations):
+    @contextmanager
+    def acquire_peer_pidfd(self):
+        self.events.append(("acquire_peer_pidfd",))
+        try:
+            yield PID_FD
+        finally:
+            self.events.append(("release_peer_pidfd", PID_FD))
+
+
+@pytest.mark.parametrize("peer_pid", [PEER_PID, PEER_PID + 1], ids=["main", "sibling"])
+def test_pre_envelope_seqpacket_accepts_only_the_pinned_main_process(peer_pid):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    events: list[tuple[object, ...]] = []
+    operations = RecordingPreEnvelopeOperations(
+        events, credentials=(peer_pid, 1000, 1001)
+    )
+    linux_operations = RecordingLinuxOperations(
+        events,
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        pid_identity=PidfdIdentity(peer_pid, START_TIME),
+    )
+    expected_main = PidfdIdentity(PEER_PID, START_TIME)
+
+    if peer_pid != PEER_PID:
+        with pytest.raises(SeqpacketPeerError):
+            seqpacket.reattest_pre_envelope_agent_start_peer(
+                operations, linux_operations, "c0,c1", expected_main
+            )
+        assert not any(event[0] == "pidfd_open" for event in events)
+        assert ("acquire_peer_pidfd",) not in events
+        return
+
+    observation = seqpacket.reattest_pre_envelope_agent_start_peer(
+        operations, linux_operations, "c0,c1", expected_main
+    )
+    assert (observation.pid, observation.start_time) == (PEER_PID, START_TIME)
+    assert (observation.uid, observation.gid) == (1000, 1001)
+    assert observation.unit_name == unit_name
+    assert events.count(("acquire_peer_pidfd",)) == 1
+    assert events.count(("release_peer_pidfd", PID_FD)) == 1
+    assert ("pidfd_open", PEER_PID, 0) not in events
+    assert ("pidfd_reuse_check", PID_FD, PEER_PID, None, None) in events
+
+
+@pytest.mark.parametrize(
+    ("mcs", "expected_main"),
+    [
+        ("c01,c2", PidfdIdentity(PEER_PID, START_TIME)),
+        ("c0,c1", None),
+        ("c0,c1", PidfdIdentity(True, START_TIME)),
+        ("c0,c1", PidfdIdentity(PEER_PID, 0)),
+    ],
+)
+def test_pre_envelope_seqpacket_denies_invalid_expectations_before_effects(
+    mcs, expected_main
+):
+    events: list[tuple[object, ...]] = []
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_pre_envelope_agent_start_peer(
+            RecordingPreEnvelopeOperations(events),
+            RecordingLinuxOperations(events),
+            mcs,
+            expected_main,
+        )
+    assert events == []
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"family": socket.AF_INET},
+        {"kind": socket.SOCK_STREAM},
+        {"credentials": (PEER_PID, True, 1001)},
+        {"enforcing": False},
+        {"context": b"other_u:system_r:the_hive_agent_t:s0:c0,c1\0"},
+    ],
+)
+def test_pre_envelope_seqpacket_rejects_unqualified_socket_before_linux_access(changes):
+    events: list[tuple[object, ...]] = []
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_pre_envelope_agent_start_peer(
+            RecordingPreEnvelopeOperations(events, **changes),
+            RecordingLinuxOperations(events),
+            "c0,c1",
+            PidfdIdentity(PEER_PID, START_TIME),
+        )
+    assert not any(event[0] == "pidfd_open" for event in events)
+    assert ("acquire_peer_pidfd",) not in events
+
+
+def _connected_pre_envelope_operations(events):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    return RecordingLinuxOperations(
+        events,
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+    )
+
+
+@pytest.mark.parametrize(
+    ("operating_system", "machine", "exported_option", "expected_option"),
+    [
+        ("linux", "x86_64", None, 77),
+        ("linux", "aarch64", 91, 91),
+        ("linux", "aarch64", None, None),
+        ("freebsd", "x86_64", 91, None),
+        ("linux", "x86_64", True, None),
+        ("linux", "x86_64", -1, None),
+    ],
+)
+def test_connected_pre_envelope_reader_uses_only_supported_peer_pidfd_option(
+    monkeypatch,
+    operating_system,
+    machine,
+    exported_option,
+    expected_option,
+):
+    events = []
+    connection = RecordingConnectedSocket(events, peerpidfd_option=expected_option)
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    if exported_option is None:
+        monkeypatch.delattr(seqpacket.socket, "SO_PEERPIDFD", raising=False)
+    else:
+        monkeypatch.setattr(
+            seqpacket.socket, "SO_PEERPIDFD", exported_option, raising=False
+        )
+    monkeypatch.setattr(
+        seqpacket, "sys", SimpleNamespace(platform=operating_system), raising=False
+    )
+    monkeypatch.setattr(
+        seqpacket, "platform", SimpleNamespace(machine=lambda: machine), raising=False
+    )
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=lambda fd: events.append(("get_inheritable", fd)) or False,
+            close=lambda fd: events.append(("adapter_close", fd)),
+        ),
+        raising=False,
+    )
+    arguments = (
+        connection,
+        RecordingEnforcementOperations(events),
+        _connected_pre_envelope_operations(events),
+        "c0,c1",
+        PidfdIdentity(PEER_PID, START_TIME),
+    )
+
+    if expected_option is None:
+        with pytest.raises(SeqpacketPeerError):
+            seqpacket.reattest_connected_pre_envelope_agent_start_peer(*arguments)
+        assert all(
+            event[0]
+            not in {"get_inheritable", "pidfd_open", "pidfd_reuse_check", "close"}
+            for event in events
+        )
+        assert not any(
+            event[0] == "getsockopt" and event[3] is None for event in events
+        )
+        return
+
+    result = seqpacket.reattest_connected_pre_envelope_agent_start_peer(*arguments)
+    assert result.pid == PEER_PID
+    assert events.count(("getsockopt", socket.SOL_SOCKET, expected_option, None)) == 1
+    assert events.count(("get_inheritable", PID_FD)) == 1
+    assert ("pidfd_open", PEER_PID, 0) not in events
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+        ("adapter_close", PID_FD),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("returned_fd", "option_error", "inheritable", "expected_adapter_close"),
+    [
+        (False, None, False, False),
+        (-1, None, False, False),
+        (b"\x00\x00\x00\x00", None, False, False),
+        (PID_FD, OSError("option unsupported"), False, False),
+        (PID_FD, None, True, True),
+        (PID_FD, None, OSError("cloexec check failed"), True),
+        (PID_FD, None, KeyboardInterrupt(), True),
+    ],
+)
+def test_connected_pre_envelope_does_not_transfer_an_unqualified_pidfd(
+    monkeypatch,
+    returned_fd,
+    option_error,
+    inheritable,
+    expected_adapter_close,
+):
+    events = []
+    connection = RecordingConnectedSocket(
+        events, peerpidfd=returned_fd, peerpidfd_error=option_error
+    )
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    monkeypatch.setattr(seqpacket.socket, "SO_PEERPIDFD", 77, raising=False)
+    monkeypatch.setattr(
+        seqpacket, "sys", SimpleNamespace(platform="linux"), raising=False
+    )
+
+    def get_inheritable(fd):
+        events.append(("get_inheritable", fd))
+        if isinstance(inheritable, BaseException):
+            raise inheritable
+        return inheritable
+
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=get_inheritable,
+            close=lambda fd: events.append(("adapter_close", fd)),
+        ),
+        raising=False,
+    )
+    error_type = (
+        KeyboardInterrupt
+        if isinstance(inheritable, KeyboardInterrupt)
+        else SeqpacketPeerError
+    )
+    with pytest.raises(error_type):
+        seqpacket.reattest_connected_pre_envelope_agent_start_peer(
+            connection,
+            RecordingEnforcementOperations(events),
+            _connected_pre_envelope_operations(events),
+            "c0,c1",
+            PidfdIdentity(PEER_PID, START_TIME),
+        )
+
+    assert events.count(("getsockopt", socket.SOL_SOCKET, 77, None)) == 1
+    assert [event for event in events if event[0] == "adapter_close"] == (
+        [("adapter_close", PID_FD)] if expected_adapter_close else []
+    )
+    assert all(
+        event[0] not in {"pidfd_open", "pidfd_reuse_check", "close"} for event in events
+    )
+
+
+@pytest.mark.parametrize(
+    ("stage", "close_fails"), [("fd_recorded", False), ("observer_entry", True)]
+)
+def test_connected_pre_envelope_closes_socket_pidfd_on_interruption(
+    monkeypatch,
+    stage,
+    close_fails,
+):
+    events = []
+    connection = RecordingConnectedSocket(events)
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    monkeypatch.setattr(seqpacket.socket, "SO_PEERPIDFD", 77, raising=False)
+    monkeypatch.setattr(seqpacket, "sys", SimpleNamespace(platform="linux"))
+
+    def close(fd):
+        events.append(("adapter_close", fd))
+        if close_fails:
+            raise OSError("close reporting failure")
+
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=lambda fd: events.append(("get_inheritable", fd)) or False,
+            close=close,
+        ),
+    )
+    acquire = unwrap(seqpacket._ConnectedSeqpacketSocketOptions.acquire_peer_pidfd)
+    observe = seqpacket.observe_pre_envelope_agent_start_peer
+    interruption = KeyboardInterrupt()
+
+    def interrupt(frame, event, _arg):
+        if stage == "fd_recorded":
+            if (
+                frame.f_code is acquire.__code__
+                and event == "line"
+                and frame.f_locals.get("fd") == PID_FD
+            ):
+                raise interruption
+        elif frame.f_code is observe.__code__ and event == "call":
+            assert frame.f_locals["peer_pidfd"] == PID_FD
+            raise interruption
+        return interrupt
+
+    previous_trace = sys.gettrace()
+    with pytest.raises(KeyboardInterrupt) as caught:
+        sys.settrace(interrupt)
+        try:
+            seqpacket.reattest_connected_pre_envelope_agent_start_peer(
+                connection,
+                RecordingEnforcementOperations(events),
+                _connected_pre_envelope_operations(events),
+                "c0,c1",
+                PidfdIdentity(PEER_PID, START_TIME),
+            )
+        finally:
+            sys.settrace(previous_trace)
+
+    assert caught.value is interruption
+    assert (("get_inheritable", PID_FD) in events) == (stage == "observer_entry")
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
+        ("adapter_close", PID_FD)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("operation", "linux_closes"),
+    [
+        ("open_pinned_proc_pid", []),
+        ("open_proc_cgroup", [("close", PROC_FD)]),
+    ],
+)
+def test_connected_pre_envelope_keeps_socket_ownership_when_linux_returns_an_alias(
+    monkeypatch,
+    operation,
+    linux_closes,
+):
+    events = []
+    connection = RecordingConnectedSocket(events)
+    operations = _connected_pre_envelope_operations(events)
+    monkeypatch.setattr(operations, operation, lambda *_args: PID_FD)
+    monkeypatch.setattr(seqpacket.socket, "socket", RecordingConnectedSocket)
+    monkeypatch.setattr(seqpacket.socket, "SO_PEERPIDFD", 77, raising=False)
+    monkeypatch.setattr(seqpacket, "sys", SimpleNamespace(platform="linux"))
+    monkeypatch.setattr(
+        seqpacket,
+        "os",
+        SimpleNamespace(
+            get_inheritable=lambda _fd: False,
+            close=lambda fd: events.append(("adapter_close", fd)),
+        ),
+    )
+
+    with pytest.raises(SeqpacketPeerError):
+        seqpacket.reattest_connected_pre_envelope_agent_start_peer(
+            connection,
+            RecordingEnforcementOperations(events),
+            operations,
+            "c0,c1",
+            PidfdIdentity(PEER_PID, START_TIME),
+        )
+
+    assert [event for event in events if event[0] in {"adapter_close", "close"}] == [
+        *linux_closes,
+        ("adapter_close", PID_FD),
+    ]
 
 
 @pytest.mark.parametrize(
@@ -2693,3 +3108,444 @@ def test_agent_start_peer_reattestation_rejects_inexact_full_peersec(context):
     assert str(caught.value) == "agent start peer attestation failed"
     assert caught.value.__cause__ is None
     assert repr(context) not in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "valid",
+        "valid_without_pidfdid",
+        "wrong_pid",
+        "wrong_pidfd_id",
+        "wrong_pidfd_id_ignored",
+        "wrong_count",
+        "wrong_name",
+        "wrong_address",
+        "wrong_type",
+        "not_listening",
+    ],
+)
+def test_agent_start_listener_leases_only_authenticated_fd3_and_clears_env(
+    tmp_path, mode
+):
+    program = r"""
+import ctypes
+import errno
+import os
+import socket
+import sys
+import the_hive.fleet_home_broker_seqpacket as seqpacket
+
+mode = sys.argv[1]
+path = "fixture"
+with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM if mode == "wrong_type" else socket.SOCK_SEQPACKET) as native:
+    native.bind(path)
+    if mode != "not_listening":
+        native.listen(1)
+    fd = native.detach()
+if fd != 3:
+    os.dup2(fd, 3, inheritable=True)
+    os.close(fd)
+else:
+    os.set_inheritable(3, True)
+
+seqpacket.SOCKET_PATH = "other" if mode == "wrong_address" else path
+os.environ.update(
+    LISTEN_PID=str(os.getpid() + int(mode == "wrong_pid")),
+    LISTEN_FDS="01" if mode == "wrong_count" else "1",
+    LISTEN_FDNAMES="unexpected" if mode == "wrong_name" else "the-hive-home-broker.socket",
+)
+if mode in {"valid", "wrong_pidfd_id", "wrong_pidfd_id_ignored"}:
+    pidfd = os.pidfd_open(os.getpid())
+    try:
+        os.environ["LISTEN_PIDFDID"] = str(os.fstat(pidfd).st_ino + int(mode != "valid"))
+    finally:
+        os.close(pidfd)
+
+if mode == "wrong_pidfd_id_ignored":
+    def old_library():
+        os.set_inheritable(3, False)
+        return 1
+    seqpacket._claim_systemd_listen_fds = old_library
+
+try:
+    with seqpacket.lease_agent_start_listener() as adopted:
+        assert mode.startswith("valid")
+        assert adopted.fileno() == 3 and adopted.getsockname() == path
+        assert adopted.getblocking() is False and os.get_inheritable(3) is False
+        assert os.stat(path).st_ino != os.fstat(3).st_ino
+except ValueError:
+    assert not mode.startswith("valid")
+names = ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PIDFDID")
+assert all(name not in os.environ for name in names)
+getenv = ctypes.CDLL(None).getenv
+getenv.argtypes = (ctypes.c_char_p,)
+getenv.restype = ctypes.c_char_p
+assert all(getenv(name.encode()) is None for name in names)
+if mode.startswith("valid") or mode in {"wrong_address", "wrong_type", "not_listening"}:
+    try:
+        os.fstat(3)
+    except OSError as exc:
+        assert exc.errno == errno.EBADF
+    else:
+        raise AssertionError("claimed descriptor was not closed")
+else:
+    assert os.get_inheritable(3)
+    os.close(3)
+"""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("LISTEN_")
+    }
+    environment["PYTHONPATH"] = str(Path(seqpacket.__file__).resolve().parents[1])
+    subprocess.run(
+        [sys.executable, "-c", program, mode],
+        cwd=tmp_path,
+        env=environment,
+        timeout=5,
+        check=True,
+    )
+
+
+@pytest.mark.parametrize("mode", ["valid", "busy", "wrong-inode", "writeable", "nonempty"])
+def test_agent_start_listener_owns_legacy_admission_with_the_socket(tmp_path, mode):
+    program = r"""
+import errno
+import fcntl
+import os
+import socket
+import sys
+import the_hive.fleet_home_broker_seqpacket as seqpacket
+
+mode = sys.argv[1]
+legacy = "admission"
+with open(legacy, "xb") as content:
+    if mode == "nonempty":
+        content.write(b"unexpected data")
+os.chmod(legacy, 0o600)
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as native:
+    native.bind("broker")
+    native.listen()
+    fd = native.detach()
+if fd != 3:
+    os.dup2(fd, 3)
+    os.close(fd)
+descriptor = os.open(legacy, os.O_RDWR if mode == "writeable" else os.O_RDONLY)
+if descriptor != 4:
+    os.dup2(descriptor, 4)
+    os.close(descriptor)
+    descriptor = 4
+with open(legacy, "rb") as contender:
+    if mode == "busy":
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for fd in (3, 4):
+        os.set_inheritable(fd, True)
+    seqpacket.SOCKET_PATH = "broker"
+    item = os.fstat(descriptor)
+    pin = (item.st_dev, item.st_ino + int(mode == "wrong-inode"), item.st_uid, item.st_gid)
+    os.environ.update(
+        LISTEN_PID=str(os.getpid()),
+        LISTEN_FDS="2",
+        LISTEN_FDNAMES="the-hive-home-broker.socket:legacy-admission",
+    )
+    try:
+        with seqpacket.lease_agent_start_listener(pin) as listener:
+            assert mode == "valid" and listener.fileno() == 3
+            assert not os.get_inheritable(4)
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("legacy lock was absent")
+    except seqpacket.SeqpacketAgentStartError:
+        assert mode != "valid"
+    for fd in (3, 4):
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("acquired activation descriptor leaked")
+    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+"""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("LISTEN_")
+    }
+    environment["PYTHONPATH"] = str(Path(seqpacket.__file__).resolve().parents[1])
+    subprocess.run(
+        [sys.executable, "-c", program, mode],
+        cwd=tmp_path,
+        env=environment,
+        timeout=5,
+        check=True,
+    )
+
+
+@pytest.mark.parametrize(
+    "exchange",
+    [
+        "valid",
+        "malformed",
+        "wrong_kind",
+        "unexpected_rights",
+        "truncated",
+        "wrong_peer",
+        "queued_after_malformed",
+        "queued_after_rights",
+    ],
+)
+def test_agent_start_root_serves_one_typed_packet_on_the_reattested_socket(
+    monkeypatch,
+    tmp_path,
+    exchange,
+    request,
+):
+    if exchange == "valid":
+        request.getfixturevalue("require_agent_start_packet_label")
+    template = agent_start_envelope()
+    claim = AgentStartClaim(CHPB_PROTOCOL, ChpbMessageKind.AGENT_START_CLAIM, "d" * 32)
+    home_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    os.fchmod(home_fd, 0o700)
+    home_stat = os.fstat(home_fd)
+    home = DirectoryIdentity(home_stat.st_dev, home_stat.st_ino, home_stat.st_mode)
+    identity = replace(template.identity, agent_id="tl-" + "7" * 32)
+    closed = []
+
+    def close_home(fd):
+        closed.append(fd)
+        os.close(fd)
+
+    def observe_home(fd):
+        observed = os.fstat(fd)
+        return FdStat(
+            observed.st_dev,
+            observed.st_ino,
+            observed.st_mode,
+            observed.st_uid,
+            observed.st_gid,
+        )
+
+    operations = SimpleNamespace(
+        monotonic_ns=monotonic_ns, fstat=observe_home, close=close_home
+    )
+    binding = PendingStartBinding(
+        template.release,
+        13,
+        identity.agent_id,
+        identity,
+        home,
+        "d" * 64,
+        home_stat.st_uid,
+        home_stat.st_gid,
+        template.executable,
+        template.codex_selection,
+    )
+    deadline = monotonic_ns() + 5_000_000_000
+    pending = PendingStart(
+        binding,
+        Pid1PreStart(template.unit_name, "inactive", None, monotonic_ns()),
+        home_fd,
+        deadline_ns=deadline,
+        operations=operations,
+    )
+    pending._dispatch_start(
+        template.unit_name, ready=lambda: True, handoff=lambda: True
+    )
+    submitted = pending.wait_for_submission(deadline_ns=deadline)
+    post = Pid1PostStart(
+        template.unit_name,
+        PRINCIPAL.invocation_id,
+        17,
+        29,
+        9,
+        submitted + 1,
+        62009,
+        62010,
+        PidfdIdentity(PEER_PID, START_TIME),
+    )
+    observed_endpoints = []
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+
+    def reattest(connection, enforcement, linux_operations, mcs_pair, expected_main):
+        assert connection is right
+        assert mcs_pair == identity.mcs_pair and expected_main == post.main_process
+        observed_endpoints.append(connection)
+        if exchange == "wrong_peer":
+            raise SeqpacketPeerError("peer differs from independently observed MainPID")
+        return AgentStartPeerObservation(
+            PEER_PID,
+            62009,
+            62010,
+            START_TIME,
+            17,
+            29,
+            template.unit_name,
+            PRINCIPAL.invocation_id,
+            9,
+            identity.mcs_pair,
+            "system_u:system_r:the_hive_agent_t:s0:c0,c1",
+        )
+
+    monkeypatch.setattr(
+        seqpacket, "reattest_connected_pre_envelope_agent_start_peer", reattest
+    )
+
+    def serve():
+        return seqpacket.serve_connected_agent_start_once(
+            right, object(), object(), pending, binding, post, deadline_ns=deadline
+        )
+
+    try:
+        with left, right, ThreadPoolExecutor(max_workers=2) as pool:
+            if exchange != "valid":
+                packet = {
+                    "malformed": b"not CHPB",
+                    "wrong_kind": encode_chpb_message(template),
+                    "unexpected_rights": encode_chpb_message(claim),
+                    "truncated": b"x" * (MAX_CHPB_MESSAGE_BYTES + 2),
+                    "wrong_peer": encode_chpb_message(claim),
+                    "queued_after_malformed": b"not CHPB",
+                    "queued_after_rights": encode_chpb_message(claim),
+                }[exchange]
+                rights = (
+                    [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array("i", [home_fd]))]
+                    if exchange in {"unexpected_rights", "queued_after_rights"}
+                    else []
+                )
+                assert left.sendmsg([packet], rights, socket.MSG_DONTWAIT) == len(
+                    packet
+                )
+                if exchange.startswith("queued_"):
+                    queued = encode_chpb_message(claim)
+                    assert left.send(queued, socket.MSG_DONTWAIT) == len(queued)
+                with pytest.raises(
+                    (SeqpacketPeerError, seqpacket.SeqpacketAgentStartError)
+                ):
+                    pool.submit(serve).result(timeout=5)
+                assert closed == []
+                assert right.fileno() == -1
+                if exchange.startswith("queued_"):
+                    with pytest.raises((OSError, seqpacket.SeqpacketAgentStartError)):
+                        pool.submit(serve).result(timeout=5)
+                try:
+                    assert left.recv(1, socket.MSG_DONTWAIT) == b""
+                except ConnectionResetError:
+                    pass
+                return
+
+            expected = AgentStartExpectation(
+                template.release,
+                template.unit_name,
+                identity.mcs_pair,
+                PRINCIPAL.invocation_id,
+                17,
+                29,
+                template.executable,
+                home,
+            )
+            agent = _agent_transport(left, deadline_ns=deadline)
+            root_result = pool.submit(serve)
+
+            def receive():
+                with receive_attested_agent_start(claim, expected, agent) as result:
+                    assert result.envelope == root_result.result(timeout=5)
+                    copy_fd = result.fd
+                    assert right.fileno() == -1
+                    assert os.get_inheritable(copy_fd) is False
+                    assert agent.fstat(copy_fd).ino == home.ino
+                with pytest.raises(OSError):
+                    os.fstat(copy_fd)
+
+            pool.submit(receive).result(timeout=5)
+            assert observed_endpoints == [right]
+            assert closed == [home_fd]
+            assert left.recv(1, socket.MSG_DONTWAIT) == b""
+    finally:
+        pending.abort()
+        assert closed == [home_fd]
+
+
+def test_agent_start_root_main_thread_rejection_still_closes_transferred_socket():
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    with left, right:
+        with pytest.raises(seqpacket.SeqpacketAgentStartError, match="worker"):
+            seqpacket.serve_connected_agent_start_once(
+                right,
+                None,
+                None,
+                None,
+                None,
+                None,
+                deadline_ns=monotonic_ns() + 2_000_000_000,
+            )
+        assert right.fileno() == -1
+        assert left.recv(1, socket.MSG_DONTWAIT) == b""
+
+
+@pytest.mark.parametrize("value", ["", "0", "01", "+1", "١", "1 ", "9" * 21])
+def test_agent_start_rejects_noncanonical_pidfd_id_before_opening_a_probe(
+    value, monkeypatch
+):
+    def forbidden(*_args):
+        pytest.fail("invalid PIDFDID reached a descriptor operation")
+
+    monkeypatch.setattr(
+        seqpacket, "os", SimpleNamespace(fstat=forbidden, pidfd_open=forbidden)
+    )
+    with pytest.raises(seqpacket.SeqpacketAgentStartError, match="PIDFDID"):
+        seqpacket._check_activation_pidfd_id(value)
+
+
+@pytest.mark.parametrize(
+    "outcome", [0, BlockingIOError(), InterruptedError(), TimeoutError()]
+)
+def test_agent_start_root_sender_never_retries_an_unconfirmed_packet(
+    outcome, monkeypatch
+):
+    sent = []
+
+    def sendmsg(buffers, ancillary, flags):
+        sent.append((buffers, ancillary, flags))
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    connection = SimpleNamespace(sendmsg=sendmsg)
+    waits = []
+    monkeypatch.setattr(
+        seqpacket, "_wait_agent_start_io", lambda *args: waits.append(args)
+    )
+    sender = seqpacket._ConnectedAgentStartSender(connection, deadline_ns=100)
+    if isinstance(outcome, Exception):
+        with pytest.raises(type(outcome)) as caught:
+            sender.send_agent_start(b"frame", 40, deadline_ns=90)
+        assert caught.value is outcome
+    else:
+        assert sender.send_agent_start(b"frame", 40, deadline_ns=90) == outcome
+    assert sent == [
+        (
+            [b"frame"],
+            [(socket.SOL_SOCKET, socket.SCM_RIGHTS, struct.pack("@i", 40))],
+            socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL,
+        ),
+    ]
+    assert waits == [(connection, seqpacket.select.POLLOUT, 90)]
+
+
+def test_agent_start_expired_response_deadline_does_not_send(tmp_path):
+    source = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    try:
+        with left, right:
+            sender = seqpacket._ConnectedAgentStartSender(
+                right, deadline_ns=monotonic_ns()
+            )
+            with pytest.raises(seqpacket.SeqpacketAgentStartError, match="deadline"):
+                sender.send_agent_start(
+                    b"late", source, deadline_ns=monotonic_ns() + 2_000_000_000
+                )
+            os.fstat(source)
+            with pytest.raises(BlockingIOError):
+                left.recv(1, socket.MSG_DONTWAIT)
+    finally:
+        os.close(source)

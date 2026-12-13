@@ -1,0 +1,153 @@
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import os
+import socket
+from time import monotonic_ns
+
+import pytest
+
+from the_hive import dynamic_teamlead_gateway_mcp as mcp
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketError,
+    GatewaySocketPeer,
+    lease_gateway_socket_start_control,
+    serve_gateway_socket_start_once,
+)
+from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
+from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+
+
+@pytest.fixture
+def kernel_peer():
+    if not os.getuid() or not os.getgid():
+        pytest.skip("Gateway fixture uses an unprivileged peer")
+    pid = os.getpid()
+    pidfd = os.pidfd_open(pid)
+    try:
+        return GatewaySocketPeer(pid, os.getuid(), os.getgid(), *pidfs_identity(pidfd))
+    finally:
+        os.close(pidfd)
+
+
+@pytest.fixture
+def gateway_pair():
+    client, gateway = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with client, gateway:
+        for endpoint in (client, gateway):
+            endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        yield client, gateway
+
+
+def test_gateway_relays_one_fixed_start_through_existing_control(
+    kernel_peer, gateway_pair
+):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+    calls = []
+
+    class RootExchange:
+        def call_start_dynamic_teamlead(self):
+            calls.append("one argument-free start")
+            return 2, "started", "none"
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            serve_gateway_socket_start_once,
+            gateway,
+            kernel_peer,
+            SystemBusDynamicTeamleadStartControl(RootExchange()),
+            deadline_ns=deadline,
+        )
+        with lease_gateway_socket_start_control(
+            client, kernel_peer, deadline_ns=deadline
+        ) as control:
+            assert control.start_dynamic_teamlead() == {
+                "schema_version": 2,
+                "status": "started",
+                "reason_code": "none",
+            }
+            assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        future.result(2)
+    assert calls == ["one argument-free start"]
+
+
+@pytest.mark.parametrize("acknowledgement", (b"\x02\x03", b"\x02\x00", None))
+def test_gateway_stays_available_until_the_bound_client_acknowledges(
+    kernel_peer, gateway_pair, acknowledgement
+):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+    calls = []
+
+    class RootExchange:
+        def call_start_dynamic_teamlead(self):
+            calls.append(True)
+            return 2, "started", "none"
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            serve_gateway_socket_start_once,
+            gateway,
+            kernel_peer,
+            SystemBusDynamicTeamleadStartControl(RootExchange()),
+            deadline_ns=deadline,
+        )
+        client.settimeout(1)
+        client.sendall(b"\x02\x00")
+        assert client.recv(2) == b"\x02\x01"
+        assert not future.done()
+        if acknowledgement is None:
+            client.close()
+        else:
+            client.sendall(acknowledgement)
+        if acknowledgement == b"\x02\x03":
+            future.result(2)
+        else:
+            with pytest.raises(GatewaySocketError, match="gateway_socket_unavailable"):
+                future.result(2)
+    assert calls == [True]
+
+
+@pytest.mark.parametrize("drift", ("uid", "pidfs", "frame"))
+def test_gateway_refuses_unbound_peer_or_arbitrary_frame(
+    kernel_peer, gateway_pair, drift
+):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+
+    class NoRootExchange:
+        def call_start_dynamic_teamlead(self):
+            pytest.fail("unqualified Gateway frame reached Control2")
+
+    peer = kernel_peer
+    if drift == "uid":
+        peer = replace(peer, uid=peer.uid + 1)
+    elif drift == "pidfs":
+        peer = replace(peer, pidfs_inode=peer.pidfs_inode + 1)
+    client.sendall(b"\x02\x00request argument" if drift == "frame" else b"\x02\x00")
+    with pytest.raises(GatewaySocketError, match="gateway_socket_unavailable"):
+        serve_gateway_socket_start_once(
+            gateway,
+            peer,
+            SystemBusDynamicTeamleadStartControl(NoRootExchange()),
+            deadline_ns=deadline,
+        )
+
+
+def test_local_mcp_binding_checks_the_current_boot_and_pidfs(kernel_peer):
+    boot = mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip()
+    binding = mcp.GatewayMCPBinding(
+        boot, kernel_peer, kernel_peer, monotonic_ns() + 2_000_000_000
+    )
+    raw = mcp.encode_gateway_mcp_binding(binding)
+    assert mcp._decode_gateway_mcp_binding(raw) == binding
+    mcp._require_current_mcp(binding)
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._require_current_mcp(
+            replace(
+                binding,
+                mcp=replace(kernel_peer, pidfs_inode=kernel_peer.pidfs_inode + 1),
+            )
+        )
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._decode_gateway_mcp_binding(raw + b"\n")
