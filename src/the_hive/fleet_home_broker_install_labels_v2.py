@@ -6,12 +6,8 @@ from dataclasses import dataclass
 import os
 from pathlib import Path
 import re
-from time import monotonic_ns
 
-from the_hive.fleet_home_broker_install_layout_v2 import (
-    _broker_gid,
-    _require_effective_layout_rules,
-)
+from the_hive.fleet_home_broker_install_layout_v2 import _broker_gid
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS,
     _InstallStageError,
@@ -21,10 +17,6 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_back,
     _require_directory,
     _require_host_asset_directory,
-)
-from the_hive.fleet_root_system_commands import (
-    _run_system_command,
-    _systemctl_arguments,
 )
 
 
@@ -259,61 +251,6 @@ def _reconcile_retained_labels(
     )
 
 
-def _remove_recreated_runtime_directory(
-    root: int,
-    require_quiescence: Callable[[], None],
-    *,
-    policy_owned: bool,
-) -> None:
-    """Retire the independently qualified empty tmpfiles directory of this boot."""
-    name = _RUNTIME_PATH.rsplit("/", 1)[1]
-    with ExitStack() as lease:
-        run = lease.enter_context(_open_at(root, "run", _DIRECTORY_FLAGS))
-        _require_host_asset_directory(run, _OWNER)
-        try:
-            directory = lease.enter_context(_open_at(run, name, _DIRECTORY_FLAGS))
-        except FileNotFoundError:
-            return  # A previous rollback may have removed it already.
-        gid = _broker_gid()
-        if not policy_owned or gid is None:
-            raise _InstallStageError("host_retained_label_boot_unverified")
-        pin = _identity(os.fstat(directory))
-        _require_directory(directory, (0, gid), pin, 0o750)
-        deadline = monotonic_ns() + 10_000_000_000
-        mount = _run_system_command(
-            deadline,
-            ("/usr/bin/findmnt", "-n", "-o", "TARGET,FSTYPE", "-T", _RUNTIME_PATH),
-        ).split()
-        unit = _run_system_command(
-            deadline,
-            _systemctl_arguments(
-                "show",
-                "--property=ActiveState,SubState,Result,ExecMainStatus",
-                "--",
-                "systemd-tmpfiles-setup.service",
-            ),
-        ).splitlines()
-        if (
-            mount != [b"/run", b"tmpfs"]
-            or set(unit)
-            != {
-                b"ActiveState=active",
-                b"SubState=exited",
-                b"Result=success",
-                b"ExecMainStatus=0",
-            }
-            or pin[0] != os.fstat(run).st_dev
-            or _read_label(directory) != _RUNTIME_CONTEXT
-        ):
-            raise _InstallStageError("host_retained_label_boot_unverified")
-        _require_effective_layout_rules(root)
-        require_quiescence()
-        if _identity(os.stat(name, dir_fd=run, follow_symlinks=False)) != pin:
-            raise _InstallStageError("host_retained_label_boot_unverified")
-        os.rmdir(name, dir_fd=run)
-        os.fsync(run)
-
-
 def _restore_retained_labels(
     root: int,
     package_root: int,
@@ -321,20 +258,12 @@ def _restore_retained_labels(
     tree: _StageTree,
     record: dict,
     require_quiescence: Callable[[], None],
-    *,
-    policy_owned: bool,
 ) -> None:
     nodes = record["nodes"]
     same_boot = record["boot_id"] == _label_boot_id()
     if not same_boot:
+        # The current boot's runtime inode falls outside this transaction.
         nodes = {path: node for path, node in nodes.items() if path != _RUNTIME_PATH}
-        observed = _read_retained_labels(
-            root, package_root, digest, tree, include_runtime=False
-        )
-        _verify_retained_label_receipt(observed, nodes)
-        _remove_recreated_runtime_directory(
-            root, require_quiescence, policy_owned=policy_owned
-        )
     _reconcile_retained_labels(
         root,
         package_root,

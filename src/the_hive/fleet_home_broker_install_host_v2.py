@@ -601,7 +601,7 @@ def apply_prepared_control_release_v2_host_configuration(
             record = read_policy_record()
             if record is None:
                 raise _InstallStageError("host_policy_receipt_unverified")
-            policy_owned = store.contains(scope["package"])
+            store.contains(scope["package"])
             require_masks()
             if record["retained"] is not None:
                 _restore_retained_labels(
@@ -611,7 +611,6 @@ def apply_prepared_control_release_v2_host_configuration(
                     tree,
                     record["retained"],
                     require_masks,
-                    policy_owned=policy_owned,
                 )
             if record["contexts"] is not None:
                 transact_files(
