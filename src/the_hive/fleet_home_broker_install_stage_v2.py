@@ -1,6 +1,6 @@
 """Prepare the verified V2 release in the installer owner's private directory."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
 import fcntl
@@ -136,6 +136,20 @@ def _project_control_release_host_assets(
     return tuple(sorted(assets, key=lambda asset: asset.target))
 
 
+def _host_file_stamp(info: os.stat_result) -> tuple[int, ...]:
+    return (
+        info.st_dev,
+        info.st_ino,
+        info.st_mode,
+        info.st_uid,
+        info.st_gid,
+        info.st_nlink,
+        info.st_size,
+        info.st_mtime_ns,
+        info.st_ctime_ns,
+    )
+
+
 def _read_host_asset_pin(
     root_fd: int, asset: _ControlReleaseHostAsset, owner: _Identity
 ) -> _ControlReleaseHostAssetPin:
@@ -167,21 +181,9 @@ def _read_host_asset_pin(
             if os.read(fd, 1):
                 raise _InstallStageError("release_host_assets_unverified")
 
-            def stamp(info: os.stat_result) -> tuple[int, ...]:
-                return (
-                    info.st_dev,
-                    info.st_ino,
-                    info.st_mode,
-                    info.st_uid,
-                    info.st_gid,
-                    info.st_nlink,
-                    info.st_size,
-                    info.st_mtime_ns,
-                    info.st_ctime_ns,
-                )
-
-            if stamp(before) != stamp(os.fstat(fd)) or stamp(before) != stamp(
-                os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+            before_stamp = _host_file_stamp(before)
+            if before_stamp != _host_file_stamp(os.fstat(fd)) or before_stamp != (
+                _host_file_stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False))
             ):
                 raise _InstallStageError("release_host_assets_unverified")
         for prefix_fd, component, directory in paths:
@@ -227,7 +229,12 @@ def install_control_release_v2_host_assets(
 
 
 def _install_host_asset_projection(
-    root_fd: int, assets: tuple[_ControlReleaseHostAsset, ...], owner: _Identity
+    root_fd: int,
+    assets: tuple[_ControlReleaseHostAsset, ...],
+    owner: _Identity,
+    *,
+    before_publication: Callable[[_ControlReleaseHostAsset, int, str, _Identity], None]
+    | None = None,
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     filesystem = LocalFleetHomeV2Filesystem()
     try:
@@ -276,6 +283,9 @@ def _install_host_asset_projection(
                         named = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
                         if _identity(named) != identity:
                             raise _InstallStageError("release_host_assets_unverified")
+                        if before_publication is not None:
+                            os.fsync(parent)
+                            before_publication(asset, parent, temporary, identity)
                         filesystem.rename_noreplace_at(parent, temporary, name)
                     finally:
                         try:

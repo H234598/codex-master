@@ -704,6 +704,108 @@ def test_host_asset_install_retry_flushes_an_existing_published_name(
         os.close(root_fd)
 
 
+@pytest.mark.parametrize("interrupt", [None, "publication", "rollback"])
+def test_host_asset_recovery_removes_only_the_files_owned_by_the_install(
+    tmp_path, monkeypatch, interrupt
+):
+    from the_hive import fleet_home_broker_install_host_v2 as host_install
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    root = tmp_path / "host"
+    target = root / "usr" / "libexec"
+    target.mkdir(parents=True, mode=0o755)
+    inherited, first, last = (target / name for name in ("inherited", "first", "last"))
+    member = stage.ReleasePayloadSourceV2("helper", 0o555, b"verified contents")
+    inherited.write_bytes(member.data)
+    inherited.chmod(member.mode)
+    original = inherited.stat()
+    assets = tuple(
+        stage._ControlReleaseHostAsset("/usr/libexec/" + path.name, member)
+        for path in (inherited, first, last)
+    )
+    saved_rename = stage.LocalFleetHomeV2Filesystem.rename_noreplace_at
+
+    def interrupt_last(filesystem, parent, temporary, name):
+        if name == last.name:
+            raise OSError("interrupted publication")
+        saved_rename(filesystem, parent, temporary, name)
+
+    with _release_stage(tmp_path / "journal") as (journal_fd, _):
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            options = {"expected_manifest_sha256": "e" * 64}
+            args = (root_fd, journal_fd, assets, (os.geteuid(), os.getegid()))
+            if interrupt == "publication":
+                with monkeypatch.context() as patch:
+                    patch.setattr(
+                        stage.LocalFleetHomeV2Filesystem,
+                        "rename_noreplace_at",
+                        interrupt_last,
+                    )
+                    with pytest.raises(stage._InstallStageError):
+                        host_install._host_asset_transaction(*args, **options)
+                assert first.exists() and not last.exists()
+            else:
+                assert len(host_install._host_asset_transaction(*args, **options)) == 3
+                assert first.exists() and last.exists()
+            if interrupt == "rollback":
+                sync = os.fsync
+
+                def interrupt_rollback(fd):
+                    if os.fstat(fd).st_ino == target.stat().st_ino and not last.exists():
+                        raise OSError("interrupted rollback after quarantine rename")
+                    sync(fd)
+
+                with monkeypatch.context() as patch:
+                    patch.setattr(os, "fsync", interrupt_rollback)
+                    with pytest.raises(OSError, match="after quarantine rename"):
+                        host_install._host_asset_transaction(
+                            *args, rollback=True, **options
+                        )
+                assert not last.exists() and len(list(target.glob("*.rollback"))) == 1
+            host_install._host_asset_transaction(*args, rollback=True, **options)
+            host_install._host_asset_transaction(*args, rollback=True, **options)
+            assert not first.exists() and not last.exists()
+            assert not list(target.glob("*.rollback"))
+            assert inherited.stat().st_ino == original.st_ino
+            assert inherited.read_bytes() == member.data
+        finally:
+            os.close(root_fd)
+
+
+def test_host_asset_recovery_preserves_replaced_identical_inode_and_other_files(tmp_path):
+    from the_hive import fleet_home_broker_install_host_v2 as host_install
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    root = tmp_path / "host"
+    root.mkdir(mode=0o755)
+    member = stage.ReleasePayloadSourceV2("helper", 0o555, b"verified contents")
+    assets = tuple(stage._ControlReleaseHostAsset("/" + name, member) for name in ("a", "b"))
+    with _release_stage(tmp_path / "journal") as (journal_fd, _):
+        root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            owner = (os.geteuid(), os.getegid())
+            options = {"expected_manifest_sha256": "e" * 64}
+            result = host_install._host_asset_transaction(
+                root_fd, journal_fd, assets, owner, **options
+            )
+            a, b = root / "a", root / "b"
+            replacement = root / "replacement"
+            replacement.write_bytes(member.data)
+            replacement.chmod(member.mode)
+            replacement.replace(b)
+            fresh_inode = b.stat().st_ino
+            assert fresh_inode != result[1].identity[1]
+            with pytest.raises(stage._InstallStageError, match="host_asset_recovery_conflict"):
+                host_install._host_asset_transaction(
+                    root_fd, journal_fd, assets, owner, rollback=True, **options
+                )
+            assert a.stat().st_ino == result[0].identity[1]
+            assert b.stat().st_ino == fresh_inode
+        finally:
+            os.close(root_fd)
+
+
 def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
     from the_hive import fleet_home_broker_install_stage_v2 as stage
 
