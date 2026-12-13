@@ -12,8 +12,11 @@ import stat
 from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_labels_v2 import (
+    _label_boot_id,
     _read_retained_labels,
     _reconcile_retained_labels,
+    _restore_retained_labels,
+    _validate_retained_label_record,
     _verify_retained_label_receipt,
 )
 from the_hive.fleet_home_broker_install_layout_v2 import (
@@ -581,6 +584,8 @@ def apply_prepared_control_release_v2_host_configuration(
                 raise _InstallStageError("host_policy_receipt_unverified")
             if record["contexts"] is None and record["retained"] is not None:
                 raise _InstallStageError("host_policy_receipt_unverified")
+            if record["retained"] is not None:
+                _validate_retained_label_record(record["retained"])
             return record
 
         def write_policy_record(record: dict) -> None:
@@ -596,17 +601,17 @@ def apply_prepared_control_release_v2_host_configuration(
             record = read_policy_record()
             if record is None:
                 raise _InstallStageError("host_policy_receipt_unverified")
-            store.contains(scope["package"])
+            policy_owned = store.contains(scope["package"])
             require_masks()
             if record["retained"] is not None:
-                _reconcile_retained_labels(
+                _restore_retained_labels(
                     root,
                     package_root,
                     expected_manifest_sha256,
                     tree,
                     record["retained"],
                     require_masks,
-                    rollback=True,
+                    policy_owned=policy_owned,
                 )
             if record["contexts"] is not None:
                 transact_files(
@@ -645,6 +650,14 @@ def apply_prepared_control_release_v2_host_configuration(
                     if rollback:
                         revert(store)
                         return ()
+                    boot_id = _label_boot_id()
+                    if (
+                        record["retained"] is not None
+                        and record["retained"]["boot_id"] != boot_id
+                    ):
+                        raise _InstallStageError(
+                            "host_retained_label_restart_requires_rollback"
+                        )
                     if record["contexts"] is not None:
                         _labeled_host_assets(assets, record["contexts"])
                     elif _read_receipt(journal, owner) is not None:
@@ -681,12 +694,16 @@ def apply_prepared_control_release_v2_host_configuration(
                         raise _InstallStageError("host_policy_file_contexts_changed")
                     if record["retained"] is None:
                         record["retained"] = {
-                            path: [list(entry.identity), entry.observed, entry.required]
-                            for path, entry in observed.items()
+                            "boot_id": boot_id,
+                            "nodes": {
+                                path: [list(entry.identity), entry.observed, entry.required]
+                                for path, entry in observed.items()
+                            },
                         }
                         record["contexts"] = file_contexts
                         write_policy_record(record)
-                    _verify_retained_label_receipt(observed, record["retained"])
+                    retained_nodes = record["retained"]["nodes"]
+                    _verify_retained_label_receipt(observed, retained_nodes)
 
                     require_masks()
                     pins = transact_files(labeled, undo=False)
@@ -696,7 +713,7 @@ def apply_prepared_control_release_v2_host_configuration(
                         package_root,
                         expected_manifest_sha256,
                         tree,
-                        record["retained"],
+                        retained_nodes,
                         require_masks,
                         rollback=False,
                     )
@@ -708,7 +725,7 @@ def apply_prepared_control_release_v2_host_configuration(
                     confirmed = _read_retained_labels(
                         root, package_root, expected_manifest_sha256, tree
                     )
-                    _verify_retained_label_receipt(confirmed, record["retained"])
+                    _verify_retained_label_receipt(confirmed, retained_nodes)
                     if any(
                         entry.observed != entry.required for entry in confirmed.values()
                     ):

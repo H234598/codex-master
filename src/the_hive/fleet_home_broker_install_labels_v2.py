@@ -4,9 +4,14 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import dataclass
 import os
+from pathlib import Path
 import re
+from time import monotonic_ns
 
-from the_hive.fleet_home_broker_install_layout_v2 import _broker_gid
+from the_hive.fleet_home_broker_install_layout_v2 import (
+    _broker_gid,
+    _require_effective_layout_rules,
+)
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS,
     _InstallStageError,
@@ -16,6 +21,10 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_back,
     _require_directory,
     _require_host_asset_directory,
+)
+from the_hive.fleet_root_system_commands import (
+    _run_system_command,
+    _systemctl_arguments,
 )
 
 
@@ -28,6 +37,7 @@ _STATE_CONTEXT = "system_u:object_r:the_hive_home_broker_state_t:s0"
 _OWNER = (0, 0)
 _XATTR = "security.selinux"
 _CONTEXT = re.compile(r"[A-Za-z0-9_:,.-]{1,256}")
+_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
 _Visit = Callable[[str, int, os.stat_result], None]
 
 
@@ -49,6 +59,13 @@ def _read_label(descriptor: int) -> str:
     return label
 
 
+def _label_boot_id() -> str:
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text(encoding="ascii").strip()
+    if _BOOT_ID.fullmatch(boot) is None:
+        raise _InstallStageError("host_retained_label_boot_unverified")
+    return boot
+
+
 def _require_named_package_root(root: int, package_root: int) -> None:
     with (
         _open_at(root, "usr", _DIRECTORY_FLAGS) as usr,
@@ -67,6 +84,8 @@ def _visit_retained_nodes(
     digest: str,
     tree: _StageTree,
     visit: _Visit,
+    *,
+    include_runtime: bool,
 ) -> None:
     _require_named_package_root(root, package_root)
     group = _broker_gid()
@@ -76,6 +95,8 @@ def _visit_retained_nodes(
         (_STATE_PATH, 0o700, _OWNER),
         (_RUNTIME_PATH, 0o750, (0, group)),
     ):
+        if path == _RUNTIME_PATH and not include_runtime:
+            continue
         with ExitStack() as lease:
             parent = root
             *ancestors, name = path.removeprefix("/").split("/")
@@ -136,6 +157,8 @@ def _read_retained_labels(
     package_root: int,
     digest: str,
     tree: _StageTree,
+    *,
+    include_runtime: bool = True,
 ) -> dict[str, _RetainedLabel]:
     observed = {}
 
@@ -151,7 +174,9 @@ def _read_retained_labels(
             required,
         )
 
-    _visit_retained_nodes(root, package_root, digest, tree, observe)
+    _visit_retained_nodes(
+        root, package_root, digest, tree, observe, include_runtime=include_runtime
+    )
     return observed
 
 
@@ -174,6 +199,29 @@ def _verify_retained_label_receipt(
             raise _InstallStageError("host_retained_label_receipt_unverified")
 
 
+def _validate_retained_label_record(record: object) -> None:
+    if (
+        type(record) is not dict
+        or record.keys() != {"boot_id", "nodes"}
+        or type(record["boot_id"]) is not str
+        or _BOOT_ID.fullmatch(record["boot_id"]) is None
+        or type(record["nodes"]) is not dict
+    ):
+        raise _InstallStageError("host_retained_label_receipt_unverified")
+    runtime = record["nodes"].get(_RUNTIME_PATH)
+    if (
+        type(runtime) is not list
+        or len(runtime) != 3
+        or type(runtime[0]) is not list
+        or len(runtime[0]) != 2
+        or any(type(value) is not int or value < 0 for value in runtime[0])
+        or type(runtime[1]) is not str
+        or _CONTEXT.fullmatch(runtime[1]) is None
+        or runtime[2] != _RUNTIME_CONTEXT
+    ):
+        raise _InstallStageError("host_retained_label_receipt_unverified")
+
+
 def _reconcile_retained_labels(
     root: int,
     package_root: int,
@@ -183,9 +231,12 @@ def _reconcile_retained_labels(
     require_quiescence: Callable[[], None],
     *,
     rollback: bool,
+    include_runtime: bool = True,
 ) -> None:
     # Validate the entire recorded scope before changing any of its labels.
-    observed = _read_retained_labels(root, package_root, digest, tree)
+    observed = _read_retained_labels(
+        root, package_root, digest, tree, include_runtime=include_runtime
+    )
     _verify_retained_label_receipt(observed, receipt)
 
     def reconcile(path, descriptor, info):
@@ -203,4 +254,94 @@ def _reconcile_retained_labels(
         ) != _identity(info):
             raise _InstallStageError("host_retained_label_unverified")
 
-    _visit_retained_nodes(root, package_root, digest, tree, reconcile)
+    _visit_retained_nodes(
+        root, package_root, digest, tree, reconcile, include_runtime=include_runtime
+    )
+
+
+def _remove_recreated_runtime_directory(
+    root: int,
+    require_quiescence: Callable[[], None],
+    *,
+    policy_owned: bool,
+) -> None:
+    """Retire the independently qualified empty tmpfiles directory of this boot."""
+    name = _RUNTIME_PATH.rsplit("/", 1)[1]
+    with ExitStack() as lease:
+        run = lease.enter_context(_open_at(root, "run", _DIRECTORY_FLAGS))
+        _require_host_asset_directory(run, _OWNER)
+        try:
+            directory = lease.enter_context(_open_at(run, name, _DIRECTORY_FLAGS))
+        except FileNotFoundError:
+            return  # A previous rollback may have removed it already.
+        gid = _broker_gid()
+        if not policy_owned or gid is None:
+            raise _InstallStageError("host_retained_label_boot_unverified")
+        pin = _identity(os.fstat(directory))
+        _require_directory(directory, (0, gid), pin, 0o750)
+        deadline = monotonic_ns() + 10_000_000_000
+        mount = _run_system_command(
+            deadline,
+            ("/usr/bin/findmnt", "-n", "-o", "TARGET,FSTYPE", "-T", _RUNTIME_PATH),
+        ).split()
+        unit = _run_system_command(
+            deadline,
+            _systemctl_arguments(
+                "show",
+                "--property=ActiveState,SubState,Result,ExecMainStatus",
+                "--",
+                "systemd-tmpfiles-setup.service",
+            ),
+        ).splitlines()
+        if (
+            mount != [b"/run", b"tmpfs"]
+            or set(unit)
+            != {
+                b"ActiveState=active",
+                b"SubState=exited",
+                b"Result=success",
+                b"ExecMainStatus=0",
+            }
+            or pin[0] != os.fstat(run).st_dev
+            or _read_label(directory) != _RUNTIME_CONTEXT
+        ):
+            raise _InstallStageError("host_retained_label_boot_unverified")
+        _require_effective_layout_rules(root)
+        require_quiescence()
+        if _identity(os.stat(name, dir_fd=run, follow_symlinks=False)) != pin:
+            raise _InstallStageError("host_retained_label_boot_unverified")
+        os.rmdir(name, dir_fd=run)
+        os.fsync(run)
+
+
+def _restore_retained_labels(
+    root: int,
+    package_root: int,
+    digest: str,
+    tree: _StageTree,
+    record: dict,
+    require_quiescence: Callable[[], None],
+    *,
+    policy_owned: bool,
+) -> None:
+    nodes = record["nodes"]
+    same_boot = record["boot_id"] == _label_boot_id()
+    if not same_boot:
+        nodes = {path: node for path, node in nodes.items() if path != _RUNTIME_PATH}
+        observed = _read_retained_labels(
+            root, package_root, digest, tree, include_runtime=False
+        )
+        _verify_retained_label_receipt(observed, nodes)
+        _remove_recreated_runtime_directory(
+            root, require_quiescence, policy_owned=policy_owned
+        )
+    _reconcile_retained_labels(
+        root,
+        package_root,
+        digest,
+        tree,
+        nodes,
+        require_quiescence,
+        rollback=True,
+        include_runtime=same_boot,
+    )
