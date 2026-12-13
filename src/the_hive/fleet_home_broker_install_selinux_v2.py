@@ -23,16 +23,16 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 
 
-_POLICY_MODULE = "the_hive_home_broker"
-_POLICY_PACKAGE = _POLICY_MODULE + ".pp"
-_POLICY_FILE_CONTEXTS = _POLICY_MODULE + ".fc"
+_POLICY_MODULE = b"the_hive_home_broker"
+_POLICY_PACKAGE = _POLICY_MODULE.decode("ascii") + ".pp"
+_POLICY_FILE_CONTEXTS = _POLICY_MODULE.decode("ascii") + ".fc"
 _POLICY_CONTEXT = b"system_u:object_r:the_hive_v2_broker_unit_t:s0"
 _POLICY_PRIORITY = 400
 
 
 @contextmanager
-def _lease_policy_apis(root: int) -> Iterator[tuple[ModuleType, ModuleType]]:
-    """Use Fedora's system bindings without executing site configuration."""
+def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
+    """Use Fedora's label bindings without executing site configuration."""
     with ExitStack() as lease:
         paths = []
         for path in site.getsitepackages(prefixes=["/usr"]):
@@ -46,26 +46,24 @@ def _lease_policy_apis(root: int) -> Iterator[tuple[ModuleType, ModuleType]]:
             except FileNotFoundError:
                 continue
             paths.append(f"/proc/self/fd/{parent}")
-        for name in ("selinux", "semanage", "_semanage"):
-            if PathFinder.find_spec(name, paths) is None:
-                raise _InstallStageError("host_policy_platform_unavailable")
+        if PathFinder.find_spec("selinux", paths) is None:
+            raise _InstallStageError("host_policy_platform_unavailable")
         original = sys.path[:]
         sys.path[:0] = paths
         try:
             try:
                 selinux = import_module("selinux")
-                semanage = import_module("semanage")
             except ImportError:
                 raise _InstallStageError("host_policy_platform_unavailable") from None
             trusted = [os.path.realpath(path) + "/" for path in paths]
-            for name in ("selinux", "selinux._selinux", "semanage", "_semanage"):
+            for name in ("selinux", "selinux._selinux"):
                 imported = sys.modules.get(name)
                 origin = getattr(imported, "__file__", "")
                 if not origin or not os.path.realpath(origin).startswith(
                     tuple(trusted)
                 ):
                     raise _InstallStageError("host_policy_platform_unavailable")
-            yield selinux, semanage
+            yield selinux
         finally:
             sys.path[:] = original
 
@@ -87,12 +85,54 @@ def _require_policy_status(status: int) -> None:
         raise _InstallStageError("host_policy_store_transaction_unconfirmed")
 
 
-def _free_policy_data(pointer) -> None:
-    if pointer is not None:
-        free = ctypes.CDLL(None).free
-        free.argtypes = [ctypes.c_void_p]
-        free.restype = None
-        free(int(pointer))
+_Pointer = ctypes.c_void_p
+_Integer = ctypes.c_int
+_Text = ctypes.c_char_p
+_Priority = ctypes.c_uint16
+
+
+def _policy_store_api() -> ctypes.CDLL:
+    """Bind the store API directly so list entries retain their native ownership."""
+    api = ctypes.CDLL("libsemanage.so.2")
+    ref = ctypes.POINTER
+    signatures = {
+        "handle_create": (_Pointer,),
+        "handle_destroy": (None, _Pointer),
+        "connect": (_Integer, _Pointer),
+        "is_connected": (_Integer, _Pointer),
+        "disconnect": (_Integer, _Pointer),
+        "begin_transaction": (_Integer, _Pointer),
+        "commit": (_Integer, _Pointer),
+        "set_default_priority": (_Integer, _Pointer, _Priority),
+        "set_reload": (None, _Pointer, _Integer),
+        "set_rebuild": (None, _Pointer, _Integer),
+        "module_list_all": (_Integer, _Pointer, ref(_Pointer), ref(_Integer)),
+        "module_list_nth": (_Pointer, _Pointer, _Integer),
+        "module_info_get_name": (_Integer, _Pointer, _Pointer, ref(_Text)),
+        "module_info_get_priority": (_Integer, _Pointer, _Pointer, ref(_Priority)),
+        "module_info_get_lang_ext": (_Integer, _Pointer, _Pointer, ref(_Text)),
+        "module_info_get_enabled": (_Integer, _Pointer, _Pointer, ref(_Integer)),
+        "module_info_destroy": (_Integer, _Pointer, _Pointer),
+        "module_key_create": (_Integer, _Pointer, ref(_Pointer)),
+        "module_key_set_name": (_Integer, _Pointer, _Pointer, _Text),
+        "module_key_set_priority": (_Integer, _Pointer, _Pointer, _Priority),
+        "module_key_destroy": (_Integer, _Pointer, _Pointer),
+        "module_compute_checksum": (
+            _Integer,
+            _Pointer,
+            _Pointer,
+            _Integer,
+            ref(_Pointer),
+            ref(ctypes.c_size_t),
+        ),
+        "module_install_file": (_Integer, _Pointer, _Text),
+        "module_remove": (_Integer, _Pointer, _Text),
+    }
+    for name, (returns, *arguments) in signatures.items():
+        function = getattr(api, "semanage_" + name)
+        function.restype = returns
+        function.argtypes = tuple(arguments)
+    return api
 
 
 @contextmanager
@@ -105,47 +145,49 @@ def _lease_policy_input(journal: int, name: str, data: bytes) -> Iterator[str]:
 
 
 class _PolicyStore:
-    def __init__(self, api: ModuleType, handle):
+    def __init__(self, api: ctypes.CDLL, handle: int):
         self.api = api
         self.handle = handle
+        self.free = ctypes.CDLL(None).free
+        self.free.argtypes = (_Pointer,)
+        self.free.restype = None
 
     def contains(self, package_sha256: str) -> bool:
         api, handle = self.api, self.handle
-        status, rows, count = api.semanage_module_list_all(handle)
-        _require_policy_status(status)
+        rows, count = _Pointer(), _Integer()
+        _require_policy_status(api.semanage_module_list_all(handle, rows, count))
         matches = []
         try:
-            for index in range(count):
+            for index in range(count.value):
                 row = api.semanage_module_list_nth(rows, index)
-                status, name = api.semanage_module_info_get_name(handle, row)
-                _require_policy_status(status)
-                if name == _POLICY_MODULE:
-                    matches.append(
-                        tuple(
-                            operation(handle, row)
-                            for operation in (
-                                api.semanage_module_info_get_priority,
-                                api.semanage_module_info_get_lang_ext,
-                                api.semanage_module_info_get_enabled,
-                            )
-                        )
+                name = _Text()
+                _require_policy_status(
+                    api.semanage_module_info_get_name(handle, row, name)
+                )
+                if name.value == _POLICY_MODULE:
+                    priority, language, enabled = _Priority(), _Text(), _Integer()
+                    _require_policy_status(
+                        api.semanage_module_info_get_priority(handle, row, priority)
                     )
+                    _require_policy_status(
+                        api.semanage_module_info_get_lang_ext(handle, row, language)
+                    )
+                    _require_policy_status(
+                        api.semanage_module_info_get_enabled(handle, row, enabled)
+                    )
+                    matches.append((priority.value, language.value, enabled.value))
         finally:
-            for index in range(count):
+            for index in range(count.value):
                 api.semanage_module_info_destroy(
                     handle, api.semanage_module_list_nth(rows, index)
                 )
-            _free_policy_data(rows)
+            self.free(rows)
         if not matches:
             return False
-        if len(matches) != 1 or tuple(tuple(item) for item in matches[0]) != (
-            (0, _POLICY_PRIORITY),
-            (0, "pp"),
-            (0, 1),
-        ):
+        if matches != [(_POLICY_PRIORITY, b"pp", 1)]:
             raise _InstallStageError("host_policy_store_conflict")
-        status, key = api.semanage_module_key_create(handle)
-        _require_policy_status(status)
+        key, digest, length = _Pointer(), _Pointer(), ctypes.c_size_t()
+        _require_policy_status(api.semanage_module_key_create(handle, key))
         try:
             _require_policy_status(
                 api.semanage_module_key_set_name(handle, key, _POLICY_MODULE)
@@ -153,14 +195,21 @@ class _PolicyStore:
             _require_policy_status(
                 api.semanage_module_key_set_priority(handle, key, _POLICY_PRIORITY)
             )
-            status, digest, _ = api.semanage_module_compute_checksum(handle, key, 0)
-            _require_policy_status(status)
-            if digest != "sha256:" + package_sha256:
+            _require_policy_status(
+                api.semanage_module_compute_checksum(handle, key, 0, digest, length)
+            )
+            expected = b"sha256:" + package_sha256.encode("ascii") + b"\0"
+            if (
+                not digest
+                or length.value != len(expected)
+                or ctypes.string_at(digest, length.value) != expected
+            ):
                 raise _InstallStageError("host_policy_store_conflict")
             return True
         finally:
             api.semanage_module_key_destroy(handle, key)
-            _free_policy_data(key)
+            self.free(key)
+            self.free(digest)
 
     def change(self, journal: int, package: bytes, *, install: bool) -> None:
         api, handle = self.api, self.handle
@@ -175,7 +224,7 @@ class _PolicyStore:
             if install:
                 with _lease_policy_input(journal, _POLICY_PACKAGE, package) as source:
                     _require_policy_status(
-                        api.semanage_module_install_file(handle, source)
+                        api.semanage_module_install_file(handle, os.fsencode(source))
                     )
             else:
                 _require_policy_status(
@@ -192,7 +241,11 @@ class _PolicyStore:
 
 
 @contextmanager
-def _lease_policy_store(api: ModuleType) -> Iterator[_PolicyStore]:
+def _lease_policy_store() -> Iterator[_PolicyStore]:
+    try:
+        api = _policy_store_api()
+    except (AttributeError, OSError):
+        raise _InstallStageError("host_policy_platform_unavailable") from None
     handle = api.semanage_handle_create()
     if not handle:
         raise _InstallStageError("host_policy_store_transaction_unconfirmed")

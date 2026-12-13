@@ -14,7 +14,7 @@ from time import monotonic_ns
 from the_hive.fleet_home_broker_install_selinux_v2 import (
     _POLICY_FILE_CONTEXTS,
     _POLICY_PACKAGE,
-    _lease_policy_apis,
+    _lease_file_context_api,
     _lease_policy_store,
     _policy_file_contexts,
     _policy_loaded,
@@ -503,9 +503,9 @@ def apply_prepared_control_release_v2_host_configuration(
             os.fsync(journal)
 
         admitted = False
-        with _lease_policy_apis(root) as (selinux, semanage):
+        with _lease_file_context_api(root) as selinux:
             try:
-                with _lease_policy_store(semanage) as store:
+                with _lease_policy_store() as store:
                     record = _read_receipt(journal, owner, name=_POLICY_RECEIPT)
                     if record is None:
                         if (
@@ -557,7 +557,7 @@ def apply_prepared_control_release_v2_host_configuration(
             except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
                 if admitted:
                     try:
-                        with _lease_policy_store(semanage) as store:
+                        with _lease_policy_store() as store:
                             revert(store)
                     except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
                         raise _InstallStageError("host_configuration_rollback_unconfirmed") from None
