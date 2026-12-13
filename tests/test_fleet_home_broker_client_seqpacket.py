@@ -510,6 +510,7 @@ def test_agent_start_preclaim_pidfd_pins_exact_native_responder(
         ("wrong-level", "ancillary data is invalid"),
         ("alias", "descriptor is invalid"),
         ("missing-label", "ancillary data is incomplete"),
+        ("empty-label", "responder identity drifted"),
     ],
 )
 @_on_agent_start_worker
@@ -541,6 +542,8 @@ def test_agent_start_concrete_client_rejects_malformed_kernel_evidence(
         control.append((1234, 3, b"unrecognized"))
     if case == "missing-label":
         del control[1]
+    if case == "empty-label":
+        control[1] = (socket.SOL_SOCKET, 3, b"")
     connection = SimpleNamespace(
         sendmsg=lambda buffers, _control, _flags: len(buffers[0]),
         recvmsg=lambda *_args: (b"payload", control, 0, None),

@@ -33,8 +33,8 @@ def agent_start_packet_label_supported() -> bool:
         assert payload == b"x" and not flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
         security_type = getattr(socket, "SCM_SECURITY", 3)
         return any(
-            level == socket.SOL_SOCKET and kind == security_type and data
-            for level, kind, data in ancillary
+            level == socket.SOL_SOCKET and kind == security_type
+            for level, kind, _ in ancillary
         )
 
 
