@@ -61,7 +61,7 @@ def _expected_files() -> tuple[tuple[str, str, int, int, int], ...]:
             0o644,
         ),
         (
-            "src/the_hive/fleet_agent_launcher.py",
+            "packaging/home-broker-v1/the_hive/fleet_agent_launcher.py",
             f"{PAYLOAD_ROOT}/python/the_hive/fleet_agent_launcher.py",
             0,
             0,
@@ -75,7 +75,7 @@ def _expected_files() -> tuple[tuple[str, str, int, int, int], ...]:
             0o644,
         ),
         (
-            "src/the_hive/fleet_home_broker_client.py",
+            "packaging/home-broker-v1/the_hive/fleet_home_broker_client.py",
             f"{PAYLOAD_ROOT}/python/the_hive/fleet_home_broker_client.py",
             0,
             0,
@@ -89,7 +89,7 @@ def _expected_files() -> tuple[tuple[str, str, int, int, int], ...]:
             0o644,
         ),
         (
-            "src/the_hive/fleet_home_broker_linux.py",
+            "packaging/home-broker-v1/the_hive/fleet_home_broker_linux.py",
             f"{PAYLOAD_ROOT}/python/the_hive/fleet_home_broker_linux.py",
             0,
             0,
@@ -103,7 +103,7 @@ def _expected_files() -> tuple[tuple[str, str, int, int, int], ...]:
             0o644,
         ),
         (
-            "src/the_hive/fleet_home_broker_protocol.py",
+            "packaging/home-broker-v1/the_hive/fleet_home_broker_protocol.py",
             f"{PAYLOAD_ROOT}/python/the_hive/fleet_home_broker_protocol.py",
             0,
             0,

@@ -28,6 +28,7 @@ class InstallPlan:
 
 
 def build_home_broker_install_plan() -> InstallPlan:
+    # Modules also developed for V2 have frozen copies covered by manifest-v1.
     files = tuple(
         sorted(
             (
@@ -60,7 +61,7 @@ def build_home_broker_install_plan() -> InstallPlan:
                     0o644,
                 ),
                 InstallFile(
-                    "src/the_hive/fleet_agent_launcher.py",
+                    "packaging/home-broker-v1/the_hive/fleet_agent_launcher.py",
                     "/usr/lib/the-hive-home-broker/0.10.5/python/the_hive/fleet_agent_launcher.py",
                     0,
                     0,
@@ -74,7 +75,7 @@ def build_home_broker_install_plan() -> InstallPlan:
                     0o644,
                 ),
                 InstallFile(
-                    "src/the_hive/fleet_home_broker_client.py",
+                    "packaging/home-broker-v1/the_hive/fleet_home_broker_client.py",
                     "/usr/lib/the-hive-home-broker/0.10.5/python/the_hive/fleet_home_broker_client.py",
                     0,
                     0,
@@ -88,7 +89,7 @@ def build_home_broker_install_plan() -> InstallPlan:
                     0o644,
                 ),
                 InstallFile(
-                    "src/the_hive/fleet_home_broker_linux.py",
+                    "packaging/home-broker-v1/the_hive/fleet_home_broker_linux.py",
                     "/usr/lib/the-hive-home-broker/0.10.5/python/the_hive/fleet_home_broker_linux.py",
                     0,
                     0,
@@ -102,7 +103,7 @@ def build_home_broker_install_plan() -> InstallPlan:
                     0o644,
                 ),
                 InstallFile(
-                    "src/the_hive/fleet_home_broker_protocol.py",
+                    "packaging/home-broker-v1/the_hive/fleet_home_broker_protocol.py",
                     "/usr/lib/the-hive-home-broker/0.10.5/python/the_hive/fleet_home_broker_protocol.py",
                     0,
                     0,

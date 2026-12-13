@@ -37,7 +37,7 @@ EXPECTED_PAYLOAD = (
     ),
     (
         "python/the_hive/fleet_agent_launcher.py",
-        "src/the_hive/fleet_agent_launcher.py",
+        "packaging/home-broker-v1/the_hive/fleet_agent_launcher.py",
         "bf02b3d0b39ed56b81f06ed69d951c44ad08f08e427e8324138e40ae47a173b4",
         420,
     ),
@@ -49,7 +49,7 @@ EXPECTED_PAYLOAD = (
     ),
     (
         "python/the_hive/fleet_home_broker_client.py",
-        "src/the_hive/fleet_home_broker_client.py",
+        "packaging/home-broker-v1/the_hive/fleet_home_broker_client.py",
         "3868f1b86aedfdc1eb861082260a1e0dc3026a82ec0651ca6b67a957b88853a6",
         420,
     ),
@@ -61,7 +61,7 @@ EXPECTED_PAYLOAD = (
     ),
     (
         "python/the_hive/fleet_home_broker_linux.py",
-        "src/the_hive/fleet_home_broker_linux.py",
+        "packaging/home-broker-v1/the_hive/fleet_home_broker_linux.py",
         "be89c436a725746280e984c2459e616ec630f1fc66ade67bb5f6f527cd7751c8",
         420,
     ),
@@ -73,7 +73,7 @@ EXPECTED_PAYLOAD = (
     ),
     (
         "python/the_hive/fleet_home_broker_protocol.py",
-        "src/the_hive/fleet_home_broker_protocol.py",
+        "packaging/home-broker-v1/the_hive/fleet_home_broker_protocol.py",
         "f748e44c665883d9842f4259472fdbd651ee7f7fd03cd953230263f42a9d1596",
         420,
     ),
