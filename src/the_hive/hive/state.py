@@ -2180,6 +2180,25 @@ class HiveStateStore:
         )
 
     @contextlib.contextmanager
+    def _borrow_existing_exclusive(self, expected_lock_identity: tuple[int, int]):
+        for owner, _pid, _thread, _root, _lock, witness, identity, exclusive in (
+            _EXISTING_STATE_LOCKS.get()
+        ):
+            if (
+                owner is self
+                and not witness
+                and exclusive
+                and identity == expected_lock_identity
+            ):
+                self._held_root_descriptor()
+                try:
+                    yield
+                finally:
+                    self._held_root_descriptor()
+                return
+        raise HiveStateError("state_read_lock_unavailable")
+
+    @contextlib.contextmanager
     def _read_existing_locked(
         self,
         *,

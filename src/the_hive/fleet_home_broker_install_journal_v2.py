@@ -236,8 +236,16 @@ class _V2InstallActivationJournal:
             _JOURNAL, max_bytes=_MAX_JOURNAL_BYTES
         )
 
+    def _approval_write_lock(self, *, held: bool):
+        if held:
+            return self._state._borrow_existing_exclusive(self._owner.lock_identity)
+        return self._state.existing_pinned_locked(
+            self._owner.lock_identity, exclusive=True
+        )
+
     def publish_initial_approval(
-        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
+        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str,
+        _lock_held: bool = False,
     ) -> None:
         """Publish the install owner's independently approved first activation."""
         approved = _activation_journal_bytes(self._owner, binding, consumed=False)
@@ -249,9 +257,7 @@ class _V2InstallActivationJournal:
             raise _InstallActivationError("install_activation_approval_mismatch")
         writing = False
         try:
-            with self._state.existing_pinned_locked(
-                self._owner.lock_identity, exclusive=True
-            ):
+            with self._approval_write_lock(held=_lock_held):
                 with self._state._private_parent(_JOURNAL) as (parent, name):
                     try:
                         os.stat(name, dir_fd=parent, follow_symlinks=False)
@@ -322,7 +328,8 @@ class _V2InstallActivationJournal:
             ) from None
 
     def confirm_durable_approval(
-        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
+        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str,
+        _lock_held: bool = False,
     ) -> tuple[int, int]:
         """Confirm the same unconsumed journal and flush any interrupted rename."""
         approved = _activation_journal_bytes(self._owner, binding, consumed=False)
@@ -331,9 +338,7 @@ class _V2InstallActivationJournal:
         ):
             raise _InstallActivationError("install_activation_approval_mismatch")
         try:
-            with self._state.existing_pinned_locked(
-                self._owner.lock_identity, exclusive=True
-            ):
+            with self._approval_write_lock(held=_lock_held):
                 if self._read_bytes() != approved:
                     raise _InstallActivationError("install_activation_approval_mismatch")
                 if self._state._read_private_bytes_locked(

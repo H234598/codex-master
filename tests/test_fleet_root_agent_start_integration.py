@@ -615,6 +615,24 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         )
 
 
+def test_install_owner_holds_the_real_package_flock_during_publication(tmp_path, monkeypatch):
+    journal_path = tmp_path / ".install-v2"
+    journal_path.mkdir()
+    install = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    competing = os.open(journal_path, os.O_RDONLY | os.O_DIRECTORY)
+    monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((install, journal_path.name)))
+    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: None)
+    monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", lambda *_: None)
+    try:
+        with boot_owner._require_installed_v1_selection(install, "release", "boot", "registry", {}):
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(competing)
+        os.close(install)
+
+
 @pytest.mark.parametrize(
     "state,events",
     [
@@ -625,6 +643,7 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         ("different-config", []),
         ("spent-in-this-boot", []),
         ("wrong-selected-stage", []),
+        ("registry-changed-after-preview", []),
     ],
 )
 def test_install_owner_publishes_only_the_bound_boot_preparation(
@@ -664,13 +683,14 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             "pidfs_inode": 24,
         },
     )
+    registry_bytes = _fleet_bytes(registry_snapshot())
     binding = activation_journal._V1ActivationBinding(
         "b" * 32,
         boot_id,
         SPEC,
         1,
         7,
-        "c" * 64,
+        sha256(registry_bytes).hexdigest(),
         teamlead_request(reasoning="low").agent_id,
         preparation_sha256=boot_preparation.v1_boot_inputs_sha256(inputs),
     )
@@ -681,9 +701,35 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     ).hexdigest()
     preparation = boot_preparation.encode_v1_boot_preparation(approved_sha, inputs)
     calls = []
+    locked = False
 
     class Store:
-        def publish_initial_approval(self, actual, *, expected_approved_sha256):
+        @property
+        def _state(self):
+            return self
+
+        @contextmanager
+        def existing_pinned_locked(self, identity, *, exclusive, nonblocking):
+            nonlocal locked
+            assert identity == owner.lock_identity and exclusive and nonblocking
+            assert not locked
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        def _read_private_bytes_locked(self, relative, *, max_bytes):
+            assert locked and str(relative) == "registry.json"
+            if state == "registry-changed-after-preview":
+                return _fleet_bytes(registry_snapshot(generation=8))
+            return registry_bytes
+
+        def publish_initial_approval(
+            self, actual, *, expected_approved_sha256, _lock_held=False
+        ):
+            if state != "registry-changed-after-preview":
+                assert locked and _lock_held
             assert actual == binding and expected_approved_sha256 == approved_sha
             calls.append("approve")
             if state in {"journal-only", "consumed"}:
@@ -691,7 +737,11 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
                     "install_activation_journal_exists"
                 )
 
-        def confirm_durable_approval(self, actual, *, expected_approved_sha256):
+        def confirm_durable_approval(
+            self, actual, *, expected_approved_sha256, _lock_held=False
+        ):
+            if state != "registry-changed-after-preview":
+                assert locked and _lock_held
             assert actual == binding
             assert expected_approved_sha256 == approved_sha
             calls.append("read-approved")
@@ -703,6 +753,8 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
 
     def install(root_fd, assets, owner_ids):
         assert root_fd == runtime_fd and owner_ids == (0, 0)
+        if state != "registry-changed-after-preview":
+            assert locked
         (asset,) = assets
         assert asset.member.data == preparation and asset.member.mode == 0o400
         assert asset.target == "/etc/the-hive/home-broker/v1-boot.json"
@@ -760,6 +812,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             "different-config": system_bus.RootSystemBusError,
             "spent-in-this-boot": system_bus.RootSystemBusError,
             "wrong-selected-stage": system_bus.RootSystemBusError,
+            "registry-changed-after-preview": system_bus.RootSystemBusError,
         }
         error = errors.get(state)
         with pytest.raises(error) if error else nullcontext():

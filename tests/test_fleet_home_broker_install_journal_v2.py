@@ -178,6 +178,28 @@ def test_durable_confirmation_recovers_the_same_journal_after_a_failed_parent_sy
         store.confirm_durable_approval(binding, expected_approved_sha256=digest)
 
 
+def test_install_owner_borrows_only_the_held_pinned_exclusive_lock(prepared_install):
+    root, owner, path, _ = prepared_install
+    path.unlink()
+    binding = replace(BINDING, preparation_sha256="d" * 64)
+    approved = journal._activation_journal_bytes(owner, binding, consumed=False)
+    digest = sha256(approved).hexdigest()
+    store = journal._V2InstallActivationJournal(root, owner=owner)
+    args = {"expected_approved_sha256": digest, "_lock_held": True}
+
+    with pytest.raises(journal._InstallActivationError, match="owner_unavailable"):
+        store.publish_initial_approval(binding, **args)
+    with store._state.existing_pinned_locked(owner.lock_identity):
+        with pytest.raises(journal._InstallActivationError, match="owner_unavailable"):
+            store.publish_initial_approval(binding, **args)
+    assert not path.exists()
+
+    with store._state.existing_pinned_locked(owner.lock_identity, exclusive=True):
+        store.publish_initial_approval(binding, **args)
+        assert store.confirm_durable_approval(binding, **args) == _identity(path)
+    assert path.read_bytes() == approved
+
+
 def test_v2_install_owner_consumes_exact_prepared_activation_once(prepared_install):
     root, owner, path, approved = prepared_install
     receipt = _consume(root, owner, approved)

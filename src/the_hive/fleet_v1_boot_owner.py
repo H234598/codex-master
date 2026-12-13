@@ -16,6 +16,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.dynamic_teamlead_a3_registry import _REGISTRY_PATH
 from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _StagedV1CanaryAuth,
@@ -27,6 +28,7 @@ from the_hive.fleet_control_release_v2 import (
 )
 from the_hive.fleet_home_broker_install_host_v2 import _lease_parent
 from the_hive.fleet_home_broker_install_stage_v2 import (
+    _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
     _ControlReleaseHostAssetPin,
     _InstallStageError,
@@ -40,6 +42,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     _require_selected_v1_stage,
     _v1_stage_scope,
 )
+from the_hive.fleet_registry import MAX_DOCUMENT_BYTES
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     qualify_openai_canary_boot_units,
@@ -68,7 +71,7 @@ def _require_installed_v1_selection(
                 )
             )
             receipts = locked.enter_context(
-                _open_at(install, name, root._DIRECTORY_FLAGS)
+                _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
             fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
             _require_selected_v1_stage(
@@ -76,6 +79,32 @@ def _require_installed_v1_selection(
             )
             _require_protected_v1_stage(pid1_root, owner, stage)
         except (OSError, _InstallStageError):
+            root._fail("control2_boot_activation_selection_mismatch")
+        yield
+
+
+@contextmanager
+def _lease_matching_activation_registry(
+    store: journal._V2InstallActivationJournal,
+    owner: journal._InstallJournalOwner,
+    binding: journal._V1ActivationBinding,
+):
+    with ExitStack() as locked:
+        try:
+            locked.enter_context(
+                store._state.existing_pinned_locked(
+                    owner.lock_identity, exclusive=True, nonblocking=True
+                )
+            )
+            raw = store._state._read_private_bytes_locked(
+                _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
+            )
+            if (
+                sha256(raw).hexdigest() != binding.registry_sha256
+                or root._decode_pool_snapshot(raw).generation != binding.registry_generation
+            ):
+                raise ValueError
+        except (OSError, ValueError):
             root._fail("control2_boot_activation_selection_mismatch")
         yield
 
@@ -433,6 +462,7 @@ def publish_installed_v1_boot(
             binding.registry_sha256,
             selected_stage,
         ),
+        _lease_matching_activation_registry(store, owner, binding),
     ):
         state_info = os.fstat(pid1_state)
         lock_info = os.stat(".hive-state.lock", dir_fd=pid1_state, follow_symlinks=False)
@@ -457,7 +487,9 @@ def publish_installed_v1_boot(
         if configured is None:
             try:
                 store.publish_initial_approval(
-                    binding, expected_approved_sha256=expected_approved_sha256
+                    binding,
+                    expected_approved_sha256=expected_approved_sha256,
+                    _lock_held=True,
                 )
             except journal._InstallActivationError as exc:
                 if exc.code != "install_activation_journal_exists":
@@ -465,7 +497,9 @@ def publish_installed_v1_boot(
         elif configured != (approved_sha256, preparation_sha256, inputs):
             root._fail("control2_boot_activation_invalid")
         expected_identity = store.confirm_durable_approval(
-            binding, expected_approved_sha256=expected_approved_sha256
+            binding,
+            expected_approved_sha256=expected_approved_sha256,
+            _lock_held=True,
         )
         observed = os.stat(journal._JOURNAL, dir_fd=pid1_state, follow_symlinks=False)
         if (observed.st_dev, observed.st_ino) != expected_identity:
