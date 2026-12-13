@@ -29,6 +29,7 @@ import os
 from pathlib import Path
 import re
 import stat
+from time import monotonic, sleep
 from typing import Literal
 from types import MappingProxyType
 
@@ -125,6 +126,8 @@ _GLOBAL_PILOT_REASON_CODES = frozenset(
 )
 _GLOBAL_PILOT_FRESHNESS = frozenset({"fresh", "stale", "unknown"})
 _GLOBAL_PILOT_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
+_HOURLY_USAGE_PUBLICATION_WAIT_SECONDS = 20.0
+_HOURLY_USAGE_PUBLICATION_POLL_SECONDS = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -673,11 +676,35 @@ def _read_global_pilot_readiness_for_config(
     classes: Mapping[str, AgentClassProfile],
     model_registry: ModelPolicyRegistry,
     now: Callable[[], datetime] | None,
+    wait_for_usage_publisher: bool = False,
 ) -> GlobalPilotReadinessV1:
+    deadline = (
+        monotonic() + _HOURLY_USAGE_PUBLICATION_WAIT_SECONDS
+        if wait_for_usage_publisher
+        else None
+    )
     observed_now = _pool_evidence_now(now)
     if observed_now is None:
         return _unknown_global_pilot_readiness("usage_invalid")
     reader_result = read_usage_evidence_v2(clock=lambda: observed_now)
+    while (
+        deadline is not None
+        and type(reader_result) is UsageEvidenceV2
+        and reader_result.status == "busy"
+    ):
+        remaining = deadline - monotonic()
+        if remaining <= 0:
+            break
+        sleep(min(remaining, _HOURLY_USAGE_PUBLICATION_POLL_SECONDS))
+        if monotonic() >= deadline:
+            break
+        retry_now = _pool_evidence_now(now)
+        if retry_now is None:
+            return _unknown_global_pilot_readiness("usage_invalid")
+        retried = read_usage_evidence_v2(clock=lambda: retry_now)
+        if monotonic() >= deadline:
+            break
+        observed_now, reader_result = retry_now, retried
     if type(reader_result) is not UsageEvidenceV2:
         return _unknown_global_pilot_readiness("usage_unattested")
     return _global_pilot_readiness_for_reader_fields(
@@ -869,8 +896,9 @@ def read_hive_runtime_evidence(
     repository_roots: Mapping[str, Path] | None = None,
     dynamic_account_evidence: object | None = None,
     now: Callable[[], datetime] | None = None,
+    wait_for_usage_publisher: bool = False,
 ) -> HiveRuntimeEvidence:
-    """Read one canonical Hive projection without creating or repairing state."""
+    """Read a canonical Hive projection without creating or repairing state."""
 
     use_runtime_image = (
         catalog_path is None and config_path is None and repository_roots is None
@@ -955,6 +983,7 @@ def read_hive_runtime_evidence(
             classes=snapshot.classes,
             model_registry=model_registry,
             now=now,
+            wait_for_usage_publisher=wait_for_usage_publisher,
         )
 
     state_kind = _existing_state_kind(state_root)
