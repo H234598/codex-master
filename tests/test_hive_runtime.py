@@ -657,9 +657,9 @@ def _pilot_configuration():
     ("initial_status", "wait", "ticks", "expected_reads", "expected_sleep", "ready"),
     (
         ("busy", True, (0.0, 1.0, 1.25, 1.26), 2, [0.25], True),
-        ("busy", True, (0.0, 12.0), 1, [], False),
-        ("busy", True, (0.0, 11.9, 12.0), 1, [0.1], False),
-        ("busy", True, (0.0, 11.5, 11.75, 12.0), 2, [0.25], False),
+        ("busy", True, (0.0, 20.0), 1, [], False),
+        ("busy", True, (0.0, 19.9, 20.0), 1, [0.1], False),
+        ("busy", True, (0.0, 19.5, 19.75, 20.0), 2, [0.25], False),
         ("busy", False, (), 1, [], False),
         ("invalid", True, (0.0,), 1, [], False),
         ("unavailable", True, (0.0,), 1, [], False),
