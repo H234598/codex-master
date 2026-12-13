@@ -486,6 +486,81 @@ def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
     assert not state_root.exists()
 
 
+@pytest.mark.parametrize(
+    ("fault", "wait", "attempts", "reason", "timing"),
+    (
+        ("vault_protection_owner_busy", True, 2, None, "immediate_retry"),
+        ("vault_protection_owner_busy", True, 2, None, "shared_deadline"),
+        ("vault_protection_owner_busy", True, 2, "vault_protection_owner_busy", "late_retry"),
+        ("vault_protection_owner_busy", False, 1, "vault_protection_owner_busy", "normal"),
+        ("vault_protection_cold_sync_failed", True, 1, "hive_config_unavailable", "normal"),
+    ),
+)
+def test_hourly_runtime_retries_only_vault_owner_contention(
+    tmp_path, monkeypatch, fault, wait, attempts, reason, timing
+):
+    from the_hive.hive.hourly_probe import _bounded_global_pilot_readiness
+    from the_hive.hive.state import VaultProtectionError
+
+    layout = SimpleNamespace(root=ROOT, read_attested_file=lambda name: (ROOT / name).read_bytes())
+    monkeypatch.setattr(runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout)
+    checks = []
+    sleeps = []
+    usage_reads = []
+    elapsed = 0.0
+
+    def select(config, _classes, **_options):
+        nonlocal elapsed
+        checks.append(config)
+        if len(checks) == 1:
+            if timing in {"shared_deadline", "late_retry"}:
+                elapsed = 19.5
+            raise VaultProtectionError(fault)
+        if timing == "late_retry":
+            elapsed = 20.25
+        return config, None
+
+    def read_usage(*, clock):
+        usage_reads.append(clock())
+        if timing == "shared_deadline":
+            return UsageEvidenceV2((), "busy", None, None)
+        return _pilot_readiness_evidence()
+
+    monkeypatch.setattr(runtime_module, "select_protected_runtime_config", select)
+    monkeypatch.setattr(runtime_module, "_validate_runtime_image_repository_evidence", lambda *_: None)
+    monkeypatch.setattr(runtime_module, "read_usage_evidence_v2", read_usage)
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: elapsed + sum(sleeps))
+    monkeypatch.setattr(runtime_module, "sleep", sleeps.append)
+    state_root = tmp_path / "unused-state"
+
+    evidence = read_hive_runtime_evidence(
+        state_root=state_root, now=lambda: NOW,
+        wait_for_vault_owner=wait, wait_for_usage_publisher=wait,
+    )
+
+    assert len(checks) == attempts
+    assert evidence.mutation_performed is False
+    assert not state_root.exists()
+    if reason is None:
+        assert usage_reads == [NOW]
+        assert evidence.repository == "ready"
+        if timing == "shared_deadline":
+            assert sleeps == [0.25, 0.25]
+            assert evidence.global_pilot_readiness.reason_codes == ("usage_generation_missing",)
+        else:
+            assert sleeps == [0.25]
+            assert evidence.global_pilot_readiness.freshness == "fresh"
+    else:
+        assert sleeps == ([0.25] if timing == "late_retry" else [])
+        assert usage_reads == []
+        assert evidence.reason_codes == (reason,)
+        assert evidence.authority == "fail_closed"
+        if reason == "vault_protection_owner_busy":
+            public = evidence.global_pilot_readiness.public()
+            assert public["reason_codes"] == [reason]
+            assert _bounded_global_pilot_readiness(public) == public
+
+
 def _attested_usage_evidence(
     *, now: datetime, status: str = "complete", with_authority: bool = False
 ) -> UsageEvidenceV2:

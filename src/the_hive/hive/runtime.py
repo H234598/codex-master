@@ -58,7 +58,7 @@ from the_hive.hive.repositories import (
 )
 from the_hive.hive_policy import CommonPolicyError, _host_instructions_binding
 from the_hive.hive.source_input import HiveRuntimeError, _SourceInput
-from the_hive.hive.state import HiveStateError, HiveStateStore
+from the_hive.hive.state import HiveStateError, HiveStateStore, VaultProtectionError
 from the_hive.runtime_layout import (
     MAINTENANCE_CONFIG_NAME,
     LayoutError,
@@ -122,12 +122,13 @@ _GLOBAL_PILOT_REASON_CODES = frozenset(
         "usage_partial",
         "usage_stale",
         "usage_unattested",
+        "vault_protection_owner_busy",
     }
 )
 _GLOBAL_PILOT_FRESHNESS = frozenset({"fresh", "stale", "unknown"})
 _GLOBAL_PILOT_GENERATION_RE = re.compile(r"^[0-9a-f]{32}$")
-_HOURLY_USAGE_PUBLICATION_WAIT_SECONDS = 20.0
-_HOURLY_USAGE_PUBLICATION_POLL_SECONDS = 0.25
+_HOURLY_OWNER_WAIT_SECONDS = 20.0
+_HOURLY_OWNER_POLL_SECONDS = 0.25
 
 
 @dataclass(frozen=True, slots=True)
@@ -670,6 +671,16 @@ def global_pilot_readiness_from_evidence(
     return _unknown_global_pilot_readiness("usage_unattested")
 
 
+def _wait_for_hourly_owner(deadline: float | None) -> bool:
+    if deadline is None:
+        return False
+    remaining = deadline - monotonic()
+    if remaining <= 0:
+        return False
+    sleep(min(remaining, _HOURLY_OWNER_POLL_SECONDS))
+    return monotonic() < deadline
+
+
 def _read_global_pilot_readiness_for_config(
     *,
     config: HiveConfig,
@@ -677,27 +688,20 @@ def _read_global_pilot_readiness_for_config(
     model_registry: ModelPolicyRegistry,
     now: Callable[[], datetime] | None,
     wait_for_usage_publisher: bool = False,
+    deadline: float | None = None,
 ) -> GlobalPilotReadinessV1:
-    deadline = (
-        monotonic() + _HOURLY_USAGE_PUBLICATION_WAIT_SECONDS
-        if wait_for_usage_publisher
-        else None
-    )
+    if wait_for_usage_publisher and deadline is None:
+        deadline = monotonic() + _HOURLY_OWNER_WAIT_SECONDS
     observed_now = _pool_evidence_now(now)
     if observed_now is None:
         return _unknown_global_pilot_readiness("usage_invalid")
     reader_result = read_usage_evidence_v2(clock=lambda: observed_now)
     while (
-        deadline is not None
-        and type(reader_result) is UsageEvidenceV2
+        type(reader_result) is UsageEvidenceV2
         and reader_result.status == "busy"
+        and deadline is not None
+        and _wait_for_hourly_owner(deadline)
     ):
-        remaining = deadline - monotonic()
-        if remaining <= 0:
-            break
-        sleep(min(remaining, _HOURLY_USAGE_PUBLICATION_POLL_SECONDS))
-        if monotonic() >= deadline:
-            break
         retry_now = _pool_evidence_now(now)
         if retry_now is None:
             return _unknown_global_pilot_readiness("usage_invalid")
@@ -897,12 +901,14 @@ def read_hive_runtime_evidence(
     dynamic_account_evidence: object | None = None,
     now: Callable[[], datetime] | None = None,
     wait_for_usage_publisher: bool = False,
+    wait_for_vault_owner: bool = False,
 ) -> HiveRuntimeEvidence:
     """Read a canonical Hive projection without creating or repairing state."""
 
     use_runtime_image = (
         catalog_path is None and config_path is None and repository_roots is None
     )
+    deadline = monotonic() + _HOURLY_OWNER_WAIT_SECONDS if wait_for_vault_owner else None
     state_root = state_root or _default_hive_state_root()
     if not use_runtime_image:
         repository_root = _default_repository_root()
@@ -945,7 +951,7 @@ def read_hive_runtime_evidence(
             snapshot = load_agent_class_catalog_snapshot_bytes(
                 layout.read_attested_file("codex-agent-classes.json")
             )
-            config = load_hive_config_bytes(
+            baseline = load_hive_config_bytes(
                 layout.read_attested_file("codex-hive.json"), snapshot.classes
             )
             maintenance = load_maintenance_declarations(
@@ -953,12 +959,30 @@ def read_hive_runtime_evidence(
                 snapshot.classes,
                 read=lambda path: layout.read_attested_file(path.name),
             )
-            config, registration = select_protected_runtime_config(
-                config, snapshot.classes, maintenance=maintenance
-            )
-            if registration is not None:
-                with _open_runtime_protection(config):
-                    pass
+            busy_error = None
+            while True:
+                try:
+                    config, registration = select_protected_runtime_config(
+                        baseline, snapshot.classes, maintenance=maintenance
+                    )
+                    if registration is not None:
+                        with _open_runtime_protection(config):
+                            pass
+                except VaultProtectionError as error:
+                    if (
+                        str(error) != "vault_protection_owner_busy"
+                        or not _wait_for_hourly_owner(deadline)
+                    ):
+                        raise
+                    busy_error = error
+                else:
+                    if (
+                        busy_error is not None
+                        and deadline is not None
+                        and monotonic() >= deadline
+                    ):
+                        raise busy_error
+                    break
             _validate_runtime_image_repository_evidence(layout, config)
             model_registry = load_model_policy_bytes(
                 layout.read_attested_file("codex-model-policy.json")
@@ -970,7 +994,14 @@ def read_hive_runtime_evidence(
             model_registry = load_model_policy(
                 _default_repository_root() / "codex-model-policy.json"
             )
-    except (HiveConfigError, LayoutError, OSError, TypeError, ValueError):
+    except (HiveConfigError, LayoutError, OSError, TypeError, ValueError) as error:
+        if isinstance(error, VaultProtectionError) and str(error) == "vault_protection_owner_busy":
+            return HiveRuntimeEvidence(
+                **{**empty, "reason_codes": ("vault_protection_owner_busy",)},
+                global_pilot_readiness=_unknown_global_pilot_readiness(
+                    "vault_protection_owner_busy"
+                ),
+            )
         return HiveRuntimeEvidence(
             **{**empty, "reason_codes": ("hive_config_unavailable",)}
         )
@@ -984,6 +1015,7 @@ def read_hive_runtime_evidence(
             model_registry=model_registry,
             now=now,
             wait_for_usage_publisher=wait_for_usage_publisher,
+            deadline=deadline if wait_for_usage_publisher else None,
         )
 
     state_kind = _existing_state_kind(state_root)
