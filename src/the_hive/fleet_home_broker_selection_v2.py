@@ -12,6 +12,12 @@ import re
 from secrets import token_hex
 import stat
 
+from the_hive.codex_usage_credential_authority import (
+    CodexUsageCredentialAuthority,
+    CredentialAuthorityError,
+    ProfileCredentialBinding,
+    _OpenAIProfileQualificationInput,
+)
 from the_hive.dynamic_teamlead_a3_registry import _unique_registry_object
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_host_v2 import (
@@ -82,6 +88,7 @@ from the_hive.fleet_root_runtime_host import (
 
 _LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
 _POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
+_PROFILE_BINDINGS_ERROR = "pool_selection_profile_bindings_unverified"
 _ROLLBACK_RECEIPT_ERROR = "host_asset_receipt_unverified"
 _SPAWN_ADMISSION_LOCK = "spawn-admission.lock"
 
@@ -503,6 +510,21 @@ def _require_selected_host_assets(
     )
 
 
+def _require_prepared_profile_bindings(
+    authority: CodexUsageCredentialAuthority | None,
+    qualifications: tuple[_OpenAIProfileQualificationInput, ...],
+    prepared_bindings: tuple[tuple[str, ProfileCredentialBinding], ...],
+) -> None:
+    if type(authority) is not CodexUsageCredentialAuthority:
+        raise _InstallStageError(_PROFILE_BINDINGS_ERROR)
+    try:
+        current_bindings = authority._qualify_openai_profile_batch(qualifications)
+    except CredentialAuthorityError:
+        raise _InstallStageError(_PROFILE_BINDINGS_ERROR) from None
+    if tuple(sorted(current_bindings)) != prepared_bindings:
+        raise _InstallStageError(_PROFILE_BINDINGS_ERROR)
+
+
 def apply_prepared_control_release_pool_selection(
     *,
     expected_manifest_sha256: str,
@@ -512,12 +534,15 @@ def apply_prepared_control_release_pool_selection(
     prepared: object,
     host: FleetRootRuntimeHost,
     window: RootQuiescenceWindow,
+    credential_authority: CodexUsageCredentialAuthority | None = None,
+    profile_qualifications: tuple[_OpenAIProfileQualificationInput, ...] = (),
     rollback: bool = False,
 ) -> None:
     """Select the first pool under both owner locks while all V2 units are masked.
 
-    The caller holds the actual admission stop. Installed units are enabled
-    and the V1 owner retired only by the surrounding release procedure.
+    The caller holds the actual admission stop and supplies the trusted
+    credential authority and account mapping for selection. Rollback uses
+    the recorded pool and does not depend on current credentials.
     """
     owner = (0, 0)
     if (
@@ -624,6 +649,10 @@ def apply_prepared_control_release_pool_selection(
                 or host._probe_quiescence_locked(window) != migration.quiescence_after
             ):
                 raise _InstallStageError("pool_selection_scope_unverified")
+            if not rollback:
+                _require_prepared_profile_bindings(
+                    credential_authority, profile_qualifications, migration.profile_bindings
+                )
 
         try:
             _transition_pool_selection(

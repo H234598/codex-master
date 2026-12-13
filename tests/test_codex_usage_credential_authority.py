@@ -973,6 +973,46 @@ def test_read_only_operator_batch_may_omit_active_canary(tmp_path):
         authority.close()
 
 
+def test_root_pool_selection_requires_current_bindings_for_every_profile(tmp_path):
+    from the_hive.fleet_home_broker_selection_v2 import (
+        _InstallStageError,
+        _require_prepared_profile_bindings,
+    )
+
+    profiles_root, key_path, first = _authority_layout(tmp_path)
+    first_raw = _openai_fixture("fixture-backend-first")
+    first.write_bytes(first_raw)
+    _add_batch_profile(
+        profiles_root, "profile.two", _openai_fixture("fixture-backend-second")
+    )
+    entries = (
+        _batch_entry("fleet-second", "profile.two", "fixture-backend-second", False),
+        _batch_entry("fleet-first", PROFILE_ID, "fixture-backend-first", True),
+    )
+    authority = _open_authority(profiles_root, key_path)
+    try:
+        prepared = tuple(sorted(authority._qualify_openai_profile_batch(entries)))
+        _require_prepared_profile_bindings(authority, entries, prepared)
+
+        rejected = "pool_selection_profile_bindings_unverified"
+        with pytest.raises(_InstallStageError, match=rejected):
+            _require_prepared_profile_bindings(None, entries, prepared)
+        with pytest.raises(_InstallStageError, match=rejected):
+            _require_prepared_profile_bindings(authority, entries[-1:], prepared)
+        mismatched = (
+            entries[0],
+            _batch_entry("fleet-first", PROFILE_ID, "fixture-wrong-backend", True),
+        )
+        with pytest.raises(_InstallStageError, match=rejected):
+            _require_prepared_profile_bindings(authority, mismatched, prepared)
+
+        first.write_bytes(first_raw.replace(b"fixture-access-token", b"fixture-new-token"))
+        with pytest.raises(_InstallStageError, match=rejected):
+            _require_prepared_profile_bindings(authority, entries, prepared)
+    finally:
+        authority.close()
+
+
 def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     tmp_path, monkeypatch
 ):
