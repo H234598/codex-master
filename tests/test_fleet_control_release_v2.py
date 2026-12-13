@@ -1658,6 +1658,7 @@ def test_host_prerequisites_provision_one_durable_state_lock(tmp_path, monkeypat
         ("old_receipt_install", "host_retained_state_lock_requires_rollback"),
         ("rebound_lock_install", "host_state_lock_unverified"),
         ("interrupted_rollback", "host_state_lock_unverified"),
+        ("retained_lock_rollback", "host_state_lock_unverified"),
     ],
 )
 def test_host_policy_refuses_unqualified_lock_before_policy_store(
@@ -1703,8 +1704,10 @@ def test_host_policy_refuses_unqualified_lock_before_policy_store(
             [10, 5], "system_u:object_r:var_lib_t:s0",
             "system_u:object_r:the_hive_home_broker_state_t:s0",
         ]
-    rollback = mode == "interrupted_rollback"
-    if rollback:
+    rollback = mode.endswith("_rollback")
+    if mode == "retained_lock_rollback":
+        del receipt["state_lock"]
+    if mode == "interrupted_rollback":
         receipt.update(contexts=None, retained=None)
 
     @contextmanager
@@ -1714,7 +1717,7 @@ def test_host_policy_refuses_unqualified_lock_before_policy_store(
     def invalid_lock(*_args, **_kwargs):
         if mode == "old_receipt_install":
             pytest.fail("the old receipt attempted to acquire a new lock")
-        if mode == "interrupted_rollback":
+        if rollback:
             raise BlockingIOError("state lock busy")
         return lambda: None, {
             "boot_id": boot, "root": [10, 4], "lock": [10, 6], "volume": None
@@ -1738,3 +1741,27 @@ def test_host_policy_refuses_unqualified_lock_before_policy_store(
             canary_mcs_pair="c17,c83",
             rollback=rollback,
         )
+
+
+@pytest.mark.parametrize("renumbered", [True, False])
+def test_host_policy_rollback_after_reboot_preserves_exact_non_btrfs_identity(renumbered):
+    from the_hive import fleet_home_broker_install_host_v2 as host
+
+    recorded = {
+        "boot_id": "00000000-0000-0000-0000-000000000001",
+        "root": [52, 2207],
+        "lock": [52, 2209],
+        "volume": None,
+    }
+    device = 51 if renumbered else 52
+    live = {
+        "boot_id": "00000000-0000-0000-0000-000000000002",
+        "root": [device, 2207],
+        "lock": [device, 2209],
+        "volume": None,
+    }
+    if renumbered:
+        with pytest.raises(host._InstallStageError, match="host_state_lock_unverified"):
+            host._require_policy_state_binding(recorded, live, rollback=True)
+    else:
+        host._require_policy_state_binding(recorded, live, rollback=True)

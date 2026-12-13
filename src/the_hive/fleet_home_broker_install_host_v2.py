@@ -636,13 +636,14 @@ def _validate_policy_state_binding(binding: object, retained: dict | None) -> No
 def _require_policy_state_binding(recorded: dict, live: dict, *, rollback: bool) -> None:
     if recorded == live:
         return
+    same_devices = recorded["root"][0] == live["root"][0]
     if (
         not rollback
         or recorded["boot_id"] == live["boot_id"]
-        or live["volume"] is None
         or recorded["volume"] != live["volume"]
         or recorded["root"][1] != live["root"][1]
         or recorded["lock"][1] != live["lock"][1]
+        or (not same_devices and live["volume"] is None)
     ):
         raise _InstallStageError("host_state_lock_unverified")
 
@@ -718,15 +719,23 @@ def apply_prepared_control_release_v2_host_configuration(
                 raise _InstallStageError("host_policy_receipt_unverified")
             if record["contexts"] is None and record["retained"] is not None:
                 raise _InstallStageError("host_policy_receipt_unverified")
-            if record["retained"] is not None:
-                _validate_retained_label_record(record["retained"])
-            if "state_lock" in record:
-                _validate_policy_state_binding(record["state_lock"], record["retained"])
-            elif (
-                record["retained"] is not None
-                and _STATE_LOCK_PATH in record["retained"]["nodes"]
+            retained = record["retained"]
+            if retained is not None:
+                _validate_retained_label_record(retained)
+            if (
+                rollback
+                and "state_lock" not in record
+                and retained is not None
+                and _STATE_LOCK_PATH in retained["nodes"]
             ):
-                raise _InstallStageError("host_policy_receipt_unverified")
+                record["state_lock"] = {
+                    "boot_id": retained["boot_id"],
+                    "root": retained["nodes"][_STATE_PATH][0],
+                    "lock": retained["nodes"][_STATE_LOCK_PATH][0],
+                    "volume": retained["state_volume"],
+                }
+            if "state_lock" in record:
+                _validate_policy_state_binding(record["state_lock"], retained)
             return record
 
         def write_policy_record(record: dict) -> None:
