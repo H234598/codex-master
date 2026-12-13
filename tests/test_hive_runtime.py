@@ -653,6 +653,53 @@ def _pilot_configuration():
     return classes, config, models
 
 
+@pytest.mark.parametrize(
+    ("initial_status", "wait", "ticks", "expected_reads", "expected_sleep", "ready"),
+    (
+        ("busy", True, (0.0, 1.0, 1.25, 1.26), 2, [0.25], True),
+        ("busy", True, (0.0, 20.0), 1, [], False),
+        ("busy", True, (0.0, 19.9, 20.0), 1, [0.1], False),
+        ("busy", True, (0.0, 19.5, 19.75, 20.0), 2, [0.25], False),
+        ("busy", False, (), 1, [], False),
+        ("invalid", True, (0.0,), 1, [], False),
+        ("unavailable", True, (0.0,), 1, [], False),
+    ),
+)
+def test_pilot_readiness_waits_only_for_hourly_publisher_contention(
+    monkeypatch, initial_status, wait, ticks, expected_reads, expected_sleep, ready
+):
+    classes, config, models = _pilot_configuration()
+    reads = []
+    sleeps = []
+    time_values = iter(ticks)
+    clock_values = iter((NOW, NOW + timedelta(seconds=1)))
+
+    def read(*, clock):
+        reads.append(clock())
+        if len(reads) == 1:
+            return UsageEvidenceV2((), initial_status, None, None)
+        return _pilot_readiness_evidence()
+
+    monkeypatch.setattr(runtime_module, "read_usage_evidence_v2", read)
+    monkeypatch.setattr(runtime_module, "monotonic", lambda: next(time_values))
+    monkeypatch.setattr(runtime_module, "sleep", sleeps.append)
+    readiness = _read_global_pilot_readiness_for_config(
+        config=config,
+        classes=classes,
+        model_registry=models,
+        now=lambda: next(clock_values),
+        wait_for_usage_publisher=wait,
+    )
+
+    assert reads == [NOW + timedelta(seconds=offset) for offset in range(expected_reads)]
+    assert sleeps == pytest.approx(expected_sleep)
+    if ready:
+        assert readiness.pilot == "ready"
+    else:
+        assert readiness.pilot == "blocked"
+        assert readiness.reason_codes == ("usage_generation_missing",)
+
+
 def test_global_pilot_readiness_is_a_redacted_policy_validated_diagnostic(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

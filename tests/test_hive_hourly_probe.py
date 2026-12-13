@@ -958,8 +958,8 @@ def test_hourly_pair_reads_the_canonical_producer_once_without_trusting_injectio
     )
     reads = []
 
-    def read():
-        reads.append(True)
+    def read(*, wait_for_usage_publisher):
+        reads.append(wait_for_usage_publisher)
         return evidence
 
     monkeypatch.setattr(status, "read_hive_runtime_evidence", read)

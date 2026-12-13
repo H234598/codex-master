@@ -242,9 +242,9 @@ def _hive_doctor_payload(
 
 
 def hive_hourly_status_pair() -> Mapping[str, object]:
-    """Render both service diagnostics from one canonical read."""
+    """Render both service diagnostics from the same verified Usage observation."""
 
-    evidence = read_hive_runtime_evidence()
+    evidence = read_hive_runtime_evidence(wait_for_usage_publisher=True)
     readiness = _global_pilot_readiness(evidence, trusted_reader_projection=True)
     return {
         "status": _hive_status_payload(evidence, readiness),
