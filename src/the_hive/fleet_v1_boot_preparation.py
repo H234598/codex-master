@@ -9,6 +9,7 @@ import stat
 from the_hive.fleet_openai_canary_relay_service import _open
 
 _NAME = "v1-boot.json"
+_LEGACY_ADMISSION_ALIAS = "legacy-admission.lock"
 _SELINUX_CONTEXT = b"system_u:object_r:the_hive_home_broker_config_t:s0"
 _MAX_BYTES = 16_384
 _SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -18,6 +19,18 @@ _FILE_FLAGS = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
 
 class V1BootPreparationError(ValueError):
     """The configured preparation could not be tied to the install owner."""
+
+
+def legacy_admission_identity(inputs: dict) -> tuple[int, int, int, int]:
+    """Read the selected legacy lock identity from the approved boot inputs."""
+    raw = inputs.get("legacy_admission")
+    if type(raw) is not list or len(raw) != 4 or any(type(value) is not int for value in raw):
+        raise V1BootPreparationError("v1_boot_preparation_invalid")
+    device, inode, uid, gid = raw
+    if not (0 <= device < 2**64 and 0 < inode < 2**64 and 0 <= uid < 2**32 - 1
+            and 0 <= gid < 2**32 - 1):
+        raise V1BootPreparationError("v1_boot_preparation_invalid")
+    return device, inode, uid, gid
 
 
 def _canonical(document: object) -> bytes:

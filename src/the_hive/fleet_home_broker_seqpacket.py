@@ -6,6 +6,7 @@ from collections.abc import Callable
 from contextlib import AbstractContextManager, contextmanager
 import ctypes
 from enum import Enum
+import fcntl
 from hashlib import sha256
 import os
 import platform
@@ -534,6 +535,7 @@ def reattest_connected_pre_envelope_agent_start_peer(
 
 _ACTIVATION_FD = 3
 _ACTIVATION_NAME = "the-hive-home-broker.socket"
+_LEGACY_ADMISSION_NAME = "legacy-admission"
 _ACTIVATION_ENV = ("LISTEN_PID", "LISTEN_FDS", "LISTEN_FDNAMES", "LISTEN_PIDFDID")
 
 
@@ -584,18 +586,44 @@ def _check_activation_pidfd_id(value: str | None) -> None:
                 )
 
 
-@contextmanager
-def _lease_systemd_activated_socket(descriptor_name: str) -> Iterator[socket.socket]:
-    """Claim the single socket using the manager's activation contract."""
+def _lock_legacy_admission(fd: int, expected: tuple[int, int, int, int]) -> None:
+    try:
+        info = os.fstat(fd)
+        if (
+            (info.st_dev, info.st_ino, info.st_uid, info.st_gid) != expected
+            or info.st_mode != (stat.S_IFREG | 0o600)
+            or info.st_nlink != 1
+            or os.get_inheritable(fd)
+            or fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY
+        ):
+            raise SeqpacketAgentStartError("legacy admission descriptor is invalid")
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        raise SeqpacketAgentStartError("legacy admission lock is unavailable") from None
 
-    count = None
+
+@contextmanager
+def _lease_systemd_activated_socket(
+    descriptor_name: str,
+    legacy_admission: tuple[int, int, int, int] | None = None,
+) -> Iterator[socket.socket]:
+    """Claim the manager's socket and the approved legacy lock when requested."""
+
+    expected = (descriptor_name,)
+    if legacy_admission is not None:
+        expected += (_LEGACY_ADMISSION_NAME,)
+    claimed = False
+    listener_fd = _ACTIVATION_FD
+    admission_fd = None
     listener = None
     failure = None
     try:
         try:
+            names = tuple(os.environ.get("LISTEN_FDNAMES", "").split(":"))
             if (
-                os.environ.get("LISTEN_FDS") != "1"
-                or os.environ.get("LISTEN_FDNAMES") != descriptor_name
+                os.environ.get("LISTEN_FDS") != str(len(expected))
+                or len(names) != len(expected)
+                or set(names) != set(expected)
             ):
                 raise SeqpacketAgentStartError(
                     "agent start activation metadata is invalid"
@@ -607,28 +635,37 @@ def _lease_systemd_activated_socket(descriptor_name: str) -> Iterator[socket.soc
             for name in _ACTIVATION_ENV:
                 os.environ.pop(name, None)
                 os.unsetenv(name)
-        if type(count) is not int or count != 1:
+        if type(count) is not int or count != len(expected):
             raise SeqpacketAgentStartError(
-                "agent start activation did not claim one descriptor"
+                "agent start activation did not claim the expected descriptors"
             )
-        if os.get_inheritable(_ACTIVATION_FD) is not False or not stat.S_ISSOCK(
-            os.fstat(_ACTIVATION_FD).st_mode
+        claimed = True
+        listener_fd += names.index(descriptor_name)
+        if legacy_admission is not None:
+            admission_fd = _ACTIVATION_FD + names.index(_LEGACY_ADMISSION_NAME)
+            _lock_legacy_admission(admission_fd, legacy_admission)
+        if os.get_inheritable(listener_fd) is not False or not stat.S_ISSOCK(
+            os.fstat(listener_fd).st_mode
         ):
             raise SeqpacketAgentStartError(
                 "agent start activated descriptor is invalid"
             )
-        listener = socket.socket(fileno=_ACTIVATION_FD)
+        listener = socket.socket(fileno=listener_fd)
         yield listener
     except BaseException as exc:
         failure = exc
         raise
     finally:
-        if type(count) is int and count == 1:
+        if claimed:
             try:
-                if listener is None:
-                    os.close(_ACTIVATION_FD)
-                else:
-                    listener.close()
+                try:
+                    if listener is None:
+                        os.close(listener_fd)
+                    else:
+                        listener.close()
+                finally:
+                    if admission_fd is not None:
+                        os.close(admission_fd)
             except BaseException:
                 if failure is None:
                     raise
@@ -636,9 +673,11 @@ def _lease_systemd_activated_socket(descriptor_name: str) -> Iterator[socket.soc
 
 
 @contextmanager
-def lease_agent_start_listener() -> Iterator[socket.socket]:
-    """Own the authenticated activation listener for the context lifetime."""
-    with _lease_systemd_activated_socket(_ACTIVATION_NAME) as listener:
+def lease_agent_start_listener(
+    legacy_admission: tuple[int, int, int, int] | None = None,
+) -> Iterator[socket.socket]:
+    """Own the activation listener and optional legacy lock for the context lifetime."""
+    with _lease_systemd_activated_socket(_ACTIVATION_NAME, legacy_admission) as listener:
         if (
             listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN) != socket.AF_UNIX
             or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)

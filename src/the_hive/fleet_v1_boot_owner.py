@@ -38,6 +38,8 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_broker_selection_v2 import (
+    LegacyFleetSourcePin,
+    _SPAWN_ADMISSION_LOCK,
     _lease_legacy_source,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
@@ -50,9 +52,11 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_v1_boot_preparation import (
+    _LEGACY_ADMISSION_ALIAS,
     _SELINUX_CONTEXT,
     _decode,
     encode_v1_boot_preparation,
+    legacy_admission_identity,
     read_v1_boot_preparation,
     v1_boot_inputs_sha256,
 )
@@ -89,7 +93,7 @@ def _require_installed_v1_selection(
             except _InstallStageError:
                 root._fail("control2_boot_activation_selection_mismatch")
 
-        yield verify_legacy_source
+        yield verify_legacy_source, legacy
 
 
 @contextmanager
@@ -251,8 +255,8 @@ def prepare_installed_v1_boot(
             boot,
             sha256(raw_registry).hexdigest(),
             selected_stage,
-        ):
-            pass
+        ) as (_, legacy):
+            legacy_admission = legacy.admission_lock_identity + legacy.owner
         with (
             process.lease_proc_root() as proc_root,
             process.lease_proc_pid(proc_root, queen_mcp_peer.pid) as proc,
@@ -372,6 +376,7 @@ def prepare_installed_v1_boot(
             "deadline_ns": deadline_ns,
             "state_root_identity": owner.root_identity,
             "state_lock_identity": owner.lock_identity,
+            "legacy_admission": legacy_admission,
             "broker_group": broker_group,
             "runtime_directory": asdict(runtime),
             "credential_binding_id": profile.credential_binding_id,
@@ -394,6 +399,26 @@ def prepare_installed_v1_boot(
         root._require_control2_pidfd(peer, queen_mcp_peer.pid)
         root._pid1_now(deadline_ns)
         return completed, approved, encode_v1_boot_preparation(approved, inputs)
+
+
+def _publish_legacy_admission_alias(runtime_fd: int, legacy: LegacyFleetSourcePin) -> None:
+    target = str(legacy.directory.parent / "locks" / _SPAWN_ADMISSION_LOCK)
+    try:
+        try:
+            os.symlink(target, _LEGACY_ADMISSION_ALIAS, dir_fd=runtime_fd)
+        except FileExistsError:
+            pass
+        item = os.stat(_LEGACY_ADMISSION_ALIAS, dir_fd=runtime_fd, follow_symlinks=False)
+        if (
+            not stat.S_ISLNK(item.st_mode)
+            or (item.st_uid, item.st_gid) != (0, 0)
+            or item.st_nlink != 1
+            or os.readlink(_LEGACY_ADMISSION_ALIAS, dir_fd=runtime_fd) != target
+        ):
+            root._fail("control2_boot_activation_selection_mismatch")
+        os.fsync(runtime_fd)
+    except OSError:
+        root._fail("control2_boot_activation_selection_mismatch")
 
 
 def publish_installed_v1_boot(
@@ -470,13 +495,14 @@ def publish_installed_v1_boot(
             binding.boot_id,
             binding.registry_sha256,
             selected_stage,
-        ) as verify_legacy_source,
+        ) as (verify_legacy_source, legacy),
         _lease_matching_activation_registry(store, owner, binding),
     ):
         state_info = os.fstat(pid1_state)
         lock_info = os.stat(".hive-state.lock", dir_fd=pid1_state, follow_symlinks=False)
         if (
             binding.boot_id != root._read_pid1_unit_boot_id(pid1_root)
+            or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
             or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
             or root.pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode)
             or (state_info.st_dev, state_info.st_ino) != owner.root_identity
@@ -518,6 +544,7 @@ def publish_installed_v1_boot(
         root._require_control2_pidfd(peer_fd, peer.pid)
         root._pid1_now(inputs["deadline_ns"])
         verify_legacy_source()
+        _publish_legacy_admission_alias(runtime_fd, legacy)
         (published,) = _install_host_asset_projection(
             pid1_root, (asset,), (0, 0),
             before_publication=lambda *_: verify_legacy_source(),

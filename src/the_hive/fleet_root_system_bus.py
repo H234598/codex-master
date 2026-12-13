@@ -188,7 +188,10 @@ from the_hive.fleet_root_runtime_host import (
     _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
-from the_hive.fleet_v1_boot_preparation import read_v1_boot_preparation
+from the_hive.fleet_v1_boot_preparation import (
+    legacy_admission_identity,
+    read_v1_boot_preparation,
+)
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
 from the_hive.hive.state import _ExistingReadContext
 
@@ -5799,6 +5802,7 @@ _V1_BOOT_FIELDS = frozenset(
         "deadline_ns",
         "state_root_identity",
         "state_lock_identity",
+        "legacy_admission",
         "broker_group",
         "runtime_directory",
         "credential_binding_id",
@@ -6240,7 +6244,8 @@ def run_installed_control2(
         _installed_boot_participants(preparation[2]) if preparation is not None else ()
     )
     generation = participants[0].generation if participants else 1
-    with lease_agent_start_listener() as listener, ExitStack() as cleanup:
+    admission = legacy_admission_identity(preparation[2]) if preparation is not None else None
+    with lease_agent_start_listener(admission) as listener, ExitStack() as cleanup:
         service = HomeBrokerControlService(
             host, generation, release, _control2_only=True
         )

@@ -3206,6 +3206,80 @@ else:
     )
 
 
+@pytest.mark.parametrize("mode", ["valid", "busy", "wrong-inode", "writeable"])
+def test_agent_start_listener_owns_legacy_admission_with_the_socket(tmp_path, mode):
+    program = r"""
+import errno
+import fcntl
+import os
+import socket
+import sys
+import the_hive.fleet_home_broker_seqpacket as seqpacket
+
+mode = sys.argv[1]
+legacy = "admission"
+with open(legacy, "xb"):
+    pass
+os.chmod(legacy, 0o600)
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as native:
+    native.bind("broker")
+    native.listen()
+    fd = native.detach()
+if fd != 3:
+    os.dup2(fd, 3)
+    os.close(fd)
+descriptor = os.open(legacy, os.O_RDWR if mode == "writeable" else os.O_RDONLY)
+if descriptor != 4:
+    os.dup2(descriptor, 4)
+    os.close(descriptor)
+    descriptor = 4
+with open(legacy, "rb") as contender:
+    if mode == "busy":
+        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    for fd in (3, 4):
+        os.set_inheritable(fd, True)
+    seqpacket.SOCKET_PATH = "broker"
+    item = os.fstat(descriptor)
+    pin = (item.st_dev, item.st_ino + int(mode == "wrong-inode"), item.st_uid, item.st_gid)
+    os.environ.update(
+        LISTEN_PID=str(os.getpid()),
+        LISTEN_FDS="2",
+        LISTEN_FDNAMES="the-hive-home-broker.socket:legacy-admission",
+    )
+    try:
+        with seqpacket.lease_agent_start_listener(pin) as listener:
+            assert mode == "valid" and listener.fileno() == 3
+            assert not os.get_inheritable(4)
+            try:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                pass
+            else:
+                raise AssertionError("legacy lock was absent")
+    except seqpacket.SeqpacketAgentStartError:
+        assert mode != "valid"
+    for fd in (3, 4):
+        try:
+            os.fstat(fd)
+        except OSError as error:
+            assert error.errno == errno.EBADF
+        else:
+            raise AssertionError("acquired activation descriptor leaked")
+    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+"""
+    environment = {
+        key: value for key, value in os.environ.items() if not key.startswith("LISTEN_")
+    }
+    environment["PYTHONPATH"] = str(Path(seqpacket.__file__).resolve().parents[1])
+    subprocess.run(
+        [sys.executable, "-c", program, mode],
+        cwd=tmp_path,
+        env=environment,
+        timeout=5,
+        check=True,
+    )
+
+
 @pytest.mark.parametrize(
     "exchange",
     [

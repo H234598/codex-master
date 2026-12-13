@@ -675,6 +675,7 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
         ("different-config", []),
         ("spent-in-this-boot", []),
         ("wrong-selected-stage", []),
+        ("wrong-legacy-admission", []),
         ("registry-changed-after-preview", []),
         ("legacy-drift-before-approval", []),
         ("legacy-drift-before-config", ["approve", "read-approved"]),
@@ -702,6 +703,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         deadline_ns=monotonic_ns() + 2_000_000_000,
         state_root_identity=list(owner.root_identity),
         state_lock_identity=list(owner.lock_identity),
+        legacy_admission=[1, 23, 1000, 1000],
         runtime_directory={"dev": 1, "ino": 23, "mode": 0o40750},
         broker_group=17,
         credential_binding_id="hmac-sha256:" + "d" * 64,
@@ -829,8 +831,17 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             ):
                 raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
 
-        yield verify_legacy_source
+        legacy = SimpleNamespace(
+            admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
+            owner=(1000, 1000),
+        )
+        yield verify_legacy_source, legacy
 
+    def publish_alias(fd, legacy):
+        assert fd == runtime_fd and locked
+        assert legacy.admission_lock_identity + legacy.owner == (1, 23, 1000, 1000)
+
+    monkeypatch.setattr(boot_owner, "_publish_legacy_admission_alias", publish_alias)
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
     if state == "spent-in-this-boot":
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
@@ -859,6 +870,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             "different-config": system_bus.RootSystemBusError,
             "spent-in-this-boot": system_bus.RootSystemBusError,
             "wrong-selected-stage": system_bus.RootSystemBusError,
+            "wrong-legacy-admission": system_bus.RootSystemBusError,
             "registry-changed-after-preview": system_bus.RootSystemBusError,
             "legacy-drift-before-approval": system_bus.RootSystemBusError,
             "legacy-drift-before-config": system_bus.RootSystemBusError,
@@ -886,6 +898,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
         schema_version=1,
         participants={participant.value: 7 for participant in RootHostParticipant},
         deadline_ns=monotonic_ns() + 2_000_000_000,
+        legacy_admission=[1, 23, 1000, 1000],
     )
     marker = object()
     completion = SimpleNamespace(proof=marker)
@@ -894,7 +907,8 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
     published = []
 
     @contextmanager
-    def listener_scope():
+    def listener_scope(admission):
+        assert admission == (1, 23, 1000, 1000)
         try:
             yield marker
         finally:

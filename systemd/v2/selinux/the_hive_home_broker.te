@@ -5,6 +5,7 @@ require {
     type cgroup_t;
     type ephemeral_port_t;
     type fs_t;
+    type gconf_home_t;
     type http_port_t;
     type init_t;
     type init_var_run_t;
@@ -200,6 +201,9 @@ allow systemd_tmpfiles_t the_hive_home_broker_runtime_t:dir { create getattr set
 allow init_t the_hive_home_broker_state_t:dir mounton;
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
+# The existing legacy admission lock is opened read-only by PID 1 and
+# verified by inode. The broker may lock the FD but cannot open the home path.
+allow the_hive_home_broker_t gconf_home_t:file { getattr lock };
 allow init_t the_hive_home_broker_t:unix_stream_socket { bind create listen setopt };
 allow the_hive_agent_t the_hive_home_broker_runtime_t:dir search;
 allow the_hive_agent_t the_hive_home_broker_socket_t:sock_file write;
