@@ -12,6 +12,7 @@ import stat
 from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_selinux_v2 import (
+    _POLICY_FILE_CONTEXTS,
     _POLICY_PACKAGE,
     _lease_policy_apis,
     _lease_policy_store,
@@ -42,8 +43,11 @@ from the_hive.fleet_home_v2_cutover import (
     LocalFleetHomeV2Filesystem,
 )
 from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
-from the_hive.fleet_openai_canary_boot import _boot_command, _systemctl
-from the_hive.fleet_openai_canary_proxy import CanaryProxyError
+from the_hive.fleet_root_system_commands import (
+    _run_system_command,
+    _SystemCommandError,
+    _systemctl_arguments,
+)
 
 
 _RECEIPT = "host-assets-v2.json"
@@ -63,6 +67,10 @@ _MASKED_UNITS = (
     "the-hive-v1-openai-namespace.service",
     _AGENT_TEMPLATE,
 )
+
+
+def _systemctl(deadline_ns: int, *arguments: str) -> bytes:
+    return _run_system_command(deadline_ns, _systemctl_arguments(*arguments))
 
 
 def _encoded(value: dict) -> bytes:
@@ -378,7 +386,7 @@ def _lease_prepared_host_install(expected_manifest_sha256: str, canary_mcs_pair:
                 with _lease_masked_units(root, owner, canary_mcs_pair) as require_masks:
                     yield root, journal, assets, tree, require_masks
     except (
-        OSError, FleetHomeV2CutoverError, json.JSONDecodeError, CanaryProxyError, UnicodeError
+        OSError, FleetHomeV2CutoverError, json.JSONDecodeError, _SystemCommandError, UnicodeError
     ):
         raise _InstallStageError("host_asset_transaction_unconfirmed") from None
 
@@ -415,7 +423,7 @@ def apply_prepared_control_release_v2_host_assets(
 def _reload_host_configuration(canary_mcs_pair: str) -> None:
     deadline = monotonic_ns() + 30_000_000_000
     _systemctl(deadline, "daemon-reload")
-    _boot_command(deadline, (
+    _run_system_command(deadline, (
         "/usr/bin/busctl", "--system", "call", "org.freedesktop.DBus",
         "/org/freedesktop/DBus", "org.freedesktop.DBus", "ReloadConfig",
     ))
@@ -458,8 +466,10 @@ def apply_prepared_control_release_v2_host_configuration(
             or _identity(os.stat("/proc/self/ns/mnt")) != _identity(os.stat("/proc/1/ns/mnt"))
         ):
             raise _InstallStageError("host_policy_pid1_view_unverified")
-        package = tree.get(("systemd", "selinux"), {}).get(_POLICY_PACKAGE)
-        if package is None or package.mode != 0o644 or not package.data:
+        policy_members = tree.get(("systemd", "selinux"), {})
+        package = policy_members.get(_POLICY_PACKAGE)
+        profile = policy_members.get(_POLICY_FILE_CONTEXTS)
+        if any(member is None or member.mode != 0o644 or not member.data for member in (package, profile)):
             raise _InstallStageError("host_policy_package_unverified")
         owner = (0, 0)
         scope = {
@@ -526,7 +536,8 @@ def apply_prepared_control_release_v2_host_configuration(
                     require_masks()
                     store.change(journal, package.data, install=True)
                     resolved = _policy_file_contexts(
-                        selinux, {asset.target: asset.member.mode for asset in assets}
+                        selinux, journal, profile.data,
+                        {asset.target: asset.member.mode for asset in assets},
                     )
                     labeled = _labeled_host_assets(assets, resolved)
                     if record["contexts"] is None:
@@ -543,11 +554,11 @@ def apply_prepared_control_release_v2_host_configuration(
                     if _attest_host_asset_projection(root, labeled) != pins:
                         raise _InstallStageError("host_policy_file_contexts_unverified")
                     return pins
-            except (_InstallStageError, CanaryProxyError, FleetHomeV2CutoverError, OSError):
+            except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
                 if admitted:
                     try:
                         with _lease_policy_store(semanage) as store:
                             revert(store)
-                    except (_InstallStageError, CanaryProxyError, FleetHomeV2CutoverError, OSError):
+                    except (_InstallStageError, _SystemCommandError, FleetHomeV2CutoverError, OSError):
                         raise _InstallStageError("host_configuration_rollback_unconfirmed") from None
                 raise

@@ -25,6 +25,7 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 
 _POLICY_MODULE = "the_hive_home_broker"
 _POLICY_PACKAGE = _POLICY_MODULE + ".pp"
+_POLICY_FILE_CONTEXTS = _POLICY_MODULE + ".fc"
 _POLICY_CONTEXT = b"system_u:object_r:the_hive_v2_broker_unit_t:s0"
 _POLICY_PRIORITY = 400
 
@@ -92,6 +93,15 @@ def _free_policy_data(pointer) -> None:
         free.argtypes = [ctypes.c_void_p]
         free.restype = None
         free(int(pointer))
+
+
+@contextmanager
+def _lease_policy_input(journal: int, name: str, data: bytes) -> Iterator[str]:
+    with TemporaryDirectory(prefix="policy-", dir=f"/proc/self/fd/{journal}") as path:
+        with _open_at(None, path, _DIRECTORY_FLAGS) as scratch:
+            filesystem = LocalFleetHomeV2Filesystem()
+            filesystem.write_file_at(scratch, name, data, 0o600, 0, 0)
+            yield f"/proc/self/fd/{scratch}/{name}"
 
 
 class _PolicyStore:
@@ -163,18 +173,10 @@ class _PolicyStore:
                 api.semanage_set_default_priority(handle, _POLICY_PRIORITY)
             )
             if install:
-                with TemporaryDirectory(
-                    prefix="policy-", dir=f"/proc/self/fd/{journal}"
-                ) as path:
-                    with _open_at(None, path, _DIRECTORY_FLAGS) as scratch:
-                        filesystem = LocalFleetHomeV2Filesystem()
-                        filesystem.write_file_at(
-                            scratch, _POLICY_PACKAGE, package, 0o600, 0, 0
-                        )
-                        source = f"/proc/self/fd/{scratch}/{_POLICY_PACKAGE}"
-                        _require_policy_status(
-                            api.semanage_module_install_file(handle, source)
-                        )
+                with _lease_policy_input(journal, _POLICY_PACKAGE, package) as source:
+                    _require_policy_status(
+                        api.semanage_module_install_file(handle, source)
+                    )
             else:
                 _require_policy_status(
                     api.semanage_module_remove(handle, _POLICY_MODULE)
@@ -204,23 +206,42 @@ def _lease_policy_store(api: ModuleType) -> Iterator[_PolicyStore]:
         api.semanage_handle_destroy(handle)
 
 
-def _policy_file_contexts(selinux: ModuleType, modes: dict[str, int]) -> dict[str, str]:
-    contexts = selinux.selabel_open(selinux.SELABEL_CTX_FILE, None, 0)
-    if not contexts:
-        raise _InstallStageError("host_policy_file_contexts_unverified")
-    try:
+def _policy_file_contexts(
+    selinux: ModuleType, journal: int, profile: bytes, modes: dict[str, int]
+) -> dict[str, str]:
+    with ExitStack() as lease:
+        path = lease.enter_context(
+            _lease_policy_input(journal, "file_contexts", profile)
+        )
+        option = selinux.selinux_opt()
+        option.type = selinux.SELABEL_OPT_PATH
+        option.value = path
+        packaged = selinux.selabel_open(selinux.SELABEL_CTX_FILE, option, 1)
+        if not packaged:
+            raise _InstallStageError("host_policy_file_contexts_unverified")
+        lease.callback(selinux.selabel_close, packaged)
+        effective = selinux.selabel_open(selinux.SELABEL_CTX_FILE, None, 0)
+        if not effective:
+            raise _InstallStageError("host_policy_file_contexts_unverified")
+        lease.callback(selinux.selabel_close, effective)
         result = {}
         for target, mode in modes.items():
-            status, label = selinux.selabel_lookup_raw(
-                contexts, target, stat.S_IFREG | mode
-            )
+            mode = stat.S_IFREG | mode
+            status, label = selinux.selabel_lookup_raw(effective, target, mode)
             if status != 0 or not label or not label.isascii():
                 raise _InstallStageError("host_policy_file_contexts_unverified")
+            try:
+                package_status, expected = selinux.selabel_lookup_raw(
+                    packaged, target, mode
+                )
+            except FileNotFoundError:
+                pass  # The release leaves this host path to the OS file-context policy.
+            else:
+                if package_status != 0 or label != expected:
+                    raise _InstallStageError("host_policy_file_contexts_conflict")
             result[target] = label
         if result.get("/usr/lib/systemd/system/the-hive-home-broker.service") != (
             _POLICY_CONTEXT.decode("ascii")
         ):
             raise _InstallStageError("host_policy_file_contexts_unverified")
         return result
-    finally:
-        selinux.selabel_close(contexts)

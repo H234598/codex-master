@@ -8,7 +8,6 @@ from hashlib import sha256
 import os
 import re
 import stat
-import subprocess
 from time import monotonic_ns
 from typing import Protocol
 
@@ -37,6 +36,11 @@ from the_hive.fleet_openai_canary_relay_service import (
     _BOOT_ID_PATH,
     encode_openai_canary_relay_binding,
 )
+from the_hive.fleet_root_system_commands import (
+    _run_system_command,
+    _SystemCommandError,
+    _systemctl_arguments,
+)
 
 _NAMESPACE_UNIT = "the-hive-v1-openai-namespace.service"
 _SOCKET_UNIT = "the-hive-v1-openai-relay.socket"
@@ -62,7 +66,6 @@ _GATEWAY_MESSAGE = re.compile(
     r"HIVE_CONTROL2_GATEWAY=([0-9a-f]{32}):(:[0-9]{1,16}\.[0-9]{1,16})", re.ASCII
 )
 _INVOCATION_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
-_OUTPUT_LIMIT = 8192
 _UNIT_PROPERTIES = (
     "Id",
     "LoadState",
@@ -112,38 +115,14 @@ class _BootStartNotSubmitted(CanaryProxyError):
 
 
 def _boot_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
-    remaining = deadline_ns - monotonic_ns()
-    if remaining <= 0:
-        raise CanaryProxyError("relay_boot_systemd_expired")
     try:
-        result = subprocess.run(
-            arguments,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env={"LC_ALL": "C"},
-            close_fds=True,
-            check=True,
-            timeout=remaining / 10**9,
-        )
-    except (OSError, subprocess.SubprocessError):
-        raise CanaryProxyError("relay_boot_systemd_unavailable") from None
-    if len(result.stdout) > _OUTPUT_LIMIT or deadline_ns <= monotonic_ns():
-        raise CanaryProxyError("relay_boot_systemd_unavailable")
-    return result.stdout
+        return _run_system_command(deadline_ns, arguments)
+    except _SystemCommandError as exc:
+        raise CanaryProxyError(f"relay_boot_systemd_{exc}") from None
 
 
 def _systemctl(deadline_ns: int, *arguments: str) -> bytes:
-    return _boot_command(
-        deadline_ns,
-        (
-            "/usr/bin/systemctl",
-            "--system",
-            "--no-pager",
-            "--no-ask-password",
-            *arguments,
-        ),
-    )
+    return _boot_command(deadline_ns, _systemctl_arguments(*arguments))
 
 
 def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitState:
