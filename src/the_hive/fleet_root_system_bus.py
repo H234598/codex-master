@@ -5756,6 +5756,7 @@ def _run_prepared_v1_boot_activation(
 
 _V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
 _V1_BOOT_WITNESS = "v1-activation-spent"
+_V1_BOOT_WITNESS_LABEL = b"system_u:object_r:the_hive_v1_activation_spent_t:s0"
 _TMPFS_MAGIC = 0x01021994
 _V1_BOOT_FIELDS = frozenset(
     (
@@ -5927,6 +5928,8 @@ def _record_installed_v1_boot_witness(
             before.st_mode != (stat.S_IFREG | 0o400)
             or (before.st_uid, before.st_gid) != (os.geteuid(), os.getegid())
             or before.st_nlink != 1
+            or os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+            != _V1_BOOT_WITNESS_LABEL
             or os.write(descriptor, record) != len(record)
         ):
             _fail("control2_boot_witness_unavailable")
@@ -6026,9 +6029,15 @@ def _run_installed_v1_activation(
     home_parent = _validate_directory_identity(
         DirectoryIdentity(**inputs["home_parent"])
     )
-    runtime_pin = _validate_directory_identity(
-        DirectoryIdentity(**inputs["runtime_directory"])
-    )
+    runtime_pin = DirectoryIdentity(**inputs["runtime_directory"])
+    if (
+        type(runtime_pin.mode) is not int
+        or runtime_pin.mode != (stat.S_IFDIR | 0o750)
+        or not _valid_pid1_unit_view_file_identities(
+            ((runtime_pin.dev, runtime_pin.ino),), 1
+        )
+    ):
+        _fail("control2_boot_activation_invalid")
     binding = PendingStartBinding(
         release,
         approval.registry_generation,
@@ -6244,7 +6253,11 @@ def run_installed_control2(
                 with host._lock:
                     cancelled.set()
                 service.close()
-            completion = activation.result()
+            try:
+                completion = activation.result()
+            except Exception as error:
+                _report_control2_failure(error)
+                raise
             if not closed_after_activation:
                 _fail("control2_native_completion_interrupted")
     _publish_v1_native_completion(completion)

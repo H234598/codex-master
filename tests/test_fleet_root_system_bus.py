@@ -3879,9 +3879,9 @@ def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
     assert connection.close_calls == 1
 
 
-@pytest.mark.parametrize("interrupt_first_write", (False, True))
+@pytest.mark.parametrize("failure", (None, "write", "label"))
 def test_root_boot_witness_blocks_another_approval_after_any_creation(
-    tmp_path, monkeypatch, interrupt_first_write
+    tmp_path, monkeypatch, failure
 ):
     boot = "01234567-89ab-cdef-0123-456789abcdef"
     approved = "a" * 64
@@ -3891,10 +3891,19 @@ def test_root_boot_witness_blocks_another_approval_after_any_creation(
     def interrupted_write(*_args):
         raise OSError("test interruption after exclusive create")
 
+    def witness_label(descriptor, key):
+        assert key == "security.selinux"
+        assert os.path.samestat(os.fstat(descriptor), witness.stat())
+        if failure == "label":
+            return b"system_u:object_r:the_hive_home_broker_runtime_t:s0\0"
+        return b"system_u:object_r:the_hive_v1_activation_spent_t:s0\0"
+
+    monkeypatch.setattr(system_bus.os, "getxattr", witness_label)
     try:
-        if interrupt_first_write:
+        if failure is not None:
             with monkeypatch.context() as patch:
-                patch.setattr(system_bus.os, "write", interrupted_write)
+                if failure == "write":
+                    patch.setattr(system_bus.os, "write", interrupted_write)
                 with pytest.raises(RootSystemBusError) as failed:
                     system_bus._record_installed_v1_boot_witness(directory, boot, approved)
                 assert failed.value.code == "control2_boot_witness_unavailable"
