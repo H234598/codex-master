@@ -39,6 +39,8 @@ _SYSTEMD_UNIT_PATHS = (
     "systemd/system/the-hive-home-broker.socket",
 )
 _SYSTEMD_UNIT_MODE = 0o644
+_BROKER_SYSUSERS = "systemd/sysusers.d/the-hive-home-broker-v2.conf"
+_BROKER_TMPFILES = "systemd/tmpfiles.d/the-hive-home-broker-v2.conf"
 _SYSTEMD_PAYLOAD_LIMIT = 1024 * 1024
 _ROLE_ARCHIVE_LIMIT = {
     "python_runtime": 32 * _SYSTEMD_PAYLOAD_LIMIT,
@@ -80,6 +82,8 @@ _CANARY_SYSTEMD_MODES = {
             "systemd/openai-canary/agent.conf",
             "systemd/openai-canary/openai-gpt1-requirements.toml",
             "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
+            _BROKER_SYSUSERS,
+            _BROKER_TMPFILES,
         ),
         _SYSTEMD_UNIT_MODE,
     ),

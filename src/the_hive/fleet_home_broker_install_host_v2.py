@@ -11,6 +11,10 @@ from secrets import token_hex
 import stat
 from time import monotonic_ns
 
+from the_hive.fleet_home_broker_install_layout_v2 import (
+    _provision_host_layout,
+    _require_host_layout,
+)
 from the_hive.fleet_home_broker_install_selinux_v2 import (
     _POLICY_FILE_CONTEXTS,
     _POLICY_PACKAGE,
@@ -448,6 +452,27 @@ def _labeled_host_assets(
     )
 
 
+def _require_pid1_view(root: int) -> tuple[int, int]:
+    root_identity = _identity(os.fstat(root))
+    if (
+        root_identity != _identity(os.stat("/"))
+        or _identity(os.stat("/proc/self/ns/mnt")) != _identity(os.stat("/proc/1/ns/mnt"))
+    ):
+        raise _InstallStageError("host_policy_pid1_view_unverified")
+    return root_identity
+
+
+def prepare_control_release_v2_host_layout(
+    *, expected_manifest_sha256: str, canary_mcs_pair: str,
+) -> None:
+    """Prepare the systemd group and directories before the release transaction."""
+    with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
+        root, _, _, tree, require_masks,
+    ):
+        _require_pid1_view(root)
+        _provision_host_layout(root, tree, canary_mcs_pair, require_masks)
+
+
 def apply_prepared_control_release_v2_host_configuration(
     *,
     expected_manifest_sha256: str,
@@ -460,12 +485,9 @@ def apply_prepared_control_release_v2_host_configuration(
     with _lease_prepared_host_install(expected_manifest_sha256, canary_mcs_pair) as (
         root, journal, assets, tree, require_masks,
     ):
-        root_identity = _identity(os.fstat(root))
-        if (
-            root_identity != _identity(os.stat("/"))
-            or _identity(os.stat("/proc/self/ns/mnt")) != _identity(os.stat("/proc/1/ns/mnt"))
-        ):
-            raise _InstallStageError("host_policy_pid1_view_unverified")
+        root_identity = _require_pid1_view(root)
+        if not rollback:
+            _require_host_layout(root, canary_mcs_pair)
         policy_members = tree.get(("systemd", "selinux"), {})
         package = policy_members.get(_POLICY_PACKAGE)
         profile = policy_members.get(_POLICY_FILE_CONTEXTS)

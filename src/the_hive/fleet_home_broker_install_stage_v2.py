@@ -14,6 +14,8 @@ import stat
 from zipfile import BadZipFile, ZIP_STORED, ZipFile
 
 from the_hive.fleet_control_release_v2 import (
+    _BROKER_SYSUSERS,
+    _BROKER_TMPFILES,
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
     ReleasePayloadMemberV2,
@@ -115,6 +117,8 @@ def _project_control_release_host_assets(
             if path.startswith("systemd/system/")
         },
         "systemd/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf": "/usr/share/dbus-1/system.d/org.the_hive.HomeBrokerControl.conf",
+        _BROKER_SYSUSERS: "/usr/lib/sysusers.d/the-hive-home-broker-v2.conf",
+        _BROKER_TMPFILES: "/usr/lib/tmpfiles.d/the-hive-home-broker-v2.conf",
         "systemd/openai-canary/agent.conf": f"/etc/systemd/system/{agent}.d/50-the-hive-v1-openai.conf",
         "systemd/openai-canary/openai-gpt1-requirements.toml": "/etc/the-hive/home-broker/openai-gpt1-requirements.toml",
     }
