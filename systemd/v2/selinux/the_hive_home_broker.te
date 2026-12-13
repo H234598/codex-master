@@ -14,6 +14,7 @@ require {
     type security_t;
     type system_dbusd_t;
     type system_dbusd_var_run_t;
+    type systemd_tmpfiles_t;
     type systemd_unit_file_t;
     type tmpfs_t;
     type var_run_t;
@@ -194,6 +195,8 @@ allow the_hive_home_broker_t the_hive_agent_home_t:dir { getattr search };
 type_transition init_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_socket_t "broker.sock";
 # PID 1 binds the broker's ReadWritePaths and StateDirectory into its service namespace.
 allow init_t the_hive_home_broker_runtime_t:dir { add_name getattr mounton remove_name search write };
+# The boot-time tmpfiles service creates the root-owned broker directory in /run.
+allow systemd_tmpfiles_t the_hive_home_broker_runtime_t:dir { create getattr setattr };
 allow init_t the_hive_home_broker_state_t:dir mounton;
 allow init_t the_hive_home_broker_socket_t:sock_file { create getattr setattr unlink };
 allow the_hive_home_broker_t init_t:fd use;
