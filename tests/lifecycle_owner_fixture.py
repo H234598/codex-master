@@ -406,6 +406,7 @@ def create_owner_fixture(
     root: Path, *, protected: bool = False, open_initial: bool = True,
     repositories: list[dict] | None = None,
 ) -> OwnerFixture:
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
     base = json.loads((ROOT / "tests/fixtures/hive/hive-enforced-valid.json").read_text(encoding="utf-8"))
     binding = attestation = None
     if repositories is None:
