@@ -615,6 +615,138 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         )
 
 
+@pytest.mark.parametrize(
+    "state,events",
+    [
+        ("fresh", ["approve", "read-approved", "publish-config"]),
+        ("journal-only", ["approve", "read-approved", "publish-config"]),
+        ("configured", ["read-approved", "publish-config"]),
+        ("consumed", ["approve", "read-approved"]),
+        ("different-config", []),
+        ("spent-in-this-boot", []),
+    ],
+)
+def test_install_owner_publishes_only_the_bound_boot_preparation(
+    monkeypatch, tmp_path, state, events
+):
+    boot_id = "00000000-0000-0000-0000-000000000001"
+    owner = activation_journal._InstallJournalOwner(0, (1, 21), (1, 22))
+    runtime = DirectoryIdentity(1, 23, 0o40750)
+    inputs = dict.fromkeys(system_bus._V1_BOOT_FIELDS)
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+        state_root_identity=list(owner.root_identity),
+        state_lock_identity=list(owner.lock_identity),
+        runtime_directory={"dev": 1, "ino": 23, "mode": 0o40750},
+        broker_group=17,
+        mcp_peer={
+            "pid": 17,
+            "uid": 1000,
+            "gid": 1000,
+            "pidfs_device": 1,
+            "pidfs_inode": 24,
+        },
+    )
+    binding = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        boot_id,
+        SPEC,
+        1,
+        7,
+        "c" * 64,
+        teamlead_request(reasoning="low").agent_id,
+        preparation_sha256=boot_preparation.v1_boot_inputs_sha256(inputs),
+    )
+    monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
+    approved_sha = sha256(
+        activation_journal._activation_journal_bytes(owner, binding, consumed=False)
+    ).hexdigest()
+    preparation = boot_preparation.encode_v1_boot_preparation(approved_sha, inputs)
+    calls = []
+
+    class Store:
+        def publish_initial_approval(self, actual, *, expected_approved_sha256):
+            assert actual == binding and expected_approved_sha256 == approved_sha
+            calls.append("approve")
+            if state in {"journal-only", "consumed"}:
+                raise activation_journal._InstallActivationError(
+                    "install_activation_journal_exists"
+                )
+
+        def read_approved_binding(self, release, *, boot_id, expected_approved_sha256):
+            assert release == SPEC and boot_id == binding.boot_id
+            assert expected_approved_sha256 == approved_sha
+            calls.append("read-approved")
+            if state == "consumed":
+                raise activation_journal._InstallActivationError(
+                    "install_activation_approval_mismatch"
+                )
+            return binding
+
+    def install(root_fd, assets, owner_ids):
+        assert root_fd == runtime_fd and owner_ids == (0, 0)
+        (asset,) = assets
+        assert asset.member.data == preparation and asset.member.mode == 0o400
+        assert asset.target == "/etc/the-hive/home-broker/v1-boot.json"
+        assert asset.selinux_context == b"system_u:object_r:the_hive_home_broker_config_t:s0"
+        calls.append("publish-config")
+        return (asset_pin,)
+
+    monkeypatch.setattr(
+        activation_journal, "_V2InstallActivationJournal", lambda *_a, **_kw: Store()
+    )
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot_id)
+    monkeypatch.setattr(system_bus, "pidfs_identity", lambda _: (1, 24))
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_: None)
+    asset_pin = object()
+    monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
+    if state == "configured":
+        present = boot_preparation._decode(preparation)
+    elif state == "different-config":
+        present = boot_preparation._decode(
+            boot_preparation.encode_v1_boot_preparation("e" * 64, inputs)
+        )
+    else:
+        present = None
+    monkeypatch.setattr(boot_owner, "read_v1_boot_preparation", lambda _: present)
+    if state == "spent-in-this-boot":
+        (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
+    runtime_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        process = SimpleNamespace(
+            lease_system_root=lambda: nullcontext(runtime_fd),
+            lease_pidfd=lambda _: nullcontext(17),
+        )
+        monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", lambda: process)
+        monkeypatch.setattr(
+            system_bus,
+            "_lease_installed_v1_runtime",
+            lambda *_: nullcontext((runtime_fd, runtime)),
+        )
+        errors = {
+            "consumed": activation_journal._InstallActivationError,
+            "different-config": system_bus.RootSystemBusError,
+            "spent-in-this-boot": system_bus.RootSystemBusError,
+        }
+        error = errors.get(state)
+        with pytest.raises(error) if error else nullcontext():
+            assert (
+                boot_owner.publish_installed_v1_boot(
+                    owner=owner,
+                    binding=binding,
+                    preparation=preparation,
+                    expected_approved_sha256=approved_sha,
+                )
+                is asset_pin
+            )
+    finally:
+        os.close(runtime_fd)
+    assert calls == events
+
+
 @pytest.mark.parametrize("disconnect", [False, True])
 def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnect):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}

@@ -1,4 +1,4 @@
-"""Prepare one installed v1 activation in the privileged install owner."""
+"""Prepare and publish one installed v1 activation in the privileged install owner."""
 
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -16,9 +16,12 @@ from the_hive.dynamic_teamlead_gateway_socket import (
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
 from the_hive.codex_usage_credential_authority import _StagedV1CanaryAuth
 from the_hive.fleet_agent_launcher import _check_v2_program
+from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAsset,
+    _ControlReleaseHostAssetPin,
     _attest_active_control_release_with_systemd_archive,
+    _install_host_asset_projection,
     _read_host_asset_pin,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -27,7 +30,9 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_v1_boot_preparation import (
+    _decode,
     encode_v1_boot_preparation,
+    read_v1_boot_preparation,
     v1_boot_inputs_sha256,
 )
 from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
@@ -303,3 +308,92 @@ def prepare_installed_v1_boot(
         root._require_control2_pidfd(peer, queen_mcp_peer.pid)
         root._pid1_now(deadline_ns)
         return completed, approved, encode_v1_boot_preparation(approved, inputs)
+
+
+def publish_installed_v1_boot(
+    *,
+    owner: journal._InstallJournalOwner,
+    binding: journal._V1ActivationBinding,
+    preparation: bytes,
+    expected_approved_sha256: str,
+) -> _ControlReleaseHostAssetPin:
+    """Make the independently approved preparation visible to the broker last.
+
+    An interruption after committing the journal can resume with the exact
+    unconsumed approval. An existing configuration must already have that
+    approval and the same bytes.
+    """
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or type(owner) is not journal._InstallJournalOwner
+        or owner.uid != 0
+        or type(binding) is not journal._V1ActivationBinding
+        or type(preparation) is not bytes
+    ):
+        root._fail("control2_boot_activation_invalid")
+    approved_sha256, preparation_sha256, inputs = _decode(preparation)
+    root._installed_boot_participants(inputs)
+    journal_bytes = journal._activation_journal_bytes(owner, binding, consumed=False)
+    if (
+        approved_sha256 != expected_approved_sha256
+        or preparation_sha256 != binding.preparation_sha256
+        or sha256(journal_bytes).hexdigest() != expected_approved_sha256
+        or inputs["state_root_identity"] != list(owner.root_identity)
+        or inputs["state_lock_identity"] != list(owner.lock_identity)
+    ):
+        root._fail("control2_boot_activation_invalid")
+
+    peer = GatewaySocketPeer(**inputs["mcp_peer"])
+    require_gateway_socket_peer(peer)
+    store = journal._V2InstallActivationJournal(root._V1_BOOT_STATE_ROOT, owner=owner)
+    asset = _ControlReleaseHostAsset(
+        "/etc/the-hive/home-broker/v1-boot.json",
+        ReleasePayloadSourceV2("v1-boot.json", 0o400, preparation),
+        b"system_u:object_r:the_hive_home_broker_config_t:s0",
+    )
+    process = root._NativePid1ProcessOperations()
+    with (
+        process.lease_system_root() as pid1_root,
+        process.lease_pidfd(peer.pid) as peer_fd,
+        root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]) as (
+            runtime_fd,
+            runtime,
+        ),
+    ):
+        if (
+            binding.boot_id != root._read_pid1_unit_boot_id(pid1_root)
+            or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
+            or root.pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode)
+        ):
+            root._fail("control2_boot_activation_invalid")
+        try:
+            os.stat(root._V1_BOOT_WITNESS, dir_fd=runtime_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            root._fail("control2_boot_activation_already_witnessed")
+
+        configured = read_v1_boot_preparation(pid1_root)
+        root._require_control2_pidfd(peer_fd, peer.pid)
+        root._pid1_now(inputs["deadline_ns"])
+        if configured is None:
+            try:
+                store.publish_initial_approval(
+                    binding, expected_approved_sha256=expected_approved_sha256
+                )
+            except journal._InstallActivationError as exc:
+                if exc.code != "install_activation_journal_exists":
+                    raise
+        elif configured != (approved_sha256, preparation_sha256, inputs):
+            root._fail("control2_boot_activation_invalid")
+        observed = store.read_approved_binding(
+            binding.release,
+            boot_id=binding.boot_id,
+            expected_approved_sha256=expected_approved_sha256,
+        )
+        if observed != binding:
+            root._fail("control2_boot_activation_invalid")
+        root._require_control2_pidfd(peer_fd, peer.pid)
+        root._pid1_now(inputs["deadline_ns"])
+        (published,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
+        return published

@@ -71,6 +71,7 @@ class _PreparedControlReleaseGeneration:
 class _ControlReleaseHostAsset:
     target: str
     member: ReleasePayloadSourceV2 = field(repr=False)
+    selinux_context: bytes | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -151,6 +152,11 @@ def _read_host_asset_pin(
         with _open_at(parent_fd, name, _FILE_FLAGS | os.O_RDONLY | os.O_NONBLOCK) as fd:
             member = asset.member
             before = _require_file(fd, owner, member)
+            if asset.selinux_context is not None and (
+                os.getxattr(fd, "security.selinux").rstrip(b"\0")
+                != asset.selinux_context
+            ):
+                raise _InstallStageError("release_host_assets_unverified")
             expected = memoryview(member.data)
             while expected:
                 data = os.read(fd, min(_READ_SIZE, len(expected)))
@@ -257,6 +263,15 @@ def _install_host_asset_projection(
                 ) as staged:
                     identity = _identity(_require_file(staged, owner, member))
                     try:
+                        if asset.selinux_context is not None:
+                            os.setxattr(
+                                staged, "security.selinux", asset.selinux_context + b"\0"
+                            )
+                            if os.getxattr(staged, "security.selinux").rstrip(b"\0") != (
+                                asset.selinux_context
+                            ):
+                                raise _InstallStageError("release_host_assets_unverified")
+                            os.fsync(staged)
                         named = os.stat(temporary, dir_fd=parent, follow_symlinks=False)
                         if _identity(named) != identity:
                             raise _InstallStageError("release_host_assets_unverified")
