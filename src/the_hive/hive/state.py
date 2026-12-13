@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 from contextvars import ContextVar
 import ctypes
@@ -1828,7 +1828,12 @@ class HiveStateStore:
                 os.close(descriptor)
 
     def _replace_private_bytes_locked(
-        self, relative: PurePosixPath, payload: bytes, *, create_only: bool = False
+        self,
+        relative: PurePosixPath,
+        payload: bytes,
+        *,
+        create_only: bool = False,
+        before_create: Callable[[], None] | None = None,
     ) -> None:
         self._ensure_writable()
         with self._private_parent(relative) as (parent_descriptor, name):
@@ -1893,6 +1898,8 @@ class HiveStateStore:
                     )
                     if not self._same_file(staged, named):
                         raise HiveStateError("state_file_untrusted")
+                    if before_create is not None:
+                        before_create()
                     try:
                         LocalFleetHomeV2Filesystem().rename_noreplace_at(
                             parent_descriptor, temporary, name

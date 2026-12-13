@@ -500,6 +500,7 @@ def publish_installed_v1_boot(
                     binding,
                     expected_approved_sha256=expected_approved_sha256,
                     _lock_held=True,
+                    _before_publication=verify_legacy_source,
                 )
             except journal._InstallActivationError as exc:
                 if exc.code != "install_activation_journal_exists":
@@ -517,5 +518,8 @@ def publish_installed_v1_boot(
         root._require_control2_pidfd(peer_fd, peer.pid)
         root._pid1_now(inputs["deadline_ns"])
         verify_legacy_source()
-        (published,) = _install_host_asset_projection(pid1_root, (asset,), (0, 0))
+        (published,) = _install_host_asset_projection(
+            pid1_root, (asset,), (0, 0),
+            before_publication=lambda *_: verify_legacy_source(),
+        )
         return published

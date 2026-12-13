@@ -6,6 +6,7 @@ import json
 import os
 import re
 from _thread import LockType
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from hashlib import sha256
 from pathlib import Path, PurePosixPath
@@ -246,6 +247,7 @@ class _V2InstallActivationJournal:
     def publish_initial_approval(
         self, binding: _V1ActivationBinding, *, expected_approved_sha256: str,
         _lock_held: bool = False,
+        _before_publication: Callable[[], None] | None = None,
     ) -> None:
         """Publish the install owner's independently approved first activation."""
         approved = _activation_journal_bytes(self._owner, binding, consumed=False)
@@ -269,7 +271,9 @@ class _V2InstallActivationJournal:
                         )
                 self._state._verify_held_existing_locks()
                 writing = True
-                self._state.replace_private_bytes(_JOURNAL, approved)
+                self._state._replace_private_bytes_locked(
+                    _JOURNAL, approved, create_only=True, before_create=_before_publication
+                )
                 if self._read_bytes() != approved:
                     raise _InstallActivationError(
                         "install_activation_write_unconfirmed"

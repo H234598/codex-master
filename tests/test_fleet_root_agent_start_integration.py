@@ -760,16 +760,20 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             return registry_bytes
 
         def publish_initial_approval(
-            self, actual, *, expected_approved_sha256, _lock_held=False
+            self, actual, *, expected_approved_sha256, _lock_held=False,
+            _before_publication=None,
         ):
             if state != "registry-changed-after-preview":
                 assert locked and _lock_held
             assert actual == binding and expected_approved_sha256 == approved_sha
-            calls.append("approve")
             if state in {"journal-only", "consumed"}:
+                calls.append("approve")
                 raise activation_journal._InstallActivationError(
                     "install_activation_journal_exists"
                 )
+            assert _before_publication is not None
+            _before_publication()
+            calls.append("approve")
 
         def confirm_durable_approval(
             self, actual, *, expected_approved_sha256, _lock_held=False
@@ -785,7 +789,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
                 )
             return journal_stat.st_dev, journal_stat.st_ino
 
-    def install(root_fd, assets, owner_ids):
+    def install(root_fd, assets, owner_ids, *, before_publication):
         assert root_fd == runtime_fd and owner_ids == (0, 0)
         if state != "registry-changed-after-preview":
             assert locked
@@ -793,6 +797,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         assert asset.member.data == preparation and asset.member.mode == 0o400
         assert asset.target == "/etc/the-hive/home-broker/v1-boot.json"
         assert asset.selinux_context == b"system_u:object_r:the_hive_home_broker_config_t:s0"
+        before_publication(asset, runtime_fd, "staged", (1, 2))
         calls.append("publish-config")
         return (asset_pin,)
 
