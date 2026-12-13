@@ -654,22 +654,24 @@ def _pilot_configuration():
 
 
 @pytest.mark.parametrize(
-    ("initial_status", "wait", "elapsed", "expected_reads"),
+    ("initial_status", "wait", "ticks", "expected_reads", "expected_sleep", "ready"),
     (
-        ("busy", True, 1.0, 2),
-        ("busy", True, 12.0, 1),
-        ("busy", False, 1.0, 1),
-        ("invalid", True, 1.0, 1),
-        ("unavailable", True, 1.0, 1),
+        ("busy", True, (0.0, 1.0, 1.25, 1.26), 2, [0.25], True),
+        ("busy", True, (0.0, 12.0), 1, [], False),
+        ("busy", True, (0.0, 11.9, 12.0), 1, [0.1], False),
+        ("busy", True, (0.0, 11.5, 11.75, 12.0), 2, [0.25], False),
+        ("busy", False, (), 1, [], False),
+        ("invalid", True, (0.0,), 1, [], False),
+        ("unavailable", True, (0.0,), 1, [], False),
     ),
 )
 def test_pilot_readiness_waits_only_for_hourly_publisher_contention(
-    monkeypatch, initial_status, wait, elapsed, expected_reads
+    monkeypatch, initial_status, wait, ticks, expected_reads, expected_sleep, ready
 ):
     classes, config, models = _pilot_configuration()
     reads = []
     sleeps = []
-    time_values = iter((0.0, elapsed))
+    time_values = iter(ticks)
     clock_values = iter((NOW, NOW + timedelta(seconds=1)))
 
     def read(*, clock):
@@ -689,13 +691,11 @@ def test_pilot_readiness_waits_only_for_hourly_publisher_contention(
         wait_for_usage_publisher=wait,
     )
 
-    assert len(reads) == expected_reads
-    if expected_reads == 2:
-        assert reads == [NOW, NOW + timedelta(seconds=1)]
-        assert sleeps == [0.25]
+    assert reads == [NOW + timedelta(seconds=offset) for offset in range(expected_reads)]
+    assert sleeps == pytest.approx(expected_sleep)
+    if ready:
         assert readiness.pilot == "ready"
     else:
-        assert sleeps == []
         assert readiness.pilot == "blocked"
         assert readiness.reason_codes == ("usage_generation_missing",)
 

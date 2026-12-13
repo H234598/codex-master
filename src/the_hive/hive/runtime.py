@@ -683,19 +683,30 @@ def _read_global_pilot_readiness_for_config(
         if wait_for_usage_publisher
         else None
     )
-    while True:
-        observed_now = _pool_evidence_now(now)
-        if observed_now is None:
-            return _unknown_global_pilot_readiness("usage_invalid")
-        reader_result = read_usage_evidence_v2(clock=lambda: observed_now)
-        if type(reader_result) is not UsageEvidenceV2:
-            return _unknown_global_pilot_readiness("usage_unattested")
-        if deadline is None or reader_result.status != "busy":
-            break
+    observed_now = _pool_evidence_now(now)
+    if observed_now is None:
+        return _unknown_global_pilot_readiness("usage_invalid")
+    reader_result = read_usage_evidence_v2(clock=lambda: observed_now)
+    while (
+        deadline is not None
+        and type(reader_result) is UsageEvidenceV2
+        and reader_result.status == "busy"
+    ):
         remaining = deadline - monotonic()
         if remaining <= 0:
             break
         sleep(min(remaining, _HOURLY_USAGE_PUBLICATION_POLL_SECONDS))
+        if monotonic() >= deadline:
+            break
+        retry_now = _pool_evidence_now(now)
+        if retry_now is None:
+            return _unknown_global_pilot_readiness("usage_invalid")
+        retried = read_usage_evidence_v2(clock=lambda: retry_now)
+        if monotonic() >= deadline:
+            break
+        observed_now, reader_result = retry_now, retried
+    if type(reader_result) is not UsageEvidenceV2:
+        return _unknown_global_pilot_readiness("usage_unattested")
     return _global_pilot_readiness_for_reader_fields(
         evidence=reader_result,
         pool_authorities=reader_result.pool_authorities,
