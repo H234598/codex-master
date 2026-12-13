@@ -165,6 +165,84 @@ def test_selection_reuses_the_same_committed_pool_and_reverts_it(release_selecti
     transition(rollback=True)
 
 
+@pytest.mark.parametrize(
+    "change",
+    [
+        "device_only",
+        "same_boot",
+        "other_subvolume",
+        "other_legacy_inode",
+        "unproven_volume",
+        "foreign_pool",
+    ],
+)
+def test_rollback_after_reboot_preserves_the_recorded_volume_and_inodes(
+    release_selection, change
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+
+    transition, current, registry, _ = release_selection
+    boot = "b71110fb-cbd6-4f3d-b192-249bbce4df8c"
+    previous_boot = "a22d1e88-1410-43e4-9bc5-54c6fc41d582"
+    state_device, state_inode = _identity(registry.parent)
+    scope = {
+        "boot": boot,
+        "legacy_path": "/legacy",
+        "legacy_owner": [1000, 1000],
+        "legacy_source": {
+            "volume": ["1" * 32, 258, "2" * 32],
+            "objects": [[108, inode] for inode in (110, 111, 112, 113)],
+        },
+        "legacy_bytes": "3" * 64,
+        "legacy_snapshot": "4" * 64,
+        "state_source": {
+            "volume": ["1" * 32, 259, "5" * 32],
+            "objects": [[state_device, state_inode], [state_device, state_inode + 1]],
+        },
+    }
+    if change == "unproven_volume":
+        scope["legacy_source"]["volume"] = None
+    transition(scope=scope)
+    receipt = current.parent / ".install-v2" / "host-pool-selection-v2.json"
+    previous = json.loads(receipt.read_bytes())
+    authority = previous["scope"]["authority"]
+    if change != "same_boot":
+        authority["boot"] = previous_boot
+    for group in ("state_source", "legacy_source"):
+        for identity in authority[group]["objects"]:
+            identity[0] += 1
+    for identity in previous["owned"]["/state/registry.json"].values():
+        if type(identity) is list:
+            identity[0] += 1
+    if change == "other_subvolume":
+        authority["state_source"]["volume"][2] = "6" * 32
+    if change == "other_legacy_inode":
+        authority["legacy_source"]["objects"][1][1] += 1
+    if change == "foreign_pool":
+        registry.rename(registry.with_name("displaced"))
+        registry.touch(mode=0o600)
+        registry.write_bytes(b"pool")
+    receipt.write_text(
+        json.dumps(previous, sort_keys=True, separators=(",", ":")) + "\n"
+    )
+
+    if change == "device_only":
+        transition(rollback=True, scope=scope)
+        assert not current.is_symlink() and not registry.exists()
+        assert not receipt.exists()
+        transition(rollback=True, scope=scope)
+    else:
+        error = (
+            "host_asset_recovery_conflict"
+            if change == "foreign_pool"
+            else "host_asset_receipt_unverified"
+        )
+        with pytest.raises(selection._InstallStageError, match=error):
+            transition(rollback=True, scope=scope)
+        assert current.is_symlink() and registry.read_bytes() == b"pool"
+        assert json.loads(receipt.read_bytes()) == previous
+
+
 def test_selection_can_revert_a_pool_if_pointer_publication_was_interrupted(
     release_selection, monkeypatch
 ):

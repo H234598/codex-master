@@ -20,6 +20,7 @@ from the_hive.fleet_home_broker_install_host_v2 import (
     _POOL_SELECTION_RECEIPT,
     _host_asset_scope,
     _host_asset_transaction,
+    _lease_parent,
     _labeled_host_assets,
     _lease_prepared_host_install,
     _read_receipt,
@@ -32,10 +33,12 @@ from the_hive.fleet_home_broker_install_journal_v2 import (
     _V2InstallActivationJournal,
 )
 from the_hive.fleet_home_broker_install_labels_v2 import (
+    _BOOT_ID,
     _STATE_CONTEXT,
     _STATE_PATH,
     _label_boot_id,
     _read_retained_labels,
+    _state_volume,
     _validate_retained_label_record,
     _verify_retained_label_receipt,
 )
@@ -77,6 +80,7 @@ from the_hive.fleet_root_runtime_host import (
 
 _LEGACY_SOURCE_ERROR = "legacy_registry_source_unverified"
 _POOL_POINTER_NAME = re.compile(r"current-v2\.pool-[0-9a-f]{32}")
+_ROLLBACK_RECEIPT_ERROR = "host_asset_receipt_unverified"
 
 
 @dataclass(frozen=True, slots=True)
@@ -247,6 +251,81 @@ def _write_pending_pool_pointer(
     return stage, staged[1]
 
 
+def _rollback_source_device(previous: object, current: dict) -> tuple[int, int]:
+    if (
+        type(previous) is not dict
+        or previous.keys() != current.keys()
+        or current["volume"] is None
+        or previous["volume"] != current["volume"]
+    ):
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+    old_objects = previous["objects"]
+    new_objects = current["objects"]
+    if (
+        type(old_objects) is not list
+        or len(old_objects) != len(new_objects)
+        or not all(_valid_identity(pin) for pin in old_objects)
+    ):
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+    devices = old_objects[0][0], new_objects[0][0]
+    if any(
+        old != [devices[0], new[1]] or new[0] != devices[1]
+        for old, new in zip(old_objects, new_objects, strict=True)
+    ):
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+    return devices
+
+
+def _rebind_pool_rollback(receipt: dict, expected: dict, target: str) -> dict:
+    """Translate recorded Btrfs device numbers for rollback in memory."""
+    previous_scope = receipt["scope"]
+    if (
+        type(previous_scope) is not dict
+        or type(previous_scope.get("authority")) is not dict
+    ):
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+    previous = previous_scope["authority"]
+    current = expected["authority"]
+    boot = previous.get("boot")
+    if (
+        type(boot) is not str
+        or _BOOT_ID.fullmatch(boot) is None
+        or boot == current.get("boot")
+    ):
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+
+    rebound = {**previous, "boot": current["boot"]}
+    _rollback_source_device(previous.get("legacy_source"), current["legacy_source"])
+    rebound["legacy_source"] = current["legacy_source"]
+    old_device, device = _rollback_source_device(
+        previous.get("state_source"), current["state_source"]
+    )
+    rebound["state_source"] = current["state_source"]
+    if {**previous_scope, "authority": rebound} != expected:
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+
+    owned = receipt["owned"]
+    if type(owned) is not dict or not owned.keys() <= {target}:
+        raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+    if owned and old_device != device:
+        record = owned[target]
+        if (
+            type(record) is not dict
+            or record.get("parent") != previous["state_source"]["objects"][0]
+            or not _valid_identity(record.get("file"))
+            or record["file"][0] != old_device
+        ):
+            raise _InstallStageError(_ROLLBACK_RECEIPT_ERROR)
+        owned = {
+            target: {
+                **record,
+                "parent": current["state_source"]["objects"][0],
+                "file": [device, record["file"][1]],
+            }
+        }
+    return {**receipt, "scope": expected, "owned": owned}
+
+
 def _transition_pool_selection(
     root: int,
     install: int,
@@ -303,6 +382,9 @@ def _transition_pool_selection(
         receipt_name=_POOL_SELECTION_RECEIPT,
         authority=scope,
         before_rollback=unselect if rollback else None,
+        rebind_rollback=lambda recorded, expected: _rebind_pool_rollback(
+            recorded, expected, asset.target
+        ),
     )
     if rollback:
         return
@@ -408,18 +490,6 @@ def apply_prepared_control_release_pool_selection(
         ReleasePayloadSourceV2("registry.json", 0o600, encoded),
         _STATE_CONTEXT.encode("ascii"),
     )
-    scope = {
-        "legacy_root": list(legacy.directory_identity),
-        "legacy_locks": [
-            list(legacy.mutation_lock_identity),
-            list(legacy.registry_lock_identity),
-        ],
-        "legacy_file": list(legacy.registry_identity),
-        "legacy_bytes": legacy.registry_sha256,
-        "legacy_snapshot": migration.source_digest,
-        "state_root": list(state_owner.root_identity),
-        "state_lock": list(state_owner.lock_identity),
-    }
     with (
         _lease_prepared_host_install(
             expected_manifest_sha256, canary_mcs_pair, for_pool_selection=True
@@ -445,6 +515,38 @@ def apply_prepared_control_release_pool_selection(
             )
         )
         locks.enter_context(host._lock)
+
+        with (
+            _legacy_directory_view(root, legacy) as legacy_directory,
+            _lease_parent(root, asset.target, owner) as (state_directory, _),
+        ):
+            if _identity(os.fstat(state_directory)) != state_owner.root_identity:
+                raise _InstallStageError("pool_selection_scope_unverified")
+            legacy_volume = _state_volume(legacy_directory)
+            state_volume = _state_volume(state_directory)
+        scope = {
+            "boot": _label_boot_id(),
+            "legacy_path": str(legacy.directory),
+            "legacy_owner": list(legacy.owner),
+            "legacy_source": {
+                "volume": list(legacy_volume) if legacy_volume is not None else None,
+                "objects": [
+                    list(legacy.directory_identity),
+                    list(legacy.mutation_lock_identity),
+                    list(legacy.registry_lock_identity),
+                    list(legacy.registry_identity),
+                ],
+            },
+            "legacy_bytes": legacy.registry_sha256,
+            "legacy_snapshot": migration.source_digest,
+            "state_source": {
+                "volume": list(state_volume) if state_volume is not None else None,
+                "objects": [
+                    list(state_owner.root_identity),
+                    list(state_owner.lock_identity),
+                ],
+            },
+        }
 
         def verify_owners():
             require_masks()

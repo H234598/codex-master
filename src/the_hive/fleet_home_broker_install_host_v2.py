@@ -340,6 +340,7 @@ def _host_asset_transaction(
     receipt_name: str = _RECEIPT,
     authority: dict | None = None,
     before_rollback: Callable[[], None] | None = None,
+    rebind_rollback: Callable[[dict, dict], dict] | None = None,
 ) -> tuple[_ControlReleaseHostAssetPin, ...]:
     """Record each new inode durably before renaming it to a system path."""
     _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
@@ -354,7 +355,16 @@ def _host_asset_transaction(
     fields = {"scope", "owned"}
     if receipt_name == _POOL_SELECTION_RECEIPT and "pointer" in state:
         fields.add("pointer")
-    if set(state) != fields or state["scope"] != scope:
+    if set(state) != fields:
+        raise _InstallStageError("host_asset_receipt_unverified")
+    if (
+        rollback
+        and receipt_name == _POOL_SELECTION_RECEIPT
+        and state["scope"] != scope
+        and rebind_rollback is not None
+    ):
+        state = rebind_rollback(state, scope)
+    if state["scope"] != scope:
         raise _InstallStageError("host_asset_receipt_unverified")
     owned = state["owned"]
     by_target = {asset.target: asset for asset in assets}
