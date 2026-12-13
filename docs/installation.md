@@ -188,6 +188,25 @@ Do not substitute an arbitrary Python invocation, alter release pointers, or
 construct wrapper arguments manually. An attested generation binds its
 manifest digest to the release layout.
 
+## Preparing the Home Broker V2 package
+
+The Root package owner needs the reviewed digests for the operator script and
+the release manifest. Stage a copy of the operator in a private root-owned
+directory and verify its digest before invoking it with isolated Python. Pass
+the directory containing the manifest and all four release archives.
+
+```sh
+/usr/bin/python3 -ISB <verified-root-staging-copy> prepare \
+  --artifact-dir <absolute-artifact-directory> \
+  --manifest-sha256 <approved-manifest-digest>
+```
+
+The operator publishes a digest-named package under
+`/usr/lib/the-hive-home-broker/generations/` in PID 1's filesystem view.
+Repeating preparation verifies the existing package and preserves its inode.
+Host unit and policy installation, active release selection, and boot approval
+require their own qualified owner steps.
+
 ## After an authorized installation
 
 Use `./scripts/the-hive-runtime-service verify --home <absolute-home>` for the
