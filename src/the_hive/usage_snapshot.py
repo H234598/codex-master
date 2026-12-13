@@ -50,6 +50,13 @@ _PRODUCER_SOURCE_MANIFEST_SHA256 = (
     "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
 )
 _PRODUCER_RELEASE_ID = "0.6.542-6484bbb4b53aebeb"
+_ACTIVE_PRODUCER_IDENTITIES = (
+    (_PRODUCER_RELEASE_ID, _PRODUCER_SOURCE_MANIFEST_SHA256),
+    (
+        "0.6.542-a27499c34b7f2b94",
+        "a27499c34b7f2b9432ca8837e56a7b4b8e401267bcb357c7691821f5f4e60c38",
+    ),
+)
 _HISTORICAL_PRODUCER_IDENTITIES = (
     (
         "0.6.542-f4d47817e82282de",
@@ -71,7 +78,9 @@ _MODEL_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _MODEL_INVOCABILITY_SOURCE = "pool_authority-v3.model_capabilities"
 _LIFECYCLES = frozenset(("ephemeral", "session", "persistent"))
-_PAYLOAD_STATUSES = frozenset(("ok", "partial", "error", "login_required", "unknown"))
+_PAYLOAD_STATUSES = frozenset(
+    ("ok", "partial", "error", "login_required", "unknown", "api_key")
+)
 _TRACKER_COVERAGES = frozenset(("complete", "partial", "insufficient", "stale"))
 _ASCII_TOKEN_RE = re.compile(r"^[!-~]{1,128}$")
 _LOCAL_PATH_RE = re.compile(r"(?:^|[^A-Za-z0-9/])(?:/+|~/|[A-Za-z]:[\\/]|\\\\)")
@@ -219,6 +228,7 @@ class AccountUsageEvidenceV2:
     trends: tuple[UsageTrendV2, ...]
     tracker_evidence: tuple[TrackerEvidenceV2, ...]
     current_quota: CurrentQuotaV2 | None = None
+    is_api_key: bool = False
 
 
 ModelInvocabilityStatus = Literal["complete", "unattested", "invalid", "stale"]
@@ -646,10 +656,10 @@ def _hex(value: object) -> str:
 
 
 def _release_id(value: object, *, historical: bool = False) -> str:
-    if type(value) is not str or (
-        value != _PRODUCER_RELEASE_ID
-        and not (historical and any(value == release for release, _ in _HISTORICAL_PRODUCER_IDENTITIES))
-    ):
+    identities = _ACTIVE_PRODUCER_IDENTITIES
+    if historical:
+        identities += _HISTORICAL_PRODUCER_IDENTITIES
+    if type(value) is not str or not any(value == release for release, _ in identities):
         raise _Invalid()
     return value
 
@@ -658,17 +668,9 @@ def _matches_producer_identity(
     release_id: object, source_digest: object, *, historical: bool = False
 ) -> bool:
     identity = (release_id, source_digest)
-    return identity == (_PRODUCER_RELEASE_ID, _PRODUCER_SOURCE_MANIFEST_SHA256) or (
-        historical
-        and identity in _HISTORICAL_PRODUCER_IDENTITIES
+    return identity in _ACTIVE_PRODUCER_IDENTITIES or (
+        historical and identity in _HISTORICAL_PRODUCER_IDENTITIES
     )
-
-
-def _source_manifest_digest(value: object) -> str:
-    digest = _hex(value)
-    if digest != _PRODUCER_SOURCE_MANIFEST_SHA256:
-        raise _Invalid()
-    return digest
 
 
 def _generation_id(value: object) -> str:
@@ -1322,11 +1324,15 @@ def _active_manifest(payload: bytes) -> _ActiveManifest:
         "wheel_sha256",
     ):
         _hex(value[name])
+    release_id = _release_id(value["release_id"])
+    source_manifest_sha256 = _hex(value["source_manifest_sha256"])
+    if not _matches_producer_identity(release_id, source_manifest_sha256):
+        raise _Invalid()
     return _ActiveManifest(
         digest=hashlib.sha256(payload).hexdigest(),
         producer_version=_PRODUCER_VERSION,
-        release_id=_release_id(value["release_id"]),
-        source_manifest_sha256=_source_manifest_digest(value["source_manifest_sha256"]),
+        release_id=release_id,
+        source_manifest_sha256=source_manifest_sha256,
     )
 
 
@@ -1383,8 +1389,8 @@ def _active_manifest_v2(payload: bytes, state_home: Path) -> _ActiveAttestationV
     ):
         raise _Invalid()
     release_id = _release_id(value["release_id"])
-    source_manifest_sha256 = _source_manifest_digest(value["source_manifest_sha256"])
-    if release_id != _PRODUCER_RELEASE_ID:
+    source_manifest_sha256 = _hex(value["source_manifest_sha256"])
+    if not _matches_producer_identity(release_id, source_manifest_sha256):
         raise _Invalid()
     integration = state_home / "codex-usage" / "integration"
     release_dir = _manifest_path(value["release_dir"])
@@ -2465,7 +2471,6 @@ def _payload_v2(
             or (generated_at > fresh_until and freshness["stale"] is not True)
         ):
             raise _Invalid()
-        captured_values.add(captured_at)
         raw_limits = raw_account["limits"]
         if type(raw_limits) is not list or len(raw_limits) > _MAX_LIMITS:
             raise _Invalid()
@@ -2578,6 +2583,10 @@ def _payload_v2(
             )
         if status not in {"ok", "partial"} and (limits or trackers):
             raise _Invalid()
+        if status == "api_key":
+            accounts.append(AccountUsageEvidenceV2(account_id, (), (), (), is_api_key=True))
+            continue
+        captured_values.add(captured_at)
         account_stale = freshness["stale"] or now > fresh_until
         if account_stale:
             stale = True
@@ -2630,8 +2639,10 @@ def _payload_v2(
                 current_quota,
             )
         )
-    if stale and not has_fresh_observation:
-        status: ReaderStatus = "stale"
+    if accounts and not captured_values:
+        status: ReaderStatus = "unavailable"
+    elif stale and not has_fresh_observation:
+        status = "stale"
     else:
         status = "partial" if stale or partial else "complete"
     return (
@@ -2739,6 +2750,7 @@ def _validate_generation_v2(
         missing_is_unavailable=True,
     )
     authority = _pool_authority_v2(authority_bytes, now=now, historical=active is None)
+    api_key_accounts = {account.account_id for account in accounts if account.is_api_key}
     if (
         len(authority_bytes) != binding.pool_authority_size_bytes
         or hashlib.sha256(authority_bytes).hexdigest() != binding.pool_authority_sha256
@@ -2750,6 +2762,15 @@ def _validate_generation_v2(
         != hashlib.sha256(_usage_binding_bytes(binding)).hexdigest()
         or {account.account_id for account in accounts}
         != {entry.account_id for entry in authority.authorities}
+        or any(
+            entry.account_id in api_key_accounts
+            and (
+                entry.hive_available
+                or entry.persistent_leadership_eligible
+                or entry.long_running_leadership_eligible
+            )
+            for entry in authority.authorities
+        )
     ):
         raise _Invalid()
     if active is not None and (
@@ -2761,8 +2782,9 @@ def _validate_generation_v2(
     if now >= authority.expires_at:
         status = "stale"
     model_invocability = authority.model_invocability
+    quota_account_ids = {account.account_id for account in accounts} - api_key_accounts
     if model_invocability.status == "complete" and any(
-        capability.account_id not in {account.account_id for account in accounts}
+        capability.account_id not in quota_account_ids
         for capability in model_invocability.capabilities
     ):
         model_invocability = _invalid_model_invocability()
@@ -3022,7 +3044,7 @@ def current_account_quota(
     ):
         return None
     matches = tuple(entry for entry in evidence.accounts if entry.account_id == account_id)
-    if len(matches) != 1:
+    if len(matches) != 1 or matches[0].is_api_key:
         return None
     quota = matches[0].current_quota
     if (
@@ -3108,7 +3130,7 @@ def display_snapshot_from_evidence(
             usage_resets=(),
         )
         for account in evidence.accounts
-        if account.account_id in known_account_ids
+        if account.account_id in known_account_ids and not account.is_api_key
     )
     return UsageSnapshot(accounts, "live", False, ())
 

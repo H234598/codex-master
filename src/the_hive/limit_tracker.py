@@ -19,6 +19,7 @@ from typing import Any, Iterator
 from the_hive.usage_snapshot import (
     UsageEvidenceV2,
     _Invalid,
+    _PAYLOAD_STATUSES,
     _canonical_manifest,
     _matches_producer_identity,
     _pool_authority_v2,
@@ -27,10 +28,6 @@ from the_hive.usage_snapshot import (
 
 
 _PRODUCER_VERSION = "0.6.542"
-_PRODUCER_SOURCE_MANIFEST_SHA256 = (
-    "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
-)
-_PRODUCER_RELEASE_ID = "0.6.542-6484bbb4b53aebeb"
 _SPARK_POOL = "gpt-5.3-codex-spark"
 _WINDOW_SECONDS = frozenset({18_000, 604_800, 2_592_000})
 _MAX_POINTER_BYTES = 4_096
@@ -659,8 +656,7 @@ def _verify_active(
     source_manifest = active.get("source_manifest_sha256")
     if (
         active.get("version") != _PRODUCER_VERSION
-        or release_id != _PRODUCER_RELEASE_ID
-        or source_manifest != _PRODUCER_SOURCE_MANIFEST_SHA256
+        or not _matches_producer_identity(release_id, source_manifest)
     ):
         raise _InvalidEvidence("invalid active release")
     releases = integration / "releases"
@@ -953,17 +949,18 @@ def _validate_document(
         limits = account.get("limits")
         trackers = account.get("tracker_evidence")
         status = account.get("status")
-        if status not in {"ok", "partial", "error", "login_required", "unknown"}:
+        if status not in _PAYLOAD_STATUSES:
             raise _InvalidEvidence("invalid account status")
         if not isinstance(limits, list) or not isinstance(trackers, list):
             raise _InvalidEvidence("missing limit evidence")
         source_stale = (
             freshness["stale"] or generated_at > fresh_until or now > fresh_until
         )
-        if status in {"error", "login_required", "unknown"}:
+        if status not in {"ok", "partial"}:
             if limits or trackers:
                 raise _InvalidEvidence("status account has evidence")
-            quality.append("stale" if source_stale else "partial")
+            if status != "api_key":
+                quality.append("stale" if source_stale else "partial")
             account_index[account_id] = account
             continue
         if (status == "ok" and not limits) or len(limits) > 32 or len(trackers) > 32:
@@ -1066,7 +1063,7 @@ def _validate_document(
         account_index[account_id] = account
     if "stale" in quality:
         return "stale", account_index
-    if "partial" in quality:
+    if not quality or "partial" in quality:
         return "partial", account_index
     return "complete", account_index
 
@@ -1371,7 +1368,7 @@ def evaluate_account(account: str, *, active_fast: bool = False) -> dict[str, An
         ),
         None,
     )
-    if selected is None:
+    if selected is None or selected["status"] == "api_key":
         return {
             "account": account,
             "status": "partial",

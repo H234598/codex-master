@@ -832,6 +832,61 @@ def _rebind_payload_and_authority(
     refresh_current_binding(paths)
 
 
+@pytest.mark.parametrize(
+    ("include_subscription", "api_may_start", "expected_status"),
+    [
+        (True, False, "complete"),
+        (False, False, "unavailable"),
+        (True, True, "invalid"),
+    ],
+)
+def test_api_key_usage_is_not_a_subscription_failure_or_an_admission(
+    tmp_path, monkeypatch, include_subscription, api_may_start, expected_status
+):
+    state_home, paths = write_producer_golden(tmp_path, monkeypatch)
+    payload = _payload_with_complete_evidence(paths)
+    (subscription,) = payload["accounts"]
+    api = {
+        "account_id": "synthetic-api",
+        "freshness": {
+            "captured_at": "2026-08-31T11:00:00Z",
+            "fresh_until": "2026-08-31T11:15:00Z",
+            "stale": True,
+        },
+        "limits": [],
+        "status": "api_key",
+        "tracker_evidence": [],
+    }
+    (subscription_authority,) = json.loads(paths["authority"].read_bytes())["authorities"]
+    api_authority = dict(
+        subscription_authority,
+        account_id=api["account_id"],
+        hive_available=api_may_start,
+        persistent_leadership_eligible=api_may_start,
+        long_running_leadership_eligible=api_may_start,
+    )
+    payload["accounts"] = [subscription, api] if include_subscription else [api]
+    authorities = (
+        [subscription_authority, api_authority] if include_subscription else [api_authority]
+    )
+    _rebind_payload_and_authority(paths, payload, authorities)
+
+    evidence = usage_snapshot.read_usage_evidence_v2(
+        state_home=state_home, clock=lambda: PRODUCER_NOW
+    )
+
+    assert evidence.status == expected_status
+    if expected_status == "complete":
+        assert evidence.captured_at.isoformat() == "2026-08-31T12:00:00+00:00"
+        assert usage_snapshot.current_account_quota(
+            evidence, account_id=api["account_id"], now=PRODUCER_NOW
+        ) is None
+        shown = usage_snapshot.display_snapshot_from_evidence(
+            evidence, known_account_ids=frozenset((subscription["account_id"], api["account_id"]))
+        )
+        assert [account.account_id for account in shown.accounts] == [subscription["account_id"]]
+
+
 def _model_capability_entry(**overrides: object) -> dict[str, object]:
     entry: dict[str, object] = {
         "account_id": "synthetic-alpha",
