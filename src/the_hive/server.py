@@ -412,6 +412,8 @@ LEGACY_STATE_ROOT = Path("~/.local/state/codex-agent-mcp").expanduser()
 RAW_DIR = STATE_ROOT / "raw"
 META_DIR = STATE_ROOT / "meta"
 LOCK_DIR = STATE_ROOT / "locks"
+_PID1_MOUNTINFO = Path("/proc/1/mountinfo")
+_LEGACY_V2_ADMISSION_MOUNT = b"/run/the-hive-home-broker/legacy-admission.lock"
 LEASE_DIR = STATE_ROOT / "leases"
 ASSIGNMENT_LOG = STATE_ROOT / "assignments.jsonl"
 SELECTOR_POLICY_FILE = STATE_ROOT / "selector-policy.json"
@@ -8361,6 +8363,18 @@ def spawn_error_details(
     """Translate stable admission codes into data-sparse operator errors."""
 
     configured = {
+        "legacy_v2_admission_held": (
+            "Der Legacy-Start ist während der V2-Übergabe gesperrt",
+            "PID 1 hält die vorbereitete V2-Startsperre.",
+            "Bestehende Legacy-Zuweisungen können abgeschlossen werden.",
+            "Der Root-Owner gibt den Start nach der geprüften Rücknahme frei.",
+        ),
+        "legacy_v2_admission_unavailable": (
+            "Die Legacy-Startsperre kann nicht geprüft werden",
+            "Die Mountsicht von PID 1 ist nicht lesbar.",
+            "Neue Legacy-Starts bleiben bis zur bestätigten Prüfung gesperrt.",
+            "Die Hostbindung der laufenden Hive-Instanz prüfen.",
+        ),
         "resource_monitor_warming": (
             "Ressourcenmonitor waermt auf",
             "Vollstaendige V2-Ressourcenevidenz ist noch nicht verfuegbar.",
@@ -8663,6 +8677,19 @@ def _resource_admission_decision(
     return result
 
 
+def _legacy_v2_admission_reason() -> str | None:
+    """Observe the install owner's boot mount independently of the Legacy lock name."""
+    try:
+        with _PID1_MOUNTINFO.open("rb") as mounts:
+            for line in mounts:
+                fields = line.split(maxsplit=5)
+                if len(fields) >= 5 and fields[4] == _LEGACY_V2_ADMISSION_MOUNT:
+                    return "legacy_v2_admission_held"
+    except OSError:
+        return "legacy_v2_admission_unavailable"
+    return None
+
+
 def spawn_admission_decision(
     required_slots: int = 1,
     *,
@@ -8681,6 +8708,11 @@ def spawn_admission_decision(
         minimum=1,
         maximum=MAX_SPAWN_REQUESTED_SLOTS,
     )
+    legacy_admission = _legacy_v2_admission_reason()
+    if legacy_admission is not None:
+        return _admission_result(
+            required_slots=required_slots, allowed=False, reason_codes=[legacy_admission]
+        )
     scope = (
         _resource_gate_composer_scope()
         if enforce_pressure
@@ -45305,12 +45337,16 @@ def _require_hive_probe_result(
 
 
 def require_hive_probe_for_spawn(*, operation: str) -> Mapping[str, object]:
-    """Fail closed from the canonical persisted probe record."""
+    """Require the persisted health record and an open Legacy admission."""
 
-    try:
-        gate = read_probe_gate()
-    except Exception:
-        gate = None
+    legacy_admission = _legacy_v2_admission_reason()
+    if legacy_admission is not None:
+        gate = {"allowed": False, "reason_code": legacy_admission, "raw_output": PATH_NOT_RETURNED}
+    else:
+        try:
+            gate = read_probe_gate()
+        except Exception:
+            gate = None
     return _require_hive_probe_result(operation=operation, gate=gate)
 
 
@@ -45338,11 +45374,7 @@ def hive_capacity_probe_guard(operation: str) -> Any:
         _require_hive_probe_result(operation=operation, gate=None)
         raise AssertionError("unreachable")
     try:
-        try:
-            gate = read_probe_gate()
-        except Exception:
-            gate = None
-        yield _require_hive_probe_result(operation=operation, gate=gate)
+        yield require_hive_probe_for_spawn(operation=operation)
     finally:
         capacity_lock.__exit__(*sys.exc_info())
 
