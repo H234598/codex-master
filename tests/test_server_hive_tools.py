@@ -741,24 +741,30 @@ def test_lifecycle_lease_start_rechecks_the_probe_after_the_agent_lock(
 def test_direct_headless_start_rechecks_before_the_process_sink(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    def green_precheck(**_kwargs: object) -> dict[str, object]:
-        probe_state["green"] = False
-        return GREEN_HIVE_PROBE
+    observations = []
+    holding_lock = False
 
-    probe_state = {"green": True}
-    monkeypatch.setattr(server, "require_hive_probe_for_spawn", green_precheck)
-    monkeypatch.setattr(server, "probe_capacity_lock", contextlib.nullcontext)
-    monkeypatch.setattr(
-        server,
-        "read_probe_gate",
-        lambda: GREEN_HIVE_PROBE
-        if probe_state["green"]
-        else {
+    @contextlib.contextmanager
+    def capacity_lock():
+        nonlocal holding_lock
+        holding_lock = True
+        try:
+            yield
+        finally:
+            holding_lock = False
+
+    def read_probe():
+        observations.append(holding_lock)
+        if len(observations) == 1:
+            return GREEN_HIVE_PROBE
+        return {
             "allowed": False,
             "reason_code": "probe_red",
             "raw_output": "not_returned",
-        },
-    )
+        }
+
+    monkeypatch.setattr(server, "probe_capacity_lock", capacity_lock)
+    monkeypatch.setattr(server, "read_probe_gate", read_probe)
     monkeypatch.setattr(
         server,
         "_run_headless_process",
@@ -769,6 +775,7 @@ def test_direct_headless_start_rechecks_before_the_process_sink(
 
     with pytest.raises(server.AgentError, match="hive_spawn_probe_blocked"):
         server.run_headless_assignment("a1", "task", {}, 1)
+    assert observations == [False, True]
 
 
 def test_fleet_home_creation_rechecks_probe_before_mkdir(
