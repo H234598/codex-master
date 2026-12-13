@@ -1781,7 +1781,7 @@ class HiveStateStore:
         return info.st_dev, info.st_ino
 
     def _read_private_bytes_locked(
-        self, relative: PurePosixPath, *, max_bytes: int
+        self, relative: PurePosixPath, *, max_bytes: int, sync: bool = False
     ) -> bytes:
         with self._private_parent(relative) as (parent_descriptor, name):
             try:
@@ -1812,6 +1812,9 @@ class HiveStateStore:
                 raw = b"".join(chunks)
                 if len(raw) > max_bytes:
                     raise HiveStateError("state_oversize")
+                if sync:
+                    os.fsync(descriptor)
+                    os.fsync(parent_descriptor)
                 current = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
                 self._validate_private_file(current, max_bytes)
                 if not self._same_file(opened, current):

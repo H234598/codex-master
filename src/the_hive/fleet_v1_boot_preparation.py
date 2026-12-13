@@ -9,6 +9,7 @@ import stat
 from the_hive.fleet_openai_canary_relay_service import _open
 
 _NAME = "v1-boot.json"
+_SELINUX_CONTEXT = b"system_u:object_r:the_hive_home_broker_config_t:s0"
 _MAX_BYTES = 16_384
 _SHA256 = re.compile(r"[0-9a-f]{64}")
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -104,6 +105,7 @@ def read_v1_boot_preparation(root_fd: int) -> tuple[str, str, dict] | None:
                 or (info.st_uid, info.st_gid) != (0, 0)
                 or info.st_nlink != 1
                 or not 0 < info.st_size <= _MAX_BYTES
+                or os.getxattr(fd, "security.selinux").rstrip(b"\0") != _SELINUX_CONTEXT
             ):
                 raise V1BootPreparationError("v1_boot_preparation_untrusted")
             raw = os.pread(fd, _MAX_BYTES + 1, 0)

@@ -30,6 +30,7 @@ from the_hive.fleet_openai_canary_boot import (
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_v1_boot_preparation import (
+    _SELINUX_CONTEXT,
     _decode,
     encode_v1_boot_preparation,
     read_v1_boot_preparation,
@@ -349,21 +350,31 @@ def publish_installed_v1_boot(
     asset = _ControlReleaseHostAsset(
         "/etc/the-hive/home-broker/v1-boot.json",
         ReleasePayloadSourceV2("v1-boot.json", 0o400, preparation),
-        b"system_u:object_r:the_hive_home_broker_config_t:s0",
+        _SELINUX_CONTEXT,
     )
     process = root._NativePid1ProcessOperations()
     with (
-        process.lease_system_root() as pid1_root,
+        process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS) as pid1_root,
+        process._lease(
+            root._openat2,
+            pid1_root,
+            str(root._V1_BOOT_STATE_ROOT).removeprefix("/"),
+            root._DIRECTORY_FLAGS,
+        ) as pid1_state,
         process.lease_pidfd(peer.pid) as peer_fd,
         root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]) as (
             runtime_fd,
             runtime,
         ),
     ):
+        state_info = os.fstat(pid1_state)
+        lock_info = os.stat(".hive-state.lock", dir_fd=pid1_state, follow_symlinks=False)
         if (
             binding.boot_id != root._read_pid1_unit_boot_id(pid1_root)
             or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
             or root.pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode)
+            or (state_info.st_dev, state_info.st_ino) != owner.root_identity
+            or (lock_info.st_dev, lock_info.st_ino) != owner.lock_identity
         ):
             root._fail("control2_boot_activation_invalid")
         try:
@@ -386,12 +397,11 @@ def publish_installed_v1_boot(
                     raise
         elif configured != (approved_sha256, preparation_sha256, inputs):
             root._fail("control2_boot_activation_invalid")
-        observed = store.read_approved_binding(
-            binding.release,
-            boot_id=binding.boot_id,
-            expected_approved_sha256=expected_approved_sha256,
+        expected_identity = store.confirm_durable_approval(
+            binding, expected_approved_sha256=expected_approved_sha256
         )
-        if observed != binding:
+        observed = os.stat(journal._JOURNAL, dir_fd=pid1_state, follow_symlinks=False)
+        if (observed.st_dev, observed.st_ino) != expected_identity:
             root._fail("control2_boot_activation_invalid")
         root._require_control2_pidfd(peer_fd, peer.pid)
         root._pid1_now(inputs["deadline_ns"])

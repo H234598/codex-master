@@ -630,7 +630,16 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     monkeypatch, tmp_path, state, events
 ):
     boot_id = "00000000-0000-0000-0000-000000000001"
-    owner = activation_journal._InstallJournalOwner(0, (1, 21), (1, 22))
+    lock = tmp_path / ".hive-state.lock"
+    lock.touch()
+    journal_path = tmp_path / activation_journal._JOURNAL
+    journal_path.touch()
+    state_stat, lock_stat, journal_stat = (
+        path.stat() for path in (tmp_path, lock, journal_path)
+    )
+    owner = activation_journal._InstallJournalOwner(
+        0, (state_stat.st_dev, state_stat.st_ino), (lock_stat.st_dev, lock_stat.st_ino)
+    )
     runtime = DirectoryIdentity(1, 23, 0o40750)
     inputs = dict.fromkeys(system_bus._V1_BOOT_FIELDS)
     inputs.update(
@@ -676,15 +685,15 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
                     "install_activation_journal_exists"
                 )
 
-        def read_approved_binding(self, release, *, boot_id, expected_approved_sha256):
-            assert release == SPEC and boot_id == binding.boot_id
+        def confirm_durable_approval(self, actual, *, expected_approved_sha256):
+            assert actual == binding
             assert expected_approved_sha256 == approved_sha
             calls.append("read-approved")
             if state == "consumed":
                 raise activation_journal._InstallActivationError(
                     "install_activation_approval_mismatch"
                 )
-            return binding
+            return journal_stat.st_dev, journal_stat.st_ino
 
     def install(root_fd, assets, owner_ids):
         assert root_fd == runtime_fd and owner_ids == (0, 0)
@@ -716,8 +725,16 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
         (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
     runtime_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     try:
+        def lease(operation, *args):
+            if operation is os.open:
+                assert args[0] == "/proc/1/root"
+            else:
+                assert operation is system_bus._openat2
+                assert args[:2] == (runtime_fd, "var/lib/codex-master-home-broker")
+            return nullcontext(runtime_fd)
+
         process = SimpleNamespace(
-            lease_system_root=lambda: nullcontext(runtime_fd),
+            _lease=lease,
             lease_pidfd=lambda _: nullcontext(17),
         )
         monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", lambda: process)

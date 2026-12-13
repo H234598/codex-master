@@ -137,6 +137,47 @@ def test_install_owner_publishes_only_the_first_digest_bound_approval(prepared_i
     assert sha256(consumed).hexdigest() == receipt.consumed_sha256
 
 
+def test_durable_confirmation_recovers_the_same_journal_after_a_failed_parent_sync(
+    prepared_install, monkeypatch
+):
+    root, owner, path, _ = prepared_install
+    path.unlink()
+    binding = replace(BINDING, preparation_sha256="d" * 64)
+    approved = journal._activation_journal_bytes(owner, binding, consumed=False)
+    digest = sha256(approved).hexdigest()
+    store = journal._V2InstallActivationJournal(root, owner=owner)
+    real_sync = os.fsync
+    synced = []
+    fail_parent = True
+
+    def sync(fd):
+        nonlocal fail_parent
+        info = os.fstat(fd)
+        identity = info.st_dev, info.st_ino
+        synced.append(identity)
+        if identity == owner.root_identity and fail_parent:
+            fail_parent = False
+            raise OSError("interrupted parent flush")
+        real_sync(fd)
+
+    monkeypatch.setattr(os, "fsync", sync)
+    with pytest.raises(journal._InstallActivationError, match="write_unconfirmed"):
+        store.publish_initial_approval(binding, expected_approved_sha256=digest)
+    assert path.read_bytes() == approved
+    journal_identity = _identity(path)
+
+    synced.clear()
+    assert store.confirm_durable_approval(
+        binding, expected_approved_sha256=digest
+    ) == journal_identity
+    assert synced == [journal_identity, owner.root_identity]
+    assert _identity(path) == journal_identity
+
+    store.consume(binding, expected_approved_sha256=digest)
+    with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+        store.confirm_durable_approval(binding, expected_approved_sha256=digest)
+
+
 def test_v2_install_owner_consumes_exact_prepared_activation_once(prepared_install):
     root, owner, path, approved = prepared_install
     receipt = _consume(root, owner, approved)

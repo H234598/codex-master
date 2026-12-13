@@ -321,6 +321,34 @@ class _V2InstallActivationJournal:
                 "install_activation_approval_mismatch"
             ) from None
 
+    def confirm_durable_approval(
+        self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
+    ) -> tuple[int, int]:
+        """Confirm the same unconsumed journal and flush any interrupted rename."""
+        approved = _activation_journal_bytes(self._owner, binding, consumed=False)
+        if binding.preparation_sha256 is None or (
+            sha256(approved).hexdigest() != expected_approved_sha256
+        ):
+            raise _InstallActivationError("install_activation_approval_mismatch")
+        try:
+            with self._state.existing_pinned_locked(
+                self._owner.lock_identity, exclusive=True
+            ):
+                if self._read_bytes() != approved:
+                    raise _InstallActivationError("install_activation_approval_mismatch")
+                if self._state._read_private_bytes_locked(
+                    _JOURNAL, max_bytes=_MAX_JOURNAL_BYTES, sync=True
+                ) != approved:
+                    raise _InstallActivationError("install_activation_approval_mismatch")
+                with self._state._private_parent(_JOURNAL) as (parent, name):
+                    observed = os.stat(name, dir_fd=parent, follow_symlinks=False)
+                self._state._verify_held_existing_locks()
+                return observed.st_dev, observed.st_ino
+        except (OSError, ValueError) as exc:
+            if type(exc) is _InstallActivationError:
+                raise
+            raise _InstallActivationError("install_activation_write_unconfirmed") from None
+
     def consume(
         self, binding: _V1ActivationBinding, *, expected_approved_sha256: str
     ) -> _V1ActivationConsumption:
