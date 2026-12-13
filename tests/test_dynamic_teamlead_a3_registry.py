@@ -383,6 +383,69 @@ def test_root_initial_migration_keeps_an_existing_registry(
     )
 
 
+def test_root_initial_registry_publication_cannot_replace_a_concurrent_file(
+    pool_state, stopped_registry_migration, monkeypatch
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    original = registry_path.read_bytes()
+    registry_path.unlink()
+    store = _root_store(pool_state)
+    verify = store._state._verify_held_existing_locks
+    concurrent_inode = None
+
+    def publish_foreign_before_rename():
+        nonlocal concurrent_inode
+        verify()
+        if concurrent_inode is None and any(pool_state.glob(".registry.json.*")):
+            _write_private_fixture(registry_path, original)
+            concurrent_inode = registry_path.stat().st_ino
+
+    monkeypatch.setattr(
+        store._state, "_verify_held_existing_locks", publish_foreign_before_rename
+    )
+    with pytest.raises(registry.RootFleetV2RegistryError, match="registry_exists"):
+        store.initialize_migrated_snapshot(prepared, host=host, window=window)
+
+    assert concurrent_inode is not None
+    assert registry_path.stat().st_ino == concurrent_inode
+    assert registry_path.read_bytes() == original
+    assert not list(pool_state.glob(".registry.json.*"))
+
+
+def test_root_initial_migration_rejects_a_fifo_without_waiting(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+    os.mkfifo(registry_path, mode=0o600)
+    original = registry_path.lstat()
+    context = multiprocessing.get_context("fork")
+
+    def attempt():
+        with pytest.raises(
+            registry.RootFleetV2RegistryError, match="registry_unavailable"
+        ):
+            _root_store(pool_state).initialize_migrated_snapshot(
+                prepared, host=host, window=window
+            )
+
+    child = context.Process(target=attempt)
+    child.start()
+    try:
+        child.join(timeout=3)
+        assert child.exitcode == 0
+    finally:
+        if child.is_alive():
+            child.terminate()
+            child.join(timeout=3)
+        child.close()
+
+    assert stat.S_ISFIFO(registry_path.lstat().st_mode)
+    assert registry_path.lstat().st_ino == original.st_ino
+
+
 def test_root_initial_migration_refuses_a_revoked_quiescence_window(
     pool_state, stopped_registry_migration
 ):

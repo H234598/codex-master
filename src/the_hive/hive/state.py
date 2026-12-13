@@ -1787,7 +1787,7 @@ class HiveStateStore:
             try:
                 descriptor = os.open(
                     name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                     dir_fd=parent_descriptor,
                 )
             except FileNotFoundError:
@@ -1828,7 +1828,7 @@ class HiveStateStore:
                 os.close(descriptor)
 
     def _replace_private_bytes_locked(
-        self, relative: PurePosixPath, payload: bytes
+        self, relative: PurePosixPath, payload: bytes, *, create_only: bool = False
     ) -> None:
         self._ensure_writable()
         with self._private_parent(relative) as (parent_descriptor, name):
@@ -1841,10 +1841,13 @@ class HiveStateStore:
             except OSError as exc:
                 raise HiveStateError("state_unavailable") from exc
             if existing is not None:
+                if create_only:
+                    raise HiveStateError("state_file_exists")
                 self._validate_private_file(existing, MAX_HIVE_STATE_BYTES)
 
             temporary = f".{name}.{secrets.token_hex(16)}"
             descriptor: int | None = None
+            staged: os.stat_result | None = None
             try:
                 descriptor = os.open(
                     temporary,
@@ -1853,7 +1856,8 @@ class HiveStateStore:
                     dir_fd=parent_descriptor,
                 )
                 os.fchmod(descriptor, self._file_mode)
-                self._validate_private_file(os.fstat(descriptor), MAX_HIVE_STATE_BYTES)
+                staged = os.fstat(descriptor)
+                self._validate_private_file(staged, MAX_HIVE_STATE_BYTES)
                 offset = 0
                 while offset < len(payload):
                     offset += os.write(descriptor, payload[offset:])
@@ -1869,24 +1873,48 @@ class HiveStateStore:
                     current = None
                 if existing is None:
                     if current is not None:
-                        raise HiveStateError("state_file_untrusted")
+                        raise HiveStateError(
+                            "state_file_exists" if create_only else "state_file_untrusted"
+                        )
                 else:
                     if current is None or not self._same_file(existing, current):
                         raise HiveStateError("state_file_untrusted")
                     self._validate_private_file(current, MAX_HIVE_STATE_BYTES)
 
                 self._verify_held_existing_locks()
-                os.replace(
-                    temporary,
-                    name,
-                    src_dir_fd=parent_descriptor,
-                    dst_dir_fd=parent_descriptor,
-                )
+                if create_only:
+                    from the_hive.fleet_home_v2_cutover import (
+                        FleetHomeV2CutoverError,
+                        LocalFleetHomeV2Filesystem,
+                    )
+
+                    named = os.stat(
+                        temporary, dir_fd=parent_descriptor, follow_symlinks=False
+                    )
+                    if not self._same_file(staged, named):
+                        raise HiveStateError("state_file_untrusted")
+                    try:
+                        LocalFleetHomeV2Filesystem().rename_noreplace_at(
+                            parent_descriptor, temporary, name
+                        )
+                    except FleetHomeV2CutoverError as error:
+                        if error.code == "fleet_home_v2_cutover_collision":
+                            raise HiveStateError("state_file_exists") from None
+                        raise HiveStateError("state_write_failed") from error
+                else:
+                    os.replace(
+                        temporary,
+                        name,
+                        src_dir_fd=parent_descriptor,
+                        dst_dir_fd=parent_descriptor,
+                    )
                 temporary = ""
-                self._validate_private_file(
-                    os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False),
-                    MAX_HIVE_STATE_BYTES,
+                published = os.stat(
+                    name, dir_fd=parent_descriptor, follow_symlinks=False
                 )
+                self._validate_private_file(published, MAX_HIVE_STATE_BYTES)
+                if create_only and not self._same_file(staged, published):
+                    raise HiveStateError("state_file_untrusted")
                 os.fsync(parent_descriptor)
                 self._verify_held_existing_locks()
             except HiveStateError:
@@ -1898,7 +1926,18 @@ class HiveStateStore:
                     os.close(descriptor)
                 if temporary:
                     with contextlib.suppress(OSError):
-                        os.unlink(temporary, dir_fd=parent_descriptor)
+                        if not create_only or (
+                            staged is not None
+                            and self._same_file(
+                                staged,
+                                os.stat(
+                                    temporary,
+                                    dir_fd=parent_descriptor,
+                                    follow_symlinks=False,
+                                ),
+                            )
+                        ):
+                            os.unlink(temporary, dir_fd=parent_descriptor)
 
     def _remove_private_bytes_locked(self, relative: PurePosixPath) -> None:
         self._ensure_writable()

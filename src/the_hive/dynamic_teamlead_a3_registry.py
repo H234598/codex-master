@@ -148,7 +148,16 @@ class RootFleetV2RegistryStore:
                     raise RootFleetV2RegistryError("fleet_v2_registry_exists")
                 if existing is None:
                     publication_attempted = True
-                    self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
+                    try:
+                        self._state._replace_private_bytes_locked(
+                            _REGISTRY_PATH, encoded, create_only=True
+                        )
+                    except HiveStateError as error:
+                        if str(error) == "state_file_exists":
+                            raise RootFleetV2RegistryError(
+                                "fleet_v2_registry_exists"
+                            ) from None
+                        raise
                     existing = self._state._read_private_bytes_locked(
                         _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES, sync=True
                     )
