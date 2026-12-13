@@ -8,7 +8,12 @@ class _SystemCommandError(ValueError):
     pass
 
 
-def _run_system_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
+def _run_system_command(
+    deadline_ns: int,
+    arguments: tuple[str, ...],
+    *,
+    output_limit: int = 8192,
+) -> bytes:
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
         raise _SystemCommandError("expired")
@@ -25,7 +30,7 @@ def _run_system_command(deadline_ns: int, arguments: tuple[str, ...]) -> bytes:
         )
     except (OSError, subprocess.SubprocessError):
         raise _SystemCommandError("unavailable") from None
-    if len(result.stdout) > 8192 or deadline_ns <= monotonic_ns():
+    if len(result.stdout) > output_limit or deadline_ns <= monotonic_ns():
         raise _SystemCommandError("unavailable")
     return result.stdout
 

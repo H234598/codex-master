@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from contextlib import ExitStack
+import grp
 import os
 from time import monotonic_ns
 
@@ -24,6 +25,7 @@ _OWNER = (0, 0)
 _GROUP = b"the-hive-broker"
 _GROUP_RULE = "g the-hive-broker -"
 _RUNTIME_DIRECTORY = ("/run/the-hive-home-broker", 0o750, True)
+_LAYOUT_CONFIG_NAME = "the-hive-home-broker-v2.conf"
 _DIRECTORIES = (
     ("/etc/the-hive", 0o755, False),
     ("/etc/the-hive/home-broker", 0o755, False),
@@ -58,8 +60,13 @@ def _broker_gid() -> int | None:
     rows = _run_system_command(deadline, ("/usr/bin/getent", "-s", "files", "group"))
     entries = [line.split(b":") for line in rows.splitlines()]
     named = [entry for entry in entries if entry[0] == _GROUP]
-    if not named:
-        return None
+    name = _GROUP.decode("ascii")
+    try:
+        effective = grp.getgrnam(name)
+    except KeyError:
+        if not named:
+            return None
+        raise _InstallStageError("host_layout_group_conflict") from None
     if len(named) != 1 or len(named[0]) != 4:
         raise _InstallStageError("host_layout_group_conflict")
     _, _, number, members = named[0]
@@ -70,7 +77,17 @@ def _broker_gid() -> int | None:
         line.split(b":")[3:4] == [number] for line in passwd.splitlines()
     ):
         raise _InstallStageError("host_layout_group_conflict")
-    return int(number)
+    gid = int(number)
+    try:
+        reverse = grp.getgrgid(gid)
+    except KeyError:
+        raise _InstallStageError("host_layout_group_conflict") from None
+    if any(
+        (entry.gr_name, entry.gr_gid, entry.gr_mem) != (name, gid, [])
+        for entry in (effective, reverse)
+    ):
+        raise _InstallStageError("host_layout_group_conflict")
+    return gid
 
 
 def _layout_directory(root: int, path: str, mode: int, group: int | None) -> bool:
@@ -99,6 +116,63 @@ def _drop_in_directory(canary_mcs_pair: str) -> str:
     return "/etc/systemd/system/" + agent_unit_name_for_mcs(canary_mcs_pair) + ".d"
 
 
+def _require_unshadowed_layout(root: int) -> None:
+    for prefix in (("etc",), ("run",), ("usr", "local", "lib")):
+        for kind in ("sysusers.d", "tmpfiles.d"):
+            with ExitStack() as lease:
+                parent = root
+                try:
+                    for part in (*prefix, kind):
+                        parent = lease.enter_context(
+                            _open_at(parent, part, _DIRECTORY_FLAGS)
+                        )
+                        _require_host_asset_directory(parent, _OWNER)
+                    os.stat(_LAYOUT_CONFIG_NAME, dir_fd=parent, follow_symlinks=False)
+                except FileNotFoundError:
+                    continue
+                raise _InstallStageError("host_layout_boot_rule_shadowed")
+
+
+def _require_effective_layout_rules(root: int) -> None:
+    _require_unshadowed_layout(root)
+    deadline = monotonic_ns() + 15_000_000_000
+    for tool, directory, rule, resource in (
+        ("systemd-sysusers", "sysusers.d", _GROUP_RULE, _GROUP),
+        (
+            "systemd-tmpfiles",
+            "tmpfiles.d",
+            _directory_rule(*_RUNTIME_DIRECTORY),
+            _RUNTIME_DIRECTORY[0].encode("ascii"),
+        ),
+    ):
+        raw = _run_system_command(
+            deadline,
+            (f"/usr/bin/{tool}", "--tldr"),
+            output_limit=256 * 1024,
+        )
+        header = f"# /usr/lib/{directory}/{_LAYOUT_CONFIG_NAME}".encode("ascii")
+        own_config = False
+        own_rules = []
+        for line in raw.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            if stripped.startswith(b"#"):
+                own_config = stripped == header
+                continue
+            if own_config:
+                own_rules.append(stripped)
+            else:
+                field = stripped.split(maxsplit=2)[1:2]
+                if (
+                    field
+                    and field[0].strip(b"\"'").replace(b"%t/", b"/run/") == resource
+                ):
+                    raise _InstallStageError("host_layout_boot_rule_conflict")
+        if own_rules != [rule.encode("ascii")]:
+            raise _InstallStageError("host_layout_boot_rule_unverified")
+
+
 def _require_host_layout(root: int, canary_mcs_pair: str) -> None:
     group = _broker_gid()
     entries = (
@@ -120,6 +194,7 @@ def _provision_host_layout(
     require_masks: Callable[[], None],
 ) -> None:
     _require_layout_rules(tree)
+    _require_unshadowed_layout(root)
     if not _layout_directory(root, "/var/empty", 0o755, 0):
         raise _InstallStageError("host_layout_prerequisites_missing")
     group = _broker_gid()

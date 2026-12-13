@@ -1445,6 +1445,32 @@ with operator['_operator_receipt']() as receipt:
         }
 
 
+@pytest.mark.parametrize("drift", ["missing_local", "name", "gid"])
+def test_host_layout_rejects_disagreement_between_local_and_effective_group(
+    monkeypatch, drift,
+):
+    from the_hive import fleet_home_broker_install_layout_v2 as layout
+
+    def files(_deadline, arguments):
+        if arguments[-1] == "group" and drift != "missing_local":
+            return b"the-hive-broker:x:997:\n"
+        return b""
+
+    def effective(name, gid):
+        return layout.grp.struct_group((name, "x", gid, []))
+
+    monkeypatch.setattr(layout, "_run_system_command", files)
+    monkeypatch.setattr(
+        layout.grp, "getgrnam", lambda name: effective(name, 998 if drift == "name" else 997)
+    )
+    monkeypatch.setattr(
+        layout.grp, "getgrgid",
+        lambda gid: effective("foreign" if drift == "gid" else "the-hive-broker", gid),
+    )
+    with pytest.raises(layout._InstallStageError, match="host_layout_group_conflict"):
+        layout._broker_gid()
+
+
 def test_install_owner_does_not_materialize_a_missing_active_generation(tmp_path):
     from the_hive import fleet_home_broker_install_stage_v2 as stage
 

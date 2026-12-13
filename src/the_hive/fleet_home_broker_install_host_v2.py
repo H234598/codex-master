@@ -13,7 +13,9 @@ from time import monotonic_ns
 
 from the_hive.fleet_home_broker_install_layout_v2 import (
     _provision_host_layout,
+    _require_effective_layout_rules,
     _require_host_layout,
+    _require_unshadowed_layout,
 )
 from the_hive.fleet_home_broker_install_selinux_v2 import (
     _POLICY_FILE_CONTEXTS,
@@ -488,6 +490,7 @@ def apply_prepared_control_release_v2_host_configuration(
         root_identity = _require_pid1_view(root)
         if not rollback:
             _require_host_layout(root, canary_mcs_pair)
+            _require_unshadowed_layout(root)
         policy_members = tree.get(("systemd", "selinux"), {})
         package = policy_members.get(_POLICY_PACKAGE)
         profile = policy_members.get(_POLICY_FILE_CONTEXTS)
@@ -570,6 +573,7 @@ def apply_prepared_control_release_v2_host_configuration(
 
                     require_masks()
                     pins = transact_files(labeled, undo=False)
+                    _require_effective_layout_rules(root)
                     require_masks()
                     _reload_host_configuration(canary_mcs_pair)
                     require_masks()
