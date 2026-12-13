@@ -40402,7 +40402,7 @@ def _legacy_capacity_lease() -> Iterator[None]:
         try:
             lease.enter_context(lease_legacy_admission_fence())
         except LegacyAdmissionFenceError as error:
-            raise AgentError("legacy_installation_fence_unavailable") from error
+            raise AgentError(str(error)) from error
         yield
 
 

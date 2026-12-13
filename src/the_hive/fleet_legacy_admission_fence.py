@@ -44,14 +44,16 @@ def lease_legacy_admission_fence(install_fd: int | None = None) -> Iterator[None
     try:
         try:
             identity = _verify_package_directory(fd)
+            lock_mode = fcntl.LOCK_SH if install_fd is None else fcntl.LOCK_EX
+            fcntl.flock(fd, lock_mode | fcntl.LOCK_NB)
             if install_fd is None:
-                fcntl.flock(fd, fcntl.LOCK_SH)
                 observed = os.stat(_PACKAGE_ROOT, follow_symlinks=False)
             else:
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 observed = os.fstat(install_fd)
             if (observed.st_dev, observed.st_ino) != identity:
                 raise LegacyAdmissionFenceError("legacy_installation_fence_unavailable")
+        except BlockingIOError:
+            raise LegacyAdmissionFenceError("legacy_installation_fence_busy") from None
         except OSError:
             raise LegacyAdmissionFenceError("legacy_installation_fence_unavailable") from None
         yield

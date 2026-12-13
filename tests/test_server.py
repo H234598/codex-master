@@ -303,6 +303,25 @@ def test_legacy_capacity_sink_holds_the_root_install_directory_until_the_effect(
         os.close(fd)
 
 
+def test_legacy_capacity_reports_busy_without_waiting_for_exclusive_handoff(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    from the_hive import fleet_legacy_admission_fence as fence
+
+    monkeypatch.setattr(fence, "_PACKAGE_ROOT", tmp_path)
+    monkeypatch.setattr(fence, "_verify_package_directory", lambda fd: (1, 2))
+
+    def reject_busy(fd, flags):
+        assert flags == fcntl.LOCK_SH | fcntl.LOCK_NB
+        raise BlockingIOError
+
+    monkeypatch.setattr(fence.fcntl, "flock", reject_busy)
+    with pytest.raises(server_module.AgentError, match="legacy_installation_fence_busy"):
+        with server_module.hive_capacity_probe_guard("agent_start"):
+            pytest.fail("the Legacy sink entered during exclusive publication")
+
+
 def test_prerequisite_legacy_capacity_denies_when_pid1_has_the_v2_admission_mount(
     tmp_path, monkeypatch
 ):
