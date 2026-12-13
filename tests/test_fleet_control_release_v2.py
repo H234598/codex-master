@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import pickle
+import runpy
 import stat
 from zipfile import ZIP_DEFLATED, ZIP_STORED, ZipFile, ZipInfo
 
@@ -1194,3 +1195,60 @@ def test_staged_generation_production_entry_requires_root(monkeypatch, tmp_path)
                 descriptor, identity, release.spec, release.bundles, approved
             )
         assert not list(destination.iterdir())
+
+
+def test_install_owner_stages_approved_package_without_changing_current(tmp_path):
+    from the_hive import fleet_home_broker_install_stage_v2 as stage
+
+    release = _offline_build(_release_sources())
+    digest = hashlib.sha256(release.manifest).hexdigest()
+    base = tmp_path / "installed"
+    with _release_stage(base) as (descriptor, identity):
+        os.fchmod(descriptor, 0o755)
+        owner = (os.geteuid(), os.getegid())
+        args = (descriptor, identity, release.manifest, release.bundles)
+        with pytest.raises(stage._InstallStageError, match="release_unverified"):
+            stage._install_approved_generation(
+                *args, expected_manifest_sha256="e" * 64, owner=owner
+            )
+        assert not list(base.iterdir())
+
+        assert stage._install_approved_generation(
+            *args, expected_manifest_sha256=digest, owner=owner
+        ) == digest
+        generation = base / "generations" / digest
+        inode = generation.stat().st_ino
+        assert (generation / "codex-master-control-release-v2.json").read_bytes() == (
+            release.manifest
+        )
+        assert not (base / "current-v2").exists()
+        assert stage._install_approved_generation(
+            *args, expected_manifest_sha256=digest, owner=owner
+        ) == digest
+        assert generation.stat().st_ino == inode
+
+        installed_script = generation / "bin/the-hive-home-broker"
+        installed_script.write_bytes(b"unexpected change")
+        with pytest.raises(stage._InstallStageError):
+            stage._install_approved_generation(
+                *args, expected_manifest_sha256=digest, owner=owner
+            )
+        assert installed_script.read_bytes() == b"unexpected change"
+        assert not (base / "current-v2").exists()
+
+
+def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
+    root = Path(__file__).parents[1]
+    script = root / "scripts/the-hive-home-broker-release-v2"
+    read_approved = runpy.run_path(str(script))["_read_approved_release"]
+    release = _offline_build(_release_sources())
+    digest = hashlib.sha256(release.manifest).hexdigest()
+    (tmp_path / "codex-master-control-release-v2.json").write_bytes(release.manifest)
+    for bundle in release.bundles:
+        (tmp_path / bundle.filename).write_bytes(bundle.raw)
+    assert read_approved(str(tmp_path), digest) == (
+        release.manifest, {bundle.role: bundle.raw for bundle in release.bundles}
+    )
+    (tmp_path / "codex-master-control-v2-systemd-units.zip").write_bytes(b"other")
+    with pytest.raises(ValueError):
+        read_approved(str(tmp_path), digest)

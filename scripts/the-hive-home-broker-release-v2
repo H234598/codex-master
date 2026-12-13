@@ -1,0 +1,116 @@
+#!/usr/bin/python3 -ISB
+"""Root operator entry point for preparing an approved Home Broker V2 package."""
+
+import argparse
+import fcntl
+from hashlib import sha256
+import json
+import os
+import re
+import stat
+import sys
+
+
+_MANIFEST = "codex-master-control-release-v2.json"
+_ROLE_LIMITS = {
+    "python_runtime": 32 * 1024 * 1024,
+    "root_helpers": 1024 * 1024,
+    "selinux_policy": 1024 * 1024,
+    "systemd_units": 1024 * 1024,
+}
+_SHA256 = re.compile("[0-9a-f]{64}")
+
+
+def _read_artifact(directory, name, maximum):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+    with os.fdopen(os.open(name, flags, dir_fd=directory), "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise ValueError
+        if not 0 < info.st_size <= maximum:
+            raise ValueError
+        data = stream.read(maximum + 1)
+        if len(data) != info.st_size:
+            raise ValueError
+        return data
+
+
+def _read_approved_release(path, expected_manifest_sha256):
+    if not os.path.isabs(path) or not _SHA256.fullmatch(expected_manifest_sha256):
+        raise ValueError
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(path, flags)
+    try:
+        manifest = _read_artifact(directory, _MANIFEST, 16 * 1024)
+        if sha256(manifest).hexdigest() != expected_manifest_sha256:
+            raise ValueError
+        payloads = json.loads(manifest)["payloads"]
+        if tuple(item["role"] for item in payloads) != tuple(_ROLE_LIMITS):
+            raise ValueError
+        archives = {}
+        for item in payloads:
+            role = item["role"]
+            archive = _read_artifact(
+                directory,
+                f"codex-master-control-v2-{role.replace('_', '-')}.zip",
+                _ROLE_LIMITS[role],
+            )
+            if sha256(archive).hexdigest() != item["sha256"]:
+                raise ValueError
+            archives[role] = archive
+        return manifest, archives
+    finally:
+        os.close(directory)
+
+
+def _prepare_package(manifest, archives, expected_manifest_sha256):
+    fd = os.memfd_create(
+        "the-hive-approved-runtime", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING
+    )
+    try:
+        with os.fdopen(os.dup(fd), "wb") as stream:
+            stream.write(archives["python_runtime"])
+        seals = fcntl.F_SEAL_WRITE | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SHRINK
+        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, seals | fcntl.F_SEAL_SEAL)
+        sys.path.insert(0, f"/proc/self/fd/{fd}/src")
+        from the_hive.fleet_control_release_v2 import ReleaseRoleArchiveV2
+        from the_hive.fleet_home_broker_install_stage_v2 import (
+            install_approved_control_release_v2_package,
+        )
+
+        return install_approved_control_release_v2_package(
+            manifest,
+            tuple(ReleaseRoleArchiveV2(role, raw) for role, raw in archives.items()),
+            expected_manifest_sha256=expected_manifest_sha256,
+        )
+    finally:
+        os.close(fd)
+
+
+def main():
+    parser = argparse.ArgumentParser(prog="the-hive-home-broker-release-v2")
+    parser.add_argument("phase", choices=("prepare",))
+    parser.add_argument("--artifact-dir", required=True)
+    parser.add_argument("--manifest-sha256", required=True)
+    args = parser.parse_args()
+    if (os.geteuid(), os.getegid()) != (0, 0) or not sys.flags.isolated:
+        print(json.dumps({"status": "broker_install_owner_required"}))
+        return 1
+    try:
+        manifest, archives = _read_approved_release(
+            args.artifact_dir, args.manifest_sha256
+        )
+    except (OSError, ValueError, KeyError, TypeError, RecursionError):
+        print(json.dumps({"status": "broker_install_release_unverified"}))
+        return 1
+    try:
+        generation = _prepare_package(manifest, archives, args.manifest_sha256)
+    except (OSError, ValueError, ImportError, RuntimeError):
+        print(json.dumps({"status": "broker_install_prepare_unconfirmed"}))
+        return 1
+    print(json.dumps({"status": "broker_install_prepared", "generation": generation}))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field
+import fcntl
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -390,7 +391,9 @@ def _verified_tree(
 
 
 @contextmanager
-def _open_at(parent: int, name: str, flags: int, mode: int = 0o600) -> Iterator[int]:
+def _open_at(
+    parent: int | None, name: str, flags: int, mode: int = 0o600
+) -> Iterator[int]:
     descriptor = None
     try:
         descriptor = os.open(name, flags, mode, dir_fd=parent)
@@ -791,37 +794,22 @@ def _require_published_generation(
         manifest = _read_generation_file(directory, _MANIFEST_NAME, owner, 16 * 1024)
         if sha256(manifest).hexdigest() != digest:
             raise _InstallStageError("stage_pointer_unverified")
-        bundles = []
-        approved = {}
         try:
             version = json.loads(manifest)["payload_version"]
             release = decode_control_release_v2(manifest, version)
-            for payload in release.payloads:
-                filename = ReleaseRoleArchiveV2(payload.role, b"").filename
-                raw = _read_generation_file(
-                    directory, filename, owner, _ROLE_ARCHIVE_LIMIT[payload.role]
+            bundles = tuple(
+                ReleaseRoleArchiveV2(
+                    payload.role,
+                    _read_generation_file(
+                        directory,
+                        ReleaseRoleArchiveV2(payload.role, b"").filename,
+                        owner,
+                        _ROLE_ARCHIVE_LIMIT[payload.role],
+                    ),
                 )
-                if sha256(raw).hexdigest() != payload.sha256:
-                    raise ValueError
-                bundles.append(ReleaseRoleArchiveV2(payload.role, raw))
-                with ZipFile(BytesIO(raw)) as archive:
-                    entries = archive.infolist()
-                    if not 0 < len(entries) <= _MAX_ROLE_MEMBERS:
-                        raise ValueError
-                    members = []
-                    for entry in entries:
-                        if entry.compress_type != ZIP_STORED or entry.file_size > len(
-                            raw
-                        ):
-                            raise ValueError
-                        members.append(
-                            ReleasePayloadMemberV2(
-                                entry.filename,
-                                sha256(archive.read(entry)).hexdigest(),
-                                (entry.external_attr >> 16) & 0o777,
-                            )
-                        )
-                    approved[payload.role] = tuple(members)
+                for payload in release.payloads
+            )
+            approved = _members_of_pinned_bundles(release, bundles)
         except (
             BadZipFile,
             KeyError,
@@ -831,7 +819,7 @@ def _require_published_generation(
             RecursionError,
         ):
             raise _InstallStageError("stage_pointer_unverified") from None
-        tree = _verified_tree(release, tuple(bundles), approved)
+        tree = _verified_tree(release, bundles, approved)
         _read_back(
             directory,
             (),
@@ -843,6 +831,187 @@ def _require_published_generation(
             device=info.st_dev,
         )
         return release, tree
+
+
+def _members_of_pinned_bundles(
+    release: ControlReleaseSpecV2, bundles: tuple[ReleaseRoleArchiveV2, ...]
+) -> dict[str, tuple[ReleasePayloadMemberV2, ...]]:
+    if (
+        type(bundles) is not tuple
+        or any(type(bundle) is not ReleaseRoleArchiveV2 for bundle in bundles)
+        or tuple(bundle.role for bundle in bundles)
+        != tuple(payload.role for payload in release.payloads)
+    ):
+        raise _InstallStageError("release_unverified")
+    approved = {}
+    for payload, bundle in zip(release.payloads, bundles, strict=True):
+        raw = bundle.raw
+        if (
+            type(raw) is not bytes
+            or not 0 < len(raw) <= _ROLE_ARCHIVE_LIMIT[payload.role]
+            or sha256(raw).hexdigest() != payload.sha256
+        ):
+            raise _InstallStageError("release_unverified")
+        with ZipFile(BytesIO(raw)) as archive:
+            entries = archive.infolist()
+            if not 0 < len(entries) <= _MAX_ROLE_MEMBERS:
+                raise _InstallStageError("release_unverified")
+            members = []
+            for entry in entries:
+                if entry.compress_type != ZIP_STORED or entry.file_size > len(raw):
+                    raise _InstallStageError("release_unverified")
+                members.append(
+                    ReleasePayloadMemberV2(
+                        entry.filename,
+                        sha256(archive.read(entry)).hexdigest(),
+                        (entry.external_attr >> 16) & 0o777,
+                    )
+                )
+            approved[payload.role] = tuple(members)
+    return approved
+
+
+@contextmanager
+def _install_child(
+    parent: int, name: str, mode: int, owner: _Identity, *, previous_mode: int | None = None
+) -> Iterator[tuple[int, _Identity]]:
+    created = False
+    try:
+        os.mkdir(name, mode, dir_fd=parent)
+        created = True
+    except FileExistsError:
+        pass
+    with _open_at(parent, name, _DIRECTORY_FLAGS) as child:
+        info = os.fstat(child)
+        identity = _identity(info)
+        if created:
+            os.fchmod(child, mode)
+            os.fsync(child)
+        expected_mode = previous_mode if stat.S_IMODE(info.st_mode) == previous_mode else mode
+        _require_directory(child, owner, identity, expected_mode)
+        if (
+            info.st_dev != os.fstat(parent).st_dev
+            or _identity(os.stat(name, dir_fd=parent, follow_symlinks=False))
+            != identity
+        ):
+            raise _InstallStageError("stage_directory_unverified")
+        os.fsync(parent)
+        yield child, identity
+        if _identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != identity:
+            raise _InstallStageError("stage_directory_unverified")
+
+
+def _install_approved_generation(
+    base_fd: int,
+    base_identity: _Identity,
+    manifest: bytes,
+    bundles: tuple[ReleaseRoleArchiveV2, ...],
+    *,
+    expected_manifest_sha256: str,
+    owner: _Identity,
+) -> str:
+    if (
+        (os.geteuid(), os.getegid()) != owner
+        or type(manifest) is not bytes
+        or not 0 < len(manifest) <= 16 * 1024
+        or type(expected_manifest_sha256) is not str
+        or sha256(manifest).hexdigest() != expected_manifest_sha256
+    ):
+        raise _InstallStageError("release_unverified")
+    try:
+        release = decode_control_release_v2(
+            manifest, json.loads(manifest)["payload_version"]
+        )
+        approved = _members_of_pinned_bundles(release, bundles)
+    except (BadZipFile, KeyError, ValueError, TypeError, RuntimeError, RecursionError):
+        raise _InstallStageError("release_unverified") from None
+
+    digest = expected_manifest_sha256
+    try:
+        with _open_at(base_fd, ".", _DIRECTORY_FLAGS) as base:
+            mode = stat.S_IMODE(os.fstat(base).st_mode)
+            if mode not in (0o555, _PUBLISHED_DIRECTORY_MODE):
+                raise _InstallStageError("stage_directory_unverified")
+            _require_directory(base, owner, base_identity, mode)
+            try:
+                fcntl.flock(base, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise _InstallStageError("stage_install_owner_busy") from None
+            with (
+                _install_child(base, "generations", _PUBLISHED_DIRECTORY_MODE, owner)
+                as (generations, generations_identity),
+                _install_child(base, ".install-v2", _DIRECTORY_MODE, owner)
+                as (staging, staging_identity),
+            ):
+                try:
+                    os.stat(digest, dir_fd=generations, follow_symlinks=False)
+                except FileNotFoundError:
+                    pass
+                else:
+                    _require_published_generation(generations, digest, owner)
+                    os.fsync(generations)
+                    os.fsync(staging)
+                    return digest
+                stage_name = "candidate-" + token_hex(16)
+                os.mkdir(stage_name, _DIRECTORY_MODE, dir_fd=staging)
+                with _open_at(staging, stage_name, _DIRECTORY_FLAGS) as stage:
+                    prepared = _prepare_generation(
+                        stage,
+                        _identity(os.fstat(stage)),
+                        release,
+                        bundles,
+                        approved,
+                        owner=owner,
+                        publish_ready=True,
+                    )
+                    return _publish_prepared_generation(
+                        prepared,
+                        staging,
+                        staging_identity,
+                        stage_name,
+                        generations,
+                        generations_identity,
+                        owner=owner,
+                    )
+    except OSError:
+        raise _InstallStageError("stage_publication_unconfirmed") from None
+
+
+def install_approved_control_release_v2_package(
+    manifest: bytes,
+    bundles: tuple[ReleaseRoleArchiveV2, ...],
+    *,
+    expected_manifest_sha256: str,
+) -> str:
+    """Prepare the approved package in PID1's filesystem without selecting it."""
+    owner = (0, 0)
+    if (os.geteuid(), os.getegid()) != owner:
+        raise _InstallStageError("stage_directory_unverified")
+    if (
+        type(manifest) is not bytes
+        or not 0 < len(manifest) <= 16 * 1024
+        or sha256(manifest).hexdigest() != expected_manifest_sha256
+    ):
+        raise _InstallStageError("release_unverified")
+    with (
+        _open_at(None, "/proc/1/root", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        as root,
+        _open_at(root, "usr", _DIRECTORY_FLAGS) as usr,
+        _open_at(usr, "lib", _DIRECTORY_FLAGS) as lib,
+    ):
+        for directory in (root, usr, lib):
+            _require_host_asset_directory(directory, owner)
+        with _install_child(
+            lib, "the-hive-home-broker", 0o755, owner, previous_mode=0o555
+        ) as (base, pin):
+            return _install_approved_generation(
+                base,
+                pin,
+                manifest,
+                bundles,
+                expected_manifest_sha256=expected_manifest_sha256,
+                owner=owner,
+            )
 
 
 def attest_active_control_release_v2(
