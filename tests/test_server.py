@@ -278,6 +278,75 @@ def _green_hive_probe_for_server_unit_contracts(
     )
 
 
+def test_legacy_capacity_sink_holds_the_root_install_directory_until_the_effect(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    from the_hive import fleet_legacy_admission_fence as fence
+
+    package = tmp_path / "package"
+    package.mkdir(mode=0o755)
+    monkeypatch.setattr(fence, "_PACKAGE_ROOT", package)
+
+    fd = os.open(package, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # The production helper verifies the Root owner. This test substitutes
+        # only that metadata check so it can exercise the real flock as a user.
+        monkeypatch.setattr(
+            fence, "_verify_package_directory", lambda fd: (os.fstat(fd).st_dev, os.fstat(fd).st_ino)
+        )
+        with server_module.hive_capacity_probe_guard("agent_start"):
+            with pytest.raises(BlockingIOError):
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(fd)
+
+
+def test_legacy_capacity_reports_busy_without_waiting_for_exclusive_handoff(
+    tmp_path, monkeypatch
+):
+    import fcntl
+    from the_hive import fleet_legacy_admission_fence as fence
+
+    monkeypatch.setattr(fence, "_PACKAGE_ROOT", tmp_path)
+    monkeypatch.setattr(fence, "_verify_package_directory", lambda fd: (1, 2))
+
+    def reject_busy(fd, flags):
+        assert flags == fcntl.LOCK_SH | fcntl.LOCK_NB
+        raise BlockingIOError
+
+    monkeypatch.setattr(fence.fcntl, "flock", reject_busy)
+    with pytest.raises(server_module.AgentError, match="legacy_installation_fence_busy"):
+        with server_module.hive_capacity_probe_guard("agent_start"):
+            pytest.fail("the Legacy sink entered during exclusive publication")
+
+
+def test_prerequisite_legacy_capacity_denies_when_pid1_has_the_v2_admission_mount(
+    tmp_path, monkeypatch
+):
+    mounts = tmp_path / "mountinfo"
+    mounts.write_text(
+        "6 1 0:42 / /run rw - tmpfs tmpfs rw\n"
+        "7 6 0:61 /locks/spawn-admission.lock /run/the-hive-home-broker/legacy-admission.lock ro - btrfs volume rw\n",
+        encoding="ascii",
+    )
+    monkeypatch.setattr(server_module, "_PID1_MOUNTINFO", mounts, raising=False)
+
+    with pytest.raises(server_module.AgentError, match="hive_spawn_probe_blocked") as error:
+        with server_module.hive_capacity_probe_guard("agent_start"):
+            pytest.fail("the Legacy sink entered despite the host cutover")
+    assert error.value.payload["reason_code"] == "legacy_v2_admission_held"
+    admission = server_module.spawn_admission_decision()
+    assert admission["allowed"] is False
+    assert admission["reason_codes"] == ["legacy_v2_admission_held"]
+
+    mounts.write_text("6 1 0:42 / /run rw - tmpfs tmpfs rw\n", encoding="ascii")
+    with server_module.hive_capacity_probe_guard("agent_start") as gate:
+        assert gate["allowed"] is True
+
+
+
 RESOURCE_TEST_BOOT_ID = "123e4567-e89b-12d3-a456-426614174000"
 RESOURCE_TEST_NOW = datetime(2026, 8, 16, 12, 0, tzinfo=timezone.utc)
 
