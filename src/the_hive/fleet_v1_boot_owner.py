@@ -38,6 +38,7 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _read_host_asset_pin,
 )
 from the_hive.fleet_home_broker_selection_v2 import (
+    _lease_legacy_source,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
     _v1_stage_scope,
@@ -74,9 +75,10 @@ def _require_installed_v1_selection(
                 _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
             fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            _require_selected_v1_stage(
+            legacy = _require_selected_v1_stage(
                 install, receipts, owner, release, boot, registry_sha256, stage
             )
+            locked.enter_context(_lease_legacy_source(pid1_root, legacy))
             _require_protected_v1_stage(pid1_root, owner, stage)
         except (OSError, _InstallStageError):
             root._fail("control2_boot_activation_selection_mismatch")

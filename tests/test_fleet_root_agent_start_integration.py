@@ -615,19 +615,51 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         )
 
 
-def test_install_owner_holds_the_real_package_flock_during_publication(tmp_path, monkeypatch):
+@pytest.mark.parametrize("legacy_drift", [None, "occupied-admission", "changed-registry"])
+def test_install_owner_holds_the_real_package_and_legacy_locks(
+    tmp_path, monkeypatch, legacy_drift
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+    from test_fleet_home_broker_selection_v2 import _legacy_source, _source_pin
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
     journal_path = tmp_path / ".install-v2"
     journal_path.mkdir()
     install = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     competing = os.open(journal_path, os.O_RDONLY | os.O_DIRECTORY)
+    admission = tmp_path / "locks" / "spawn-admission.lock"
     monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((install, journal_path.name)))
-    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: None)
+    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: pin)
     monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", lambda *_: None)
+    if legacy_drift == "changed-registry":
+        (legacy / "registry.json").write_bytes(raw + b" ")
+
     try:
-        with boot_owner._require_installed_v1_selection(install, "release", "boot", "registry", {}):
-            with pytest.raises(BlockingIOError):
-                fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if legacy_drift:
+            with admission.open("rb") as contender:
+                if legacy_drift == "occupied-admission":
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="control2_boot_activation_selection_mismatch",
+                ), boot_owner._require_installed_v1_selection(
+                    install, "release", "boot", "registry", {}
+                ):
+                    pytest.fail("the install owner accepted a stale Legacy observation")
+        else:
+            with boot_owner._require_installed_v1_selection(
+                install, "release", "boot", "registry", {}
+            ):
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
+                    with lock_path.open("rb") as contender, pytest.raises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
         fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
+            with lock_path.open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
     finally:
         os.close(competing)
         os.close(install)

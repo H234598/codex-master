@@ -268,6 +268,8 @@ def test_boot_owner_requires_the_selected_canary_stage_and_pointer(tmp_path):
     release = "a" * 64
     registry = "b" * 64
     boot = "b71110fb-cbd6-4f3d-b192-249bbce4df8c"
+    legacy, _, legacy_bytes = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, legacy_bytes)
     journal = tmp_path / ".install-v2"
     journal.mkdir(mode=0o700)
     pointer = tmp_path / "current-v2"
@@ -280,7 +282,27 @@ def test_boot_owner_requires_the_selected_canary_stage_and_pointer(tmp_path):
                 f"{selection._STATE_PATH}/registry.json", 0o600, registry,
                 selection._STATE_CONTEXT.encode("ascii").hex(),
             ]],
-            "authority": {"boot": boot, "v1_stage": stage_scope},
+            "authority": {
+                "boot": boot,
+                "v1_stage": stage_scope,
+                "legacy_path": str(pin.directory),
+                "legacy_owner": list(pin.owner),
+                "legacy_source": {
+                    "objects": [
+                        list(pin.directory_identity),
+                        list(pin.mutation_lock_identity),
+                        list(pin.registry_lock_identity),
+                        list(pin.registry_identity),
+                    ],
+                },
+                "legacy_bytes": pin.registry_sha256,
+                "legacy_admission": {
+                    "objects": [
+                        list(pin.admission_directory_identity),
+                        list(pin.admission_lock_identity),
+                    ],
+                },
+            },
         },
         "pointer": {"stage": marker, "identity": list(_identity(pointer))},
     }
@@ -289,9 +311,9 @@ def test_boot_owner_requires_the_selected_canary_stage_and_pointer(tmp_path):
         selection._write_receipt(
             receipts, owner, receipt, name=selection._POOL_SELECTION_RECEIPT
         )
-        selection._require_selected_v1_stage(
+        assert selection._require_selected_v1_stage(
             install, receipts, owner, release, boot, registry, stage_scope
-        )
+        ) == pin
         rejected = "pool_selection_v1_stage_unverified"
         with pytest.raises(selection._InstallStageError, match=rejected):
             selection._v1_stage_scope(staged, replace(profile, profile_id="other"), "c17,c83")

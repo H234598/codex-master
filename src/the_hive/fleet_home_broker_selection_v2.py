@@ -680,7 +680,8 @@ def _require_selected_v1_stage(
     boot: str,
     registry_sha256: str,
     stage: dict,
-) -> None:
+) -> LegacyFleetSourcePin:
+    """Read the exact Legacy source selected with the protected canary stage."""
     try:
         _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
         receipt = _read_receipt(journal, owner, name=_POOL_SELECTION_RECEIPT)
@@ -688,6 +689,7 @@ def _require_selected_v1_stage(
         if receipt is None or marker is None:
             raise _InstallStageError(_V1_STAGE_ERROR)
         scope = receipt["scope"]
+        authority = scope["authority"]
         registry_target = [
             f"{_STATE_PATH}/registry.json",
             0o600,
@@ -696,13 +698,38 @@ def _require_selected_v1_stage(
         ]
         if (
             scope["release"] != release
-            or scope["authority"]["boot"] != boot
-            or scope["authority"]["v1_stage"] != stage
+            or authority["boot"] != boot
+            or authority["v1_stage"] != stage
             or scope["targets"] != [registry_target]
             or _read_pointer_at(install, _CURRENT_POINTER, owner)
             != (release, marker[1])
         ):
             raise _InstallStageError(_V1_STAGE_ERROR)
+        source_objects = authority["legacy_source"]["objects"]
+        admission_objects = authority["legacy_admission"]["objects"]
+        directory, mutation, registry_lock, registry = source_objects
+        admission_dir, admission_lock = admission_objects
+        legacy_uid, legacy_gid = authority["legacy_owner"]
+        if (
+            not all(_valid_identity(identity) for identity in (*source_objects, *admission_objects))
+            or any(
+                type(value) is not int or not 0 <= value < 2**32 - 1
+                for value in (legacy_uid, legacy_gid)
+            )
+            or type(authority["legacy_path"]) is not str
+        ):
+            raise _InstallStageError(_V1_STAGE_ERROR)
+        return LegacyFleetSourcePin(
+            directory=PurePosixPath(authority["legacy_path"]),
+            owner=(legacy_uid, legacy_gid),
+            directory_identity=tuple(directory),
+            mutation_lock_identity=tuple(mutation),
+            registry_lock_identity=tuple(registry_lock),
+            registry_identity=tuple(registry),
+            registry_sha256=authority["legacy_bytes"],
+            admission_directory_identity=tuple(admission_dir),
+            admission_lock_identity=tuple(admission_lock),
+        )
     except (KeyError, OSError, TypeError, ValueError):
         raise _InstallStageError(_V1_STAGE_ERROR) from None
 
