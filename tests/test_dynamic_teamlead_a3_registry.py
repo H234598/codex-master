@@ -13,6 +13,7 @@ import threading
 import pytest
 
 from the_hive import dynamic_teamlead_a3_registry as registry
+from the_hive.codex_usage_credential_authority import ProfileCredentialBinding
 from the_hive.dynamic_teamlead_a3_registry import FleetV2RegistryOperations
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
@@ -22,8 +23,10 @@ from the_hive.fleet_registry import (
     fleet_document,
     normalize_fleet_document,
 )
+from the_hive.fleet_registry_v2_migration import prepare_fleet_registry_v2_migration
 
 from test_dynamic_teamlead_coordinator import account, snapshot as coordination_snapshot
+from test_fleet_root_runtime_host import runtime_principal, stopped_window
 
 
 class InMemoryStore:
@@ -311,6 +314,123 @@ def _root_store(root):
     return registry.RootFleetV2RegistryStore(
         root, expected_lock_identity=_lock_identity(root)
     )
+
+
+@pytest.fixture
+def stopped_registry_migration():
+    host, _, window, source = stopped_window()
+    principal = replace(runtime_principal(), model="gpt-6-sol", reasoning="low")
+    prepared = prepare_fleet_registry_v2_migration(
+        source,
+        expected_generation=source.generation,
+        profile_bindings={
+            principal.account_id: ProfileCredentialBinding(
+                principal.profile_id, principal.credential_binding_id
+            )
+        },
+        runtime_principals=(principal,),
+        quiescence_probe=lambda: host.probe_quiescence(window),
+    )
+    return host, window, prepared
+
+
+def test_root_initializes_the_prepared_pool_without_replacing_its_existing_lock(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+    lock = _lock_identity(pool_state)
+    store = _root_store(pool_state)
+
+    committed = store.initialize_migrated_snapshot(prepared, host=host, window=window)
+
+    assert committed.generation == 18
+    assert sorted(item.account_id for item in committed.accounts) == [
+        "gemini-secondary",
+        "openai-primary",
+    ]
+    assert committed.series == ()
+    assert len(committed.runtime_principals) == 1
+    principal = committed.runtime_principals[0]
+    assert (principal.model, principal.reasoning) == ("gpt-6-sol", "low")
+    assert _root_store(pool_state).load() == committed
+    assert stat.S_IMODE(registry_path.stat().st_mode) == 0o600
+    inode = registry_path.stat().st_ino
+    assert (
+        store.initialize_migrated_snapshot(prepared, host=host, window=window)
+        == committed
+    )
+    assert registry_path.stat().st_ino == inode
+    assert _lock_identity(pool_state) == lock
+
+
+def test_root_initial_migration_keeps_an_existing_registry(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    original = registry_path.read_bytes()
+    inode = registry_path.stat().st_ino
+
+    with pytest.raises(registry.RootFleetV2RegistryError, match="registry_exists"):
+        _root_store(pool_state).initialize_migrated_snapshot(
+            prepared, host=host, window=window
+        )
+
+    assert (
+        registry_path.read_bytes() == original and registry_path.stat().st_ino == inode
+    )
+
+
+def test_root_initial_migration_refuses_a_revoked_quiescence_window(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+    lease = host.begin_lease_or_reservation()
+    host.end_lease_or_reservation(lease)
+
+    with pytest.raises(registry.RootFleetV2RegistryError, match="migration_quiescence"):
+        _root_store(pool_state).initialize_migrated_snapshot(
+            prepared, host=host, window=window
+        )
+
+    assert not registry_path.exists()
+
+
+def test_root_initial_migration_requires_the_sealed_migration(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+
+    with pytest.raises(registry.RootFleetV2RegistryError, match="candidate_invalid"):
+        _root_store(pool_state).initialize_migrated_snapshot(
+            prepared.candidate, host=host, window=window
+        )
+
+    assert not registry_path.exists()
+
+
+def test_root_initial_migration_yields_to_the_current_registry_lock_owner(
+    pool_state, stopped_registry_migration
+):
+    host, window, prepared = stopped_registry_migration
+    registry_path = pool_state / "registry.json"
+    registry_path.unlink()
+    with (pool_state / ".hive-state.lock").open("rb") as owner:
+        fcntl.flock(owner, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(
+            registry.RootFleetV2RegistryError, match="registry_unavailable"
+        ):
+            _root_store(pool_state).initialize_migrated_snapshot(
+                prepared, host=host, window=window
+            )
+
+    assert not registry_path.exists()
 
 
 def test_root_pool_registry_loads_and_commits_the_in_place_document(pool_state):

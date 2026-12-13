@@ -15,7 +15,16 @@ from the_hive.fleet_registry import (
     fleet_document,
     normalize_fleet_document,
 )
-from the_hive.hive.state import HiveStateStore, _ExistingReadContext
+from the_hive.fleet_registry_v2_migration import (
+    RegistryV2MigrationError,
+    _validated_prepared,
+)
+from the_hive.fleet_root_runtime_host import (
+    FleetRootRuntimeHost,
+    FleetRootRuntimeHostError,
+    RootQuiescenceWindow,
+)
+from the_hive.hive.state import HiveStateError, HiveStateStore, _ExistingReadContext
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
@@ -94,6 +103,73 @@ class RootFleetV2RegistryStore:
         return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
+
+    def initialize_migrated_snapshot(
+        self,
+        prepared: object,
+        *,
+        host: FleetRootRuntimeHost,
+        window: RootQuiescenceWindow,
+    ) -> FleetSnapshotV2:
+        """Publish the inactive prepared pool under the existing Root state lock."""
+        try:
+            migration, encoded = _validated_prepared(prepared)
+        except RegistryV2MigrationError:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_candidate_invalid"
+            ) from None
+        if len(encoded) > MAX_DOCUMENT_BYTES:
+            raise RootFleetV2RegistryError("fleet_v2_registry_candidate_invalid")
+        if type(host) is not FleetRootRuntimeHost:
+            raise RootFleetV2RegistryError("fleet_v2_registry_migration_quiescence")
+
+        publication_attempted = False
+        try:
+            # The installed start path also acquires the Registry before the host.
+            with (
+                self._state.existing_pinned_locked(
+                    self._lock_identity, exclusive=True, nonblocking=True
+                ),
+                host._lock,
+            ):
+                if host._probe_quiescence_locked(window) != migration.quiescence_after:
+                    raise RootFleetV2RegistryError(
+                        "fleet_v2_registry_migration_quiescence"
+                    )
+                try:
+                    existing = self._state._read_private_bytes_locked(
+                        _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES, sync=True
+                    )
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                    existing = None
+                if existing is not None and existing != encoded:
+                    raise RootFleetV2RegistryError("fleet_v2_registry_exists")
+                if existing is None:
+                    publication_attempted = True
+                    self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
+                    existing = self._state._read_private_bytes_locked(
+                        _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES, sync=True
+                    )
+                    if existing != encoded:
+                        raise RootFleetV2RegistryError(
+                            "fleet_v2_registry_write_unconfirmed"
+                        )
+                return migration.candidate
+        except FleetRootRuntimeHostError:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_migration_quiescence"
+            ) from None
+        except RootFleetV2RegistryError:
+            raise
+        except (HiveStateError, OSError):
+            reason = (
+                "fleet_v2_registry_write_unconfirmed"
+                if publication_attempted
+                else "fleet_v2_registry_unavailable"
+            )
+            raise RootFleetV2RegistryError(reason) from None
 
     def load(self) -> FleetSnapshotV2:
         with self._lease_current_snapshot(nonblocking=False) as snapshot:
