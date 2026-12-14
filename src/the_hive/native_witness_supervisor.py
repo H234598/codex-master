@@ -167,8 +167,6 @@ class NativeWitnessSupervisor:
     def _retire(self, item: _Registration) -> None:
         if self._registrations.get(item.scope.requester.pid) is item:
             del self._registrations[item.scope.requester.pid]
-            self._selector.unregister(item.scope.requester.pidfd)
-            self._selector.unregister(item.connection)
             item.held.close()
 
     def _discard_pending(self, owner: _Owner) -> None:
@@ -244,21 +242,25 @@ class NativeWitnessSupervisor:
         self._selector.unregister(connection)
         owner.pending = None
         try:
-            with ExitStack() as held:
-                scope = held.enter_context(register_transferred_g5_launch(
+            with ExitStack() as launch, ExitStack() as watches:
+                def prepare(scope: HeldNativeG5Scope) -> None:
+                    item = _Registration(owner, scope, connection, launch)
+                    pidfd = scope.requester.pidfd
+                    self._selector.register(pidfd, selectors.EVENT_READ, ("end", item))
+                    watches.callback(self._selector.unregister, pidfd)
+                    descriptor = connection.fileno()
+                    self._selector.register(descriptor, selectors.EVENT_READ, ("verify", item))
+                    watches.callback(self._selector.unregister, descriptor)
+
+                scope = launch.enter_context(register_transferred_g5_launch(
                     connection, registry=self._registry, owner=owner.process,
-                    authority=owner.authority))
-                item = _Registration(owner, scope, connection, ExitStack())
-                self._selector.register(scope.requester.pidfd, selectors.EVENT_READ, ("end", item))
-                try:
-                    self._selector.register(connection, selectors.EVENT_READ, ("verify", item))
-                except BaseException:
-                    self._selector.unregister(scope.requester.pidfd)
-                    raise
-                item.held = held.pop_all()
+                    authority=owner.authority, prepare=prepare))
+                item = self._selector.get_key(scope.requester.pidfd).data[1]
+                item.held = launch.pop_all()
+                item.held.callback(watches.pop_all().close)
                 self._registrations[scope.requester.pid] = item
-        except NativeBindingError:
-            connection.close()  # No reply and no live registration.
+        except (NativeBindingError, OSError, ValueError, KeyError):
+            connection.close()
 
     def _accept_witness(self) -> None:
         connection = self._accept(self._listener)

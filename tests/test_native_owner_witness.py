@@ -471,7 +471,8 @@ def test_transferred_held_scope_must_fit_the_root_approved_slice(case):
         ])
         with pytest.raises(NativeBindingError, match="native_witness_(request_binding|g5_scope_)"):
             with register_transferred_g5_launch(
-                right, registry=NativeWitnessRegistry(), owner=owner, authority=authority
+                right, registry=NativeWitnessRegistry(), owner=owner, authority=authority,
+                prepare=lambda _scope: pytest.fail("unattested scope reached watcher setup"),
             ):
                 pytest.fail("unattested scope was registered")
         try:

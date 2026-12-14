@@ -5,6 +5,8 @@ import subprocess
 import sys
 import threading
 
+import pytest
+
 from the_hive import native_witness_supervisor as supervised
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess,
@@ -12,7 +14,8 @@ from the_hive.native_owner_witness import (
 )
 
 
-def test_supervisor_retires_each_registration_on_its_original_pidfd(tmp_path, monkeypatch):
+@pytest.mark.parametrize("watch_failure", [False, True])
+def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watch_failure):
     with ExitStack() as cleanup:
         listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
         # Bind relative to avoid the Unix socket path limit under .hive scratch.
@@ -38,12 +41,17 @@ def test_supervisor_retires_each_registration_on_its_original_pidfd(tmp_path, mo
         pinned = NativeWitnessProcess(requester.pid, os.getuid(), os.getgid(), requester_fd)
         held = HeldNativeG5Scope(pinned, "/fixture-only", -1)
         retired = []
+        acknowledged = []
 
         @contextmanager
-        def register(connection, *, registry, owner, authority):
+        def register(connection, *, registry, owner, authority, prepare):
             with connection:
                 assert connection.recv(1) == b"R"
                 with registry.supervise(owner=owner, requester=pinned):
+                    prepare(held)
+                    assert supervisor._selector.get_key(pinned.pidfd).data[0] == "end"
+                    assert supervisor._selector.get_key(connection).data[0] == "verify"
+                    connection.sendall(b"A")
                     yield held
             retired.append(pinned.pid)
 
@@ -53,15 +61,39 @@ def test_supervisor_retires_each_registration_on_its_original_pidfd(tmp_path, mo
         cleanup.callback(os.close, scope_fd)
         supervisor.add_owner(parent, owner=owner, authority=DelegatedNativeG5Slice(
             owner.uid, "/fixture-only", scope_fd))
+        original_register = supervisor._selector.register
+
+        def register_watch(fileobj, events, data=None):
+            if watch_failure and data[0] == "verify":
+                raise OSError("injected verify watch failure")
+            return original_register(fileobj, events, data)
+
+        monkeypatch.setattr(supervisor._selector, "register", register_watch)
+
         def request_channel():
             with _request_registration_channel(child, owner) as channel:
                 channel.sendall(b"R")
+                acknowledged.append(channel.recv(1))
+
         work = threading.Thread(target=request_channel)
         work.start()
         supervisor.step(3)
         supervisor.step(3)
         work.join(timeout=3)
         assert not work.is_alive()
+        if watch_failure:
+            assert acknowledged == [b""]
+            assert supervisor.registration_count == 0
+            with pytest.raises(KeyError):
+                supervisor._selector.get_key(pinned.pidfd)
+            watch_failure = False
+            work = threading.Thread(target=request_channel)
+            work.start()
+            supervisor.step(3)
+            supervisor.step(3)
+            work.join(timeout=3)
+            assert not work.is_alive()
+        assert acknowledged[-1:] == [b"A"]
         assert supervisor.registration_count == 1
         requester.terminate()
         requester.wait(timeout=3)
