@@ -1,3 +1,4 @@
+import array
 from contextlib import ExitStack, contextmanager
 import os
 import socket
@@ -17,16 +18,12 @@ from the_hive.native_owner_witness import (
 
 @pytest.mark.parametrize("watch_failure", [False, True])
 def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watch_failure):
+    monkeypatch.chdir(tmp_path)
     with ExitStack() as cleanup:
         listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
         # Bind relative to avoid the Unix socket path limit under .hive scratch.
         path = tmp_path / "witness"
-        previous = os.getcwd()
-        try:
-            os.chdir(tmp_path)
-            listener.bind("witness")
-        finally:
-            os.chdir(previous)
+        listener.bind("witness")
         listener.listen()
         parent, child = open_registration_control_pair()
         cleanup.enter_context(parent)
@@ -45,9 +42,10 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
         acknowledged = []
 
         @contextmanager
-        def register(connection, *, registry, owner, authority, prepare):
+        def register(connection, *, registry, owner, authority, prepare, query):
             with connection:
-                assert connection.recv(1) == b"R"
+                assert query.payload == b"R" * authority.registration_frame_size
+                assert len(query.received) == 3
                 with registry.supervise(owner=owner, requester=pinned):
                     with ExitStack() as watchers:
                         watchers.callback(prepare(held))
@@ -61,8 +59,8 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
         supervisor = cleanup.enter_context(supervised.NativeWitnessSupervisor(listener))
         scope_fd = os.open("/sys/fs/cgroup", os.O_RDONLY | os.O_DIRECTORY)
         cleanup.callback(os.close, scope_fd)
-        supervisor.add_owner(parent, owner=owner, authority=DelegatedNativeG5Slice(
-            owner.uid, "/fixture-only", scope_fd))
+        authority = DelegatedNativeG5Slice(owner.uid, "/fixture-only", scope_fd)
+        supervisor.add_owner(parent, owner=owner, authority=authority)
         original_register = supervisor._selector.register
 
         reject_offer = False
@@ -76,17 +74,36 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
 
         monkeypatch.setattr(supervisor._selector, "register", register_watch)
 
-        def request_channel():
+        finish_frame = threading.Event()
+        frame = b"R" * authority.registration_frame_size
+
+        def request_channel(*, fragmented=False):
             try:
                 channel = cleanup.enter_context(_request_registration_channel(child, owner))
-                channel.sendall(b"R")
+                chunk = frame[:1] if fragmented else frame
+                assert channel.sendmsg([chunk], [
+                    (socket.SOL_SOCKET, socket.SCM_RIGHTS,
+                     array.array("i", [requester_fd, scope_fd, scope_fd])),
+                ]) == len(chunk)
+                if fragmented:
+                    assert finish_frame.wait(3)
+                    channel.sendall(frame[1:])
                 acknowledged.append(channel.recv(1))
             except NativeBindingError:
                 acknowledged.append(None)
 
-        work = threading.Thread(target=request_channel)
+        work = threading.Thread(target=request_channel, kwargs={"fragmented": True})
         work.start()
         supervisor.step(3)
+        supervisor.step(3)
+        assert supervisor._owners[owner.pid].query.payload == b"R"
+        assert supervisor.registration_count == 0
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stranger:
+            stranger.settimeout(.2)
+            stranger.connect("witness")
+            supervisor.step(2)
+            assert stranger.recv(1) == b""
+        finish_frame.set()
         supervisor.step(3)
         work.join(timeout=3)
         assert not work.is_alive()

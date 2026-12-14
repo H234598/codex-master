@@ -14,7 +14,8 @@ import time
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
-    NativeWitnessRegistry, _live_identity, offer_registration_channel, pin_native_mcp_requester,
+    NativeWitnessRegistry, _PinQuery, _VERIFY_NONCE_SIZE,
+    _live_identity, offer_registration_channel, pin_native_mcp_requester,
     register_transferred_g5_launch, verify_registered_executable,
 )
 
@@ -29,7 +30,7 @@ class _Owner:
     control: socket.socket
     held: ExitStack
     pending: socket.socket | None = None
-    expires: float = 0.0
+    query: _PinQuery | None = None
 
 
 @dataclass
@@ -38,6 +39,7 @@ class _Registration:
     scope: HeldNativeG5Scope
     connection: socket.socket
     held: ExitStack
+    query: _PinQuery | None = None
 
 
 McpOwnerLauncher = Callable[
@@ -71,7 +73,7 @@ class NativeWitnessSupervisor:
         self._registry = NativeWitnessRegistry()
         self._owners: dict[int, _Owner] = {}
         self._registrations: dict[int, _Registration] = {}
-        self._witnesses: dict[socket.socket, float] = {}
+        self._witnesses: dict[socket.socket, _PinQuery] = {}
         self._mcp_ingress: _McpIngress | None = None
 
     def __enter__(self) -> NativeWitnessSupervisor:
@@ -167,6 +169,8 @@ class NativeWitnessSupervisor:
     def _retire(self, item: _Registration) -> None:
         if self._registrations.get(item.scope.requester.pid) is item:
             del self._registrations[item.scope.requester.pid]
+            if item.query is not None:
+                item.query.close()
             item.held.close()
 
     def _discard_pending(self, owner: _Owner) -> None:
@@ -174,6 +178,9 @@ class NativeWitnessSupervisor:
             self._selector.unregister(owner.pending)
             owner.pending.close()
             owner.pending = None
+        if owner.query is not None:
+            owner.query.close()
+            owner.query = None
 
     def _close_control(self, owner: _Owner) -> None:
         self._discard_pending(owner)
@@ -211,7 +218,7 @@ class NativeWitnessSupervisor:
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.pending is not None:
-            if owner.expires > time.monotonic():
+            if owner.query is not None and owner.query.deadline > time.monotonic():
                 self._close_control(owner)
                 return
             self._discard_pending(owner)
@@ -229,7 +236,10 @@ class NativeWitnessSupervisor:
                 )
                 if fresh is not None:
                     owner.pending = fresh
-                    owner.expires = time.monotonic() + _WINDOW_SECONDS
+                    owner.query = _PinQuery(
+                        owner.process.record, time.monotonic() + _WINDOW_SECONDS,
+                        owner.authority.registration_frame_size, (3, 4),
+                    )
                     watch.pop_all()
         except (NativeBindingError, OSError, ValueError, KeyError):
             # offer_registration_channel already closed its end. epoll still
@@ -237,10 +247,20 @@ class NativeWitnessSupervisor:
             self._selector.unregister(descriptor)
 
     def _activate(self, owner: _Owner, connection: socket.socket) -> None:
-        if owner.pending is not connection:
+        query = owner.query
+        if owner.pending is not connection or query is None:
+            return
+        try:
+            if query.size > 4096:
+                raise NativeBindingError("native_witness_g5_scope_path")
+            if not query.read(connection):
+                return
+        except (NativeBindingError, OSError):
+            self._discard_pending(owner)
             return
         self._selector.unregister(connection)
         owner.pending = None
+        owner.query = None
         try:
             with ExitStack() as launch:
                 def prepare(scope: HeldNativeG5Scope) -> Callable[[], None]:
@@ -256,19 +276,24 @@ class NativeWitnessSupervisor:
 
                 scope = launch.enter_context(register_transferred_g5_launch(
                     connection, registry=self._registry, owner=owner.process,
-                    authority=owner.authority, prepare=prepare))
+                    authority=owner.authority, prepare=prepare, query=query))
                 item = self._selector.get_key(scope.requester.pidfd).data[1]
                 item.held = launch.pop_all()
                 self._registrations[scope.requester.pid] = item
         except (NativeBindingError, OSError, ValueError, KeyError):
             connection.close()
+        finally:
+            query.close()
 
     def _accept_witness(self) -> None:
         connection = self._accept(self._listener)
         if connection is None:
             return
-        if (len(self._witnesses) >= _WITNESS_BACKLOG
-                or not self._registry.accepts_requester(connection)):
+        if len(self._witnesses) >= _WITNESS_BACKLOG:
+            connection.close()
+            return
+        requester = self._registry.request_peer(connection)
+        if requester is None:
             connection.close()
             return
         try:
@@ -276,27 +301,68 @@ class NativeWitnessSupervisor:
         except (OSError, ValueError, KeyError):
             connection.close()
             return
-        self._witnesses[connection] = time.monotonic() + _WINDOW_SECONDS
+        self._witnesses[connection] = _PinQuery(
+            requester.record, time.monotonic() + _WINDOW_SECONDS)
 
     def _close_witness(self, connection: socket.socket) -> None:
-        if self._witnesses.pop(connection, None) is not None:
+        query = self._witnesses.pop(connection, None)
+        if query is not None:
             self._selector.unregister(connection)
             connection.close()
+            query.close()
+
+    def _answer_witness(self, connection: socket.socket) -> None:
+        query = self._witnesses[connection]
+        try:
+            if not query.read(connection):
+                return
+        except (NativeBindingError, OSError):
+            self._close_witness(connection)
+            return
+        self._selector.unregister(connection)
+        del self._witnesses[connection]
+        try:
+            self._registry.answer(connection, query=query)
+        except NativeBindingError:
+            pass
+        finally:
+            query.close()
+
+    def _verify(self, item: _Registration) -> None:
+        query = item.query
+        if query is None:
+            query = _PinQuery(item.owner.process.record, time.monotonic() + _WINDOW_SECONDS,
+                              _VERIFY_NONCE_SIZE, (0,))
+            item.query = query
+        try:
+            if query.read(item.connection):
+                verify_registered_executable(
+                    item.connection, owner=item.owner.process, scope=item.scope, query=query,
+                )
+                item.query = None
+        except (NativeBindingError, OSError):
+            self._retire(item)
 
     def step(self, timeout: float | None = None) -> None:
         now = time.monotonic()
         deadlines = []
         for owner in self._owners.values():
-            if owner.pending is not None:
-                if owner.expires <= now:
+            if owner.query is not None:
+                if owner.query.deadline <= now:
                     self._discard_pending(owner)
                 else:
-                    deadlines.append(owner.expires)
-        for connection, expires in tuple(self._witnesses.items()):
-            if expires <= now:
+                    deadlines.append(owner.query.deadline)
+        for item in tuple(self._registrations.values()):
+            if item.query is not None:
+                if item.query.deadline <= now:
+                    self._retire(item)
+                else:
+                    deadlines.append(item.query.deadline)
+        for connection, query in tuple(self._witnesses.items()):
+            if query.deadline <= now:
                 self._close_witness(connection)
             else:
-                deadlines.append(expires)
+                deadlines.append(query.deadline)
         if deadlines:
             bound = max(0.0, min(deadlines) - now)
             timeout = bound if timeout is None else min(timeout, bound)
@@ -316,29 +382,14 @@ class NativeWitnessSupervisor:
                 self._accept_mcp(self._mcp_ingress)
             elif (kind == "verify"
                   and self._registrations.get(target.scope.requester.pid) is target):
-                try:
-                    verify_registered_executable(target.connection, owner=target.owner.process,
-                                                 scope=target.scope)
-                except NativeBindingError:
-                    self._retire(target)
+                self._verify(target)
             elif kind == "witness" and target in self._witnesses:
-                if self._witnesses[target] <= time.monotonic():
-                    self._close_witness(target)
-                    continue
-                self._selector.unregister(target)
-                del self._witnesses[target]
-                try:
-                    self._registry.answer(target)
-                except NativeBindingError:
-                    pass  # The registry closes rejected connections.
+                self._answer_witness(target)
             elif kind in {"control", "register"} and self._owners.get(target.process.pid) is target:
                 if kind == "control" and target.control.fileno() >= 0:
                     self._offer(target, key.fd)
                 elif kind == "register":
-                    if target.expires <= time.monotonic():
-                        self._discard_pending(target)
-                    else:
-                        self._activate(target, key.fileobj)
+                    self._activate(target, key.fileobj)
 
     def run(self) -> None:
         while self._owners or self._mcp_ingress is not None:

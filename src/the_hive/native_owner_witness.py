@@ -142,51 +142,82 @@ def pin_native_mcp_requester(connection: socket.socket, *, uid: int) -> Iterator
         yield peer
 
 
-def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
-                       deadline: float, received: list[int], *,
-                       record_size: int = _RECORD.size, descriptor_count: int = 1,
-                       alternate_descriptor_count: int | None = None) -> bytes:
-    counts = {descriptor_count}
-    if alternate_descriptor_count is not None:
-        counts.add(alternate_descriptor_count)
-    payload = bytearray()
-    while len(payload) < record_size:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        connection.settimeout(remaining)
-        chunk, ancillary, flags, _ = connection.recvmsg(
-            record_size + 1 - len(payload), _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
+@dataclass
+class _PinQuery:
+    sender: bytes
+    deadline: float
+    size: int = _RECORD.size
+    counts: tuple[int, ...] = (1,)
+    payload: bytearray = field(default_factory=bytearray)
+    received: list[int] = field(default_factory=list)
+
+    def read(self, connection: socket.socket, *, wait: bool = False) -> bool:
+        remaining = _control_remaining(self.deadline)
+        if wait:
+            connection.settimeout(remaining)
+        options = socket.MSG_CMSG_CLOEXEC
+        if not wait:
+            connection.setblocking(False)
+            options |= socket.MSG_DONTWAIT
+        try:
+            chunk, ancillary, flags, _ = connection.recvmsg(
+                self.size + 1 - len(self.payload), _CONTROL_BYTES, options)
+        except BlockingIOError:
+            if wait:
+                raise
+            return False
         observed = []
         unexpected = False
         for level, kind, value in ancillary:
             if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
                 rights = array.array("i")
                 rights.frombytes(value[:len(value) - len(value) % _FD_BYTES])
-                received.extend(rights)
-                unexpected |= (bool(payload) or len(value) % _FD_BYTES != 0
-                               or len(rights) not in counts)
+                self.received.extend(rights)
+                unexpected |= (bool(self.payload) or len(value) % _FD_BYTES != 0
+                               or len(rights) not in self.counts)
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
                 observed.append(value)
             else:
                 unexpected = True
         if (not chunk or unexpected or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                or observed != [requester.record] or len(received) not in counts):
+                or observed != [self.sender] or len(self.received) not in self.counts):
             raise NativeBindingError("native_witness_request_binding")
-        payload.extend(chunk)
-    if len(payload) != record_size:
-        raise NativeBindingError("native_witness_request_size")
-    return bytes(payload)
+        self.payload.extend(chunk)
+        if len(self.payload) > self.size:
+            raise NativeBindingError("native_witness_request_size")
+        return len(self.payload) == self.size
+
+    def close(self) -> None:
+        while self.received:
+            os.close(self.received.pop())
+
+
+def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
+                       deadline: float, received: list[int], *,
+                       record_size: int = _RECORD.size, descriptor_count: int = 1,
+                       alternate_descriptor_count: int | None = None,
+                       query: _PinQuery | None = None) -> bytes:
+    counts = ((descriptor_count,) if alternate_descriptor_count is None
+              else (descriptor_count, alternate_descriptor_count))
+    if query is None:
+        query = _PinQuery(requester.record, deadline, record_size, counts, received=received)
+        while not query.read(connection, wait=True):
+            pass
+    else:
+        if (query.sender != requester.record or len(query.payload) != record_size
+                or len(query.received) not in counts):
+            raise NativeBindingError("native_witness_request_binding")
+        received.extend(query.received)
+        query.received.clear()
+    return bytes(query.payload)
 
 
 def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
                      deadline: float, *, held_group: bytes = b"",
                      scope_fd: int | None = None, executable_fd: int | None = None,
-                     presentation_fd: int | None = None) -> None:
-    remaining = deadline - time.monotonic()
-    if remaining <= 0:
-        raise TimeoutError
-    connection.settimeout(remaining)
+                     presentation_fd: int | None = None, wait: bool = True) -> None:
+    remaining = _control_remaining(deadline)
+    connection.settimeout(remaining if wait else 0)
     descriptors = [fd for fd in (process.pidfd, scope_fd, executable_fd, presentation_fd) if fd is not None]
     sent = connection.sendmsg([process.record, held_group], [
         (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors)),
@@ -198,7 +229,7 @@ def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
 
 
 def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessProcess,
-                         owner: NativeWitnessProcess) -> None:
+                         owner: NativeWitnessProcess, query: _PinQuery | None = None) -> None:
     """Reply for one supervisor-held pair only and close the one-shot channel.
 
     The root listener must enable SO_PASSCRED before accepting connections.
@@ -206,7 +237,7 @@ def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessP
     supervisor's responsibility. The proposed PID and FD do not register it.
     """
     received: list[int] = []
-    deadline = time.monotonic() + _DEADLINE_SECONDS
+    deadline = query.deadline if query is not None else time.monotonic() + _DEADLINE_SECONDS
     try:
         with connection:
             _live_identity(requester.pidfd, requester.pid)
@@ -214,13 +245,13 @@ def reply_to_pin_request(connection: socket.socket, *, requester: NativeWitnessP
                     or connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
                                              _RECORD.size) != requester.record):
                 raise NativeBindingError("native_witness_requester")
-            raw = _receive_pin_query(connection, requester, deadline, received)
+            raw = _receive_pin_query(connection, requester, deadline, received, query=query)
             if (raw != owner.record
                     or _live_identity(received[0], owner.pid)
                     != _live_identity(owner.pidfd, owner.pid)):
                 raise NativeBindingError("native_witness_owner")
             _live_identity(requester.pidfd, requester.pid)
-            _send_pin_record(connection, owner, deadline)
+            _send_pin_record(connection, owner, deadline, wait=query is None)
     except (OSError, ValueError, struct.error) as exc:
         raise NativeBindingError("native_witness_io") from exc
     finally:
@@ -285,23 +316,23 @@ class NativeWitnessRegistry:
             raise NativeBindingError("native_witness_unregistered")
         return pair
 
-    def accepts_requester(self, connection: socket.socket) -> bool:
+    def request_peer(self, connection: socket.socket) -> NativeWitnessProcess | None:
         """Cheap kernel-peer filter before admitting a socket to the poll set."""
         try:
             pair = self._peer_pair(connection)
             if not pair.use.acquire(blocking=False):
-                return False
+                return None
             try:
                 if not pair.live:
-                    return False
+                    return None
                 _live_identity(pair.requester.pidfd, pair.requester.pid)
-                return True
+                return pair.requester
             finally:
                 pair.use.release()
         except (OSError, NativeBindingError):
-            return False
+            return None
 
-    def answer(self, connection: socket.socket) -> None:
+    def answer(self, connection: socket.socket, *, query: _PinQuery | None = None) -> None:
         """Select from kernel credentials only, then revalidate against the pin."""
         with connection:
             pair = self._peer_pair(connection)
@@ -312,7 +343,8 @@ class NativeWitnessRegistry:
             try:
                 if not pair.live:
                     raise NativeBindingError("native_witness_unregistered")
-                reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner)
+                reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner,
+                                     query=query)
             finally:
                 pair.use.release()
 
@@ -494,6 +526,7 @@ def register_transferred_g5_launch(
     connection: socket.socket, *, registry: NativeWitnessRegistry,
     owner: NativeWitnessProcess, authority: DelegatedNativeG5Slice,
     prepare: Callable[[HeldNativeG5Scope], Callable[[], None]],
+    query: _PinQuery | None = None,
 ) -> Iterator[HeldNativeG5Scope]:
     """Bind the existing G5 launch handles from the protected MCP peer.
 
@@ -501,7 +534,7 @@ def register_transferred_g5_launch(
     has no registration operation; only the private launch channel enters here.
     """
     received: list[int] = []
-    deadline = time.monotonic() + _DEADLINE_SECONDS
+    deadline = query.deadline if query is not None else time.monotonic() + _DEADLINE_SECONDS
     try:
         with ExitStack() as launch:
             try:
@@ -519,7 +552,7 @@ def register_transferred_g5_launch(
                 raw = _receive_pin_query(
                     connection, owner, deadline, received,
                     record_size=authority.registration_frame_size, descriptor_count=3,
-                    alternate_descriptor_count=4)
+                    alternate_descriptor_count=4, query=query)
                 requester = NativeWitnessProcess(*_RECORD.unpack_from(raw), received[0])
                 group = raw[_RECORD.size:].decode("ascii")
                 held = authority.bind(owner, requester, group, received[1])
@@ -534,7 +567,7 @@ def register_transferred_g5_launch(
                 _live_identity(owner.pidfd, owner.pid)
                 launch.enter_context(registry.supervise(requester=requester, owner=owner))
                 launch.callback(prepare(held))
-                _send_pin_record(connection, requester, deadline)
+                _send_pin_record(connection, requester, deadline, wait=query is None)
             except (OSError, ValueError, struct.error) as exc:
                 raise NativeBindingError("native_witness_registration_io") from exc
             yield held
@@ -547,20 +580,24 @@ _VERIFY_NONCE_SIZE = 16
 
 
 def verify_registered_executable(connection: socket.socket, *, owner: NativeWitnessProcess,
-                                 scope: HeldNativeG5Scope) -> None:
+                                 scope: HeldNativeG5Scope, query: _PinQuery | None = None) -> None:
     """Revalidate only this already registered launch and echo its fresh challenge."""
     received: list[int] = []
-    deadline = time.monotonic() + _DEADLINE_SECONDS
+    deadline = query.deadline if query is not None else time.monotonic() + _DEADLINE_SECONDS
     try:
         nonce = _receive_pin_query(connection, owner, deadline, received,
-                                   record_size=_VERIFY_NONCE_SIZE, descriptor_count=0)
+                                   record_size=_VERIFY_NONCE_SIZE, descriptor_count=0, query=query)
         _live_identity(owner.pidfd, owner.pid)
         if scope.executable is None:
             raise NativeBindingError("native_witness_original_executable")
         scope.verify_executable(scope.executable)
         _live_identity(owner.pidfd, owner.pid)
-        connection.settimeout(_control_remaining(deadline))
-        connection.sendall(nonce)
+        remaining = _control_remaining(deadline)
+        if query is None:
+            connection.settimeout(remaining)
+            connection.sendall(nonce)
+        elif connection.send(nonce, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(nonce):
+            raise NativeBindingError("native_witness_response_size")
     except (OSError, ValueError, struct.error) as exc:
         raise NativeBindingError("native_witness_executable_verification") from exc
     finally:
