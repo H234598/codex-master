@@ -287,7 +287,7 @@ from the_hive.fleet_runners import (
     probe_provider_models,
     validate_gemini_probe_model,
 )
-from the_hive.masterjet_runtime import MasterjetRuntime
+from the_hive.masterjet_runtime import DynamicTeamleadStartControl, MasterjetRuntime
 from the_hive.selection import (
     AdmissionMode,
     AdmissionPolicy,
@@ -343,6 +343,10 @@ from the_hive.hive.dispatch import (
     request_cooperative_pause,
 )
 from the_hive.hive.events import HiveEventError, HiveEventStore
+from the_hive.fleet_legacy_admission_fence import (
+    LegacyAdmissionFenceError,
+    lease_legacy_admission_fence,
+)
 from the_hive.hive.hourly_probe import probe_capacity_lock, read_probe_gate
 from the_hive.hive.messages import HiveMessage
 from the_hive.hive.repositories import (
@@ -412,6 +416,8 @@ LEGACY_STATE_ROOT = Path("~/.local/state/codex-agent-mcp").expanduser()
 RAW_DIR = STATE_ROOT / "raw"
 META_DIR = STATE_ROOT / "meta"
 LOCK_DIR = STATE_ROOT / "locks"
+_PID1_MOUNTINFO = Path("/proc/1/mountinfo")
+_LEGACY_V2_ADMISSION_MOUNT = b"/run/the-hive-home-broker/legacy-admission.lock"
 LEASE_DIR = STATE_ROOT / "leases"
 ASSIGNMENT_LOG = STATE_ROOT / "assignments.jsonl"
 SELECTOR_POLICY_FILE = STATE_ROOT / "selector-policy.json"
@@ -8364,6 +8370,18 @@ def spawn_error_details(
     """Translate stable admission codes into data-sparse operator errors."""
 
     configured = {
+        "legacy_v2_admission_held": (
+            "Der Legacy-Start ist während der V2-Übergabe gesperrt",
+            "PID 1 hält die vorbereitete V2-Startsperre.",
+            "Bestehende Legacy-Zuweisungen können abgeschlossen werden.",
+            "Der Root-Owner gibt den Start nach der geprüften Rücknahme frei.",
+        ),
+        "legacy_v2_admission_unavailable": (
+            "Die Legacy-Startsperre kann nicht geprüft werden",
+            "Die Mountsicht von PID 1 ist nicht lesbar.",
+            "Neue Legacy-Starts bleiben bis zur bestätigten Prüfung gesperrt.",
+            "Die Hostbindung der laufenden Hive-Instanz prüfen.",
+        ),
         "resource_monitor_warming": (
             "Ressourcenmonitor waermt auf",
             "Vollstaendige V2-Ressourcenevidenz ist noch nicht verfuegbar.",
@@ -8666,6 +8684,19 @@ def _resource_admission_decision(
     return result
 
 
+def _legacy_v2_admission_reason() -> str | None:
+    """Observe the install owner's boot mount independently of the Legacy lock name."""
+    try:
+        with _PID1_MOUNTINFO.open("rb") as mounts:
+            for line in mounts:
+                fields = line.split(maxsplit=5)
+                if len(fields) >= 5 and fields[4] == _LEGACY_V2_ADMISSION_MOUNT:
+                    return "legacy_v2_admission_held"
+    except OSError:
+        return "legacy_v2_admission_unavailable"
+    return None
+
+
 def spawn_admission_decision(
     required_slots: int = 1,
     *,
@@ -8684,6 +8715,11 @@ def spawn_admission_decision(
         minimum=1,
         maximum=MAX_SPAWN_REQUESTED_SLOTS,
     )
+    legacy_admission = _legacy_v2_admission_reason()
+    if legacy_admission is not None:
+        return _admission_result(
+            required_slots=required_slots, allowed=False, reason_codes=[legacy_admission]
+        )
     scope = (
         _resource_gate_composer_scope()
         if enforce_pressure
@@ -40364,6 +40400,16 @@ def native_agent_registry_lock(
 
 
 @contextlib.contextmanager
+def _legacy_capacity_lease() -> Iterator[None]:
+    with contextlib.ExitStack() as lease:
+        try:
+            lease.enter_context(lease_legacy_admission_fence())
+        except LegacyAdmissionFenceError as error:
+            raise AgentError(str(error)) from error
+        yield
+
+
+@contextlib.contextmanager
 def spawn_admission_lock() -> Any:
     held_locks = _SPAWN_ADMISSION_LOCK_STACK.get()
     if "spawn-admission" in held_locks:
@@ -40372,7 +40418,7 @@ def spawn_admission_lock() -> Any:
     ensure_private_dir(STATE_ROOT)
     ensure_private_dir(LOCK_DIR)
     lock_path = LOCK_DIR / "spawn-admission.lock"
-    with open_private_regular_update(lock_path) as fh:
+    with _legacy_capacity_lease(), open_private_regular_update(lock_path) as fh:
         try:
             fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
         except OSError as exc:
@@ -42244,6 +42290,7 @@ def handle_rpc(
     *,
     enforce_master_role: bool = False,
     autonomous_runtime_surface: bool = False,
+    runtime: MasterjetRuntime | None = None,
 ) -> dict[str, Any] | None:
     if not isinstance(msg, dict):
         raise AgentError("RPC message must be an object")
@@ -42351,15 +42398,37 @@ def handle_rpc(
                 raise MasterjetAdminError(
                     problem.code, public_admin_result(problem)
                 ) from None
-            payload = (
-                runtime_status()
-                if name == "runtime_status"
-                else (
-                    call_tool(name, args, principal_class=principal_class)
-                    if principal_class is not None
-                    else call_tool(name, args)
-                )
-            )
+            if name == "runtime_status":
+                payload = runtime_status()
+            elif name == "dynamic_teamlead_start":
+                # The gateway lease is local to this process. A Live Control
+                # trigger still requires the regular, current Queen check.
+                if principal_class != "koenigin":
+                    raise AgentError("verified Queen role required")
+                if message_id is None:
+                    return reply(rpc_error(message_id, -32600, "Invalid Request"))
+                if runtime is None:
+                    from the_hive.dynamic_teamlead_gateway_mcp import (
+                        lease_installed_gateway_start_control,
+                    )
+
+                    with lease_installed_gateway_start_control() as gateway:
+                        payload = call_tool(
+                            name,
+                            args,
+                            principal_class=principal_class,
+                            runtime=(
+                                MasterjetRuntime(gateway) if gateway is not None else None
+                            ),
+                        )
+                else:
+                    payload = call_tool(
+                        name, args, principal_class=principal_class, runtime=runtime
+                    )
+            elif principal_class is not None:
+                payload = call_tool(name, args, principal_class=principal_class)
+            else:
+                payload = call_tool(name, args)
             text = json.dumps(payload, indent=2, sort_keys=True)
             return reply(
                 rpc_result(
@@ -42762,8 +42831,14 @@ def _sterile_runtime_surface_response(
     return rpc_error(message_id, -32000, "teamleader authorization required")
 
 
-def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
-    """Serve MCP with a startup inventory scoped to this server lifetime."""
+def serve_mcp(
+    *,
+    autonomous_runtime_surface: bool = False,
+    dynamic_teamlead_control_lease: (
+        contextlib.AbstractContextManager[DynamicTeamleadStartControl] | None
+    ) = None,
+) -> int:
+    """Serve MCP and borrow any prepared gateway only for this server lifetime."""
 
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
@@ -42775,13 +42850,22 @@ def serve_mcp(*, autonomous_runtime_surface: bool = False) -> int:
                 pass
         from the_hive.native_owner_dispatch import native_owner_scope
         with native_owner_scope():
-            return _serve_mcp_impl(autonomous_runtime_surface=autonomous_runtime_surface)
+            if autonomous_runtime_surface or dynamic_teamlead_control_lease is None:
+                return _serve_mcp_impl(
+                    autonomous_runtime_surface=autonomous_runtime_surface
+                )
+            with dynamic_teamlead_control_lease as control:
+                return _serve_mcp_impl(runtime=MasterjetRuntime(control))
     finally:
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
 
 
-def _serve_mcp_impl(*, autonomous_runtime_surface: bool = False) -> int:
+def _serve_mcp_impl(
+    *,
+    autonomous_runtime_surface: bool = False,
+    runtime: MasterjetRuntime | None = None,
+) -> int:
     global _FLEET_STARTUP_ERROR
     initialized_regular_surface = False
     while True:
@@ -42802,7 +42886,11 @@ def _serve_mcp_impl(*, autonomous_runtime_surface: bool = False) -> int:
                     _FLEET_STARTUP_ERROR = None
                     _publish_startup_fleet_inventory()
                     initialized_regular_surface = True
-                response = handle_rpc(msg, enforce_master_role=True)
+                response = (
+                    handle_rpc(msg, enforce_master_role=True, runtime=runtime)
+                    if runtime is not None
+                    else handle_rpc(msg, enforce_master_role=True)
+                )
             if response is not None:
                 write_message(response)
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -45266,12 +45354,16 @@ def _require_hive_probe_result(
 
 
 def require_hive_probe_for_spawn(*, operation: str) -> Mapping[str, object]:
-    """Fail closed from the canonical persisted probe record."""
+    """Require the persisted health record and an open Legacy admission."""
 
-    try:
-        gate = read_probe_gate()
-    except Exception:
-        gate = None
+    legacy_admission = _legacy_v2_admission_reason()
+    if legacy_admission is not None:
+        gate = {"allowed": False, "reason_code": legacy_admission, "raw_output": PATH_NOT_RETURNED}
+    else:
+        try:
+            gate = read_probe_gate()
+        except Exception:
+            gate = None
     return _require_hive_probe_result(operation=operation, gate=gate)
 
 
@@ -45292,20 +45384,13 @@ def hive_capacity_probe_guard(operation: str) -> Any:
     state, so red/stale publication cannot race an admitted sink.
     """
 
-    try:
-        capacity_lock = probe_capacity_lock()
-        capacity_lock.__enter__()
-    except (OSError, ValueError):
-        _require_hive_probe_result(operation=operation, gate=None)
-        raise AssertionError("unreachable")
-    try:
+    with _legacy_capacity_lease(), contextlib.ExitStack() as lease:
         try:
-            gate = read_probe_gate()
-        except Exception:
-            gate = None
-        yield _require_hive_probe_result(operation=operation, gate=gate)
-    finally:
-        capacity_lock.__exit__(*sys.exc_info())
+            lease.enter_context(probe_capacity_lock())
+        except (OSError, ValueError):
+            _require_hive_probe_result(operation=operation, gate=None)
+            raise AssertionError("unreachable")
+        yield require_hive_probe_for_spawn(operation=operation)
 
 
 def _runtime_decision(allowed: bool, reason_code: str) -> RuntimeGateDecision:

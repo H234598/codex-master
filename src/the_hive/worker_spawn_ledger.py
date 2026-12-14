@@ -160,6 +160,92 @@ _NEXT_PHASES: Final = {
 }
 
 
+_NEXT_COMPENSATION: Final = {
+    CompensationStatusV1.REGISTRY_RELEASE_PENDING: frozenset(
+        {
+            CompensationStatusV1.REGISTRY_RELEASED,
+            CompensationStatusV1.QUARANTINED,
+        }
+    ),
+    CompensationStatusV1.REGISTRY_RELEASED: frozenset(
+        {
+            CompensationStatusV1.COMPENSATED,
+            CompensationStatusV1.HOME_RELEASE_FAILED,
+            CompensationStatusV1.LEASE_RELEASE_FAILED,
+            CompensationStatusV1.QUARANTINED,
+        }
+    ),
+    CompensationStatusV1.HOME_RELEASE_FAILED: frozenset(
+        {CompensationStatusV1.QUARANTINED}
+    ),
+    CompensationStatusV1.LEASE_RELEASE_FAILED: frozenset(
+        {CompensationStatusV1.QUARANTINED}
+    ),
+}
+
+_FAILURE_ORIGINS: Final = {
+    WorkerFailureCodeV1.PRE_A3_FAILURE: WorkerFailureOriginV1.PRE_A3,
+    WorkerFailureCodeV1.A3_EXECUTION_FAILED_OR_UNKNOWN: (
+        WorkerFailureOriginV1.A3_ENTERED
+    ),
+    WorkerFailureCodeV1.START_STATE_UNKNOWN: (WorkerFailureOriginV1.RECOVERY_UNKNOWN),
+}
+
+_RESUME_BIND_PHASES: Final = frozenset(
+    {
+        SpawnPhase.LEASE_RESERVED,
+        SpawnPhase.PROJECTED,
+        SpawnPhase.HOME_COMMITTED,
+        SpawnPhase.REGISTRY_RESERVED,
+        SpawnPhase.START_GRANTED,
+        SpawnPhase.RUNNING,
+        SpawnPhase.DRAINING,
+    }
+)
+
+
+def _initial_compensation_status(
+    failure_code: WorkerFailureCodeV1,
+    origin: WorkerFailureOriginV1,
+) -> CompensationStatusV1:
+    if origin is not _FAILURE_ORIGINS[failure_code]:
+        raise SpawnDenied("primary failure binding denied")
+    if origin is WorkerFailureOriginV1.PRE_A3:
+        return CompensationStatusV1.REGISTRY_RELEASE_PENDING
+    return CompensationStatusV1.QUARANTINED
+
+
+def _require_failure_journal_for_phase(
+    current: WorkerSpawnTicketV2,
+    phase: SpawnPhase,
+    failure_journal: WorkerFailureJournalV1 | None,
+) -> None:
+    if (
+        phase is SpawnPhase.ROLLED_BACK
+        and failure_journal is not None
+        and (
+            failure_journal.ledger_revision != current.ledger_revision
+            or failure_journal.fence_epoch != current.fence_epoch
+            or failure_journal.primary_failure_origin
+            is not WorkerFailureOriginV1.PRE_A3
+            or failure_journal.compensation_status
+            is not CompensationStatusV1.COMPENSATED
+        )
+    ):
+        raise SpawnDenied("rollback failure journal denied")
+    if (
+        phase is SpawnPhase.QUARANTINED
+        and failure_journal is not None
+        and (
+            failure_journal.ledger_revision != current.ledger_revision
+            or failure_journal.fence_epoch != current.fence_epoch
+            or failure_journal.compensation_status
+            is not CompensationStatusV1.QUARANTINED
+        )
+    ):
+        raise SpawnDenied("quarantine failure journal denied")
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class LedgerRevision(_RedactedNonSerializable):
     value: int
@@ -671,21 +757,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         if self._find_failure_journal(state, current.ticket_id) is not None:
             raise SpawnDenied("failure journal replay")
 
-        expected_origin = {
-            WorkerFailureCodeV1.PRE_A3_FAILURE: WorkerFailureOriginV1.PRE_A3,
-            WorkerFailureCodeV1.A3_EXECUTION_FAILED_OR_UNKNOWN: (
-                WorkerFailureOriginV1.A3_ENTERED
-            ),
-            WorkerFailureCodeV1.START_STATE_UNKNOWN: (
-                WorkerFailureOriginV1.RECOVERY_UNKNOWN
-            ),
-        }[primary_failure_code]
-        if primary_failure_origin is not expected_origin:
-            raise SpawnDenied("primary failure binding denied")
-        if primary_failure_origin is WorkerFailureOriginV1.PRE_A3:
-            if compensation_status is not CompensationStatusV1.REGISTRY_RELEASE_PENDING:
-                raise SpawnDenied("invalid initial compensation status")
-        elif compensation_status is not CompensationStatusV1.QUARANTINED:
+        if compensation_status is not _initial_compensation_status(
+            primary_failure_code, primary_failure_origin
+        ):
             raise SpawnDenied("invalid initial compensation status")
 
         advanced = self._advance_ticket(current)
@@ -737,28 +811,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         ):
             raise SpawnDenied("failure journal drift")
 
-        allowed_statuses = {
-            CompensationStatusV1.REGISTRY_RELEASE_PENDING: frozenset(
-                {
-                    CompensationStatusV1.REGISTRY_RELEASED,
-                    CompensationStatusV1.QUARANTINED,
-                }
-            ),
-            CompensationStatusV1.REGISTRY_RELEASED: frozenset(
-                {
-                    CompensationStatusV1.COMPENSATED,
-                    CompensationStatusV1.HOME_RELEASE_FAILED,
-                    CompensationStatusV1.LEASE_RELEASE_FAILED,
-                    CompensationStatusV1.QUARANTINED,
-                }
-            ),
-            CompensationStatusV1.HOME_RELEASE_FAILED: frozenset(
-                {CompensationStatusV1.QUARANTINED}
-            ),
-            CompensationStatusV1.LEASE_RELEASE_FAILED: frozenset(
-                {CompensationStatusV1.QUARANTINED}
-            ),
-        }.get(journal.compensation_status, frozenset())
+        allowed_statuses = _NEXT_COMPENSATION.get(
+            journal.compensation_status, frozenset()
+        )
         if compensation_status not in allowed_statuses:
             raise SpawnDenied("illegal compensation transition")
 
@@ -804,30 +859,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         if phase not in _NEXT_PHASES.get(current.phase, frozenset()):
             raise SpawnDenied("illegal phase transition")
         failure_journal = self._find_failure_journal(state, current.ticket_id)
-        if (
-            phase is SpawnPhase.ROLLED_BACK
-            and failure_journal is not None
-            and (
-                failure_journal.ledger_revision != current.ledger_revision
-                or failure_journal.fence_epoch != current.fence_epoch
-                or failure_journal.primary_failure_origin
-                is not WorkerFailureOriginV1.PRE_A3
-                or failure_journal.compensation_status
-                is not CompensationStatusV1.COMPENSATED
-            )
-        ):
-            raise SpawnDenied("rollback failure journal denied")
-        if (
-            phase is SpawnPhase.QUARANTINED
-            and failure_journal is not None
-            and (
-                failure_journal.ledger_revision != current.ledger_revision
-                or failure_journal.fence_epoch != current.fence_epoch
-                or failure_journal.compensation_status
-                is not CompensationStatusV1.QUARANTINED
-            )
-        ):
-            raise SpawnDenied("quarantine failure journal denied")
+        _require_failure_journal_for_phase(current, phase, failure_journal)
 
         used_references = state.used_lease_binding_references
         changes: dict[str, object] = {"phase": phase}
@@ -918,15 +950,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._require_revision(current, expected_revision)
         self._require_fence(current, expected_fence_epoch)
         self._require_teamlead(current, teamlead)
-        if current.phase not in {
-            SpawnPhase.LEASE_RESERVED,
-            SpawnPhase.PROJECTED,
-            SpawnPhase.HOME_COMMITTED,
-            SpawnPhase.REGISTRY_RESERVED,
-            SpawnPhase.START_GRANTED,
-            SpawnPhase.RUNNING,
-            SpawnPhase.DRAINING,
-        }:
+        if current.phase not in _RESUME_BIND_PHASES:
             raise SpawnDenied("capsule cannot bind in current phase")
         if current.account_binding_digest is None:
             raise SpawnDenied("account binding required before capsule")

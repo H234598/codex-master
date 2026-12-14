@@ -12,8 +12,17 @@ from dataclasses import dataclass
 from threading import RLock
 from typing import NoReturn
 
-from the_hive.fleet_home_broker_protocol import MAX_CHPB_GENERATION
+from the_hive.fleet_home_broker_protocol import (
+    DirectoryIdentity,
+    MAX_CHPB_GENERATION,
+    agent_unit_name_for_mcs,
+)
 from the_hive.fleet_home_broker_runtime import CredentialProjection
+from the_hive.fleet_home_v2_cutover import (
+    FleetHomeV2CutoverError,
+    LocalFleetHomeV2Filesystem,
+)
+from the_hive.fleet_registry import MAX_ACCOUNTS, _ACCOUNT_ID_RE as _FLEET_ACCOUNT_ID_RE
 
 
 MAX_AUTH_BYTES = 1024 * 1024
@@ -23,8 +32,10 @@ _BINDING_DOMAIN = b"codex-master/codex-usage-credential-binding/v1\x00"
 _PROFILE_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
 _BINDING_ID_RE = re.compile(r"hmac-sha256:[0-9a-f]{64}\Z")
 _PROVIDER = "openai_chatgpt"
+_STATE_DIRECTORY_BACKING_ID = 65534
 _AUTH_FIELDS = frozenset({"OPENAI_API_KEY", "auth_mode", "last_refresh", "tokens"})
 _TOKEN_FIELDS = frozenset({"access_token", "account_id", "id_token", "refresh_token"})
+_PROFILE_LOGIN_FIELDS = frozenset({"login_owner_id", "oauth_provenance"})
 _ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}\Z")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
@@ -52,8 +63,40 @@ class ProfileCredentialBinding:
         return repr(self)
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _StagedV1CanaryAuth:
+    """The owner-attested access-only auth already written into this Home."""
+
+    profile: ProfileCredentialBinding
+    home: DirectoryIdentity
+    mcs_pair: str
+    auth_sha256: str
+    account_sha256: str
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _OpenAIProfileQualificationInput:
+    """One immutable mapping confirmed by the operator's trusted owner."""
+
+    fleet_account_ref: str
+    profile_id: str
+    expected_backend_account_id: str
+    active_canary: bool
+
+
 def _fail(code: str) -> NoReturn:
     raise CredentialAuthorityError(code) from None
+
+
+def _v1_gpt1_auth_context(mcs_pair: str) -> bytes:
+    agent_unit_name_for_mcs(mcs_pair)
+    return f"system_u:object_r:the_hive_v1_gpt1_auth_t:s0:{mcs_pair}".encode("ascii")
+
+
+def _has_v1_gpt1_auth_context(descriptor: int, mcs_pair: str) -> bool:
+    return os.getxattr(descriptor, "security.selinux").rstrip(
+        b"\0"
+    ) == _v1_gpt1_auth_context(mcs_pair)
 
 
 def _fd(value: object) -> int:
@@ -176,6 +219,26 @@ def validate_openai_auth_json(
 ) -> bytes:
     """Validate account identity and return bounded canonical credential JSON."""
 
+    return _validate_openai_auth_json(
+        value, expected_account_id=expected_account_id, profile_source=False
+    )
+
+
+def _validate_profile_login_metadata(tokens: dict[str, object]) -> None:
+    login_owner = tokens.pop("login_owner_id", None)
+    if login_owner is not None:
+        _auth_text(login_owner, maximum=256)
+    provenance = tokens.pop("oauth_provenance", None)
+    if provenance is not None:
+        if type(provenance) is not dict or set(provenance) != {"issuer", "client_id"}:
+            _fail("invalid_auth_json")
+        _auth_text(provenance["issuer"], maximum=512)
+        _auth_text(provenance["client_id"], maximum=256)
+
+
+def _validate_openai_auth_json(
+    value: bytes | bytearray, *, expected_account_id: str, profile_source: bool
+) -> bytes:
     if (
         type(value) not in {bytes, bytearray}
         or not 1 <= len(value) <= MAX_AUTH_BYTES
@@ -204,10 +267,11 @@ def validate_openai_auth_json(
     ):
         _fail("invalid_auth_json")
     tokens = document["tokens"]
-    if not {"access_token", "account_id"}.issubset(tokens) or not set(tokens).issubset(
-        _TOKEN_FIELDS
-    ):
+    allowed_tokens = _TOKEN_FIELDS | _PROFILE_LOGIN_FIELDS if profile_source else _TOKEN_FIELDS
+    if not {"access_token", "account_id"}.issubset(tokens) or not set(tokens) <= allowed_tokens:
         _fail("invalid_auth_json")
+    if profile_source:
+        _validate_profile_login_metadata(tokens)
     account_id = _auth_text(tokens["account_id"], maximum=256)
     if _ACCOUNT_ID_RE.fullmatch(account_id) is None:
         _fail("invalid_auth_json")
@@ -234,6 +298,61 @@ def validate_openai_auth_json(
     if len(canonical) > MAX_AUTH_BYTES:
         _fail("invalid_auth_json")
     return canonical
+
+
+def _validate_openai_profile_batch(
+    entries: tuple[_OpenAIProfileQualificationInput, ...],
+) -> None:
+    if type(entries) is not tuple or not 1 <= len(entries) <= MAX_ACCOUNTS:
+        _fail("invalid_credential_qualification")
+
+    fleet_refs: set[str] = set()
+    profile_ids: set[str] = set()
+    backend_ids: set[str] = set()
+    has_active_canary = False
+    for entry in entries:
+        if (
+            type(entry) is not _OpenAIProfileQualificationInput
+            or type(entry.fleet_account_ref) is not str
+            or _FLEET_ACCOUNT_ID_RE.fullmatch(entry.fleet_account_ref) is None
+            or type(entry.expected_backend_account_id) is not str
+            or _ACCOUNT_ID_RE.fullmatch(entry.expected_backend_account_id) is None
+            or type(entry.active_canary) is not bool
+        ):
+            _fail("invalid_credential_qualification")
+        profile_id = _profile_id(entry.profile_id)
+        if (
+            entry.fleet_account_ref in fleet_refs
+            or profile_id in profile_ids
+            or entry.expected_backend_account_id in backend_ids
+            or (has_active_canary and entry.active_canary)
+        ):
+            _fail("ambiguous_credential_qualification")
+        fleet_refs.add(entry.fleet_account_ref)
+        profile_ids.add(profile_id)
+        backend_ids.add(entry.expected_backend_account_id)
+        has_active_canary = has_active_canary or entry.active_canary
+
+
+def _qualify_openai_profile_auth(
+    auth_bytes: bytes, entry: _OpenAIProfileQualificationInput
+) -> dict[str, object]:
+    # Keep Codex's login metadata with its profile owner. The HMAC still binds
+    # the complete, untouched bytes from the profile descriptor.
+    document = json.loads(
+        _validate_openai_auth_json(
+            auth_bytes, expected_account_id=entry.expected_backend_account_id,
+            profile_source=True,
+        )
+    )
+    if document.get("OPENAI_API_KEY") is not None:
+        _fail("credential_api_key_not_qualified")
+    if entry.active_canary and (
+        document["auth_mode"] != "chatgpt"
+        or not document["tokens"].get("refresh_token", "").strip()
+    ):
+        _fail("credential_canary_not_refreshable")
+    return document
 
 
 class CodexUsageCredentialAuthority:
@@ -353,7 +472,12 @@ class CodexUsageCredentialAuthority:
             _fail("credential_layout_drifted")
         return value
 
-    def _binding_and_fd(self, profile_id: str) -> tuple[str, int]:
+    def _binding_and_fd(
+        self,
+        profile_id: str,
+        *,
+        qualification: _OpenAIProfileQualificationInput | None = None,
+    ) -> tuple[str, int]:
         profile_fd = None
         home_fd = None
         auth_fd = None
@@ -376,16 +500,9 @@ class CodexUsageCredentialAuthority:
             auth_bytes = os.pread(auth_fd, MAX_AUTH_BYTES + 1, 0)
             if len(auth_bytes) != auth_metadata[6]:
                 _fail("credential_layout_drifted")
-            key_bytes = self._read_key()
-            profile_bytes = profile_id.encode("ascii")
-            digest = hmac.new(
-                key_bytes,
-                _BINDING_DOMAIN
-                + len(profile_bytes).to_bytes(2, "big")
-                + profile_bytes
-                + auth_bytes,
-                hashlib.sha256,
-            ).hexdigest()
+            if qualification is not None:
+                _qualify_openai_profile_auth(auth_bytes, qualification)
+            binding_id = self._current_binding_id(profile_id, auth_bytes)
 
             os.lseek(auth_fd, 0, os.SEEK_SET)
             self._validate_root()
@@ -438,7 +555,7 @@ class CodexUsageCredentialAuthority:
                 _fail("credential_layout_drifted")
             result_fd = auth_fd
             auth_fd = None
-            return f"hmac-sha256:{digest}", result_fd
+            return binding_id, result_fd
         except CredentialAuthorityError:
             raise
         except Exception:
@@ -447,6 +564,39 @@ class CodexUsageCredentialAuthority:
             _close(auth_fd)
             _close(home_fd)
             _close(profile_fd)
+
+    def _current_binding_id(self, profile_id: str, auth_bytes: bytes) -> str:
+        profile = profile_id.encode("ascii")
+        digest = hmac.new(
+            self._read_key(),
+            _BINDING_DOMAIN + len(profile).to_bytes(2, "big") + profile + auth_bytes,
+            hashlib.sha256,
+        ).hexdigest()
+        return f"hmac-sha256:{digest}"
+
+    def _qualify_openai_profile_batch(
+        self, entries: tuple[_OpenAIProfileQualificationInput, ...]
+    ) -> tuple[tuple[str, ProfileCredentialBinding], ...]:
+        """Qualify the owner's fixed mapping and return ordinary bindings only."""
+
+        if type(self) is not CodexUsageCredentialAuthority:
+            _fail("invalid_credential_qualification")
+        _validate_openai_profile_batch(entries)
+        with self._lock:
+            self._require_open()
+            results = []
+            for entry in entries:
+                binding_id, auth_fd = self._binding_and_fd(
+                    entry.profile_id, qualification=entry
+                )
+                _close(auth_fd)
+                results.append(
+                    (
+                        entry.fleet_account_ref,
+                        ProfileCredentialBinding(entry.profile_id, binding_id),
+                    )
+                )
+            return tuple(results)
 
     def attest(self, profile_id: str) -> ProfileCredentialBinding:
         with self._lock:
@@ -485,6 +635,135 @@ class CodexUsageCredentialAuthority:
                 _close(auth_fd)
                 _fail("credential_projection_failed")
             return projection
+
+    def materialize_v1_canary_auth(
+        self,
+        qualification: _OpenAIProfileQualificationInput,
+        expected_binding: str,
+        home_fd: int,
+        home_identity: DirectoryIdentity,
+        *,
+        mcs_pair: str,
+    ) -> _StagedV1CanaryAuth:
+        """Stage GPT1 access without refresh authority in the caller's exclusive Home stage."""
+        _validate_openai_profile_batch((qualification,))
+        expected_binding = _binding_id(expected_binding)
+        if (
+            type(self) is not CodexUsageCredentialAuthority
+            or os.geteuid() != 0
+            or qualification.profile_id != "GPT1"
+            or qualification.active_canary is not True
+            or type(home_identity) is not DirectoryIdentity
+        ):
+            _fail("invalid_credential_qualification")
+        try:
+            auth_context = _v1_gpt1_auth_context(mcs_pair)
+        except ValueError:
+            _fail("invalid_credential_qualification")
+        home_fd = _fd(home_fd)
+        with self._lock:
+            self._require_open()
+            descriptor = None
+            stage_fd = None
+            try:
+                backing_id = _STATE_DIRECTORY_BACKING_ID
+                stage_fd = os.open(
+                    ".",
+                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                    dir_fd=home_fd,
+                )
+                home = _directory_metadata(os.fstat(stage_fd), backing_id, backing_id)
+                if DirectoryIdentity(home[0], home[1], home[2]) != home_identity:
+                    _fail("credential_stage_unverified")
+                binding, descriptor = self._binding_and_fd(qualification.profile_id)
+                metadata = _file_metadata(
+                    os.fstat(descriptor),
+                    self._expected_uid,
+                    self._expected_gid,
+                    MAX_AUTH_BYTES,
+                )
+                auth = os.pread(descriptor, MAX_AUTH_BYTES + 1, 0)
+                if (
+                    len(auth) != metadata[6]
+                    or not hmac.compare_digest(binding, expected_binding)
+                    or not hmac.compare_digest(
+                        self._current_binding_id(qualification.profile_id, auth),
+                        expected_binding,
+                    )
+                    or _metadata(os.fstat(descriptor)) != metadata
+                ):
+                    _fail("credential_binding_mismatch")
+                document = _qualify_openai_profile_auth(auth, qualification)
+                tokens = document["tokens"]
+                last_refresh = document.get("last_refresh")
+                if (
+                    type(tokens) is not dict
+                    or not tokens.get("id_token")
+                    or not last_refresh
+                ):
+                    _fail("credential_canary_managed_auth_incomplete")
+                retained = {
+                    name: tokens[name]
+                    for name in ("access_token", "account_id", "id_token")
+                }
+                refresh_token = tokens["refresh_token"]
+                if any(
+                    refresh_token in value
+                    for value in (*retained.values(), last_refresh)
+                ):
+                    _fail("credential_canary_refresh_token_aliased")
+                # Codex's managed file decoder requires the field. Leaving it
+                # empty keeps token rotation with the existing profile owner.
+                retained["refresh_token"] = ""
+                managed_auth = {
+                    "auth_mode": "chatgpt",
+                    "OPENAI_API_KEY": None,
+                    "last_refresh": last_refresh,
+                    "tokens": retained,
+                }
+                projected = (
+                    json.dumps(managed_auth, ensure_ascii=True, separators=(",", ":"))
+                    + "\n"
+                ).encode("ascii")
+                filesystem = LocalFleetHomeV2Filesystem()
+                with filesystem.lease_written_file_at(
+                    stage_fd, "auth.json", projected, 0o400, backing_id, backing_id
+                ) as written:
+                    os.setxattr(written, "security.selinux", auth_context + b"\0")
+                    os.fsync(written)
+                    expected_file = filesystem.identity_from_stat(os.fstat(written))
+                    filesystem.fsync_directory(stage_fd)
+                    readback = os.open(
+                        "auth.json",
+                        os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        dir_fd=stage_fd,
+                    )
+                    try:
+                        if (
+                            filesystem.identity_from_stat(os.fstat(readback))
+                            != expected_file
+                            or os.pread(readback, len(projected) + 1, 0) != projected
+                            or not _has_v1_gpt1_auth_context(readback, mcs_pair)
+                            or filesystem.identity_at(stage_fd, "auth.json")
+                            != expected_file
+                        ):
+                            _fail("credential_stage_unverified")
+                    finally:
+                        os.close(readback)
+                return _StagedV1CanaryAuth(
+                    ProfileCredentialBinding(qualification.profile_id, binding),
+                    home_identity,
+                    mcs_pair,
+                    hashlib.sha256(projected).hexdigest(),
+                    hashlib.sha256(
+                        qualification.expected_backend_account_id.encode("ascii")
+                    ).hexdigest(),
+                )
+            except (OSError, FleetHomeV2CutoverError):
+                _fail("credential_stage_unverified")
+            finally:
+                _close(descriptor)
+                _close(stage_fd)
 
     def close(self) -> None:
         with self._lock:

@@ -1,0 +1,257 @@
+"""Replace the prepared V2 launcher with an attested native app-server."""
+
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, contextmanager
+import os
+from secrets import token_hex
+import socket
+import struct
+from typing import NoReturn
+
+from the_hive.fleet_agent_launcher import (
+    LauncherError,
+    _AgentStartLocalPins,
+    _check_v2_home,
+    _check_v2_staged_auth,
+    _lease_v2_path,
+    _prepare_agent_start_launch,
+)
+from the_hive.fleet_home_broker_client import (
+    AgentStartExpectation,
+    AttestedAgentStart,
+    receive_attested_agent_start,
+)
+from the_hive.fleet_home_broker_client_seqpacket import (
+    AgentStartResponderIdentity,
+    AgentStartResponderVerifier,
+    SeqpacketAgentStartClientOperations,
+    _require_live_responder_pidfd,
+    _validate_responder,
+)
+from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
+    ChpbMessageKind,
+    agent_start_home_path_for_mcs,
+)
+from the_hive.fleet_home_broker_seqpacket import _remaining_agent_start_ns
+from the_hive.fleet_home_broker_system import SOCKET_PATH
+from the_hive.fleet_openai_canary_proxy import OPENAI_CANARY_LISTEN_ADDRESS
+from the_hive.fleet_openai_canary_relay_service import _restrict_tcp_connect_only
+from the_hive.fleet_v1_openai_stream_scope import receive_v1_proxy_permission
+
+_SYSTEMD_ACTIVATION_CREDENTIALS = (1, 0, 0)
+V1_STDIO_PATH = "/run/the-hive-home-broker/v1-stdio.sock"
+V1_CA_BUNDLE_CREDENTIAL = "the-hive-v1-ca-bundle.pem"
+_CREDENTIALS = struct.Struct("=iII")
+_MAX_PEER_CONTEXT = 1024  # Python's bytes-form getsockopt bound.
+
+
+@contextmanager
+def _lease_broker_claim(
+    expected: AgentStartExpectation,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+) -> Iterator[AttestedAgentStart]:
+    _remaining_agent_start_ns(deadline_ns)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection:
+        connection.settimeout(min(_remaining_agent_start_ns(deadline_ns) / 1e9, 60))
+        connection.connect(SOCKET_PATH)
+        connection.setblocking(True)
+        credentials = connection.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
+        )
+        if (
+            connection.get_inheritable()
+            or connection.getpeername() != SOCKET_PATH
+            or _CREDENTIALS.unpack(credentials) != _SYSTEMD_ACTIVATION_CREDENTIALS
+        ):
+            raise LauncherError("agent start activation socket is unavailable")
+        _remaining_agent_start_ns(deadline_ns)
+        transport = SeqpacketAgentStartClientOperations(
+            connection,
+            responder=responder,
+            verify_responder=verify_responder,
+            deadline_ns=deadline_ns,
+        )
+        claim = AgentStartClaim(
+            expected.release.broker_protocol,
+            ChpbMessageKind.AGENT_START_CLAIM,
+            token_hex(16),
+        )
+        with receive_attested_agent_start(claim, expected, transport) as attested:
+            yield attested
+
+
+@contextmanager
+def _lease_root_stdio(
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+) -> Iterator[tuple[socket.socket, Callable[[], None]]]:
+    _validate_responder(responder)
+    if responder.uid != 0:
+        raise LauncherError("agent start stdio peer is unavailable")
+    _remaining_agent_start_ns(deadline_ns)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as channel:
+        pidfd = os.pidfd_open(responder.pid, 0)
+        try:
+            if os.get_inheritable(pidfd):
+                raise LauncherError("agent start stdio peer is unavailable")
+            _require_live_responder_pidfd(pidfd, responder.pid)
+            channel.settimeout(min(_remaining_agent_start_ns(deadline_ns) / 1e9, 60))
+            channel.connect(V1_STDIO_PATH)
+            channel.setblocking(True)
+            credential = channel.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size
+            )
+            label = channel.getsockopt(
+                socket.SOL_SOCKET, socket.SO_PEERSEC, _MAX_PEER_CONTEXT
+            )
+            if (
+                channel.get_inheritable()
+                or channel.getpeername() != V1_STDIO_PATH
+                or _CREDENTIALS.unpack(credential)
+                != (responder.pid, responder.uid, responder.gid)
+                or label
+                not in (responder.security_label, responder.security_label[:-1])
+                or verify_responder(responder, pidfd, deadline_ns=deadline_ns)
+                is not True
+            ):
+                raise LauncherError("agent start stdio peer is unavailable")
+            _require_live_responder_pidfd(pidfd, responder.pid)
+            _remaining_agent_start_ns(deadline_ns)
+
+            def finish_verification() -> None:
+                nonlocal pidfd
+                if pidfd is None:
+                    raise LauncherError("agent start stdio proof already consumed")
+                _require_live_responder_pidfd(pidfd, responder.pid)
+                _remaining_agent_start_ns(deadline_ns)
+                verified_pidfd, pidfd = pidfd, None
+                os.close(verified_pidfd)
+
+            yield channel, finish_verification
+        finally:
+            if pidfd is not None:
+                os.close(pidfd)
+
+
+@contextmanager
+def _replace_standard_fd(standard: int, channel_fd: int) -> Iterator[None]:
+    inheritable = os.get_inheritable(standard)
+    backup = None
+    try:
+        backup = os.dup(standard)
+        os.dup2(channel_fd, standard, inheritable=True)
+        yield
+    finally:
+        if backup is not None:
+            try:
+                os.dup2(backup, standard, inheritable=inheritable)
+            finally:
+                os.close(backup)
+
+
+@contextmanager
+def _replace_stdio(channel: socket.socket) -> Iterator[None]:
+    # A launcher failure restores the original streams. Both backups stay
+    # close-on-exec on the success path.
+    with (
+        _replace_standard_fd(0, channel.fileno()),
+        _replace_standard_fd(1, channel.fileno()),
+    ):
+        yield
+
+
+def exec_attested_agent_start(
+    expected: AgentStartExpectation,
+    attested_start: AbstractContextManager[AttestedAgentStart],
+    *,
+    pins: _AgentStartLocalPins,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+    require_openai_relay: bool = False,
+) -> NoReturn:
+    """Consume the independently prepared launcher inputs and replace this process.
+
+    Invoke in the dedicated agent bootstrap process using a fresh CHPB Claim
+    lease and the same confirmed broker identity as in that exchange.
+    """
+    executable = None
+    try:
+        _remaining_agent_start_ns(deadline_ns)
+        if type(require_openai_relay) is not bool:
+            raise LauncherError("agent start relay requirement is invalid")
+        with attested_start as attested:
+            with _prepare_agent_start_launch(expected, attested, pins=pins) as plan:
+                executable = os.dup(plan.executable_fd)
+                argv = plan.argv
+                environment = dict(plan.environment)
+                # SQLite needs writable scratch inside the verified agent Home.
+                environment["SQLITE_TMPDIR"] = environment["HOME"]
+        if executable is None or executable <= 2 or os.get_inheritable(executable):
+            raise LauncherError("agent start program is unavailable")
+        with _lease_root_stdio(responder, verify_responder, deadline_ns) as (
+            channel,
+            finish_verification,
+        ):
+            if channel.fileno() <= 2:
+                raise LauncherError("agent start stdio is unavailable")
+            if require_openai_relay:
+                environment["HTTPS_PROXY"] = receive_v1_proxy_permission(
+                    channel, deadline_ns
+                )
+                _restrict_tcp_connect_only(OPENAI_CANARY_LISTEN_ADDRESS[1])
+                environment["SSL_CERT_FILE"] = (
+                    f"/run/credentials/{expected.unit_name}/{V1_CA_BUNDLE_CREDENTIAL}"
+                )
+                with _lease_v2_path(
+                    agent_start_home_path_for_mcs(expected.mcs_pair),
+                    {executable},
+                    program=False,
+                ) as home:
+                    _check_v2_home(home, home, expected.home_directory, pins)
+                    _check_v2_staged_auth(home, pins, expected.mcs_pair)
+            with _replace_stdio(channel):
+                finish_verification()
+                os.execve(executable, argv, environment)
+    except Exception:
+        raise LauncherError("agent start native exec failed") from None
+    finally:
+        if executable is not None:
+            os.close(executable)
+    raise LauncherError("agent start native exec did not replace the bootstrap")
+
+
+def launch_prepared_v1(
+    expected: AgentStartExpectation,
+    *,
+    pins: _AgentStartLocalPins,
+    responder: AgentStartResponderIdentity,
+    verify_responder: AgentStartResponderVerifier,
+    deadline_ns: int,
+    require_openai_relay: bool = False,
+) -> NoReturn:
+    """Run the prepared Claim and native exec in the dedicated agent bootstrap."""
+    try:
+        _remaining_agent_start_ns(deadline_ns)
+        _validate_responder(responder)
+        if responder.uid != 0 or not callable(verify_responder):
+            raise LauncherError("agent start responder is unavailable")
+        with ThreadPoolExecutor(max_workers=1) as threads:
+            threads.submit(
+                exec_attested_agent_start,
+                expected,
+                _lease_broker_claim(expected, responder, verify_responder, deadline_ns),
+                pins=pins,
+                responder=responder,
+                verify_responder=verify_responder,
+                deadline_ns=deadline_ns,
+                require_openai_relay=require_openai_relay,
+            ).result()
+    except Exception:
+        raise LauncherError("agent start native execution unavailable") from None
+    raise LauncherError("agent start native child returned")

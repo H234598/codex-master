@@ -33,6 +33,7 @@ file_types.python.globs = [
   "scripts/the-hive-fleet-watchdog",
   "scripts/the-hive-hive-hourly-probe-install",
   "scripts/the-hive-hook-abi-v1-install",
+  "scripts/the-hive-home-broker-release-v2",
   "scripts/the-hive-manpage",
   "scripts/the-hive-plugin-release-publish",
   "scripts/the-hive-qlty-maintenance",
@@ -40,6 +41,11 @@ file_types.python.globs = [
   "systemd/libexec/the-hive-agent-launcher",
   "systemd/libexec/the-hive-broker-verify",
   "systemd/libexec/the-hive-home-broker",
+  "systemd/v2/libexec/the-hive-agent-launcher",
+  "systemd/v2/libexec/the-hive-broker-verify",
+  "systemd/v2/libexec/the-hive-control-gateway",
+  "systemd/v2/libexec/the-hive-home-broker",
+  "systemd/v2/libexec/the-hive-v1-openai-relay",
 ]
 file_types.shell.globs = [
   "*.sh", "*.bash", "**/man", "**/PKGBUILD", "**/.zshrc", "**/.profile",

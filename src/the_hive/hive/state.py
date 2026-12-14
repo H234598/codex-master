@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 import contextlib
 from contextvars import ContextVar
 import ctypes
@@ -34,7 +34,7 @@ _PROCESS_LOCKS: dict[str, RLock] = {}
 _PROCESS_LOCK_HELD = local()
 _WITNESS_LOCK_HELD = local()
 _LIFECYCLE_AGENT_LOCK_HELD = local()
-_EXISTING_STATE_READS = ContextVar("existing-state-reads", default=())
+_EXISTING_STATE_LOCKS = ContextVar("existing-state-locks", default=())
 _VAULT_JOURNAL = "vault-protection.jsonl"
 _VAULT_LOCK = ".vault-protection.lock"
 _VAULT_ATTRIBUTE = "user.codex_hive.vault_protection.v1"
@@ -427,6 +427,16 @@ class _ExistingReadContext:
             self.context.__exit__(type(inherited), inherited, None)
             raise inherited
         return self.context.__exit__(kind, error, traceback)
+
+
+@contextlib.contextmanager
+def _hold_existing_process_lock(lock, *, nonblocking: bool):
+    if not lock.acquire(blocking=not nonblocking):
+        raise HiveStateError("state_read_lock_unavailable")
+    try:
+        yield
+    finally:
+        lock.release()
 
 
 class HiveStateStore:
@@ -1629,12 +1639,19 @@ class HiveStateStore:
         _depth, descriptor = entry
         self._verify_bound_root_descriptor(descriptor)
         self._verify_bound_root_path()
-        for owner, pid, thread, root, lock, witness in _EXISTING_STATE_READS.get():
+        self._verify_held_existing_locks()
+        return descriptor
+
+    def _verify_held_existing_locks(self) -> None:
+        for owner, pid, thread, root, lock, witness, identity, _exclusive in (
+            _EXISTING_STATE_LOCKS.get()
+        ):
             if owner._root_identity == self._root_identity:
                 if pid != os.getpid() or thread is not current_thread():
                     raise HiveStateError("state_read_owner_changed")
-                owner._verify_existing_read_lock(root, lock, witness=witness)
-        return descriptor
+                owner._verify_existing_read_lock(
+                    root, lock, witness=witness, identity=identity
+                )
 
     def _open_lock_descriptor(
         self, root_descriptor: int, *, create: bool = True
@@ -1764,13 +1781,13 @@ class HiveStateStore:
         return info.st_dev, info.st_ino
 
     def _read_private_bytes_locked(
-        self, relative: PurePosixPath, *, max_bytes: int
+        self, relative: PurePosixPath, *, max_bytes: int, sync: bool = False
     ) -> bytes:
         with self._private_parent(relative) as (parent_descriptor, name):
             try:
                 descriptor = os.open(
                     name,
-                    os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0),
+                    os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
                     dir_fd=parent_descriptor,
                 )
             except FileNotFoundError:
@@ -1795,6 +1812,9 @@ class HiveStateStore:
                 raw = b"".join(chunks)
                 if len(raw) > max_bytes:
                     raise HiveStateError("state_oversize")
+                if sync:
+                    os.fsync(descriptor)
+                    os.fsync(parent_descriptor)
                 current = os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False)
                 self._validate_private_file(current, max_bytes)
                 if not self._same_file(opened, current):
@@ -1808,7 +1828,12 @@ class HiveStateStore:
                 os.close(descriptor)
 
     def _replace_private_bytes_locked(
-        self, relative: PurePosixPath, payload: bytes
+        self,
+        relative: PurePosixPath,
+        payload: bytes,
+        *,
+        create_only: bool = False,
+        before_create: Callable[[], None] | None = None,
     ) -> None:
         self._ensure_writable()
         with self._private_parent(relative) as (parent_descriptor, name):
@@ -1821,10 +1846,13 @@ class HiveStateStore:
             except OSError as exc:
                 raise HiveStateError("state_unavailable") from exc
             if existing is not None:
+                if create_only:
+                    raise HiveStateError("state_file_exists")
                 self._validate_private_file(existing, MAX_HIVE_STATE_BYTES)
 
             temporary = f".{name}.{secrets.token_hex(16)}"
             descriptor: int | None = None
+            staged: os.stat_result | None = None
             try:
                 descriptor = os.open(
                     temporary,
@@ -1833,7 +1861,8 @@ class HiveStateStore:
                     dir_fd=parent_descriptor,
                 )
                 os.fchmod(descriptor, self._file_mode)
-                self._validate_private_file(os.fstat(descriptor), MAX_HIVE_STATE_BYTES)
+                staged = os.fstat(descriptor)
+                self._validate_private_file(staged, MAX_HIVE_STATE_BYTES)
                 offset = 0
                 while offset < len(payload):
                     offset += os.write(descriptor, payload[offset:])
@@ -1849,24 +1878,52 @@ class HiveStateStore:
                     current = None
                 if existing is None:
                     if current is not None:
-                        raise HiveStateError("state_file_untrusted")
+                        raise HiveStateError(
+                            "state_file_exists" if create_only else "state_file_untrusted"
+                        )
                 else:
                     if current is None or not self._same_file(existing, current):
                         raise HiveStateError("state_file_untrusted")
                     self._validate_private_file(current, MAX_HIVE_STATE_BYTES)
 
-                os.replace(
-                    temporary,
-                    name,
-                    src_dir_fd=parent_descriptor,
-                    dst_dir_fd=parent_descriptor,
-                )
+                self._verify_held_existing_locks()
+                if create_only:
+                    from the_hive.fleet_home_v2_cutover import (
+                        FleetHomeV2CutoverError,
+                        LocalFleetHomeV2Filesystem,
+                    )
+
+                    named = os.stat(
+                        temporary, dir_fd=parent_descriptor, follow_symlinks=False
+                    )
+                    if not self._same_file(staged, named):
+                        raise HiveStateError("state_file_untrusted")
+                    if before_create is not None:
+                        before_create()
+                    try:
+                        LocalFleetHomeV2Filesystem().rename_noreplace_at(
+                            parent_descriptor, temporary, name
+                        )
+                    except FleetHomeV2CutoverError as error:
+                        if error.code == "fleet_home_v2_cutover_collision":
+                            raise HiveStateError("state_file_exists") from None
+                        raise HiveStateError("state_write_failed") from error
+                else:
+                    os.replace(
+                        temporary,
+                        name,
+                        src_dir_fd=parent_descriptor,
+                        dst_dir_fd=parent_descriptor,
+                    )
                 temporary = ""
-                self._validate_private_file(
-                    os.stat(name, dir_fd=parent_descriptor, follow_symlinks=False),
-                    MAX_HIVE_STATE_BYTES,
+                published = os.stat(
+                    name, dir_fd=parent_descriptor, follow_symlinks=False
                 )
+                self._validate_private_file(published, MAX_HIVE_STATE_BYTES)
+                if create_only and not self._same_file(staged, published):
+                    raise HiveStateError("state_file_untrusted")
                 os.fsync(parent_descriptor)
+                self._verify_held_existing_locks()
             except HiveStateError:
                 raise
             except OSError as exc:
@@ -1876,7 +1933,18 @@ class HiveStateStore:
                     os.close(descriptor)
                 if temporary:
                     with contextlib.suppress(OSError):
-                        os.unlink(temporary, dir_fd=parent_descriptor)
+                        if not create_only or (
+                            staged is not None
+                            and self._same_file(
+                                staged,
+                                os.stat(
+                                    temporary,
+                                    dir_fd=parent_descriptor,
+                                    follow_symlinks=False,
+                                ),
+                            )
+                        ):
+                            os.unlink(temporary, dir_fd=parent_descriptor)
 
     def _remove_private_bytes_locked(self, relative: PurePosixPath) -> None:
         self._ensure_writable()
@@ -2062,13 +2130,18 @@ class HiveStateStore:
 
     def _ensure_writable(self) -> None:
         if self._read_only or any(
-            owner._root_identity == self._root_identity
-            for owner, *_rest in _EXISTING_STATE_READS.get()
+            owner._root_identity == self._root_identity and not exclusive
+            for owner, *_rest, exclusive in _EXISTING_STATE_LOCKS.get()
         ):
             raise HiveStateError("state_read_only")
 
     def _verify_existing_read_lock(
-        self, root: int, lock: int, *, witness: bool
+        self,
+        root: int,
+        lock: int,
+        *,
+        witness: bool,
+        identity: tuple[int, int] | None = None,
     ) -> None:
         self._verify_bound_root_descriptor(root)
         self._verify_bound_root_path()
@@ -2077,15 +2150,73 @@ class HiveStateStore:
         named = os.stat(name, dir_fd=root, follow_symlinks=False)
         self._validate_private_file(opened, MAX_HIVE_STATE_BYTES)
         self._validate_private_file(named, MAX_HIVE_STATE_BYTES)
-        if not self._same_file(named, opened):
+        if not self._same_file(named, opened) or (
+            identity is not None and self._identity(opened) != identity
+        ):
             raise HiveStateError("state_read_lock_changed")
 
     def read_existing_locked(self, *, witness: bool = False) -> Any:
         return _ExistingReadContext(self._read_existing_locked(witness=witness))
 
+    def existing_pinned_locked(
+        self,
+        expected_lock_identity: tuple[int, int],
+        *,
+        exclusive: bool = False,
+        nonblocking: bool = False,
+    ) -> Any:
+        """Use the already registered state lock for one read or mutation."""
+
+        if (
+            type(expected_lock_identity) is not tuple
+            or len(expected_lock_identity) != 2
+            or any(
+                type(value) is not int or value < 0 for value in expected_lock_identity
+            )
+            or expected_lock_identity[1] == 0
+            or type(exclusive) is not bool
+            or type(nonblocking) is not bool
+        ):
+            raise HiveStateError("state_read_lock_changed")
+        return _ExistingReadContext(
+            self._read_existing_locked(
+                identity=expected_lock_identity,
+                exclusive=exclusive,
+                nonblocking=nonblocking,
+            )
+        )
+
     @contextlib.contextmanager
-    def _read_existing_locked(self, *, witness: bool = False) -> Any:
+    def _borrow_existing_exclusive(self, expected_lock_identity: tuple[int, int]):
+        for owner, _pid, _thread, _root, _lock, witness, identity, exclusive in (
+            _EXISTING_STATE_LOCKS.get()
+        ):
+            if (
+                owner is self
+                and not witness
+                and exclusive
+                and identity == expected_lock_identity
+            ):
+                self._held_root_descriptor()
+                try:
+                    yield
+                finally:
+                    self._held_root_descriptor()
+                return
+        raise HiveStateError("state_read_lock_unavailable")
+
+    @contextlib.contextmanager
+    def _read_existing_locked(
+        self,
+        *,
+        witness: bool = False,
+        identity: tuple[int, int] | None = None,
+        exclusive: bool = False,
+        nonblocking: bool = False,
+    ) -> Any:
         """Borrow only existing lock inodes; never initialize or repair state."""
+        if exclusive:
+            self._ensure_writable()
         pid, thread = os.getpid(), current_thread()
         local_locks = _WITNESS_LOCK_HELD if witness else _PROCESS_LOCK_HELD
         held = getattr(local_locks, "values", None)
@@ -2096,11 +2227,16 @@ class HiveStateStore:
         if key in held:
             raise HiveStateError("state_read_lock_already_held")
         if witness:
-            process_lock = contextlib.nullcontext()
+            process_guard = contextlib.nullcontext()
         else:
-            with _PROCESS_LOCKS_GUARD:
+            with _hold_existing_process_lock(
+                _PROCESS_LOCKS_GUARD, nonblocking=nonblocking
+            ):
                 process_lock = _PROCESS_LOCKS.setdefault(key, RLock())
-        with process_lock:
+            process_guard = _hold_existing_process_lock(
+                process_lock, nonblocking=nonblocking
+            )
+        with process_guard:
             root = lock = None
             token = None
             primary = None
@@ -2116,21 +2252,33 @@ class HiveStateStore:
                     )
                 else:
                     lock = self._open_lock_descriptor(root, create=False)
-                self._verify_existing_read_lock(root, lock, witness=witness)
-                fcntl.flock(lock, fcntl.LOCK_SH)
-                self._verify_existing_read_lock(root, lock, witness=witness)
+                self._verify_existing_read_lock(
+                    root, lock, witness=witness, identity=identity
+                )
+                lock_mode = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+                if nonblocking:
+                    lock_mode |= fcntl.LOCK_NB
+                try:
+                    fcntl.flock(lock, lock_mode)
+                except BlockingIOError:
+                    raise HiveStateError("state_read_lock_unavailable") from None
+                self._verify_existing_read_lock(
+                    root, lock, witness=witness, identity=identity
+                )
                 held[key] = (root, lock) if witness else (1, root)
                 registered = True
-                token = _EXISTING_STATE_READS.set(
+                token = _EXISTING_STATE_LOCKS.set(
                     (
-                        *_EXISTING_STATE_READS.get(),
-                        (self, pid, thread, root, lock, witness),
+                        *_EXISTING_STATE_LOCKS.get(),
+                        (self, pid, thread, root, lock, witness, identity, exclusive),
                     )
                 )
                 yield (root, lock) if witness else self
                 if pid != os.getpid() or thread is not current_thread():
                     raise HiveStateError("state_read_owner_changed")
-                self._verify_existing_read_lock(root, lock, witness=witness)
+                self._verify_existing_read_lock(
+                    root, lock, witness=witness, identity=identity
+                )
             except BaseException as error:
                 primary = error
                 raise
@@ -2138,7 +2286,7 @@ class HiveStateStore:
                 if pid == os.getpid() and thread is not current_thread():
                     raise HiveStateError("state_read_owner_changed")
                 if token is not None:
-                    _EXISTING_STATE_READS.reset(token)
+                    _EXISTING_STATE_LOCKS.reset(token)
                 if registered:
                     held.pop(key, None)
                 cleanup = None

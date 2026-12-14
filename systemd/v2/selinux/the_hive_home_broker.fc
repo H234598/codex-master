@@ -1,0 +1,27 @@
+/usr/lib/the-hive-home-broker(/.*)? system_u:object_r:the_hive_home_broker_package_t:s0
+/usr/libexec/the-hive-home-broker -- system_u:object_r:the_hive_home_broker_exec_t:s0
+/usr/libexec/the-hive-broker-verify -- system_u:object_r:the_hive_home_broker_exec_t:s0
+/usr/lib/systemd/system/the-hive-agent@\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-home-broker\.service -- system_u:object_r:the_hive_v2_broker_unit_t:s0
+/usr/lib/systemd/system/the-hive-control-gateway\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-v1-openai-namespace\.service -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/usr/lib/systemd/system/the-hive-v1-openai-relay\.(service|socket) -- system_u:object_r:the_hive_v2_managed_unit_t:s0
+/var/lib/codex-master-home-broker(/.*)? system_u:object_r:the_hive_home_broker_state_t:s0
+/etc/the-hive/home-broker\.conf -- system_u:object_r:the_hive_home_broker_config_t:s0
+/etc/the-hive/home-broker/v1-boot\.json -- system_u:object_r:the_hive_home_broker_config_t:s0
+/run/the-hive-home-broker -d system_u:object_r:the_hive_home_broker_runtime_t:s0
+/run/the-hive-home-broker/broker\.sock -s system_u:object_r:the_hive_home_broker_socket_t:s0
+/run/the-hive-home-broker/v1-stdio\.sock -s system_u:object_r:the_hive_home_broker_stdio_t:s0
+/usr/libexec/the-hive-agent-launcher -- system_u:object_r:the_hive_agent_exec_t:s0
+/usr/libexec/the-hive-native-codex -- system_u:object_r:the_hive_v1_codex_exec_t:s0
+/var/lib/private/the-hive-agent-c(0|[1-9][0-9]{0,2}|10[01][0-9]|102[0-3]),c(0|[1-9][0-9]{0,2}|10[01][0-9]|102[0-3])(/.*)? system_u:object_r:the_hive_agent_home_t:s0
+/usr/libexec/the-hive-v1-openai-relay -- system_u:object_r:the_hive_v1_openai_relay_exec_t:s0
+/usr/libexec/the_hive_bootstrap\.py -- system_u:object_r:the_hive_home_broker_package_t:s0
+/run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- system_u:object_r:the_hive_v1_openai_binding_t:s0
+/run/the-hive-home-broker/v1-openai-relay\.json -- system_u:object_r:the_hive_v1_openai_binding_source_t:s0
+/run/the-hive-home-broker/v1-agent-start\.json -- system_u:object_r:the_hive_v1_agent_binding_source_t:s0
+/usr/libexec/the-hive-control-gateway -- system_u:object_r:the_hive_control_gateway_exec_t:s0
+/run/the-hive-home-broker/control-gateway\.sock -s system_u:object_r:the_hive_control_gateway_socket_t:s0
+/run/the-hive-home-broker/v1-control-gateway\.json -- system_u:object_r:the_hive_control_gateway_binding_source_t:s0
+/run/the-hive-home-broker/v1-control-client\.json -- system_u:object_r:the_hive_control_gateway_client_t:s0
+/run/credentials/the-hive-control-gateway\.service/v1-control-gateway -- system_u:object_r:the_hive_control_gateway_binding_t:s0

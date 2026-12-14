@@ -325,6 +325,20 @@ class AgentStartEnvironmentProjection:
 
 
 @dataclass(frozen=True, slots=True)
+class AgentStartHomePreparation:
+    directory: DirectoryIdentity
+    preparation_ref: str
+
+
+@dataclass(frozen=True, slots=True)
+class AgentStartCodexSelection:
+    """The exact Root-selected Codex model and effort for this private start."""
+
+    model: str
+    reasoning: str
+
+
+@dataclass(frozen=True, slots=True)
 class AgentStartEnvelope:
     protocol: str
     kind: ChpbMessageKind
@@ -338,7 +352,8 @@ class AgentStartEnvelope:
     identity: BrokerIdentity
     executable: AgentStartExecutablePin
     environment: AgentStartEnvironmentProjection
-    attestation: HomeAttestation
+    home_preparation: AgentStartHomePreparation
+    codex_selection: AgentStartCodexSelection
 
 
 @dataclass(frozen=True, slots=True)
@@ -367,11 +382,22 @@ _MCS = re.compile(r"c(0|[1-9][0-9]{0,3}),c(0|[1-9][0-9]{0,3})\Z", re.ASCII)
 _MCS_INSTANCE = re.compile(r"c[0-9]{1,4}\\x2cc[0-9]{1,4}\Z", re.ASCII)
 _SHA256 = re.compile(r"[0-9a-f]{64}\Z", re.ASCII)
 
-_AGENT_START_ENVIRONMENT = (
-    ("CODEX_HOME", CANONICAL_AGENT_HOME),
-    ("GEMINI_CLI_HOME", CANONICAL_AGENT_HOME),
-    ("HOME", CANONICAL_AGENT_HOME),
-)
+_AGENT_START_ENVIRONMENT_KEYS = ("CODEX_HOME", "GEMINI_CLI_HOME", "HOME")
+
+
+def agent_start_home_path_for_mcs(mcs_pair: object) -> str:
+    """Return the StateDirectory path for an exact logical AgentStart MCS pair."""
+
+    return f"/var/lib/private/the-hive-agent-{_mcs(mcs_pair)}"
+
+
+def _agent_start_environment_for_mcs(
+    mcs_pair: object,
+) -> AgentStartEnvironmentProjection:
+    home = agent_start_home_path_for_mcs(mcs_pair)
+    return AgentStartEnvironmentProjection(
+        tuple((key, home) for key in _AGENT_START_ENVIRONMENT_KEYS)
+    )
 
 
 def agent_unit_name_for_mcs(mcs_pair: object) -> str:
@@ -613,11 +639,14 @@ def _validate_executable_pin(value: object) -> AgentStartExecutablePin:
 
 
 def _validate_environment_projection(
-    value: object,
+    value: object, mcs_pair: str
 ) -> AgentStartEnvironmentProjection:
     if type(value) is not AgentStartEnvironmentProjection:
         _fail(ChpbValidationCode.INVALID_TYPE)
-    if type(value.values) is not tuple or value.values != _AGENT_START_ENVIRONMENT:
+    if (
+        type(value.values) is not tuple
+        or value.values != _agent_start_environment_for_mcs(mcs_pair).values
+    ):
         _fail(ChpbValidationCode.INVALID_FIELD)
     for pair in value.values:
         if (
@@ -645,6 +674,44 @@ def _validate_agent_start_claim(value: object) -> AgentStartClaim:
     return value
 
 
+def _validate_agent_start_release(value: object) -> ControlReleaseSpecV2:
+    if type(value) is not ControlReleaseSpecV2:
+        _fail(ChpbValidationCode.INVALID_TYPE)
+    try:
+        decoded_release = decode_control_release_v2(
+            encode_control_release_v2(value), value.payload_version
+        )
+    except Exception:
+        _fail(ChpbValidationCode.INVALID_BINDING)
+    if decoded_release != value:
+        _fail(ChpbValidationCode.INVALID_BINDING)
+    return value
+
+
+def _validate_agent_start_home_preparation(value: object) -> None:
+    if type(value) is not AgentStartHomePreparation:
+        _fail(ChpbValidationCode.INVALID_TYPE)
+    _validate_directory(value.directory)
+    _digest(value.preparation_ref, 64)
+
+
+def validate_agent_start_codex_selection(value: object) -> AgentStartCodexSelection:
+    if (
+        type(value) is not AgentStartCodexSelection
+        or type(value.model) is not str
+        or type(value.reasoning) is not str
+    ):
+        _fail(ChpbValidationCode.INVALID_TYPE)
+    if value.model != "gpt-6-sol" or value.reasoning not in (
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+    ):
+        _fail(ChpbValidationCode.INVALID_FIELD)
+    return value
+
+
 def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
     if type(value) is not AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_TYPE)
@@ -659,26 +726,8 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
     _digest(value.request_id, 32)
     if type(value.release_payload_version) is not str:
         _fail(ChpbValidationCode.INVALID_TYPE)
-    if type(value.release) is not ControlReleaseSpecV2:
-        _fail(ChpbValidationCode.INVALID_TYPE)
-    try:
-        release = ControlReleaseSpecV2(
-            value.release.schema_version,
-            value.release.payload_version,
-            value.release.payloads,
-            value.release.broker_protocol,
-            value.release.system_bus_interface,
-            value.release.system_bus_method,
-            value.release.agent_unit_template,
-            value.release.launcher_path,
-        )
-        release_bytes = encode_control_release_v2(release)
-        decoded_release = decode_control_release_v2(
-            release_bytes, value.release_payload_version
-        )
-    except Exception:
-        _fail(ChpbValidationCode.INVALID_BINDING)
-    if release != value.release or decoded_release != value.release:
+    release = _validate_agent_start_release(value.release)
+    if value.release_payload_version != release.payload_version:
         _fail(ChpbValidationCode.INVALID_BINDING)
     _integer(value.snapshot_generation, 1, MAX_CHPB_GENERATION)
     validate_principal_binding(value.principal)
@@ -700,26 +749,19 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
         or value.identity.fencing_epoch != value.principal.fencing_epoch
     ):
         _fail(ChpbValidationCode.INVALID_BINDING)
-    if value.unit_name != agent_unit_name_for_mcs(value.principal.mcs_pair):
+    if type(value.unit_name) is not str or value.unit_name != agent_unit_name_for_mcs(
+        value.principal.mcs_pair
+    ):
         _fail(ChpbValidationCode.INVALID_BINDING)
     _validate_executable_pin(value.executable)
     if (
-        value.executable.path != value.release.launcher_path
+        value.executable.path == release.launcher_path
         or value.executable.fingerprint != value.identity.executable_fingerprint
     ):
         _fail(ChpbValidationCode.INVALID_BINDING)
-    _validate_environment_projection(value.environment)
-    _validate_attestation(value.attestation)
-    attestation = value.attestation
-    if (
-        attestation.binding.principal != value.principal
-        or attestation.binding.policy.policy_generation
-        != value.expected.policy_generation
-        or attestation.binding.policy.projection_digest
-        != value.expected.projection_digest
-        or attestation.mcs_pair != value.principal.mcs_pair
-    ):
-        _fail(ChpbValidationCode.INVALID_BINDING)
+    _validate_environment_projection(value.environment, value.principal.mcs_pair)
+    _validate_agent_start_home_preparation(value.home_preparation)
+    validate_agent_start_codex_selection(value.codex_selection)
     return value
 
 
@@ -968,10 +1010,17 @@ def _message_doc(value: ChpbMessage) -> dict[str, object]:
         }
     if type(value) is AgentStartEnvelope:
         return {
-            "attestation": _attestation_doc(value.attestation),
+            "codex_selection": {
+                "model": value.codex_selection.model,
+                "reasoning": value.codex_selection.reasoning,
+            },
             "environment": _environment_doc(value.environment),
             "executable": _executable_doc(value.executable),
             "expected": _expectation_doc(value.expected),
+            "home_preparation": {
+                "directory": _directory_doc(value.home_preparation.directory),
+                "preparation_ref": value.home_preparation.preparation_ref,
+            },
             "identity": _identity_doc(value.identity),
             "kind": value.kind.value,
             "principal": _principal_doc(value.principal),
@@ -1292,10 +1341,11 @@ def _message_from(document: object) -> ChpbMessage:
         doc = _keys(
             document,
             {
-                "attestation",
+                "codex_selection",
                 "environment",
                 "executable",
                 "expected",
+                "home_preparation",
                 "identity",
                 "kind",
                 "principal",
@@ -1315,6 +1365,10 @@ def _message_from(document: object) -> ChpbMessage:
             )
         except Exception as exc:
             raise ChpbValidationError(ChpbValidationCode.INVALID_BINDING) from exc
+        home_preparation = _keys(
+            doc["home_preparation"], {"directory", "preparation_ref"}
+        )
+        selection = _keys(doc["codex_selection"], {"model", "reasoning"})
         return AgentStartEnvelope(
             doc["protocol"],
             kind,
@@ -1328,7 +1382,11 @@ def _message_from(document: object) -> ChpbMessage:
             _identity_from(doc["identity"]),
             _executable_from(doc["executable"]),
             _environment_from(doc["environment"]),
-            _attestation_from(doc["attestation"]),
+            AgentStartHomePreparation(
+                _directory_from(home_preparation["directory"]),
+                home_preparation["preparation_ref"],
+            ),
+            AgentStartCodexSelection(selection["model"], selection["reasoning"]),
         )
     klass = {
         ChpbMessageKind.ATTEST_HOME: AttestHomeRequest,

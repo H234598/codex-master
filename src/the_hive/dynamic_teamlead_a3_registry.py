@@ -1,10 +1,33 @@
 from __future__ import annotations
 
+import json
+from collections.abc import Iterator
+from contextlib import contextmanager
+from pathlib import Path, PurePosixPath
 from threading import Lock
-from typing import Protocol
+from typing import Protocol, TypeGuard
 
 from the_hive.dynamic_teamlead_coordinator import DynamicTeamleadRegistryOperations
-from the_hive.fleet_registry import FleetSnapshotV2
+from the_hive.fleet_registry import (
+    MAX_DOCUMENT_BYTES,
+    MAX_GENERATION,
+    FleetSnapshotV2,
+    fleet_document,
+    normalize_fleet_document,
+)
+from the_hive.fleet_registry_v2_migration import (
+    RegistryV2MigrationError,
+    _validated_prepared,
+)
+from the_hive.fleet_root_runtime_host import (
+    FleetRootRuntimeHost,
+    FleetRootRuntimeHostError,
+    RootQuiescenceWindow,
+)
+from the_hive.hive.state import HiveStateError, HiveStateStore, _ExistingReadContext
+
+
+_REGISTRY_PATH = PurePosixPath("registry.json")
 
 
 class FleetV2RegistryStore(Protocol):
@@ -16,6 +39,236 @@ class FleetV2RegistryStore(Protocol):
         *,
         expected_generation: int,
     ) -> FleetSnapshotV2: ...
+
+
+class RootFleetV2RegistryError(ValueError):
+    """Sparse failure of the existing Root Pool-V2 registry."""
+
+    def __init__(self, code: str) -> None:
+        self.code = code
+        super().__init__(code)
+
+
+def _unique_registry_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable")
+        result[key] = value
+    return result
+
+
+def _is_pool_snapshot(snapshot: object) -> TypeGuard[FleetSnapshotV2]:
+    return (
+        type(snapshot) is FleetSnapshotV2
+        and type(snapshot.schema_version) is int
+        and snapshot.schema_version == 2
+        and type(snapshot.generation) is int
+        and 1 <= snapshot.generation <= MAX_GENERATION
+        and type(snapshot.series) is tuple
+        and not snapshot.series
+    )
+
+
+def _decode_pool_snapshot(raw: bytes) -> FleetSnapshotV2:
+    if len(raw) > MAX_DOCUMENT_BYTES:
+        raise RootFleetV2RegistryError("fleet_v2_registry_unavailable")
+    document = json.loads(
+        raw.decode("utf-8"), object_pairs_hook=_unique_registry_object
+    )
+    if (
+        type(document) is not dict
+        or type(document.get("schema_version")) is not int
+        or document["schema_version"] != 2
+        or document.get("series") != []
+    ):
+        raise RootFleetV2RegistryError("fleet_v2_registry_unavailable")
+    snapshot = normalize_fleet_document(document)
+    if not _is_pool_snapshot(snapshot):
+        raise RootFleetV2RegistryError("fleet_v2_registry_unavailable")
+    return snapshot
+
+
+class RootFleetV2RegistryStore:
+    """Open one existing Pool-V2 state root supplied by its trusted owner."""
+
+    def __init__(self, root: Path, *, expected_lock_identity: tuple[int, int]) -> None:
+        try:
+            self._state = HiveStateStore(root, create=False)
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+        self._lock_identity = expected_lock_identity
+
+    def _read_bytes(self) -> bytes:
+        return self._state._read_private_bytes_locked(
+            _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
+        )
+
+    def initialize_migrated_snapshot(
+        self,
+        prepared: object,
+        *,
+        host: FleetRootRuntimeHost,
+        window: RootQuiescenceWindow,
+    ) -> FleetSnapshotV2:
+        """Publish the inactive prepared pool under the existing Root state lock."""
+        try:
+            migration, encoded = _validated_prepared(prepared)
+        except RegistryV2MigrationError:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_candidate_invalid"
+            ) from None
+        if len(encoded) > MAX_DOCUMENT_BYTES:
+            raise RootFleetV2RegistryError("fleet_v2_registry_candidate_invalid")
+        if migration.deferred_profile_accounts:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_deferred_accounts_require_installer"
+            )
+        if type(host) is not FleetRootRuntimeHost:
+            raise RootFleetV2RegistryError("fleet_v2_registry_migration_quiescence")
+
+        publication_attempted = False
+        try:
+            # The installed start path also acquires the Registry before the host.
+            with (
+                self._state.existing_pinned_locked(
+                    self._lock_identity, exclusive=True, nonblocking=True
+                ),
+                host._lock,
+            ):
+                if host._probe_quiescence_locked(window) != migration.quiescence_after:
+                    raise RootFleetV2RegistryError(
+                        "fleet_v2_registry_migration_quiescence"
+                    )
+                try:
+                    existing = self._state._read_private_bytes_locked(
+                        _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES, sync=True
+                    )
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                    existing = None
+                if existing is not None and existing != encoded:
+                    raise RootFleetV2RegistryError("fleet_v2_registry_exists")
+                if existing is None:
+                    publication_attempted = True
+                    try:
+                        self._state._replace_private_bytes_locked(
+                            _REGISTRY_PATH, encoded, create_only=True
+                        )
+                    except HiveStateError as error:
+                        if str(error) == "state_file_exists":
+                            raise RootFleetV2RegistryError(
+                                "fleet_v2_registry_exists"
+                            ) from None
+                        raise
+                    existing = self._state._read_private_bytes_locked(
+                        _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES, sync=True
+                    )
+                    if existing != encoded:
+                        raise RootFleetV2RegistryError(
+                            "fleet_v2_registry_write_unconfirmed"
+                        )
+                return migration.candidate
+        except FleetRootRuntimeHostError:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_migration_quiescence"
+            ) from None
+        except RootFleetV2RegistryError:
+            raise
+        except (HiveStateError, OSError):
+            reason = (
+                "fleet_v2_registry_write_unconfirmed"
+                if publication_attempted
+                else "fleet_v2_registry_unavailable"
+            )
+            raise RootFleetV2RegistryError(reason) from None
+
+    def load(self) -> FleetSnapshotV2:
+        with self._lease_current_snapshot(nonblocking=False) as snapshot:
+            return snapshot
+
+    def _lease_current_snapshot(
+        self, *, nonblocking: bool = True
+    ) -> _ExistingReadContext:
+        """Keep the confirmed Registry generation under its shared owner lock."""
+        return _ExistingReadContext(
+            self._current_snapshot_locked(nonblocking=nonblocking)
+        )
+
+    @contextmanager
+    def _current_snapshot_locked(
+        self, *, nonblocking: bool
+    ) -> Iterator[FleetSnapshotV2]:
+        caller_failed = False
+        try:
+            with self._state.existing_pinned_locked(
+                self._lock_identity, nonblocking=nonblocking
+            ):
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                try:
+                    yield snapshot
+                except BaseException:
+                    caller_failed = True
+                    raise
+        except Exception:
+            if caller_failed:
+                raise
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
+
+    def commit_snapshot(
+        self, snapshot: FleetSnapshotV2, *, expected_generation: int
+    ) -> FleetSnapshotV2:
+        try:
+            if (
+                type(expected_generation) is not int
+                or not 1 <= expected_generation < MAX_GENERATION
+                or not _is_pool_snapshot(snapshot)
+                or snapshot.generation != expected_generation + 1
+            ):
+                raise ValueError
+            encoded = (
+                json.dumps(
+                    fleet_document(snapshot),
+                    ensure_ascii=False,
+                    allow_nan=False,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                + "\n"
+            ).encode("utf-8")
+            if _decode_pool_snapshot(encoded) != snapshot:
+                raise ValueError
+        except Exception:
+            raise RootFleetV2RegistryError(
+                "fleet_v2_registry_candidate_invalid"
+            ) from None
+
+        publication_attempted = False
+        try:
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True
+            ):
+                current = _decode_pool_snapshot(self._read_bytes())
+                if current.generation != expected_generation:
+                    raise RootFleetV2RegistryError(
+                        "fleet_v2_registry_generation_conflict"
+                    )
+                self._state._verify_held_existing_locks()
+                publication_attempted = True
+                self._state.replace_private_bytes(_REGISTRY_PATH, encoded)
+                stored = self._read_bytes()
+                if stored != encoded:
+                    raise ValueError
+                return _decode_pool_snapshot(stored)
+        except Exception as exc:
+            if publication_attempted:
+                raise RootFleetV2RegistryError(
+                    "fleet_v2_registry_write_unconfirmed"
+                ) from None
+            if type(exc) is RootFleetV2RegistryError:
+                raise
+            raise RootFleetV2RegistryError("fleet_v2_registry_unavailable") from None
 
 
 class FleetV2RegistryOperations(DynamicTeamleadRegistryOperations):
@@ -76,4 +329,9 @@ class FleetV2RegistryOperations(DynamicTeamleadRegistryOperations):
         return stored
 
 
-__all__ = ("FleetV2RegistryOperations", "FleetV2RegistryStore")
+__all__ = (
+    "FleetV2RegistryOperations",
+    "FleetV2RegistryStore",
+    "RootFleetV2RegistryError",
+    "RootFleetV2RegistryStore",
+)

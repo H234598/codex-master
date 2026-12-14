@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import ast
 import copy
+from contextlib import contextmanager
 import dataclasses
 from dataclasses import replace
+import dis
 import gc
 import hashlib
 import inspect
@@ -12,6 +14,7 @@ from pathlib import Path
 import pickle
 import select
 import socket
+import stat
 import subprocess
 import sys
 from threading import Event, Thread
@@ -964,6 +967,7 @@ def test_trusted_principal_grant_consumer_surface_is_narrow() -> None:
         "private_bus_address",
         "_operations",
         "_credential_reader",
+        "_control2_only",
     )
 
 
@@ -2202,6 +2206,19 @@ def test_private_bus_surface_name_and_empty_signature(
         assert not loop_thread.is_alive()
 
 
+def test_control2_rejects_legacy_release_before_claiming_the_bus(private_bus):
+    assert_code(
+        "service_configuration_invalid",
+        lambda: HomeBrokerControlService(
+            reconciled_host(),
+            GENERATION,
+            release_spec(),
+            private_bus_address=private_bus.address,
+            _control2_only=True,
+        ),
+    )
+
+
 def test_unknown_bus_boundary_blocks_before_begin(
     private_bus: PrivateBus,
 ) -> None:
@@ -2808,6 +2825,2192 @@ def test_invocation_id_rejects_wrong_dbus_type_or_signature(
         os.close(write_fd)
 
     assert manager.received_unix_fd
+
+
+PID1_OWNER = ":1.2"
+PID1_AGENT_MCS = "c1,c2"
+PID1_AGENT_UNIT = r"the-hive-agent@c1\x2cc2.service"
+PID1_AGENT_PATH = "/org/freedesktop/systemd1/unit/agent"
+PID1_AGENT_GROUP = f"/system.slice/{PID1_AGENT_UNIT}"
+PID1_AGENT_PID = 62000
+PID1_OBSERVED_AT = 10_000_000
+PID1_DEADLINE = 20_000_000
+
+
+class Pid1MethodCall:
+    def __init__(self, *, destination, path, interface, method):
+        self.target = destination
+        self.path = path
+        self.interface = interface
+        self.method = method
+
+    def append(self, *args, signature):
+        self.signature = signature
+        self.args = args
+
+
+class Pid1RawReply:
+    def __init__(self, sender, signature, args, *, message_type=2):
+        self.sender = sender
+        self.signature = signature
+        self.args = args
+        self.message_type = message_type
+        self.decoded = False
+
+    def get_sender(self):
+        return self.sender
+
+    def get_signature(self):
+        return self.signature
+
+    def get_type(self):
+        return self.message_type
+
+    def get_args_list(self, *, byte_arrays):
+        assert byte_arrays is True
+        self.decoded = True
+        return list(self.args)
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "none",
+        "foreign",
+        "wrong-bus",
+        "wrong-server",
+        "well-known-destination",
+        "payload",
+        "wrong-release",
+        "wrong-boot",
+        "wrong-purpose",
+        "wrong-groups",
+        "wrong-uid",
+        "wrong-gid",
+        "wrong-start",
+        "wrong-invocation",
+        "wrong-label",
+        "proc-label",
+        "permissive",
+        "expired",
+        "daemon-reply",
+        "gateway-lost",
+        "host-lost",
+        "wrong-role",
+        "pidfd-unavailable",
+        "foreign-pidfd",
+        "pidfd-inheritable",
+        "nul-label",
+        "wrong-wire-signature",
+        "daemon-uid-drift",
+        "proc-groups-drift",
+        "gateway-drift",
+        "host-drift",
+        "proc-label-drift",
+    ],
+)
+def test_control2_requester_qualifies_real_private_bus_sender(
+    private_bus, monkeypatch, change
+):
+    from queue import Queue
+    from time import monotonic_ns
+    from dbus.mainloop.glib import DBusGMainLoop
+    from test_fleet_control_release_v2 import SPEC
+
+    server = dbus.bus.BusConnection(private_bus.address, mainloop=DBusGMainLoop())
+    gateway = dbus.bus.BusConnection(private_bus.address)
+    foreign = dbus.bus.BusConnection(private_bus.address)
+    reader = dbus.bus.BusConnection(private_bus.address)
+    wrong_bus = PrivateBus() if change in {"wrong-bus", "wrong-server"} else None
+    other_server = None
+    if change == "wrong-bus":
+        reader.close()
+        reader = dbus.bus.BusConnection(wrong_bus.address)
+    elif change == "wrong-server":
+        other_server = dbus.bus.BusConnection(wrong_bus.address)
+        assert other_server.get_unique_name() == server.get_unique_name()
+    messages = Queue()
+    loop = GLib.MainLoop()
+    host = reconciled_host()
+    uid, gid, pid = os.geteuid(), os.getegid(), os.getpid()
+    groups = tuple(sorted(set(os.getgroups()) | {gid}))
+    label = b"system_u:system_r:the_hive_control_t:s0"
+    instance = dbus.Interface(
+        server.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus"),
+        "org.freedesktop.DBus",
+    ).GetId()
+    unit = "the-hive-control-gateway.service"
+    invocation = INVOCATION.hex()
+    path = "/org/freedesktop/systemd1/unit/control"
+    group = f"/system.slice/{unit}"
+    start = monotonic_ns() // 1000
+    ticks = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
+    boot = "a22fb58f-71d3-4f2f-90aa-1b04985da898"
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: boot)
+    credentials = system_bus._Control2CallerIdentity(pid, uid, groups, label)
+    service = system_bus._Pid1ServiceObservation(
+        path, invocation, pid, group, start * 1000
+    )
+    proc = system_bus._Pid1StartProcObservation(ticks, uid, gid, group)
+    admission = RootHostParticipantBinding(
+        RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
+    )
+    deadline = monotonic_ns() + 8_000_000_000
+    scalar_calls = []
+    rejected_raw_replies = []
+    observed_proc_groups = []
+    checked_pidfds = []
+    observed_proc_labels = []
+    leased_pidfds = []
+    closed_pidfds = []
+    native_lease = system_bus._lease_control2_requester_pidfd
+
+    @contextmanager
+    def track_requester_pidfd(expected_pid):
+        accepted = None
+        try:
+            with native_lease(expected_pid) as fd:
+                accepted = fd
+                assert not os.get_inheritable(fd)
+                leased_pidfds.append(fd)
+                yield fd
+        finally:
+            if accepted is not None:
+                with pytest.raises(OSError):
+                    os.fstat(accepted)
+                closed_pidfds.append(accepted)
+
+    monkeypatch.setattr(
+        system_bus, "_lease_control2_requester_pidfd", track_requester_pidfd
+    )
+    with system_bus._NativePid1ProcessOperations().lease_pidfd(pid) as expected_pidfd:
+        info = os.fstat(expected_pidfd)
+        pidfd_key = (info.st_dev, info.st_ino)
+    if change in {"foreign-pidfd", "pidfd-inheritable", "pidfd-unavailable"}:
+
+        def altered_pidfd(_operations, observed_pid):
+            assert observed_pid == pid
+            if change == "pidfd-unavailable":
+                raise OSError("pidfd unavailable")
+            fd = os.pidfd_open(
+                private_bus.process.pid if change == "foreign-pidfd" else pid
+            )
+            if change == "pidfd-inheritable":
+                os.set_inheritable(fd, True)
+            return fd
+
+        monkeypatch.setattr(
+            system_bus._NativePid1ProcessOperations, "pidfd_open", altered_pidfd
+        )
+
+    class Reader:
+        def send_message_with_reply_and_block(self, request, timeout):
+            method = request.get_member()
+            assert method != "GetConnectionCredentials"
+            (target, args) = (
+                request.get_destination(),
+                request.get_args_list(byte_arrays=True),
+            )
+            if args == ["org.freedesktop.systemd1"]:
+                return Pid1RawReply(target, "s", (dbus.String(PID1_OWNER),))
+            if args == [PID1_OWNER]:
+                value = {
+                    "GetConnectionUnixProcessID": 1,
+                    "GetConnectionUnixUser": 0,
+                }[method]
+                return Pid1RawReply(target, "u", (dbus.UInt32(value),))
+            if target == PID1_OWNER:
+                if method == "GetUnit":
+                    assert args == [unit]
+                    return Pid1RawReply(target, "o", (dbus.ObjectPath(path),))
+                if method == "GetUnitByPIDFD":
+                    assert request.get_signature() == "h"
+                    fd = args[0].take()
+                    try:
+                        identity = os.fstat(fd)
+                        assert (identity.st_dev, identity.st_ino) == pidfd_key
+                        checked_pidfds.append((identity.st_dev, identity.st_ino))
+                    finally:
+                        os.close(fd)
+                    return Pid1RawReply(
+                        target,
+                        "osay",
+                        (
+                            dbus.ObjectPath(path),
+                            dbus.String(unit),
+                            dbus.ByteArray(INVOCATION),
+                        ),
+                    )
+                assert method == "Get"
+                value = {
+                    "Id": dbus.String(unit, variant_level=1),
+                    "InvocationID": dbus.ByteArray(INVOCATION, variant_level=1),
+                    "MainPID": dbus.UInt32(pid, variant_level=1),
+                    "ControlGroup": dbus.String(group, variant_level=1),
+                    "ExecMainStartTimestampMonotonic": dbus.UInt64(
+                        start, variant_level=1
+                    ),
+                }[args[1]]
+                return Pid1RawReply(target, "v", (value,))
+
+            if method == "GetConnectionSELinuxSecurityContext":
+                # No synthetic Unix PID or UID. Only the Enforcing context
+                # is substituted for this private non-product gateway.
+                assert args == [gateway.get_unique_name()]
+                scalar_calls.append(method)
+                if scalar_calls.count(method) == 2:
+                    if change == "gateway-drift":
+                        gateway.close()
+                    if change == "host-drift":
+                        host.mark_participant_lost(admission)
+                return Pid1RawReply(
+                    target,
+                    "ay",
+                    (
+                        dbus.ByteArray(
+                            label + (b"\0" if change == "nul-label" else b"")
+                        ),
+                    ),
+                )
+            reply = reader.send_message_with_reply_and_block(request, timeout)
+            if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
+                assert args == [gateway.get_unique_name()]
+                scalar_calls.append(method)
+                (actual,) = reply.get_args_list(byte_arrays=True)
+                assert actual == (
+                    pid if method == "GetConnectionUnixProcessID" else uid
+                )
+                if change in {"daemon-reply", "wrong-wire-signature"}:
+                    forged = Pid1RawReply(
+                        ":4.99" if change == "daemon-reply" else reply.get_sender(),
+                        "i" if change == "wrong-wire-signature" else "u",
+                        (actual,),
+                    )
+                    rejected_raw_replies.append(forged)
+                    return forged
+                if (
+                    change == "daemon-uid-drift"
+                    and scalar_calls.count("GetConnectionUnixUser") == 2
+                ):
+                    return Pid1RawReply(
+                        reply.get_sender(), "u", (dbus.UInt32(uid + 1),)
+                    )
+            return reply
+
+    class Process(Pid1ProcessOperations):
+        def __init__(self):
+            super().__init__()
+            self.process_fields = [(ticks, uid, gid, group)] * 2
+            self.cgroup_identity_values = [(9, 10), (9, 10)]
+
+        def _fd(self, call):
+            # Real descriptor numbers cannot alias the gateway PIDFD.
+            fd = os.open(os.devnull, os.O_RDONLY | os.O_CLOEXEC)
+            self.calls.append(call)
+            self.open_fds.add(fd)
+            return fd
+
+        def close(self, fd):
+            try:
+                os.close(fd)
+            finally:
+                super().close(fd)
+
+        def lease_pidfd(self, number):
+            pytest.fail(f"unexpected numeric PIDFD reopen for {number}")
+
+        def require_alive(self, fd):
+            if fd >= 0:
+                system_bus._LinuxProcessOperations.require_alive(self, fd)
+
+        def cgroup_identity(self, fd):
+            assert fd in self.open_fds
+            return self.cgroup_identity_values.pop(0)
+
+        def read_proc_label(self, fd):
+            assert fd in self.open_fds
+            observed_proc_labels.append(fd)
+            if change == "proc-label" or (
+                change == "proc-label-drift" and len(observed_proc_labels) == 2
+            ):
+                return label + b"-other"
+            return label
+
+        def read_proc_groups(self, fd):
+            assert fd in self.open_fds
+            observed_proc_groups.append(fd)
+            if change == "proc-groups-drift" and len(observed_proc_groups) == 2:
+                return (*groups, gid + 1_000_000)
+            return system_bus._control2_proc_groups(
+                Path("/proc/self/status").read_bytes()
+            )
+
+        def read_enforcing(self):
+            return change != "permissive"
+
+    def capture(_connection, message):
+        if message.get_member() == system_bus.BUS_METHOD:
+            messages.put(message)
+            return dbus.lowlevel.HANDLER_RESULT_HANDLED
+        return dbus.lowlevel.HANDLER_RESULT_NOT_YET_HANDLED
+
+    try:
+        assert (
+            server.request_name(BUS_NAME) == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+        )
+        server.add_message_filter(capture)
+        observer = system_bus._Pid1StartObserver(
+            Reader(),
+            PID1_OWNER,
+            host,
+            RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION),
+            process=Process(),
+        )
+        permit = system_bus._Control2GatewayInvocationPermit(
+            release=SPEC,
+            boot_id=boot,
+            admission=admission,
+            host_generation=host.snapshot().host_generation,
+            bus_id=str(instance),
+            service_sender=server.get_unique_name(),
+            gateway_sender=gateway.get_unique_name(),
+            method=BUS_METHOD,
+            activation_id="1" * 32,
+            canary_principal_id="tl-" + "2" * 32,
+            role="koenigin",
+            helper_sha256="3" * 64,
+            unit_name=unit,
+            service=service,
+            process=proc,
+            cgroup_id=(9, 10),
+            credentials=credentials,
+            expires_at_ns=deadline,
+        )
+        alterations = {
+            "wrong-boot": {"boot_id": "b" + boot[1:]},
+            "wrong-purpose": {"method": "StopDynamicTeamlead"},
+            "wrong-role": {"role": "teamleiterin"},
+            "wrong-groups": {
+                "credentials": replace(credentials, groups=groups + (gid + 1_000_000,))
+            },
+            "wrong-uid": {"process": replace(proc, effective_uid=uid + 1)},
+            "wrong-gid": {"process": replace(proc, effective_gid=gid + 1)},
+            "wrong-start": {"process": replace(proc, start_time=ticks + 1)},
+            "wrong-invocation": {"service": replace(service, invocation_id="a" * 32)},
+            "wrong-label": {
+                "credentials": replace(credentials, security_label=label + b"-other")
+            },
+            "expired": {"expires_at_ns": 1},
+        }
+        permit = replace(permit, **alterations.get(change, {}))
+        dispatcher = Thread(target=loop.run, daemon=True)
+        dispatcher.start()
+        try:
+            caller = foreign if change == "foreign" else gateway
+            request = dbus.lowlevel.MethodCallMessage(
+                destination=(
+                    BUS_NAME
+                    if change == "well-known-destination"
+                    else server.get_unique_name()
+                ),
+                path=BUS_PATH,
+                interface=SPEC.system_bus_interface,
+                method=BUS_METHOD,
+            )
+            if change == "payload":
+                request.append("untrusted", signature="s")
+            caller.send_message(request)
+            message = messages.get(timeout=3)
+            assert message.get_sender() == caller.get_unique_name()
+            if change == "gateway-lost":
+                gateway.close()
+            if change == "host-lost":
+                host.mark_participant_lost(admission)
+
+            result = Queue()
+
+            def qualify():
+                try:
+                    result.put(
+                        system_bus._qualify_control2_requester(
+                            permit,
+                            server if other_server is None else other_server,
+                            message,
+                            observer,
+                            replace(SPEC) if change == "wrong-release" else SPEC,
+                            deadline_ns=deadline,
+                        )
+                    )
+                except BaseException as exc:
+                    result.put(exc)
+
+            worker = Thread(target=qualify)
+            worker.start()
+            worker.join(6)
+            assert not worker.is_alive()
+            outcome = result.get_nowait()
+            if change == "none":
+                assert type(outcome) is system_bus._Control2RequesterEvidence, getattr(
+                    outcome, "code", None
+                )
+                assert outcome.permit is permit and checked_pidfds == [
+                    pidfd_key,
+                    pidfd_key,
+                ]
+                assert (
+                    scalar_calls
+                    == [
+                        "GetConnectionUnixProcessID",
+                        "GetConnectionUnixUser",
+                        "GetConnectionSELinuxSecurityContext",
+                    ]
+                    * 2
+                )
+                assert len(observed_proc_labels) == len(observed_proc_groups) == 2
+                assert len(leased_pidfds) == 1
+                with pytest.raises(TypeError):
+                    copy.copy(outcome)
+            else:
+                assert isinstance(outcome, RootSystemBusError)
+                if change in {"foreign-pidfd", "pidfd-inheritable"}:
+                    assert outcome.code == "control2_requester_pidfd_invalid"
+                if change == "well-known-destination":
+                    assert outcome.code == "control2_requester_message_invalid"
+                    assert not scalar_calls and not leased_pidfds
+            if change in {"daemon-reply", "wrong-wire-signature"}:
+                assert len(rejected_raw_replies) == 1
+                assert not rejected_raw_replies[0].decoded
+            assert sorted(leased_pidfds) == sorted(closed_pidfds)
+            assert not observer._process.open_fds
+        finally:
+            loop.quit()
+            dispatcher.join(2)
+    finally:
+        for connection in (reader, foreign, gateway, server, other_server):
+            if connection is not None and connection.get_is_connected():
+                connection.close()
+        if wrong_bus is not None:
+            wrong_bus.close()
+
+
+class Pid1ReadConnection:
+    def __init__(self) -> None:
+        self.calls = []
+        self.owner = dbus.String(PID1_OWNER)
+        self.owner_pid = dbus.UInt32(1)
+        self.owner_uid = dbus.UInt32(0)
+        self.path = dbus.ObjectPath(PID1_AGENT_PATH)
+        self.pidfd_unit = (
+            self.path,
+            dbus.String(PID1_AGENT_UNIT),
+            dbus.ByteArray(INVOCATION),
+        )
+        self.fields = {
+            ("org.freedesktop.systemd1.Unit", "Id"): dbus.String(PID1_AGENT_UNIT),
+            ("org.freedesktop.systemd1.Unit", "LoadState"): dbus.String("loaded"),
+            ("org.freedesktop.systemd1.Unit", "ActiveState"): dbus.String("inactive"),
+            ("org.freedesktop.systemd1.Unit", "InvocationID"): dbus.ByteArray(
+                INVOCATION
+            ),
+            ("org.freedesktop.systemd1.Service", "MainPID"): dbus.UInt32(
+                PID1_AGENT_PID
+            ),
+            ("org.freedesktop.systemd1.Service", "ControlGroup"): dbus.String(
+                PID1_AGENT_GROUP
+            ),
+            (
+                "org.freedesktop.systemd1.Service",
+                "ExecMainStartTimestampMonotonic",
+            ): dbus.UInt64(9_000),
+        }
+        self.before_call = lambda _method, _args: None
+        self.reply_overrides = {}
+        self.replies = []
+        self.reference = False
+        self.close_calls = 0
+        self.require_reference = False
+        self.close_error = None
+
+    def close(self):
+        self.close_calls += 1
+        self.reference = False
+        if self.close_error is not None:
+            raise self.close_error
+
+    def send_message_with_reply_and_block(self, request, timeout):
+        assert request.method != "GetConnectionCredentials"
+        value = self._read_scripted(
+            request.target,
+            request.path,
+            request.interface,
+            request.method,
+            request.signature,
+            request.args,
+            timeout=timeout,
+            byte_arrays=True,
+        )
+        response_signature = {
+            "GetNameOwner": "s",
+            "GetConnectionUnixProcessID": "u",
+            "GetConnectionUnixUser": "u",
+            "GetUnit": "o",
+            "Get": "v",
+            "GetUnitByPIDFD": "osay",
+            "RefUnit": "",
+            "UnrefUnit": "",
+        }[request.method]
+        reply = Pid1RawReply(
+            request.target,
+            response_signature,
+            value
+            if request.method in {"GetUnitByPIDFD", "RefUnit", "UnrefUnit"}
+            else (value,),
+        )
+        for field, altered in self.reply_overrides.get(request.method, {}).items():
+            setattr(reply, field, altered)
+        self.replies.append((request.method, reply))
+        return reply
+
+    def _read_scripted(
+        self, target, path, interface, method, signature, args, *, timeout, byte_arrays
+    ):
+        assert 0 < timeout <= (PID1_DEADLINE - PID1_OBSERVED_AT) / 10**9
+        assert byte_arrays is True
+        self.calls.append((target, path, interface, method, signature, args))
+        self.before_call(method, args)
+        if method in {
+            "GetNameOwner",
+            "GetConnectionUnixProcessID",
+            "GetConnectionUnixUser",
+        }:
+            assert (target, path, interface, signature) == (
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "s",
+            )
+            if method == "GetNameOwner":
+                assert args == ("org.freedesktop.systemd1",)
+                return self.owner
+            assert args == (PID1_OWNER,)
+            return (
+                self.owner_pid
+                if method == "GetConnectionUnixProcessID"
+                else self.owner_uid
+            )
+        assert target == PID1_OWNER
+        if method == "Get":
+            assert (path, interface, signature) == (
+                PID1_AGENT_PATH,
+                "org.freedesktop.DBus.Properties",
+                "ss",
+            )
+            return self.fields[args]
+        assert (path, interface) == (
+            "/org/freedesktop/systemd1",
+            "org.freedesktop.systemd1.Manager",
+        )
+        if method in {"RefUnit", "UnrefUnit", "GetUnit"}:
+            assert signature == "s" and args == (PID1_AGENT_UNIT,)
+            if method == "RefUnit":
+                assert not self.reference
+                self.reference = True
+                return ()
+            if method == "UnrefUnit":
+                assert self.reference
+                self.reference = False
+                return ()
+            assert not self.require_reference or self.reference
+            return self.path
+        assert method == "GetUnitByPIDFD" and signature == "h"
+        assert args == (10,)
+        return self.pidfd_unit
+
+
+class Pid1ProcessOperations(ScriptedOperations):
+    def __init__(self) -> None:
+        super().__init__()
+        self.pids = []
+        self.closed = []
+        self.process_read_error = None
+        self.close_error = None
+        self.process_fields = [(444, 62009, 62010, PID1_AGENT_GROUP)] * 2
+
+    def pidfd_open(self, pid: int) -> int:
+        self.pids.append(pid)
+        return super().pidfd_open(pid)
+
+    @contextmanager
+    def _lease(self, acquire, *args):
+        existing = self.open_fds.copy()
+        fd = acquire(*args)
+        failure = None
+        try:
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if fd in self.open_fds and fd not in existing:
+                try:
+                    self.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(failure, "fixture fd cleanup failed")
+
+    def lease_pidfd(self, pid):
+        return self._lease(self.pidfd_open, pid)
+
+    def lease_proc_root(self):
+        return self._lease(self.open_proc_root)
+
+    def lease_proc_pid(self, proc_root, pid):
+        return self._lease(self.open_proc_pid, proc_root, pid)
+
+    def lease_cgroup_root(self):
+        return self._lease(self.open_cgroup_root)
+
+    def lease_cgroup(self, cgroup_root, path):
+        return self._lease(self.open_cgroup, cgroup_root, path)
+
+    def read_pid1_start_proc(self, proc_fd: int):
+        assert proc_fd in self.open_fds
+        self.calls.append("read_pid1_start_proc")
+        if self.process_read_error is not None:
+            raise self.process_read_error
+        return system_bus._Pid1StartProcObservation(*self.process_fields.pop(0))
+
+    def close(self, fd: int) -> None:
+        super().close(fd)
+        self.closed.append(fd)
+        if self.close_error is not None:
+            raise self.close_error
+
+
+@pytest.fixture
+def pid1_start_observer_inputs(monkeypatch):
+    monkeypatch.setattr(
+        system_bus, "monotonic_ns", lambda: PID1_OBSERVED_AT, raising=False
+    )
+    monkeypatch.setattr(system_bus, "MethodCallMessage", Pid1MethodCall, raising=False)
+    return (
+        Pid1ReadConnection(),
+        reconciled_host(),
+        RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION),
+        Pid1ProcessOperations(),
+    )
+
+
+def _pid1_start_observer(inputs):
+    connection, host, binding, process = inputs
+    return system_bus._Pid1StartObserver(
+        connection, PID1_OWNER, host, binding, process=process
+    )
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "bad_value"),
+    [
+        ("GetNameOwner", "sender", ":1.19"),
+        ("GetConnectionUnixProcessID", "signature", "a{sv}"),
+        ("GetConnectionUnixUser", "signature", "h"),
+        ("GetUnit", "signature", "s"),
+        ("Get", "message_type", 3),
+        ("Get", "sender", ":1.19"),
+        ("GetUnitByPIDFD", "signature", "osaq"),
+    ],
+)
+def test_pid1_rejects_bad_raw_reply_metadata_before_decoding(
+    pid1_start_observer_inputs,
+    method,
+    field,
+    bad_value,
+):
+    connection, _, _, process = pid1_start_observer_inputs
+    connection.reply_overrides[method] = {field: bad_value}
+
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+
+    assert connection.replies[-1][0] == method
+    assert connection.replies[-1][1].decoded is False
+    assert not process.open_fds
+
+
+@pytest.mark.parametrize("response_signature", ["osay", "v"])
+def test_pid1_uses_cloexec_dbus_copy_of_borrowed_pidfd_without_opening_a_bus(
+    monkeypatch, response_signature
+):
+    monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_OBSERVED_AT)
+    fd_dir = os.open("/proc/self/fd", os.O_DIRECTORY | os.O_CLOEXEC)
+    pidfd = os.pidfd_open(os.getpid())
+    try:
+
+        def open_fds():
+            live = set()
+            for entry in os.listdir(fd_dir):
+                try:
+                    os.fstat(int(entry))
+                except OSError:
+                    continue
+                live.add(int(entry))
+            return live
+
+        fd_baseline = open_fds()
+        pidfd_stat = os.fstat(pidfd)
+        result = (
+            dbus.ObjectPath(PID1_AGENT_PATH),
+            dbus.String(PID1_AGENT_UNIT),
+            dbus.ByteArray(INVOCATION),
+        )
+        seen = []
+
+        def verify_copy():
+            copies = open_fds() - fd_baseline
+            assert len(copies) == 1
+            copy_fd = copies.pop()
+            copied = os.fstat(copy_fd)
+            assert (copied.st_dev, copied.st_ino) == (
+                pidfd_stat.st_dev,
+                pidfd_stat.st_ino,
+            )
+            seen.append(os.get_inheritable(copy_fd))
+
+        class CaptureConnection:
+            def send_message_with_reply_and_block(self, request, _timeout):
+                assert request.get_destination() == PID1_OWNER
+                assert request.get_member() == "GetUnitByPIDFD"
+                assert request.get_signature() == "h"
+                verify_copy()
+                return Pid1RawReply(PID1_OWNER, response_signature, result)
+
+        connection = CaptureConnection()
+        binding = RootHostParticipantBinding(
+            RootHostParticipant.RUNNER_UNITS, GENERATION
+        )
+        observer = system_bus._Pid1StartObserver(
+            connection,
+            PID1_OWNER,
+            reconciled_host(),
+            binding,
+            process=Pid1ProcessOperations(),
+        )
+        service = system_bus._Pid1ServiceObservation(
+            PID1_AGENT_PATH, INVOCATION.hex(), os.getpid(), PID1_AGENT_GROUP, 9_000_000
+        )
+        if response_signature == "osay":
+            observer._check_pidfd_unit(pidfd, PID1_AGENT_UNIT, service, PID1_DEADLINE)
+        else:
+            with pytest.raises(RootSystemBusError) as failed_reply:
+                observer._check_pidfd_unit(
+                    pidfd, PID1_AGENT_UNIT, service, PID1_DEADLINE
+                )
+            assert failed_reply.value.code == "pid1_reply_invalid"
+
+        assert open_fds() == fd_baseline
+        assert os.fstat(pidfd) == pidfd_stat
+        assert seen == [False]
+    finally:
+        os.close(pidfd)
+        os.close(fd_dir)
+
+
+def test_pid1_process_owner_closes_fd_if_observer_adoption_is_interrupted(
+    pid1_start_observer_inputs,
+):
+    _, _, _, process = pid1_start_observer_inputs
+    observer_code = inspect.unwrap(system_bus._borrow_pid1_fd).__code__
+    fd_stores = {
+        instruction.offset
+        for instruction in dis.get_instructions(observer_code)
+        if instruction.opname == "STORE_FAST" and instruction.argval == "fd"
+    }
+    assert fd_stores
+    interruption = KeyboardInterrupt()
+
+    def interrupt(frame, event, _arg):
+        if frame.f_code is observer_code:
+            if event in {"call", "line"}:
+                frame.f_trace_opcodes = True
+            elif event == "opcode" and frame.f_lasti in fd_stores and process.open_fds:
+                raise interruption
+        return interrupt
+
+    previous_trace = sys.gettrace()
+    calling_frame = sys._getframe()
+    previous_opcode_tracing = calling_frame.f_trace_opcodes
+    with pytest.raises(KeyboardInterrupt) as caught:
+        calling_frame.f_trace_opcodes = True
+        sys.settrace(interrupt)
+        try:
+            _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+                PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+            )
+        finally:
+            sys.settrace(previous_trace)
+            calling_frame.f_trace_opcodes = previous_opcode_tracing
+
+    assert caught.value is interruption
+    assert process.calls == ["pidfd_open", "close"]
+    assert process.closed == [10]
+    assert not process.open_fds
+
+
+def test_pid1_native_reader_requires_an_observation_worker(pid1_start_observer_inputs):
+    connection, host, binding, _ = pid1_start_observer_inputs
+    observer = system_bus._Pid1StartObserver(connection, PID1_OWNER, host, binding)
+    with pytest.raises(RootSystemBusError) as denied:
+        observer.read_pre_start(PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE)
+    assert denied.value.code == "pid1_observation_thread_invalid"
+    assert not connection.calls
+
+    observations = []
+    worker = Thread(
+        target=lambda: observations.append(
+            observer.read_pre_start(PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE)
+        )
+    )
+    worker.start()
+    worker.join(timeout=5)
+
+    assert not worker.is_alive()
+    assert [observation.unit_name for observation in observations] == [PID1_AGENT_UNIT]
+
+
+def test_pid1_worker_releases_a_lease_when_its_deadline_expires_during_entry(
+    pid1_start_observer_inputs,
+    monkeypatch,
+):
+    _, _, _, process = pid1_start_observer_inputs
+    acquire = process.lease_pidfd
+
+    @contextmanager
+    def expired_lease(pid):
+        with acquire(pid) as fd:
+            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_DEADLINE)
+            yield fd
+
+    monkeypatch.setattr(process, "lease_pidfd", expired_lease)
+    with pytest.raises(RootSystemBusError) as expired:
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+
+    assert expired.value.code == "pid1_read_deadline"
+    assert process.calls == ["pidfd_open", "close"]
+    assert not process.open_fds
+
+
+@pytest.mark.parametrize(
+    "prior",
+    [dbus.ByteArray(b""), dbus.Array([], signature="y"), dbus.ByteArray(INVOCATION)],
+)
+def test_pid1_prestart_reads_inactive_unit_and_normalizes_prior_invocation(
+    pid1_start_observer_inputs,
+    prior,
+):
+    connection, _, _, process = pid1_start_observer_inputs
+    connection.fields[("org.freedesktop.systemd1.Unit", "InvocationID")] = prior
+
+    observed = _pid1_start_observer(pid1_start_observer_inputs).read_pre_start(
+        PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+    assert observed.unit_name == PID1_AGENT_UNIT
+    assert observed.active_state == "inactive"
+    assert observed.prior_invocation_id == (bytes(prior).hex() or None)
+    assert observed.observed_at_ns == PID1_OBSERVED_AT
+    assert process.calls == []
+    methods = [call[3] for call in connection.calls]
+    assert methods.count("GetUnit") == 2
+    assert methods.count("GetNameOwner") == 2
+    assert methods.count("GetConnectionUnixProcessID") == 2
+    assert methods.count("GetConnectionUnixUser") == 2
+
+
+PID1_FRAGMENT = "/usr/lib/systemd/system/the-hive-agent@.service"
+PID1_DROP_INS = (
+    "/usr/lib/systemd/system/service.d/10-timeout-abort.conf",
+    "/usr/lib/systemd/system/the-hive-agent@.service.d/20-agent.conf",
+)
+
+
+@pytest.fixture
+def pid1_reference_inputs(pid1_start_observer_inputs):
+    from test_fleet_control_release_v2 import SPEC
+
+    connection, _, _, _ = pid1_start_observer_inputs
+    connection.require_reference = True
+    connection.fields.update(
+        {
+            ("org.freedesktop.systemd1.Unit", "InvocationID"): dbus.ByteArray(b""),
+            ("org.freedesktop.systemd1.Unit", "FragmentPath"): dbus.String(
+                PID1_FRAGMENT
+            ),
+            ("org.freedesktop.systemd1.Unit", "DropInPaths"): dbus.Array(
+                list(map(dbus.String, PID1_DROP_INS)), signature="s"
+            ),
+            ("org.freedesktop.systemd1.Unit", "NeedDaemonReload"): dbus.Boolean(False),
+        }
+    )
+    return _pid1_start_observer(pid1_start_observer_inputs), connection, SPEC
+
+
+def _pid1_reference_pin(release):
+    return system_bus._Pid1UnitReleasePin(
+        release, PID1_AGENT_UNIT, PID1_FRAGMENT, PID1_DROP_INS
+    )
+
+
+def test_pid1_unit_reference_stays_open_across_pre_and_post_until_terminal(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        assert connection.reference
+        assert connection.close_calls == 0
+        assert reference.pre_start.prior_invocation_id is None
+        assert reference.release == release
+        connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+            dbus.ByteArray(INVOCATION)
+        )
+        post = reference.read_post_start()
+        assert post.invocation_id == INVOCATION.hex()
+        assert connection.reference
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+
+    assert not connection.reference
+    assert connection.close_calls == 1
+    assert [call[3] for call in connection.calls].count("RefUnit") == 1
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    with pytest.raises(RootSystemBusError):
+        reference.read_post_start()
+    with pytest.raises(RootSystemBusError):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("reference must be single-use")
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("drift", [None, "invocation", "job", "main_pid", "result"])
+def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocation(
+    pid1_reference_inputs, drift
+):
+    observer, connection, release = pid1_reference_inputs
+    unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
+    connection.fields.update(
+        {
+            (unit, "InvocationID"): dbus.ByteArray(INVOCATION),
+            (unit, "SubState"): dbus.String("dead"),
+            (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+            (service, "MainPID"): dbus.UInt32(0),
+            (service, "Result"): dbus.String("success"),
+        }
+    )
+    reference = observer.lease_start_unit(
+        PID1_AGENT_MCS,
+        _pid1_reference_pin(release),
+        deadline_ns=PID1_DEADLINE,
+        prior_invocation_id=INVOCATION.hex(),
+    )
+    if drift is None:
+        with reference as current:
+            assert current.pre_start.prior_invocation_id == INVOCATION.hex()
+            current.require_pre_start_current()
+            connection.fields[unit, "InvocationID"] = dbus.ByteArray(b"\x02" * 16)
+            with pytest.raises(RootSystemBusError, match="pid1_unit_drift"):
+                current.require_pre_start_current()
+    else:
+        key, value = {
+            "invocation": ((unit, "InvocationID"), dbus.ByteArray(b"\x02" * 16)),
+            "job": (
+                (unit, "Job"),
+                dbus.Struct((dbus.UInt32(8), dbus.ObjectPath("/job/8"))),
+            ),
+            "main_pid": ((service, "MainPID"), dbus.UInt32(777)),
+            "result": ((service, "Result"), dbus.String("exit-code")),
+        }[drift]
+        connection.fields[key] = value
+        with pytest.raises(
+            RootSystemBusError,
+            match="pid1_pre_state_invalid|pid1_prior_invocation_incomplete",
+        ):
+            with reference:
+                pytest.fail("a previous or occupied invocation must be refused")
+    assert not connection.reference
+    assert connection.close_calls == 1
+
+
+def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        connection.fields[unit, "InvocationID"] = dbus.ByteArray(INVOCATION)
+        post = reference.read_post_start()
+        connection.fields.update(
+            {
+                (unit, "SubState"): dbus.String("dead"),
+                (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+                (service, "MainPID"): dbus.UInt32(0),
+                (service, "Result"): dbus.String("success"),
+            }
+        )
+        cancelled = Event()
+        readable, writable = os.pipe2(os.O_CLOEXEC)
+        try:
+            os.write(writable, b"exit")
+            reference.wait_for_completed_invocation(post, readable, cancelled)
+            connection.fields[unit, "InvocationID"] = dbus.ByteArray(b"\x02" * 16)
+            with pytest.raises(RootSystemBusError, match="pid1_unit_drift"):
+                reference.wait_for_completed_invocation(post, readable, cancelled)
+        finally:
+            os.close(writable)
+            os.close(readable)
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("failure", (None, "write", "label"))
+def test_root_boot_witness_blocks_another_approval_after_any_creation(
+    tmp_path, monkeypatch, failure
+):
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    approved = "a" * 64
+    witness = tmp_path / "v1-activation-spent"
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+
+    def interrupted_write(*_args):
+        raise OSError("test interruption after exclusive create")
+
+    def witness_label(descriptor, key):
+        assert key == "security.selinux"
+        assert os.path.samestat(os.fstat(descriptor), witness.stat())
+        if failure == "label":
+            return b"system_u:object_r:the_hive_home_broker_runtime_t:s0\0"
+        return b"system_u:object_r:the_hive_v1_activation_spent_t:s0\0"
+
+    monkeypatch.setattr(system_bus.os, "getxattr", witness_label)
+    try:
+        if failure is not None:
+            with monkeypatch.context() as patch:
+                if failure == "write":
+                    patch.setattr(system_bus.os, "write", interrupted_write)
+                with pytest.raises(RootSystemBusError) as failed:
+                    system_bus._record_installed_v1_boot_witness(directory, boot, approved)
+                assert failed.value.code == "control2_boot_witness_unavailable"
+            assert witness.read_bytes() == b""
+        else:
+            system_bus._record_installed_v1_boot_witness(directory, boot, approved)
+            assert witness.read_text() == f"{boot} {approved}\n"
+        identity = witness.stat()
+        assert stat.S_IMODE(identity.st_mode) == 0o400
+        with pytest.raises(RootSystemBusError) as repeated:
+            system_bus._record_installed_v1_boot_witness(directory, boot, "b" * 64)
+        assert repeated.value.code == "control2_boot_activation_already_witnessed"
+        assert witness.stat() == identity
+    finally:
+        os.close(directory)
+
+
+def test_root_boot_manager_requires_the_pinned_unit_files_before_starting_one_job(
+    monkeypatch,
+):
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.service",
+        "/usr/lib/systemd/system/the-hive-v1-openai-relay.service",
+        (),
+    )
+    unit_path = dbus.ObjectPath("/org/freedesktop/systemd1/unit/fixture_2eservice")
+    jobs = []
+    fields = {
+        "Id": dbus.String(unit.name),
+        "LoadState": dbus.String("loaded"),
+        "FragmentPath": dbus.String(unit.fragment),
+        "DropInPaths": dbus.Array([], signature="s"),
+        "NeedDaemonReload": dbus.Boolean(False),
+        "ActiveState": dbus.String("inactive"),
+        "SubState": dbus.String("dead"),
+        "InvocationID": dbus.ByteArray(b""),
+        "Job": dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+        "StatusText": dbus.String(""),
+    }
+
+    def request(owner, _path, _interface, member, _signature, _reply, args, _deadline):
+        assert owner == ":1.9" and args[0] == unit.name
+        assert member == "LoadUnit"
+        return unit_path
+
+    def submit(name, deadline):
+        assert name == unit.name and deadline == PID1_DEADLINE
+        jobs.append("StartUnit")
+        fields.update(
+            ActiveState=dbus.String("active"),
+            SubState=dbus.String("running"),
+            InvocationID=dbus.ByteArray(INVOCATION),
+        )
+        return dbus.ObjectPath("/org/freedesktop/systemd1/job/2")
+
+    observer = SimpleNamespace(
+        _owner=":1.9",
+        _check_owner=lambda _: None,
+        _read=request,
+        _property=lambda path, interface, name, deadline: fields[name],
+    )
+    manager = system_bus._Pid1BootManager(observer)
+    monkeypatch.setattr(manager, "_submit_start", submit)
+    fields["NeedDaemonReload"] = dbus.Boolean(True)
+    with pytest.raises(
+        system_bus._BootStartNotSubmitted, match="control2_boot_unit_unverified"
+    ):
+        manager.change_unit(unit, True, PID1_DEADLINE)
+    assert not jobs
+    fields["NeedDaemonReload"] = dbus.Boolean(False)
+    manager.change_unit(unit, True, PID1_DEADLINE)
+    assert jobs == ["StartUnit"]
+    assert manager.unit_state(unit, PID1_DEADLINE).invocation == INVOCATION.hex()
+
+
+@pytest.mark.parametrize(
+    ("property_name", "drift"),
+    [
+        (
+            "DropInPaths",
+            dbus.Array(list(map(dbus.String, reversed(PID1_DROP_INS))), signature="s"),
+        ),
+        ("NeedDaemonReload", dbus.Boolean(True)),
+        ("FragmentPath", dbus.String(PID1_FRAGMENT + ".other")),
+        ("InvocationID", dbus.ByteArray(INVOCATION)),
+        ("ActiveState", dbus.String("active")),
+    ],
+)
+def test_pid1_unit_reference_rejects_pre_drift_and_releases(
+    pid1_reference_inputs, property_name, drift
+):
+    observer, connection, release = pid1_reference_inputs
+    connection.fields["org.freedesktop.systemd1.Unit", property_name] = drift
+    with pytest.raises(RootSystemBusError):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("invalid unit was yielded")
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+@pytest.mark.parametrize(
+    ("method", "field", "bad_value"),
+    [
+        ("RefUnit", "sender", ":1.9"),
+        ("RefUnit", "signature", "s"),
+        ("RefUnit", "message_type", 3),
+        ("UnrefUnit", "signature", "v"),
+    ],
+)
+def test_pid1_unit_reference_rejects_raw_method_reply_drift_before_decode(
+    pid1_reference_inputs, method, field, bad_value
+):
+    observer, connection, release = pid1_reference_inputs
+    connection.reply_overrides[method] = {field: bad_value}
+
+    def lease():
+        return observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        )
+
+    if method == "RefUnit":
+        with pytest.raises(RootSystemBusError, match="pid1_reply_invalid"):
+            with lease():
+                pytest.fail("invalid RefUnit was treated as confirmed")
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+    else:
+        with lease():
+            assert connection.reference
+    assert not next(
+        reply for name, reply in connection.replies if name == method
+    ).decoded
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+def test_pid1_unit_reference_denies_owner_change_after_ref_and_releases(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+
+    def change_owner(method, _args):
+        if method == "RefUnit":
+            connection.owner = dbus.String(":1.9")
+
+    connection.before_call = change_owner
+    with pytest.raises(RootSystemBusError, match="pid1_owner_invalid"):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("changed owner was accepted")
+    assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+
+
+def test_pid1_unit_reference_rechecks_release_after_start_and_poison_on_drift(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    invocation = ("org.freedesktop.systemd1.Unit", "InvocationID")
+    reload_needed = ("org.freedesktop.systemd1.Unit", "NeedDaemonReload")
+
+    def change_release_after_proc_check(method, _args):
+        if method == "GetUnitByPIDFD":
+            connection.fields[reload_needed] = dbus.Boolean(True)
+
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+    ) as reference:
+        connection.fields[invocation] = dbus.ByteArray(INVOCATION)
+        connection.before_call = change_release_after_proc_check
+        with pytest.raises(RootSystemBusError, match="pid1_unit_release_drift"):
+            reference.read_post_start()
+        connection.fields[reload_needed] = dbus.Boolean(False)
+        with pytest.raises(RootSystemBusError, match="pid1_reference_inactive"):
+            reference.read_post_start()
+    assert not observer._process.open_fds
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("ended", ["expired", "interrupted"])
+def test_pid1_unit_reference_cleanup_uses_owned_close_and_preserves_unwind(
+    pid1_reference_inputs, monkeypatch, ended
+):
+    observer, connection, release = pid1_reference_inputs
+
+    def lease():
+        return observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        )
+
+    if ended == "expired":
+        with lease():
+            monkeypatch.setattr(system_bus, "monotonic_ns", lambda: PID1_DEADLINE)
+        assert not any(call[3] == "UnrefUnit" for call in connection.calls)
+    else:
+        connection.close_error = OSError("close outcome unknown")
+        original = KeyboardInterrupt()
+        with pytest.raises(KeyboardInterrupt) as caught:
+            with lease():
+                raise original
+        assert caught.value is original
+        assert caught.value.__notes__ == ["PID1 reference connection close failed"]
+        assert [call[3] for call in connection.calls].count("UnrefUnit") == 1
+    assert connection.close_calls == 1
+    assert not connection.reference
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"unit_name": r"the-hive-agent@c1,c3.service"},
+        {"fragment_path": "/usr/lib/../other.service"},
+        {"drop_in_paths": (PID1_DROP_INS[0],) * 2},
+        {"release": object()},
+    ],
+)
+def test_pid1_unit_reference_rejects_bad_release_pin_before_any_message(
+    pid1_reference_inputs, change
+):
+    observer, connection, release = pid1_reference_inputs
+    pin = replace(_pid1_reference_pin(release), **change)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_release_invalid"):
+        with observer.lease_start_unit(PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE):
+            pytest.fail("malformed release pin entered")
+    assert not connection.calls
+    assert connection.close_calls == 1
+
+
+@pytest.fixture
+def pid1_unit_pin_files(pid1_reference_inputs, tmp_path, monkeypatch):
+    observer, connection, release = pid1_reference_inputs
+    contents = (
+        b"[Service]\nExecStart=/trusted/agent\n",
+        b"# trusted host drop-in\n",
+        b"# released drop-in\n",
+    )
+    paths = (PID1_FRAGMENT, *PID1_DROP_INS)
+    for path, content in zip(paths, contents, strict=True):
+        target = tmp_path / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_bytes(content)
+        target.chmod(0o644)
+    root = os.open(tmp_path, os.O_DIRECTORY | os.O_CLOEXEC)
+    native_fstat = os.fstat
+    native_openat2 = system_bus._openat2
+    native_close = os.close
+    acquired = []
+    closed = []
+    opened = set()
+    authority_roots = {root}
+    changed = {}
+
+    def root_owned_fixture(fd):
+        observed = native_fstat(fd)
+        attrs = {
+            name: getattr(observed, name)
+            for name in (
+                "st_dev",
+                "st_ino",
+                "st_mode",
+                "st_nlink",
+                "st_uid",
+                "st_gid",
+                "st_size",
+                "st_mtime_ns",
+                "st_ctime_ns",
+            )
+        }
+        if fd in authority_roots or fd in opened:
+            attrs.update(st_uid=0, st_gid=0)
+            attrs.update(changed.get(observed.st_ino, {}))
+        return SimpleNamespace(**attrs)
+
+    def track_open(root_fd, path, flags):
+        assert root_fd in authority_roots
+        fd = native_openat2(root_fd, path, flags)
+        acquired.append(fd)
+        opened.add(fd)
+        return fd
+
+    def track_close(fd):
+        assert fd != root, "producer tried to close the caller's root descriptor"
+        if fd in opened:
+            opened.remove(fd)
+            closed.append(fd)
+        native_close(fd)
+
+    monkeypatch.setattr(system_bus, "_openat2", track_open)
+    monkeypatch.setattr(system_bus.os, "fstat", root_owned_fixture)
+    monkeypatch.setattr(system_bus.os, "close", track_close)
+    try:
+        yield SimpleNamespace(
+            observer=observer,
+            connection=connection,
+            release=release,
+            root=root,
+            paths=tuple(tmp_path / path.lstrip("/") for path in paths),
+            contents=contents,
+            acquisitions=acquired,
+            authority_roots=authority_roots,
+            opened=opened,
+            closed=closed,
+            changed=changed,
+        )
+        assert not opened and sorted(acquired) == sorted(closed)
+        os.fstat(root)
+    finally:
+        native_close(root)
+
+
+def _pid1_unit_provider_profile(files):
+    specs = tuple(
+        system_bus._Pid1UnitFileSpec(
+            path, 0o644, hashlib.sha256(content).hexdigest(), source
+        )
+        for path, content, source in zip(
+            (PID1_FRAGMENT, *PID1_DROP_INS),
+            files.contents,
+            ("release", "host", "release"),
+            strict=True,
+        )
+    )
+    role = next(
+        payload for payload in files.release.payloads if payload.role == "systemd_units"
+    )
+    return system_bus._Pid1UnitFileProfile(
+        PID1_AGENT_UNIT, role.sha256, specs[0], specs[1:]
+    )
+
+
+def _qualify_pid1_unit_files(files, profile=None):
+    if profile is None:
+        profile = _pid1_unit_provider_profile(files)
+    return files.observer.qualify_unit_release_pin(
+        files.root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+
+def test_pid1_verified_unit_files_bind_archive_role_and_host_dropin_through_post(
+    pid1_unit_pin_files,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    assert pin.release is files.release
+    assert pin.fragment_path == PID1_FRAGMENT and pin.drop_in_paths == PID1_DROP_INS
+    with files.observer.lease_start_unit(
+        PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+    ) as reference:
+        assert reference.pre_start.prior_invocation_id is None
+        files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+            dbus.ByteArray(INVOCATION)
+        )
+        assert reference.read_post_start().invocation_id == INVOCATION.hex()
+    assert files.connection.close_calls == 1
+    assert not files.opened
+
+
+@pytest.mark.parametrize(
+    "change", ["archive_sha", "wrong_unit", "mode", "path", "origin"]
+)
+def test_pid1_unit_pin_producer_rejects_bad_profile_before_open(
+    pid1_unit_pin_files, change
+):
+    files = pid1_unit_pin_files
+    profile = _pid1_unit_provider_profile(files)
+    bad = {
+        "archive_sha": replace(
+            profile, systemd_units_archive_sha256=profile.fragment.sha256
+        ),
+        "wrong_unit": replace(profile, unit_name="not-the-agent.service"),
+        "mode": replace(profile, fragment=replace(profile.fragment, mode=0o666)),
+        "path": replace(
+            profile, fragment=replace(profile.fragment, path="/bad/../unit.service")
+        ),
+        "origin": replace(profile, fragment=replace(profile.fragment, source="host")),
+    }[change]
+    with pytest.raises(RootSystemBusError):
+        _qualify_pid1_unit_files(files, bad)
+    assert not files.acquisitions and not files.connection.calls
+
+
+@pytest.mark.parametrize(
+    "defect",
+    ["symlink", "parent_symlink", "hardlink", "mode", "digest", "owner", "fifo"],
+)
+def test_pid1_unit_pin_producer_rejects_unqualified_file_and_releases_fd(
+    pid1_unit_pin_files, defect
+):
+    files = pid1_unit_pin_files
+    path = files.paths[1]
+    if defect == "symlink":
+        path.unlink()
+        path.symlink_to(files.paths[2])
+    elif defect == "parent_symlink":
+        directory = path.parent
+        moved = directory.with_name("moved")
+        directory.rename(moved)
+        directory.symlink_to(moved, target_is_directory=True)
+    elif defect == "hardlink":
+        os.link(path, path.with_suffix(".extra"))
+    elif defect == "mode":
+        path.chmod(0o600)
+    elif defect == "digest":
+        path.write_bytes(b"changed")
+    elif defect == "owner":
+        files.changed[path.stat().st_ino] = {"st_gid": 1}
+    else:
+        path.unlink()
+        os.mkfifo(path, 0o644)
+    with pytest.raises(RootSystemBusError):
+        _qualify_pid1_unit_files(files)
+    assert not files.opened
+
+
+def _replace_unit_fixture_with_same_bytes(path):
+    replacement = path.with_suffix(".replacement")
+    replacement.write_bytes(path.read_bytes())
+    replacement.chmod(0o644)
+    replacement.replace(path)
+
+
+@pytest.mark.parametrize("stage", ["during_read", "before_ref", "during_post"])
+def test_pid1_unit_file_pin_rejects_same_path_and_digest_after_inode_replacement(
+    pid1_unit_pin_files,
+    monkeypatch,
+    stage,
+):
+    files = pid1_unit_pin_files
+    if stage == "during_read":
+        native_read = system_bus._read_bounded
+
+        def replace_before_return(fd):
+            payload = native_read(fd)
+            _replace_unit_fixture_with_same_bytes(files.paths[0])
+            return payload
+
+        monkeypatch.setattr(system_bus, "_read_bounded", replace_before_return)
+        with pytest.raises(RootSystemBusError):
+            _qualify_pid1_unit_files(files)
+        return
+
+    pin = _qualify_pid1_unit_files(files)
+    if stage == "before_ref":
+        _replace_unit_fixture_with_same_bytes(files.paths[1])
+    else:
+
+        def change_path(method, _args):
+            if method == "GetUnitByPIDFD":
+                _replace_unit_fixture_with_same_bytes(files.paths[1])
+
+        files.connection.before_call = change_path
+    with pytest.raises(RootSystemBusError):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            assert stage == "during_post"
+            files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+                dbus.ByteArray(INVOCATION)
+            )
+            reference.read_post_start()
+    ref_calls = [call[3] for call in files.connection.calls]
+    assert ("RefUnit" in ref_calls) == (stage == "during_post")
+    assert ("UnrefUnit" in ref_calls) == (stage == "during_post")
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_unit_pin_rejects_replaced_root_fd_before_reopening_files(
+    pid1_unit_pin_files,
+    tmp_path,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    acquired = tuple(files.acquisitions)
+    replacement_root = tmp_path / "replacement-root"
+    replacement_root.mkdir(mode=0o700)
+    alternate_fd = os.open(replacement_root, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        os.dup2(alternate_fd, files.root, inheritable=False)
+    finally:
+        os.close(alternate_fd)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_root_drift"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("replacement borrowed root descriptor was used")
+    assert tuple(files.acquisitions) == acquired
+    assert files.connection.close_calls == 1
+    assert not any(call[3] == "RefUnit" for call in files.connection.calls)
+
+
+def test_pid1_unit_pin_rechecks_path_identity_separately_from_read_fd(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    native_openat2 = system_bus._openat2
+    alternate = files.paths[0].with_name("alternate.service")
+    alternate.write_bytes(files.contents[0])
+    alternate.chmod(0o644)
+
+    def wrong_path_recheck(fd, path, flags):
+        if flags & os.O_PATH:
+            path = path.rsplit("/", 1)[0] + "/alternate.service"
+        return native_openat2(fd, path, flags)
+
+    monkeypatch.setattr(system_bus, "_openat2", wrong_path_recheck)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _qualify_pid1_unit_files(files)
+    assert len(files.acquisitions) == len(files.closed) == len(files.paths) + 1
+
+
+def test_pid1_unit_pin_rechecks_earlier_path_after_reading_later_dropin(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    native_read = system_bus._read_bounded
+    reads = []
+
+    def replace_first_after_reading_second(fd):
+        payload = native_read(fd)
+        reads.append(fd)
+        if len(reads) == 2:
+            _replace_unit_fixture_with_same_bytes(files.paths[0])
+        return payload
+
+    monkeypatch.setattr(system_bus, "_read_bounded", replace_first_after_reading_second)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _qualify_pid1_unit_files(files)
+    assert len(reads) == len(files.paths)
+    assert not files.opened
+
+
+def test_pid1_unit_pin_rejects_runner_generation_drift(pid1_unit_pin_files):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    host = files.observer._host
+    host.mark_participant_lost(
+        RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION)
+    )
+    with pytest.raises(RootSystemBusError, match="pid1_runner_binding_invalid"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("stale runner units were accepted")
+    assert not files.connection.calls
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_unit_pin_file_closes_owned_fd_on_read_interruption(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    original = KeyboardInterrupt()
+
+    def interrupt(_fd):
+        raise original
+
+    monkeypatch.setattr(system_bus, "_read_bounded", interrupt)
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _qualify_pid1_unit_files(files)
+    assert caught.value is original
+    assert len(files.acquisitions) == len(files.closed) == 1
+
+
+def test_pid1_native_reference_refuses_metadata_only_fixture_pin(
+    pid1_reference_inputs,
+    monkeypatch,
+):
+    fake_observer, connection, release = pid1_reference_inputs
+    observer = system_bus._Pid1StartObserver(
+        connection, PID1_OWNER, fake_observer._host, fake_observer._runner_units
+    )
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail(
+                "native observer treated fixture metadata as a verified file pin"
+            )
+    assert not any(call[3] == "RefUnit" for call in connection.calls)
+    assert connection.close_calls == 1
+
+
+@pytest.mark.parametrize("kind", ["clone", "constructed", "tampered"])
+def test_pid1_unit_pin_rejects_replaced_or_constructed_capability(
+    pid1_unit_pin_files, kind
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    if kind == "clone":
+        probe = replace(pin)
+    elif kind == "constructed":
+        probe = system_bus._Pid1QualifiedUnitReleasePin(
+            pin.release, pin.unit_name, pin.fragment_path, pin.drop_in_paths
+        )
+    else:
+        probe = pin
+        object.__setattr__(probe, "fragment_path", pin.fragment_path + ".other")
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with files.observer.lease_start_unit(
+            PID1_AGENT_MCS, probe, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("an unissued or altered pin authorized RefUnit")
+    assert not files.connection.calls
+    assert files.connection.close_calls == 1
+
+
+_PID1_UNIT_TEST_BOOT = "32c0a266-12a6-42c6-a2de-6c8c373502d2"
+
+
+def _pid1_unit_view_fixture(files, *, change=None):
+    profile = _pid1_unit_provider_profile(files)
+    values = {
+        "boot_id": _PID1_UNIT_TEST_BOOT,
+        "release": files.release,
+        "runner_units": files.observer._runner_units,
+        "profile": profile,
+        "file_identities": tuple(
+            (state.st_dev, state.st_ino)
+            for state in (path.stat() for path in files.paths)
+        ),
+    }
+    values.update(change or {})
+    return system_bus._Pid1UnitViewAttestation(**values), profile
+
+
+def _pid1_observer_for_view(files, *, view, native=False):
+    return system_bus._Pid1StartObserver(
+        files.connection,
+        PID1_OWNER,
+        files.observer._host,
+        files.observer._runner_units,
+        process=None if native else files.observer._process,
+        pid1_unit_view=view,
+    )
+
+
+def test_pid1_native_unit_pin_denies_borrowed_staging_root_even_with_view(
+    pid1_unit_pin_files,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view, native=True)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_root_invalid"):
+        observer.qualify_unit_release_pin(
+            files.root,
+            files.release,
+            profile,
+            PID1_AGENT_MCS,
+            deadline_ns=PID1_DEADLINE,
+        )
+    assert not files.acquisitions
+
+
+@pytest.mark.parametrize(
+    "defect", ["missing", "inode", "boot", "profile", "generation", "release"]
+)
+def test_pid1_unit_pin_requires_independent_matching_view(
+    pid1_unit_pin_files,
+    monkeypatch,
+    defect,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    native = defect == "missing"
+    root = None if native else files.root
+    if defect == "missing":
+        view = None
+    elif defect == "inode":
+        dev, ino = view.file_identities[0]
+        view = replace(
+            view, file_identities=((dev, ino + 1), *view.file_identities[1:])
+        )
+    elif defect == "boot":
+        view = replace(view, boot_id="12c0a266-12a6-42c6-a2de-6c8c373502d2")
+    elif defect == "profile":
+        view = replace(view, profile=replace(profile, drop_ins=profile.drop_ins[::-1]))
+    elif defect == "generation":
+        view = replace(
+            view,
+            runner_units=RootHostParticipantBinding(
+                RootHostParticipant.RUNNER_UNITS, GENERATION + 1
+            ),
+        )
+    else:
+        view = replace(view, release=replace(files.release, payload_version="other"))
+    observer = _pid1_observer_for_view(files, view=view, native=native)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    monkeypatch.setattr(
+        system_bus,
+        "_read_pid1_unit_boot_id",
+        lambda _fd: _PID1_UNIT_TEST_BOOT,
+        raising=False,
+    )
+
+    with pytest.raises(RootSystemBusError, match="pid1_unit_view"):
+        observer.qualify_unit_release_pin(
+            root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert not files.opened
+
+
+@pytest.mark.parametrize("stage", ["before_ref", "pre_dispatch", "post", "verified"])
+def test_pid1_unit_pin_requalifies_boot_on_reference_and_post(
+    pid1_unit_pin_files,
+    monkeypatch,
+    stage,
+):
+    files = pid1_unit_pin_files
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view)
+    boot = [_PID1_UNIT_TEST_BOOT]
+    monkeypatch.setattr(
+        system_bus, "_read_pid1_unit_boot_id", lambda _fd: boot[0], raising=False
+    )
+    pin = observer.qualify_unit_release_pin(
+        files.root, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+    def changed_boot():
+        boot[0] = "12c0a266-12a6-42c6-a2de-6c8c373502d2"
+
+    if stage == "before_ref":
+        changed_boot()
+        with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+            with observer.lease_start_unit(
+                PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+            ):
+                pytest.fail("reference accepted an older boot")
+        assert not any(call[3] == "RefUnit" for call in files.connection.calls)
+    else:
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            if stage == "pre_dispatch":
+                changed_boot()
+                with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+                    reference.require_pre_start_current()
+                with pytest.raises(RootSystemBusError, match="pid1_reference_inactive"):
+                    reference.read_post_start()
+            else:
+                reference.require_pre_start_current()
+                files.connection.fields[
+                    "org.freedesktop.systemd1.Unit", "InvocationID"
+                ] = dbus.ByteArray(INVOCATION)
+            if stage == "post":
+                changed_boot()
+                with pytest.raises(RootSystemBusError, match="pid1_unit_view_boot"):
+                    reference.read_post_start()
+            elif stage == "verified":
+                assert reference.read_post_start().invocation_id == INVOCATION.hex()
+        assert [call[3] for call in files.connection.calls].count("UnrefUnit") == 1
+    assert files.connection.close_calls == 1
+
+
+def test_pid1_native_unit_pin_opens_fixed_root_and_closes_its_own_fd(
+    pid1_unit_pin_files,
+    tmp_path,
+    monkeypatch,
+):
+    files = pid1_unit_pin_files
+    boot_path = tmp_path / "proc/sys/kernel/random/boot_id"
+    boot_path.parent.mkdir(parents=True)
+    boot_path.write_text(_PID1_UNIT_TEST_BOOT + "\n", encoding="ascii")
+    view, profile = _pid1_unit_view_fixture(files)
+    observer = _pid1_observer_for_view(files, view=view, native=True)
+    monkeypatch.setattr(observer, "_require_observation_thread", lambda: None)
+    native_open = os.open
+    fixed_root_acquired = []
+
+    def fixture_system_root(path, flags, *args, **kwargs):
+        if path != "/":
+            return native_open(path, flags, *args, **kwargs)
+        assert flags == os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
+        fd = os.dup(files.root)
+        files.authority_roots.add(fd)
+        fixed_root_acquired.append(fd)
+        return fd
+
+    monkeypatch.setattr(system_bus.os, "open", fixture_system_root)
+    assert (
+        observer.qualify_unit_release_pin(
+            None, files.release, profile, PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        ).release
+        is files.release
+    )
+    (owned_root,) = fixed_root_acquired
+    with pytest.raises(OSError):
+        os.fstat(owned_root)
+    os.fstat(files.root)
+
+
+def test_pid1_unit_pin_cannot_cross_into_another_observers_fixture_path(
+    pid1_unit_pin_files,
+):
+    files = pid1_unit_pin_files
+    pin = _qualify_pid1_unit_files(files)
+    other_observer = _pid1_observer_for_view(files, view=None)
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_pin_invalid"):
+        with other_observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ):
+            pytest.fail("another observer treated an issued pin as fixture metadata")
+    assert not files.connection.calls
+
+
+def test_pid1_poststart_binds_running_main_pid_to_unit_credentials_and_monotonic_start(
+    pid1_start_observer_inputs,
+):
+    connection, _, _, process = pid1_start_observer_inputs
+
+    observed = _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+        PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+    )
+
+    assert observed.unit_name == PID1_AGENT_UNIT
+    assert observed.invocation_id == INVOCATION.hex()
+    assert observed.unit_generation == GENERATION
+    assert observed.started_at_ns == 9_000_000
+    assert (observed.main_process.pid, observed.main_process.start_time) == (
+        PID1_AGENT_PID,
+        444,
+    )
+    assert (observed.agent_uid, observed.agent_gid) == (62009, 62010)
+    assert (observed.cgroup_dev, observed.cgroup_ino) == (9, 10)
+    assert process.pids == [PID1_AGENT_PID]
+    assert process.calls.count("read_pid1_start_proc") == 2
+    assert [call[3] for call in connection.calls].count("GetUnitByPIDFD") == 2
+    assert process.closed == [15, 14, 13, 12, 11, 10]
+    assert not process.open_fds
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "unloaded",
+        "invalid_load_state",
+        "active",
+        "other_unit",
+        "other_path",
+        "zero_invocation",
+        "wrong_signature",
+        "owner",
+        "pid",
+        "uid",
+        "pid_type",
+        "uid_type",
+        "owner_changed",
+        "snapshot_changed",
+    ],
+)
+def test_pid1_prestart_rejects_unqualified_unit_or_owner(
+    pid1_start_observer_inputs, mutation
+):
+    connection, _, _, process = pid1_start_observer_inputs
+    fields = connection.fields
+    unit_interface = "org.freedesktop.systemd1.Unit"
+    if mutation == "active":
+        fields[(unit_interface, "ActiveState")] = dbus.String("activating")
+    elif mutation == "invalid_load_state":
+        fields[(unit_interface, "LoadState")] = dbus.String("not-found")
+    elif mutation == "other_unit":
+        fields[(unit_interface, "Id")] = dbus.String("other.service")
+    elif mutation == "other_path":
+        connection.path = dbus.ObjectPath("/other/namespace/unit")
+    elif mutation == "zero_invocation":
+        fields[(unit_interface, "InvocationID")] = dbus.ByteArray(b"\0" * 16)
+    elif mutation == "wrong_signature":
+        fields[(unit_interface, "InvocationID")] = dbus.Array([], signature="u")
+    elif mutation == "owner":
+        connection.owner = dbus.String(":1.3")
+    elif mutation == "pid":
+        connection.owner_pid = dbus.UInt32(2)
+    elif mutation == "uid":
+        connection.owner_uid = dbus.UInt32(1000)
+    elif mutation == "pid_type":
+        connection.owner_pid = dbus.Int32(1)
+    elif mutation == "uid_type":
+        connection.owner_uid = dbus.Int32(0)
+    else:
+
+        def mutate(method, args):
+            if mutation == "unloaded" and method == "GetUnit":
+                raise dbus.DBusException("NoSuchUnit")
+            if (
+                mutation == "owner_changed"
+                and method == "GetNameOwner"
+                and len(connection.calls) > 1
+            ):
+                connection.owner = dbus.String(":1.3")
+            if (
+                mutation == "snapshot_changed"
+                and args == (unit_interface, "InvocationID")
+                and any(call[5] == args for call in connection.calls[:-1])
+            ):
+                fields[(unit_interface, "InvocationID")] = dbus.ByteArray(b"\x22" * 16)
+
+        connection.before_call = mutate
+
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer(pid1_start_observer_inputs).read_pre_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert not process.calls
+    assert {call[3] for call in connection.calls} <= {
+        "GetNameOwner",
+        "GetConnectionUnixProcessID",
+        "GetConnectionUnixUser",
+        "GetUnit",
+        "Get",
+    }
+
+
+@pytest.mark.parametrize(
+    "invalid",
+    [
+        "mcs",
+        "deadline",
+        "unreconciled",
+        "other_participant",
+        "stale_binding",
+        "naked_generation",
+    ],
+)
+def test_pid1_start_checks_scope_before_reading(pid1_start_observer_inputs, invalid):
+    connection, host, binding, process = pid1_start_observer_inputs
+    mcs = "c2,c1" if invalid == "mcs" else PID1_AGENT_MCS
+    deadline = PID1_OBSERVED_AT if invalid == "deadline" else PID1_DEADLINE
+    if invalid == "unreconciled":
+        host = FleetRootRuntimeHost()
+    elif invalid == "other_participant":
+        binding = replace(binding, participant=RootHostParticipant.SYSTEM_BUS_ADMISSION)
+    elif invalid == "stale_binding":
+        binding = replace(binding, generation=GENERATION + 1)
+    elif invalid == "naked_generation":
+        binding = GENERATION
+
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer((connection, host, binding, process)).read_post_start(
+            mcs, deadline_ns=deadline
+        )
+    assert not connection.calls
+    assert not process.calls
+
+
+@pytest.mark.parametrize(
+    ("name", "bad_value"),
+    [
+        ("MainPID", dbus.UInt32(0)),
+        ("MainPID", dbus.UInt64(PID1_AGENT_PID)),
+        ("ControlGroup", dbus.String("/")),
+        ("ExecMainStartTimestampMonotonic", dbus.UInt32(9_000)),
+        ("ExecMainStartTimestampMonotonic", dbus.UInt64(2**63 - 1)),
+        ("ExecMainStartTimestampMonotonic", dbus.UInt64(0)),
+    ],
+)
+def test_pid1_poststart_validates_exact_service_property_types(
+    pid1_start_observer_inputs,
+    name,
+    bad_value,
+):
+    connection, _, _, process = pid1_start_observer_inputs
+    connection.fields[("org.freedesktop.systemd1.Service", name)] = bad_value
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert not process.calls
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        "pidfd_path",
+        "pidfd_name",
+        "pidfd_invocation",
+        "pid_exited",
+        "main_pid",
+        "started_at",
+        "invocation",
+        "proc_ticks",
+        "uid",
+        "gid",
+        "proc_group",
+        "cgroup",
+        "host_lost",
+        "future_start",
+        "fd_alias",
+    ],
+)
+def test_pid1_poststart_rejects_drift_and_closes_all_acquired_fds_once(
+    pid1_start_observer_inputs,
+    mutation,
+    monkeypatch,
+):
+    connection, host, binding, process = pid1_start_observer_inputs
+    service_interface = "org.freedesktop.systemd1.Service"
+    unit_interface = "org.freedesktop.systemd1.Unit"
+    if mutation == "pidfd_path":
+        connection.pidfd_unit = (
+            dbus.ObjectPath(PID1_AGENT_PATH + "_other"),
+            *connection.pidfd_unit[1:],
+        )
+    elif mutation == "pidfd_name":
+        connection.pidfd_unit = (
+            connection.path,
+            dbus.String("other.service"),
+            connection.pidfd_unit[2],
+        )
+    elif mutation == "pidfd_invocation":
+        connection.pidfd_unit = (
+            *connection.pidfd_unit[:2],
+            dbus.ByteArray(b"\x22" * 16),
+        )
+    elif mutation == "pid_exited":
+        process.alive[2] = False
+    elif mutation == "cgroup":
+        process.stats[1] = (9, 11)
+    elif mutation == "future_start":
+        connection.fields[(service_interface, "ExecMainStartTimestampMonotonic")] = (
+            dbus.UInt64(11_000)
+        )
+    elif mutation == "fd_alias":
+        monkeypatch.setattr(process, "open_cgroup_root", lambda: 10)
+    elif mutation in {"proc_ticks", "uid", "gid", "proc_group"}:
+        process.process_fields[1] = {
+            "proc_ticks": (445, 62009, 62010, PID1_AGENT_GROUP),
+            "uid": (444, 62011, 62010, PID1_AGENT_GROUP),
+            "gid": (444, 62009, 62011, PID1_AGENT_GROUP),
+            "proc_group": (444, 62009, 62010, PID1_AGENT_GROUP + "-other"),
+        }[mutation]
+    else:
+
+        def mutate(method, _args):
+            if method == "GetUnitByPIDFD":
+                if mutation == "host_lost":
+                    if host.snapshot().reconciled:
+                        host.mark_participant_lost(binding)
+                else:
+                    key, value = {
+                        "main_pid": (
+                            (service_interface, "MainPID"),
+                            dbus.UInt32(PID1_AGENT_PID + 1),
+                        ),
+                        "started_at": (
+                            (service_interface, "ExecMainStartTimestampMonotonic"),
+                            dbus.UInt64(9_001),
+                        ),
+                        "invocation": (
+                            (unit_interface, "InvocationID"),
+                            dbus.ByteArray(b"\x22" * 16),
+                        ),
+                    }[mutation]
+                    connection.fields[key] = value
+
+        connection.before_call = mutate
+
+    with pytest.raises(RootSystemBusError):
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert not process.open_fds
+    assert sorted(process.closed) == list(range(10, process._next_fd))
+
+
+def test_pid1_poststart_unwind_preserves_interruption_when_closes_fail(
+    pid1_start_observer_inputs,
+):
+    _, _, _, process = pid1_start_observer_inputs
+    interruption = KeyboardInterrupt()
+    process.process_read_error = interruption
+    process.close_error = OSError("close reporting failure")
+    with pytest.raises(KeyboardInterrupt) as caught:
+        _pid1_start_observer(pid1_start_observer_inputs).read_post_start(
+            PID1_AGENT_MCS, deadline_ns=PID1_DEADLINE
+        )
+    assert caught.value is interruption
+    assert process.closed == [13, 12, 11, 10]
+    assert not process.open_fds
+
+
+def test_pid1_start_proc_reads_effective_ids_and_start_ticks_from_pinned_directory(
+    tmp_path,
+):
+    fields = [b"S"] + [b"1"] * 18 + [b"444"]
+    (tmp_path / "stat").write_bytes(b"62000 (name with ) spaces) " + b" ".join(fields))
+    (tmp_path / "status").write_bytes(
+        b"Uid:\t62001\t62009\t62002\t62003\nGid:\t62004\t62010\t62005\t62006\n"
+    )
+    (tmp_path / "cgroup").write_bytes(f"0::{PID1_AGENT_GROUP}\n".encode())
+    fd = os.open(tmp_path, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        observed = system_bus._LinuxProcessOperations().read_pid1_start_proc(fd)
+    finally:
+        os.close(fd)
+
+    assert observed == system_bus._Pid1StartProcObservation(
+        444, 62009, 62010, PID1_AGENT_GROUP
+    )
 
 
 @pytest.mark.parametrize(
@@ -3493,7 +5696,7 @@ def test_control2_result_codec_has_no_runtime_or_dbus_side_effect(
     assert calls == []
 
 
-def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
+def test_control1_method_and_single_bus_registration_remain_p1_identical() -> None:
     source_path = Path(system_bus.__file__)
     source = source_path.read_text(encoding="utf-8")
     tree = ast.parse(source)
@@ -3502,10 +5705,15 @@ def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "HomeBrokerControlService"
     )
-    service_source = ast.get_source_segment(source, service)
-    assert service_source is not None
-    assert hashlib.sha256((service_source + "\n").encode("utf-8")).hexdigest() == (
-        "049b3e859bc86893275be81b3ae2f922e3750fe1ec24e52539b6c86202ac33bf"
+    method = next(
+        node
+        for node in service.body
+        if isinstance(node, ast.FunctionDef) and node.name == system_bus.BUS_METHOD
+    )
+    method_source = ast.get_source_segment(source, method)
+    assert method_source is not None
+    assert hashlib.sha256((method_source + "\n").encode("utf-8")).hexdigest() == (
+        "ecfcfe28378287022c63b1ffd88f99b4e1214355dca143ae42f7828b59f6630a"
     )
     control1_lines = "".join(
         line
@@ -3542,7 +5750,6 @@ def test_control1_source_and_registration_surface_remain_p1_identical() -> None:
     ]
     assert len(method_decorators) == 1
     assert len(bus_name_calls) == 1
-    assert "HomeBrokerControl2" not in source
     assert "serve_mcp" not in source
 
 
@@ -3812,3 +6019,308 @@ def test_composition_issuance_rejects_identity_or_operations_mismatch(
     assert store.load_calls == 0
     assert store.commit_calls == 0
     assert exchange.exchange_calls == 0
+
+
+def _owner_view_manifest(release):
+    from the_hive.fleet_control_release_v2 import encode_control_release_v2
+
+    raw = encode_control_release_v2(release)
+    return {
+        "release": release,
+        "release_manifest": raw,
+        "expected_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+@pytest.fixture
+def owner_unit_view_inputs(pid1_unit_pin_files, tmp_path):
+    from test_fleet_control_release_v2 import _systemd_fixture
+
+    files = pid1_unit_pin_files
+    boot_path = tmp_path / "proc/sys/kernel/random/boot_id"
+    boot_path.parent.mkdir(parents=True)
+    boot_path.write_text(_PID1_UNIT_TEST_BOOT + "\n", encoding="ascii")
+    # Use the known canonical fixture archive, and install its exact fragment
+    # bytes in this stand-in for the borrowed PID1 root.
+    files.paths[0].write_bytes(b"[Service]\n")
+    raw_archive = _systemd_fixture()
+    archive_digest = hashlib.sha256(raw_archive).hexdigest()
+    release = replace(
+        files.release,
+        payloads=(
+            *files.release.payloads[:-1],
+            replace(files.release.payloads[-1], sha256=archive_digest),
+        ),
+    )
+    host_drop_ins = tuple(
+        system_bus._Pid1UnitFileSpec(
+            path, 0o644, hashlib.sha256(content).hexdigest(), "host"
+        )
+        for path, content in zip(PID1_DROP_INS, files.contents[1:], strict=True)
+    )
+    return (
+        files,
+        boot_path,
+        release,
+        {
+            "pid1_root_fd": files.root,
+            "host": files.observer._host,
+            "runner_units": files.observer._runner_units,
+            **_owner_view_manifest(release),
+            "systemd_units_payload": raw_archive,
+            "mcs_pair": PID1_AGENT_MCS,
+            "approved_host_drop_ins": host_drop_ins,
+            "observed_fragment_path": PID1_FRAGMENT,
+            "observed_drop_in_paths": PID1_DROP_INS,
+            "deadline_ns": PID1_DEADLINE,
+        },
+    )
+
+
+def _issue_owner_unit_view(inputs, **changes):
+    return system_bus._qualify_pid1_unit_view(**{**inputs, **changes})
+
+
+def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
+    owner_unit_view_inputs,
+):
+    files, _, release, inputs = owner_unit_view_inputs
+    view = _issue_owner_unit_view(inputs)
+    assert type(view) is system_bus._Pid1UnitViewAttestation
+    assert view.release is release
+    assert view.runner_units is inputs["runner_units"]
+    assert view.boot_id == _PID1_UNIT_TEST_BOOT
+    assert view.file_identities == tuple(
+        (state.st_dev, state.st_ino) for state in (path.stat() for path in files.paths)
+    )
+    assert view.profile.fragment == system_bus._Pid1UnitFileSpec(
+        PID1_FRAGMENT, 0o644, hashlib.sha256(b"[Service]\n").hexdigest(), "release"
+    )
+    assert view.profile.drop_ins is inputs["approved_host_drop_ins"]
+    assert view.profile.systemd_units_archive_sha256 == release.payloads[-1].sha256
+    assert files.acquisitions and not files.opened and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize(
+    "defect",
+    [
+        "manifest_sha",
+        "manifest_bound",
+        "manifest_encoding",
+        "payload_version",
+        "release_object_drift",
+        "wrong_role_digest",
+        "archive_shape",
+        "mcs",
+        "runner_role",
+        "runner_snapshot",
+        "fragment_path",
+        "drop_in_order",
+        "drop_in_extra",
+        "drop_in_absent",
+        "drop_in_duplicate",
+        "host_source",
+    ],
+)
+def test_owner_unit_view_denies_unpinned_or_unapproved_inputs_before_open(
+    owner_unit_view_inputs, defect
+):
+    files, _, release, inputs = owner_unit_view_inputs
+    host_drop_ins = inputs["approved_host_drop_ins"]
+    changes = {
+        "manifest_sha": {"expected_manifest_sha256": "0" * 64},
+        "payload_version": {
+            "release": replace(release, payload_version="wrong-version")
+        },
+        "release_object_drift": {
+            "release": replace(
+                release,
+                payloads=(
+                    *release.payloads[:-1],
+                    replace(release.payloads[-1], sha256="0" * 64),
+                ),
+            ),
+        },
+        "mcs": {"mcs_pair": "c01,c3"},
+        "runner_role": {
+            "runner_units": RootHostParticipantBinding(
+                RootHostParticipant.BROKER_WAL, GENERATION
+            ),
+        },
+        "runner_snapshot": {
+            "runner_units": RootHostParticipantBinding(
+                RootHostParticipant.RUNNER_UNITS, GENERATION + 1
+            ),
+        },
+        "fragment_path": {"observed_fragment_path": PID1_FRAGMENT + ".other"},
+        "drop_in_order": {"observed_drop_in_paths": PID1_DROP_INS[::-1]},
+        "drop_in_extra": {
+            "observed_drop_in_paths": (*PID1_DROP_INS, PID1_DROP_INS[0] + ".extra")
+        },
+        "drop_in_absent": {"observed_drop_in_paths": PID1_DROP_INS[:-1]},
+        "drop_in_duplicate": {
+            "approved_host_drop_ins": (host_drop_ins[0],) * 2,
+            "observed_drop_in_paths": (PID1_DROP_INS[0],) * 2,
+        },
+        "host_source": {
+            "approved_host_drop_ins": (
+                host_drop_ins[0],
+                replace(host_drop_ins[1], source="release"),
+            ),
+        },
+    }
+    if defect == "wrong_role_digest":
+        other = release.payloads[-2]
+        systemd = release.payloads[-1]
+        changes[defect] = _owner_view_manifest(
+            replace(
+                release,
+                payloads=(
+                    *release.payloads[:-2],
+                    replace(other, sha256=systemd.sha256),
+                    replace(systemd, sha256=other.sha256),
+                ),
+            )
+        )
+    elif defect == "archive_shape":
+        bad_archive = inputs["systemd_units_payload"] + b"trailing"
+        changes[defect] = {
+            "systemd_units_payload": bad_archive,
+            **_owner_view_manifest(
+                replace(
+                    release,
+                    payloads=(
+                        *release.payloads[:-1],
+                        replace(
+                            release.payloads[-1],
+                            sha256=hashlib.sha256(bad_archive).hexdigest(),
+                        ),
+                    ),
+                )
+            ),
+        }
+    elif defect in {"manifest_encoding", "manifest_bound"}:
+        suffix = b"\n" if defect == "manifest_encoding" else b" " * 65536
+        bad_manifest = inputs["release_manifest"] + suffix
+        changes[defect] = {
+            "release_manifest": bad_manifest,
+            "expected_manifest_sha256": hashlib.sha256(bad_manifest).hexdigest(),
+        }
+    with pytest.raises(RootSystemBusError):
+        _issue_owner_unit_view(inputs, **changes[defect])
+    assert not files.acquisitions and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize("drift", ["file", "host", "boot", "root"])
+def test_owner_unit_view_rejects_replaced_evidence_and_preserves_borrowed_root(
+    owner_unit_view_inputs, monkeypatch, tmp_path, drift
+):
+    files, boot_path, _, inputs = owner_unit_view_inputs
+    native_read = system_bus._read_bounded
+    alternate_fd = None
+    if drift == "root":
+        alternate = tmp_path / "alternate"
+        alternate.mkdir()
+        alternate_fd = os.open(alternate, os.O_DIRECTORY | os.O_CLOEXEC)
+        files.authority_roots.add(alternate_fd)
+    reads = 0
+
+    def read_then_replace(fd):
+        nonlocal reads
+        data = native_read(fd)
+        reads += 1
+        if reads == 3:
+            if drift == "file":
+                _replace_unit_fixture_with_same_bytes(files.paths[0])
+            elif drift == "host":
+                inputs["host"].mark_participant_lost(inputs["runner_units"])
+            elif drift == "boot":
+                boot_path.write_text(
+                    "12c0a266-12a6-42c6-a2de-6c8c373502d2\n",
+                    encoding="ascii",
+                )
+        if reads == 5 and drift == "root":
+            os.dup2(alternate_fd, files.root, inheritable=False)
+        return data
+
+    monkeypatch.setattr(system_bus, "_read_bounded", read_then_replace)
+    try:
+        with pytest.raises(
+            RootSystemBusError,
+            match={
+                "file": "pid1_unit_file_drift",
+                "host": "pid1_runner_binding_invalid",
+                "boot": "pid1_unit_view_boot_drift",
+                "root": "pid1_unit_root_drift",
+            }[drift],
+        ):
+            _issue_owner_unit_view(inputs)
+    finally:
+        if alternate_fd is not None:
+            os.close(alternate_fd)
+    assert files.acquisitions and not files.opened and not files.connection.calls
+    os.fstat(files.root)
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_broker_observer_requires_matching_files_to_use_owner_qualified_view(
+    owner_unit_view_inputs, replacement
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    view = _issue_owner_unit_view(inputs)
+    observer = _pid1_observer_for_view(files, view=view)
+    if replacement:
+        _replace_unit_fixture_with_same_bytes(files.paths[-1])
+        with pytest.raises(RootSystemBusError, match="pid1_unit_view_file_drift"):
+            observer.qualify_unit_release_pin(
+                files.root,
+                view.release,
+                view.profile,
+                PID1_AGENT_MCS,
+                deadline_ns=PID1_DEADLINE,
+            )
+        assert not files.connection.calls
+    else:
+        pin = observer.qualify_unit_release_pin(
+            files.root,
+            view.release,
+            view.profile,
+            PID1_AGENT_MCS,
+            deadline_ns=PID1_DEADLINE,
+        )
+        assert pin.release is view.release
+        assert pin.drop_in_paths == PID1_DROP_INS
+        with observer.lease_start_unit(
+            PID1_AGENT_MCS, pin, deadline_ns=PID1_DEADLINE
+        ) as reference:
+            assert reference.release is view.release
+            reference.require_pre_start_current()
+            files.connection.fields["org.freedesktop.systemd1.Unit", "InvocationID"] = (
+                dbus.ByteArray(INVOCATION)
+            )
+            assert reference.read_post_start().invocation_id == INVOCATION.hex()
+        assert files.connection.close_calls == 1
+    assert not files.opened
+
+
+def test_owner_unit_view_rejects_installed_fragment_outside_archive(
+    owner_unit_view_inputs,
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    files.paths[0].write_bytes(b"[Service]\n# changed after unpacking\n")
+    with pytest.raises(RootSystemBusError, match="pid1_unit_file_drift"):
+        _issue_owner_unit_view(inputs)
+    assert not files.opened and not files.connection.calls
+
+
+def test_owner_unit_view_rejects_unrepresentable_file_identity(
+    owner_unit_view_inputs,
+):
+    files, _, _, inputs = owner_unit_view_inputs
+    state = files.paths[0].stat()
+    files.changed[state.st_ino] = {"st_ino": 0}
+    with pytest.raises(RootSystemBusError, match="pid1_unit_view_invalid"):
+        _issue_owner_unit_view(inputs)
+    assert not files.opened

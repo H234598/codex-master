@@ -2,25 +2,65 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from dataclasses import dataclass, replace, field as dataclass_field
+from datetime import UTC, datetime, timedelta
 import ctypes
+from functools import partial
+from hashlib import sha256
+import json
 import os
+from pathlib import Path
 import platform
+from posixpath import normpath
 import re
 import select
-from threading import Lock
-from typing import Callable, Protocol
+import signal
+import socket
+import stat
+import sys
+from threading import Event, Lock, Thread, current_thread, main_thread
+from time import monotonic_ns, sleep
+from typing import Callable, Iterator, Literal, Protocol, TypeGuard
 
 import dbus
 import dbus.service
+from dbus.lowlevel import (
+    HANDLER_RESULT_HANDLED,
+    HANDLER_RESULT_NOT_YET_HANDLED,
+    MESSAGE_TYPE_METHOD_CALL,
+    MESSAGE_TYPE_METHOD_RETURN,
+    Message,
+    MethodCallMessage,
+    MethodReturnMessage,
+)
 from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive.fleet_agent_launch_service_v2 import (
+    AgentLauncherPreparationV2,
+    pidfs_identity,
+)
+from the_hive.fleet_agent_stdio_v2 import (
+    _V1StdioListener,
+    _require_open_peer,
+    lease_v1_stdio_listener,
+)
+from the_hive import fleet_home_broker_install_journal_v2 as _activation_journal
 from the_hive.dynamic_teamlead import (
+    DynamicTeamleadPlan,
     DynamicTeamleadRequest,
     ProfileBinding,
+    prepare_dynamic_teamlead,
     require_committed_home_attestation,
+)
+from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
+from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketPeer,
+    require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
@@ -28,26 +68,63 @@ from the_hive.dynamic_teamlead_a3_runner import (
     RootDynamicTeamleadRunnerPermit,
     RootDynamicTeamleadStartComposition,
 )
-from the_hive.dynamic_teamlead_a3_registry import FleetV2RegistryOperations
+from the_hive.dynamic_teamlead_a3_registry import (
+    FleetV2RegistryOperations,
+    RootFleetV2RegistryStore,
+    _decode_pool_snapshot,
+)
 from the_hive.dynamic_teamlead_a3_runtime_provider import (
     DynamicTeamleadA3RuntimeContext,
     build_root_owned_dynamic_teamlead_start_port,
     validate_dynamic_teamlead_a3_runtime_context,
 )
+from the_hive.dynamic_teamlead_pending_start import (
+    PendingStart,
+    PendingStartBinding,
+    PendingStartOperations,
+    Pid1PostStart,
+    Pid1PreStart,
+)
+from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
+from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
+from the_hive.fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
+    ControlReleaseV2Error,
+    decode_control_release_v2,
+    encode_control_release_v2,
+    verify_systemd_units_payload,
+)
+from the_hive.fleet_openai_canary_relay_service import (
+    OpenAICanaryRelayBinding,
+    encode_openai_canary_relay_binding,
+)
 from the_hive.fleet_home_broker_client import AttestedHome
 from the_hive.fleet_home_broker_client_seqpacket import (
     SeqpacketBrokerClientOperations,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_home_broker_install_stage_v2 import _ControlReleaseHostAssetPin
+from the_hive.fleet_home_broker_linux import (
+    AgentStartPeerObservation,
+    FdStat,
+    LinuxOperations,
+    PidfdIdentity,
+    _validate_directory_identity,
+)
 from the_hive.fleet_home_broker_system import (
     BrokerStartReceipt,
     BrokerSystemBoundary,
     BrokerSystemError,
+    DIRECTORY_PATH,
     build_broker_system_plan,
 )
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartCodexSelection,
+    AgentStartEnvelope,
+    AgentStartExecutablePin,
     BindingExpectation,
+    DirectoryIdentity,
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
@@ -55,6 +132,11 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     MAX_CHPB_OBJECT_FIELDS,
     PrincipalBinding,
+    _validate_agent_start_release,
+    _validate_executable_pin,
+    agent_start_home_path_for_mcs,
+    agent_unit_name_for_mcs,
+    validate_agent_start_codex_selection,
 )
 from the_hive.fleet_home_broker_runtime import (
     BrokerReleaseSpec,
@@ -64,16 +146,53 @@ from the_hive.fleet_home_broker_runtime import (
     TrustedPrincipalGrantContext,
     _validate_release_spec,
 )
+from the_hive.fleet_home_broker_seqpacket import (
+    _ConnectedSeqpacketSocketOptions,
+    _SeqpacketEnforcementOperations,
+    _agent_start_security_context,
+    lease_agent_start_listener,
+    serve_connected_agent_start_once,
+)
 from the_hive.fleet_home_broker_transport import BrokerPeer
-from the_hive.fleet_registry import FleetRuntimePrincipalV2, FleetSnapshotV2
+from the_hive.fleet_native_codex_readback import (
+    NativeCodexCanaryProof,
+    NativeCodexReadbackError,
+    proof_canary_model_turn,
+    proof_readback,
+    verify_canary_resume,
+)
+from the_hive.fleet_openai_canary_boot import (
+    OpenAICanaryInstalledUnit,
+    _BootStartNotSubmitted,
+    _BootUnitState,
+    _FEDORA_SERVICE_DROP_IN,
+    lease_openai_canary_boot_attempt,
+    lease_v1_agent_launcher_credential,
+    lease_v1_gateway_boot_attempt,
+    lease_v1_gateway_client_binding,
+    qualify_openai_canary_boot_units,
+    qualify_v1_gateway_boot_units,
+)
+from the_hive.fleet_registry import (
+    FleetRuntimePrincipalV2,
+    FleetSnapshotV2,
+    _RUNTIME_PRINCIPAL_ID_RE,
+)
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
     FleetRootRuntimeHostError,
     RootHostParticipant,
     RootHostParticipantBinding,
     RootRuntimeActivityOwnership,
+    _ActivityKind,
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
+from the_hive.fleet_v1_boot_preparation import (
+    legacy_admission_identity,
+    read_v1_boot_preparation,
+)
+from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
+from the_hive.hive.state import _ExistingReadContext
 
 
 BUS_NAME = "org.the_hive.HomeBrokerControl"
@@ -89,6 +208,7 @@ _SYSTEMD_PATH = "/org/freedesktop/systemd1"
 _SYSTEMD_MANAGER = "org.freedesktop.systemd1.Manager"
 _PROPERTIES = "org.freedesktop.DBus.Properties"
 _UNIT_INTERFACE = "org.freedesktop.systemd1.Unit"
+_SERVICE_INTERFACE = "org.freedesktop.systemd1.Service"
 _UINT32_MAX = 2**32 - 1
 _RESOLVE = 0x08 | 0x04 | 0x02
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
@@ -511,11 +631,13 @@ def _read_bounded(fd: int) -> bytes:
 
 
 def _read_at(parent_fd: int, name: str) -> bytes:
-    fd = _openat2(parent_fd, name, _FILE_FLAGS)
+    fd = None
     try:
+        fd = _openat2(parent_fd, name, _FILE_FLAGS)
         return _read_bounded(fd)
     finally:
-        os.close(fd)
+        if fd is not None:
+            os.close(fd)
 
 
 def _strict_text(value: object, code: str) -> str:
@@ -780,7 +902,11 @@ def _parse_stat(value: bytes) -> int:
 
 
 def _parse_status(value: bytes) -> int:
-    lines = [line for line in value.splitlines() if line.startswith(b"Gid:")]
+    return _parse_effective_id(value, b"Gid:")
+
+
+def _parse_effective_id(value: bytes, field: bytes) -> int:
+    lines = [line for line in value.splitlines() if line.startswith(field)]
     if len(lines) != 1:
         _fail("proc_binding_invalid")
     fields = lines[0].split()
@@ -803,17 +929,18 @@ def _parse_cgroup(value: bytes) -> str:
         _fail("cgroup_binding_invalid")
 
 
-class _LinuxPeerOperations:
-    """Concrete pidfd/proc/cgroup/systemd/SELinux observations."""
+@dataclass(frozen=True, slots=True)
+class _Pid1StartProcObservation:
+    start_time: int
+    effective_uid: int
+    effective_gid: int
+    cgroup_path: str
 
-    __slots__ = ("_manager", "_system_bus")
 
-    def __init__(self, system_bus: dbus.bus.BusConnection) -> None:
-        self._system_bus = system_bus
-        self._manager = dbus.Interface(
-            system_bus.get_object(_SYSTEMD_NAME, _SYSTEMD_PATH),
-            _SYSTEMD_MANAGER,
-        )
+class _LinuxProcessOperations:
+    """Descriptor-relative process and cgroup observations."""
+
+    __slots__ = ()
 
     def pidfd_open(self, pid: int) -> int:
         try:
@@ -842,16 +969,15 @@ class _LinuxPeerOperations:
     def open_proc_pid(self, proc_root: int, pid: int) -> int:
         return _openat2(proc_root, str(pid), _DIRECTORY_FLAGS)
 
-    def read_proc(self, proc_fd: int) -> _ProcObservation:
+    def read_pid1_start_proc(self, proc_fd: int) -> _Pid1StartProcObservation:
         stat = _read_at(proc_fd, "stat")
         status = _read_at(proc_fd, "status")
         cgroup = _read_at(proc_fd, "cgroup")
-        label = _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
-        return _ProcObservation(
+        return _Pid1StartProcObservation(
             _parse_stat(stat),
-            _parse_status(status),
+            _parse_effective_id(status, b"Uid:"),
+            _parse_effective_id(status, b"Gid:"),
             _parse_cgroup(cgroup),
-            label,
         )
 
     def open_cgroup(self, cgroup_root: int, path: str) -> int:
@@ -868,6 +994,50 @@ class _LinuxPeerOperations:
         except OSError:
             _fail("cgroup_binding_invalid")
         return stat_result.st_dev, stat_result.st_ino
+
+    def read_proc_label(self, proc_fd: int) -> bytes:
+        return _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
+
+    def read_proc_groups(self, proc_fd: int) -> tuple[int, ...]:
+        return _control2_proc_groups(_read_at(proc_fd, "status"))
+
+    def read_enforcing(self) -> bool:
+        try:
+            root = os.open("/sys/fs/selinux", _DIRECTORY_FLAGS)
+        except OSError:
+            _fail("selinux_not_enforcing")
+        try:
+            return _read_at(root, "enforce") == b"1"
+        finally:
+            os.close(root)
+
+    def close(self, fd: int) -> None:
+        os.close(fd)
+
+
+class _LinuxPeerOperations(_LinuxProcessOperations):
+    """Concrete pidfd/proc/cgroup/systemd/SELinux observations."""
+
+    __slots__ = ("_manager", "_system_bus")
+
+    def __init__(self, system_bus: dbus.bus.BusConnection) -> None:
+        self._system_bus = system_bus
+        self._manager = dbus.Interface(
+            system_bus.get_object(_SYSTEMD_NAME, _SYSTEMD_PATH),
+            _SYSTEMD_MANAGER,
+        )
+
+    def read_proc(self, proc_fd: int) -> _ProcObservation:
+        stat = _read_at(proc_fd, "stat")
+        status = _read_at(proc_fd, "status")
+        cgroup = _read_at(proc_fd, "cgroup")
+        label = _read_at(proc_fd, "attr/current").rstrip(b"\0\n")
+        return _ProcObservation(
+            _parse_stat(stat),
+            _parse_status(status),
+            _parse_cgroup(cgroup),
+            label,
+        )
 
     def read_unit(self, pidfd: int) -> _UnitObservation:
         try:
@@ -902,16 +1072,6 @@ class _LinuxPeerOperations:
             str(control_group),
         )
 
-    def read_enforcing(self) -> bool:
-        try:
-            root = os.open("/sys/fs/selinux", _DIRECTORY_FLAGS)
-        except OSError:
-            _fail("selinux_not_enforcing")
-        try:
-            return _read_at(root, "enforce") == b"1"
-        finally:
-            os.close(root)
-
     def read_self_label(self, proc_root: int) -> bytes:
         own = _openat2(proc_root, str(os.getpid()), _DIRECTORY_FLAGS)
         try:
@@ -919,8 +1079,3106 @@ class _LinuxPeerOperations:
         finally:
             os.close(own)
 
-    def close(self, fd: int) -> None:
-        os.close(fd)
+
+class _Pid1ReadConnection(Protocol):
+    def send_message_with_reply_and_block(
+        self, message: MethodCallMessage, timeout: float
+    ) -> Message: ...
+
+    def close(self) -> None: ...
+
+
+class _Pid1ProcessOperations(Protocol):
+    """Own each leased descriptor through context exit and preserve any unwind."""
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]: ...
+    def require_alive(self, pidfd: int) -> None: ...
+    def lease_proc_root(self) -> AbstractContextManager[int]: ...
+    def lease_proc_pid(
+        self, proc_root: int, pid: int
+    ) -> AbstractContextManager[int]: ...
+    def read_pid1_start_proc(self, proc_fd: int) -> _Pid1StartProcObservation: ...
+    def lease_cgroup_root(self) -> AbstractContextManager[int]: ...
+    def lease_cgroup(
+        self, cgroup_root: int, path: str
+    ) -> AbstractContextManager[int]: ...
+    def cgroup_identity(self, cgroup_fd: int) -> tuple[int, int]: ...
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1ServiceObservation:
+    object_path: str
+    invocation_id: str
+    main_pid: int
+    control_group: str
+    started_at_ns: int
+
+
+_PID1_UNIQUE_NAME = re.compile(r":[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)+")
+_PID1_UNIT_PATH_PREFIX = _SYSTEMD_PATH + "/unit/"
+
+
+def _pid1_now(deadline_ns: int) -> int:
+    now = monotonic_ns()
+    if (
+        type(deadline_ns) is not int
+        or not 0 <= now < deadline_ns <= MAX_CHPB_GENERATION
+    ):
+        _fail("pid1_read_deadline")
+    return now
+
+
+def _pid1_invocation(value: object, *, allow_empty: bool) -> str | None:
+    if type(value) is dbus.ByteArray:
+        if len(value) not in (0, 16):
+            _fail("pid1_invocation_invalid")
+    elif type(value) is dbus.Array and str(value.signature) == "y":
+        if len(value) not in (0, 16) or any(
+            type(byte) is not dbus.Byte for byte in value
+        ):
+            _fail("pid1_invocation_invalid")
+    else:
+        _fail("pid1_invocation_invalid")
+    if not value and allow_empty:
+        return None
+    invocation = bytes(value)
+    if not invocation or invocation == b"\0" * 16:
+        _fail("pid1_invocation_invalid")
+    return invocation.hex()
+
+
+def _validate_pid1_main_proc(
+    value: object, group: str, *, root_identity: bool = False
+) -> _Pid1StartProcObservation:
+    if (
+        type(value) is not _Pid1StartProcObservation
+        or type(value.start_time) is not int
+        or not 1 <= value.start_time <= MAX_CHPB_GENERATION
+        or type(value.effective_uid) is not int
+        or not 0 <= value.effective_uid < _UINT32_MAX
+        or type(value.effective_gid) is not int
+        or not 0 <= value.effective_gid < _UINT32_MAX
+        or (value.effective_uid == 0) != root_identity
+        or (value.effective_gid == 0) != root_identity
+        or type(value.cgroup_path) is not str
+        or value.cgroup_path != group
+    ):
+        _fail("pid1_main_process_invalid")
+    return value
+
+
+def _validate_pid1_cgroup_identity(value: object) -> tuple[int, int]:
+    if (
+        type(value) is not tuple
+        or len(value) != 2
+        or type(value[0]) is not int
+        or not 0 <= value[0] <= MAX_CHPB_DEVICE
+        or type(value[1]) is not int
+        or not 1 <= value[1] <= MAX_CHPB_INODE
+    ):
+        _fail("pid1_cgroup_invalid")
+    return value
+
+
+def _pid1_fd_valid(fd: object) -> TypeGuard[int]:
+    return type(fd) is int and 0 <= fd <= 2**31 - 1
+
+
+class _NativePid1ProcessOperations(_LinuxProcessOperations):
+    """Own native acquisitions on the observation worker."""
+
+    __slots__ = ("_owned",)
+
+    def __init__(self) -> None:
+        self._owned: set[int] = set()
+
+    def selinux_enforcing(self) -> bool:
+        return self.read_enforcing()
+
+    @staticmethod
+    def monotonic_ns() -> int:
+        return monotonic_ns()
+
+    @staticmethod
+    def fstat(fd: int) -> FdStat:
+        info = os.fstat(fd)
+        return FdStat(info.st_dev, info.st_ino, info.st_mode, info.st_uid, info.st_gid)
+
+    @contextmanager
+    def _lease(self, acquire: Callable[..., int], *args: object) -> Iterator[int]:
+        fd = None
+        previous_fds = frozenset(self._owned)
+        failure = None
+        try:
+            fd = acquire(*args)
+            if not _pid1_fd_valid(fd) or fd in previous_fds:
+                _fail("pid1_fd_invalid")
+            self._owned.add(fd)
+            yield fd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            if _pid1_fd_valid(fd) and fd not in previous_fds:
+                try:
+                    self.close(fd)
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "PID 1 observation fd cleanup failed"
+                    )
+                finally:
+                    self._owned.discard(fd)
+
+    def lease_pidfd(self, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.pidfd_open, pid)
+
+    def lease_proc_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_root)
+
+    def lease_proc_pid(self, proc_root: int, pid: int) -> AbstractContextManager[int]:
+        return self._lease(self.open_proc_pid, proc_root, pid)
+
+    def lease_cgroup_root(self) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup_root)
+
+    def lease_system_root(self) -> AbstractContextManager[int]:
+        return self._lease(os.open, "/", _DIRECTORY_FLAGS | os.O_NOFOLLOW)
+
+    def lease_cgroup(self, cgroup_root: int, path: str) -> AbstractContextManager[int]:
+        return self._lease(self.open_cgroup, cgroup_root, path)
+
+
+@contextmanager
+def _borrow_pid1_fd(
+    deadline_ns: int, borrowed: set[int], lease: AbstractContextManager[int]
+) -> Iterator[int]:
+    _pid1_now(deadline_ns)
+    with lease as fd:
+        _pid1_now(deadline_ns)
+        if not _pid1_fd_valid(fd) or fd in borrowed:
+            _fail("pid1_fd_invalid")
+        try:
+            borrowed.add(fd)
+            yield fd
+        finally:
+            borrowed.discard(fd)
+
+
+_PRODUCT_UNIT_DIRECTORY = "/usr/lib/systemd/system/"
+_HOST_UNIT_DIRECTORIES = (
+    _PRODUCT_UNIT_DIRECTORY,
+    "/usr/local/lib/systemd/system/",
+    "/etc/systemd/system/",
+    "/run/systemd/system/",
+)
+_UNIT_FILE_SHA256 = re.compile(r"[0-9a-f]{64}")
+_UNIT_BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitFileSpec:
+    path: str
+    mode: int
+    sha256: str
+    source: Literal["release", "host"]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitFileProfile:
+    """Expected files from the Root release and host-input verifier.
+
+    The role digest is the hash of the untouched release ZIP. File digests and
+    the ordered host drop-ins are independently verified input to this profile.
+    """
+
+    unit_name: str
+    systemd_units_archive_sha256: str
+    fragment: _Pid1UnitFileSpec
+    drop_ins: tuple[_Pid1UnitFileSpec, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitViewAttestation:
+    """Verified input from the privileged install/boot owner, outside this observer.
+
+    The file identities come from PID1's filesystem view, ordered as fragment
+    then profile drop-ins. The native broker has no authority to issue this input.
+    """
+
+    boot_id: str
+    release: ControlReleaseSpecV2
+    runner_units: RootHostParticipantBinding
+    profile: _Pid1UnitFileProfile
+    file_identities: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1VerifiedUnitFiles:
+    release: ControlReleaseSpecV2
+    profile: _Pid1UnitFileProfile
+    view: _Pid1UnitViewAttestation | None
+    generation: tuple[int, int]
+    root_fd: int | None
+    root_identity: tuple[int, int, int]
+    file_identities: tuple[tuple[int, ...], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitReleasePin:
+    """Exact unit file paths and their verified filesystem binding."""
+
+    release: ControlReleaseSpecV2
+    unit_name: str
+    fragment_path: str
+    drop_in_paths: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1QualifiedUnitReleasePin(_Pid1UnitReleasePin):
+    """Distinguish issued pins from the metadata-only observer fixtures."""
+
+
+def _pid1_unit_file_path(path: object) -> bool:
+    return (
+        type(path) is str
+        and 1 < len(path) <= MAX_CHPB_MESSAGE_BYTES
+        and path.startswith("/")
+        and not path.startswith("//")
+        and normpath(path) == path
+        and all(character >= " " and character != "\x7f" for character in path)
+    )
+
+
+def _validate_pid1_unit_file_spec(spec: object) -> None:
+    if (
+        type(spec) is not _Pid1UnitFileSpec
+        or not _pid1_unit_file_path(spec.path)
+        or type(spec.mode) is not int
+        or not 0 <= spec.mode <= 0o777
+        or spec.mode & 0o022
+        or type(spec.sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(spec.sha256) is None
+        or type(spec.source) is not str
+        or spec.source not in ("release", "host")
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+
+
+def _validate_pid1_unit_file_profile(
+    release: ControlReleaseSpecV2, unit: str, profile: _Pid1UnitFileProfile
+) -> None:
+    _validate_agent_start_release(release)
+    role = next(entry for entry in release.payloads if entry.role == "systemd_units")
+    if (
+        type(profile) is not _Pid1UnitFileProfile
+        or type(profile.unit_name) is not str
+        or profile.unit_name != unit
+        or type(profile.systemd_units_archive_sha256) is not str
+        or profile.systemd_units_archive_sha256 != role.sha256
+        or type(profile.drop_ins) is not tuple
+        or len(profile.drop_ins) > MAX_CHPB_OBJECT_FIELDS
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+    _validate_pid1_unit_file_spec(profile.fragment)
+    if (
+        profile.fragment.source != "release"
+        or profile.fragment.path
+        != _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+    ):
+        _fail("pid1_unit_file_profile_invalid")
+    seen = set()
+    for spec in profile.drop_ins:
+        _validate_pid1_unit_file_spec(spec)
+        directories = (
+            (_PRODUCT_UNIT_DIRECTORY,)
+            if spec.source == "release"
+            else _HOST_UNIT_DIRECTORIES
+        )
+        parent, name = spec.path.rsplit("/", 1)
+        if (
+            spec.path in seen
+            or not any(parent.startswith(directory) for directory in directories)
+            or not parent.endswith(".d")
+            or not name.endswith(".conf")
+        ):
+            _fail("pid1_unit_file_profile_invalid")
+        seen.add(spec.path)
+
+
+def _valid_pid1_unit_view_file_identities(identities: object, count: int) -> bool:
+    return (
+        type(identities) is tuple
+        and len(identities) == count
+        and all(
+            type(identity) is tuple
+            and len(identity) == 2
+            and type(identity[0]) is int
+            and 0 <= identity[0] <= MAX_CHPB_DEVICE
+            and type(identity[1]) is int
+            and 1 <= identity[1] <= MAX_CHPB_INODE
+            for identity in identities
+        )
+    )
+
+
+def _pid1_unit_root_identity(root_fd: int) -> tuple[int, int, int]:
+    if not _pid1_fd_valid(root_fd):
+        _fail("pid1_unit_root_invalid")
+    state = os.fstat(root_fd)
+    if (
+        not stat.S_ISDIR(state.st_mode)
+        or state.st_uid != 0
+        or state.st_gid != 0
+        or state.st_mode & 0o022
+    ):
+        _fail("pid1_unit_root_invalid")
+    return state.st_dev, state.st_ino, state.st_mode
+
+
+@contextmanager
+def _lease_pid1_unit_file(root_fd: int, path: str, flags: int) -> Iterator[int]:
+    fd = None
+    failure = None
+    try:
+        fd = _openat2(root_fd, path.removeprefix("/"), flags)
+        if not _pid1_fd_valid(fd) or fd == root_fd:
+            _fail("pid1_unit_file_fd_invalid")
+        yield fd
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        if _pid1_fd_valid(fd) and fd != root_fd:
+            try:
+                os.close(fd)
+            except BaseException:
+                if failure is None:
+                    raise
+                BaseException.add_note(
+                    failure, "PID1 unit file descriptor close failed"
+                )
+
+
+def _read_pid1_unit_boot_id(root_fd: int) -> str:
+    with _lease_pid1_unit_file(
+        root_fd, "/proc/sys/kernel/random/boot_id", _FILE_FLAGS
+    ) as fd:
+        boot_id = _read_bounded(fd).removesuffix(b"\n").decode("ascii")
+    if _UNIT_BOOT_ID.fullmatch(boot_id) is None:
+        _fail("pid1_unit_view_boot_invalid")
+    return boot_id
+
+
+def _pid1_unit_file_identity(
+    state: os.stat_result, spec: _Pid1UnitFileSpec
+) -> tuple[int, ...]:
+    if (
+        not stat.S_ISREG(state.st_mode)
+        or stat.S_IMODE(state.st_mode) != spec.mode
+        or state.st_uid != 0
+        or state.st_gid != 0
+        or state.st_nlink != 1
+        or not 0 <= state.st_size <= MAX_CHPB_MESSAGE_BYTES
+    ):
+        _fail("pid1_unit_file_invalid")
+    return (
+        state.st_dev,
+        state.st_ino,
+        state.st_mode,
+        state.st_uid,
+        state.st_gid,
+        state.st_nlink,
+        state.st_size,
+        state.st_mtime_ns,
+        state.st_ctime_ns,
+    )
+
+
+def _read_pid1_unit_file(root_fd: int, spec: _Pid1UnitFileSpec) -> tuple[int, ...]:
+    # Avoid waiting on a replaced FIFO while checking the actual file type.
+    with _lease_pid1_unit_file(root_fd, spec.path, _FILE_FLAGS | os.O_NONBLOCK) as fd:
+        before = os.fstat(fd)
+        identity = _pid1_unit_file_identity(before, spec)
+        content = _read_bounded(fd)
+        if (
+            len(content) != before.st_size
+            or sha256(content).hexdigest() != spec.sha256
+            or _pid1_unit_file_identity(os.fstat(fd), spec) != identity
+        ):
+            _fail("pid1_unit_file_drift")
+        return identity
+
+
+def _pid1_runner_binding(
+    host: FleetRootRuntimeHost, binding: RootHostParticipantBinding
+) -> tuple[int, int]:
+    if (
+        type(host) is not FleetRootRuntimeHost
+        or type(binding) is not RootHostParticipantBinding
+        or binding.participant is not RootHostParticipant.RUNNER_UNITS
+        or type(binding.generation) is not int
+        or not 1 <= binding.generation <= MAX_CHPB_GENERATION
+    ):
+        _fail("pid1_runner_binding_invalid")
+    state = host.snapshot()
+    if (
+        state.reconciled is not True
+        or state.participant_generation != binding.generation
+    ):
+        _fail("pid1_runner_binding_invalid")
+    return state.host_generation, state.participant_generation
+
+
+def _inspect_pid1_unit_files(
+    root_fd: int,
+    profile: _Pid1UnitFileProfile,
+    deadline_ns: int,
+    *,
+    check_boot: bool = False,
+    expected_root: tuple[int, int, int] | None = None,
+    expected_view: _Pid1UnitViewAttestation | None = None,
+) -> tuple[tuple[int, int, int], tuple[tuple[int, ...], ...], str | None]:
+    root_identity = _pid1_unit_root_identity(root_fd)
+    if expected_root is not None and root_identity != expected_root:
+        _fail("pid1_unit_root_drift")
+    boot_id = None
+    if check_boot:
+        _pid1_now(deadline_ns)
+    if check_boot or expected_view is not None:
+        boot_id = _read_pid1_unit_boot_id(root_fd)
+    if expected_view is not None and boot_id != expected_view.boot_id:
+        _fail("pid1_unit_view_boot_drift")
+
+    specs = (profile.fragment, *profile.drop_ins)
+    files = []
+    for spec in specs:
+        _pid1_now(deadline_ns)
+        files.append(_read_pid1_unit_file(root_fd, spec))
+    # Reopen the whole expected path set after the content reads.
+    for spec, identity in zip(specs, files, strict=True):
+        _pid1_now(deadline_ns)
+        with _lease_pid1_unit_file(
+            root_fd, spec.path, os.O_PATH | os.O_CLOEXEC
+        ) as path_fd:
+            if _pid1_unit_file_identity(os.fstat(path_fd), spec) != identity:
+                _fail("pid1_unit_file_drift")
+
+    if _pid1_unit_root_identity(root_fd) != root_identity:
+        _fail("pid1_unit_root_drift")
+    if expected_view is not None and (
+        tuple(stamp[:2] for stamp in files) != expected_view.file_identities
+    ):
+        _fail("pid1_unit_view_file_drift")
+    if check_boot:
+        _pid1_now(deadline_ns)
+    if boot_id is not None and _read_pid1_unit_boot_id(root_fd) != boot_id:
+        _fail("pid1_unit_view_boot_drift")
+    if check_boot and _pid1_unit_root_identity(root_fd) != root_identity:
+        _fail("pid1_unit_root_drift")
+    return root_identity, tuple(files), boot_id
+
+
+def _qualify_pid1_unit_view(
+    *,
+    pid1_root_fd: int,
+    host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+    release: ControlReleaseSpecV2,
+    release_manifest: bytes,
+    expected_manifest_sha256: str,
+    systemd_units_payload: bytes,
+    mcs_pair: str,
+    approved_host_drop_ins: tuple[_Pid1UnitFileSpec, ...],
+    observed_fragment_path: str,
+    observed_drop_in_paths: tuple[str, ...],
+    deadline_ns: int,
+) -> _Pid1UnitViewAttestation:
+    """Verify one unit view for the privileged install or boot owner.
+
+    The caller retains its independently pinned PID1 root FD. The manifest
+    pins and the complete approved drop-in list come from that owner. The
+    observed path order comes from its authenticated manager observation for
+    this target unit. This helper verifies the files in the supplied view.
+    """
+    _pid1_now(deadline_ns)
+    generation = _pid1_runner_binding(host, runner_units)
+    if (
+        type(release) is not ControlReleaseSpecV2
+        or type(release_manifest) is not bytes
+        or not 0 < len(release_manifest) <= MAX_CHPB_MESSAGE_BYTES
+        or type(expected_manifest_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(expected_manifest_sha256) is None
+        or sha256(release_manifest).hexdigest() != expected_manifest_sha256
+    ):
+        _fail("pid1_unit_view_manifest_invalid")
+    try:
+        confirmed = decode_control_release_v2(release_manifest, release.payload_version)
+        if confirmed != release:
+            _fail("pid1_unit_view_release_invalid")
+        members = verify_systemd_units_payload(release, systemd_units_payload)
+    except ControlReleaseV2Error:
+        _fail("pid1_unit_view_release_invalid")
+    try:
+        unit = agent_unit_name_for_mcs(mcs_pair)
+    except ValueError:
+        _fail("pid1_unit_invalid")
+
+    member = next(
+        (
+            member
+            for member in members
+            if member.relative_path == "systemd/system/" + release.agent_unit_template
+        ),
+        None,
+    )
+    if member is None:
+        _fail("pid1_unit_view_release_invalid")
+    role = next(entry for entry in release.payloads if entry.role == "systemd_units")
+    profile = _Pid1UnitFileProfile(
+        unit,
+        role.sha256,
+        _Pid1UnitFileSpec(
+            _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template,
+            member.mode,
+            member.sha256,
+            "release",
+        ),
+        approved_host_drop_ins,
+    )
+    _validate_pid1_unit_file_profile(release, unit, profile)
+    if (
+        any(spec.source != "host" for spec in profile.drop_ins)
+        or type(observed_fragment_path) is not str
+        or observed_fragment_path != profile.fragment.path
+        or type(observed_drop_in_paths) is not tuple
+        or len(observed_drop_in_paths) != len(profile.drop_ins)
+        or any(type(path) is not str for path in observed_drop_in_paths)
+        or observed_drop_in_paths != tuple(spec.path for spec in profile.drop_ins)
+    ):
+        _fail("pid1_unit_view_paths_invalid")
+
+    try:
+        _, files, boot_id = _inspect_pid1_unit_files(
+            pid1_root_fd, profile, deadline_ns, check_boot=True
+        )
+    except RootSystemBusError:
+        raise
+    except Exception:
+        _fail("pid1_unit_file_read_failed")
+    if _pid1_runner_binding(host, runner_units) != generation:
+        _fail("pid1_runner_binding_invalid")
+    _pid1_now(deadline_ns)
+    if boot_id is None:
+        _fail("pid1_unit_view_boot_invalid")
+    identities = tuple((stamp[0], stamp[1]) for stamp in files)
+    if not _valid_pid1_unit_view_file_identities(identities, 1 + len(profile.drop_ins)):
+        _fail("pid1_unit_view_invalid")
+    return _Pid1UnitViewAttestation(boot_id, release, runner_units, profile, identities)
+
+
+@dataclass(frozen=True, slots=True)
+class _Pid1UnitReference:
+    pre_start: Pid1PreStart
+    _pin: _Pid1UnitReleasePin
+    _path: str
+    _generation: tuple[int, int]
+    _deadline_ns: int
+    _observer: _Pid1StartObserver
+
+    @property
+    def release(self) -> ControlReleaseSpecV2:
+        return self._pin.release
+
+    def require_pre_start_current(self) -> None:
+        """Requalify the held inactive unit before queuing StartUnit."""
+        self._observer._require_referenced_pre_start(self)
+
+    def read_post_start(self) -> Pid1PostStart:
+        with self.lease_post_start() as (post, _):
+            return post
+
+    def lease_post_start(self) -> AbstractContextManager[tuple[Pid1PostStart, int]]:
+        """Borrow the same PIDFD used to establish this invocation."""
+        return self._observer._lease_referenced_post_start(self)
+
+    def wait_for_completed_invocation(
+        self, post: Pid1PostStart, pidfd: int, cancelled: Event
+    ) -> None:
+        self._observer._wait_for_referenced_completion(self, post, pidfd, cancelled)
+
+
+class _Pid1StartObserver:
+    """Read the exact unit through the caller's authenticated private connection.
+
+    The caller pins the systemd owner's unique name and supplies a deadline in
+    the local monotonic clock domain. Use a dedicated observation worker and
+    cancel it cooperatively by deadline so a start job can wait for the agent.
+    """
+
+    def __init__(
+        self,
+        connection: _Pid1ReadConnection,
+        pid1_owner: str,
+        host: FleetRootRuntimeHost,
+        runner_units: RootHostParticipantBinding,
+        *,
+        process: _Pid1ProcessOperations | None = None,
+        pid1_unit_view: _Pid1UnitViewAttestation | None = None,
+    ) -> None:
+        if (
+            type(pid1_owner) is not str
+            or len(pid1_owner) > 255
+            or _PID1_UNIQUE_NAME.fullmatch(pid1_owner) is None
+        ):
+            _fail("pid1_owner_invalid")
+        self._connection = connection
+        self._owner = pid1_owner
+        self._host = host
+        self._runner_units = runner_units
+        self._process = _NativePid1ProcessOperations() if process is None else process
+        self._reference_lock = Lock()
+        self._reference_attempted = False
+        self._pid1_unit_view = pid1_unit_view
+        self._unit_pin_attempted = False
+        self._issued_unit_pin: (
+            tuple[_Pid1UnitReleasePin, _Pid1VerifiedUnitFiles] | None
+        ) = None
+        self._unit_reference: _Pid1UnitReference | None = None
+
+    def _read(
+        self,
+        target: str,
+        path: str,
+        interface: str,
+        method: str,
+        signature: str,
+        reply_signature: str,
+        args: tuple[object, ...],
+        deadline_ns: int,
+        *,
+        connection: _Pid1ReadConnection | None = None,
+    ) -> object:
+        remaining_ns = deadline_ns - _pid1_now(deadline_ns)
+        try:
+            request = MethodCallMessage(
+                destination=target, path=path, interface=interface, method=method
+            )
+            request.append(*args, signature=signature)
+            transport = self._connection if connection is None else connection
+            reply = transport.send_message_with_reply_and_block(
+                request, min(remaining_ns / 10**9, 2_147_483)
+            )
+            if (
+                reply.get_sender() != target
+                or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+                or reply.get_signature() != reply_signature
+            ):
+                _fail("pid1_reply_invalid")
+            values = reply.get_args_list(byte_arrays=True)
+        except RootSystemBusError:
+            raise
+        except Exception:
+            _fail("pid1_read_failed")
+        finally:
+            # Release message-owned copies even if an exception retains this frame.
+            request = None
+            reply = None
+        expected_count = {"": 0, "osay": 3}.get(reply_signature, 1)
+        if type(values) is not list or len(values) != expected_count:
+            _fail("pid1_reply_invalid")
+        return values[0] if expected_count == 1 else tuple(values)
+
+    def _read_daemon(
+        self,
+        method: str,
+        reply_signature: str,
+        args: tuple[str, ...],
+        deadline_ns: int,
+        *,
+        connection: _Pid1ReadConnection | None = None,
+    ) -> object:
+        return self._read(
+            _DBUS_NAME,
+            _DBUS_PATH,
+            _DBUS_INTERFACE,
+            method,
+            "s" if args else "",
+            reply_signature,
+            args,
+            deadline_ns,
+            connection=connection,
+        )
+
+    def _read_unix_identity(
+        self, sender: str, deadline_ns: int, *, invalid_code: str
+    ) -> tuple[int, int]:
+        pid = self._read_daemon(
+            "GetConnectionUnixProcessID", "u", (sender,), deadline_ns
+        )
+        uid = self._read_daemon("GetConnectionUnixUser", "u", (sender,), deadline_ns)
+        if (
+            type(pid) is not dbus.UInt32
+            or not 1 <= pid <= 2**31 - 1
+            or type(uid) is not dbus.UInt32
+        ):
+            _fail(invalid_code)
+        return int(pid), int(uid)
+
+    def _check_owner(self, deadline_ns: int) -> None:
+        owner = self._read_daemon("GetNameOwner", "s", (_SYSTEMD_NAME,), deadline_ns)
+        if type(owner) is not dbus.String or owner != self._owner:
+            _fail("pid1_owner_invalid")
+        identity = self._read_unix_identity(
+            self._owner, deadline_ns, invalid_code="pid1_owner_invalid"
+        )
+        if identity != (1, 0):
+            _fail("pid1_owner_invalid")
+
+    def _runner_binding(self) -> tuple[int, int]:
+        return _pid1_runner_binding(self._host, self._runner_units)
+
+    def _require_observation_thread(self) -> None:
+        if (
+            type(self._process) is _NativePid1ProcessOperations
+            and current_thread() is main_thread()
+        ):
+            _fail("pid1_observation_thread_invalid")
+
+    def _start_read(
+        self, mcs_pair: str, deadline_ns: int
+    ) -> tuple[str, tuple[int, int]]:
+        self._require_observation_thread()
+        _pid1_now(deadline_ns)
+        try:
+            unit = agent_unit_name_for_mcs(mcs_pair)
+        except ValueError:
+            _fail("pid1_unit_invalid")
+        generation = self._runner_binding()
+        self._check_owner(deadline_ns)
+        return unit, generation
+
+    def _finish_read(self, generation: tuple[int, int], deadline_ns: int) -> None:
+        self._check_owner(deadline_ns)
+        if self._runner_binding() != generation:
+            _fail("pid1_runner_binding_invalid")
+
+    def _property(
+        self, path: str, interface: str, name: str, deadline_ns: int
+    ) -> object:
+        return self._read(
+            self._owner,
+            path,
+            _PROPERTIES,
+            "Get",
+            "ss",
+            "v",
+            (interface, name),
+            deadline_ns,
+        )
+
+    def _get_unit(self, unit: str, deadline_ns: int) -> str:
+        path = self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "GetUnit",
+            "s",
+            "o",
+            (unit,),
+            deadline_ns,
+        )
+        if type(path) is not dbus.ObjectPath or not path.startswith(
+            _PID1_UNIT_PATH_PREFIX
+        ):
+            _fail("pid1_unit_invalid")
+        suffix = path.removeprefix(_PID1_UNIT_PATH_PREFIX)
+        if not suffix or "/" in suffix or len(path) > MAX_CHPB_MESSAGE_BYTES:
+            _fail("pid1_unit_invalid")
+        name = self._property(str(path), _UNIT_INTERFACE, "Id", deadline_ns)
+        if type(name) is not dbus.String or name != unit:
+            _fail("pid1_unit_invalid")
+        return str(path)
+
+    def _pre_unit(self, unit: str, deadline_ns: int) -> tuple[str, str | None]:
+        path = self._get_unit(unit, deadline_ns)
+        load_state = self._property(path, _UNIT_INTERFACE, "LoadState", deadline_ns)
+        state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
+        if (
+            type(load_state) is not dbus.String
+            or load_state != "loaded"
+            or type(state) is not dbus.String
+            or state != "inactive"
+        ):
+            _fail("pid1_pre_state_invalid")
+        invocation = _pid1_invocation(
+            self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+            allow_empty=True,
+        )
+        return path, invocation
+
+    def read_pre_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PreStart:
+        if self._reference_attempted:
+            _fail("pid1_reference_already_used")
+        unit, generation = self._start_read(mcs_pair, deadline_ns)
+        first = self._pre_unit(unit, deadline_ns)
+        if self._pre_unit(unit, deadline_ns) != first:
+            _fail("pid1_unit_drift")
+        self._finish_read(generation, deadline_ns)
+        return Pid1PreStart(unit, "inactive", first[1], _pid1_now(deadline_ns))
+
+    def _check_unit_view(
+        self, release: ControlReleaseSpecV2, profile: _Pid1UnitFileProfile
+    ) -> _Pid1UnitViewAttestation | None:
+        view = self._pid1_unit_view
+        if view is None and type(self._process) is not _NativePid1ProcessOperations:
+            return None
+        if (
+            type(view) is not _Pid1UnitViewAttestation
+            or view.release is not release
+            or type(view.runner_units) is not RootHostParticipantBinding
+            or view.runner_units != self._runner_units
+            or view.profile is not profile
+            or type(view.boot_id) is not str
+            or _UNIT_BOOT_ID.fullmatch(view.boot_id) is None
+            or not _valid_pid1_unit_view_file_identities(
+                view.file_identities, 1 + len(profile.drop_ins)
+            )
+        ):
+            _fail("pid1_unit_view_invalid")
+        return view
+
+    def _observe_unit_files(
+        self,
+        root_fd: int | None,
+        profile: _Pid1UnitFileProfile,
+        view: _Pid1UnitViewAttestation | None,
+        generation: tuple[int, int],
+        deadline_ns: int,
+        *,
+        expected_root: tuple[int, int, int] | None = None,
+    ) -> tuple[tuple[int, int, int], tuple[tuple[int, ...], ...]]:
+        if type(self._process) is _NativePid1ProcessOperations:
+            if root_fd is not None:
+                _fail("pid1_unit_root_invalid")
+            root = self._process.lease_system_root()
+        else:
+            if not _pid1_fd_valid(root_fd):
+                _fail("pid1_unit_root_invalid")
+            root = nullcontext(root_fd)
+        try:
+            with root as directory:
+                root_identity, files, _ = _inspect_pid1_unit_files(
+                    directory,
+                    profile,
+                    deadline_ns,
+                    expected_root=expected_root,
+                    expected_view=view,
+                )
+        except RootSystemBusError:
+            raise
+        except Exception:
+            _fail("pid1_unit_file_read_failed")
+        if self._runner_binding() != generation:
+            _fail("pid1_runner_binding_invalid")
+        _pid1_now(deadline_ns)
+        return root_identity, files
+
+    def qualify_unit_release_pin(
+        self,
+        root_fd: int | None,
+        release: ControlReleaseSpecV2,
+        profile: _Pid1UnitFileProfile,
+        mcs_pair: str,
+        *,
+        deadline_ns: int,
+    ) -> _Pid1QualifiedUnitReleasePin:
+        """Qualify one pin. Native observation always opens its own fixed system root.
+
+        Only the existing injected observation fixtures borrow a supplied root FD.
+        """
+        self._require_observation_thread()
+        with self._reference_lock:
+            if self._unit_pin_attempted or self._reference_attempted:
+                _fail("pid1_unit_file_pin_invalid")
+            self._unit_pin_attempted = True
+        _pid1_now(deadline_ns)
+        try:
+            unit = agent_unit_name_for_mcs(mcs_pair)
+            _validate_pid1_unit_file_profile(release, unit, profile)
+        except ValueError:
+            _fail("pid1_unit_file_profile_invalid")
+        generation = self._runner_binding()
+        view = self._check_unit_view(release, profile)
+        root_identity, identities = self._observe_unit_files(
+            root_fd, profile, view, generation, deadline_ns
+        )
+        files = _Pid1VerifiedUnitFiles(
+            release, profile, view, generation, root_fd, root_identity, identities
+        )
+        pin = _Pid1QualifiedUnitReleasePin(
+            release,
+            unit,
+            profile.fragment.path,
+            tuple(spec.path for spec in profile.drop_ins),
+        )
+        with self._reference_lock:
+            if self._reference_attempted:
+                _fail("pid1_unit_file_pin_invalid")
+            self._issued_unit_pin = (pin, files)
+        return pin
+
+    def _recheck_unit_release_pin(
+        self, pin: _Pid1UnitReleasePin, deadline_ns: int
+    ) -> None:
+        issued = self._issued_unit_pin
+        if (
+            issued is None
+            and type(pin) is _Pid1UnitReleasePin
+            and not self._unit_pin_attempted
+            and self._pid1_unit_view is None
+            and type(self._process) is not _NativePid1ProcessOperations
+        ):
+            # The existing injected observer fixtures supply metadata-only pins.
+            return
+        if issued is None or issued[0] is not pin:
+            _fail("pid1_unit_file_pin_invalid")
+        _, files = issued
+        if (
+            pin.release is not files.release
+            or pin.unit_name != files.profile.unit_name
+            or pin.fragment_path != files.profile.fragment.path
+            or pin.drop_in_paths != tuple(spec.path for spec in files.profile.drop_ins)
+        ):
+            _fail("pid1_unit_file_pin_invalid")
+        if self._runner_binding() != files.generation:
+            _fail("pid1_runner_binding_invalid")
+        view = self._check_unit_view(pin.release, files.profile)
+        if view is not files.view:
+            _fail("pid1_unit_view_invalid")
+        _, identities = self._observe_unit_files(
+            files.root_fd,
+            files.profile,
+            view,
+            files.generation,
+            deadline_ns,
+            expected_root=files.root_identity,
+        )
+        if identities != files.file_identities:
+            _fail("pid1_unit_file_drift")
+
+    def _check_released_unit_files(
+        self, path: str, pin: _Pid1UnitReleasePin, deadline_ns: int
+    ) -> None:
+        fragment = self._property(path, _UNIT_INTERFACE, "FragmentPath", deadline_ns)
+        drop_ins = self._property(path, _UNIT_INTERFACE, "DropInPaths", deadline_ns)
+        reload_needed = self._property(
+            path, _UNIT_INTERFACE, "NeedDaemonReload", deadline_ns
+        )
+        if (
+            type(fragment) is not dbus.String
+            or fragment != pin.fragment_path
+            or type(drop_ins) is not dbus.Array
+            or str(drop_ins.signature) != "s"
+            or len(drop_ins) != len(pin.drop_in_paths)
+            or any(type(item) is not dbus.String for item in drop_ins)
+            or tuple(drop_ins) != pin.drop_in_paths
+            or type(reload_needed) is not dbus.Boolean
+            or bool(reload_needed)
+        ):
+            _fail("pid1_unit_release_drift")
+        self._recheck_unit_release_pin(pin, deadline_ns)
+
+    def _unit_reference_call(
+        self, method: Literal["RefUnit", "UnrefUnit"], unit: str, deadline_ns: int
+    ) -> None:
+        self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            method,
+            "s",
+            "",
+            (unit,),
+            deadline_ns,
+        )
+
+    def _release_unit_reference(
+        self, unit: str | None, deadline_ns: int, failure: BaseException | None
+    ) -> None:
+        try:
+            if unit is not None:
+                try:
+                    self._require_observation_thread()
+                    self._unit_reference_call("UnrefUnit", unit, deadline_ns)
+                except RootSystemBusError:
+                    # Closing this exclusive connection also releases its references.
+                    pass
+        except BaseException as exc:
+            if failure is None:
+                failure = exc
+                raise
+            BaseException.add_note(failure, "PID1 UnrefUnit was interrupted")
+        finally:
+            try:
+                self._connection.close()
+            except BaseException as exc:
+                if failure is not None:
+                    BaseException.add_note(
+                        failure, "PID1 reference connection close failed"
+                    )
+                elif isinstance(exc, Exception):
+                    _fail("pid1_reference_close_failed")
+                else:
+                    raise
+
+    @contextmanager
+    def lease_start_unit(
+        self,
+        mcs_pair: str,
+        pin: _Pid1UnitReleasePin,
+        *,
+        deadline_ns: int,
+        prior_invocation_id: str | None = None,
+    ) -> Iterator[_Pid1UnitReference]:
+        """Own one private connection through preparation, observation and terminal close.
+
+        The trusted Root release verifier supplies the exact unit payload binding.
+        The caller coordinates sequential observation and context exit on the
+        exclusive connection. The reference stays live across the start job on
+        the separate Job transport.
+        """
+        self._require_observation_thread()
+        with self._reference_lock:
+            if self._reference_attempted:
+                _fail("pid1_reference_already_used")
+            self._reference_attempted = True
+        referenced_unit = None
+        failure = None
+        try:
+            try:
+                unit = agent_unit_name_for_mcs(mcs_pair)
+                if (
+                    type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
+                    or type(pin.unit_name) is not str
+                    or pin.unit_name != unit
+                    or not _pid1_unit_file_path(pin.fragment_path)
+                    or type(pin.drop_in_paths) is not tuple
+                    or len(pin.drop_in_paths) > MAX_CHPB_OBJECT_FIELDS
+                    or any(not _pid1_unit_file_path(path) for path in pin.drop_in_paths)
+                    or len(set(pin.drop_in_paths)) != len(pin.drop_in_paths)
+                    or (
+                        prior_invocation_id is not None
+                        and (
+                            type(prior_invocation_id) is not str
+                            or re.fullmatch(r"[0-9a-f]{32}", prior_invocation_id)
+                            is None
+                            or prior_invocation_id == "0" * 32
+                        )
+                    )
+                ):
+                    _fail("pid1_unit_release_invalid")
+                _validate_agent_start_release(pin.release)
+            except ValueError:
+                _fail("pid1_unit_release_invalid")
+            self._recheck_unit_release_pin(pin, deadline_ns)
+            unit, generation = self._start_read(mcs_pair, deadline_ns)
+            self._unit_reference_call("RefUnit", unit, deadline_ns)
+            referenced_unit = unit
+            first_path = None
+            for _ in range(2):
+                path, invocation = self._pre_unit(unit, deadline_ns)
+                if invocation != prior_invocation_id:
+                    _fail("pid1_pre_state_invalid")
+                if prior_invocation_id is not None:
+                    self._require_completed_invocation(path, deadline_ns)
+                if first_path is not None and path != first_path:
+                    _fail("pid1_unit_drift")
+                self._check_released_unit_files(path, pin, deadline_ns)
+                first_path = path
+            self._finish_read(generation, deadline_ns)
+            pre = Pid1PreStart(
+                unit, "inactive", prior_invocation_id, _pid1_now(deadline_ns)
+            )
+            self._unit_reference = _Pid1UnitReference(
+                pre, pin, path, generation, deadline_ns, self
+            )
+            yield self._unit_reference
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            self._unit_reference = None
+            self._release_unit_reference(referenced_unit, deadline_ns, failure)
+
+    def _service(self, unit: str, deadline_ns: int) -> _Pid1ServiceObservation:
+        path = self._get_unit(unit, deadline_ns)
+        invocation = _pid1_invocation(
+            self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+            allow_empty=False,
+        )
+        pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
+        group = self._property(path, _SERVICE_INTERFACE, "ControlGroup", deadline_ns)
+        start = self._property(
+            path, _SERVICE_INTERFACE, "ExecMainStartTimestampMonotonic", deadline_ns
+        )
+        if (
+            invocation is None
+            or type(pid) is not dbus.UInt32
+            or not 1 <= pid <= 2**31 - 1
+            or type(group) is not dbus.String
+            or group.endswith("/")
+            or type(start) is not dbus.UInt64
+            or not 1 <= start <= MAX_CHPB_GENERATION // 1000
+        ):
+            _fail("pid1_service_invalid")
+        return _Pid1ServiceObservation(
+            path, invocation, int(pid), _canonical_cgroup(str(group)), int(start) * 1000
+        )
+
+    def _check_pidfd_unit(
+        self, pidfd: int, unit: str, first: _Pid1ServiceObservation, deadline_ns: int
+    ) -> None:
+        # An integer with signature h lets libdbus take its own close-on-exec copy.
+        reply = self._read(
+            self._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "GetUnitByPIDFD",
+            "h",
+            "osay",
+            (pidfd,),
+            deadline_ns,
+        )
+        if (
+            type(reply) is not tuple
+            or len(reply) != 3
+            or type(reply[0]) is not dbus.ObjectPath
+            or reply[0] != first.object_path
+            or type(reply[1]) is not dbus.String
+            or reply[1] != unit
+            or _pid1_invocation(reply[2], allow_empty=False) != first.invocation_id
+        ):
+            _fail("pid1_main_unit_drift")
+
+    def _checked_main_process(
+        self,
+        unit: str,
+        first: _Pid1ServiceObservation,
+        pidfd: int,
+        deadline_ns: int,
+        borrow_fd: Callable[[AbstractContextManager[int]], AbstractContextManager[int]],
+        *,
+        check_proc: Callable[[int], None] | None = None,
+        root_identity: bool = False,
+    ) -> tuple[_Pid1StartProcObservation, tuple[int, int]]:
+        process = self._process
+        with (
+            borrow_fd(process.lease_proc_root()) as proc_root,
+            borrow_fd(process.lease_proc_pid(proc_root, first.main_pid)) as proc_fd,
+            borrow_fd(process.lease_cgroup_root()) as cgroup_root,
+        ):
+            process.require_alive(pidfd)
+            proc = _validate_pid1_main_proc(
+                process.read_pid1_start_proc(proc_fd),
+                first.control_group,
+                root_identity=root_identity,
+            )
+            if check_proc is not None:
+                check_proc(proc_fd)
+            with borrow_fd(
+                process.lease_cgroup(cgroup_root, first.control_group)
+            ) as cgroup:
+                cgroup_id = _validate_pid1_cgroup_identity(
+                    process.cgroup_identity(cgroup)
+                )
+                self._check_pidfd_unit(pidfd, unit, first, deadline_ns)
+                process.require_alive(pidfd)
+                if self._service(unit, deadline_ns) != first:
+                    _fail("pid1_service_drift")
+                self._check_pidfd_unit(pidfd, unit, first, deadline_ns)
+                proc_again = _validate_pid1_main_proc(
+                    process.read_pid1_start_proc(proc_fd),
+                    first.control_group,
+                    root_identity=root_identity,
+                )
+                if proc_again != proc:
+                    _fail("pid1_main_process_drift")
+                if check_proc is not None:
+                    check_proc(proc_fd)
+                with borrow_fd(
+                    process.lease_cgroup(cgroup_root, first.control_group)
+                ) as reopened:
+                    current_id = _validate_pid1_cgroup_identity(
+                        process.cgroup_identity(reopened)
+                    )
+                    if current_id != cgroup_id:
+                        _fail("pid1_cgroup_drift")
+        return proc, cgroup_id
+
+    def read_post_start(self, mcs_pair: str, *, deadline_ns: int) -> Pid1PostStart:
+        if self._reference_attempted:
+            _fail("pid1_reference_already_used")
+        unit, generation = self._start_read(mcs_pair, deadline_ns)
+        with self._lease_post_start(unit, generation, deadline_ns) as (post, _):
+            return post
+
+    @contextmanager
+    def _read_bound_reference(self, reference: _Pid1UnitReference) -> Iterator[int]:
+        if self._unit_reference is not reference:
+            _fail("pid1_reference_inactive")
+        self._require_observation_thread()
+        deadline_ns = reference._deadline_ns
+        try:
+            _pid1_now(deadline_ns)
+            if self._runner_binding() != reference._generation:
+                _fail("pid1_runner_binding_invalid")
+            self._check_owner(deadline_ns)
+            yield deadline_ns
+        except BaseException:
+            self._unit_reference = None
+            raise
+
+    def _require_referenced_pre_start(self, reference: _Pid1UnitReference) -> None:
+        with self._read_bound_reference(reference) as deadline_ns:
+            path, invocation = self._pre_unit(
+                reference.pre_start.unit_name, deadline_ns
+            )
+            if (
+                path != reference._path
+                or invocation != reference.pre_start.prior_invocation_id
+            ):
+                _fail("pid1_unit_drift")
+            if invocation is not None:
+                self._require_completed_invocation(path, deadline_ns)
+            self._check_released_unit_files(path, reference._pin, deadline_ns)
+            self._finish_read(reference._generation, deadline_ns)
+            _pid1_now(deadline_ns)
+
+    def _require_completed_invocation(self, path: str, deadline_ns: int) -> None:
+        substate = self._property(path, _UNIT_INTERFACE, "SubState", deadline_ns)
+        main_pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
+        job = self._property(path, _UNIT_INTERFACE, "Job", deadline_ns)
+        result = self._property(path, _SERVICE_INTERFACE, "Result", deadline_ns)
+        if (
+            type(substate) is not dbus.String
+            or substate != "dead"
+            or type(main_pid) is not dbus.UInt32
+            or main_pid != 0
+            or type(job) is not dbus.Struct
+            or len(job) != 2
+            or type(job[0]) is not dbus.UInt32
+            or job[0] != 0
+            or type(job[1]) is not dbus.ObjectPath
+            or job[1] != "/"
+            or type(result) is not dbus.String
+            or result != "success"
+        ):
+            _fail("pid1_prior_invocation_incomplete")
+
+    def _wait_for_referenced_completion(
+        self,
+        reference: _Pid1UnitReference,
+        post: Pid1PostStart,
+        pidfd: int,
+        cancelled: Event,
+    ) -> None:
+        with self._read_bound_reference(reference) as deadline_ns:
+            if (
+                type(post) is not Pid1PostStart
+                or post.unit_name != reference.pre_start.unit_name
+                or post.invocation_id == reference.pre_start.prior_invocation_id
+                or not _pid1_fd_valid(pidfd)
+            ):
+                _fail("pid1_invocation_completion_invalid")
+            self._wait_for_invocation_completion(
+                post.unit_name,
+                reference._path,
+                post.invocation_id,
+                pidfd,
+                deadline_ns,
+                cancelled,
+            )
+            self._check_released_unit_files(reference._path, reference._pin, deadline_ns)
+            self._finish_read(reference._generation, deadline_ns)
+
+    def _wait_for_invocation_completion(
+        self,
+        unit: str,
+        expected_path: str,
+        expected_invocation: str,
+        pidfd: int,
+        deadline_ns: int,
+        cancelled: Event,
+    ) -> None:
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        while not cancelled.is_set():
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            events = poller.poll(min(50, (remaining + 999_999) // 1_000_000))
+            if events:
+                if not events[0][1] & select.POLLIN:
+                    _fail("pid1_invocation_completion_invalid")
+                break
+        while not cancelled.is_set():
+            path = self._get_unit(unit, deadline_ns)
+            invocation = _pid1_invocation(
+                self._property(path, _UNIT_INTERFACE, "InvocationID", deadline_ns),
+                allow_empty=False,
+            )
+            if path != expected_path or invocation != expected_invocation:
+                _fail("pid1_unit_drift")
+            state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
+            if type(state) is not dbus.String:
+                _fail("pid1_invocation_completion_invalid")
+            if state == "inactive":
+                self._require_completed_invocation(path, deadline_ns)
+                return
+            if state not in ("active", "deactivating"):
+                _fail("pid1_invocation_completion_invalid")
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            cancelled.wait(min(0.05, remaining / 10**9))
+        _fail("pid1_invocation_completion_cancelled")
+
+    @contextmanager
+    def _lease_referenced_post_start(
+        self, reference: _Pid1UnitReference
+    ) -> Iterator[tuple[Pid1PostStart, int]]:
+        with self._read_bound_reference(reference) as deadline_ns:
+            with self._lease_post_start(
+                reference.pre_start.unit_name,
+                reference._generation,
+                deadline_ns,
+                reference,
+            ) as observed:
+                yield observed
+
+    @contextmanager
+    def _lease_post_start(
+        self,
+        unit: str,
+        generation: tuple[int, int],
+        deadline_ns: int,
+        reference: _Pid1UnitReference | None = None,
+    ) -> Iterator[tuple[Pid1PostStart, int]]:
+        first = self._service(unit, deadline_ns)
+        if reference is not None:
+            if first.object_path != reference._path:
+                _fail("pid1_unit_drift")
+            self._check_released_unit_files(
+                first.object_path, reference._pin, deadline_ns
+            )
+        process = self._process
+        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
+        consumer_failed = False
+        try:
+            with borrow_fd(process.lease_pidfd(first.main_pid)) as pidfd:
+                process.require_alive(pidfd)
+                proc, cgroup_id = self._checked_main_process(
+                    unit, first, pidfd, deadline_ns, borrow_fd
+                )
+                if reference is not None:
+                    self._check_released_unit_files(
+                        first.object_path, reference._pin, deadline_ns
+                    )
+                self._finish_read(generation, deadline_ns)
+                process.require_alive(pidfd)
+                if first.started_at_ns > _pid1_now(deadline_ns):
+                    _fail("pid1_start_time_invalid")
+                post = Pid1PostStart(
+                    unit,
+                    first.invocation_id,
+                    *cgroup_id,
+                    generation[1],
+                    first.started_at_ns,
+                    proc.effective_uid,
+                    proc.effective_gid,
+                    PidfdIdentity(first.main_pid, proc.start_time),
+                )
+                try:
+                    yield post, pidfd
+                except BaseException:
+                    consumer_failed = True
+                    raise
+        except RootSystemBusError:
+            raise
+        except Exception:
+            if consumer_failed:
+                raise
+            _fail("pid1_observation_failed")
+
+
+class _Pid1BootManager:
+    """Use a separate authenticated system bus for the fixed Boot units."""
+
+    def __init__(
+        self,
+        observer: _Pid1StartObserver,
+        start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+    ) -> None:
+        self._observer = observer
+        self._start_guard = start_guard
+
+    @contextmanager
+    def lease_unit(
+        self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
+    ) -> Iterator[None]:
+        observer = self._observer
+        observer._check_owner(deadline_ns)
+        observer._unit_reference_call("RefUnit", unit.name, deadline_ns)
+        try:
+            yield
+        finally:
+            cleanup_deadline = monotonic_ns() + 10_000_000_000
+            observer._check_owner(cleanup_deadline)
+            observer._unit_reference_call("UnrefUnit", unit.name, cleanup_deadline)
+
+    def unit_state(
+        self, unit: OpenAICanaryInstalledUnit, deadline_ns: int
+    ) -> _BootUnitState:
+        observer = self._observer
+        observer._check_owner(deadline_ns)
+        path = observer._read(
+            observer._owner,
+            _SYSTEMD_PATH,
+            _SYSTEMD_MANAGER,
+            "LoadUnit",
+            "s",
+            "o",
+            (unit.name,),
+            deadline_ns,
+        )
+        if type(path) is not dbus.ObjectPath or not path.startswith(
+            _PID1_UNIT_PATH_PREFIX
+        ):
+            _fail("control2_boot_unit_unverified")
+        read = partial(observer._property, str(path), _UNIT_INTERFACE)
+        name = read("Id", deadline_ns)
+        loaded = read("LoadState", deadline_ns)
+        fragment = read("FragmentPath", deadline_ns)
+        drop_ins = read("DropInPaths", deadline_ns)
+        reload_needed = read("NeedDaemonReload", deadline_ns)
+        if (
+            type(name) is not dbus.String
+            or name != unit.name
+            or type(loaded) is not dbus.String
+            or loaded != "loaded"
+            or type(fragment) is not dbus.String
+            or fragment != unit.fragment
+            or type(drop_ins) is not dbus.Array
+            or str(drop_ins.signature) != "s"
+            or any(type(value) is not dbus.String for value in drop_ins)
+            or tuple(drop_ins) != unit.drop_ins
+            or type(reload_needed) is not dbus.Boolean
+            or bool(reload_needed)
+        ):
+            _fail("control2_boot_unit_unverified")
+        active = read("ActiveState", deadline_ns)
+        substate = read("SubState", deadline_ns)
+        invocation = _pid1_invocation(
+            read("InvocationID", deadline_ns), allow_empty=True
+        )
+        job = read("Job", deadline_ns)
+        status = (
+            observer._property(str(path), _SERVICE_INTERFACE, "StatusText", deadline_ns)
+            if unit.name.endswith(".service")
+            else dbus.String("")
+        )
+        if (
+            type(active) is not dbus.String
+            or type(substate) is not dbus.String
+            or type(job) is not dbus.Struct
+            or len(job) != 2
+            or type(job[0]) is not dbus.UInt32
+            or type(job[1]) is not dbus.ObjectPath
+            or (job[0] == 0) != (job[1] == "/")
+            or type(status) is not dbus.String
+            or len(status) > MAX_CHPB_MESSAGE_BYTES
+        ):
+            _fail("control2_boot_unit_unverified")
+        observer._check_owner(deadline_ns)
+        return _BootUnitState(
+            str(active), str(substate), invocation or "", bool(job[0]), str(status)
+        )
+
+    def change_unit(
+        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int
+    ) -> None:
+        observer = self._observer
+        try:
+            before = self.unit_state(unit, deadline_ns)
+        except BaseException as error:
+            if start:
+                raise _BootStartNotSubmitted("control2_boot_unit_unverified") from error
+            raise
+        if start:
+            if (before.active, before.substate) != (
+                "inactive",
+                "dead",
+            ) or before.job_present:
+                raise _BootStartNotSubmitted("control2_boot_unit_occupied")
+            job = self._submit_start(unit.name, deadline_ns)
+        else:
+            job = observer._read(
+                observer._owner,
+                _SYSTEMD_PATH,
+                _SYSTEMD_MANAGER,
+                "StopUnit",
+                "ss",
+                "o",
+                (unit.name, "fail"),
+                deadline_ns,
+            )
+        if (
+            type(job) is not dbus.ObjectPath
+            or re.fullmatch(r"/org/freedesktop/systemd1/job/[1-9][0-9]*", job) is None
+        ):
+            _fail("control2_boot_job_unverified")
+        while self.unit_state(unit, deadline_ns).job_present:
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            sleep(min(0.025, remaining / 10**9))
+
+    def _submit_start(self, unit: str, deadline_ns: int) -> object:
+        observer = self._observer
+        submission_possible = False
+        try:
+            request = MethodCallMessage(
+                observer._owner, _SYSTEMD_PATH, _SYSTEMD_MANAGER, "StartUnit"
+            )
+            request.append(unit, "fail", signature="ss")
+            replies = []
+            with self._start_guard():
+                remaining = deadline_ns - _pid1_now(deadline_ns)
+                submit = observer._connection.send_message_with_reply
+                handle = replies.append
+                timeout = min(remaining / 10**9, 2_147_483)
+                submission_possible = True
+                pending = submit(request, handle, timeout_s=timeout)
+                serial = request.get_serial()
+        except _BootStartNotSubmitted:
+            raise
+        except BaseException as error:
+            if not submission_possible:
+                raise _BootStartNotSubmitted(
+                    "control2_boot_start_not_submitted"
+                ) from error
+            raise
+        if type(serial) is not int or serial <= 0:
+            pending.cancel()
+            _fail("control2_boot_job_unverified")
+        pending.block()
+        if len(replies) != 1:
+            _fail("control2_boot_job_unverified")
+        reply = replies[0]
+        if (
+            reply.get_sender() != observer._owner
+            or reply.get_type() != MESSAGE_TYPE_METHOD_RETURN
+            or reply.get_signature() != "o"
+            or reply.get_reply_serial() != serial
+        ):
+            _fail("control2_boot_job_unverified")
+        (job,) = reply.get_args_list(byte_arrays=True)
+        return job
+
+
+_CONTROL2_BUS_ID = re.compile(r"[0-9a-f]{32}")
+_CONTROL2_CALLER_UNIT = re.compile(r"[A-Za-z0-9_.@:-]{1,240}\.service")
+_CONTROL2_GATEWAY_UNIT = "the-hive-control-gateway.service"
+_CONTROL2_GATEWAY_HELPER = "/usr/libexec/the-hive-control-gateway"
+_CONTROL2_GATEWAY_LABEL = b"system_u:system_r:the_hive_control_t:s0"
+
+
+@dataclass(frozen=True, slots=True)
+class _Control2CallerIdentity:
+    pid: int
+    uid: int
+    groups: tuple[int, ...]
+    security_label: bytes
+
+
+def _control2_proc_groups(status: bytes) -> tuple[int, ...]:
+    lines = [line for line in status.splitlines() if line.startswith(b"Groups:")]
+    if len(lines) != 1:
+        _fail("control2_requester_groups_invalid")
+    fields = lines[0].removeprefix(b"Groups:").split()
+    if len(fields) > MAX_CHPB_OBJECT_FIELDS or any(
+        not 1 <= len(field) <= 10 or not field.isdigit() for field in fields
+    ):
+        _fail("control2_requester_groups_invalid")
+    groups = {int(field) for field in fields}
+    groups.add(_parse_effective_id(status, b"Gid:"))
+    if len(groups) > MAX_CHPB_OBJECT_FIELDS or any(gid > _UINT32_MAX for gid in groups):
+        _fail("control2_requester_groups_invalid")
+    return tuple(sorted(groups))
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _Control2GatewayInvocationPermit(_NonTransferable):
+    """Boot-owner input approved independently of the D-Bus request.
+
+    The install/boot owner binds the approved helper digest to the gateway
+    invocation. This reader does not open or qualify the live executable.
+    """
+
+    release: ControlReleaseSpecV2
+    boot_id: str
+    admission: RootHostParticipantBinding
+    host_generation: int
+    bus_id: str
+    service_sender: str
+    gateway_sender: str
+    method: str
+    activation_id: str
+    canary_principal_id: str
+    role: str
+    helper_sha256: str
+    unit_name: str
+    service: _Pid1ServiceObservation
+    process: _Pid1StartProcObservation
+    cgroup_id: tuple[int, int]
+    credentials: _Control2CallerIdentity
+    expires_at_ns: int
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class _Control2RequesterEvidence(_NonTransferable):
+    permit: _Control2GatewayInvocationPermit
+    observed_at_ns: int
+    _pidfd: int | None
+
+
+def _control2_boot_id() -> str:
+    with _NativePid1ProcessOperations().lease_system_root() as root:
+        return _read_pid1_unit_boot_id(root)
+
+
+def _require_control2_admission(
+    host: FleetRootRuntimeHost, permit: _Control2GatewayInvocationPermit
+) -> None:
+    if type(host) is not FleetRootRuntimeHost:
+        _fail("control2_requester_admission_invalid")
+    state = host.snapshot()
+    if (
+        state.reconciled is not True
+        or state.admission_stopped
+        or state.host_generation != permit.host_generation
+        or state.participant_generation != permit.admission.generation
+    ):
+        _fail("control2_requester_admission_invalid")
+
+
+def _control2_permit_deadline(
+    permit: _Control2GatewayInvocationPermit,
+    release: ControlReleaseSpecV2,
+    deadline_ns: int,
+) -> int:
+    _pid1_now(deadline_ns)
+    if (
+        type(permit) is not _Control2GatewayInvocationPermit
+        or permit.release is not release
+    ):
+        _fail("control2_requester_permit_invalid")
+    _validate_agent_start_release(release)
+    if (
+        type(permit.admission) is not RootHostParticipantBinding
+        or permit.admission.participant is not RootHostParticipant.SYSTEM_BUS_ADMISSION
+        or type(permit.admission.generation) is not int
+        or type(permit.host_generation) is not int
+        or not 1 <= permit.admission.generation <= MAX_CHPB_GENERATION
+        or not 1 <= permit.host_generation <= MAX_CHPB_GENERATION
+        or type(permit.method) is not str
+        or permit.method != release.system_bus_method
+        or type(permit.role) is not str
+        or permit.role != "koenigin"
+    ):
+        _fail("control2_requester_permit_invalid")
+    for value, pattern in (
+        (permit.bus_id, _CONTROL2_BUS_ID),
+        (permit.service_sender, _PID1_UNIQUE_NAME),
+        (permit.gateway_sender, _PID1_UNIQUE_NAME),
+        (permit.activation_id, _CONTROL2_BUS_ID),
+        (permit.canary_principal_id, _RUNTIME_PRINCIPAL_ID_RE),
+        (permit.helper_sha256, _UNIT_FILE_SHA256),
+        (permit.unit_name, _CONTROL2_CALLER_UNIT),
+        (permit.boot_id, _UNIT_BOOT_ID),
+    ):
+        if (
+            type(value) is not str
+            or len(value) > 255
+            or pattern.fullmatch(value) is None
+        ):
+            _fail("control2_requester_permit_invalid")
+    if (
+        permit.service_sender == permit.gateway_sender
+        or type(permit.credentials) is not _Control2CallerIdentity
+        or type(permit.service) is not _Pid1ServiceObservation
+        or type(permit.process) is not _Pid1StartProcObservation
+    ):
+        _fail("control2_requester_permit_invalid")
+    credentials = permit.credentials
+    label = credentials.security_label
+    if type(label) is not bytes:
+        _fail("control2_requester_permit_invalid")
+    domain, _ = _selinux_context(label, peer=not label.endswith(b":s0"))
+    if (
+        domain != "the_hive_control_t"
+        or type(credentials.groups) is not tuple
+        or not 1 <= len(credentials.groups) <= MAX_CHPB_OBJECT_FIELDS
+        or any(
+            type(gid) is not int or not 0 <= gid <= _UINT32_MAX
+            for gid in credentials.groups
+        )
+        or tuple(sorted(set(credentials.groups))) != credentials.groups
+        or type(credentials.uid) is not int
+        or credentials.uid != permit.process.effective_uid
+        or type(credentials.pid) is not int
+        or credentials.pid != permit.service.main_pid
+        or permit.process.effective_gid not in credentials.groups
+    ):
+        _fail("control2_requester_permit_invalid")
+    _validate_pid1_main_proc(permit.process, permit.service.control_group)
+    _validate_pid1_cgroup_identity(permit.cgroup_id)
+    _pid1_now(permit.expires_at_ns)
+    return min(deadline_ns, permit.expires_at_ns)
+
+
+def _require_control2_bus(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    permit: _Control2GatewayInvocationPermit,
+    deadline_ns: int,
+) -> None:
+    if (
+        not server.get_is_connected()
+        or server.get_unique_name() != permit.service_sender
+    ):
+        _fail("control2_requester_bus_invalid")
+    server_id = observer._read_daemon("GetId", "s", (), deadline_ns, connection=server)
+    if type(server_id) is not dbus.String or server_id != permit.bus_id:
+        _fail("control2_requester_bus_invalid")
+    for method, argument, expected in (
+        ("GetId", (), permit.bus_id),
+        ("GetNameOwner", (BUS_NAME,), permit.service_sender),
+        ("GetNameOwner", (permit.gateway_sender,), permit.gateway_sender),
+    ):
+        observed = observer._read_daemon(method, "s", argument, deadline_ns)
+        if type(observed) is not dbus.String or observed != expected:
+            _fail("control2_requester_bus_invalid")
+
+
+def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
+    native = _NativePid1ProcessOperations()
+    if os.get_inheritable(pidfd):
+        _fail("control2_requester_pidfd_invalid")
+    native.require_alive(pidfd)
+    with native.lease_proc_root() as proc_root:
+        raw = _read_at(proc_root, f"{os.getpid()}/fdinfo/{pidfd}")
+    fields = [line for line in raw.splitlines() if line.startswith(b"Pid:")]
+    if fields != [f"Pid:\t{expected_pid}".encode("ascii")]:
+        _fail("control2_requester_pidfd_invalid")
+    native.require_alive(pidfd)
+
+
+def _qualify_control2_gateway_boot_permit(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    activation: _activation_journal._V1ActivationBinding,
+    gateway_sender: str,
+    helper: _Pid1UnitFileSpec,
+    *,
+    deadline_ns: int,
+) -> _Control2GatewayInvocationPermit:
+    """Bind the install owner's approved helper to one running Gateway invocation."""
+    observer._require_observation_thread()
+    _pid1_now(deadline_ns)
+    if (
+        type(activation) is not _activation_journal._V1ActivationBinding
+        or activation.boot_id != _control2_boot_id()
+        or type(gateway_sender) is not str
+        or _PID1_UNIQUE_NAME.fullmatch(gateway_sender) is None
+        or type(helper) is not _Pid1UnitFileSpec
+        or helper.path != _CONTROL2_GATEWAY_HELPER
+        or helper.source != "release"
+        or helper.mode not in (0o555, 0o755)
+        or observer._process.read_enforcing() is not True
+    ):
+        _fail("control2_gateway_boot_invalid")
+    _validate_pid1_unit_file_spec(helper)
+    state = observer._host.snapshot()
+    if (
+        state.host_generation != activation.host_generation
+        or state.reconciled is not True
+        or state.admission_stopped
+    ):
+        _fail("control2_gateway_boot_invalid")
+
+    def binding() -> tuple[_Pid1ServiceObservation, int, int]:
+        observer._check_owner(deadline_ns)
+        service = observer._service(_CONTROL2_GATEWAY_UNIT, deadline_ns)
+        command = observer._property(
+            service.object_path, _SERVICE_INTERFACE, "ExecStart", deadline_ns
+        )
+        if (
+            service.control_group != f"/system.slice/{_CONTROL2_GATEWAY_UNIT}"
+            or type(command) is not dbus.Array
+            or len(command) != 1
+            or type(command[0]) is not dbus.Struct
+            or len(command[0]) != 10
+            or command[0][0] != helper.path
+            or type(command[0][1]) is not dbus.Array
+            or tuple(command[0][1]) != (helper.path,)
+            or command[0][2]
+        ):
+            _fail("control2_gateway_boot_invalid")
+        pid, uid = observer._read_unix_identity(
+            gateway_sender, deadline_ns, invalid_code="control2_gateway_boot_invalid"
+        )
+        label = observer._read_daemon(
+            "GetConnectionSELinuxSecurityContext", "ay", (gateway_sender,), deadline_ns
+        )
+        if (
+            pid != service.main_pid
+            or uid == 0
+            or type(label) is not dbus.ByteArray
+            or bytes(label) != _CONTROL2_GATEWAY_LABEL
+        ):
+            _fail("control2_gateway_boot_invalid")
+        return service, pid, uid
+
+    groups = None
+
+    def check_proc(proc_fd: int) -> None:
+        nonlocal groups
+        if observer._process.read_proc_label(proc_fd) != _CONTROL2_GATEWAY_LABEL:
+            _fail("control2_gateway_boot_invalid")
+        observed = observer._process.read_proc_groups(proc_fd)
+        if groups is not None and observed != groups:
+            _fail("control2_gateway_boot_invalid")
+        groups = observed
+
+    service, pid, uid = binding()
+    borrow = partial(_borrow_pid1_fd, deadline_ns, set())
+    with (
+        borrow(observer._process.lease_system_root()) as root_fd,
+        borrow(_lease_control2_requester_pidfd(pid)) as pidfd,
+    ):
+        file_pin = _read_pid1_unit_file(root_fd, helper)
+        process, cgroup_id = observer._checked_main_process(
+            _CONTROL2_GATEWAY_UNIT,
+            service,
+            pidfd,
+            deadline_ns,
+            borrow,
+            check_proc=check_proc,
+        )
+        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
+        if (
+            type(bus_id) is not dbus.String
+            or groups is None
+            or binding() != (service, pid, uid)
+            or _read_pid1_unit_file(root_fd, helper) != file_pin
+        ):
+            _fail("control2_gateway_boot_invalid")
+        permit = _Control2GatewayInvocationPermit(
+            release=activation.release,
+            boot_id=activation.boot_id,
+            admission=RootHostParticipantBinding(
+                RootHostParticipant.SYSTEM_BUS_ADMISSION, state.participant_generation
+            ),
+            host_generation=state.host_generation,
+            bus_id=str(bus_id),
+            service_sender=server.get_unique_name(),
+            gateway_sender=gateway_sender,
+            method=activation.release.system_bus_method,
+            activation_id=activation.activation_id,
+            canary_principal_id=activation.principal_id,
+            role="koenigin",
+            helper_sha256=helper.sha256,
+            unit_name=_CONTROL2_GATEWAY_UNIT,
+            service=service,
+            process=process,
+            cgroup_id=cgroup_id,
+            credentials=_Control2CallerIdentity(
+                pid, uid, groups, _CONTROL2_GATEWAY_LABEL
+            ),
+            expires_at_ns=deadline_ns,
+        )
+        _control2_permit_deadline(permit, activation.release, deadline_ns)
+        _require_control2_bus(server, observer, permit, deadline_ns)
+        _require_control2_pidfd(pidfd, pid)
+        _require_control2_admission(observer._host, permit)
+        return permit
+
+
+@contextmanager
+def _lease_control2_requester_pidfd(pid: int) -> Iterator[int]:
+    with _NativePid1ProcessOperations().lease_pidfd(pid) as fd:
+        _require_control2_pidfd(fd, pid)
+        yield fd
+
+
+def _qualify_control2_requester(
+    permit: _Control2GatewayInvocationPermit,
+    server: dbus.bus.BusConnection,
+    message: MethodCallMessage,
+    observer: _Pid1StartObserver,
+    release: ControlReleaseSpecV2,
+    *,
+    deadline_ns: int,
+    pidfd_owner: ExitStack | None = None,
+) -> _Control2RequesterEvidence:
+    """Observe the approved gateway off-dispatch. Borrow the owner's buses.
+
+    The caller must pass the message delivered by this exact server connection.
+    Qualification leaves later consumption and effect revalidation to the owner.
+    """
+    if (
+        current_thread() is main_thread()
+        or GLib.MainContext.default().is_owner()
+        or type(observer) is not _Pid1StartObserver
+        or observer._reference_attempted
+        or type(server) not in (dbus.bus.BusConnection, dbus.SystemBus)
+        or type(message) is not MethodCallMessage
+    ):
+        _fail("control2_requester_invalid")
+    try:
+        deadline_ns = _control2_permit_deadline(permit, release, deadline_ns)
+        if (
+            message.get_type() != MESSAGE_TYPE_METHOD_CALL
+            or message.get_sender() != permit.gateway_sender
+            or server.get_unique_name() != permit.service_sender
+            or message.get_destination() != permit.service_sender
+            or message.get_path() != BUS_PATH
+            or message.get_interface() != release.system_bus_interface
+            or message.get_member() != permit.method
+            or message.get_signature()
+            or message.get_args_list()
+        ):
+            _fail("control2_requester_message_invalid")
+
+        def check_authority() -> None:
+            _require_control2_admission(observer._host, permit)
+            if _control2_boot_id() != permit.boot_id:
+                _fail("control2_requester_boot_invalid")
+            _require_control2_bus(server, observer, permit, deadline_ns)
+            observer._check_owner(deadline_ns)
+            _require_control2_admission(observer._host, permit)
+
+        def check_credentials() -> int:
+            pid, uid = observer._read_unix_identity(
+                permit.gateway_sender,
+                deadline_ns,
+                invalid_code="control2_requester_credentials_invalid",
+            )
+            label = observer._read_daemon(
+                "GetConnectionSELinuxSecurityContext",
+                "ay",
+                (permit.gateway_sender,),
+                deadline_ns,
+            )
+            expected = permit.credentials
+            if (
+                pid != expected.pid
+                or uid != expected.uid
+                or type(label) is not dbus.ByteArray
+                or bytes(label) != expected.security_label
+                or observer._process.read_enforcing() is not True
+            ):
+                _fail("control2_requester_credentials_invalid")
+            return pid
+
+        def check_proc(proc_fd: int) -> None:
+            if (
+                observer._process.read_proc_label(proc_fd)
+                != permit.credentials.security_label
+                or observer._process.read_proc_groups(proc_fd)
+                != permit.credentials.groups
+            ):
+                _fail("control2_requester_process_invalid")
+
+        check_authority()
+        pid = check_credentials()
+        borrow_fd = partial(_borrow_pid1_fd, deadline_ns, set())
+        owner = ExitStack() if pidfd_owner is None else nullcontext(pidfd_owner)
+        with owner as leases:
+            pidfd = leases.enter_context(
+                borrow_fd(_lease_control2_requester_pidfd(pid))
+            )
+            service = observer._service(permit.unit_name, deadline_ns)
+            if service != permit.service or service.started_at_ns > _pid1_now(
+                deadline_ns
+            ):
+                _fail("control2_requester_unit_invalid")
+            proc, cgroup_id = observer._checked_main_process(
+                permit.unit_name,
+                service,
+                pidfd,
+                deadline_ns,
+                borrow_fd,
+                check_proc=check_proc,
+            )
+            if proc != permit.process or cgroup_id != permit.cgroup_id:
+                _fail("control2_requester_process_invalid")
+            check_credentials()
+            check_authority()
+            _require_control2_pidfd(pidfd, pid)
+        _require_control2_admission(observer._host, permit)
+        if not server.get_is_connected():
+            _fail("control2_requester_bus_invalid")
+        observed_at = _pid1_now(deadline_ns)
+        result = object.__new__(_Control2RequesterEvidence)
+        object.__setattr__(result, "permit", permit)
+        object.__setattr__(result, "observed_at_ns", observed_at)
+        object.__setattr__(result, "_pidfd", pidfd if pidfd_owner is not None else None)
+        return result
+    except RootSystemBusError:
+        raise
+    except Exception:
+        _fail("control2_requester_invalid")
+
+
+def _read_approved_v1_pool_plan(
+    registry: RootFleetV2RegistryStore,
+    activation: _activation_journal._V1ActivationBinding,
+    profile: ProfileBinding,
+    *,
+    deadline_ns: int,
+) -> DynamicTeamleadPlan:
+    """Resolve the approved v1 principal against the current protected Pool."""
+    _pid1_now(deadline_ns)
+    if (
+        type(registry) is not RootFleetV2RegistryStore
+        or type(activation) is not _activation_journal._V1ActivationBinding
+        or type(profile) is not ProfileBinding
+        or profile.profile_id != "GPT1"
+    ):
+        _fail("control2_activation_selection_mismatch")
+    with registry._lease_current_snapshot() as snapshot:
+        raw = registry._read_bytes()
+        if (
+            snapshot.generation != activation.registry_generation
+            or sha256(raw).hexdigest() != activation.registry_sha256
+            or _decode_pool_snapshot(raw) != snapshot
+        ):
+            _fail("control2_activation_selection_mismatch")
+        principal = next(
+            (
+                item
+                for item in snapshot.runtime_principals
+                if type(item) is FleetRuntimePrincipalV2
+                and item.principal_id == activation.principal_id
+            ),
+            None,
+        )
+        if principal is None:
+            _fail("control2_activation_selection_mismatch")
+        requested = DynamicTeamleadRequest(
+            principal.principal_id,
+            principal.account_id,
+            snapshot.generation,
+            "gpt-6-sol",
+            "low",
+        )
+        plan = prepare_dynamic_teamlead(snapshot, requested, profile)
+        registry._state._verify_held_existing_locks()
+        _pid1_now(deadline_ns)
+        return plan
+
+
+class _RootAgentStartSource(Protocol):
+    """The authorized Root selection and prepared Home owner.
+
+    The attempt owns the selection lease on its cooperative I/O worker.
+    """
+
+    def lease_current_selection(
+        self, *, deadline_ns: int
+    ) -> AbstractContextManager[None]: ...
+
+    def verify_current_selection(self, *, deadline_ns: int) -> None: ...
+
+    def read_current_binding(self, *, deadline_ns: int) -> PendingStartBinding: ...
+
+    def lease_home_parent(
+        self, *, deadline_ns: int
+    ) -> AbstractContextManager[tuple[int, DirectoryIdentity]]: ...
+
+
+class _RootRegistryAgentStartSource(_NonTransferable):
+    """Borrow the preparation and pin its Pool selection on the attempt worker.
+
+    The privileged caller retains its exclusive prepared parent lease until
+    the attempt joins. The shared Registry lease blocks its cooperating CAS
+    writer until the worker finishes the job, claim and prepared Home cleanup.
+    """
+
+    def __init__(
+        self,
+        registry: RootFleetV2RegistryStore,
+        selection: DynamicTeamleadRequest,
+        profile: ProfileBinding,
+        binding: PendingStartBinding,
+        parent_fd: int,
+        parent_identity: DirectoryIdentity,
+    ) -> None:
+        if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+        self._registry = registry
+        self._selection = selection
+        self._profile = profile
+        self._binding = binding
+        self._parent_fd = parent_fd
+        self._parent_identity = parent_identity
+        self._use_lock = Lock()
+        self._used = False
+        self._owner: tuple[int, Thread] | None = None
+        self._registry_bytes: bytes | None = None
+
+    def lease_current_selection(self, *, deadline_ns: int) -> _ExistingReadContext:
+        return _ExistingReadContext(self._current_selection(deadline_ns))
+
+    @contextmanager
+    def _current_selection(self, deadline_ns: int) -> Iterator[None]:
+        thread = current_thread()
+        if thread is main_thread() or GLib.MainContext.default().is_owner():
+            _fail("root_agent_start_selection_owner_invalid")
+        _pid1_now(deadline_ns)
+        with self._use_lock:
+            if self._used:
+                _fail("root_agent_start_selection_already_used")
+            self._used = True
+        with self._registry._lease_current_snapshot() as snapshot:
+            plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
+            codex_selection = AgentStartCodexSelection(
+                plan.request.model, plan.request.reasoning
+            )
+            binding = self._binding
+            if (
+                type(binding) is not PendingStartBinding
+                or type(binding.identity) is not BrokerIdentity
+                or type(binding.snapshot_generation) is not int
+                or binding.snapshot_generation != snapshot.generation
+                or type(binding.logical_principal_id) is not str
+                or binding.logical_principal_id != plan.principal.principal_id
+                or type(binding.identity.agent_id) is not str
+                or binding.identity.agent_id != plan.principal.principal_id
+                or validate_agent_start_codex_selection(binding.codex_selection)
+                != codex_selection
+            ):
+                _fail("root_agent_start_selection_invalid")
+            raw = self._registry._read_bytes()
+            if _decode_pool_snapshot(raw) != snapshot:
+                _fail("root_agent_start_selection_changed")
+            _pid1_now(deadline_ns)
+            self._binding = replace(binding, codex_selection=codex_selection)
+            self._owner = (os.getpid(), thread)
+            self._registry_bytes = raw
+            try:
+                yield
+            finally:
+                self._registry_bytes = None
+                self._owner = None
+
+    def _require_owner(self, deadline_ns: int) -> None:
+        _pid1_now(deadline_ns)
+        if self._owner != (os.getpid(), current_thread()):
+            _fail("root_agent_start_selection_owner_invalid")
+
+    def verify_current_selection(self, *, deadline_ns: int) -> None:
+        self._require_owner(deadline_ns)
+        if self._registry._read_bytes() != self._registry_bytes:
+            _fail("root_agent_start_selection_changed")
+        self._registry._state._verify_held_existing_locks()
+        _pid1_now(deadline_ns)
+
+    def read_current_binding(self, *, deadline_ns: int) -> PendingStartBinding:
+        self.verify_current_selection(deadline_ns=deadline_ns)
+        return self._binding
+
+    @contextmanager
+    def lease_home_parent(
+        self, *, deadline_ns: int
+    ) -> Iterator[tuple[int, DirectoryIdentity]]:
+        self._require_owner(deadline_ns)
+        yield self._parent_fd, self._parent_identity
+
+
+class _RootAgentStartResources(_NonTransferable):
+    """Caller lease for the two exclusive buses until worker adoption."""
+
+    def __init__(
+        self,
+        observer: _Pid1StartObserver,
+        job_bus: dbus.bus.BusConnection,
+    ) -> None:
+        if (
+            type(observer) is not _Pid1StartObserver
+            or observer._reference_attempted
+            or type(job_bus) not in (dbus.bus.BusConnection, dbus.SystemBus)
+            or observer._connection is job_bus
+        ):
+            _fail("root_agent_start_resources_invalid")
+        self.observer = observer
+        self.job_bus = job_bus
+        self._lock = Lock()
+        self._entered = False
+        self._available = False
+
+    def __enter__(self) -> _RootAgentStartResources:
+        with self._lock:
+            if self._entered:
+                _fail("root_agent_start_resources_already_used")
+            self._entered = True
+            self._available = True
+        return self
+
+    def _take(self) -> bool:
+        with self._lock:
+            if not self._available:
+                return False
+            self._available = False
+            return True
+
+    def __exit__(self, _kind, _error, _traceback) -> None:
+        if self._take():
+            with ExitStack() as cleanup:
+                cleanup.callback(self.observer._connection.close)
+                cleanup.callback(self.job_bus.close)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootV1StdioHandoff:
+    directory: DirectoryIdentity
+    group_id: int
+    logical_principal_id: str
+    openai_relay: OpenAICanaryRelayBinding | None = None
+    native_executable_mode: int | None = None
+    staged_auth_sha256: str | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootNativeCanaryProof:
+    native: NativeCodexCanaryProof
+    invocation_id: str
+    turn_invocation_id: str | None = None
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RootNativeCompletion:
+    proof: _RootNativeCanaryProof
+    receipt: _activation_journal._V1ActivationConsumption
+    profile: ProfileBinding
+    backend_account_sha256: str
+
+
+def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
+    """Publish the completed turn and resume to the installed unit's journal."""
+    proof, receipt, profile = completion.proof, completion.receipt, completion.profile
+    approval = receipt.binding
+    native = proof.native
+    observed = native.catalog_observed_at
+    now = datetime.now(UTC)
+    if (
+        profile.profile_id != "GPT1"
+        or approval.preparation_sha256 is None
+        or (native.model, native.reasoning) != ("gpt-6-sol", "low")
+        or native.catalog_visible is not True
+        or native.meter_visible is not True
+        or type(observed) is not datetime
+        or observed.tzinfo is not UTC
+        or not now - timedelta(minutes=15) < observed <= now
+        or proof.turn_invocation_id is None
+        or proof.turn_invocation_id == proof.invocation_id
+        or type(completion.backend_account_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(completion.backend_account_sha256) is None
+    ):
+        _fail("control2_native_completion_invalid")
+    record = {
+        "schema_version": 1,
+        "activation_id": approval.activation_id,
+        "boot_id": approval.boot_id,
+        "release_manifest_sha256": sha256(
+            encode_control_release_v2(approval.release)
+        ).hexdigest(),
+        "preparation_sha256": approval.preparation_sha256,
+        "approved_journal_sha256": receipt.approved_sha256,
+        "consumed_journal_sha256": receipt.consumed_sha256,
+        "account_id": profile.profile_id,
+        "backend_account_sha256": completion.backend_account_sha256,
+        "credential_binding_sha256": sha256(
+            profile.credential_binding_id.encode("ascii")
+        ).hexdigest(),
+        "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+        "turn_invocation_id": proof.turn_invocation_id,
+        "resume_invocation_id": proof.invocation_id,
+        "model": native.model,
+        "reasoning": native.reasoning,
+    }
+    line = json.dumps(record, sort_keys=True, separators=(",", ":"))
+    print(f"HIVE_V1_NATIVE_COMPLETION {line}", flush=True)
+
+
+def _report_control2_failure(error: Exception) -> None:
+    code = type(error).__name__
+    if type(error) is RootSystemBusError:
+        code = error.code
+    elif type(error) is NativeCodexReadbackError and error.stage is not None:
+        code = error.stage
+    if type(code) is str and re.fullmatch(r"[A-Za-z0-9_]{1,96}", code):
+        try:
+            print(f"HIVE_CONTROL2_FAILURE {code}", file=sys.stderr, flush=True)
+        except OSError:
+            pass
+
+
+class _RootAgentStartAttempt(_NonTransferable):
+    """One private attempt for the Root service's authorized selection.
+
+    The caller transfers the exclusive buses on a valid run and retains the
+    prequalified activation listener lease and sole-acceptor responsibility
+    until this attempt joins. It keeps the Root activity live and invokes
+    close on shutdown or name loss. The I/O worker uses cooperative
+    cancellation outside the dispatcher.
+    """
+
+    def __init__(
+        self,
+        source: _RootAgentStartSource,
+        activity: RootRuntimeActivityOwnership | None,
+        resources: _RootAgentStartResources,
+        pin: _Pid1QualifiedUnitReleasePin,
+        enforcement: _SeqpacketEnforcementOperations,
+        linux_operations: LinuxOperations | None,
+        home_operations: PendingStartOperations,
+        *,
+        deadline_ns: int,
+        listener: socket.socket,
+        stdio: _RootV1StdioHandoff | None = None,
+        resume_proof: _RootNativeCanaryProof | None = None,
+    ) -> None:
+        if (
+            (
+                activity is not None
+                and type(activity) is not RootRuntimeActivityOwnership
+            )
+            or type(resources) is not _RootAgentStartResources
+            or type(pin) is not _Pid1QualifiedUnitReleasePin
+            or (
+                linux_operations is None
+                and (
+                    type(resources.observer._process)
+                    is not _NativePid1ProcessOperations
+                    or enforcement is not resources.observer._process
+                    or home_operations is not resources.observer._process
+                    or type(stdio) is not _RootV1StdioHandoff
+                )
+            )
+            or (
+                resume_proof is not None
+                and (
+                    type(resume_proof) is not _RootNativeCanaryProof
+                    or type(resume_proof.native) is not NativeCodexCanaryProof
+                    or type(stdio) is not _RootV1StdioHandoff
+                    or stdio.openai_relay is None
+                )
+            )
+        ):
+            _fail("root_agent_start_attempt_invalid")
+        self._source = source
+        self._activity = activity
+        self._resources = resources
+        self._observer = resources.observer
+        self._pin = pin
+        self._job_bus = resources.job_bus
+        self._listener = listener
+        self._enforcement = enforcement
+        self._linux_operations = linux_operations
+        self._home_operations = home_operations
+        self._deadline_ns = deadline_ns
+        self._lock = Lock()
+        self._used = False
+        self._closed = False
+        self._stdio = stdio
+        self._stdio_cancelled = Event()
+        self._canary_proof: _RootNativeCanaryProof | None = None
+        self._resume_proof = resume_proof
+        self._active_resume: _RootAgentStartAttempt | None = None
+        self._activation_binding = None
+        self._job_adapter: _DBusSystemdJobConnection | None = None
+        self._control2: _Control2Ingress | None = None
+
+    def _bind_control2(
+        self, ingress: _Control2Ingress, activity: RootRuntimeActivityOwnership
+    ) -> None:
+        with self._lock:
+            if self._closed or self._used or self._activity is not None:
+                _fail("root_agent_start_attempt_invalid")
+            self._control2 = ingress
+            self._activity = activity
+            self._deadline_ns = ingress.deadline_ns
+
+    def _require_binding(
+        self, binding: PendingStartBinding, release: ControlReleaseSpecV2
+    ) -> None:
+        if type(binding) is not PendingStartBinding or binding.release is not release:
+            _fail("root_agent_start_binding_invalid")
+        ingress = self._control2
+        if ingress is not None and (
+            binding.logical_principal_id != ingress.permit.canary_principal_id
+            or type(binding.identity) is not BrokerIdentity
+            or binding.identity.agent_id != ingress.permit.canary_principal_id
+        ):
+            _fail("root_agent_start_binding_invalid")
+
+    def close(self) -> None:
+        """Synchronously revoke an uncommitted claim without waiting for cleanup."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            self._stdio_cancelled.set()
+            if self._job_adapter is not None:
+                self._job_adapter.close()
+            resume = self._active_resume
+        if resume is not None:
+            resume.close()
+
+    def _require_active(self) -> None:
+        with self._lock:
+            if self._closed:
+                _fail("root_agent_start_attempt_closed")
+        with self._effect_guard():
+            pass
+
+    @contextmanager
+    def _effect_guard(self) -> Iterator[None]:
+        # Called under the PendingStart lock. Host state never calls back into
+        # the pending record or takes the attempt lock.
+        host = self._observer._host
+        activity = self._activity
+        if type(host) is not FleetRootRuntimeHost:
+            _fail("root_agent_start_activity_invalid")
+        with host._lock:
+            record = host._activities.get(id(activity))
+            if (
+                not host._reconciled
+                or record is None
+                or record.ownership is not activity
+                or record.category is not _ActivityKind.PRINCIPAL_OR_AGENT
+                or record.host_generation != host._host_generation
+                or activity.host_generation != record.host_generation
+                or activity.begin_epoch != record.begin_epoch
+            ):
+                _fail("root_agent_start_activity_invalid")
+            if self._control2 is not None:
+                self._control2.require_live_locked(host)
+            yield
+
+    def _run_job(
+        self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
+    ) -> None:
+        try:
+            timeout = (self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
+            job = _SystemdJobOperations(
+                adapter, mcs_pair, self._observer._owner, timeout=timeout
+            )
+            job.start_unit(unit, "fail")
+            if job.unit_is_active(unit) is not True:
+                _fail("root_agent_start_unit_inactive")
+        except BaseException:
+            self._stdio_cancelled.set()
+            adapter.close()
+            raise
+
+    def _require_listener(self) -> None:
+        listener = self._listener
+        if (
+            type(listener) is not socket.socket
+            or listener.family is not socket.AF_UNIX
+            or listener.type is not socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_DOMAIN)
+            != socket.AF_UNIX
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE)
+            != socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) != 1
+            or listener.getblocking()
+            or os.get_blocking(listener.fileno())
+        ):
+            _fail("root_agent_start_listener_invalid")
+
+    def _require_submission(self, pending: PendingStart) -> int:
+        pending.wait_for_submission(deadline_ns=self._deadline_ns)
+        self._require_active()
+        return self._deadline_ns - _pid1_now(self._deadline_ns)
+
+    def _wait_for_input(self, connection: socket.socket, pending: PendingStart) -> None:
+        poller = select.poll()
+        poller.register(connection, select.POLLIN)
+        while True:
+            remaining = self._require_submission(pending)
+            # Check cooperative revocation while borrowing the listener or
+            # while the worker still owns the accepted socket.
+            events = poller.poll(min((remaining + 999_999) // 1_000_000, 50))
+            if not events:
+                continue
+            flags = events[0][1]
+            if not flags & select.POLLIN or flags & (select.POLLERR | select.POLLNVAL):
+                _fail("root_agent_start_socket_unavailable")
+            return
+
+    def _serve_claim(
+        self,
+        reference: _Pid1UnitReference,
+        pending: PendingStart,
+        stdio_leases: ExitStack | None,
+    ) -> tuple[AgentStartEnvelope, Pid1PostStart, int | None]:
+        self._wait_for_input(self._listener, pending)
+        connection = None
+        failure = None
+        try:
+            # Serialize the one nonblocking accept with close, pending
+            # cancellation and Root authority loss in that lock order.
+            with self._lock:
+                if self._closed:
+                    _fail("root_agent_start_attempt_closed")
+                with pending._lease_submitted_accept(deadline_ns=self._deadline_ns):
+                    _pid1_now(self._deadline_ns)
+                    connection, _ = self._listener.accept()
+            self._require_submission(pending)
+            connection.setblocking(False)
+            self._wait_for_input(connection, pending)
+            self._require_submission(pending)
+            if stdio_leases is None:
+                post, pidfd = reference.read_post_start(), None
+            else:
+                post, pidfd = stdio_leases.enter_context(reference.lease_post_start())
+            current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
+            self._require_binding(current, reference.release)
+            self._require_submission(pending)
+            native_peer = self._native_peer_verifier(
+                reference, post, pidfd, current.identity.mcs_pair
+            )
+            envelope = serve_connected_agent_start_once(
+                connection,
+                self._enforcement,
+                self._linux_operations,
+                pending,
+                current,
+                post,
+                deadline_ns=self._deadline_ns,
+                native_peer=native_peer,
+            )
+            return envelope, post, pidfd
+        except BaseException as exc:
+            failure = exc
+            raise
+        finally:
+            # The one-shot exchange closes the socket on every outcome after
+            # adoption. Before that, the accepting worker owns the live fd.
+            if connection is not None and connection.fileno() >= 0:
+                try:
+                    connection.close()
+                except BaseException:
+                    if failure is None:
+                        raise
+                    BaseException.add_note(
+                        failure, "root agent start socket cleanup failed"
+                    )
+
+    def _native_peer_verifier(
+        self,
+        reference: _Pid1UnitReference,
+        post: Pid1PostStart,
+        pidfd: int | None,
+        mcs_pair: str,
+    ) -> Callable[[socket.socket], AgentStartPeerObservation] | None:
+        if self._linux_operations is not None:
+            return None
+        process = self._observer._process
+        if type(process) is not _NativePid1ProcessOperations or not _pid1_fd_valid(
+            pidfd
+        ):
+            _fail("root_agent_native_peer_invalid")
+        expected = pidfs_identity(pidfd)
+
+        def verify(connection: socket.socket) -> AgentStartPeerObservation:
+            options = _ConnectedSeqpacketSocketOptions(connection, process)
+            credentials = options.peer_credentials()
+            if credentials != (post.main_process.pid, post.agent_uid, post.agent_gid):
+                _fail("root_agent_native_peer_invalid")
+            if options.selinux_enforcing() is not True:
+                _fail("root_agent_native_peer_invalid")
+            raw_label = options.peer_security_context()
+            if not raw_label.endswith(b"\0"):
+                raw_label += b"\0"
+            label = _agent_start_security_context(raw_label, mcs_pair)
+            with options.acquire_peer_pidfd() as peer_pidfd:
+                if peer_pidfd == pidfd or pidfs_identity(peer_pidfd) != expected:
+                    _fail("root_agent_native_peer_invalid")
+                process.require_alive(peer_pidfd)
+                with reference.lease_post_start() as (observed, observed_pidfd):
+                    if observed != post or pidfs_identity(observed_pidfd) != expected:
+                        _fail("root_agent_native_peer_invalid")
+                process.require_alive(peer_pidfd)
+                process.require_alive(pidfd)
+                if pidfs_identity(pidfd) != expected:
+                    _fail("root_agent_native_peer_invalid")
+            return AgentStartPeerObservation(
+                *credentials,
+                post.main_process.start_time,
+                post.cgroup_dev,
+                post.cgroup_ino,
+                post.unit_name,
+                post.invocation_id,
+                post.unit_generation,
+                mcs_pair,
+                label,
+            )
+
+        return verify
+
+    def _lease_stdio(
+        self, binding: PendingStartBinding
+    ) -> AbstractContextManager[_V1StdioListener | None]:
+        stdio = self._stdio
+        if stdio is None:
+            return nullcontext()
+        if (
+            type(stdio) is not _RootV1StdioHandoff
+            or type(stdio.logical_principal_id) is not str
+            or stdio.logical_principal_id != binding.logical_principal_id
+        ):
+            _fail("root_agent_stdio_binding_invalid")
+        relay = stdio.openai_relay
+        if relay is not None:
+            approval = self._activation_binding
+            if (
+                type(approval) is not _activation_journal._V1ActivationBinding
+                or type(relay) is not OpenAICanaryRelayBinding
+                or type(self._source) is not _RootRegistryAgentStartSource
+                or self._source._profile.profile_id != "GPT1"
+                or approval.principal_id != binding.logical_principal_id
+                or relay.activation_id != approval.activation_id
+                or relay.boot_id != approval.boot_id
+                or relay.deadline_ns != self._deadline_ns
+                or type(stdio.native_executable_mode) is not int
+                or stdio.native_executable_mode not in (0o555, 0o755)
+                or type(stdio.staged_auth_sha256) is not str
+                or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
+                or relay.release_manifest_sha256
+                != sha256(encode_control_release_v2(approval.release)).hexdigest()
+            ):
+                _fail("root_agent_openai_scope_invalid")
+            encode_openai_canary_relay_binding(relay)
+        listener = lease_v1_stdio_listener(
+            stdio.directory,
+            stdio.group_id,
+            binding,
+            self._enforcement,
+            deadline_ns=self._deadline_ns,
+            cancelled=self._stdio_cancelled,
+        )
+        if relay is None:
+            return listener
+        return self._lease_launcher_stdio(binding, stdio, relay, listener)
+
+    @contextmanager
+    def _lease_launcher_stdio(
+        self,
+        binding: PendingStartBinding,
+        stdio: _RootV1StdioHandoff,
+        relay: OpenAICanaryRelayBinding,
+        listener: AbstractContextManager[_V1StdioListener],
+    ) -> Iterator[_V1StdioListener]:
+        unit = "the-hive-home-broker.service"
+        deadline = self._deadline_ns
+        observer = self._observer
+        observer._check_owner(deadline)
+        service = observer._service(unit, deadline)
+        if (
+            service.main_pid != os.getpid()
+            or service.control_group != f"/system.slice/{unit}"
+            or service.invocation_id != os.environ.get("INVOCATION_ID")
+            or observer._process.read_enforcing() is not True
+        ):
+            _fail("root_agent_broker_invocation_invalid")
+
+        def verify_label(proc_fd: int) -> None:
+            if (
+                observer._process.read_proc_label(proc_fd)
+                != b"system_u:system_r:the_hive_home_broker_t:s0"
+            ):
+                _fail("root_agent_broker_invocation_invalid")
+
+        borrow = partial(_borrow_pid1_fd, deadline, set())
+        with borrow(observer._process.lease_pidfd(service.main_pid)) as pidfd:
+            observer._checked_main_process(
+                unit,
+                service,
+                pidfd,
+                deadline,
+                borrow,
+                check_proc=verify_label,
+                root_identity=True,
+            )
+            preparation = AgentLauncherPreparationV2(
+                relay.activation_id,
+                relay.boot_id,
+                relay.release_manifest_sha256,
+                binding.identity.mcs_pair,
+                service.main_pid,
+                *pidfs_identity(pidfd),
+                binding.executable,
+                stdio.native_executable_mode,
+                deadline,
+                stdio.staged_auth_sha256,
+            )
+            with (
+                lease_v1_agent_launcher_credential(
+                    preparation, stdio.directory, stdio.group_id
+                ),
+                listener as handoff,
+            ):
+                yield handoff
+
+    def _verify_stdio(
+        self,
+        reference: _Pid1UnitReference,
+        leases: ExitStack,
+        listener: _V1StdioListener,
+        envelope: AgentStartEnvelope,
+        post: Pid1PostStart,
+        pidfd: int | None,
+    ) -> socket.socket:
+        stdio = self._stdio
+        if type(stdio) is not _RootV1StdioHandoff or not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        self._require_active()
+        accepted = leases.enter_context(listener.accept_once())
+        native_peer = self._native_peer_verifier(
+            reference, post, pidfd, envelope.principal.mcs_pair
+        )
+        stream = leases.enter_context(
+            accepted.lease_authenticated(
+                envelope, post, pidfd, self._linux_operations, native_peer=native_peer
+            )
+        )
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        self._require_active()
+        credentials = post.main_process.pid, post.agent_uid, post.agent_gid
+        if stdio.openai_relay is not None:
+            allow_prequalified_v1_proxy(
+                stream,
+                credentials,
+                stdio.openai_relay.agent_namespace_cookie,
+                deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
+        else:
+            proof_readback(
+                stream,
+                credentials,
+                envelope.codex_selection,
+                envelope.principal.mcs_pair,
+                deadline_ns=self._deadline_ns,
+                cancelled=self._stdio_cancelled,
+            )
+        self._require_active()
+        return stream
+
+    def _check_started_stdio(self, stream: socket.socket, pidfd: int | None) -> None:
+        if not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        _require_open_peer(stream)
+        self._observer._process.require_alive(pidfd)
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        self._require_active()
+
+    @contextmanager
+    def _authorize_canary_turn(
+        self, stream: socket.socket, pidfd: int | None
+    ) -> Iterator[None]:
+        if not _pid1_fd_valid(pidfd):
+            _fail("root_agent_stdio_binding_invalid")
+        _require_open_peer(stream)
+        self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        with self._lock:
+            if self._closed:
+                _fail("root_agent_start_attempt_closed")
+            with self._effect_guard():
+                self._observer._process.require_alive(pidfd)
+                yield
+
+    def _run_prepared(
+        self,
+        reference: _Pid1UnitReference,
+        pending: PendingStart,
+        mcs_pair: str,
+        listener: _V1StdioListener | None,
+    ) -> _RootNativeCanaryProof | None:
+        adapter = _DBusSystemdJobConnection(
+            self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
+        )
+        canary_proof = None
+        with ThreadPoolExecutor(max_workers=1) as jobs:
+            try:
+                with self._lock:
+                    self._job_adapter = adapter
+                    if self._closed:
+                        _fail("root_agent_start_attempt_closed")
+                job = jobs.submit(self._run_job, adapter, mcs_pair, pending.unit_name)
+                with ExitStack() as stdio_leases:
+                    envelope, post, pidfd = self._serve_claim(
+                        reference,
+                        pending,
+                        stdio_leases if listener is not None else None,
+                    )
+                    stream = (
+                        self._verify_stdio(
+                            reference, stdio_leases, listener, envelope, post, pidfd
+                        )
+                        if listener is not None
+                        else None
+                    )
+                    job.result(
+                        timeout=(self._deadline_ns - _pid1_now(self._deadline_ns))
+                        / 10**9
+                    )
+                    if stream is not None:
+                        self._check_started_stdio(stream, pidfd)
+                        stdio = self._stdio
+                        if stdio is not None and stdio.openai_relay is not None:
+                            credentials = (
+                                post.main_process.pid,
+                                post.agent_uid,
+                                post.agent_gid,
+                            )
+                            resume = self._resume_proof
+                            if resume is None:
+                                native = proof_canary_model_turn(
+                                    stream,
+                                    credentials,
+                                    envelope.codex_selection,
+                                    envelope.principal.mcs_pair,
+                                    deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                    authorize_turn=partial(
+                                        self._authorize_canary_turn, stream, pidfd
+                                    ),
+                                )
+                            else:
+                                native = resume.native
+                                if (native.model, native.reasoning) != (
+                                    envelope.codex_selection.model,
+                                    envelope.codex_selection.reasoning,
+                                ):
+                                    _fail("root_agent_openai_scope_invalid")
+                                verify_canary_resume(
+                                    stream,
+                                    credentials,
+                                    native,
+                                    envelope.principal.mcs_pair,
+                                    deadline_ns=self._deadline_ns,
+                                    cancelled=self._stdio_cancelled,
+                                )
+                            self._check_started_stdio(stream, pidfd)
+                            stream.shutdown(socket.SHUT_WR)
+                            reference.wait_for_completed_invocation(
+                                post, pidfd, self._stdio_cancelled
+                            )
+                            canary_proof = _RootNativeCanaryProof(
+                                native, post.invocation_id
+                            )
+            finally:
+                try:
+                    closed = adapter.close_and_wait(self._deadline_ns / 10**9)
+                except Exception:
+                    closed = False
+            if not closed:
+                _fail("root_agent_start_job_cleanup_unconfirmed")
+        return canary_proof
+
+    def _run(self) -> _RootNativeCanaryProof | None:
+        deadline_ns = self._deadline_ns
+        self._require_active()
+        _pid1_now(deadline_ns)
+        self._require_listener()
+        resume = self._resume_proof
+        selection = (
+            self._source.lease_current_selection(deadline_ns=deadline_ns)
+            if resume is None
+            else nullcontext()
+        )
+        with selection:
+            binding = self._source.read_current_binding(deadline_ns=deadline_ns)
+            self._require_binding(binding, self._pin.release)
+            activation = self._activation_binding
+            if activation is not None:
+                registry_bytes = self._source._registry_bytes
+                if (
+                    type(registry_bytes) is not bytes
+                    or activation.registry_generation != binding.snapshot_generation
+                    or activation.registry_sha256 != sha256(registry_bytes).hexdigest()
+                    or activation.principal_id != binding.logical_principal_id
+                    or activation.release is not self._pin.release
+                ):
+                    _fail("control2_activation_selection_mismatch")
+            mcs_pair = binding.identity.mcs_pair
+            with self._observer.lease_start_unit(
+                mcs_pair,
+                self._pin,
+                deadline_ns=deadline_ns,
+                prior_invocation_id=resume.invocation_id
+                if resume is not None
+                else None,
+            ) as reference:
+                with (
+                    self._source.lease_home_parent(deadline_ns=deadline_ns) as (
+                        parent_fd,
+                        parent_identity,
+                    ),
+                    PendingStart._from_prepared_state_directory(
+                        binding,
+                        reference.pre_start,
+                        parent_fd,
+                        parent_identity,
+                        deadline_ns=deadline_ns,
+                        operations=self._home_operations,
+                        effect_guard=self._effect_guard,
+                    ) as pending,
+                    self._lease_stdio(binding) as stdio_listener,
+                ):
+                    self._require_active()
+                    reference.require_pre_start_current()
+                    self._source.verify_current_selection(deadline_ns=deadline_ns)
+                    proof = self._run_prepared(
+                        reference, pending, mcs_pair, stdio_listener
+                    )
+                if proof is not None and resume is None:
+                    # Preserve the PID1 reference and the worker's Registry
+                    # qualification until the same worker finishes resume.
+                    return self._resume_completed_canary(proof)
+                return proof
+
+    def run(self) -> tuple[int, str, str]:
+        if current_thread() is main_thread() or GLib.MainContext.default().is_owner():
+            return _unavailable_dynamic_teamlead_control2_result()
+        with self._lock:
+            if (
+                self._used
+                or self._closed
+                or self._activity is None
+                or not self._resources._take()
+            ):
+                return _unavailable_dynamic_teamlead_control2_result()
+            self._used = True
+        try:
+            try:
+                canary_proof = self._run()
+            finally:
+                try:
+                    if not self._observer._reference_attempted:
+                        self._observer._connection.close()
+                finally:
+                    if self._job_adapter is None:
+                        self._job_bus.close()
+            with self._lock:
+                if self._closed:
+                    return _unavailable_dynamic_teamlead_control2_result()
+                with self._effect_guard():
+                    _pid1_now(self._deadline_ns)
+                    self._canary_proof = canary_proof
+                    return _started_dynamic_teamlead_control2_result()
+        except Exception as error:
+            if self._activation_binding is not None:
+                _report_control2_failure(error)
+            return _unavailable_dynamic_teamlead_control2_result()
+
+    def _resume_completed_canary(
+        self, proof: _RootNativeCanaryProof
+    ) -> _RootNativeCanaryProof:
+        """Use the same Control2 ownership to resume once on a fresh Agent unit."""
+        self._require_active()
+        source, observer = self._source, self._observer
+        ingress = self._control2
+        issued = observer._issued_unit_pin
+        deadline_ns = self._deadline_ns
+        if (
+            type(source) is not _RootRegistryAgentStartSource
+            or type(proof) is not _RootNativeCanaryProof
+            or type(ingress) is not _Control2Ingress
+            or ingress.attempt is not self
+            or type(self._activation_binding)
+            is not _activation_journal._V1ActivationBinding
+            or self._resume_proof is not None
+            or type(observer._process) is not _NativePid1ProcessOperations
+            or issued is None
+            or issued[0] is not self._pin
+        ):
+            _fail("root_agent_resume_invalid")
+        files = issued[1]
+        with (
+            self._lease_native_system_bus() as observe_bus,
+            self._lease_native_system_bus(mainloop=DBusGMainLoop()) as job_bus,
+        ):
+            next_observer = _Pid1StartObserver(
+                observe_bus,
+                observer._owner,
+                observer._host,
+                observer._runner_units,
+                process=observer._process,
+                pid1_unit_view=observer._pid1_unit_view,
+            )
+            pin = next_observer.qualify_unit_release_pin(
+                None,
+                self._pin.release,
+                files.profile,
+                source.read_current_binding(deadline_ns=deadline_ns).identity.mcs_pair,
+                deadline_ns=deadline_ns,
+            )
+            with _RootAgentStartResources(next_observer, job_bus) as resources:
+                resume = _RootAgentStartAttempt(
+                    source,
+                    None,
+                    resources,
+                    pin,
+                    self._enforcement,
+                    self._linux_operations,
+                    self._home_operations,
+                    deadline_ns=deadline_ns,
+                    listener=self._listener,
+                    stdio=self._stdio,
+                    resume_proof=proof,
+                )
+                resume._activation_binding = self._activation_binding
+                resume._bind_control2(ingress, self._activity)
+                with self._lock:
+                    if self._closed or self._active_resume is not None:
+                        _fail("root_agent_resume_invalid")
+                    self._active_resume = resume
+                if resume.run() != _started_dynamic_teamlead_control2_result():
+                    _fail("root_agent_resume_unconfirmed")
+                confirmed = resume._canary_proof
+                if (
+                    type(confirmed) is not _RootNativeCanaryProof
+                    or confirmed.native is not proof.native
+                    or confirmed.invocation_id == proof.invocation_id
+                ):
+                    _fail("root_agent_resume_unconfirmed")
+                return replace(confirmed, turn_invocation_id=proof.invocation_id)
+
+    @staticmethod
+    @contextmanager
+    def _lease_native_system_bus(*, mainloop=None) -> Iterator[dbus.bus.BusConnection]:
+        bus = None
+        try:
+            bus = dbus.SystemBus(private=True, mainloop=mainloop)
+            bus.set_exit_on_disconnect(False)
+            yield bus
+        finally:
+            if bus is not None and bus.get_is_connected():
+                bus.close()
 
 
 class TrustedPrincipalGrantConsumer:
@@ -1543,14 +4801,59 @@ def _issue_attestation(
     return attestation
 
 
+@dataclass(slots=True)
+class _Control2Ingress:
+    """One prepared attempt, synchronized by the owning Root host lock."""
+
+    permit: _Control2GatewayInvocationPermit
+    attempt: _RootAgentStartAttempt
+    deadline_ns: int
+    mcp_poller: select.poll
+    resources: ExitStack = dataclass_field(default_factory=ExitStack)
+    pidfd_owner: ExitStack = dataclass_field(default_factory=ExitStack)
+    done: Event = dataclass_field(default_factory=Event)
+    activity: RootRuntimeActivityOwnership | None = None
+    poller: select.poll | None = None
+    reply_owner: Thread | None = None
+    reply: MethodReturnMessage | None = None
+    reply_proof: _RootNativeCanaryProof | None = None
+    queued_proof: _RootNativeCanaryProof | None = None
+    cleanup_confirmed: bool = False
+    match: dbus.connection.SignalMatch | None = None
+    message_filter: Callable | None = None
+    timer: GLib.Source | None = None
+    arming: bool = True
+    claimed: bool = False
+    revoked: bool = False
+    finishing: bool = False
+
+    def require_live_locked(
+        self, host: FleetRootRuntimeHost, *, qualified: bool = True
+    ) -> None:
+        if (
+            self.revoked
+            or self.finishing
+            or not host._reconciled
+            or host._admission_stopped
+            or host._host_generation != self.permit.host_generation
+            or host._participant_generation != self.permit.admission.generation
+            or self.mcp_poller.poll(0)
+            or (qualified and (self.poller is None or self.poller.poll(0)))
+        ):
+            _fail("control2_requester_stale")
+        _pid1_now(self.deadline_ns)
+
+
 class HomeBrokerControlService(dbus.service.Object):
-    """Canonical synchronous system-bus admission service."""
+    """Canonical system-bus admission service."""
 
     __slots__ = (
         "_active",
         "_bus",
         "_closed",
         "_consumer",
+        "_control2",
+        "_control2_only",
         "_credential_reader",
         "_generation",
         "_host",
@@ -1568,49 +4871,70 @@ class HomeBrokerControlService(dbus.service.Object):
         self,
         host: FleetRootRuntimeHost,
         generation: int,
-        release: BrokerReleaseSpec,
-        consumer: TrustedPrincipalGrantConsumer,
+        release: BrokerReleaseSpec | ControlReleaseSpecV2,
+        consumer: TrustedPrincipalGrantConsumer | None = None,
         *,
         private_bus_address: str | None = None,
         _operations: _PeerOperations | None = None,
         _credential_reader: Callable[[str], object] | None = None,
+        _control2_only: bool = False,
     ) -> None:
         if (
             type(host) is not FleetRootRuntimeHost
             or type(generation) is not int
             or not 1 <= generation <= MAX_CHPB_GENERATION
-            or type(consumer) is not TrustedPrincipalGrantConsumer
+            or type(_control2_only) is not bool
         ):
             _fail("service_configuration_invalid")
         try:
-            _validate_release_spec(release)
+            if _control2_only:
+                if (
+                    consumer is not None
+                    or _operations is not None
+                    or _credential_reader is not None
+                ):
+                    _fail("service_configuration_invalid")
+                _validate_agent_start_release(release)
+            else:
+                if type(consumer) is not TrustedPrincipalGrantConsumer:
+                    _fail("service_configuration_invalid")
+                _validate_release_spec(release)
+                if (
+                    release.system_bus_name != BUS_NAME
+                    or release.system_bus_path != BUS_PATH
+                    or release.system_bus_interface != BUS_INTERFACE
+                ):
+                    _fail("service_configuration_invalid")
         except Exception:
-            _fail("service_configuration_invalid")
-        if (
-            release.system_bus_name != BUS_NAME
-            or release.system_bus_path != BUS_PATH
-            or release.system_bus_interface != BUS_INTERFACE
-        ):
             _fail("service_configuration_invalid")
         mainloop = DBusGMainLoop()
         self._system_bus = None
+        bus = name = None
         try:
             if private_bus_address is None:
                 bus = dbus.SystemBus(private=True, mainloop=mainloop)
             else:
                 bus = dbus.bus.BusConnection(private_bus_address, mainloop=mainloop)
-            name = dbus.service.BusName(
-                BUS_NAME,
-                bus=bus,
-                allow_replacement=False,
-                replace_existing=False,
-                do_not_queue=True,
-            )
-        except dbus.DBusException:
-            try:
-                bus.close()
-            except Exception:
-                pass
+            if _control2_only:
+                # The dispatcher must unwind the Boot worker on disconnect.
+                bus.set_exit_on_disconnect(False)
+                reply = bus.request_name(BUS_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+                if reply != dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER:
+                    _fail("name_unavailable")
+            else:
+                name = dbus.service.BusName(
+                    BUS_NAME,
+                    bus=bus,
+                    allow_replacement=False,
+                    replace_existing=False,
+                    do_not_queue=True,
+                )
+        except (dbus.DBusException, RootSystemBusError):
+            if bus is not None:
+                try:
+                    bus.close()
+                except Exception:
+                    pass
             _fail("name_unavailable")
         self._bus = bus
         self._name = name
@@ -1623,45 +4947,453 @@ class HomeBrokerControlService(dbus.service.Object):
         self._loop = GLib.MainLoop()
         self._active = True
         self._closed = False
-        daemon = dbus.Interface(bus.get_object(_DBUS_NAME, _DBUS_PATH), _DBUS_INTERFACE)
-        self._credential_reader = (
-            _credential_reader
-            if _credential_reader is not None
-            else daemon.GetConnectionCredentials
-        )
-        if _operations is None:
-            self._system_bus = dbus.SystemBus(private=True)
-            self._operations = _LinuxPeerOperations(self._system_bus)
-        else:
-            self._operations = _operations
-        super().__init__(bus_name=name, object_path=BUS_PATH)
-        self._signal = bus.add_signal_receiver(
-            self._name_owner_changed,
-            signal_name="NameOwnerChanged",
-            dbus_interface=_DBUS_INTERFACE,
-            bus_name=_DBUS_NAME,
-            path=_DBUS_PATH,
-            arg0=BUS_NAME,
-        )
-        consumer._bind_service(self)
+        self._control2: _Control2Ingress | None = None
+        self._control2_only = _control2_only
+        self._credential_reader = _credential_reader
+        self._operations = _operations
+        if not _control2_only:
+            daemon = dbus.Interface(
+                bus.get_object(_DBUS_NAME, _DBUS_PATH), _DBUS_INTERFACE
+            )
+            if self._credential_reader is None:
+                self._credential_reader = daemon.GetConnectionCredentials
+            if self._operations is None:
+                self._system_bus = dbus.SystemBus(private=True)
+                self._operations = _LinuxPeerOperations(self._system_bus)
+        context = GLib.MainContext.default() if _control2_only else None
+        if context is not None and not context.acquire():
+            bus.close()
+            if self._system_bus is not None:
+                self._system_bus.close()
+            _fail("control2_dispatch_context_unavailable")
+        try:
+            if _control2_only:
+                # The low-level connection owns the name and receives Control2.
+                super().__init__()
+            else:
+                super().__init__(bus_name=name, object_path=BUS_PATH)
+            self._signal = bus.add_signal_receiver(
+                self._name_owner_changed,
+                signal_name="NameOwnerChanged",
+                dbus_interface=_DBUS_INTERFACE,
+                bus_name=_DBUS_NAME,
+                path=_DBUS_PATH,
+                arg0=BUS_NAME,
+            )
+            if _control2_only:
+                bus.call_on_disconnection(self._control2_disconnected)
+                if not bus.get_is_connected() or not self._active:
+                    _fail("service_stale")
+            if consumer is not None:
+                consumer._bind_service(self)
+        except BaseException:
+            if _control2_only:
+                try:
+                    self._lose_participant()
+                finally:
+                    self._close_service(False)
+            raise
+        finally:
+            if context is not None:
+                context.release()
 
     def run(self) -> None:
         if not self._active:
             _fail("service_stale")
         self._loop.run()
 
+    def _arm_control2(
+        self,
+        permit: _Control2GatewayInvocationPermit,
+        activation_receipt: object,
+        attempt: _RootAgentStartAttempt,
+        *,
+        mcp_pidfd: int,
+    ) -> Event:
+        """Arm one externally prepared attempt; retain borrowed inputs until done."""
+        if (
+            not self._control2_only
+            or GLib.MainContext.default().is_owner()
+            or type(attempt) is not _RootAgentStartAttempt
+            or type(attempt._source) is not _RootRegistryAgentStartSource
+            or not _pid1_fd_valid(mcp_pidfd)
+            or os.get_inheritable(mcp_pidfd)
+            or attempt._observer._host is not self._host
+            or attempt._activity is not None
+            or attempt._resume_proof is not None
+            or type(permit) is not _Control2GatewayInvocationPermit
+            or permit.release is not self._release
+            or permit.admission
+            != RootHostParticipantBinding(
+                RootHostParticipant.SYSTEM_BUS_ADMISSION, self._generation
+            )
+        ):
+            _fail("control2_ingress_invalid")
+        # Check receipt fields before the atomic claim so malformed/unrelated
+        # invocation arguments cannot spend a valid activation receipt.
+        if type(activation_receipt) is not _activation_journal._V1ActivationConsumption:
+            _fail("control2_ingress_invalid")
+        activation = getattr(activation_receipt, "binding", None)
+        if (
+            type(activation) is not _activation_journal._V1ActivationBinding
+            or activation.activation_id != permit.activation_id
+            or activation.boot_id != permit.boot_id
+            or activation.release is not permit.release
+            or activation.host_generation != permit.host_generation
+            or activation.principal_id != permit.canary_principal_id
+        ):
+            _fail("control2_ingress_invalid")
+        deadline_ns = _control2_permit_deadline(
+            permit, attempt._pin.release, attempt._deadline_ns
+        )
+        _require_control2_admission(self._host, permit)
+        _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
+        with ExitStack() as descriptors, self._host._lock:
+            if (
+                not self._active
+                or self._closed
+                or self._control2 is not None
+                or self._host._counts[_ActivityKind.PRINCIPAL_OR_AGENT.value]
+                or not self._host._reconciled
+                or self._host._admission_stopped
+                or self._host._host_generation != permit.host_generation
+                or self._host._participant_generation != permit.admission.generation
+            ):
+                _fail("control2_ingress_invalid")
+            # The ingress can still be unwinding after the boot worker has
+            # closed its copy, for example if client binding publication fails.
+            ingress_pidfd = os.dup(mcp_pidfd)
+            descriptors.callback(os.close, ingress_pidfd)
+            mcp_poller = select.poll()
+            mcp_poller.register(ingress_pidfd, select.POLLIN)
+            ingress = _Control2Ingress(permit, attempt, deadline_ns, mcp_poller)
+            ingress.require_live_locked(self._host, qualified=False)
+            try:
+                claimed_binding = _activation_journal._claim_activation_receipt(
+                    activation_receipt
+                )
+            except _activation_journal._InstallActivationError:
+                _fail("control2_ingress_invalid")
+            if claimed_binding is not activation:
+                _fail("control2_ingress_invalid")
+            attempt._activation_binding = claimed_binding
+            ingress.pidfd_owner = descriptors.pop_all()
+            self._control2 = ingress
+        try:
+            ingress.resources.enter_context(attempt._resources)
+            ingress.match = self._bus.add_signal_receiver(
+                partial(self._control2_gateway_changed, ingress),
+                signal_name="NameOwnerChanged",
+                dbus_interface=_DBUS_INTERFACE,
+                bus_name=_DBUS_NAME,
+                path=_DBUS_PATH,
+                arg0=permit.gateway_sender,
+            )
+            ingress.message_filter = self._control2_message
+            self._bus.add_message_filter(ingress.message_filter)
+            _require_control2_bus(self._bus, attempt._observer, permit, deadline_ns)
+            remaining_ns = deadline_ns - _pid1_now(deadline_ns)
+            ingress.timer = GLib.timeout_source_new(
+                (remaining_ns + 999_999) // 1_000_000
+            )
+            ingress.timer.set_callback(lambda *_: self._expire_control2(ingress))
+            ingress.timer.attach()
+            with self._host._lock:
+                if not self._active or self._closed:
+                    _fail("control2_ingress_invalid")
+                ingress.require_live_locked(self._host, qualified=False)
+                ingress.arming = False
+            return ingress.done
+        except BaseException:
+            with self._host._lock:
+                ingress.arming = False
+            self._revoke_control2(ingress)
+            raise
+
+    def _control2_gateway_changed(
+        self, ingress: _Control2Ingress, name: str, old_owner: str, new_owner: str
+    ) -> None:
+        sender = ingress.permit.gateway_sender
+        if name == sender and old_owner == sender and new_owner != sender:
+            self._revoke_control2(ingress)
+
+    def _control2_disconnected(self, connection: dbus.bus.BusConnection) -> None:
+        if connection is self._bus:
+            self.close()
+
+    def _expire_control2(self, ingress: _Control2Ingress) -> bool:
+        self._revoke_control2(ingress)
+        return GLib.SOURCE_REMOVE
+
+    def _dispatch_control2_cleanup(
+        self,
+        ingress: _Control2Ingress | None = None,
+        *,
+        participant_cleanup_failed: bool = False,
+    ) -> None:
+        if ingress is None:
+            cleanup = partial(self._close_service, participant_cleanup_failed)
+        else:
+            cleanup = partial(self._finish_control2, ingress)
+        context = GLib.MainContext.default()
+        if not context.acquire():
+            GLib.idle_add(cleanup)
+            return
+        try:
+            cleanup()
+        finally:
+            context.release()
+
+    def _revoke_control2(self, ingress: _Control2Ingress) -> None:
+        with self._host._lock:
+            ingress.revoked = True
+            close_now = not ingress.arming and not ingress.claimed
+        try:
+            ingress.attempt.close()
+        finally:
+            if close_now:
+                self._dispatch_control2_cleanup(ingress)
+
+    def _control2_message(
+        self, connection: dbus.bus.BusConnection, message: Message
+    ) -> int:
+        ingress = self._control2
+        if (
+            ingress is None
+            or connection is not self._bus
+            or type(message) is not MethodCallMessage
+            or message.get_path() != BUS_PATH
+            or message.get_member() != BUS_METHOD
+        ):
+            return HANDLER_RESULT_NOT_YET_HANDLED
+        if message.get_interface() != ingress.permit.release.system_bus_interface:
+            return HANDLER_RESULT_NOT_YET_HANDLED
+        # The public filter receives this call before dbus.service decodes its body.
+        if message.get_no_reply():
+            return HANDLER_RESULT_HANDLED
+        if (
+            message.get_destination() != ingress.permit.service_sender
+            or connection.get_unique_name() != ingress.permit.service_sender
+            or message.get_sender() != ingress.permit.gateway_sender
+            or message.get_signature()
+            or message.get_allow_interactive_authorization()
+            or message.get_serial() <= 0
+        ):
+            self._reply_control2(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+            return HANDLER_RESULT_HANDLED
+        # Commit a single authenticated-sender request to qualification. A late
+        # revocation cannot admit another claimant while this worker unwinds.
+        try:
+            with self._host._lock:
+                if (
+                    not self._active
+                    or self._closed
+                    or ingress.arming
+                    or ingress.claimed
+                ):
+                    _fail("control2_ingress_unavailable")
+                ingress.require_live_locked(self._host, qualified=False)
+                ingress.claimed = True
+        except RootSystemBusError:
+            self._reply_control2(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+        else:
+            try:
+                Thread(
+                    target=self._run_control2,
+                    args=(ingress, message),
+                    name="hive-control2-start",
+                ).start()
+            except Exception:
+                self._complete_control2(
+                    ingress, message, _unavailable_dynamic_teamlead_control2_result()
+                )
+        return HANDLER_RESULT_HANDLED
+
+    def _run_control2(
+        self, ingress: _Control2Ingress, message: MethodCallMessage
+    ) -> None:
+        result = _unavailable_dynamic_teamlead_control2_result()
+        try:
+            with self._host._lock:
+                ingress.require_live_locked(self._host, qualified=False)
+            ingress.activity = self._host.begin_principal_or_agent()
+            attempt = ingress.attempt
+            evidence = _qualify_control2_requester(
+                ingress.permit,
+                self._bus,
+                message,
+                attempt._observer,
+                attempt._pin.release,
+                deadline_ns=ingress.deadline_ns,
+                pidfd_owner=ingress.pidfd_owner,
+            )
+            if evidence.permit is not ingress.permit or evidence._pidfd is None:
+                _fail("control2_ingress_invalid")
+            poller = select.poll()
+            poller.register(evidence._pidfd, select.POLLIN)
+            with self._host._lock:
+                ingress.poller = poller
+                ingress.require_live_locked(self._host)
+            attempt._bind_control2(ingress, ingress.activity)
+            result = attempt.run()
+        except Exception as error:
+            _report_control2_failure(error)
+        finally:
+            GLib.idle_add(self._complete_control2, ingress, message, result)
+
+    @staticmethod
+    def _control2_reply_message(
+        call: MethodCallMessage, result: tuple[int, str, str]
+    ) -> MethodReturnMessage:
+        reply = MethodReturnMessage(call)
+        reply.append(*result, signature="uss")
+        return reply
+
+    def _reply_control2(
+        self, message: MethodCallMessage, result: tuple[int, str, str]
+    ) -> None:
+        try:
+            self._bus.send_message(self._control2_reply_message(message, result))
+        except Exception:
+            pass
+
+    def _commit_control2_reply(
+        self,
+        ingress: _Control2Ingress,
+        success: MethodReturnMessage | None,
+        unavailable: MethodReturnMessage,
+    ) -> bool:
+        if not GLib.MainContext.default().is_owner():
+            return False
+        owner = current_thread()
+        with self._host._lock:
+            if (
+                ingress is not self._control2
+                or ingress.finishing
+                or ingress.reply_owner is not None
+            ):
+                return False
+            if self._active and not self._closed:
+                ingress.reply = unavailable
+                if success is not None:
+                    try:
+                        ingress.require_live_locked(self._host)
+                    except RootSystemBusError:
+                        pass
+                    else:
+                        ingress.reply = success
+                        ingress.reply_proof = ingress.attempt._canary_proof
+            # This one-shot handoff linearizes the selected reply against
+            # revocation. Only this GLib owner may drain the committed packet.
+            ingress.reply_owner = owner
+            return True
+
+    def _drain_control2_reply(self, ingress: _Control2Ingress) -> None:
+        if not GLib.MainContext.default().is_owner():
+            return
+        with self._host._lock:
+            if ingress.reply_owner is not current_thread():
+                return
+            reply, ingress.reply = ingress.reply, None
+            proof, ingress.reply_proof = ingress.reply_proof, None
+        if reply is not None:
+            try:
+                serial = self._bus.send_message(reply)
+            except Exception:
+                pass
+            else:
+                if proof is not None and type(serial) is int and serial > 0:
+                    with self._host._lock:
+                        ingress.queued_proof = proof
+
+    def _complete_control2(
+        self,
+        ingress: _Control2Ingress,
+        message: MethodCallMessage,
+        result: tuple[int, str, str],
+    ) -> bool:
+        try:
+            if ingress.activity is not None:
+                activity, ingress.activity = ingress.activity, None
+                self._host.end_principal_or_agent(activity)
+        except Exception:
+            result = _unavailable_dynamic_teamlead_control2_result()
+        try:
+            unavailable = self._control2_reply_message(
+                message, _unavailable_dynamic_teamlead_control2_result()
+            )
+            success = (
+                self._control2_reply_message(message, result)
+                if result == _started_dynamic_teamlead_control2_result()
+                else None
+            )
+            committed = self._commit_control2_reply(ingress, success, unavailable)
+        except Exception:
+            self._finish_control2(ingress)
+            return GLib.SOURCE_REMOVE
+        if committed:
+            try:
+                self._drain_control2_reply(ingress)
+            finally:
+                self._finish_control2(ingress)
+        return GLib.SOURCE_REMOVE
+
+    def _finish_control2(self, ingress: _Control2Ingress) -> None:
+        with self._host._lock:
+            if ingress.finishing:
+                return
+            ingress.finishing = True
+            timer, ingress.timer = ingress.timer, None
+        try:
+            with ExitStack() as cleanup:
+                cleanup.callback(ingress.resources.close)
+                cleanup.callback(ingress.pidfd_owner.close)
+                if ingress.activity is not None:
+                    cleanup.callback(
+                        self._host.end_principal_or_agent, ingress.activity
+                    )
+                if ingress.match is not None:
+                    cleanup.callback(ingress.match.remove)
+                if ingress.message_filter is not None:
+                    cleanup.callback(
+                        self._bus.remove_message_filter, ingress.message_filter
+                    )
+                if timer is not None:
+                    cleanup.callback(timer.destroy)
+        except Exception:
+            pass
+        else:
+            with self._host._lock:
+                ingress.cleanup_confirmed = True
+        finally:
+            ingress.done.set()
+            if self._closed and not self._bus.get_is_connected():
+                self._loop.quit()
+
     def _name_owner_changed(self, _name, old_owner, new_owner) -> None:
-        if str(old_owner) == self._bus.get_unique_name() and not str(new_owner):
+        unique = self._bus.get_unique_name()
+        if str(old_owner) != unique or str(new_owner) == unique:
+            return
+        if self._control2_only:
+            self.close()
+        elif not str(new_owner):
             self._lose_participant()
 
     def _lose_participant(self) -> None:
         if not self._active:
             return
         self._active = False
+        if self._control2 is not None:
+            self._revoke_control2(self._control2)
         self._clear_issuance()
         cleanup_failed = False
         try:
-            self._consumer._release_active(self)
+            if self._consumer is not None:
+                self._consumer._release_active(self)
         except RootSystemBusError:
             cleanup_failed = True
         try:
@@ -1677,37 +5409,48 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("trusted_consumer_cleanup_failed")
 
     def close(self) -> None:
-        if self._closed:
-            self._loop.quit()
-            return
-        self._closed = True
+        with self._host._lock if self._control2_only else nullcontext():
+            if self._closed:
+                return
+            self._closed = True
         participant_cleanup_failed = False
         if self._active:
             try:
                 self._lose_participant()
             except RootSystemBusError:
                 participant_cleanup_failed = True
+        if self._control2_only:
+            self._dispatch_control2_cleanup(
+                participant_cleanup_failed=participant_cleanup_failed
+            )
+        else:
+            self._close_service(participant_cleanup_failed)
+
+    def _close_service(self, participant_cleanup_failed: bool) -> None:
         try:
             self._signal.remove()
         except Exception:
             pass
-        try:
-            self.remove_from_connection()
-        except Exception:
-            pass
+        if not self._control2_only:
+            try:
+                self.remove_from_connection()
+            except Exception:
+                pass
         try:
             self._bus.release_name(BUS_NAME)
         except Exception:
             pass
         self._name = None
-        self._loop.quit()
         try:
             self._bus.close()
         except Exception:
             pass
+        if self._control2 is None or self._control2.done.is_set():
+            self._loop.quit()
         consumer_cleanup_failed = False
         try:
-            self._consumer.close()
+            if self._consumer is not None:
+                self._consumer.close()
         except RootSystemBusError:
             consumer_cleanup_failed = True
         if self._system_bus is not None:
@@ -1738,7 +5481,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 and issued.attestation is attestation
                 and issued.ownership is ownership
             )
-        if not valid:
+        if not valid or self._consumer is None:
             _fail("handoff_invalid")
         try:
             self._consumer._consume_from_service(
@@ -1781,7 +5524,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 self._issued = None
 
     def _handle_start(self, sender: str) -> None:
-        if not self._active:
+        if not self._active or self._control2_only or self._consumer is None:
             _fail("service_stale")
         state = self._host.snapshot()
         if not state.reconciled or state.participant_generation != self._generation:
@@ -1830,6 +5573,754 @@ class HomeBrokerControlService(dbus.service.Object):
         ):
             _fail("sender_invalid")
         self._handle_start(sender)
+
+
+def _run_approved_v1_control2_gateway(
+    service: HomeBrokerControlService,
+    attempt: _RootAgentStartAttempt,
+    receipt: _activation_journal._V1ActivationConsumption,
+    mcp_peer: GatewaySocketPeer,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_helper: _Pid1UnitFileSpec,
+    directory: DirectoryIdentity,
+    group_id: int,
+    *,
+    mcp_pidfd: int,
+    manager: _Pid1BootManager,
+) -> _RootNativeCanaryProof:
+    """Keep the Root, Gateway and existing Queen scope for the single trigger."""
+    if (
+        type(service) is not HomeBrokerControlService
+        or type(attempt) is not _RootAgentStartAttempt
+        or type(attempt._source) is not _RootRegistryAgentStartSource
+        or type(receipt) is not _activation_journal._V1ActivationConsumption
+        or not service._control2_only
+        or attempt._observer._host is not service._host
+        or type(manager) is not _Pid1BootManager
+        or manager._observer._host is not service._host
+        or manager._observer._connection is attempt._observer._connection
+        or receipt.binding.release is not service._release
+        or GLib.MainContext.default().is_owner()
+    ):
+        _fail("control2_gateway_boot_invalid")
+    source = attempt._source
+    activation = receipt.binding
+    deadline = attempt._deadline_ns
+    plan = _read_approved_v1_pool_plan(
+        source._registry, activation, source._profile, deadline_ns=deadline
+    )
+    if plan.request != source._selection:
+        _fail("control2_activation_selection_mismatch")
+    # The agent worker closes its observer as part of completion.
+    # The Boot owner retains the Gateway reference and its connection until exit.
+    observer = manager._observer
+    bus_id = observer._read_daemon("GetId", "s", (), deadline)
+    if type(bus_id) is not dbus.String:
+        _fail("control2_gateway_boot_invalid")
+    gateway_binding = GatewayBootBinding(
+        activation.activation_id,
+        activation.boot_id,
+        sha256(encode_control_release_v2(activation.release)).hexdigest(),
+        str(bus_id),
+        service._bus.get_unique_name(),
+        mcp_peer,
+        deadline,
+    )
+    with lease_v1_gateway_boot_attempt(
+        receipt, gateway_binding, units, directory, group_id, manager=manager
+    ) as sender:
+        permit = _qualify_control2_gateway_boot_permit(
+            service._bus,
+            observer,
+            activation,
+            sender,
+            gateway_helper,
+            deadline_ns=deadline,
+        )
+        with _lease_control2_requester_pidfd(permit.service.main_pid) as pidfd:
+            peer = GatewaySocketPeer(
+                permit.service.main_pid,
+                permit.process.effective_uid,
+                permit.process.effective_gid,
+                *pidfs_identity(pidfd),
+            )
+            binding = GatewayMCPBinding(activation.boot_id, peer, mcp_peer, deadline)
+            done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
+            with lease_v1_gateway_client_binding(
+                binding, activation, directory, group_id
+            ):
+                if not done.wait((deadline - _pid1_now(deadline)) / 10**9):
+                    _fail("control2_gateway_boot_unconfirmed")
+                with service._host._lock:
+                    ingress = service._control2
+                    if (
+                        ingress is None
+                        or ingress.attempt is not attempt
+                        or ingress.done is not done
+                        or not ingress.cleanup_confirmed
+                    ):
+                        _fail("control2_gateway_boot_unconfirmed")
+                    proof = ingress.queued_proof
+                    if (
+                        type(proof) is not _RootNativeCanaryProof
+                        or proof.turn_invocation_id is None
+                        or proof.turn_invocation_id == proof.invocation_id
+                        or (proof.native.model, proof.native.reasoning)
+                        != (plan.request.model, plan.request.reasoning)
+                    ):
+                        _fail("control2_gateway_boot_unconfirmed")
+                observer._wait_for_invocation_completion(
+                    _CONTROL2_GATEWAY_UNIT,
+                    permit.service.object_path,
+                    permit.service.invocation_id,
+                    pidfd,
+                    deadline,
+                    Event(),
+                )
+                return proof
+
+
+def _run_prepared_v1_boot_activation(
+    service: HomeBrokerControlService,
+    source: _RootRegistryAgentStartSource,
+    receipt: _activation_journal._V1ActivationConsumption,
+    listener: socket.socket,
+    *,
+    preparation_sha256: str,
+    pid1_owner: str,
+    agent_view: _Pid1UnitViewAttestation,
+    relay_units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_units: tuple[OpenAICanaryInstalledUnit, ...],
+    gateway_helper: _Pid1UnitFileSpec,
+    mcp_peer: GatewaySocketPeer,
+    mcp_pidfd: int,
+    runtime_directory: DirectoryIdentity,
+    broker_group: int,
+    native_executable_mode: int,
+    staged_auth_sha256: str,
+    deadline_ns: int,
+    start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+) -> _RootNativeCanaryProof:
+    """Keep the verified v1 relay, Root worker, and Queen gateway in one scope."""
+    if (
+        type(service) is not HomeBrokerControlService
+        or type(source) is not _RootRegistryAgentStartSource
+        or type(receipt) is not _activation_journal._V1ActivationConsumption
+        or type(agent_view) is not _Pid1UnitViewAttestation
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+        or not service._control2_only
+        or current_thread() is main_thread()
+        or GLib.MainContext.default().is_owner()
+    ):
+        _fail("control2_boot_activation_invalid")
+    approval = receipt.binding
+    prepared = source._binding
+    if (
+        type(prepared) is not PendingStartBinding
+        or prepared.release is not service._release
+        or prepared.release is not approval.release
+        or prepared.release is not agent_view.release
+        or prepared.snapshot_generation != approval.registry_generation
+        or prepared.logical_principal_id != approval.principal_id
+        or agent_view.boot_id != approval.boot_id
+        or type(mcp_peer) is not GatewaySocketPeer
+        or type(preparation_sha256) is not str
+        or _UNIT_FILE_SHA256.fullmatch(preparation_sha256) is None
+        or preparation_sha256 != approval.preparation_sha256
+    ):
+        _fail("control2_boot_activation_invalid")
+    plan = _read_approved_v1_pool_plan(
+        source._registry, approval, source._profile, deadline_ns=deadline_ns
+    )
+    if plan.request != source._selection:
+        _fail("control2_activation_selection_mismatch")
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as boot_bus,
+        _RootAgentStartAttempt._lease_native_system_bus() as observe_bus,
+        _RootAgentStartAttempt._lease_native_system_bus(
+            mainloop=DBusGMainLoop()
+        ) as job_bus,
+    ):
+        manager = _Pid1BootManager(
+            _Pid1StartObserver(
+                boot_bus, pid1_owner, service._host, agent_view.runner_units
+            ),
+            start_guard,
+        )
+        observer = _Pid1StartObserver(
+            observe_bus,
+            pid1_owner,
+            service._host,
+            agent_view.runner_units,
+            pid1_unit_view=agent_view,
+        )
+        observer._check_owner(deadline_ns)
+        pin = observer.qualify_unit_release_pin(
+            None,
+            prepared.release,
+            agent_view.profile,
+            prepared.identity.mcs_pair,
+            deadline_ns=deadline_ns,
+        )
+        with lease_openai_canary_boot_attempt(
+            receipt,
+            relay_units,
+            runtime_directory,
+            broker_group,
+            deadline_ns=deadline_ns,
+            manager=manager,
+        ) as relay:
+            attempt = _RootAgentStartAttempt(
+                source,
+                None,
+                _RootAgentStartResources(observer, job_bus),
+                pin,
+                observer._process,
+                None,
+                observer._process,
+                deadline_ns=deadline_ns,
+                listener=listener,
+                stdio=_RootV1StdioHandoff(
+                    runtime_directory,
+                    broker_group,
+                    prepared.logical_principal_id,
+                    relay,
+                    native_executable_mode,
+                    staged_auth_sha256,
+                ),
+            )
+            return _run_approved_v1_control2_gateway(
+                service,
+                attempt,
+                receipt,
+                mcp_peer,
+                gateway_units,
+                gateway_helper,
+                runtime_directory,
+                broker_group,
+                mcp_pidfd=mcp_pidfd,
+                manager=manager,
+            )
+
+
+_V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
+_V1_BOOT_WITNESS = "v1-activation-spent"
+_V1_BOOT_WITNESS_LABEL = b"system_u:object_r:the_hive_v1_activation_spent_t:s0"
+_TMPFS_MAGIC = 0x01021994
+_V1_BOOT_FIELDS = frozenset(
+    (
+        "schema_version",
+        "participants",
+        "deadline_ns",
+        "state_root_identity",
+        "state_lock_identity",
+        "legacy_admission",
+        "broker_group",
+        "runtime_directory",
+        "credential_binding_id",
+        "staged_auth_sha256",
+        "backend_account_sha256",
+        "mcp_peer",
+        "home_parent",
+        "home",
+        "identity",
+        "preparation_ref",
+        "executable_path",
+        "executable_mode",
+        "files",
+    )
+)
+
+
+def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
+    return all(
+        type(digest) is str and _UNIT_FILE_SHA256.fullmatch(digest) is not None
+        for digest in (auth_sha256, account_sha256)
+    )
+
+
+def _installed_boot_participants(
+    inputs: dict,
+) -> tuple[RootHostParticipantBinding, ...]:
+    if (
+        set(inputs) != _V1_BOOT_FIELDS
+        or type(inputs["schema_version"]) is not int
+        or inputs["schema_version"] != 1
+        or type(inputs["participants"]) is not dict
+    ):
+        _fail("control2_boot_activation_invalid")
+    bindings = inputs["participants"]
+    if set(bindings) != {participant.value for participant in RootHostParticipant}:
+        _fail("control2_boot_activation_invalid")
+    participants = tuple(
+        RootHostParticipantBinding(participant, bindings[participant.value])
+        for participant in RootHostParticipant
+    )
+    generation = participants[0].generation
+    if (
+        any(
+            type(item.generation) is not int
+            or not 1 <= item.generation <= MAX_CHPB_GENERATION
+            or item.generation != generation
+            for item in participants
+        )
+        or inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000
+    ):
+        _fail("control2_boot_activation_invalid")
+    return participants
+
+
+def _installed_v1_file_pins(inputs: dict) -> dict[str, _ControlReleaseHostAssetPin]:
+    records = inputs["files"]
+    if type(records) is not list or not 0 < len(records) <= MAX_CHPB_OBJECT_FIELDS:
+        _fail("control2_boot_activation_invalid")
+    pins = {}
+    for raw in records:
+        pin = _ControlReleaseHostAssetPin(
+            target=raw["target"],
+            identity=tuple(raw["identity"]),
+            mode=raw["mode"],
+            sha256=raw["sha256"],
+        )
+        if (
+            set(raw) != {"target", "identity", "mode", "sha256"}
+            or not _valid_pid1_unit_view_file_identities((pin.identity,), 1)
+            or pin.target in pins
+        ):
+            _fail("control2_boot_activation_invalid")
+        _validate_pid1_unit_file_spec(
+            _Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host")
+        )
+        pins[pin.target] = pin
+    return pins
+
+
+@contextmanager
+def _lease_installed_v1_home_parent(
+    root_fd: int, binding: PendingStartBinding, home_parent: DirectoryIdentity
+) -> Iterator[int]:
+    process = _NativePid1ProcessOperations()
+    child_name = agent_start_home_path_for_mcs(binding.identity.mcs_pair).rsplit(
+        "/", 1
+    )[-1]
+    with process._lease(
+        _openat2, root_fd, "var/lib/private", _DIRECTORY_FLAGS
+    ) as parent:
+        with process._lease(_openat2, parent, child_name, _DIRECTORY_FLAGS) as child:
+            parent_stat, child_stat = os.fstat(parent), os.fstat(child)
+            for observed, pin, owner in (
+                (parent_stat, home_parent, (0, 0)),
+                (child_stat, binding.home, (binding.backing_uid, binding.backing_gid)),
+            ):
+                if (
+                    DirectoryIdentity(
+                        observed.st_dev, observed.st_ino, observed.st_mode
+                    )
+                    != pin
+                    or (observed.st_uid, observed.st_gid) != owner
+                ):
+                    _fail("control2_boot_activation_invalid")
+        yield parent
+
+
+@contextmanager
+def _lease_installed_v1_runtime(
+    root_fd: int, broker_group: int
+) -> Iterator[tuple[int, DirectoryIdentity]]:
+    """Keep the one-use witness on the boot filesystem, outside install state."""
+    process = _NativePid1ProcessOperations()
+    runtime_name = DIRECTORY_PATH.rsplit("/", 1)[-1]
+    with (
+        process._lease(_openat2, root_fd, "run", _DIRECTORY_FLAGS) as run,
+        process._lease(
+            _openat2, run, runtime_name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+        ) as runtime,
+    ):
+        run_info, info = os.fstat(run), os.fstat(runtime)
+        path_info = os.stat(runtime_name, dir_fd=run, follow_symlinks=False)
+        # f_type is the leading native long in Linux LP64 struct statfs.
+        fs = (ctypes.c_long * 32)()
+        libc = ctypes.CDLL(None, use_errno=True)
+        if (
+            ctypes.sizeof(ctypes.c_long) != 8
+            or libc.fstatfs(runtime, ctypes.byref(fs)) != 0
+            or fs[0] != _TMPFS_MAGIC
+            or (run_info.st_uid, run_info.st_gid) != (0, 0)
+            or run_info.st_mode & 0o022
+            or run_info.st_dev != info.st_dev
+            or (path_info.st_dev, path_info.st_ino) != (info.st_dev, info.st_ino)
+            or (info.st_uid, info.st_gid) != (0, broker_group)
+            or info.st_mode != (stat.S_IFDIR | 0o750)
+        ):
+            _fail("control2_boot_witness_unavailable")
+        yield runtime, DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+
+def _record_installed_v1_boot_witness(
+    runtime: int, boot_id: str, approved_sha256: str
+) -> None:
+    """Spend the boot before changing the independently restorable journal."""
+    record = f"{boot_id} {approved_sha256}\n".encode("ascii")
+    try:
+        descriptor = os.open(
+            _V1_BOOT_WITNESS,
+            os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            0o400,
+            dir_fd=runtime,
+        )
+    except FileExistsError:
+        _fail("control2_boot_activation_already_witnessed")
+    except OSError:
+        _fail("control2_boot_witness_unavailable")
+    try:
+        before = os.fstat(descriptor)
+        if (
+            before.st_mode != (stat.S_IFREG | 0o400)
+            or (before.st_uid, before.st_gid) != (os.geteuid(), os.getegid())
+            or before.st_nlink != 1
+            or os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+            != _V1_BOOT_WITNESS_LABEL
+            or os.write(descriptor, record) != len(record)
+        ):
+            _fail("control2_boot_witness_unavailable")
+        os.fsync(descriptor)
+        os.fsync(runtime)
+        named = os.stat(_V1_BOOT_WITNESS, dir_fd=runtime, follow_symlinks=False)
+        if (
+            (named.st_dev, named.st_ino) != (before.st_dev, before.st_ino)
+            or os.pread(descriptor, len(record) + 1, 0) != record
+        ):
+            _fail("control2_boot_witness_unavailable")
+    except OSError:
+        _fail("control2_boot_witness_unavailable")
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _installed_v1_start_effect(
+    service: HomeBrokerControlService, cancelled: Event, mcp_pidfd: int
+) -> Iterator[None]:
+    with service._host._lock:
+        if (
+            cancelled.is_set()
+            or not service._active
+            or service._closed
+            or not service._host._reconciled
+            or service._host._admission_stopped
+            or service._host._participant_generation != service._generation
+        ):
+            raise _BootStartNotSubmitted("control2_boot_activation_invalid")
+        try:
+            _NativePid1ProcessOperations().require_alive(mcp_pidfd)
+        except RootSystemBusError:
+            raise _BootStartNotSubmitted("control2_requester_stale") from None
+        yield
+
+
+def _run_installed_v1_activation(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    approved_sha256: str,
+    inputs_sha256: str,
+    inputs: dict,
+    participants: tuple[RootHostParticipantBinding, ...],
+    cancelled: Event,
+) -> _RootNativeCompletion:
+    deadline = inputs["deadline_ns"]
+    _pid1_now(deadline)
+    release = service._release
+    boot_id = _control2_boot_id()
+    owner = _activation_journal._InstallJournalOwner(
+        0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"])
+    )
+    journal = _activation_journal._V2InstallActivationJournal(
+        _V1_BOOT_STATE_ROOT, owner=owner
+    )
+    approval = journal.read_approved_binding(
+        release, boot_id=boot_id, expected_approved_sha256=approved_sha256
+    )
+    if (
+        cancelled.is_set()
+        or approval.preparation_sha256 != inputs_sha256
+        or approval.host_generation != 1
+    ):
+        _fail("control2_boot_activation_invalid")
+
+    registry = RootFleetV2RegistryStore(
+        _V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity
+    )
+    profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+    staged_auth_sha256 = inputs["staged_auth_sha256"]
+    backend_account_sha256 = inputs["backend_account_sha256"]
+    if not _valid_v1_auth_digests(staged_auth_sha256, backend_account_sha256):
+        _fail("control2_boot_activation_invalid")
+    plan = _read_approved_v1_pool_plan(
+        registry, approval, profile, deadline_ns=deadline
+    )
+    identity = BrokerIdentity(**inputs["identity"])
+    unit_name = agent_unit_name_for_mcs(identity.mcs_pair)
+    executable = _validate_executable_pin(
+        AgentStartExecutablePin(
+            inputs["executable_path"], identity.executable_fingerprint
+        )
+    )
+    executable_mode = inputs["executable_mode"]
+    broker_group = inputs["broker_group"]
+    peer = GatewaySocketPeer(**inputs["mcp_peer"])
+    require_gateway_socket_peer(peer)
+    if (
+        identity.agent_id != approval.principal_id
+        or type(executable_mode) is not int
+        or executable_mode not in (0o555, 0o755)
+        or type(broker_group) is not int
+        or not 0 < broker_group < 2**32 - 1
+        or type(inputs["preparation_ref"]) is not str
+        or _UNIT_FILE_SHA256.fullmatch(inputs["preparation_ref"]) is None
+    ):
+        _fail("control2_boot_activation_invalid")
+    home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
+    home_parent = _validate_directory_identity(
+        DirectoryIdentity(**inputs["home_parent"])
+    )
+    runtime_pin = DirectoryIdentity(**inputs["runtime_directory"])
+    if (
+        type(runtime_pin.mode) is not int
+        or runtime_pin.mode != (stat.S_IFDIR | 0o750)
+        or not _valid_pid1_unit_view_file_identities(
+            ((runtime_pin.dev, runtime_pin.ino),), 1
+        )
+    ):
+        _fail("control2_boot_activation_invalid")
+    binding = PendingStartBinding(
+        release,
+        approval.registry_generation,
+        approval.principal_id,
+        identity,
+        home,
+        inputs["preparation_ref"],
+        65534,
+        65534,
+        executable,
+        AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
+    )
+    pins = _installed_v1_file_pins(inputs)
+    runner = next(
+        item
+        for item in participants
+        if item.participant is RootHostParticipant.RUNNER_UNITS
+    )
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+        _lease_control2_requester_pidfd(peer.pid) as peer_fd,
+        _NativePid1ProcessOperations().lease_system_root() as root_fd,
+        _lease_installed_v1_home_parent(root_fd, binding, home_parent) as parent_fd,
+        _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, runtime),
+    ):
+        if runtime != runtime_pin or pidfs_identity(peer_fd) != (
+            peer.pidfs_device,
+            peer.pidfs_inode,
+        ):
+            _fail("control2_boot_activation_invalid")
+        manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
+        observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
+        manager = _Pid1BootManager(observer)
+        vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
+        relay = qualify_openai_canary_boot_units(
+            tuple(pins.values()),
+            service_drop_in=vendor,
+            deadline_ns=deadline,
+            manager=manager,
+        )
+        gateway = qualify_v1_gateway_boot_units(
+            tuple(pins.values()),
+            service_drop_in=vendor,
+            deadline_ns=deadline,
+            manager=manager,
+        )
+        fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+        canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
+        drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
+            canary_drop_in,
+        )
+        if set(pins) != {
+            fragment,
+            _CONTROL2_GATEWAY_HELPER,
+            *drop_ins,
+            *(unit.fragment for unit in (*relay, *gateway)),
+        }:
+            _fail("control2_boot_activation_invalid")
+
+        def verify_file(
+            path: str, origin: Literal["release", "host"]
+        ) -> _Pid1UnitFileSpec:
+            pin = pins[path]
+            spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
+            if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
+                _fail("control2_boot_activation_invalid")
+            return spec
+
+        agent_fragment = verify_file(fragment, "release")
+        agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
+        helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
+        for unit in (*relay, *gateway):
+            verify_file(unit.fragment, "release")
+        agent_profile = _Pid1UnitFileProfile(
+            unit_name,
+            next(
+                role.sha256 for role in release.payloads if role.role == "systemd_units"
+            ),
+            agent_fragment,
+            agent_drop_ins,
+        )
+        _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
+        agent_view = _Pid1UnitViewAttestation(
+            boot_id,
+            release,
+            runner,
+            agent_profile,
+            tuple(pins[path].identity for path in (fragment, *drop_ins)),
+        )
+        agent_state = manager.unit_state(
+            OpenAICanaryInstalledUnit(unit_name, fragment, drop_ins), deadline
+        )
+        if (agent_state.active, agent_state.substate) != (
+            "inactive",
+            "dead",
+        ) or agent_state.job_present:
+            _fail("control2_boot_activation_invalid")
+
+        if cancelled.is_set():
+            _fail("control2_boot_activation_invalid")
+        source = _RootRegistryAgentStartSource(
+            registry, plan.request, profile, binding, parent_fd, home_parent
+        )
+        service._host.reconcile(participants)
+        _pid1_now(deadline)
+        _require_control2_pidfd(peer_fd, peer.pid)
+        if cancelled.is_set():
+            _fail("control2_boot_activation_invalid")
+        _record_installed_v1_boot_witness(runtime_fd, boot_id, approved_sha256)
+        receipt = journal.consume(approval, expected_approved_sha256=approved_sha256)
+        proof = _run_prepared_v1_boot_activation(
+            service,
+            source,
+            receipt,
+            listener,
+            preparation_sha256=inputs_sha256,
+            pid1_owner=manager_owner,
+            agent_view=agent_view,
+            relay_units=relay,
+            gateway_units=gateway,
+            gateway_helper=helper,
+            mcp_peer=peer,
+            mcp_pidfd=peer_fd,
+            runtime_directory=runtime,
+            broker_group=broker_group,
+            native_executable_mode=executable_mode,
+            staged_auth_sha256=staged_auth_sha256,
+            deadline_ns=deadline,
+            start_guard=partial(
+                _installed_v1_start_effect, service, cancelled, peer_fd
+            ),
+        )
+    return _RootNativeCompletion(proof, receipt, profile, backend_account_sha256)
+
+
+def run_installed_control2(
+    manifest: bytes, payload_version: str
+) -> _RootNativeCanaryProof | None:
+    """Run the verified broker endpoint with admission initially closed."""
+    process = _NativePid1ProcessOperations()
+    if (
+        os.geteuid() != 0
+        or os.getegid() != 0
+        or "DBUS_SYSTEM_BUS_ADDRESS" in os.environ
+        or process.read_enforcing() is not True
+    ):
+        _fail("service_invocation_invalid")
+    with (
+        process.lease_proc_root() as proc_root,
+        process.lease_proc_pid(proc_root, os.getpid()) as self_proc,
+    ):
+        if (
+            process.read_proc_label(self_proc)
+            != b"system_u:system_r:the_hive_home_broker_t:s0"
+        ):
+            _fail("service_invocation_invalid")
+    release = decode_control_release_v2(manifest, payload_version)
+    host = FleetRootRuntimeHost()
+    with process.lease_system_root() as root_fd:
+        preparation = read_v1_boot_preparation(root_fd)
+    participants = (
+        _installed_boot_participants(preparation[2]) if preparation is not None else ()
+    )
+    generation = participants[0].generation if participants else 1
+    admission = legacy_admission_identity(preparation[2]) if preparation is not None else None
+    with lease_agent_start_listener(admission) as listener, ExitStack() as cleanup:
+        service = HomeBrokerControlService(
+            host, generation, release, _control2_only=True
+        )
+        cleanup.callback(service.close)
+        stopping = closed_after_activation = False
+        cancelled = Event()
+
+        def stop(*_args: object) -> bool:
+            nonlocal stopping
+            stopping = True
+            with host._lock:
+                cancelled.set()
+            service.close()
+            return GLib.SOURCE_REMOVE
+
+        for signum in (signal.SIGTERM, signal.SIGINT):
+            source = GLib.unix_signal_source_new(signum)
+            cleanup.callback(source.destroy)
+            source.set_callback(stop)
+            source.attach()
+        if preparation is None:
+            service.run()
+            if not stopping:
+                _fail("service_disconnected")
+            return None
+
+        def close_after_activation() -> bool:
+            nonlocal closed_after_activation
+            if not stopping:
+                closed_after_activation = True
+                stop()
+            return GLib.SOURCE_REMOVE
+
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            activation = workers.submit(
+                _run_installed_v1_activation,
+                service,
+                listener,
+                *preparation,
+                participants,
+                cancelled,
+            )
+            activation.add_done_callback(
+                lambda _finished: GLib.idle_add(close_after_activation)
+            )
+            try:
+                service.run()
+                if not stopping:
+                    _fail("service_disconnected")
+            finally:
+                with host._lock:
+                    cancelled.set()
+                service.close()
+            try:
+                completion = activation.result()
+            except Exception as error:
+                _report_control2_failure(error)
+                raise
+            if not closed_after_activation:
+                _fail("control2_native_completion_interrupted")
+    _publish_v1_native_completion(completion)
+    return completion.proof
 
 
 __all__ = (

@@ -16,6 +16,8 @@ import secrets
 import stat
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from typing import Mapping
@@ -328,6 +330,14 @@ class LocalFleetHomeV2Filesystem:
     def write_file_at(
         self, parent_fd: int, name: str, data: bytes, mode: int, uid: int, gid: int
     ) -> None:
+        with self.lease_written_file_at(parent_fd, name, data, mode, uid, gid):
+            pass
+
+    @contextmanager
+    def lease_written_file_at(
+        self, parent_fd: int, name: str, data: bytes, mode: int, uid: int, gid: int
+    ) -> Iterator[int]:
+        """Keep the newly written inode open for a caller's publication check."""
         try:
             file_fd = os.open(
                 name,
@@ -363,6 +373,8 @@ class LocalFleetHomeV2Filesystem:
             raise
         except OSError as exc:
             raise FleetHomeV2CutoverError("fleet_home_v2_stage_invalid") from exc
+        else:
+            yield file_fd
         finally:
             os.close(file_fd)
 

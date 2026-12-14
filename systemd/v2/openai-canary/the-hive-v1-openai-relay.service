@@ -1,0 +1,24 @@
+[Unit]
+Description=The Hive GPT1 canary HTTPS relay
+BindsTo=the-hive-v1-openai-relay.socket
+After=the-hive-v1-openai-relay.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+DynamicUser=yes
+Sockets=the-hive-v1-openai-relay.socket
+LoadCredential=v1-openai-binding:/run/the-hive-home-broker/v1-openai-relay.json
+WorkingDirectory=/var/empty
+ExecStart=/usr/libexec/the-hive-v1-openai-relay
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+SocketBindDeny=any
+CapabilityBoundingSet=
+AmbientCapabilities=

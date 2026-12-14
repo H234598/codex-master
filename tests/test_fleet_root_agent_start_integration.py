@@ -1,0 +1,3812 @@
+"""Private wire integration. No real PID1 authority, SELinux policy or unit starts."""
+
+from array import array
+from concurrent.futures import Future, ThreadPoolExecutor
+from contextlib import ExitStack, contextmanager, nullcontext
+from dataclasses import replace
+from datetime import UTC, datetime, timedelta
+from hashlib import sha256
+import fcntl
+import json
+import os
+from pathlib import Path
+from queue import Empty, Queue
+import select
+import socket
+import subprocess
+import sys
+from threading import Event, Lock, Thread
+from time import monotonic_ns
+from types import SimpleNamespace
+
+import dbus
+from dbus.lowlevel import (
+    HANDLER_RESULT_HANDLED,
+    MESSAGE_TYPE_METHOD_CALL,
+    MethodCallMessage,
+)
+from dbus.mainloop import NULL_MAIN_LOOP
+from dbus.mainloop.glib import DBusGMainLoop
+from gi.repository import GLib
+import pytest
+
+from the_hive import fleet_agent_stdio_v2 as root_stdio
+from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
+from the_hive import fleet_home_broker_seqpacket as seqpacket
+from the_hive import fleet_openai_canary_boot as boot_scope
+from the_hive import fleet_root_system_bus as system_bus
+from the_hive import fleet_v1_boot_owner as boot_owner
+from the_hive import fleet_v1_boot_preparation as boot_preparation
+from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.fleet_home_broker_client import (
+    AgentStartExpectation,
+    receive_attested_agent_start,
+)
+from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_home_broker_linux import FdStat, PidfdIdentity
+from the_hive.fleet_home_broker_protocol import (
+    AgentStartClaim,
+    AgentStartCodexSelection,
+    AgentStartExecutablePin,
+    ChpbMessageKind,
+    DirectoryIdentity,
+    encode_chpb_message,
+)
+from the_hive.fleet_root_runtime_host import (
+    RootHostParticipant,
+    RootHostParticipantBinding,
+)
+
+from test_dynamic_teamlead_a3_registry import (
+    _fleet_bytes,
+    _root_store,
+    _write_private_fixture,
+)
+from test_dynamic_teamlead_coordinator import (
+    profile_binding,
+    snapshot as registry_snapshot,
+    teamlead_request,
+)
+from test_dynamic_teamlead_systemd_dbus import (
+    JOB_PATH,
+    MANAGER,
+    MANAGER_PATH,
+    MCS,
+    PROPERTIES,
+    SYSTEMD,
+    UNIT,
+    UNIT_PATH,
+    PrivateManager,
+    reply_active_state,
+)
+from test_fleet_control_release_v2 import SPEC
+from test_fleet_home_broker_client_seqpacket import _agent_transport
+from test_fleet_home_broker_linux import FakeOperations
+from test_fleet_root_system_bus import (
+    GENERATION,
+    INVOCATION,
+    PID1_DROP_INS,
+    PID1_FRAGMENT,
+    Pid1ProcessOperations,
+    Pid1RawReply,
+    reconciled_host,
+)
+from test_fleet_root_system_bus import private_bus as private_bus
+
+
+_UNIT_INTERFACE = SYSTEMD + ".Unit"
+_SERVICE_INTERFACE = SYSTEMD + ".Service"
+_GROUP = f"/system.slice/{UNIT}"
+_CGROUP = (9, 10)
+_PID = os.getpid()
+_UID = os.getuid()
+_GID = os.getgid()
+_START_TICKS = system_bus._parse_stat(Path("/proc/self/stat").read_bytes())
+_GATEWAY_UNIT = "hive-private-gateway.service"
+_GATEWAY_PATH = MANAGER_PATH + "/unit/hive_2dprivate_2dgateway_2eservice"
+_GATEWAY_GROUP = f"/system.slice/{_GATEWAY_UNIT}"
+_GATEWAY_LABEL = b"system_u:system_r:the_hive_control_t:s0"
+_GATEWAY_GROUPS = tuple(sorted(set(os.getgroups()) | {_GID}))
+_ACTIVATION_ID = "1" * 32
+_CLAIM = AgentStartClaim("CHPB/2", ChpbMessageKind.AGENT_START_CLAIM, "d" * 32)
+_EXECUTABLE = AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64)
+_FOREIGN_CLIENT = """
+from array import array
+import os
+import socket
+import sys
+
+with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as peer:
+    peer.settimeout(3)
+    peer.connect(chr(0) + sys.argv[1])
+    peer.sendall(bytes.fromhex(sys.argv[2]))
+    try:
+        data, control, flags, _ = peer.recvmsg(4096, socket.CMSG_SPACE(16), socket.MSG_CMSG_CLOEXEC)
+    except ConnectionResetError:
+        data, control, flags = b"", [], 0
+    for level, kind, payload in control:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            rights = array("i")
+            rights.frombytes(payload)
+            for fd in rights:
+                os.close(fd)
+    assert not data and not control and not flags & socket.MSG_CTRUNC
+    print("no reply")
+"""
+
+
+def _pidfd_key(fd):
+    observed = os.fstat(fd)
+    return observed.st_dev, observed.st_ino
+
+
+class _PrivateStartManager(PrivateManager):
+    def __init__(self, path, pidfd_key):
+        mainloop = DBusGMainLoop()
+        self.manager = dbus.bus.BusConnection(path, mainloop=mainloop)
+        self.client = dbus.bus.BusConnection(path, mainloop=mainloop)
+        self.observer = dbus.bus.BusConnection(path, mainloop=NULL_MAIN_LOOP)
+        self.owner = str(self.manager.get_unique_name())
+        self.job_sender = str(self.client.get_unique_name())
+        self.observer_sender = str(self.observer.get_unique_name())
+        assert len({self.owner, self.job_sender, self.observer_sender}) == 3
+        assert (
+            self.manager.request_name(SYSTEMD)
+            == dbus.bus.REQUEST_NAME_REPLY_PRIMARY_OWNER
+        )
+        self.calls = Queue()
+        self.observe_errors = []
+        self.observe_methods = []
+        self.reference_held = False
+        self.started_us = None
+        self.pidfd_key = pidfd_key
+        self.gateway_started_us = None
+        self.gateway_methods = []
+        self.manager.add_message_filter(self._record)
+
+    def _record(self, connection, message):
+        if (
+            message.get_type() != MESSAGE_TYPE_METHOD_CALL
+            or message.get_sender() != self.observer_sender
+        ):
+            if (
+                message.get_type() == MESSAGE_TYPE_METHOD_CALL
+                and message.get_sender() == self.job_sender
+                and message.get_member() == "StartUnit"
+            ):
+                self.started_us = monotonic_ns() // 1000
+            return super()._record(connection, message)
+        try:
+            self._answer_observer(message)
+        except Exception as exc:
+            self.observe_errors.append(exc)
+        return HANDLER_RESULT_HANDLED
+
+    def _answer_observer(self, request):
+        assert request.get_destination() == self.owner
+        method = request.get_member()
+        arguments = request.get_args_list(byte_arrays=True)
+        signature = request.get_signature()
+        if self.gateway_started_us is not None and (
+            request.get_path() == _GATEWAY_PATH
+            or (method == "GetUnit" and arguments == [_GATEWAY_UNIT])
+            or (method == "GetUnitByPIDFD" and not self.reference_held)
+        ):
+            self._answer_gateway(request, method, signature, arguments)
+            return
+        self.observe_methods.append(method)
+        if method == "Get":
+            assert self.reference_held
+            assert (request.get_path(), request.get_interface(), signature) == (
+                UNIT_PATH,
+                PROPERTIES,
+                "ss",
+            )
+            started = self.started_us is not None
+            value = {
+                (_UNIT_INTERFACE, "Id"): dbus.String(UNIT, variant_level=1),
+                (_UNIT_INTERFACE, "LoadState"): dbus.String("loaded", variant_level=1),
+                (_UNIT_INTERFACE, "ActiveState"): dbus.String(
+                    "active" if started else "inactive", variant_level=1
+                ),
+                (_UNIT_INTERFACE, "InvocationID"): dbus.ByteArray(
+                    INVOCATION if started else b"", variant_level=1
+                ),
+                (_UNIT_INTERFACE, "FragmentPath"): dbus.String(
+                    PID1_FRAGMENT, variant_level=1
+                ),
+                (_UNIT_INTERFACE, "DropInPaths"): dbus.Array(
+                    PID1_DROP_INS, signature="s", variant_level=1
+                ),
+                (_UNIT_INTERFACE, "NeedDaemonReload"): dbus.Boolean(
+                    False, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "MainPID"): dbus.UInt32(_PID, variant_level=1),
+                (_SERVICE_INTERFACE, "ControlGroup"): dbus.String(
+                    _GROUP, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "ExecMainStartTimestampMonotonic"): dbus.UInt64(
+                    self.started_us or 0, variant_level=1
+                ),
+            }[tuple(arguments)]
+            self.reply(request, "v", value)
+            return
+        assert (request.get_path(), request.get_interface()) == (MANAGER_PATH, MANAGER)
+        if method == "GetUnitByPIDFD":
+            assert self.reference_held and self.started_us is not None
+            assert signature == "h"
+            (received,) = arguments
+            fd = received.take()
+            try:
+                assert _pidfd_key(fd) == self.pidfd_key
+            finally:
+                os.close(fd)
+            self.reply(request, "osay", UNIT_PATH, UNIT, dbus.ByteArray(INVOCATION))
+            return
+        assert signature == "s" and arguments == [UNIT]
+        if method == "RefUnit":
+            assert not self.reference_held
+            self.reference_held = True
+            self.reply(request)
+        elif method == "UnrefUnit":
+            assert self.reference_held
+            self.reference_held = False
+            self.reply(request)
+        else:
+            assert method == "GetUnit" and self.reference_held
+            self.reply(request, "o", UNIT_PATH)
+
+    def _answer_gateway(self, request, method, signature, arguments):
+        self.gateway_methods.append(method)
+        if method == "Get":
+            assert request.get_interface() == PROPERTIES and signature == "ss"
+            value = {
+                (_UNIT_INTERFACE, "Id"): dbus.String(_GATEWAY_UNIT, variant_level=1),
+                (_UNIT_INTERFACE, "InvocationID"): dbus.ByteArray(
+                    INVOCATION, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "MainPID"): dbus.UInt32(_PID, variant_level=1),
+                (_SERVICE_INTERFACE, "ControlGroup"): dbus.String(
+                    _GATEWAY_GROUP, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "ExecMainStartTimestampMonotonic"): dbus.UInt64(
+                    self.gateway_started_us, variant_level=1
+                ),
+            }[tuple(arguments)]
+            self.reply(request, "v", value)
+            return
+        assert request.get_path() == MANAGER_PATH and request.get_interface() == MANAGER
+        if method == "GetUnit":
+            assert signature == "s" and arguments == [_GATEWAY_UNIT]
+            self.reply(request, "o", _GATEWAY_PATH)
+            return
+        assert method == "GetUnitByPIDFD" and signature == "h"
+        (received,) = arguments
+        fd = received.take()
+        try:
+            assert _pidfd_key(fd) == self.pidfd_key
+        finally:
+            os.close(fd)
+        self.reply(
+            request, "osay", _GATEWAY_PATH, _GATEWAY_UNIT, dbus.ByteArray(INVOCATION)
+        )
+
+    def close(self):
+        for bus in (self.observer, self.client, self.manager):
+            if bus.get_is_connected():
+                bus.close()
+
+
+class _ObserverConnection:
+    """Only the fake PID1 credentials are supplied out of band in this fixture."""
+
+    def __init__(self, manager):
+        self.bus = manager.observer
+        self.owner = manager.owner
+        self.names = []
+        self.closes = 0
+        self.fail_close = False
+
+    def send_message_with_reply_and_block(self, request, timeout):
+        method = request.get_member()
+        assert method != "GetConnectionCredentials"
+        if request.get_destination() == "org.freedesktop.DBus":
+            if method in {"GetConnectionUnixProcessID", "GetConnectionUnixUser"}:
+                assert request.get_signature() == "s"
+                if request.get_args_list() == [self.owner]:
+                    value = dbus.UInt32(
+                        1 if method == "GetConnectionUnixProcessID" else 0
+                    )
+                    return Pid1RawReply("org.freedesktop.DBus", "u", (value,))
+            if method == "GetConnectionSELinuxSecurityContext":
+                return Pid1RawReply(
+                    "org.freedesktop.DBus", "ay", (dbus.ByteArray(_GATEWAY_LABEL),)
+                )
+        reply = self.bus.send_message_with_reply_and_block(request, timeout)
+        if method == "GetNameOwner":
+            if request.get_args_list() == [SYSTEMD]:
+                self.names.append(tuple(map(str, reply.get_args_list())))
+        return reply
+
+    def close(self):
+        self.closes += 1
+        self.bus.close()
+        if self.fail_close:
+            raise OSError("observer teardown could not be confirmed")
+
+
+class _ObserverProcess(Pid1ProcessOperations):
+    def __init__(self):
+        super().__init__()
+        self._next_fd = 10_000
+        self.process_fields = [(_START_TICKS, _UID, _GID, _GROUP)] * 2
+        self.stats = [_CGROUP, _CGROUP]
+
+    def observe_gateway(self):
+        self.process_fields[:0] = [(_START_TICKS, _UID, _GID, _GATEWAY_GROUP)] * 2
+        self.stats[:0] = [_CGROUP, _CGROUP]
+        self.alive[:0] = [True, True]
+
+    def read_proc_label(self, fd):
+        assert fd in self.open_fds
+        return _GATEWAY_LABEL
+
+    def read_proc_groups(self, fd):
+        assert fd in self.open_fds
+        return _GATEWAY_GROUPS
+
+    def require_alive(self, pidfd):
+        # The gateway reader uses a native pidfd leased by the qualifier.
+        if pidfd in self.open_fds:
+            return super().require_alive(pidfd)
+        poller = select.poll()
+        poller.register(pidfd, select.POLLIN)
+        assert not poller.poll(0)
+
+    @contextmanager
+    def lease_pidfd(self, pid):
+        assert pid == _PID
+        self.pids.append(pid)
+        fd = os.pidfd_open(pid)
+        self.open_fds.add(fd)
+        try:
+            yield fd
+        finally:
+            os.close(fd)
+            self.open_fds.remove(fd)
+
+
+class _SocketProcess(FakeOperations):
+    def __init__(self, pidfd_key):
+        super().__init__(
+            cgroup_stat=FdStat(*_CGROUP, 0o40755, _UID, _GID),
+            proc_control_group=_GROUP,
+            pid1_unit_name=UNIT,
+            pid1_control_group=_GROUP,
+            pid1_unit_generation=GENERATION,
+            pid1_invocation_id=INVOCATION.hex(),
+            peer_mcs_pair=MCS,
+            pid_identity=PidfdIdentity(_PID, _START_TICKS),
+            proc_fd_value=20_000,
+            cgroup_fd_value=20_001,
+        )
+        self.pidfd_key = pidfd_key
+        self.socket_pidfds = set()
+
+    def pidfd_reuse_check(self, pidfd, pid, proc_fd, cgroup_fd, identity):
+        assert pid == _PID and _pidfd_key(pidfd) == self.pidfd_key
+        assert not os.get_inheritable(pidfd)
+        self.socket_pidfds.add(pidfd)
+        return super().pidfd_reuse_check(pidfd, pid, proc_fd, cgroup_fd, identity)
+
+
+@pytest.fixture
+def attempt_authority(private_bus):
+    if not _UID or not _GID:
+        pytest.skip(
+            "native SO_PEERCRED integration requires an unprivileged user/group"
+        )
+    pidfd = os.pidfd_open(_PID)
+    try:
+        private_manager = _PrivateStartManager(private_bus.address, _pidfd_key(pidfd))
+        loop = GLib.MainLoop()
+        ready = Event()
+        GLib.idle_add(ready.set)
+        dispatcher = Thread(target=loop.run, daemon=True)
+        dispatcher.start()
+        try:
+            assert ready.wait(2)
+            yield private_manager
+        finally:
+            private_manager.close()
+            loop.quit()
+            dispatcher.join(2)
+            assert not dispatcher.is_alive()
+            assert not private_manager.observe_errors
+    finally:
+        os.close(pidfd)
+
+
+def _fd_stat(fd):
+    return _observed_stat(os.fstat(fd))
+
+
+def _observed_stat(observed):
+    return FdStat(
+        observed.st_dev,
+        observed.st_ino,
+        observed.st_mode,
+        observed.st_uid,
+        observed.st_gid,
+    )
+
+
+class _PreparedStartSource:
+    def __init__(self, selection, parent):
+        self.selection = selection
+        self.parent = parent
+        self.binding_reads = 0
+        self.parent_closes = []
+        self.after_preparation = lambda selection: selection
+
+    @contextmanager
+    def lease_current_selection(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        yield
+
+    def verify_current_selection(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+
+    def read_current_binding(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        self.binding_reads += 1
+        if self.binding_reads > 1:
+            return self.after_preparation(self.selection)
+        return self.selection
+
+    @contextmanager
+    def lease_home_parent(self, *, deadline_ns):
+        assert monotonic_ns() < deadline_ns
+        fd = os.open(self.parent, os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        observed = _fd_stat(fd)
+        try:
+            yield fd, DirectoryIdentity(observed.dev, observed.ino, observed.mode)
+        finally:
+            os.close(fd)
+            self.parent_closes.append(fd)
+
+
+def _assert_no_agent_start_reply(client):
+    readable = select.poll()
+    readable.register(client, select.POLLIN)
+    assert readable.poll(3_000)
+    try:
+        data, ancillary, *_ = client.recvmsg(
+            4096, socket.CMSG_SPACE(4), socket.MSG_DONTWAIT | socket.MSG_CMSG_CLOEXEC
+        )
+    except ConnectionResetError:
+        return
+    for level, kind, payload in ancillary:
+        if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
+            rights = array("i")
+            rights.frombytes(payload)
+            for fd in rights:
+                os.close(fd)
+    assert data == b"" and ancillary == [], "a revoked claim received a packet or FD"
+
+
+def _on_dispatch(callback, *args, **kwargs):
+    future = Future()
+
+    def run():
+        try:
+            assert GLib.MainContext.default().is_owner()
+            future.set_result(callback(*args, **kwargs))
+        except BaseException as exc:
+            future.set_exception(exc)
+        return GLib.SOURCE_REMOVE
+
+    GLib.idle_add(run)
+    return future.result(timeout=3)
+
+
+def test_installed_boot_preparation_is_bound_to_the_independent_journal(monkeypatch):
+    inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+        state_root_identity=[1, 21],
+        state_lock_identity=[1, 22],
+    )
+    approved_sha = "b" * 64
+    raw = boot_preparation.encode_v1_boot_preparation(approved_sha, inputs)
+    expected_approved_sha, preparation_sha, read_inputs = boot_preparation._decode(raw)
+    assert expected_approved_sha == approved_sha and read_inputs == inputs
+    with pytest.raises(boot_preparation.V1BootPreparationError):
+        boot_preparation._decode(raw + b"\n")
+    assert preparation_sha != boot_preparation.v1_boot_inputs_sha256(
+        {**inputs, "broker_group": 22}
+    )
+    participants = system_bus._installed_boot_participants(read_inputs)
+    assert tuple(item.participant for item in participants) == tuple(
+        RootHostParticipant
+    )
+    with pytest.raises(system_bus.RootSystemBusError):
+        system_bus._installed_boot_participants(
+            {**inputs, "participants": {"runner_units": 7}}
+        )
+
+    boot_id = "00000000-0000-0000-0000-000000000001"
+    binding = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        boot_id,
+        SPEC,
+        1,
+        7,
+        "c" * 64,
+        teamlead_request(reasoning="low").agent_id,
+        preparation_sha256="d" * 64,
+    )
+
+    class Journal:
+        def __init__(self, path, *, owner):
+            assert path == system_bus._V1_BOOT_STATE_ROOT
+            assert owner.root_identity == (1, 21) and owner.lock_identity == (1, 22)
+
+        def read_approved_binding(self, release, *, boot_id, expected_approved_sha256):
+            assert (
+                release is SPEC
+                and boot_id == binding.boot_id
+                and expected_approved_sha256 == approved_sha
+            )
+            return binding
+
+    def reject_registry(*_args, **_kw):
+        pytest.fail("the unmatched preparation reached the Registry")
+
+    monkeypatch.setattr(activation_journal, "_V2InstallActivationJournal", Journal)
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: boot_id)
+    monkeypatch.setattr(system_bus, "RootFleetV2RegistryStore", reject_registry)
+    service = SimpleNamespace(_release=SPEC, _host=system_bus.FleetRootRuntimeHost())
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+    ):
+        system_bus._run_installed_v1_activation(
+            service,
+            object(),
+            approved_sha,
+            preparation_sha,
+            read_inputs,
+            participants,
+            Event(),
+        )
+    assert not service._host.snapshot().reconciled
+
+
+def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatch):
+    from the_hive.usage_snapshot import UsageEvidenceV2
+
+    monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
+
+    def reject_state(*_args, **_kwargs):
+        pytest.fail("the owner opened Root state without fresh GPT1 quota")
+
+    monkeypatch.setattr(activation_journal, "_V2InstallActivationJournal", reject_state)
+    pending = object.__new__(PendingStartBinding)
+    with pytest.raises(
+        system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+    ):
+        boot_owner.prepare_installed_v1_boot(
+            host=reconciled_host(),
+            owner=object(),
+            expected_manifest_sha256="a" * 64,
+            activation_id="b" * 32,
+            pending=pending,
+            home_parent=object(),
+            profile=profile_binding(profile_id="GPT1"),
+            usage=UsageEvidenceV2((), "unavailable", None, None),
+            staged_auth=object(),
+            queen_mcp_peer=object(),
+            broker_group=17,
+            vendor_drop_in=None,
+            deadline_ns=monotonic_ns() + 2_000_000_000,
+        )
+
+
+@pytest.mark.parametrize("legacy_drift", [None, "occupied-admission", "changed-registry"])
+def test_install_owner_holds_the_real_package_and_legacy_locks(
+    tmp_path, monkeypatch, legacy_drift
+):
+    from the_hive import fleet_home_broker_selection_v2 as selection
+    from test_fleet_home_broker_selection_v2 import _legacy_source, _source_pin
+
+    legacy, _, raw = _legacy_source(tmp_path)
+    pin = _source_pin(selection, legacy, raw)
+    journal_path = tmp_path / ".install-v2"
+    journal_path.mkdir()
+    install = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    competing = os.open(journal_path, os.O_RDONLY | os.O_DIRECTORY)
+    admission = tmp_path / "locks" / "spawn-admission.lock"
+    monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((install, journal_path.name)))
+    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: pin)
+    monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", lambda *_: None)
+    if legacy_drift == "changed-registry":
+        (legacy / "registry.json").write_bytes(raw + b" ")
+
+    try:
+        if legacy_drift:
+            with admission.open("rb") as contender:
+                if legacy_drift == "occupied-admission":
+                    fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                with pytest.raises(
+                    system_bus.RootSystemBusError,
+                    match="control2_boot_activation_selection_mismatch",
+                ), boot_owner._require_installed_v1_selection(
+                    install, "release", "boot", "registry", {}
+                ):
+                    pytest.fail("the install owner accepted a stale Legacy observation")
+        else:
+            with boot_owner._require_installed_v1_selection(
+                install, "release", "boot", "registry", {}
+            ):
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
+                    with lock_path.open("rb") as contender, pytest.raises(BlockingIOError):
+                        fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        fcntl.flock(competing, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        for lock_path in (admission, legacy / "mutation.lock", legacy / "registry.lock"):
+            with lock_path.open("rb") as contender:
+                fcntl.flock(contender, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    finally:
+        os.close(competing)
+        os.close(install)
+
+
+@pytest.mark.parametrize(
+    "state,events",
+    [
+        ("fresh", ["approve", "read-approved", "publish-config"]),
+        ("journal-only", ["approve", "read-approved", "publish-config"]),
+        ("configured", ["read-approved", "publish-config"]),
+        ("consumed", ["approve", "read-approved"]),
+        ("different-config", []),
+        ("spent-in-this-boot", []),
+        ("wrong-selected-stage", []),
+        ("wrong-legacy-admission", []),
+        ("registry-changed-after-preview", []),
+        ("legacy-drift-before-approval", []),
+        ("legacy-drift-before-config", ["approve", "read-approved"]),
+    ],
+)
+def test_install_owner_publishes_only_the_bound_boot_preparation(
+    monkeypatch, tmp_path, state, events
+):
+    boot_id = "00000000-0000-0000-0000-000000000001"
+    lock = tmp_path / ".hive-state.lock"
+    lock.touch()
+    journal_path = tmp_path / activation_journal._JOURNAL
+    journal_path.touch()
+    state_stat, lock_stat, journal_stat = (
+        path.stat() for path in (tmp_path, lock, journal_path)
+    )
+    owner = activation_journal._InstallJournalOwner(
+        0, (state_stat.st_dev, state_stat.st_ino), (lock_stat.st_dev, lock_stat.st_ino)
+    )
+    runtime = DirectoryIdentity(1, 23, 0o40750)
+    inputs = dict.fromkeys(system_bus._V1_BOOT_FIELDS)
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+        state_root_identity=list(owner.root_identity),
+        state_lock_identity=list(owner.lock_identity),
+        legacy_admission=[1, 23, 1000, 1000],
+        runtime_directory={"dev": 1, "ino": 23, "mode": 0o40750},
+        broker_group=17,
+        credential_binding_id="hmac-sha256:" + "d" * 64,
+        identity={"mcs_pair": "c17,c83"},
+        home={"dev": 1, "ino": 92, "mode": 0o40700},
+        staged_auth_sha256="e" * 64,
+        backend_account_sha256="f" * 64,
+        mcp_peer={
+            "pid": 17,
+            "uid": 1000,
+            "gid": 1000,
+            "pidfs_device": 1,
+            "pidfs_inode": 24,
+        },
+    )
+    registry_bytes = _fleet_bytes(registry_snapshot())
+    binding = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        boot_id,
+        SPEC,
+        1,
+        7,
+        sha256(registry_bytes).hexdigest(),
+        teamlead_request(reasoning="low").agent_id,
+        preparation_sha256=boot_preparation.v1_boot_inputs_sha256(inputs),
+    )
+    monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
+    approved_sha = sha256(
+        activation_journal._activation_journal_bytes(owner, binding, consumed=False)
+    ).hexdigest()
+    preparation = boot_preparation.encode_v1_boot_preparation(approved_sha, inputs)
+    calls = []
+    locked = False
+
+    class Store:
+        @property
+        def _state(self):
+            return self
+
+        @contextmanager
+        def existing_pinned_locked(self, identity, *, exclusive, nonblocking):
+            nonlocal locked
+            assert identity == owner.lock_identity and exclusive and nonblocking
+            assert not locked
+            locked = True
+            try:
+                yield
+            finally:
+                locked = False
+
+        def _read_private_bytes_locked(self, relative, *, max_bytes):
+            assert locked and str(relative) == "registry.json"
+            if state == "registry-changed-after-preview":
+                return _fleet_bytes(registry_snapshot(generation=8))
+            return registry_bytes
+
+        def publish_initial_approval(
+            self, actual, *, expected_approved_sha256, _lock_held=False,
+            _before_publication=None,
+        ):
+            if state != "registry-changed-after-preview":
+                assert locked and _lock_held
+            assert actual == binding and expected_approved_sha256 == approved_sha
+            if state in {"journal-only", "consumed"}:
+                calls.append("approve")
+                raise activation_journal._InstallActivationError(
+                    "install_activation_journal_exists"
+                )
+            assert _before_publication is not None
+            _before_publication()
+            calls.append("approve")
+
+        def confirm_durable_approval(
+            self, actual, *, expected_approved_sha256, _lock_held=False
+        ):
+            if state != "registry-changed-after-preview":
+                assert locked and _lock_held
+            assert actual == binding
+            assert expected_approved_sha256 == approved_sha
+            calls.append("read-approved")
+            if state == "consumed":
+                raise activation_journal._InstallActivationError(
+                    "install_activation_approval_mismatch"
+                )
+            return journal_stat.st_dev, journal_stat.st_ino
+
+    def install(root_fd, assets, owner_ids, *, before_publication):
+        assert root_fd == runtime_fd and owner_ids == (0, 0)
+        if state != "registry-changed-after-preview":
+            assert locked
+        (asset,) = assets
+        assert asset.member.data == preparation and asset.member.mode == 0o400
+        assert asset.target == "/etc/the-hive/home-broker/v1-boot.json"
+        assert asset.selinux_context == b"system_u:object_r:the_hive_home_broker_config_t:s0"
+        before_publication(asset, runtime_fd, "staged", (1, 2))
+        calls.append("publish-config")
+        return (asset_pin,)
+
+    monkeypatch.setattr(
+        activation_journal, "_V2InstallActivationJournal", lambda *_a, **_kw: Store()
+    )
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot_id)
+    monkeypatch.setattr(system_bus, "pidfs_identity", lambda _: (1, 24))
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_: None)
+    asset_pin = object()
+    monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
+    if state == "configured":
+        present = boot_preparation._decode(preparation)
+    elif state == "different-config":
+        present = boot_preparation._decode(
+            boot_preparation.encode_v1_boot_preparation("e" * 64, inputs)
+        )
+    else:
+        present = None
+    monkeypatch.setattr(boot_owner, "read_v1_boot_preparation", lambda _: present)
+    @contextmanager
+    def verify_selection(*_args, publish=False):
+        assert publish
+        if state == "wrong-selected-stage":
+            raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+
+        def verify_legacy_source():
+            if state == "legacy-drift-before-approval" or (
+                state == "legacy-drift-before-config" and "read-approved" in calls
+            ):
+                raise system_bus.RootSystemBusError("control2_boot_activation_selection_mismatch")
+
+        legacy = SimpleNamespace(
+            admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
+            owner=(1000, 1000),
+        )
+        yield verify_legacy_source, legacy, 19
+
+    def publish_mount(destination_fd, source_fd, identity):
+        assert destination_fd == runtime_fd and source_fd == 19 and locked
+        assert identity == (1, 23, 1000, 1000)
+
+    def obsolete_alias(*_args):
+        pytest.fail("the install owner followed the legacy path instead of using its lease")
+
+    monkeypatch.setattr(boot_owner, "publish_admission_mount", publish_mount, raising=False)
+    monkeypatch.setattr(boot_owner, "_publish_legacy_admission_alias", obsolete_alias, raising=False)
+    monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", verify_selection)
+    if state == "spent-in-this-boot":
+        (tmp_path / system_bus._V1_BOOT_WITNESS).touch()
+    runtime_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        def lease(operation, *args):
+            if operation is os.open:
+                assert args[0] == "/proc/1/root"
+            else:
+                assert operation is system_bus._openat2
+                assert args[:2] == (runtime_fd, "var/lib/codex-master-home-broker")
+            return nullcontext(runtime_fd)
+
+        process = SimpleNamespace(
+            _lease=lease,
+            lease_pidfd=lambda _: nullcontext(17),
+        )
+        monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", lambda: process)
+        monkeypatch.setattr(
+            system_bus,
+            "_lease_installed_v1_runtime",
+            lambda *_: nullcontext((runtime_fd, runtime)),
+        )
+        errors = {
+            "consumed": activation_journal._InstallActivationError,
+            "different-config": system_bus.RootSystemBusError,
+            "spent-in-this-boot": system_bus.RootSystemBusError,
+            "wrong-selected-stage": system_bus.RootSystemBusError,
+            "wrong-legacy-admission": system_bus.RootSystemBusError,
+            "registry-changed-after-preview": system_bus.RootSystemBusError,
+            "legacy-drift-before-approval": system_bus.RootSystemBusError,
+            "legacy-drift-before-config": system_bus.RootSystemBusError,
+        }
+        error = errors.get(state)
+        with pytest.raises(error) if error else nullcontext():
+            assert (
+                boot_owner.publish_installed_v1_boot(
+                    owner=owner,
+                    binding=binding,
+                    preparation=preparation,
+                    expected_approved_sha256=approved_sha,
+                )
+                is asset_pin
+            )
+    finally:
+        os.close(runtime_fd)
+    assert calls == events
+
+
+@pytest.mark.parametrize("disconnect", [False, True])
+def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnect):
+    inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
+    inputs.update(
+        schema_version=1,
+        participants={participant.value: 7 for participant in RootHostParticipant},
+        deadline_ns=monotonic_ns() + 2_000_000_000,
+        legacy_admission=[1, 23, 1000, 1000],
+    )
+    marker = object()
+    completion = SimpleNamespace(proof=marker)
+    listener_closed = Event()
+    activation_started = Event()
+    published = []
+
+    @contextmanager
+    def listener_scope(admission):
+        assert admission == (1, 23, 1000, 1000)
+        try:
+            yield marker
+        finally:
+            listener_closed.set()
+
+    def publish(result):
+        assert listener_closed.is_set()
+        published.append(result)
+
+    class Process:
+        def read_enforcing(self):
+            return True
+
+        def lease_proc_root(self):
+            return nullcontext(1)
+
+        def lease_proc_pid(self, *_args):
+            return nullcontext(2)
+
+        def lease_system_root(self):
+            return nullcontext(3)
+
+        def read_proc_label(self, *_args):
+            return b"system_u:system_r:the_hive_home_broker_t:s0"
+
+    class Broker:
+        def __init__(self, host, generation, release, *, _control2_only):
+            assert generation == 7 and release == SPEC and _control2_only
+            assert not host.snapshot().reconciled
+            self.loop = GLib.MainLoop()
+
+        def run(self):
+            if disconnect:
+                assert activation_started.wait(1)
+            else:
+                self.loop.run()
+
+        def close(self):
+            self.loop.quit()
+
+    def activate(
+        service, listener, approved_sha, inputs_sha, data, participants, cancelled
+    ):
+        assert isinstance(service, Broker) and listener is marker
+        assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
+        assert len(participants) == len(RootHostParticipant)
+        assert system_bus.current_thread() is not system_bus.main_thread()
+        assert not GLib.MainContext.default().is_owner() and not cancelled.is_set()
+        activation_started.set()
+        return completion
+
+    monkeypatch.setattr(system_bus.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(system_bus.os, "getegid", lambda: 0)
+    monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
+    monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", Process)
+    monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
+    monkeypatch.setattr(system_bus, "lease_agent_start_listener", listener_scope)
+    monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
+    if disconnect:
+        monkeypatch.setattr(GLib, "idle_add", lambda *_args: None)
+    monkeypatch.setattr(
+        system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
+    )
+    monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
+    manifest = system_bus.encode_control_release_v2(SPEC)
+    if disconnect:
+        with pytest.raises(system_bus.RootSystemBusError, match="service_disconnected"):
+            system_bus.run_installed_control2(manifest, SPEC.payload_version)
+        assert listener_closed.is_set() and not published
+    else:
+        assert (
+            system_bus.run_installed_control2(manifest, SPEC.payload_version) is marker
+        )
+        assert published == [completion]
+
+
+def test_native_boot_bus_leaves_disconnect_cleanup_with_its_owner(monkeypatch):
+    calls = []
+    bus = SimpleNamespace(
+        set_exit_on_disconnect=lambda value: calls.append(
+            ("exit_on_disconnect", value)
+        ),
+        get_is_connected=lambda: True,
+        close=lambda: calls.append("closed"),
+    )
+    monkeypatch.setattr(system_bus.dbus, "SystemBus", lambda **_kwargs: bus)
+    with system_bus._RootAgentStartAttempt._lease_native_system_bus() as borrowed:
+        assert borrowed is bus
+        assert calls == [("exit_on_disconnect", False)]
+    assert calls == [("exit_on_disconnect", False), "closed"]
+
+
+@pytest.mark.parametrize("owns_context", (True, False))
+@pytest.mark.parametrize("finish_ingress", (True, False))
+def test_control2_dispatch_runs_only_the_selected_cleanup(
+    monkeypatch, owns_context, finish_ingress
+):
+    calls = []
+    queued = []
+    context = SimpleNamespace(
+        acquire=lambda: owns_context,
+        release=lambda: calls.append("released"),
+    )
+    monkeypatch.setattr(
+        system_bus.GLib, "MainContext", SimpleNamespace(default=lambda: context)
+    )
+    monkeypatch.setattr(system_bus.GLib, "idle_add", queued.append)
+    service = SimpleNamespace(
+        _finish_control2=lambda ingress: calls.append(("finish", ingress)),
+        _close_service=lambda failed: calls.append(("close", failed)),
+    )
+    dispatch = system_bus.HomeBrokerControlService._dispatch_control2_cleanup
+    if finish_ingress:
+        ingress = object()
+        dispatch(service, ingress)
+        expected = ("finish", ingress)
+    else:
+        dispatch(service, participant_cleanup_failed=True)
+        expected = ("close", True)
+
+    if owns_context:
+        assert not queued
+        assert calls == [expected, "released"]
+    else:
+        assert calls == []
+        (cleanup,) = queued
+        cleanup()
+        assert calls == [expected]
+
+
+@pytest.fixture
+def live_mcp_pidfd():
+    fd = os.pidfd_open(os.getpid())
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("revocation", ("signal", "closed", "deadline", "mcp-exited"))
+def test_installed_boot_revocation_prevents_new_unit_submission(
+    monkeypatch, revocation, live_mcp_pidfd
+):
+    host = reconciled_host()
+    cancelled = Event()
+    service = SimpleNamespace(
+        _host=host,
+        _active=True,
+        _closed=revocation == "closed",
+        _generation=GENERATION,
+    )
+    if revocation == "signal":
+        cancelled.set()
+    if revocation == "mcp-exited":
+
+        def exited(_self, fd):
+            assert fd == live_mcp_pidfd
+            system_bus._fail("peer_exited")
+
+        monkeypatch.setattr(
+            system_bus._NativePid1ProcessOperations, "require_alive", exited
+        )
+    submitted = []
+
+    def submit(*args):
+        submitted.append(args[3])
+        return dbus.ObjectPath("/org/freedesktop/systemd1/job/1")
+
+    manager = system_bus._Pid1BootManager(
+        SimpleNamespace(_owner=":1.1", _read=submit),
+        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
+    )
+    monkeypatch.setattr(
+        manager,
+        "unit_state",
+        lambda *_: system_bus._BootUnitState("inactive", "dead", "", False),
+    )
+    monkeypatch.setattr(manager, "lease_unit", lambda *_: nullcontext())
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.socket", "/unit", ()
+    )
+    deadline = monotonic_ns() + 2_000_000_000
+    if revocation == "deadline":
+
+        def fail_deadline(_):
+            system_bus._fail("pid1_read_deadline")
+
+        monkeypatch.setattr(system_bus, "_pid1_now", fail_deadline)
+    with pytest.raises(boot_scope._BootStartNotSubmitted):
+        with boot_scope._lease_invocation(unit, "listening", deadline, manager=manager):
+            pytest.fail("a revoked scope reached the listening unit")
+    assert not submitted
+    manager.change_unit(unit, False, deadline)
+    assert submitted == ["StopUnit"]
+
+
+def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(
+    monkeypatch, live_mcp_pidfd
+):
+    host = reconciled_host()
+    cancelled = Event()
+    service = SimpleNamespace(
+        _host=host, _active=True, _closed=False, _generation=GENERATION
+    )
+    calls = []
+
+    def request_factory(destination, path, interface, member):
+        assert destination == ":1.1" and member == "StartUnit"
+        assert (
+            path == "/org/freedesktop/systemd1"
+            and interface == "org.freedesktop.systemd1.Manager"
+        )
+
+        def append(*args, signature):
+            assert (
+                args == ("the-hive-v1-openai-relay.socket", "fail")
+                and signature == "ss"
+            )
+
+        return SimpleNamespace(append=append, get_serial=lambda: 18)
+
+    def enqueue(request, handle, *, timeout_s):
+        assert host._lock.locked() and timeout_s > 0
+        assert request.get_serial() == 18
+        calls.append("queued")
+
+        def wait_for_reply():
+            assert host._lock.acquire(blocking=False)
+            try:
+                cancelled.set()
+            finally:
+                host._lock.release()
+            reply = SimpleNamespace(
+                get_sender=lambda: ":1.1",
+                get_type=lambda: system_bus.MESSAGE_TYPE_METHOD_RETURN,
+                get_signature=lambda: "o",
+                get_reply_serial=lambda: 18,
+                get_args_list=lambda **_: [
+                    dbus.ObjectPath("/org/freedesktop/systemd1/job/1")
+                ],
+            )
+            handle(reply)
+            calls.append("reply")
+
+        return SimpleNamespace(block=wait_for_reply)
+
+    observer = SimpleNamespace(
+        _owner=":1.1", _connection=SimpleNamespace(send_message_with_reply=enqueue)
+    )
+    manager = system_bus._Pid1BootManager(
+        observer,
+        lambda: system_bus._installed_v1_start_effect(service, cancelled, live_mcp_pidfd),
+    )
+    monkeypatch.setattr(system_bus, "MethodCallMessage", request_factory)
+    monkeypatch.setattr(
+        manager,
+        "unit_state",
+        lambda *_: system_bus._BootUnitState("inactive", "dead", "", False),
+    )
+    unit = system_bus.OpenAICanaryInstalledUnit(
+        "the-hive-v1-openai-relay.socket", "/unit", ()
+    )
+    deadline = monotonic_ns() + 2_000_000_000
+    manager.change_unit(unit, True, deadline)
+    assert calls == ["queued", "reply"]
+    with pytest.raises(boot_scope._BootStartNotSubmitted):
+        manager.change_unit(unit, True, deadline)
+    assert calls == ["queued", "reply"]
+
+
+def test_installed_boot_reader_closes_parent_leases_on_interrupted_leaf_open(
+    tmp_path, monkeypatch
+):
+    (tmp_path / "etc/the-hive/home-broker").mkdir(parents=True)
+    opened = []
+    real_open = os.open
+
+    def open_until_leaf(name, *args, **kwargs):
+        if name == "v1-boot.json":
+            raise MemoryError("simulated leaf-open allocation failure")
+        fd = real_open(name, *args, **kwargs)
+        opened.append(fd)
+        return fd
+
+    fd = real_open(tmp_path, os.O_PATH | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(os, "open", open_until_leaf)
+        with pytest.raises(MemoryError):
+            boot_preparation.read_v1_boot_preparation(fd)
+        assert len(opened) == 3
+        for parent in opened:
+            with pytest.raises(OSError):
+                os.fstat(parent)
+        os.fstat(fd)
+    finally:
+        os.close(fd)
+
+
+@pytest.mark.parametrize("loss", ("successor", "disconnect"))
+def test_control2_revokes_admission_before_first_attempt(
+    private_bus, monkeypatch, loss
+):
+    host = reconciled_host()
+    broker = system_bus.HomeBrokerControlService(
+        host,
+        GENERATION,
+        SPEC,
+        private_bus_address=private_bus.address,
+        _control2_only=True,
+    )
+    observed = Event()
+    original = system_bus.HomeBrokerControlService._lose_participant
+
+    def observe_lost(service):
+        original(service)
+        if service is broker:
+            observed.set()
+
+    monkeypatch.setattr(
+        system_bus.HomeBrokerControlService, "_lose_participant", observe_lost
+    )
+    worker = Thread(target=broker.run)
+    worker.start()
+    successor = None
+    try:
+        _on_dispatch(lambda: None)
+        assert broker._control2 is None and host.snapshot().reconciled
+        if loss == "successor":
+            successor = dbus.bus.BusConnection(private_bus.address)
+            assert (
+                successor.request_name(system_bus.BUS_NAME)
+                == dbus.bus.REQUEST_NAME_REPLY_IN_QUEUE
+            )
+            broker._bus.release_name(system_bus.BUS_NAME)
+        else:
+            private_bus.process.terminate()
+            private_bus.process.wait(timeout=5)
+        assert observed.wait(3)
+        assert not broker._active and not host.snapshot().reconciled
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+        assert not broker._bus.get_is_connected()
+    finally:
+        if successor is not None:
+            successor.close()
+        broker.close()
+        worker.join(timeout=3)
+        assert not worker.is_alive()
+
+
+@pytest.mark.parametrize(
+    "drift", (None, "approval", "profile", "activation", "boot", "release", "deadline")
+)
+def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
+    deadline = monotonic_ns() + 10_000_000_000
+    principal = "tl-" + "1" * 32
+    approval = activation_journal._V1ActivationBinding(
+        "a" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        GENERATION,
+        "b" * 64,
+        principal,
+    )
+    relay = system_bus.OpenAICanaryRelayBinding(
+        approval.activation_id,
+        approval.boot_id,
+        sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
+        17,
+        deadline,
+    )
+    changes = {
+        "activation": {"activation_id": "c" * 32},
+        "boot": {"boot_id": "00000000-0000-0000-0000-000000000002"},
+        "release": {"release_manifest_sha256": "d" * 64},
+        "deadline": {"deadline_ns": deadline - 1},
+    }
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._profile = profile_binding(
+        profile_id="GPT1_API" if drift == "profile" else "GPT1"
+    )
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    attempt._source = source
+    attempt._activation_binding = None if drift == "approval" else approval
+    attempt._deadline_ns = deadline
+    attempt._enforcement = object()
+    attempt._stdio_cancelled = Event()
+    attempt._stdio = system_bus._RootV1StdioHandoff(
+        DirectoryIdentity(1, 2, 0o40750),
+        17,
+        principal,
+        replace(relay, **changes.get(drift, {})),
+        0o755,
+        "f" * 64,
+    )
+    opened = []
+    sentinel = object()
+
+    def open_stdio(*args, **kwargs):
+        opened.append((args, kwargs))
+        return sentinel
+
+    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", open_stdio)
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt,
+        "_lease_launcher_stdio",
+        lambda _self, _pending, _stdio, _relay, listener: listener,
+    )
+    pending = SimpleNamespace(logical_principal_id=principal)
+    if drift is None:
+        assert attempt._lease_stdio(pending) is sentinel
+        assert len(opened) == 1
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            attempt._lease_stdio(pending)
+        assert caught.value.code == "root_agent_openai_scope_invalid"
+        assert not opened
+
+
+@pytest.mark.parametrize("drift", (None, "bytes", "generation", "principal", "profile"))
+def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift):
+    snapshot = registry_snapshot()
+    (principal,) = snapshot.runtime_principals
+    principal = replace(principal, profile_id="GPT1", reasoning="low")
+    snapshot = replace(snapshot, runtime_principals=(principal,))
+    raw = _fleet_bytes(snapshot)
+    root = tmp_path / "pool-state"
+    root.mkdir(mode=0o700)
+    _write_private_fixture(root / ".hive-state.lock")
+    _write_private_fixture(root / "registry.json", raw)
+    store = _root_store(root)
+    activation = activation_journal._V1ActivationBinding(
+        "a" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        snapshot.generation + (drift == "generation"),
+        "b" * 64 if drift == "bytes" else sha256(raw).hexdigest(),
+        "tl-" + "7" * 32 if drift == "principal" else principal.principal_id,
+    )
+    profile = profile_binding(profile_id="GPT1_API" if drift == "profile" else "GPT1")
+    deadline = monotonic_ns() + 10**9
+    if drift is None:
+        plan = system_bus._read_approved_v1_pool_plan(
+            store, activation, profile, deadline_ns=deadline
+        )
+        assert plan.principal == principal
+        assert plan.profile_binding is profile
+        assert (plan.request.model, plan.request.reasoning) == ("gpt-6-sol", "low")
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            system_bus._read_approved_v1_pool_plan(
+                store, activation, profile, deadline_ns=deadline
+            )
+        assert caught.value.code == "control2_activation_selection_mismatch"
+
+
+@pytest.mark.parametrize("drift", (None, "command", "label", "helper", "pid"))
+def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
+    monkeypatch, drift
+):
+    host = reconciled_host()
+    gateway = ":1.31"
+    service_name = system_bus._CONTROL2_GATEWAY_UNIT
+    label = system_bus._CONTROL2_GATEWAY_LABEL
+    helper = system_bus._Pid1UnitFileSpec(
+        system_bus._CONTROL2_GATEWAY_HELPER, 0o755, "a" * 64, "release"
+    )
+    manager = system_bus._Pid1ServiceObservation(
+        "/org/freedesktop/systemd1/unit/gateway",
+        "b" * 32,
+        106,
+        f"/system.slice/{service_name}",
+        monotonic_ns() - 10_000_000,
+    )
+    activation = activation_journal._V1ActivationBinding(
+        "c" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        7,
+        "d" * 64,
+        "tl-" + "e" * 32,
+    )
+
+    def command(*_args):
+        argv = [dbus.String(helper.path)]
+        if drift == "command":
+            argv.append(dbus.String("foreign"))
+        row = dbus.Struct(
+            (
+                dbus.String(helper.path),
+                dbus.Array(argv),
+                dbus.Boolean(False),
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+                0,
+            )
+        )
+        return dbus.Array([row])
+
+    @contextmanager
+    def descriptor(fd):
+        yield fd
+
+    def daemon(method, *_args):
+        if method == "GetId":
+            return dbus.String("f" * 32)
+        return dbus.ByteArray(b"foreign" if drift == "label" else label)
+
+    def main_process(unit, service, pidfd, _deadline, _borrow, *, check_proc):
+        assert (unit, service, pidfd) == (service_name, manager, 41)
+        check_proc(43)
+        return system_bus._Pid1StartProcObservation(
+            73, 1000, 1000, manager.control_group
+        ), (1, 8)
+
+    observer = SimpleNamespace(
+        _host=host,
+        _require_observation_thread=lambda: None,
+        _check_owner=lambda _: None,
+        _process=SimpleNamespace(
+            read_enforcing=lambda: True,
+            lease_system_root=lambda: descriptor(40),
+            read_proc_label=lambda _: label,
+            read_proc_groups=lambda _: (1000, 1400),
+        ),
+        _service=lambda *_args: manager,
+        _property=command,
+        _read_unix_identity=lambda *_args, **_kwargs: (
+            107 if drift == "pid" else 106,
+            1000,
+        ),
+        _read_daemon=daemon,
+        _checked_main_process=main_process,
+    )
+    pins = iter(((1, 5), (1, 6 if drift == "helper" else 5)))
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_file", lambda *_args: next(pins))
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: activation.boot_id)
+    monkeypatch.setattr(
+        system_bus, "_lease_control2_requester_pidfd", lambda _: descriptor(41)
+    )
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_args: None)
+    bus_checks = []
+    monkeypatch.setattr(
+        system_bus, "_require_control2_bus", lambda *args: bus_checks.append(args[2])
+    )
+    server = SimpleNamespace(get_unique_name=lambda: ":1.30")
+    args = (server, observer, activation, gateway, helper)
+    deadline = monotonic_ns() + 10**9
+    if drift is None:
+        permit = system_bus._qualify_control2_gateway_boot_permit(
+            *args, deadline_ns=deadline
+        )
+        assert bus_checks == [permit]
+        assert permit.activation_id == activation.activation_id
+        assert permit.helper_sha256 == helper.sha256 and permit.service is manager
+        assert permit.credentials.groups == (1000, 1400)
+    else:
+        with pytest.raises(system_bus.RootSystemBusError) as caught:
+            system_bus._qualify_control2_gateway_boot_permit(
+                *args, deadline_ns=deadline
+            )
+        assert caught.value.code == "control2_gateway_boot_invalid"
+        assert not bus_checks
+
+
+@pytest.mark.parametrize(
+    "completion", ("clean", "no-proof", "cleanup-failed", "same-invocation", "gateway-failed")
+)
+def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_reply(
+    monkeypatch,
+    completion,
+    live_mcp_pidfd,
+):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host = host
+    broker._control2_only = True
+    broker._release = SPEC
+    broker._bus = SimpleNamespace(get_unique_name=lambda: ":1.30")
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    worker_connection = SimpleNamespace(closed=False)
+    boot_connection = SimpleNamespace(closed=False)
+
+    def reject_closed_worker_completion(*_args):
+        assert worker_connection.closed
+        raise system_bus.RootSystemBusError("pid1_read_failed")
+
+    attempt._observer = SimpleNamespace(
+        _host=host,
+        _connection=worker_connection,
+        _read_daemon=lambda *_args: dbus.String("a" * 32),
+        _wait_for_invocation_completion=reject_closed_worker_completion,
+    )
+    boot_observer = SimpleNamespace(
+        _host=host,
+        _connection=boot_connection,
+        _read_daemon=lambda *_args: dbus.String("a" * 32),
+    )
+    boot_manager = system_bus._Pid1BootManager(boot_observer)
+    attempt._deadline_ns = monotonic_ns() + 2_000_000_000
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._selection = teamlead_request(reasoning="low")
+    source._registry = object()
+    source._profile = profile_binding(profile_id="GPT1")
+    attempt._source = source
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    activation = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        7,
+        "c" * 64,
+        source._selection.agent_id,
+    )
+    object.__setattr__(receipt, "binding", activation)
+    permit = SimpleNamespace(
+        service=SimpleNamespace(main_pid=38, object_path="/gateway", invocation_id="6" * 32),
+        process=SimpleNamespace(effective_uid=1000, effective_gid=1000),
+    )
+    queen = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21)
+    calls = []
+    proof = system_bus._RootNativeCanaryProof(
+        system_bus.NativeCodexCanaryProof(
+            "gpt-6-sol", "low", True, True, "thread", datetime.now(UTC)
+        ),
+        "4" * 32,
+        ("4" if completion == "same-invocation" else "5") * 32,
+    )
+
+    @contextmanager
+    def gateway(_receipt, binding, *_args, manager=None):
+        assert _receipt is receipt and binding.mcp_peer is queen
+        assert manager is boot_manager
+        calls.append("gateway ready")
+        try:
+            yield ":1.31"
+        finally:
+            calls.append("gateway lease returned")
+
+    def arm(_service, _permit, _receipt, _attempt, *, mcp_pidfd):
+        assert mcp_pidfd == live_mcp_pidfd
+        assert (_service, _permit, _receipt, _attempt) == (
+            broker,
+            permit,
+            receipt,
+            attempt,
+        )
+        calls.append("root armed")
+        done = Event()
+        broker._control2 = system_bus._Control2Ingress(
+            permit,
+            attempt,
+            attempt._deadline_ns,
+            mcp_poller=SimpleNamespace(poll=lambda _: []),
+            done=done,
+            cleanup_confirmed=completion != "cleanup-failed",
+            queued_proof=None if completion == "no-proof" else proof,
+        )
+        worker_connection.closed = True
+        done.set()
+        return done
+
+    readable, writable = os.pipe2(os.O_CLOEXEC)
+    try:
+
+        def verify_gateway_completion(unit, path, invocation, fd, deadline, cancelled):
+            assert (unit, path, invocation) == (
+                "the-hive-control-gateway.service",
+                permit.service.object_path,
+                permit.service.invocation_id,
+            )
+            assert fd == readable
+            assert deadline == attempt._deadline_ns
+            assert not cancelled.is_set()
+            assert worker_connection.closed and not boot_connection.closed
+            calls.append("gateway completion checked")
+            if completion == "gateway-failed":
+                raise system_bus.RootSystemBusError("pid1_invocation_completion_invalid")
+
+        boot_observer._wait_for_invocation_completion = verify_gateway_completion
+
+        @contextmanager
+        def pidfd(pid):
+            assert pid == permit.service.main_pid
+            yield readable
+
+        @contextmanager
+        def client(binding, approved, *_args):
+            assert approved is activation and binding.mcp is queen
+            assert binding.gateway.pid == permit.service.main_pid
+            assert calls == ["gateway ready", "root armed"]
+            calls.append("client connected")
+            os.write(writable, b"finished")
+            try:
+                yield
+            finally:
+                calls.append("client lease returned")
+
+        monkeypatch.setattr(
+            system_bus,
+            "_read_approved_v1_pool_plan",
+            lambda *_args, **_kw: SimpleNamespace(request=source._selection),
+        )
+        monkeypatch.setattr(system_bus, "lease_v1_gateway_boot_attempt", gateway)
+        monkeypatch.setattr(system_bus, "lease_v1_gateway_client_binding", client)
+        monkeypatch.setattr(
+            system_bus,
+            "_qualify_control2_gateway_boot_permit",
+            lambda *_args, **_kw: permit,
+        )
+        monkeypatch.setattr(system_bus, "_lease_control2_requester_pidfd", pidfd)
+        monkeypatch.setattr(system_bus, "pidfs_identity", lambda _: (1, 42))
+        monkeypatch.setattr(system_bus.HomeBrokerControlService, "_arm_control2", arm)
+        args = (
+            broker,
+            attempt,
+            receipt,
+            queen,
+            (),
+            object(),
+            DirectoryIdentity(1, 2, 0o40750),
+            17,
+        )
+        if completion == "clean":
+            assert (
+                system_bus._run_approved_v1_control2_gateway(
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
+                )
+                is proof
+            )
+        else:
+            with pytest.raises(
+                system_bus.RootSystemBusError,
+                match=(
+                    "pid1_invocation_completion_invalid"
+                    if completion == "gateway-failed"
+                    else "control2_gateway_boot_unconfirmed"
+                ),
+            ):
+                system_bus._run_approved_v1_control2_gateway(
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
+                )
+    finally:
+        os.close(writable)
+        os.close(readable)
+    assert calls == [
+        "gateway ready",
+        "root armed",
+        "client connected",
+        *(["gateway completion checked"] if completion in ("clean", "gateway-failed") else []),
+        "client lease returned",
+        "gateway lease returned",
+    ]
+
+
+@pytest.mark.parametrize(
+    "drift", [None, "stale-catalog", "same-invocation", "no-resume", "meter"]
+)
+def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
+    capsys, drift
+):
+    activation = activation_journal._V1ActivationBinding(
+        _ACTIVATION_ID,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        1,
+        4,
+        "a" * 64,
+        "tl-" + "7" * 32,
+        "b" * 64,
+    )
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    object.__setattr__(receipt, "binding", activation)
+    object.__setattr__(receipt, "approved_sha256", "d" * 64)
+    object.__setattr__(receipt, "consumed_sha256", "e" * 64)
+    binding = "hmac-sha256:" + "c" * 64
+    profile = system_bus.ProfileBinding("GPT1", binding)
+    observed = datetime.now(UTC) - timedelta(
+        minutes=16 if drift == "stale-catalog" else 0
+    )
+    native = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, drift != "meter", "private-thread", observed
+    )
+    proof = system_bus._RootNativeCanaryProof(
+        native,
+        "4" * 32,
+        None
+        if drift == "no-resume"
+        else ("4" if drift == "same-invocation" else "5") * 32,
+    )
+    completion = system_bus._RootNativeCompletion(proof, receipt, profile, "f" * 64)
+    if drift is not None:
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="control2_native_completion_invalid"
+        ):
+            system_bus._publish_v1_native_completion(completion)
+        assert capsys.readouterr().out == ""
+        return
+
+    system_bus._publish_v1_native_completion(completion)
+    line = capsys.readouterr().out
+    prefix, _, encoded = line.partition(" ")
+    assert prefix == "HIVE_V1_NATIVE_COMPLETION"
+    assert json.loads(encoded) == {
+        "schema_version": 1,
+        "activation_id": activation.activation_id,
+        "boot_id": activation.boot_id,
+        "release_manifest_sha256": sha256(
+            system_bus.encode_control_release_v2(SPEC)
+        ).hexdigest(),
+        "preparation_sha256": activation.preparation_sha256,
+        "approved_journal_sha256": receipt.approved_sha256,
+        "consumed_journal_sha256": receipt.consumed_sha256,
+        "account_id": "GPT1",
+        "backend_account_sha256": "f" * 64,
+        "credential_binding_sha256": sha256(binding.encode("ascii")).hexdigest(),
+        "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
+        "turn_invocation_id": "5" * 32,
+        "resume_invocation_id": "4" * 32,
+        "model": "gpt-6-sol",
+        "reasoning": "low",
+    }
+
+
+@pytest.mark.parametrize(
+    "failure", (None, "revoked", "mcp-exited", "reply", "serial", "cleanup")
+)
+def test_root_records_completion_only_for_the_queued_successful_reply(failure):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host, broker._active, broker._closed = host, True, False
+    native = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, True, "thread", datetime.now(UTC)
+    )
+    proof = system_bus._RootNativeCanaryProof(native, "4" * 32, "5" * 32)
+    replies = []
+
+    def send(reply):
+        if failure == "reply":
+            raise RuntimeError("could not queue reply")
+        replies.append(reply)
+        return 0 if failure == "serial" else 12
+
+    def cleanup_error():
+        raise RuntimeError("cleanup failed")
+
+    broker._bus = SimpleNamespace(send_message=send)
+    state = host.snapshot()
+    permit = SimpleNamespace(
+        host_generation=state.host_generation,
+        admission=SimpleNamespace(generation=state.participant_generation),
+    )
+    ingress = system_bus._Control2Ingress(
+        permit,
+        SimpleNamespace(_canary_proof=proof),
+        monotonic_ns() + 2_000_000_000,
+        mcp_poller=SimpleNamespace(
+            poll=lambda _: [(42, select.POLLIN)] if failure == "mcp-exited" else []
+        ),
+        poller=SimpleNamespace(poll=lambda _: []),
+        revoked=failure == "revoked",
+    )
+    if failure == "cleanup":
+        ingress.resources.callback(cleanup_error)
+    broker._control2 = ingress
+    context = GLib.MainContext.default()
+    assert context.acquire()
+    try:
+        assert broker._commit_control2_reply(ingress, "started", "unavailable")
+        broker._drain_control2_reply(ingress)
+        broker._finish_control2(ingress)
+    finally:
+        context.release()
+    assert ingress.done.is_set()
+    assert ingress.cleanup_confirmed == (failure != "cleanup")
+    requester_stale = failure in {"revoked", "mcp-exited"}
+    expected_reply = "unavailable" if requester_stale else "started"
+    assert replies == ([] if failure == "reply" else [expected_reply])
+    assert ingress.queued_proof is (
+        None if requester_stale or failure in {"reply", "serial"} else proof
+    )
+
+
+@pytest.mark.parametrize("prep_matches", [True, False])
+def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
+    monkeypatch, private_bus, prep_matches, live_mcp_pidfd
+):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host = host
+    broker._control2_only = True
+    broker._release = SPEC
+    deadline = monotonic_ns() + 2_000_000_000
+    snapshot = registry_snapshot()
+    (principal,) = snapshot.runtime_principals
+    identity = BrokerIdentity(
+        principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4
+    )
+    directory = DirectoryIdentity(1, 2, 0o40750)
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._registry = object()
+    source._profile = profile_binding(profile_id="GPT1")
+    source._selection = teamlead_request(reasoning="low")
+    source._binding = PendingStartBinding(
+        SPEC,
+        snapshot.generation,
+        principal.principal_id,
+        identity,
+        DirectoryIdentity(1, 3, 0o40700),
+        "e" * 64,
+        65534,
+        65534,
+        _EXECUTABLE,
+        AgentStartCodexSelection("gpt-6-sol", "low"),
+    )
+    activation = activation_journal._V1ActivationBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        SPEC,
+        host.snapshot().host_generation,
+        snapshot.generation,
+        "c" * 64,
+        principal.principal_id,
+        preparation_sha256="d" * 64,
+    )
+    receipt = object.__new__(activation_journal._V1ActivationConsumption)
+    object.__setattr__(receipt, "binding", activation)
+    view = system_bus._Pid1UnitViewAttestation(
+        activation.boot_id,
+        SPEC,
+        RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, GENERATION),
+        object(),
+        ((1, 4),),
+    )
+    pin = system_bus._Pid1QualifiedUnitReleasePin(
+        SPEC, system_bus.agent_unit_name_for_mcs(MCS), PID1_FRAGMENT, PID1_DROP_INS
+    )
+    calls = []
+    proof = object()
+
+    @contextmanager
+    def bus(*, mainloop=None):
+        connection = dbus.bus.BusConnection(private_bus.address, mainloop=mainloop)
+        calls.append("bus acquired")
+        try:
+            yield connection
+        finally:
+            connection.close()
+            calls.append("bus released")
+
+    @contextmanager
+    def relay(actual_receipt, units, actual_directory, group, *, deadline_ns, manager):
+        assert (
+            actual_receipt is receipt and units == () and actual_directory == directory
+        )
+        assert group == 17 and deadline_ns == deadline
+        assert type(manager) is system_bus._Pid1BootManager
+        calls.append("relay acquired")
+        try:
+            yield "relay binding"
+        finally:
+            calls.append("relay released")
+
+    def gateway(service, attempt, actual_receipt, *args, manager, mcp_pidfd):
+        assert service is broker and actual_receipt is receipt
+        assert mcp_pidfd == live_mcp_pidfd
+        assert type(manager) is system_bus._Pid1BootManager
+        assert calls == [
+            "bus acquired",
+            "bus acquired",
+            "bus acquired",
+            "relay acquired",
+        ]
+        assert attempt._source is source and attempt._linux_operations is None
+        assert attempt._stdio.openai_relay == "relay binding"
+        calls.append("gateway processed")
+        return proof
+
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_native_system_bus", staticmethod(bus)
+    )
+    monkeypatch.setattr(system_bus._Pid1StartObserver, "_check_owner", lambda *_: None)
+    monkeypatch.setattr(
+        system_bus._Pid1StartObserver,
+        "qualify_unit_release_pin",
+        lambda *_args, **_kw: pin,
+    )
+    monkeypatch.setattr(system_bus, "lease_openai_canary_boot_attempt", relay)
+    monkeypatch.setattr(system_bus, "_run_approved_v1_control2_gateway", gateway)
+    monkeypatch.setattr(
+        system_bus,
+        "_read_approved_v1_pool_plan",
+        lambda *_args, **_kw: SimpleNamespace(request=source._selection),
+    )
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        work = pool.submit(
+            system_bus._run_prepared_v1_boot_activation,
+            broker,
+            source,
+            receipt,
+            object(),
+            preparation_sha256=("d" if prep_matches else "e") * 64,
+            pid1_owner=":1.17",
+            agent_view=view,
+            relay_units=(),
+            gateway_units=(),
+            gateway_helper=object(),
+            mcp_peer=system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 21),
+            mcp_pidfd=live_mcp_pidfd,
+            runtime_directory=directory,
+            broker_group=17,
+            native_executable_mode=0o755,
+            staged_auth_sha256="f" * 64,
+            deadline_ns=deadline,
+        )
+        if not prep_matches:
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="control2_boot_activation_invalid"
+            ):
+                work.result(timeout=3)
+            assert not calls
+            return
+        assert work.result(timeout=3) is proof
+    assert calls == [
+        "bus acquired",
+        "bus acquired",
+        "bus acquired",
+        "relay acquired",
+        "gateway processed",
+        "relay released",
+        "bus released",
+        "bus released",
+        "bus released",
+    ]
+
+
+def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
+    unit = "the-hive-home-broker.service"
+    invocation = "a" * 32
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    relay = system_bus.OpenAICanaryRelayBinding(
+        "b" * 32,
+        "00000000-0000-0000-0000-000000000001",
+        "c" * 64,
+        17,
+        monotonic_ns() + 10**9,
+    )
+    attempt._deadline_ns = relay.deadline_ns
+    own = SimpleNamespace(
+        main_pid=os.getpid(),
+        control_group=f"/system.slice/{unit}",
+        invocation_id=invocation,
+    )
+    observed = []
+
+    @contextmanager
+    def fake_pidfd(pid):
+        assert pid == os.getpid()
+        yield 99
+
+    def checked(
+        name, checked_service, pidfd, deadline, _borrow, *, check_proc, root_identity
+    ):
+        assert (name, checked_service, pidfd, deadline, root_identity) == (
+            unit,
+            own,
+            99,
+            relay.deadline_ns,
+            True,
+        )
+        check_proc(42)
+        return SimpleNamespace(start_time=27), (7, 9)
+
+    attempt._observer = SimpleNamespace(
+        _check_owner=lambda _: None,
+        _service=lambda *_: own,
+        _process=SimpleNamespace(
+            lease_pidfd=fake_pidfd,
+            read_enforcing=lambda: True,
+            read_proc_label=lambda _: b"system_u:system_r:the_hive_home_broker_t:s0",
+        ),
+        _checked_main_process=checked,
+    )
+
+    @contextmanager
+    def credential(prepared, directory, group):
+        assert (directory, group) == (stdio.directory, stdio.group_id)
+        assert prepared.broker_pid == os.getpid()
+        assert (prepared.broker_pidfd_device, prepared.broker_pidfd_inode) == (11, 19)
+        assert prepared.activation_id == relay.activation_id
+        assert prepared.executable is executable
+        observed.append("credential")
+        yield
+        observed.append("removed")
+
+    @contextmanager
+    def listener():
+        assert observed == ["credential"]
+        yield "listener"
+
+    executable = AgentStartExecutablePin("/usr/local/bin/codex-native", "f" * 64)
+    binding = SimpleNamespace(
+        identity=SimpleNamespace(mcs_pair="c1,c9"), executable=executable
+    )
+    stdio = system_bus._RootV1StdioHandoff(
+        DirectoryIdentity(1, 2, 0o40750), 17, "v1", relay, 0o755
+    )
+    monkeypatch.setenv("INVOCATION_ID", invocation)
+    monkeypatch.setattr(system_bus, "pidfs_identity", lambda fd: (11, 19))
+    monkeypatch.setattr(system_bus, "lease_v1_agent_launcher_credential", credential)
+    with attempt._lease_launcher_stdio(binding, stdio, relay, listener()) as channel:
+        assert channel == "listener"
+    assert observed == ["credential", "removed"]
+
+
+@pytest.mark.parametrize("failure", (None, "job", "agent"))
+@pytest.mark.parametrize("phase", ("turn", "resume"))
+def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
+    monkeypatch, failure, phase
+):
+    attempt_type = system_bus._RootAgentStartAttempt
+    attempt = object.__new__(attempt_type)
+    attempt._stdio = SimpleNamespace(openai_relay=object())
+    attempt._stdio_cancelled = Event()
+    attempt._job_bus = object()
+    attempt._observer = SimpleNamespace(_owner=object())
+    attempt._lock = Lock()
+    attempt._closed = False
+    attempt._deadline_ns = monotonic_ns() + 2_000_000_000
+    job_confirmed = Event()
+    calls = []
+    stream = SimpleNamespace(shutdown=lambda how: calls.append(("shutdown", how)))
+    selection = AgentStartCodexSelection("gpt-6-sol", "low")
+    native_proof = system_bus.NativeCodexCanaryProof(
+        "gpt-6-sol", "low", True, True, "thread-owned-by-first-start", datetime.now(UTC)
+    )
+    attempt._resume_proof = (
+        system_bus._RootNativeCanaryProof(native_proof, "1" * 32)
+        if phase == "resume"
+        else None
+    )
+    envelope = SimpleNamespace(
+        codex_selection=selection, principal=SimpleNamespace(mcs_pair="c1,c9")
+    )
+    post = SimpleNamespace(
+        main_process=SimpleNamespace(pid=12),
+        agent_uid=345,
+        agent_gid=345,
+        invocation_id="2" * 32,
+    )
+
+    def run_job(*_args):
+        if failure == "job":
+            raise RuntimeError("unit job failed")
+        job_confirmed.set()
+
+    def validate(_attempt, checked_stream, checked_pidfd):
+        assert job_confirmed.is_set()
+        assert (checked_stream, checked_pidfd) == (stream, 25)
+        if failure == "agent":
+            raise RuntimeError("agent no longer live")
+        calls.append("agent validated")
+
+    def prove(channel, credentials, checked_selection, mcs_pair, **options):
+        assert phase == "turn"
+        assert channel is stream
+        assert credentials == (12, 345, 345)
+        assert checked_selection is selection and mcs_pair == "c1,c9"
+        authorize_turn = options.pop("authorize_turn")
+        assert options == {
+            "deadline_ns": attempt._deadline_ns,
+            "cancelled": attempt._stdio_cancelled,
+        }
+        assert calls == ["agent validated"]
+        with authorize_turn():
+            calls.append("one model turn")
+        return native_proof
+
+    def resume(channel, credentials, proof, mcs_pair, **options):
+        assert phase == "resume" and proof is native_proof
+        assert channel is stream and credentials == (12, 345, 345)
+        assert proof.thread_id == "thread-owned-by-first-start" and mcs_pair == "c1,c9"
+        assert options["deadline_ns"] == attempt._deadline_ns
+        assert calls == ["agent validated"]
+        calls.append("one resume without a turn")
+
+    @contextmanager
+    def authorize(_attempt, checked_stream, checked_pidfd):
+        assert (checked_stream, checked_pidfd) == (stream, 25)
+        assert job_confirmed.is_set()
+        calls.append("turn authorized")
+        yield
+
+    monkeypatch.setattr(attempt_type, "_run_job", run_job)
+    monkeypatch.setattr(
+        attempt_type, "_serve_claim", lambda *_args: (envelope, post, 25)
+    )
+    monkeypatch.setattr(attempt_type, "_verify_stdio", lambda *_args: stream)
+    monkeypatch.setattr(attempt_type, "_check_started_stdio", validate)
+    monkeypatch.setattr(attempt_type, "_authorize_canary_turn", authorize)
+    monkeypatch.setattr(system_bus, "proof_canary_model_turn", prove)
+    monkeypatch.setattr(system_bus, "verify_canary_resume", resume)
+    monkeypatch.setattr(
+        system_bus,
+        "_DBusSystemdJobConnection",
+        lambda *_args, **_kwargs: SimpleNamespace(close_and_wait=lambda _: True),
+    )
+    pending = SimpleNamespace(unit_name="the-hive-agent@c1,c9.service")
+
+    def wait_for_completed_invocation(observed, pidfd, cancelled):
+        assert (
+            observed is post and pidfd == 25 and cancelled is attempt._stdio_cancelled
+        )
+        calls.append("manager confirms exit")
+
+    reference = SimpleNamespace(
+        wait_for_completed_invocation=wait_for_completed_invocation
+    )
+    if failure is None:
+        proof = attempt._run_prepared(reference, pending, "c1,c9", object())
+        assert proof.native is native_proof
+        assert proof.invocation_id == post.invocation_id
+        effect = (
+            ["turn authorized", "one model turn"]
+            if phase == "turn"
+            else ["one resume without a turn"]
+        )
+        assert calls == [
+            "agent validated",
+            *effect,
+            "agent validated",
+            ("shutdown", socket.SHUT_WR),
+            "manager confirms exit",
+        ]
+    else:
+        with pytest.raises(RuntimeError):
+            attempt._run_prepared(reference, pending, "c1,c9", object())
+        assert not calls
+
+
+@pytest.mark.parametrize("resume_fails", [False, True])
+def test_root_holds_the_pid1_reference_across_the_resume_attempt(
+    monkeypatch, resume_fails
+):
+    attempt_type = system_bus._RootAgentStartAttempt
+    attempt = object.__new__(attempt_type)
+    calls = []
+    binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair="c1,c9"))
+    proof = object()
+
+    @contextmanager
+    def selection(**_options):
+        calls.append("registry acquired")
+        try:
+            yield
+        finally:
+            calls.append("registry released")
+
+    @contextmanager
+    def unit(*_args, **options):
+        assert options["prior_invocation_id"] is None
+        calls.append("manager holds unit")
+        try:
+            yield SimpleNamespace(
+                pre_start=object(), require_pre_start_current=lambda: None
+            )
+        finally:
+            calls.append("manager releases unit")
+
+    @contextmanager
+    def handoff(*_args, **_options):
+        yield None
+        calls.append("start resources released")
+
+    attempt._deadline_ns = monotonic_ns() + 2_000_000_000
+    attempt._resume_proof = None
+    attempt._activation_binding = None
+    attempt._home_operations = object()
+    attempt._pin = SimpleNamespace(release=object())
+    attempt._source = SimpleNamespace(
+        lease_current_selection=selection,
+        read_current_binding=lambda **_options: binding,
+        lease_home_parent=lambda **_options: nullcontext((object(), object())),
+        verify_current_selection=lambda **_options: None,
+    )
+    attempt._observer = SimpleNamespace(lease_start_unit=unit)
+    monkeypatch.setattr(attempt_type, "_require_active", lambda _attempt: None)
+    monkeypatch.setattr(attempt_type, "_require_listener", lambda _attempt: None)
+    monkeypatch.setattr(attempt_type, "_require_binding", lambda *_args: None)
+    monkeypatch.setattr(attempt_type, "_lease_stdio", handoff)
+    monkeypatch.setattr(attempt_type, "_run_prepared", lambda *_args: proof)
+    monkeypatch.setattr(
+        system_bus.PendingStart,
+        "_from_prepared_state_directory",
+        staticmethod(lambda *_args, **_options: nullcontext(object())),
+    )
+
+    def resume(_attempt, first):
+        assert first is proof
+        assert calls == [
+            "registry acquired",
+            "manager holds unit",
+            "start resources released",
+        ]
+        calls.append("resume attempted")
+        if resume_fails:
+            raise MemoryError
+        return proof
+
+    monkeypatch.setattr(attempt_type, "_resume_completed_canary", resume)
+    if resume_fails:
+        with pytest.raises(MemoryError):
+            attempt._run()
+    else:
+        assert attempt._run() is proof
+    assert calls[-3:] == [
+        "resume attempted",
+        "manager releases unit",
+        "registry released",
+    ]
+
+
+@pytest.mark.parametrize("drift", [None, "socket_pidfd", "manager_invocation"])
+def test_native_claim_matches_the_pid1_pidfd_before_accepting_the_peer(
+    monkeypatch, drift
+):
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    process = system_bus._NativePid1ProcessOperations()
+    attempt._observer = SimpleNamespace(_process=process)
+    attempt._linux_operations = None
+    post = system_bus.Pid1PostStart(
+        "the-hive-agent@c1\\x2cc9.service",
+        "a" * 32,
+        7,
+        18,
+        5,
+        20,
+        61500,
+        61500,
+        system_bus.PidfdIdentity(12, 19),
+    )
+    seen = []
+    fresh = (
+        replace(post, invocation_id="d" * 32) if drift == "manager_invocation" else post
+    )
+    reference = SimpleNamespace(lease_post_start=lambda: nullcontext((fresh, 25)))
+    socket_pidfd = 24 if drift == "socket_pidfd" else 23
+    options = SimpleNamespace(
+        acquire_peer_pidfd=lambda: nullcontext(socket_pidfd),
+        peer_credentials=lambda: (12, 61500, 61500),
+        selinux_enforcing=lambda: True,
+        peer_security_context=lambda: b"system_u:system_r:the_hive_agent_t:s0:c1,c9",
+    )
+    monkeypatch.setattr(
+        system_bus, "_ConnectedSeqpacketSocketOptions", lambda *_: options
+    )
+    monkeypatch.setattr(
+        system_bus, "pidfs_identity", lambda fd: (34, 24 if fd == 24 else 19)
+    )
+    monkeypatch.setattr(type(process), "require_alive", lambda _, fd: seen.append(fd))
+    verify = attempt._native_peer_verifier(reference, post, 22, "c1,c9")
+    if drift is None:
+        peer = verify(object())
+        assert (
+            peer.invocation_id == post.invocation_id
+            and peer.pid == post.main_process.pid
+        )
+        assert seen == [23, 23, 22]
+    else:
+        with pytest.raises(
+            system_bus.RootSystemBusError, match="root_agent_native_peer_invalid"
+        ):
+            verify(object())
+        assert seen == ([] if drift == "socket_pidfd" else [23])
+
+
+def _gateway_permit(host, manager, broker, gateway, principal, deadline_ns):
+    return system_bus._Control2GatewayInvocationPermit(
+        release=SPEC,
+        boot_id=system_bus._control2_boot_id(),
+        admission=RootHostParticipantBinding(
+            RootHostParticipant.SYSTEM_BUS_ADMISSION, GENERATION
+        ),
+        host_generation=host.snapshot().host_generation,
+        bus_id=str(
+            broker._bus.call_blocking(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "GetId",
+                "",
+                (),
+            )
+        ),
+        service_sender=broker._bus.get_unique_name(),
+        gateway_sender=gateway.get_unique_name(),
+        method=system_bus.BUS_METHOD,
+        activation_id=_ACTIVATION_ID,
+        canary_principal_id=principal,
+        role="koenigin",
+        helper_sha256="3" * 64,
+        unit_name=_GATEWAY_UNIT,
+        service=system_bus._Pid1ServiceObservation(
+            _GATEWAY_PATH,
+            INVOCATION.hex(),
+            _PID,
+            _GATEWAY_GROUP,
+            manager.gateway_started_us * 1000,
+        ),
+        process=system_bus._Pid1StartProcObservation(
+            _START_TICKS, _UID, _GID, _GATEWAY_GROUP
+        ),
+        cgroup_id=_CGROUP,
+        credentials=system_bus._Control2CallerIdentity(
+            _PID, _UID, _GATEWAY_GROUPS, _GATEWAY_LABEL
+        ),
+        expires_at_ns=deadline_ns,
+    )
+
+
+def _control2_request(root_owner, interface=SPEC.system_bus_interface):
+    return MethodCallMessage(
+        root_owner, system_bus.BUS_PATH, interface, system_bus.BUS_METHOD
+    )
+
+
+def _call_control2(gateway, root_owner):
+    reply = gateway.send_message_with_reply_and_block(_control2_request(root_owner), 5)
+    assert reply.get_signature() == "uss"
+    return tuple(reply.get_args_list())
+
+
+def _start_control2(gateway, root_owner):
+    future = Future()
+
+    def received(reply):
+        try:
+            assert reply.get_signature() == "uss"
+            future.set_result(tuple(reply.get_args_list()))
+        except Exception as exc:
+            future.set_exception(exc)
+
+    gateway.send_message_with_reply(
+        _control2_request(root_owner), received, timeout_s=5, require_main_loop=True
+    )
+    return future
+
+
+def _assert_no_legacy_wire(gateway):
+    with open("/dev/null", "rb") as harmless:
+        for interface in (None, system_bus.BUS_INTERFACE):
+            for signature in ("", "h"):
+                message = _control2_request(system_bus.BUS_NAME, interface)
+                if signature:
+                    message.append(harmless.fileno(), signature=signature)
+                with pytest.raises(dbus.DBusException) as absent:
+                    gateway.send_message_with_reply_and_block(message, 2)
+                assert (
+                    absent.value.get_dbus_name()
+                    == "org.freedesktop.DBus.Error.UnknownMethod"
+                )
+
+
+def _assert_unclaimed_rejections(private_bus, broker, gateway):
+    refused = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+    root_owner = broker._bus.get_unique_name()
+    assert _call_control2(gateway, system_bus.BUS_NAME) == refused
+    foreign = dbus.bus.BusConnection(private_bus.address)
+    try:
+        assert _call_control2(foreign, root_owner) == refused
+    finally:
+        foreign.close()
+    with open("/dev/null", "rb") as harmless:
+        wrong = _control2_request(root_owner)
+        wrong.append(harmless.fileno(), signature="h")
+        assert (
+            tuple(gateway.send_message_with_reply_and_block(wrong, 2).get_args_list())
+            == refused
+        )
+    no_reply = _control2_request(root_owner)
+    no_reply.set_no_reply(True)
+    gateway.send_message(no_reply)
+    _assert_no_legacy_wire(gateway)
+    assert broker._control2.claimed is False
+
+
+def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
+    root = tmp_path / "private-install-journal"
+    root.mkdir(mode=0o700)
+    lock = root / ".hive-state.lock"
+    lock.write_bytes(b"")
+    lock.chmod(0o600)
+    owner = activation_journal._InstallJournalOwner(
+        os.geteuid(),
+        (root.stat().st_dev, root.stat().st_ino),
+        (lock.stat().st_dev, lock.stat().st_ino),
+    )
+    binding = activation_journal._V1ActivationBinding(
+        activation_id=permit.activation_id,
+        boot_id=permit.boot_id,
+        release=permit.release,
+        host_generation=permit.host_generation,
+        registry_generation=snapshot.generation,
+        registry_sha256=sha256(registry_raw).hexdigest(),
+        principal_id=permit.canary_principal_id,
+    )
+    approved = activation_journal._activation_journal_bytes(
+        owner, binding, consumed=False
+    )
+    journal_path = root / activation_journal._JOURNAL
+    journal_path.write_bytes(approved)
+    journal_path.chmod(0o600)
+    store = activation_journal._V2InstallActivationJournal(root, owner=owner)
+    return store.consume(binding, expected_approved_sha256=sha256(approved).hexdigest())
+
+
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "early-claim",
+        "pool-selection",
+        "pool-stdio-ready",
+        "pool-stdio-negative",
+        "pool-stdio-cancel",
+        "pool-stdio-unavailable",
+        "pool-stdio-failed-job",
+        "pool-stdio-peer-closed",
+        "pool-control2",
+        "pool-control2-canary",
+        "pool-control2-gateway-loss",
+        "pool-control2-service-loss",
+        "pool-control2-expire-fresh",
+        "pool-control2-close-fresh",
+        "pool-control2-late-host-loss",
+        "pool-control2-host-loss-after-reply-commit",
+        "pool-control2-pidfd-before-start",
+        "pool-control2-pidfd-before-scm",
+        "pool-control2-pidfd-before-reply",
+        "pool-stale",
+        "pool-binding-generation",
+        "pool-disabled",
+        "pool-principal-disabled",
+        "pool-foreign",
+        "pool-account",
+        "pool-profile",
+        "pool-credential",
+        "pool-model",
+        "pool-terra",
+        "pool-effort",
+        "pool-prepared-effort",
+        "pool-busy",
+        "pool-bytes-drift",
+        "pool-lock-drift",
+        "pool-host-loss",
+        "close-fresh",
+        "blocking-listener",
+        "kernel-blocking-listener",
+        "not-listening",
+        "registry-loss-job-watch",
+        "registry-loss-peer",
+        "registry-loss-after-send-commit",
+        "cancel-before-start",
+        "close-before-packet",
+        "cancel-while-polling",
+        "close-before-accept",
+        "registry-loss-before-accept",
+        "pending-abort-before-accept",
+        "close-after-accept-commit",
+        "accept-unavailable",
+        "foreign-peer",
+        "empty-claim",
+        "malformed-claim",
+        "name-loss",
+        "binding-drift",
+        "failed-job",
+        "teardown",
+    ],
+)
+def test_private_root_owner_runs_one_prepared_attempt(
+    attempt_authority,
+    private_bus,
+    tmp_path,
+    tmp_path_factory,
+    monkeypatch,
+    outcome,
+    live_mcp_pidfd,
+    request,
+):
+    if outcome in {
+        "early-claim",
+        "failed-job",
+        "pool-control2",
+        "pool-control2-host-loss-after-reply-commit",
+        "pool-control2-late-host-loss",
+        "pool-control2-pidfd-before-reply",
+        "pool-selection",
+        "pool-stdio-cancel",
+        "pool-stdio-failed-job",
+        "pool-stdio-negative",
+        "pool-stdio-peer-closed",
+        "pool-stdio-ready",
+        "registry-loss-after-send-commit",
+        "teardown",
+    }:
+        request.getfixturevalue("require_agent_start_packet_label")
+    manager = attempt_authority
+    control2 = outcome.startswith("pool-control2")
+    stdio = outcome.startswith("pool-stdio-")
+    observer_connection = _ObserverConnection(manager)
+    observer_connection.fail_close = outcome == "teardown"
+    observer_process = _ObserverProcess()
+    if control2:
+        manager.gateway_started_us = monotonic_ns() // 1000
+        observer_process.observe_gateway()
+    socket_process = _SocketProcess(manager.pidfd_key)
+    host = reconciled_host()
+    runner_units = RootHostParticipantBinding(
+        RootHostParticipant.RUNNER_UNITS, GENERATION
+    )
+    observer = system_bus._Pid1StartObserver(
+        observer_connection, manager.owner, host, runner_units, process=observer_process
+    )
+    listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    address = f"\0hive-private-agent-start-{os.urandom(12).hex()}"
+    listener.bind(address)
+    invalid_listener = outcome in {
+        "blocking-listener",
+        "kernel-blocking-listener",
+        "not-listening",
+    }
+    if outcome != "not-listening":
+        listener.listen(4)
+    if outcome != "blocking-listener":
+        listener.setblocking(False)
+    if outcome == "kernel-blocking-listener":
+        os.set_blocking(listener.fileno(), True)
+        assert not listener.getblocking()
+    agent_end = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    accepted = []
+    accepted_connection = Event()
+    accept_entered = Event()
+    release_accept = Event()
+    before_gate = Event()
+    release_gate = Event()
+    release_post_accept = Event()
+    pending_records = []
+    accept_attempts = []
+    native_accept = socket.socket.accept
+
+    def audit_accept(sock):
+        if sock is not listener:
+            return native_accept(sock)
+        accept_attempts.append(sock.fileno())
+        assert manager.started_us is not None
+        if outcome == "accept-unavailable":
+            raise BlockingIOError("readiness vanished before accept")
+        if outcome == "close-after-accept-commit":
+            accept_entered.set()
+            assert release_accept.wait(3)
+        connection, peer = native_accept(sock)
+        assert not os.get_inheritable(connection.fileno())
+        accepted.append(connection)
+        accepted_connection.set()
+        return connection, peer
+
+    monkeypatch.setattr(socket.socket, "accept", audit_accept)
+    revoked_before_gate = {
+        "close-before-accept",
+        "registry-loss-before-accept",
+        "pending-abort-before-accept",
+    }
+    if outcome in revoked_before_gate | {"close-after-accept-commit"}:
+        wait_for_input = system_bus._RootAgentStartAttempt._wait_for_input
+
+        def pause_before_accept_gate(attempt, connection, pending):
+            wait_for_input(attempt, connection, pending)
+            if connection is listener:
+                pending_records.append(pending)
+                if outcome in revoked_before_gate:
+                    before_gate.set()
+                    assert release_gate.wait(3)
+
+        monkeypatch.setattr(
+            system_bus._RootAgentStartAttempt,
+            "_wait_for_input",
+            pause_before_accept_gate,
+        )
+
+    if outcome == "close-after-accept-commit":
+        require_submission = system_bus._RootAgentStartAttempt._require_submission
+
+        def pause_after_accept(attempt, pending):
+            if accepted_connection.is_set():
+                assert release_post_accept.wait(3)
+            return require_submission(attempt, pending)
+
+        monkeypatch.setattr(
+            system_bus._RootAgentStartAttempt, "_require_submission", pause_after_accept
+        )
+
+    listener_polled = Event()
+    if outcome == "cancel-while-polling":
+        native_poll = select.poll
+
+        class AuditPoll:
+            def __init__(self):
+                self.poller = native_poll()
+                self.listener_registered = False
+
+            def register(self, fd, events):
+                self.listener_registered |= fd is listener
+                self.poller.register(fd, events)
+
+            def poll(self, timeout):
+                result = self.poller.poll(timeout)
+                if self.listener_registered:
+                    listener_polled.set()
+                return result
+
+        monkeypatch.setattr(select, "poll", AuditPoll)
+    root = tmp_path / "authority"
+    root.mkdir(mode=0o700)
+    parent = tmp_path / "prepared"
+    parent.mkdir(mode=0o700)
+    home_path = parent / f"the-hive-agent-{MCS}"
+    home_path.mkdir(mode=0o700)
+    original_home = _observed_stat(home_path.stat())
+    home = DirectoryIdentity(original_home.dev, original_home.ino, original_home.mode)
+    expected_root_files = {root.stat().st_ino}
+    file_specs = []
+    for path in (PID1_FRAGMENT, *PID1_DROP_INS):
+        target = root / path.lstrip("/")
+        target.parent.mkdir(parents=True, exist_ok=True)
+        payload = b"# fixture installer source\n"
+        target.write_bytes(payload)
+        target.chmod(0o644)
+        expected_root_files.add(target.stat().st_ino)
+        file_specs.append(
+            system_bus._Pid1UnitFileSpec(
+                path,
+                0o644,
+                sha256(payload).hexdigest(),
+                "host" if path == PID1_DROP_INS[0] else "release",
+            )
+        )
+    role = next(entry for entry in SPEC.payloads if entry.role == "systemd_units")
+    profile = system_bus._Pid1UnitFileProfile(
+        UNIT, role.sha256, file_specs[0], tuple(file_specs[1:])
+    )
+    native_fstat = os.fstat
+
+    def unit_fixture_ownership(fd):
+        observed = native_fstat(fd)
+        if observed.st_ino not in expected_root_files:
+            return observed
+        return SimpleNamespace(
+            **{
+                name: getattr(observed, name)
+                for name in (
+                    "st_dev",
+                    "st_ino",
+                    "st_mode",
+                    "st_nlink",
+                    "st_size",
+                    "st_mtime_ns",
+                    "st_ctime_ns",
+                )
+            },
+            st_uid=0,
+            st_gid=0,
+        )
+
+    monkeypatch.setattr(system_bus.os, "fstat", unit_fixture_ownership)
+
+    def lose_registry():
+        host.mark_participant_lost(
+            RootHostParticipantBinding(RootHostParticipant.FLEET_REGISTRY, GENERATION)
+        )
+
+    def observe_peer_label(_options):
+        if outcome == "pool-control2-pidfd-before-scm":
+            gateway_exited.set()
+        if outcome in {"registry-loss-peer", "pool-host-loss"}:
+            lose_registry()
+        return f"system_u:system_r:the_hive_agent_t:s0:{MCS}".encode() + b"\0"
+
+    monkeypatch.setattr(
+        seqpacket._ConnectedSeqpacketSocketOptions,
+        "peer_security_context",
+        observe_peer_label,
+    )
+    peer_credentials = []
+    foreign_observed = Event()
+    release_foreign = Event()
+    if outcome == "foreign-peer":
+        native_credentials = seqpacket._ConnectedSeqpacketSocketOptions.peer_credentials
+
+        def audit_credentials(options):
+            credentials = native_credentials(options)
+            peer_credentials.append(credentials)
+            foreign_observed.set()
+            assert release_foreign.wait(3)
+            return credentials
+
+        monkeypatch.setattr(
+            seqpacket._ConnectedSeqpacketSocketOptions,
+            "peer_credentials",
+            audit_credentials,
+        )
+    entered_send = Event()
+    release_send = Event()
+    if outcome == "registry-loss-after-send-commit":
+        native_scm = seqpacket._ConnectedAgentStartSender.send_agent_start
+
+        def hold_committed_sender(sender, payload, home_fd, *, deadline_ns):
+            entered_send.set()
+            assert release_send.wait(3)
+            return native_scm(sender, payload, home_fd, deadline_ns=deadline_ns)
+
+        monkeypatch.setattr(
+            seqpacket._ConnectedAgentStartSender,
+            "send_agent_start",
+            hold_committed_sender,
+        )
+    snapshot = registry_snapshot()
+    (principal,) = snapshot.runtime_principals
+    identity = BrokerIdentity(
+        principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4
+    )
+    selection = PendingStartBinding(
+        SPEC,
+        snapshot.generation,
+        principal.principal_id,
+        identity,
+        home,
+        "e" * 64,
+        65534,
+        65534,
+        _EXECUTABLE,
+        AgentStartCodexSelection("gpt-6-sol", "xhigh"),
+    )
+    source = _PreparedStartSource(selection, parent)
+    pool_selection = outcome.startswith("pool-")
+    pool_denied_before_effect = (
+        pool_selection
+        and not stdio
+        and outcome
+        not in {
+            "pool-selection",
+            "pool-control2",
+            "pool-control2-canary",
+            "pool-control2-gateway-loss",
+            "pool-control2-service-loss",
+            "pool-control2-expire-fresh",
+            "pool-control2-close-fresh",
+            "pool-control2-late-host-loss",
+            "pool-control2-host-loss-after-reply-commit",
+            "pool-control2-pidfd-before-start",
+            "pool-control2-pidfd-before-scm",
+            "pool-control2-pidfd-before-reply",
+            "pool-bytes-drift",
+            "pool-lock-drift",
+            "pool-host-loss",
+        }
+    )
+    pool_store = None
+    if pool_selection:
+        request = teamlead_request(reasoning="low")
+        selection = replace(
+            selection, codex_selection=AgentStartCodexSelection("gpt-6-sol", "low")
+        )
+        credential = profile_binding(profile_id="synthetic-profile")
+        (account,) = snapshot.accounts
+        selected = replace(principal, profile_id="synthetic-profile", reasoning="low")
+        snapshot = replace(snapshot, runtime_principals=(selected,))
+        if outcome == "pool-stale":
+            snapshot = replace(snapshot, generation=snapshot.generation + 1)
+        elif outcome == "pool-binding-generation":
+            selection = replace(selection, snapshot_generation=snapshot.generation + 1)
+        elif outcome == "pool-disabled":
+            snapshot = replace(snapshot, accounts=(replace(account, enabled=False),))
+        elif outcome == "pool-principal-disabled":
+            snapshot = replace(
+                snapshot, runtime_principals=(replace(selected, enabled=False),)
+            )
+        elif outcome == "pool-foreign":
+            selection = replace(
+                selection,
+                logical_principal_id="tl-" + "7" * 32,
+                identity=replace(identity, agent_id="tl-" + "7" * 32),
+            )
+        elif outcome == "pool-account":
+            request = replace(request, account_id="another-account")
+            other = replace(
+                account,
+                account_id="another-account",
+                credential_binding_id="hmac-sha256:" + "3" * 64,
+            )
+            snapshot = replace(snapshot, accounts=(account, other))
+        elif outcome == "pool-profile":
+            credential = replace(credential, profile_id="different-profile")
+        elif outcome == "pool-credential":
+            credential = replace(
+                credential, credential_binding_id="hmac-sha256:" + "8" * 64
+            )
+        elif outcome == "pool-model":
+            request = replace(request, model="gpt-6-astra")
+        elif outcome == "pool-terra":
+            request = replace(request, model="gpt-6.1-terra")
+        elif outcome == "pool-effort":
+            request = replace(request, reasoning="medium")
+        elif outcome == "pool-prepared-effort":
+            selection = replace(
+                selection, codex_selection=AgentStartCodexSelection("gpt-6-sol", "high")
+            )
+        pool_root = tmp_path / "pool-state"
+        pool_root.mkdir(mode=0o700)
+        pool_lock = pool_root / ".hive-state.lock"
+        pool_document = pool_root / "registry.json"
+        _write_private_fixture(pool_lock)
+        _write_private_fixture(pool_document, _fleet_bytes(snapshot))
+        pool_store = _root_store(pool_root)
+    binding_read = Event()
+    release_binding = Event()
+    if outcome == "name-loss":
+
+        def hold_binding(current_binding):
+            binding_read.set()
+            assert release_binding.wait(3)
+            return current_binding
+
+        source.after_preparation = hold_binding
+    elif outcome == "binding-drift":
+        source.after_preparation = lambda current: replace(
+            current, preparation_ref="f" * 64
+        )
+    opened_home = set()
+    closed_home = []
+
+    def project_home_stat(fd):
+        actual = _observed_stat(native_fstat(fd))
+        if (actual.dev, actual.ino) == (home.dev, home.ino):
+            opened_home.add(fd)
+            return FdStat(actual.dev, actual.ino, actual.mode, 65534, 65534)
+        return FdStat(actual.dev, actual.ino, actual.mode, 0, 0)
+
+    def close_home(fd):
+        try:
+            if outcome == "pool-selection":
+                assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                with pytest.raises(BlockingIOError):
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        finally:
+            closed_home.append(fd)
+            os.close(fd)
+
+    pending_operations = SimpleNamespace(
+        monotonic_ns=monotonic_ns, fstat=project_home_stat, close=close_home
+    )
+    deadline_ns = monotonic_ns() + 8_000_000_000
+    activity = None if control2 else host.begin_principal_or_agent()
+    job_handoffs = []
+    job_closes = []
+    gateway_exited = Event()
+    gateway_fds = []
+    gateway_closed = []
+    guarded_checks = []
+    if control2:
+        lease_pidfd = system_bus._lease_control2_requester_pidfd
+        native_poll = select.poll
+
+        @contextmanager
+        def audit_gateway_pidfd(pid):
+            with lease_pidfd(pid) as fd:
+                assert (
+                    not os.get_inheritable(fd) and _pidfd_key(fd) == manager.pidfd_key
+                )
+                gateway_fds.append(fd)
+                yield fd
+            gateway_closed.append(fd)
+
+        class AuditGatewayPoll:
+            def __init__(self):
+                self.poller = native_poll()
+                self.gateway = None
+
+            def register(self, fd, events):
+                if fd in gateway_fds and fd not in gateway_closed:
+                    self.gateway = fd
+                self.poller.register(fd, events)
+
+            def poll(self, timeout):
+                result = self.poller.poll(timeout)
+                if self.gateway is not None and host._lock.locked():
+                    assert timeout == 0
+                    assert not result and not gateway_closed
+                    guarded_checks.append(self.gateway)
+                    if gateway_exited.is_set():
+                        return [(self.gateway, select.POLLIN)]
+                return result
+
+        monkeypatch.setattr(
+            system_bus, "_lease_control2_requester_pidfd", audit_gateway_pidfd
+        )
+        monkeypatch.setattr(select, "poll", AuditGatewayPoll)
+    native_close = manager.client.close
+    native_send = manager.client.send_message_with_reply
+
+    def audit_job_send(message, *args, **kwargs):
+        if message.get_member() == "StartUnit" and control2:
+            assert host._lock.locked() and guarded_checks and not gateway_closed
+            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+        result = native_send(message, *args, **kwargs)
+        if message.get_member() == "StartUnit":
+            job_handoffs.append(message.get_serial())
+        return result
+
+    def audit_job_close():
+        job_closes.append(manager.job_sender)
+        native_close()
+
+    monkeypatch.setattr(manager.client, "send_message_with_reply", audit_job_send)
+    monkeypatch.setattr(manager.client, "close", audit_job_close)
+
+    stdio_connections = []
+    observed_stdio = []
+    stdio_port = None
+    stdio_path = None
+    if stdio:
+        runtime = tmp_path_factory.mktemp("u")
+        runtime.chmod(0o750)
+        stdio_path = runtime / "v1-stdio.sock"
+        assert len(os.fsencode(stdio_path)) < 108, "Use a shorter pytest --basetemp"
+        metadata = runtime.stat()
+        pin = DirectoryIdentity(metadata.st_dev, metadata.st_ino, metadata.st_mode)
+
+        def prepare_stdio(pin, gid, binding, enforcement, **options):
+            return root_stdio._lease_v1_stdio_listener(
+                str(stdio_path), pin, _UID, gid, binding, enforcement, **options
+            )
+
+        monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", prepare_stdio)
+
+        def verify_v1_stdio(
+            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled
+        ):
+            from the_hive.fleet_native_codex_readback import (
+                NativeCodexReadback,
+                NativeCodexReadbackError,
+            )
+
+            assert not host._lock.locked()
+            assert not cancelled.is_set()
+            assert deadline_ns > monotonic_ns()
+            assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
+            assert selection == AgentStartCodexSelection("gpt-6-sol", "low")
+            (leased,) = observer_process.open_fds
+            assert _pidfd_key(leased) == manager.pidfd_key
+            assert not stdio_path.exists() and manager.reference_held
+            stdio_connections.append(stream)
+            stream.sendall(b"proof")
+            if outcome == "pool-stdio-failed-job":
+                assert cancelled.wait(3)
+                raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
+            assert stream.recv(8) == b"ok"
+            observed_stdio.append(selection)
+            if outcome not in {"pool-stdio-ready", "pool-stdio-peer-closed"}:
+                raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
+            return NativeCodexReadback(selection.model, selection.reasoning, True)
+
+        monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
+
+        group = _GID + 1 if outcome == "pool-stdio-unavailable" else _GID
+        stdio_port = system_bus._RootV1StdioHandoff(
+            pin, group, selection.logical_principal_id
+        )
+
+    def agent_client():
+        expected = AgentStartExpectation(
+            SPEC, UNIT, MCS, INVOCATION.hex(), *_CGROUP, _EXECUTABLE, home
+        )
+        agent_end.connect(address)
+        operations = _agent_transport(agent_end, deadline_ns=deadline_ns)
+        with receive_attested_agent_start(_CLAIM, expected, operations) as received:
+            copy_fd = received.fd
+            assert not os.get_inheritable(copy_fd)
+            assert _observed_stat(native_fstat(copy_fd)) == original_home
+            assert received.envelope.request_id == _CLAIM.request_id
+            assert received.envelope.codex_selection == AgentStartCodexSelection(
+                "gpt-6-sol", "low" if pool_selection else "xhigh"
+            )
+        try:
+            reused = native_fstat(copy_fd)
+        except OSError:
+            pass
+        else:
+            assert (reused.st_dev, reused.st_ino) != (home.dev, home.ino)
+
+    name_losses = {"pool-control2-gateway-loss", "pool-control2-service-loss"}
+    fresh_control2 = {"pool-control2-expire-fresh", "pool-control2-close-fresh"}
+    before_dispatch = name_losses | {
+        "cancel-before-start",
+        "registry-loss-job-watch",
+        "pool-control2-pidfd-before-start",
+    }
+    job_watch_ready = Queue()
+    daemon_call = system_bus._DBusSystemdJobConnection._daemon_call
+
+    def hold_job_watch(connection, member, arg, reply_signature, reply):
+        if member == "AddMatch" and "member='JobRemoved'" in arg:
+            assert arg.endswith(f",arg2='{UNIT}'")
+
+            def installed(message):
+                def release():
+                    def finish_setup():
+                        if connection._usable("setup"):
+                            reply(message)
+
+                    connection._enqueue(finish_setup)
+
+                job_watch_ready.put(release)
+
+            return daemon_call(connection, member, arg, reply_signature, installed)
+        return daemon_call(connection, member, arg, reply_signature, reply)
+
+    monkeypatch.setattr(
+        system_bus._DBusSystemdJobConnection, "_daemon_call", hold_job_watch
+    )
+    before_accept = before_dispatch | {"cancel-while-polling"} | revoked_before_gate
+    before_post = before_accept | {
+        "close-before-packet",
+        "close-after-accept-commit",
+        "accept-unavailable",
+    }
+    denies_claim = before_post | {
+        "foreign-peer",
+        "empty-claim",
+        "malformed-claim",
+        "name-loss",
+        "binding-drift",
+        "registry-loss-peer",
+        "pool-bytes-drift",
+        "pool-lock-drift",
+        "pool-host-loss",
+        "pool-control2-pidfd-before-scm",
+    }
+    unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+    with listener, agent_end, ThreadPoolExecutor(max_workers=3) as pool:
+        root_fd = os.open(root, os.O_DIRECTORY | os.O_CLOEXEC)
+        parent_fd = None
+        pool_lock_fd = None
+        attempt = None
+        root_result = None
+        foreign = None
+        gateway = None
+        broker = None
+        completion = None
+        replacement_owner = None
+        try:
+            with ExitStack() as cleanup:
+                resources = system_bus._RootAgentStartResources(
+                    observer, manager.client
+                )
+                if not control2:
+                    cleanup.enter_context(resources)
+                pin = pool.submit(
+                    observer.qualify_unit_release_pin,
+                    root_fd,
+                    SPEC,
+                    profile,
+                    MCS,
+                    deadline_ns=deadline_ns,
+                ).result(timeout=3)
+                if pool_selection:
+                    parent_fd = os.open(parent, os.O_DIRECTORY | os.O_CLOEXEC)
+                    parent_stat = _fd_stat(parent_fd)
+                    parent_identity = DirectoryIdentity(
+                        parent_stat.dev, parent_stat.ino, parent_stat.mode
+                    )
+                    source = system_bus._RootRegistryAgentStartSource(
+                        pool_store,
+                        request,
+                        credential,
+                        selection,
+                        parent_fd,
+                        parent_identity,
+                    )
+                attempt = system_bus._RootAgentStartAttempt(
+                    source,
+                    activity,
+                    resources,
+                    pin,
+                    SimpleNamespace(selinux_enforcing=lambda: True),
+                    socket_process,
+                    pending_operations,
+                    deadline_ns=deadline_ns,
+                    listener=listener,
+                    **({"stdio": stdio_port} if stdio else {}),
+                )
+                if control2:
+                    gateway = dbus.bus.BusConnection(
+                        private_bus.address, mainloop=DBusGMainLoop()
+                    )
+                    broker = _on_dispatch(
+                        system_bus.HomeBrokerControlService,
+                        host,
+                        GENERATION,
+                        SPEC,
+                        private_bus_address=private_bus.address,
+                        _control2_only=True,
+                    )
+                    permit = _gateway_permit(
+                        host,
+                        manager,
+                        broker,
+                        gateway,
+                        principal.principal_id,
+                        deadline_ns,
+                    )
+                    if outcome == "pool-control2-canary":
+                        permit = replace(permit, canary_principal_id="tl-" + "7" * 32)
+                    elif outcome == "pool-control2-expire-fresh":
+                        permit = replace(
+                            permit, expires_at_ns=monotonic_ns() + 500_000_000
+                        )
+                    activation_receipt = _private_activation_receipt(
+                        tmp_path, permit, snapshot, _fleet_bytes(snapshot)
+                    )
+                    if outcome == "pool-control2-late-host-loss":
+                        commit_reply = (
+                            system_bus.HomeBrokerControlService._commit_control2_reply
+                        )
+
+                        def revoke_before_commit(
+                            service, ingress, success, unavailable
+                        ):
+                            assert success.get_args_list() == [2, "started", "none"]
+                            assert ingress.reply_owner is None
+                            lose_registry()
+                            return commit_reply(service, ingress, success, unavailable)
+
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_commit_control2_reply",
+                            revoke_before_commit,
+                        )
+                    if outcome == "pool-control2-host-loss-after-reply-commit":
+                        drain_reply = (
+                            system_bus.HomeBrokerControlService._drain_control2_reply
+                        )
+                        send_message = broker._bus.send_message
+                        committed_replies = []
+
+                        def record_reply(reply):
+                            if reply.get_signature() == "uss":
+                                committed_replies.append(reply)
+                            return send_message(reply)
+
+                        def revoke_after_commit(service, ingress):
+                            assert ingress.reply_owner is system_bus.current_thread()
+                            reply = ingress.reply
+                            assert reply.get_args_list() == [2, "started", "none"]
+                            lose_registry()
+                            drain_reply(service, ingress)
+                            drain_reply(service, ingress)
+                            assert committed_replies == [reply]
+
+                        monkeypatch.setattr(broker._bus, "send_message", record_reply)
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_drain_control2_reply",
+                            revoke_after_commit,
+                        )
+                    if outcome == "pool-control2-pidfd-before-reply":
+                        complete_control2 = (
+                            system_bus.HomeBrokerControlService._complete_control2
+                        )
+
+                        def die_before_reply(service, ingress, message, result):
+                            assert result == (2, "started", "none")
+                            gateway_exited.set()
+                            return complete_control2(service, ingress, message, result)
+
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_complete_control2",
+                            die_before_reply,
+                        )
+                    if outcome == "pool-control2":
+                        object_lookup = dbus.service._method_lookup
+                        legacy_dispatches = []
+
+                        def record_object_lookup(owner, member, interface):
+                            if owner is broker:
+                                legacy_dispatches.append((member, interface))
+                            return object_lookup(owner, member, interface)
+
+                        monkeypatch.setattr(
+                            dbus.service, "_method_lookup", record_object_lookup
+                        )
+                        _assert_no_legacy_wire(gateway)
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                permit, "2" * 32, attempt, mcp_pidfd=live_mcp_pidfd
+                            )
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                permit,
+                                object.__new__(
+                                    activation_journal._V1ActivationConsumption
+                                ),
+                                attempt,
+                                mcp_pidfd=live_mcp_pidfd,
+                            )
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                replace(permit, release=replace(SPEC)),
+                                activation_receipt,
+                                attempt,
+                                mcp_pidfd=live_mcp_pidfd,
+                            )
+                        with broker._host._lock:
+                            broker._control2 = object()
+                        with pytest.raises(system_bus.RootSystemBusError):
+                            broker._arm_control2(
+                                permit, activation_receipt, attempt,
+                                mcp_pidfd=live_mcp_pidfd,
+                            )
+                        with broker._host._lock:
+                            broker._control2 = None
+                        with pytest.raises(dbus.DBusException) as absent:
+                            _call_control2(gateway, permit.service_sender)
+                        assert (
+                            absent.value.get_dbus_name()
+                            == "org.freedesktop.DBus.Error.UnknownMethod"
+                        )
+                        send_start = (
+                            seqpacket._ConnectedAgentStartSender.send_agent_start
+                        )
+                        drain_reply = (
+                            system_bus.HomeBrokerControlService._drain_control2_reply
+                        )
+
+                        def audit_start_send(sender, payload, home_fd, *, deadline_ns):
+                            assert not gateway_closed and guarded_checks
+                            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+                            return send_start(
+                                sender, payload, home_fd, deadline_ns=deadline_ns
+                            )
+
+                        def audit_reply(service, ingress):
+                            assert ingress.reply.get_args_list() == [
+                                2,
+                                "started",
+                                "none",
+                            ]
+                            assert GLib.MainContext.default().is_owner()
+                            assert not gateway_closed and guarded_checks
+                            assert _pidfd_key(gateway_fds[0]) == manager.pidfd_key
+                            assert not manager.reference_held
+                            return drain_reply(service, ingress)
+
+                        monkeypatch.setattr(
+                            seqpacket._ConnectedAgentStartSender,
+                            "send_agent_start",
+                            audit_start_send,
+                        )
+                        monkeypatch.setattr(
+                            system_bus.HomeBrokerControlService,
+                            "_drain_control2_reply",
+                            audit_reply,
+                        )
+                        require_bus = system_bus._require_control2_bus
+                        arming = Event()
+                        finish_arming = Event()
+
+                        def pause_after_filter(*args):
+                            if broker._control2 is not None and broker._control2.arming:
+                                assert broker._control2.match is not None
+                                assert broker._control2.message_filter is not None
+                                arming.set()
+                                assert finish_arming.wait(3)
+                            return require_bus(*args)
+
+                        monkeypatch.setattr(
+                            system_bus, "_require_control2_bus", pause_after_filter
+                        )
+                        arm = pool.submit(
+                            broker._arm_control2,
+                            permit,
+                            activation_receipt,
+                            attempt,
+                            mcp_pidfd=live_mcp_pidfd,
+                        )
+                        try:
+                            assert arming.wait(3)
+                            _assert_no_legacy_wire(gateway)
+                            assert (
+                                _call_control2(gateway, permit.service_sender)
+                                == unavailable
+                            )
+                            assert not broker._control2.claimed
+                        finally:
+                            finish_arming.set()
+                        completion = arm.result(timeout=3)
+                        _assert_unclaimed_rejections(private_bus, broker, gateway)
+                    else:
+                        completion = broker._arm_control2(
+                            permit, activation_receipt, attempt, mcp_pidfd=live_mcp_pidfd
+                        )
+                    if outcome in fresh_control2:
+                        if outcome == "pool-control2-close-fresh":
+                            broker.close()
+                        assert completion.wait(3)
+                        assert observer_connection.closes == 1
+                        assert job_closes == [manager.job_sender]
+                        assert (
+                            not job_handoffs and not accept_attempts and not opened_home
+                        )
+                        assert (
+                            not manager.observe_methods and not manager.gateway_methods
+                        )
+                        assert not gateway_fds and listener.fileno() >= 0
+                        return
+                    if outcome == "pool-control2-canary":
+                        assert (
+                            _call_control2(gateway, permit.service_sender)
+                            == unavailable
+                        )
+                        assert completion.wait(3)
+                        assert (
+                            not job_handoffs and not accept_attempts and not opened_home
+                        )
+                        assert not manager.observe_methods
+                        assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
+                        return
+                if outcome == "close-fresh":
+                    begin_worker = Event()
+
+                    def delayed_run():
+                        assert begin_worker.wait(3)
+                        return attempt.run()
+
+                    worker = pool.submit(delayed_run)
+                    assert attempt.run() == unavailable
+                    attempt.close()
+                    begin_worker.set()
+                    assert worker.result(timeout=3) == unavailable
+                    assert manager.observer.get_is_connected()
+                    assert manager.client.get_is_connected()
+                    assert observer_connection.closes == 0 and not job_closes
+                elif invalid_listener:
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                elif outcome == "pool-stdio-unavailable":
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                    assert (
+                        not job_handoffs
+                        and not accept_attempts
+                        and not stdio_path.exists()
+                    )
+                    assert not observed_stdio and not stdio_connections
+                    assert len(closed_home) == 1 and set(closed_home) == opened_home
+                    assert not observer_process.open_fds and not manager.reference_held
+                    assert manager.observe_methods.count("UnrefUnit") == 1
+                    return
+                elif pool_denied_before_effect:
+                    if outcome == "pool-busy":
+                        pool_lock_fd = os.open(pool_lock, os.O_RDONLY | os.O_CLOEXEC)
+                        fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+                    assert not opened_home and not job_handoffs and not accept_attempts
+                    assert not manager.observe_methods
+                    assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                    return
+                else:
+                    if control2:
+                        if outcome in name_losses:
+                            gateway.send_message(
+                                _control2_request(permit.service_sender)
+                            )
+                        elif outcome == "pool-control2-host-loss-after-reply-commit":
+
+                            def run_outgoing_control2():
+                                from the_hive.dynamic_teamlead_root_ipc import (
+                                    lease_system_bus_start_control,
+                                )
+
+                                with lease_system_bus_start_control(
+                                    gateway,
+                                    bus_id=permit.bus_id,
+                                    gateway_owner=permit.gateway_sender,
+                                    root_owner=permit.service_sender,
+                                    deadline_ns=permit.expires_at_ns,
+                                ) as control:
+                                    result = control.start_dynamic_teamlead()
+                                return (
+                                    result["schema_version"],
+                                    result["status"],
+                                    result["reason_code"],
+                                )
+
+                            root_result = pool.submit(run_outgoing_control2)
+                        else:
+                            root_result = _start_control2(
+                                gateway, permit.service_sender
+                            )
+                    else:
+                        root_result = pool.submit(attempt.run)
+                    release_job_watch = job_watch_ready.get(timeout=3)
+                    assert manager.reference_held
+                    if outcome == "pool-control2":
+                        assert (
+                            _call_control2(gateway, permit.service_sender)
+                            == unavailable
+                        )
+                        assert not root_result.done()
+
+                    packet = encode_chpb_message(_CLAIM)
+                    if outcome in before_dispatch:
+                        # Deliberately queue a peer before any positive StartUnit handoff.
+                        agent_end.connect(address)
+                        assert agent_end.send(packet) == len(packet)
+                        readable = select.poll()
+                        readable.register(listener, select.POLLIN)
+                        assert readable.poll(3_000) == [
+                            (listener.fileno(), select.POLLIN)
+                        ]
+                        assert not job_handoffs and not accept_attempts
+                        if outcome == "cancel-before-start":
+                            attempt.close()
+                        elif outcome in name_losses:
+                            revoked = Event()
+                            close_attempt = attempt.close
+
+                            def signal_revocation():
+                                try:
+                                    close_attempt()
+                                finally:
+                                    revoked.set()
+
+                            monkeypatch.setattr(attempt, "close", signal_revocation)
+                            if outcome == "pool-control2-gateway-loss":
+                                gateway.close()
+                            else:
+                                replacement_owner = dbus.bus.BusConnection(
+                                    private_bus.address
+                                )
+                                assert (
+                                    replacement_owner.request_name(system_bus.BUS_NAME)
+                                    == dbus.bus.REQUEST_NAME_REPLY_IN_QUEUE
+                                )
+                                broker._bus.release_name(system_bus.BUS_NAME)
+                            assert revoked.wait(3)
+                        elif outcome == "pool-control2-pidfd-before-start":
+                            gateway_exited.set()
+                        else:
+                            lose_registry()
+                        release_job_watch()
+                    else:
+                        release_job_watch()
+                        request = manager.expect(
+                            MANAGER_PATH, MANAGER, "StartUnit", "ss", UNIT, "fail"
+                        )
+                        assert request.get_serial() > 0
+                        assert job_handoffs == [request.get_serial()]
+                        if stdio:
+                            assert stdio_path.is_socket()
+                            if outcome != "pool-stdio-cancel":
+                                stdio_agent = cleanup.enter_context(
+                                    socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                                )
+                                stdio_agent.settimeout(3)
+                                stdio_agent.connect(str(stdio_path))
+                                app_data = select.poll()
+                                app_data.register(stdio_agent, select.POLLIN)
+                                assert not app_data.poll(0)
+                        if pool_selection:
+                            pool_lock_fd = os.open(
+                                pool_lock, os.O_RDONLY | os.O_CLOEXEC
+                            )
+                            with pytest.raises(BlockingIOError):
+                                fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            with pytest.raises(system_bus.RootSystemBusError):
+                                source.read_current_binding(deadline_ns=deadline_ns)
+                            if outcome == "pool-bytes-drift":
+                                changed = replace(
+                                    snapshot, generation=snapshot.generation + 1
+                                )
+                                _write_private_fixture(
+                                    pool_document, _fleet_bytes(changed)
+                                )
+                            elif outcome == "pool-lock-drift":
+                                pool_lock.rename(pool_root / "old-lock")
+                                _write_private_fixture(pool_lock)
+
+                        if outcome == "cancel-while-polling":
+                            assert listener_polled.wait(3)
+                            attempt.close()
+                        elif outcome == "foreign-peer":
+                            foreign = subprocess.Popen(
+                                [
+                                    sys.executable,
+                                    "-c",
+                                    _FOREIGN_CLIENT,
+                                    address[1:],
+                                    packet.hex(),
+                                ],
+                                stdout=subprocess.PIPE,
+                                text=True,
+                                close_fds=True,
+                            )
+                            assert foreign.pid != _PID
+                            assert foreign_observed.wait(3)
+                            assert peer_credentials == [(foreign.pid, _UID, _GID)]
+                            # Queue a valid claimant before the foreign peer is rejected.
+                            agent_end.connect(address)
+                            assert agent_end.send(packet) == len(packet)
+                            release_foreign.set()
+                            assert (
+                                foreign.communicate(timeout=3)[0].strip() == "no reply"
+                            )
+                            assert foreign.returncode == 0
+                        elif outcome in denies_claim:
+                            agent_end.connect(address)
+                            if outcome in revoked_before_gate:
+                                assert agent_end.send(packet) == len(packet)
+                                assert before_gate.wait(3)
+                                if outcome == "close-before-accept":
+                                    attempt.close()
+                                elif outcome == "registry-loss-before-accept":
+                                    lose_registry()
+                                else:
+                                    pending_records[0].abort()
+                                assert not accept_attempts
+                                release_gate.set()
+                            elif outcome == "close-after-accept-commit":
+                                assert agent_end.send(packet) == len(packet)
+                                assert accept_entered.wait(3)
+                                try:
+                                    assert attempt._lock.locked()
+                                    assert pending_records[0]._lock.locked()
+                                    assert host._lock.locked()
+                                    closing = Event()
+
+                                    def close_during_accept():
+                                        closing.set()
+                                        attempt.close()
+
+                                    close_result = pool.submit(close_during_accept)
+                                    assert closing.wait(3)
+                                    assert not close_result.done()
+                                finally:
+                                    release_accept.set()
+                                close_result.result(timeout=3)
+                                assert accepted_connection.is_set()
+                                release_post_accept.set()
+                            elif outcome == "close-before-packet":
+                                assert accepted_connection.wait(3)
+                                attempt.close()
+                            elif outcome == "empty-claim":
+                                agent_end.shutdown(socket.SHUT_WR)
+                            elif outcome == "malformed-claim":
+                                assert agent_end.send(b"invalid") == len(b"invalid")
+                            else:
+                                assert agent_end.send(packet) == len(packet)
+                            if outcome == "name-loss":
+                                assert binding_read.wait(3)
+                                host.mark_participant_lost(
+                                    RootHostParticipantBinding(
+                                        RootHostParticipant.SYSTEM_BUS_ADMISSION,
+                                        GENERATION,
+                                    )
+                                )
+                                attempt.close()
+                                release_binding.set()
+                            if outcome not in revoked_before_gate | {
+                                "accept-unavailable"
+                            }:
+                                _assert_no_agent_start_reply(agent_end)
+
+                    if outcome in denies_claim:
+                        if outcome in name_losses:
+                            assert completion.wait(3)
+                        else:
+                            assert root_result.result(timeout=3) == unavailable
+                        assert len(job_handoffs) == (
+                            0 if outcome in before_dispatch else 1
+                        )
+                        if outcome in before_post | {"foreign-peer", "name-loss"}:
+                            assert not socket_process.socket_pidfds
+                    else:
+                        agent = pool.submit(agent_client)
+                        committed_loss = outcome == "registry-loss-after-send-commit"
+                        if committed_loss:
+                            assert entered_send.wait(3)
+                            pool.submit(lose_registry).result(timeout=2)
+                            attempt.close()
+                            release_send.set()
+                        agent.result(timeout=3)
+                        assert manager.observe_methods.count("GetUnitByPIDFD") == 2
+                        if not stdio:
+                            assert len(socket_process.socket_pidfds) == 1
+                        assert not any(
+                            call[0] == "pidfd_open" for call in socket_process.calls
+                        )
+                        readable = select.poll()
+                        readable.register(agent_end, select.POLLIN)
+                        assert readable.poll(3_000)
+                        assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
+                        if stdio:
+                            if outcome == "pool-stdio-cancel":
+                                attempt.close()
+                            else:
+                                assert stdio_agent.recv(8) == b"proof"
+                                if outcome == "pool-stdio-failed-job":
+                                    manager.reply(request, "o", JOB_PATH)
+                                    manager.removed(result="failed")
+                                else:
+                                    stdio_agent.sendall(b"ok")
+                                    if outcome == "pool-stdio-peer-closed":
+                                        stdio_agent.shutdown(socket.SHUT_RDWR)
+                            if outcome in {
+                                "pool-stdio-negative",
+                                "pool-stdio-cancel",
+                                "pool-stdio-failed-job",
+                            }:
+                                assert root_result.result(timeout=3) == unavailable
+                                assert not stdio_path.exists()
+                                if outcome == "pool-stdio-cancel":
+                                    assert not stdio_connections and not observed_stdio
+                                else:
+                                    assert stdio_agent.recv(1) == b""
+                                    assert len(observed_stdio) == (
+                                        0 if outcome == "pool-stdio-failed-job" else 1
+                                    )
+                                committed_loss = True
+                        if not committed_loss:
+                            assert not root_result.done() and manager.reference_held
+                            manager.reply(request, "o", JOB_PATH)
+                            manager.removed(job_id=71, result="failed")
+                            manager.removed(
+                                result="failed" if outcome == "failed-job" else "done"
+                            )
+                            if outcome != "failed-job":
+                                reply_active_state(manager, "active")
+                        expected = (
+                            (2, "started", "none")
+                            if outcome
+                            in {
+                                "early-claim",
+                                "pool-selection",
+                                "pool-stdio-ready",
+                                "pool-control2",
+                                "pool-control2-host-loss-after-reply-commit",
+                            }
+                            else unavailable
+                        )
+                        assert root_result.result(timeout=3) == expected
+                        if stdio:
+                            assert not stdio_path.exists()
+                            assert observer_process.pids == [_PID]
+                            assert manager.observe_methods.count("GetUnitByPIDFD") == 2
+                            # Socket-origin pidfds may use the same integer after close.
+                            assert sum(
+                                call[0] == "open_pinned_proc_pid"
+                                for call in socket_process.calls
+                            ) == (1 if outcome == "pool-stdio-cancel" else 2)
+                            assert all(
+                                sock.fileno() == -1 for sock in stdio_connections
+                            )
+                            if outcome == "pool-stdio-ready":
+                                assert len(observed_stdio) == 1
+                                assert stdio_agent.recv(1) == b""
+                        if control2:
+                            assert completion.wait(3)
+                            assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
+                            with pytest.raises(dbus.DBusException) as replay:
+                                _call_control2(gateway, permit.service_sender)
+                            assert (
+                                replay.value.get_dbus_name()
+                                == "org.freedesktop.DBus.Error.UnknownMethod"
+                            )
+                            if outcome == "pool-control2":
+                                _assert_no_legacy_wire(gateway)
+                                assert not legacy_dispatches
+
+                    with pytest.raises(Empty):
+                        manager.calls.get_nowait()
+                    assert pool.submit(attempt.run).result(timeout=3) == unavailable
+            if pool_selection:
+                assert os.fstat(parent_fd).st_ino == parent_identity.ino
+                if outcome == "pool-selection":
+                    read_after_exit = pool.submit(
+                        source.read_current_binding, deadline_ns=deadline_ns
+                    )
+                    with pytest.raises(system_bus.RootSystemBusError):
+                        read_after_exit.result(timeout=3)
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    fcntl.flock(pool_lock_fd, fcntl.LOCK_UN)
+                    replacement = replace(snapshot, generation=snapshot.generation + 1)
+                    assert (
+                        pool_store.commit_snapshot(
+                            replacement, expected_generation=snapshot.generation
+                        )
+                        == replacement
+                    )
+            assert listener.fileno() >= 0 and listener.getsockname() == os.fsencode(
+                address
+            )
+            assert listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN) == (
+                0 if outcome == "not-listening" else 1
+            )
+            if outcome in before_dispatch | revoked_before_gate | {
+                "foreign-peer",
+                "accept-unavailable",
+            }:
+                queued = select.poll()
+                queued.register(listener, select.POLLIN)
+                assert queued.poll(0) == [(listener.fileno(), select.POLLIN)]
+            if outcome == "close-fresh" or invalid_listener:
+                assert observer_connection.closes == 1
+                assert not manager.observer.get_is_connected()
+                assert job_closes == [manager.job_sender]
+                assert not manager.client.get_is_connected()
+                assert not source.binding_reads and not opened_home and not job_handoffs
+                assert not accept_attempts and not manager.observe_methods
+                with pytest.raises(Empty):
+                    manager.calls.get_nowait()
+                return
+        finally:
+            try:
+                release_binding.set()
+                release_send.set()
+                release_accept.set()
+                release_gate.set()
+                release_post_accept.set()
+                release_foreign.set()
+                if attempt is not None:
+                    attempt.close()
+                if foreign is not None and foreign.poll() is None:
+                    foreign.kill()
+                    foreign.communicate(timeout=3)
+                if broker is not None:
+                    broker.close()
+                if root_result is not None:
+                    root_result.result(timeout=8)
+                if completion is not None:
+                    assert completion.wait(8)
+                    assert host.snapshot().active_principals_or_agents == 0
+                    assert len(gateway_fds) == (0 if outcome in fresh_control2 else 1)
+                    assert gateway_closed == gateway_fds
+                if replacement_owner is not None:
+                    replacement_owner.close()
+                if gateway is not None and gateway.get_is_connected():
+                    _on_dispatch(gateway.close)
+                if broker is not None:
+                    _on_dispatch(lambda: None)
+                    assert not broker._bus.get_is_connected()
+            finally:
+                if pool_lock_fd is not None:
+                    os.close(pool_lock_fd)
+                if parent_fd is not None:
+                    os.close(parent_fd)
+                os.close(root_fd)
+                if activity is not None:
+                    host.end_principal_or_agent(activity)
+
+    expected_accepts = 0 if outcome in before_accept else 1
+    assert len(accept_attempts) == expected_accepts
+    assert len(accepted) == (0 if outcome == "accept-unavailable" else expected_accepts)
+    assert all(connection.fileno() == -1 for connection in accepted)
+    if not pool_selection:
+        assert len(source.parent_closes) == 1
+    assert len(closed_home) == 1 and set(closed_home) == opened_home
+    if not pool_selection:
+        assert source.binding_reads == (1 if outcome in before_post else 2)
+    assert manager.observe_methods.count("GetUnitByPIDFD") == (
+        0 if outcome in before_post else 2
+    )
+    assert observer_process.open_fds == set()
+    assert (
+        manager.observe_methods.count("RefUnit")
+        == manager.observe_methods.count("UnrefUnit")
+        == 1
+    )
+    assert observer_connection.closes == 1 and not manager.observer.get_is_connected()
+    assert not manager.client.get_is_connected()
+    assert job_closes == [manager.job_sender]

@@ -498,7 +498,8 @@ def runtime_layout(tmp_path: Path) -> RuntimeLayout:
         "hook_abi_v1_core.py",
         "hook_session_pin_store.py",
         "pricing_inventory.py",
-        "selection.py",
+        "_selection_legacy.py",
+        "selection/__init__.py",
         "selection_service.py",
         "server.py",
     ):
@@ -958,13 +959,13 @@ def test_hourly_pair_reads_the_canonical_producer_once_without_trusting_injectio
     )
     reads = []
 
-    def read(*, wait_for_usage_publisher):
-        reads.append(wait_for_usage_publisher)
+    def read(*, wait_for_usage_publisher, wait_for_vault_owner):
+        reads.append((wait_for_usage_publisher, wait_for_vault_owner))
         return evidence
 
     monkeypatch.setattr(status, "read_hive_runtime_evidence", read)
     pair = run_hive_cli({"hive_command": "hourly-status-pair"})
-    assert reads == [True]
+    assert reads == [(True, True)]
     assert pair["status"] == projection
     assert pair["doctor"] == service_hive_doctor()
     for command in ("status", "doctor"):

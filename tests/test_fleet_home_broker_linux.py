@@ -19,9 +19,11 @@ from the_hive.fleet_home_broker_linux import (
     observe_agent_start_peer,
 )
 from the_hive.fleet_home_broker_protocol import (
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     BindingExpectation,
     CHPB_PROTOCOL,
     ChpbMessageKind,
@@ -30,10 +32,6 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_INODE,
     DirectoryIdentity,
     PrincipalBinding,
-    HomeAttestation,
-    PolicyBinding,
-    TransactionBinding,
-    ChpbTransactionOperation,
 )
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
@@ -87,21 +85,6 @@ def snapshot(**changes):
 
 def agent_start_envelope():
     expected_principal = principal()
-    expected_policy = PolicyBinding(7, "a" * 64)
-    transaction_binding = TransactionBinding(
-        ChpbTransactionOperation.PROVISION,
-        "2" * 32,
-        "3" * 32,
-        expected_principal,
-        expected_policy,
-    )
-    attestation = HomeAttestation(
-        transaction_binding,
-        "/run/the-hive-agent/home",
-        DirectoryIdentity(0, 1, 0o40700),
-        "a" * 64,
-        expected_principal.mcs_pair,
-    )
     release = ControlReleaseSpecV2(
         2,
         "0.10.5",
@@ -137,15 +120,16 @@ def agent_start_envelope():
             "b" * 64,
             4,
         ),
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "b" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "b" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", "/run/the-hive-agent/home"),
-                ("GEMINI_CLI_HOME", "/run/the-hive-agent/home"),
-                ("HOME", "/run/the-hive-agent/home"),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("HOME", "/var/lib/private/the-hive-agent-c0,c1"),
             )
         ),
-        attestation,
+        AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
 
 
@@ -206,6 +190,7 @@ class FakeOperations:
 
     def close(self, fd):
         self.calls.append(("close", fd))
+        self._raise_if_configured(f"close_{fd}")
 
     def pidfd_open(self, pid, flags):
         self.calls.append(("pidfd_open", pid, flags))
@@ -648,6 +633,7 @@ def test_root_owned_snapshot_source_keeps_linux_api_and_guard_contract():
         "attest_peer_principal",
         "open_pinned_child_directory",
         "observe_agent_start_peer",
+        "observe_pre_envelope_agent_start_peer",
     ]
 
 
@@ -832,7 +818,7 @@ def test_linux_module_import_scope_excludes_real_system_and_lifecycle_apis():
         elif isinstance(node, ast.ImportFrom) and node.module is not None:
             imported.add(node.module.split(".")[0])
 
-    assert imported <= {"__future__", "dataclasses", "typing", "the_hive"}
+    assert imported <= {"__future__", "contextlib", "dataclasses", "typing", "the_hive"}
 
 
 def test_agent_start_peer_observation_binds_peer_credentials_and_unit_instance():
@@ -872,6 +858,301 @@ def test_agent_start_peer_observation_binds_peer_credentials_and_unit_instance()
         ("close", PID_FD),
     ]
     assert len(closes) == len({call[1] for call in closes})
+
+
+def test_pre_envelope_observation_matches_the_independently_pinned_main_process():
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+    )
+
+    observation = linux.observe_pre_envelope_agent_start_peer(
+        operations,
+        PEER_PID,
+        1000,
+        1001,
+        "c0,c1",
+        EXPECTED_PID_IDENTITY,
+        EXPECTED_SELINUX_CONTEXT,
+        peer_pidfd=PID_FD,
+    )
+
+    assert observation == AgentStartPeerObservation(
+        PEER_PID,
+        1000,
+        1001,
+        PID_START_TIME,
+        17,
+        29,
+        unit_name,
+        "1" * 32,
+        9,
+        "c0,c1",
+        EXPECTED_SELINUX_CONTEXT,
+    )
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+    ]
+    assert operations.calls[0] == (
+        "pidfd_reuse_check", PID_FD, PEER_PID, None, None, EXPECTED_PID_IDENTITY
+    )
+
+
+@pytest.mark.parametrize(
+    ("mcs", "expected_main"),
+    [
+        ("c1,c0", EXPECTED_PID_IDENTITY),
+        ("c0,c1", None),
+        ("c0,c1", PidfdIdentity(PEER_PID, True)),
+        ("c0,c1", PidfdIdentity(PEER_PID + 1, PID_START_TIME)),
+    ],
+)
+def test_pre_envelope_reader_leaves_borrowed_fd_open_for_invalid_expectations(
+    mcs,
+    expected_main,
+):
+    operations = FakeOperations()
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            mcs,
+            expected_main,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
+        )
+
+    assert operations.calls == []
+
+
+@pytest.mark.parametrize(
+    ("unit_name", "observed_mcs", "observed_start", "expected_closes"),
+    [
+        (r"the-hive-agent@c0\x2cc1.service", "c0,c1", PID_START_TIME + 1, ()),
+        (
+            r"the-hive-agent@c0\x2cc1.service",
+            "c0,c2",
+            PID_START_TIME,
+            (CGROUP_FD, PROC_FD),
+        ),
+        (
+            r"the-hive-agent@c0\x2cc2.service",
+            "c0,c1",
+            PID_START_TIME,
+            (CGROUP_FD, PROC_FD),
+        ),
+    ],
+    ids=("same-pid-new-start", "mcs-drift", "unit-drift"),
+)
+def test_pre_envelope_reader_closes_owned_fds_once_on_drift(
+    unit_name,
+    observed_mcs,
+    observed_start,
+    expected_closes,
+):
+    control_group = f"/system.slice/{unit_name}"
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        peer_mcs_pair=observed_mcs,
+        pid_identity=PidfdIdentity(PEER_PID, observed_start),
+    )
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
+        )
+
+    assert (
+        tuple(call[1] for call in operations.calls if call[0] == "close")
+        == expected_closes
+    )
+    if observed_start != PID_START_TIME:
+        assert not any(call[0] == "open_pinned_proc_pid" for call in operations.calls)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"cgroup_stat": FdStat(17, 30, 0o40755, 1000, 1000)},
+        {"pid1_unit_generation": 10},
+        {"pid1_invocation_id": "2" * 32},
+    ],
+)
+def test_envelope_reader_checks_envelope_binding_after_successful_peer_observation(
+    changes,
+):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        **changes,
+    )
+
+    with pytest.raises(
+        LinuxBoundaryError, match="agent start peer observation drifted"
+    ):
+        observe_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            agent_start_envelope(),
+            EXPECTED_SELINUX_CONTEXT,
+        )
+
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+        ("close", PID_FD),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("interruption", "close_error"),
+    [
+        (KeyboardInterrupt(), None),
+        (SystemExit(3), OSError("close failed")),
+        (GeneratorExit(), KeyboardInterrupt()),
+    ],
+)
+def test_agent_start_observation_closes_owned_fds_when_interrupted_at_yield(
+    interruption,
+    close_error,
+):
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        operation_errors={f"close_{PROC_FD}": close_error},
+    )
+
+    with pytest.raises(type(interruption)) as caught:
+        with linux._observe_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_SELINUX_CONTEXT,
+            connected_peer=(EXPECTED_PID_IDENTITY, PID_FD),
+        ):
+            raise interruption
+
+    assert caught.value is interruption
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+    ]
+
+
+def test_agent_start_observation_attempts_all_closes_when_a_close_is_interrupted():
+    unit_name = r"the-hive-agent@c0\x2cc1.service"
+    control_group = f"/system.slice/{unit_name}"
+    interruption = KeyboardInterrupt()
+    operations = FakeOperations(
+        proc_control_group=control_group,
+        pid1_unit_name=unit_name,
+        pid1_control_group=control_group,
+        operation_errors={f"close_{PROC_FD}": interruption},
+    )
+
+    with pytest.raises(KeyboardInterrupt) as caught:
+        observe_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            agent_start_envelope(),
+            EXPECTED_SELINUX_CONTEXT,
+        )
+
+    assert caught.value is interruption
+    assert [call for call in operations.calls if call[0] == "close"] == [
+        ("close", CGROUP_FD),
+        ("close", PROC_FD),
+        ("close", PID_FD),
+    ]
+
+
+@pytest.mark.parametrize("peer_pidfd", [None, False, -1, 2**31, "73"])
+def test_pre_envelope_reader_denies_invalid_fd_without_reopening_by_pid(peer_pidfd):
+    operations = FakeOperations()
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            PEER_PID,
+            1000,
+            1001,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=peer_pidfd,
+        )
+
+    assert operations.calls == []
+
+
+@pytest.mark.parametrize(
+    ("changes", "credentials", "expected_closes"),
+    [
+        (
+            {"pid_identity": PidfdIdentity(PEER_PID + 1, PID_START_TIME)},
+            (PEER_PID, 1000, 1001),
+            (),
+        ),
+        ({}, (PEER_PID, True, 1001), ()),
+        ({"proc_fd_value": PID_FD}, (PEER_PID, 1000, 1001), ()),
+        ({"cgroup_fd_value": PID_FD}, (PEER_PID, 1000, 1001), (PROC_FD,)),
+        (
+            {"operation_errors": {"open_proc_cgroup": OSError("read failed")}},
+            (PEER_PID, 1000, 1001),
+            (PROC_FD,),
+        ),
+    ],
+)
+def test_pre_envelope_reader_closes_only_owned_fds_on_partial_failure(
+    changes,
+    credentials,
+    expected_closes,
+):
+    operations = FakeOperations(**changes)
+
+    with pytest.raises(LinuxBoundaryError):
+        linux.observe_pre_envelope_agent_start_peer(
+            operations,
+            *credentials,
+            "c0,c1",
+            EXPECTED_PID_IDENTITY,
+            EXPECTED_SELINUX_CONTEXT,
+            peer_pidfd=PID_FD,
+        )
+
+    assert (
+        tuple(call[1] for call in operations.calls if call[0] == "close")
+        == expected_closes
+    )
+    assert not any(call[0] == "pidfd_open" for call in operations.calls)
 
 
 @pytest.mark.parametrize(
@@ -983,11 +1264,10 @@ def test_agent_start_rejects_invalid_acquired_fd_before_use_or_close(
 
 
 def test_agent_start_reader_failure_closes_three_unique_owned_fds_once_in_lifo_order():
-    operations = FakeOperations(
-        operation_errors={"read_proc_control_group": OSError("read failed")}
-    )
+    read_error = OSError("read failed")
+    operations = FakeOperations(operation_errors={"read_proc_control_group": read_error})
 
-    with pytest.raises(LinuxBoundaryError):
+    with pytest.raises(LinuxBoundaryError) as caught:
         observe_agent_start_peer(
             operations,
             PEER_PID,
@@ -997,6 +1277,7 @@ def test_agent_start_reader_failure_closes_three_unique_owned_fds_once_in_lifo_o
             EXPECTED_SELINUX_CONTEXT,
         )
 
+    assert caught.value.__cause__ is read_error
     closes = [call for call in operations.calls if call[0] == "close"]
     assert closes == [
         ("close", CGROUP_FD),

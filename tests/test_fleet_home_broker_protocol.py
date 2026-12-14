@@ -6,9 +6,11 @@ import pytest
 import the_hive.fleet_home_broker_protocol as protocol
 from the_hive.fleet_home_broker_protocol import (
     AgentStartClaim,
+    AgentStartCodexSelection,
     AgentStartEnvironmentProjection,
     AgentStartEnvelope,
     AgentStartExecutablePin,
+    AgentStartHomePreparation,
     CANONICAL_AGENT_HOME,
     CHPB_PROTOCOL,
     MAX_CHPB_GENERATION,
@@ -232,20 +234,6 @@ def agent_start_envelope(**changes):
         "e" * 64,
         4,
     )
-    transaction_binding = TransactionBinding(
-        ChpbTransactionOperation.PROVISION,
-        T,
-        U,
-        principal_value,
-        policy(),
-    )
-    home_attestation = HomeAttestation(
-        transaction_binding,
-        CANONICAL_AGENT_HOME,
-        DirectoryIdentity(0, 1, 0o40700),
-        A,
-        "c0,c1",
-    )
     value = AgentStartEnvelope(
         CHPB_PROTOCOL,
         ChpbMessageKind.AGENT_START_ENVELOPE,
@@ -257,15 +245,16 @@ def agent_start_envelope(**changes):
         expected_value,
         "the-hive-agent@c0\\x2cc1.service",
         identity,
-        AgentStartExecutablePin("/usr/libexec/the-hive-agent-launcher", "e" * 64),
+        AgentStartExecutablePin("/usr/libexec/the-hive/codex-entry", "e" * 64),
         AgentStartEnvironmentProjection(
             (
-                ("CODEX_HOME", CANONICAL_AGENT_HOME),
-                ("GEMINI_CLI_HOME", CANONICAL_AGENT_HOME),
-                ("HOME", CANONICAL_AGENT_HOME),
+                ("CODEX_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c0,c1"),
+                ("HOME", "/var/lib/private/the-hive-agent-c0,c1"),
             )
         ),
-        home_attestation,
+        AgentStartHomePreparation(DirectoryIdentity(0, 1, 0o40700), "d" * 64),
+        AgentStartCodexSelection("gpt-6-sol", "low"),
     )
     return dataclasses.replace(value, **changes)
 
@@ -280,6 +269,12 @@ def test_binding_doc_projects_operation_and_nested_bindings():
         "store_uuid": U,
         "transaction_id": T,
     }
+
+
+def test_agent_start_home_path_uses_maximum_logical_mcs_category():
+    assert protocol.agent_start_home_path_for_mcs("c0,c1023") == (
+        "/var/lib/private/the-hive-agent-c0,c1023"
+    )
 
 
 def test_agent_home_and_mcs_unit_use_the_canonical_r3_systemd_binding():
@@ -656,7 +651,14 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
     )
     envelope = agent_start_envelope()
 
-    for value in (claim, envelope, envelope.executable, envelope.environment):
+    for value in (
+        claim,
+        envelope,
+        envelope.executable,
+        envelope.environment,
+        envelope.home_preparation,
+        envelope.codex_selection,
+    ):
         klass = type(value)
         assert dataclasses.is_dataclass(value)
         assert klass.__dataclass_params__.frozen
@@ -681,7 +683,8 @@ def test_agent_start_contract_types_are_frozen_slotted_and_scalar_only():
         "identity",
         "executable",
         "environment",
-        "attestation",
+        "home_preparation",
+        "codex_selection",
     )
 
 
@@ -694,8 +697,26 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     claim_raw = encode_chpb_message(claim)
     envelope_raw = encode_chpb_message(envelope)
 
-    assert b"[" not in claim_raw
-    assert type(json.loads(envelope_raw)["release"]) is str
+    assert claim_raw == (
+        b'{"kind":"agent_start_claim","protocol":"CHPB/2",'
+        b'"request_id":"' + REQUEST_ID.encode() + b'"}\n'
+    )
+    envelope_doc = json.loads(envelope_raw)
+    assert envelope_doc["codex_selection"] == {
+        "model": "gpt-6-sol",
+        "reasoning": "low",
+    }
+    assert type(envelope_doc["release"]) is str
+    assert "attestation" not in envelope_doc
+    assert envelope_doc["environment"] == {
+        "codex_home": "/var/lib/private/the-hive-agent-c0,c1",
+        "gemini_cli_home": "/var/lib/private/the-hive-agent-c0,c1",
+        "home": "/var/lib/private/the-hive-agent-c0,c1",
+    }
+    assert envelope_doc["home_preparation"] == {
+        "directory": {"dev": 0, "ino": 1, "mode": 0o40700},
+        "preparation_ref": "d" * 64,
+    }
     assert decode_chpb_message(claim_raw) == claim
     assert decode_chpb_message(envelope_raw) == envelope
     assert decode_chpb_message(envelope_raw).snapshot_generation == 13
@@ -704,6 +725,102 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
         json.loads(envelope_raw)["release"]
         == encode_control_release_v2(envelope.release).decode()
     )
+
+
+@pytest.mark.parametrize("reasoning", ("low", "medium", "high", "xhigh"))
+def test_private_envelope_preserves_the_exact_codex_effort(reasoning):
+    envelope = agent_start_envelope(
+        codex_selection=AgentStartCodexSelection("gpt-6-sol", reasoning)
+    )
+    raw = encode_chpb_message(envelope)
+    assert json.loads(raw)["codex_selection"] == {
+        "model": "gpt-6-sol",
+        "reasoning": reasoning,
+    }
+    assert decode_chpb_message(raw).codex_selection == envelope.codex_selection
+
+
+@pytest.mark.parametrize(
+    "selection",
+    (
+        None,
+        {},
+        {"model": "gpt-6-sol"},
+        {"model": "gpt-6-sol", "reasoning": None},
+        {"model": "gpt-6-sol", "reasoning": "max"},
+        {"model": "gpt-6-sol", "reasoning": "ultra"},
+        {"model": "gpt-6-sol", "reasoning": "Low"},
+        {"model": "gpt-6-sol", "reasoning": "low", "argv": ["--oss"]},
+        {"model": "gpt-6-astra", "reasoning": "low"},
+        {"model": "gpt-6.1-terra", "reasoning": "low"},
+        {"model": "gpt-6-luna", "reasoning": "low"},
+        {"model": "sol", "reasoning": "low"},
+    ),
+)
+def test_private_envelope_requires_a_closed_codex_selection(selection):
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    if selection is None:
+        del document["codex_selection"]
+    else:
+        document["codex_selection"] = selection
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(raw)
+
+
+@pytest.mark.parametrize(
+    "pair",
+    ("c01,c2", "c2,c1", "c1,c1", "c1,c1024", r"c1\x2cc2", "c1,c2/other"),
+)
+def test_agent_start_state_directory_requires_canonical_logical_mcs(pair):
+    with pytest.raises(ChpbValidationError):
+        protocol.agent_start_home_path_for_mcs(pair)
+
+
+@pytest.mark.parametrize(
+    "unexpected_path",
+    (
+        "/run/the-hive-agent/home",
+        "/var/lib/private/the-hive-agent-c0,c2",
+        "/var/lib/private/the-hive-agent-c1,c0",
+        r"/var/lib/private/the-hive-agent-c0\x2cc1",
+    ),
+)
+def test_agent_start_envelope_rejects_home_path_drift_on_wire(unexpected_path):
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    for key in document["environment"]:
+        document["environment"][key] = unexpected_path
+    raw = json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(raw)
+
+
+def test_agent_start_environment_rejects_mixed_home_paths_and_path_override():
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    mixed_home = document["environment"] | {
+        "gemini_cli_home": "/var/lib/private/the-hive-agent-c0,c2",
+    }
+    environment_with_path = document["environment"] | {"PATH": "/bin"}
+    for environment in (mixed_home, environment_with_path):
+        document["environment"] = environment
+        raw = (
+            json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+        )
+        with pytest.raises(ChpbValidationError):
+            decode_chpb_message(raw)
+
+
+def test_agent_start_envelope_rejects_an_attestation_instead_of_home_preparation():
+    document = json.loads(encode_chpb_message(agent_start_envelope()))
+    del document["home_preparation"]
+    document["attestation"] = dataclasses.asdict(attestation())
+    payload = (
+        json.dumps(document, sort_keys=True, separators=(",", ":")).encode() + b"\n"
+    )
+
+    with pytest.raises(ChpbValidationError):
+        decode_chpb_message(payload)
 
 
 @pytest.mark.parametrize(
@@ -739,7 +856,28 @@ def test_agent_start_claim_rejects_unknown_wire_fields():
         {"snapshot_generation": 0},
         {"snapshot_generation": True},
         {"unit_name": "codex-master-agent@c0-c1.service"},
-        {"executable": AgentStartExecutablePin("/tmp/agent", "e" * 64)},
+        {
+            "executable": AgentStartExecutablePin(
+                "/usr/libexec/the-hive-agent-launcher", "e" * 64
+            )
+        },
+        {"executable": AgentStartExecutablePin("/tmp/../agent", "e" * 64)},
+        {
+            "executable": AgentStartExecutablePin(
+                "/usr/libexec/the-hive/codex-entry", "f" * 64
+            )
+        },
+        {
+            "home_preparation": AgentStartHomePreparation(
+                DirectoryIdentity(0, 1, 0o40700), "d" * 63
+            )
+        },
+        {
+            "home_preparation": AgentStartHomePreparation(
+                DirectoryIdentity(0, 1, 0o40755), "d" * 64
+            )
+        },
+        {"home_preparation": attestation()},
         {
             "environment": AgentStartEnvironmentProjection(
                 (("OPENAI_API_KEY", "secret"),)

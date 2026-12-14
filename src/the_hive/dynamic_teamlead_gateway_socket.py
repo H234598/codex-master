@@ -1,0 +1,221 @@
+"""Pass one role-checked MCP action to the independently pinned V2 Gateway."""
+
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+import os
+import select
+import socket
+from struct import Struct, iter_unpack
+from threading import current_thread
+from time import monotonic_ns
+from typing import NoReturn
+
+from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
+from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+
+_CREDENTIALS = Struct("=iII")
+_REQUEST = b"\x02\x00"
+_STARTED = b"\x02\x01"
+_UNAVAILABLE = b"\x02\x02"
+_ACKNOWLEDGED = b"\x02\x03"
+
+
+class GatewaySocketError(ValueError):
+    """A fixed Gateway exchange could not be authenticated."""
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GatewaySocketPeer:
+    """The Boot owner's kernel identity for one authorized endpoint."""
+
+    pid: int
+    uid: int
+    gid: int
+    pidfs_device: int
+    pidfs_inode: int
+
+
+def _fail() -> NoReturn:
+    raise GatewaySocketError("gateway_socket_unavailable") from None
+
+
+def _require_live(pidfd: int) -> None:
+    poller = select.poll()
+    poller.register(pidfd, select.POLLIN)
+    if poller.poll(0):
+        _fail()
+
+
+def require_gateway_socket_peer(peer: GatewaySocketPeer) -> None:
+    if (
+        type(peer) is not GatewaySocketPeer
+        or type(peer.pid) is not int
+        or not 1 <= peer.pid < 2**31
+        or any(
+            type(value) is not int or not 1 <= value < 2**32 - 1
+            for value in (peer.uid, peer.gid)
+        )
+        or type(peer.pidfs_device) is not int
+        or not 0 <= peer.pidfs_device < 2**64
+        or type(peer.pidfs_inode) is not int
+        or not 1 <= peer.pidfs_inode < 2**64
+    ):
+        _fail()
+
+
+@contextmanager
+def _peer_lease(peer: GatewaySocketPeer) -> Iterator[int]:
+    require_gateway_socket_peer(peer)
+    pidfd = os.pidfd_open(peer.pid)
+    try:
+        if pidfs_identity(pidfd) != (peer.pidfs_device, peer.pidfs_inode):
+            _fail()
+        _require_live(pidfd)
+        yield pidfd
+    finally:
+        os.close(pidfd)
+
+
+def _wait(channel: socket.socket, pidfd: int, interest: int, deadline_ns: int) -> None:
+    poller = select.poll()
+    poller.register(channel, interest)
+    poller.register(pidfd, select.POLLIN)
+    while True:
+        remaining_ns = deadline_ns - monotonic_ns()
+        if remaining_ns <= 0:
+            _fail()
+        ready = poller.poll(min(1000, (remaining_ns + 999_999) // 1_000_000))
+        if ready:
+            flags = dict(ready)
+            if (
+                pidfd in flags
+                or not flags.get(channel.fileno(), 0) & interest
+                or monotonic_ns() >= deadline_ns
+            ):
+                _fail()
+            return
+
+
+@contextmanager
+def _socket_lease(channel: socket.socket, deadline_ns: int) -> Iterator[None]:
+    if (
+        type(channel) is not socket.socket
+        or channel.family != socket.AF_UNIX
+        or channel.type != socket.SOCK_SEQPACKET
+        or channel.get_inheritable()
+        or channel.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+        or type(deadline_ns) is not int
+        or not monotonic_ns() < deadline_ns < 2**63
+    ):
+        _fail()
+    channel.getpeername()
+    previous_timeout = channel.gettimeout()
+    try:
+        channel.setblocking(False)
+        yield
+    finally:
+        channel.settimeout(previous_timeout)
+
+
+def _receive(
+    channel: socket.socket, peer: GatewaySocketPeer, pidfd: int, deadline_ns: int
+) -> bytes:
+    _wait(channel, pidfd, select.POLLIN, deadline_ns)
+    data, messages, flags, _ = channel.recvmsg(
+        2,
+        socket.CMSG_SPACE(_CREDENTIALS.size),
+        socket.MSG_CMSG_CLOEXEC | socket.MSG_DONTWAIT,
+    )
+    for level, kind, value in messages:
+        if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+            for (fd,) in iter_unpack("=i", value):
+                os.close(fd)
+    if (
+        len(data) != 2
+        or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
+        or messages
+        != [
+            (
+                socket.SOL_SOCKET,
+                socket.SCM_CREDENTIALS,
+                _CREDENTIALS.pack(peer.pid, peer.uid, peer.gid),
+            )
+        ]
+    ):
+        _fail()
+    _require_live(pidfd)
+    return data
+
+
+def _send(channel: socket.socket, pidfd: int, frame: bytes, deadline_ns: int) -> None:
+    _wait(channel, pidfd, select.POLLOUT, deadline_ns)
+    if channel.send(frame, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(frame):
+        _fail()
+
+
+class _GatewayExchange:
+    def __init__(
+        self,
+        channel: socket.socket,
+        peer: GatewaySocketPeer,
+        pidfd: int,
+        deadline_ns: int,
+    ) -> None:
+        self._channel = channel
+        self._peer = peer
+        self._pidfd = pidfd
+        self._deadline_ns = deadline_ns
+        self._owner_thread = current_thread()
+        self._used = False
+
+    def call_start_dynamic_teamlead(self) -> tuple[object, ...]:
+        if self._used or current_thread() is not self._owner_thread:
+            _fail()
+        self._used = True
+        _send(self._channel, self._pidfd, _REQUEST, self._deadline_ns)
+        reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
+        if reply not in (_STARTED, _UNAVAILABLE):
+            _fail()
+        _send(self._channel, self._pidfd, _ACKNOWLEDGED, self._deadline_ns)
+        if reply == _STARTED:
+            return 2, "started", "none"
+        return 2, "unavailable", "dynamic_teamlead_runtime_unavailable"
+
+
+@contextmanager
+def lease_gateway_socket_start_control(
+    channel: socket.socket, peer: GatewaySocketPeer, *, deadline_ns: int
+) -> Iterator[SystemBusDynamicTeamleadStartControl]:
+    """Borrow the exclusive Gateway connection from the MCP session owner."""
+    with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
+        exchange = _GatewayExchange(channel, peer, pidfd, deadline_ns)
+        try:
+            yield SystemBusDynamicTeamleadStartControl(exchange)
+        finally:
+            exchange._used = True
+
+
+def serve_gateway_socket_start_once(
+    channel: socket.socket,
+    peer: GatewaySocketPeer,
+    root_control: SystemBusDynamicTeamleadStartControl,
+    *,
+    deadline_ns: int,
+) -> None:
+    """Forward one authenticated argument-free request through the existing Control2 client."""
+    if type(root_control) is not SystemBusDynamicTeamleadStartControl:
+        _fail()
+    with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
+        if _receive(channel, peer, pidfd, deadline_ns) != _REQUEST:
+            _fail()
+        result = root_control.start_dynamic_teamlead()
+        response = (
+            _STARTED
+            if result
+            == {"schema_version": 2, "status": "started", "reason_code": "none"}
+            else _UNAVAILABLE
+        )
+        _send(channel, pidfd, response, deadline_ns)
+        if _receive(channel, peer, pidfd, deadline_ns) != _ACKNOWLEDGED:
+            _fail()

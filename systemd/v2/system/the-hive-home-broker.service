@@ -1,0 +1,27 @@
+[Unit]
+Description=The Hive V2 home broker
+Requires=the-hive-home-broker.socket
+
+[Service]
+Type=exec
+User=root
+Group=root
+SupplementaryGroups=the-hive-broker
+Sockets=the-hive-home-broker.socket
+OpenFile=/run/the-hive-home-broker/legacy-admission.lock:legacy-admission:read-only,graceful
+WorkingDirectory=/var/empty
+Environment=PATH=/usr/sbin:/usr/bin
+StateDirectory=codex-master-home-broker
+StateDirectoryMode=0700
+ExecStart=/usr/libexec/the-hive-home-broker
+StandardOutput=journal
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/run/the-hive-home-broker
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=~@mount @module @keyring bpf

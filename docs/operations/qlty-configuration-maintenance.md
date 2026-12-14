@@ -192,17 +192,12 @@ weiterhin auf Python und JavaScript begrenzt. Die nativen Compiler- und
 Consumer-Vertragstests behalten deshalb ihre eigene Verantwortung; ein grüner
 Geheimnisscan ersetzt diese Tests nicht.
 
-MyPy bleibt aktiviert. `src/the_hive/selection.py` existiert tatsächlich neben
-dem gleichnamigen Paket `src/the_hive/selection/`. Der normale Dateitreiber
-prüft beide Pfade in getrennten Einzelaufrufen. Der frühere globale
-MyPy-Ausschluss des Moduls und der zusätzliche `legacy_selection`-Literaltreiber
-entfallen: Der Ausschluss entfernte das Modul aus Qltys Dateiauswahl, sodass
-die Rohdiagnosen des Literallaufs nicht in dessen SARIF-Ausgabe gelangten.
-Ein erfolgreicher Toolprozess allein belegt deshalb keine vollständige
-Befundübernahme. Die vorhandene MyPy-JSON-Ausgabe und ihr Qlty-Parser bleiben
-unverändert. Eine echte Regression prüft gleichnamiges Modul und Paket sowie
-die vollständige Übernahme ihrer Rohbefunde in SARIF. Es wird kein Typ- oder
-Importfilter ergänzt.
+MyPy prüft die Auswahlregeln in `src/the_hive/_selection_legacy.py` und ihre
+öffentliche Schnittstelle in `src/the_hive/selection/` über den normalen
+Dateitreiber. Die vorhandene Regression mit einem synthetischen gleichnamigen
+Modul und Paket prüft weiterhin, ob Qlty für beide Pfade alle Rohbefunde in
+SARIF übernimmt. Die MyPy-JSON-Ausgabe und der Qlty-Parser behalten ihren
+bisherigen Vertrag.
 
 ## MyPy-Aufrufe und Bandit-Testassertions
 

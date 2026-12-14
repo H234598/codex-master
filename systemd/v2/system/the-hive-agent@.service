@@ -1,0 +1,23 @@
+[Unit]
+Description=The Hive V2 agent launcher
+
+[Service]
+Type=exec
+DynamicUser=yes
+Slice=system.slice
+SupplementaryGroups=the-hive-broker
+StateDirectory=the-hive-agent-%I
+StateDirectoryMode=0700
+SELinuxContext=system_u:system_r:the_hive_agent_t:s0:%I
+ExecStart=/usr/libexec/the-hive-agent-launcher %I
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+PrivateMounts=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+AmbientCapabilities=
+SystemCallFilter=~@mount @module @keyring bpf
