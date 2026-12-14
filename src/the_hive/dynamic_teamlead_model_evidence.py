@@ -157,6 +157,26 @@ def _check_usage_evidence(
     _run(arguments, home, deadline_ns, _VERIFY_SECONDS if verify_only else 90)
 
 
+def _probe_and_publish(
+    home: Path,
+    deadline_ns: int,
+    request_id: str,
+    model_id: str,
+    backend_account_sha256: str | None,
+) -> None:
+    _check_usage_evidence(
+        home, deadline_ns - 30 * 10**9, request_id, model_id, backend_account_sha256
+    )
+    publish_deadline = deadline_ns - 15 * 10**9
+    _start_user_unit(_PUBLISHER, home, publish_deadline)
+    if _snapshot(model_id)[1]:
+        return
+    # The first start may have joined a timer job that read before the probe.
+    _start_user_unit(_PUBLISHER, home, publish_deadline)
+    if not _snapshot(model_id)[1]:
+        raise GatewaySocketError("start_model_evidence_unpublished")
+
+
 def prepare_start_model_evidence(
     request_id: str,
     deadline_ns: int,
@@ -174,32 +194,19 @@ def prepare_start_model_evidence(
         raise GatewaySocketError("start_probe_unavailable")
     evidence, ready = _snapshot(model_id)
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-    if ready and gate["allowed"] is True:
-        if backend_account_sha256 is not None:
-            _check_usage_evidence(
-                home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True
-            )
-        return
     if not ready:
         if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
             raise GatewaySocketError("start_usage_producer_unavailable")
         if deadline_ns - monotonic_ns() <= 65 * 10**9:
             raise GatewaySocketError("start_evidence_deadline")
-        _check_usage_evidence(
-            home, deadline_ns - 30 * 10**9, request_id, model_id, backend_account_sha256
+        _probe_and_publish(home, deadline_ns, request_id, model_id, backend_account_sha256)
+    if not ready or gate["allowed"] is not True:
+        verify_reserve_ns = (
+            (_VERIFY_SECONDS + 1) * 10**9 if backend_account_sha256 is not None else 0
         )
-        _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
-        if not _snapshot(model_id)[1]:
-            # The first start may have joined a timer job that read before the probe.
-            _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
-            if not _snapshot(model_id)[1]:
-                raise GatewaySocketError("start_model_evidence_unpublished")
-    hourly_deadline = deadline_ns
-    if backend_account_sha256 is not None:
-        hourly_deadline -= (_VERIFY_SECONDS + 1) * 10**9
-    _start_user_unit(_HOURLY_PROBE, home, hourly_deadline)
-    if read_probe_gate()["allowed"] is not True or not _snapshot(model_id)[1]:
-        raise GatewaySocketError("start_probe_unavailable")
+        _start_user_unit(_HOURLY_PROBE, home, deadline_ns - verify_reserve_ns)
+        if read_probe_gate()["allowed"] is not True or not _snapshot(model_id)[1]:
+            raise GatewaySocketError("start_probe_unavailable")
     if backend_account_sha256 is not None:
         _check_usage_evidence(
             home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True
