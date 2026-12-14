@@ -725,9 +725,11 @@ def _assert_only_borrow_remains(fixture):
             os.fstat(fd)
 
 
+@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol"))
 @pytest.mark.parametrize("reasoning", ["low", "medium", "high", "xhigh"])
 def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
     native_v2_launch,
+    model,
     reasoning,
 ):
     fixture = native_v2_launch
@@ -735,7 +737,7 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
         fixture.attested,
         envelope=replace(
             fixture.attested.envelope,
-            codex_selection=AgentStartCodexSelection("gpt-6-sol", reasoning),
+            codex_selection=AgentStartCodexSelection(model, reasoning),
         ),
     )
     with _prepare_v2(fixture) as plan:
@@ -743,7 +745,7 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
             fixture.expected.executable.path,
             "--no-daemon",
             "-c",
-            'model="gpt-6-sol"',
+            f'model="{model}"',
             "-c",
             f'model_reasoning_effort="{reasoning}"',
             "-c",
