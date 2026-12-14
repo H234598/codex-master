@@ -164,7 +164,6 @@ from the_hive.fleet_native_codex_readback import (
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _BootStartNotSubmitted,
-    _BootSystemdOperations,
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
     lease_openai_canary_boot_attempt,
