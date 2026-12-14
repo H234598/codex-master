@@ -33,7 +33,7 @@ _CURRENT_TREE = "df36360d554f01e949d0f6934aec037ce609f37355fd3875d1eac1c7f51ebc0
 # The protected 0.177.4 client from af7bfaeaa6 regenerates a different
 # tree in app-server skills/list, both fresh and from the two retained seeds.
 _REPLACEMENT_CACHE_TREES = {
-    "797556eeb7316f59f86f2491954f4b8e3219b75b2d071d86edadff79348e2f65":
+    "64551dbab93e744827a5d92c3ec5387d0df1fa0551b7350096c25e711bb4b4e6":
         "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d",
 }
 _TREE_0147 = "1b21bd2c4272569d19125c30345e6b63f90bf4a04fe00e1eece6d81fd7e8ef60"

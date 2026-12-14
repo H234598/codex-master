@@ -152,7 +152,7 @@ def test_candidate_cache_proof_cannot_promote_a_library_only_or_foreign_executab
 
 
 def test_protected_0177_client_requires_its_measured_tree_and_exact_binary() -> None:
-    native = "797556eeb7316f59f86f2491954f4b8e3219b75b2d071d86edadff79348e2f65"
+    native = "64551dbab93e744827a5d92c3ec5387d0df1fa0551b7350096c25e711bb4b4e6"
     current = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
     historic = cache._TREE_0147
     receipt = cache.CodexSystemCacheProof(native, current, frozenset({historic})).wire()
