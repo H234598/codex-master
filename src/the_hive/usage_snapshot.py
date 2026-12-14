@@ -2613,6 +2613,9 @@ def _payload_v2(
             for (pool, window), (used, remaining, reset_at) in sorted(limits.items())
             if (pool, window) in trackers and reset_at is not None
         )
+        # A request can begin before the backend sets its first reset boundary.
+        # The attested publication bounds collection, without extending quota freshness.
+        latest_window_start = min(generated_at, fresh_until)
         display_usage = None
         if (
             status in {"ok", "partial"}
@@ -2627,7 +2630,7 @@ def _payload_v2(
                 if reset_at is None
                 or (
                     now < reset_at
-                    and reset_at - captured_at <= timedelta(seconds=window)
+                    and reset_at <= latest_window_start + timedelta(seconds=window)
                 )
             )
             if display_limits:
@@ -2649,7 +2652,7 @@ def _payload_v2(
                 if (
                     remaining <= 0
                     or reset_at is None
-                    or not now < reset_at <= captured_at + timedelta(seconds=window)
+                    or not now < reset_at <= latest_window_start + timedelta(seconds=window)
                 ):
                     break
                 expiry = min(expiry, reset_at)
