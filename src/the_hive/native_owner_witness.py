@@ -332,7 +332,8 @@ class NativeWitnessRegistry:
         except (OSError, NativeBindingError):
             return None
 
-    def answer(self, connection: socket.socket, *, query: _PinQuery | None = None) -> None:
+    def answer(self, connection: socket.socket, *, query: _PinQuery | None = None,
+               requester: NativeWitnessProcess | None = None) -> None:
         """Select from kernel credentials only, then revalidate against the pin."""
         with connection:
             pair = self._peer_pair(connection)
@@ -341,7 +342,7 @@ class NativeWitnessRegistry:
             if not pair.use.acquire(blocking=False):
                 raise NativeBindingError("native_witness_pair_busy")
             try:
-                if not pair.live:
+                if not pair.live or (requester is not None and pair.requester is not requester):
                     raise NativeBindingError("native_witness_unregistered")
                 reply_to_pin_request(connection, requester=pair.requester, owner=pair.owner,
                                      query=query)

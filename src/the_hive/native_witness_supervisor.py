@@ -42,6 +42,12 @@ class _Registration:
     query: _PinQuery | None = None
 
 
+@dataclass
+class _Witness:
+    requester: NativeWitnessProcess
+    query: _PinQuery
+
+
 McpOwnerLauncher = Callable[
     [socket.socket, NativeMcpRequester],
     AbstractContextManager[tuple[socket.socket, NativeWitnessProcess]],
@@ -73,7 +79,7 @@ class NativeWitnessSupervisor:
         self._registry = NativeWitnessRegistry()
         self._owners: dict[int, _Owner] = {}
         self._registrations: dict[int, _Registration] = {}
-        self._witnesses: dict[socket.socket, _PinQuery] = {}
+        self._witnesses: dict[socket.socket, _Witness] = {}
         self._mcp_ingress: _McpIngress | None = None
 
     def __enter__(self) -> NativeWitnessSupervisor:
@@ -169,6 +175,9 @@ class NativeWitnessSupervisor:
     def _retire(self, item: _Registration) -> None:
         if self._registrations.get(item.scope.requester.pid) is item:
             del self._registrations[item.scope.requester.pid]
+            for connection, witness in tuple(self._witnesses.items()):
+                if witness.requester.pid == item.scope.requester.pid:
+                    self._close_witness(connection)
             if item.query is not None:
                 item.query.close()
             item.held.close()
@@ -293,7 +302,8 @@ class NativeWitnessSupervisor:
             connection.close()
             return
         requester = self._registry.request_peer(connection)
-        if requester is None:
+        if (requester is None
+                or any(witness.requester is requester for witness in self._witnesses.values())):
             connection.close()
             return
         try:
@@ -301,18 +311,19 @@ class NativeWitnessSupervisor:
         except (OSError, ValueError, KeyError):
             connection.close()
             return
-        self._witnesses[connection] = _PinQuery(
-            requester.record, time.monotonic() + _WINDOW_SECONDS)
+        self._witnesses[connection] = _Witness(
+            requester, _PinQuery(requester.record, time.monotonic() + _WINDOW_SECONDS))
 
     def _close_witness(self, connection: socket.socket) -> None:
-        query = self._witnesses.pop(connection, None)
-        if query is not None:
+        witness = self._witnesses.pop(connection, None)
+        if witness is not None:
             self._selector.unregister(connection)
             connection.close()
-            query.close()
+            witness.query.close()
 
     def _answer_witness(self, connection: socket.socket) -> None:
-        query = self._witnesses[connection]
+        witness = self._witnesses[connection]
+        query = witness.query
         try:
             if not query.read(connection):
                 return
@@ -322,7 +333,7 @@ class NativeWitnessSupervisor:
         self._selector.unregister(connection)
         del self._witnesses[connection]
         try:
-            self._registry.answer(connection, query=query)
+            self._registry.answer(connection, query=query, requester=witness.requester)
         except NativeBindingError:
             pass
         finally:
@@ -358,7 +369,8 @@ class NativeWitnessSupervisor:
                     self._retire(item)
                 else:
                     deadlines.append(item.query.deadline)
-        for connection, query in tuple(self._witnesses.items()):
+        for connection, witness in tuple(self._witnesses.items()):
+            query = witness.query
             if query.deadline <= now:
                 self._close_witness(connection)
             else:

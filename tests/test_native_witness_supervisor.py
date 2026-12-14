@@ -149,3 +149,28 @@ def test_unregistered_connect_does_not_consume_a_witness_slot(tmp_path, monkeypa
                 stranger.connect("witness")
                 supervisor.step(2)
                 assert stranger.recv(1) == b""
+
+
+def test_one_requester_cannot_occupy_multiple_witness_slots(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with ExitStack() as cleanup:
+        listener = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.bind("witness")
+        listener.listen()
+        supervisor = cleanup.enter_context(supervised.NativeWitnessSupervisor(listener))
+        first = NativeWitnessProcess(101, os.getuid(), os.getgid(), -1)
+        other = NativeWitnessProcess(102, os.getuid(), os.getgid(), -1)
+        peers = iter((first, first, other))
+        monkeypatch.setattr(supervisor._registry, "request_peer", lambda _: next(peers))
+
+        def connect():
+            peer = cleanup.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+            peer.settimeout(.2)
+            peer.connect("witness")
+            supervisor.step(2)
+            return peer
+
+        connect()
+        assert connect().recv(1) == b""
+        connect()
+        assert [item.requester for item in supervisor._witnesses.values()] == [first, other]
