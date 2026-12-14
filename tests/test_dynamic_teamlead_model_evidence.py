@@ -154,3 +154,26 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
     monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
     with pytest.raises(GatewaySocketError, match="start_codex_cli_unavailable"):
         model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 240 * 10**9)
+
+
+def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch):
+    import subprocess
+
+    account = "c" * 64
+    monkeypatch.setattr(model, "_snapshot", lambda _model_id: (None, True))
+    monkeypatch.setattr(
+        model, "read_probe_gate", lambda: {"allowed": True, "reason_code": "ready"}
+    )
+    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe"))
+
+    def reject(arguments, _home, _deadline, _maximum):
+        assert arguments[-3:] == ["--backend-account-sha256", account, "--verify-only"]
+        raise subprocess.CalledProcessError(2, arguments)
+
+    monkeypatch.setattr(model, "_run", reject)
+    with pytest.raises(subprocess.CalledProcessError):
+        model.prepare_start_model_evidence(
+            "1" * 32, monotonic_ns() + 30 * 10**9,
+            model_id="gpt-6.2-sol", backend_account_sha256=account,
+        )

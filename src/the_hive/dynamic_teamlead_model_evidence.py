@@ -21,12 +21,13 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-ba5abe23"
-_CLI_PACKAGE_SHA256 = "1947639108ffa9b35141a1260f193c5555296e5ed3dcb09986ae7363d35101fe"
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-1df7a66e"
+_CLI_PACKAGE_SHA256 = "a298ca5b06d2e006681cbb09385676281acf15bbb60775d4d20618feb54d795f"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
 _GATEWAY_PATH = "/usr/local/bin:/usr/bin:/bin"
+_VERIFY_SECONDS = 10
 _ACCOUNT = "GPT1"
 LEGACY_START_SOL_MODEL = "gpt-6-sol"
 START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
@@ -124,6 +125,38 @@ def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
     _run(["/usr/bin/systemctl", "--user", "start", unit], home, deadline_ns, 75)
 
 
+def _check_usage_evidence(
+    home: Path,
+    deadline_ns: int,
+    request_id: str,
+    model_id: str,
+    backend_account_sha256: str | None,
+    *,
+    verify_only: bool = False,
+) -> None:
+    python = _usage_python(home)
+    if not verify_only and shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
+        raise GatewaySocketError("start_codex_cli_unavailable")
+    arguments = [
+        str(python),
+        "-IB",
+        "-X",
+        "pycache_prefix=/dev/null",
+        "-c",
+        "from codex_usage.cli import main; raise SystemExit(main())",
+        "prepare-hive-start-evidence",
+        "--request-id",
+        request_id,
+        "--model",
+        model_id,
+    ]
+    if backend_account_sha256 is not None:
+        arguments.extend(["--backend-account-sha256", backend_account_sha256])
+    if verify_only:
+        arguments.append("--verify-only")
+    _run(arguments, home, deadline_ns, _VERIFY_SECONDS if verify_only else 90)
+
+
 def prepare_start_model_evidence(
     request_id: str,
     deadline_ns: int,
@@ -140,39 +173,20 @@ def prepare_start_model_evidence(
     ):
         raise GatewaySocketError("start_probe_unavailable")
     evidence, ready = _snapshot(model_id)
-    if ready and gate["allowed"] is True:
-        return
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if ready and gate["allowed"] is True:
+        if backend_account_sha256 is not None:
+            _check_usage_evidence(
+                home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True
+            )
+        return
     if not ready:
         if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
             raise GatewaySocketError("start_usage_producer_unavailable")
         if deadline_ns - monotonic_ns() <= 65 * 10**9:
             raise GatewaySocketError("start_evidence_deadline")
-        python = _usage_python(home)
-        if shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
-            raise GatewaySocketError("start_codex_cli_unavailable")
-        _run(
-            [
-                str(python),
-                "-IB",
-                "-X",
-                "pycache_prefix=/dev/null",
-                "-c",
-                "from codex_usage.cli import main; raise SystemExit(main())",
-                "prepare-hive-start-evidence",
-                "--request-id",
-                request_id,
-                "--model",
-                model_id,
-                *(
-                    ["--backend-account-sha256", backend_account_sha256]
-                    if backend_account_sha256 is not None
-                    else []
-                ),
-            ],
-            home,
-            deadline_ns - 30 * 10**9,
-            90,
+        _check_usage_evidence(
+            home, deadline_ns - 30 * 10**9, request_id, model_id, backend_account_sha256
         )
         _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
         if not _snapshot(model_id)[1]:
@@ -180,6 +194,13 @@ def prepare_start_model_evidence(
             _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
             if not _snapshot(model_id)[1]:
                 raise GatewaySocketError("start_model_evidence_unpublished")
-    _start_user_unit(_HOURLY_PROBE, home, deadline_ns)
+    hourly_deadline = deadline_ns
+    if backend_account_sha256 is not None:
+        hourly_deadline -= (_VERIFY_SECONDS + 1) * 10**9
+    _start_user_unit(_HOURLY_PROBE, home, hourly_deadline)
     if read_probe_gate()["allowed"] is not True or not _snapshot(model_id)[1]:
         raise GatewaySocketError("start_probe_unavailable")
+    if backend_account_sha256 is not None:
+        _check_usage_evidence(
+            home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True
+        )
