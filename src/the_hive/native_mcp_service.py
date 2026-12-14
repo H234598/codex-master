@@ -14,8 +14,10 @@ import pwd
 import signal
 import socket
 import stat
+import subprocess
 import sys
 
+from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
 from the_hive.native_codex_payload import hold_root_native_codex
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
@@ -251,10 +253,32 @@ def _read_service_credential(directory: Path) -> bytes:
         os.close(dfd)
 
 
+def _check_current_release(generation: NativeServiceGeneration) -> None:
+    stage = Path(sys.prefix).parent
+    revision = generation.image.name
+    if stage.name != revision or generation.image != stage / "view" / "generations" / revision:
+        raise NativeBindingError("native_mcp_service_stage_pin")
+    loader = stage / "loader"
+    layout = attest_supervised_mcp_release(loader, generation.manifest_digest)
+    member = "bin/install-the-hive-resource-scope-gate"
+    layout.read_attested_file(member)
+    try:
+        subprocess.run(
+            ("/usr/bin/python3", "-ISB", str(loader / member), "--verify-native-release",
+             "--uid", str(generation.uid), "--generation", revision,
+             "--manifest-sha256", generation.manifest_digest.removeprefix("sha256:")),
+            check=True, capture_output=True, timeout=30,
+            env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise NativeBindingError("native_mcp_service_current_release") from exc
+
+
 def main() -> int:
     # ExecStart must use the root-owned installed interpreter and its isolated
     # module search, not a user-provided Python source or a CLI override.
-    if len(sys.argv) != 1 or os.geteuid() != 0 or not sys.flags.isolated:
+    arguments = sys.argv[1:]
+    if arguments not in ([], ["--check-release"]) or os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
     directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
     if not directory.is_absolute() or ".." in directory.parts:
@@ -262,6 +286,9 @@ def main() -> int:
     generation = _parse_service_config(_read_service_credential(directory))
     if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
         raise NativeBindingError("native_mcp_service_config_owner_mismatch")
+    if arguments:
+        _check_current_release(generation)
+        return 0
     return serve_native_mcp_supervisor(
         image=generation.image,
         private_origin=generation.private_origin,

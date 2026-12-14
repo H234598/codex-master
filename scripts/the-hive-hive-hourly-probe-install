@@ -188,6 +188,11 @@ _RUNTIME_IMAGE_FILES = (
         0o755,
     ),
     (
+        "scripts/install-the-hive-resource-scope-gate",
+        "bin/install-the-hive-resource-scope-gate",
+        0o755,
+    ),
+    (
         "scripts/the-hive-hook-abi-v1-install",
         "bin/the-hive-hook-abi-v1-install",
         0o755,

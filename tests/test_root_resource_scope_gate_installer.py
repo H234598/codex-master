@@ -433,6 +433,108 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     assert _publish(consumer, target_dir, gate) == "already_installed"
 
 
+@pytest.mark.parametrize("case", (
+    "success", "wrong_unit_pin", "wrong_credential", "wrong_gate",
+    "existing_foreign_unit", "drop_in", "enable_failure_retry",
+))
+def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
+    fixture = _fixture(tmp_path)
+    consumer = fixture["consumer"]
+    _prepare_private_root_install(consumer, fixture, monkeypatch)
+    generation, manifest, uid = (fixture[key] for key in ("generation", "manifest_digest", "uid"))
+    stage_base = tmp_path / "native"
+    stage = stage_base / generation
+    gate_dir = tmp_path / "installed-gate"
+    systemd = tmp_path / "systemd"
+    credential = stage / "credentials" / "native-mcp-generation"
+    for path in (gate_dir, systemd, credential.parent):
+        path.mkdir(parents=True)
+    gate = fixture["gate"] if case != "wrong_gate" else b"wrong gate\n"
+    _write(gate_dir / consumer["_GATE_NAME"], gate, 0o755)
+    unit_name = consumer["_NATIVE_UNIT"]
+    raw = (
+        f"LoadCredential={credential.name}:{credential}\n"
+        f"ExecCondition={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --check-release\n"
+        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service\n"
+        f"Environment=THE_HIVE_NATIVE_OWNER_UID={uid}\n"
+    ).encode()
+    _write(stage / unit_name, raw, 0o644)
+    _write(credential, json.dumps({
+        "version": 1, "uid": uid,
+        "manifest_digest": f"sha256:{'0' * 64 if case == 'wrong_credential' else manifest}",
+        "image": str(stage / "view" / "generations" / generation),
+        "private_origin": str(stage / "private" / "generations" / generation),
+    }).encode(), 0o400)
+    target = systemd / unit_name
+    if case == "existing_foreign_unit":
+        _write(target, b"foreign unit\n", 0o644)
+    for name, value in {
+        "_TARGET_DIRECTORY": gate_dir, "_NATIVE_UNIT_DIRECTORY": systemd,
+        "_NATIVE_STAGE_DIRECTORY": stage_base,
+    }.items():
+        monkeypatch.setitem(consumer, name, value)
+    real_open_directory = consumer["_open_directory_chain"]
+
+    def open_private_directory(path, *, root_protected=False):
+        if root_protected:
+            assert path in {gate_dir, systemd, stage, credential.parent}
+        return real_open_directory(path)
+
+    monkeypatch.setitem(consumer, "_open_directory_chain", open_private_directory)
+    real_read = consumer["_read_regular_at"]
+    monkeypatch.setitem(consumer, "_read_regular_at", lambda fd, name, **options:
+                        real_read(fd, name, **(options | {"uid": os.getuid()})))
+    calls = []
+    loaded = False
+
+    def manager(*arguments):
+        nonlocal loaded
+        calls.append(arguments)
+        if arguments[0] == "show":
+            load = "loaded" if loaded else "not-found"
+            path = str(target) if loaded else ""
+            drop_in = "/etc/foo.conf" if case == "drop_in" else ""
+            return f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\n"
+        if arguments[0] == "enable":
+            assert target.read_bytes() == raw
+            if case == "enable_failure_retry" and calls.count(arguments) == 1:
+                raise consumer["GateInstallError"]("injected manager failure")
+            loaded = True
+        if arguments[0] == "is-active":
+            return "active\n"
+        return ""
+
+    monkeypatch.setitem(consumer, "_systemctl", manager)
+    unit_pin = hashlib.sha256(raw).hexdigest() if case != "wrong_unit_pin" else "0" * 64
+
+    def enable():
+        return consumer["_enable_pinned_native_unit"](uid, generation, manifest, unit_pin)
+
+    expected_error = {
+        "wrong_unit_pin": "native_unit_stage_pin_mismatch",
+        "wrong_credential": "native_unit_credential_mismatch",
+        "wrong_gate": "native_unit_gate_mismatch",
+        "existing_foreign_unit": "native_unit_installed_mismatch",
+        "drop_in": "native_unit_systemd_untrusted",
+        "enable_failure_retry": "injected manager failure",
+    }.get(case)
+    if expected_error:
+        with pytest.raises(consumer["GateInstallError"], match=expected_error):
+            enable()
+        assert ("start", unit_name) not in calls
+        if case == "existing_foreign_unit":
+            assert target.read_bytes() == b"foreign unit\n"
+        elif case == "enable_failure_retry":
+            assert enable() == "native_unit_enabled_and_active"
+        else:
+            assert not target.exists()
+    else:
+        assert enable() == "native_unit_enabled_and_active"
+        assert enable() == "native_unit_enabled_and_active"
+        assert target.read_bytes() == raw
+        assert not list(systemd.glob(".native-mcp-install-*"))
+
+
 def test_root_publisher_preserves_racing_foreign_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

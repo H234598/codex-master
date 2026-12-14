@@ -171,3 +171,38 @@ class NativeServiceGenerationTest(unittest.TestCase):
                 uid=1000,
                 native_codex=(Path("/usr/local/libexec/fixture-codex"), "b" * 64),
             )
+            interpreter.argv.append("--check-release")
+            with patch.object(native_mcp_service, "_check_current_release") as verify:
+                self.assertEqual(native_mcp_service.main(), 0)
+                verify.assert_called_once_with(native_mcp_service._parse_service_config(raw))
+            self.assertEqual(serve.call_count, 1)
+
+    def test_release_precheck_uses_the_attested_root_installer(self) -> None:
+        from the_hive import native_mcp_service
+
+        revision = "a" * 40
+        stage = Path("/var/lib/the-hive-native-runtime") / revision
+        pin = "b" * 64
+        generation = native_mcp_service.NativeServiceGeneration(
+            stage / "view" / "generations" / revision,
+            stage / "private" / "generations" / revision,
+            "sha256:" + pin,
+            1000,
+            (stage / "payload/codex", "c" * 64),
+        )
+        with (
+            patch.object(native_mcp_service, "sys", SimpleNamespace(prefix=str(stage / "venv"))),
+            patch.object(native_mcp_service, "attest_supervised_mcp_release") as attest,
+            patch.object(native_mcp_service.subprocess, "run") as run,
+        ):
+            native_mcp_service._check_current_release(generation)
+            attest.assert_called_once_with(stage / "loader", "sha256:" + pin)
+            attest.return_value.read_attested_file.assert_called_once_with(
+                "bin/install-the-hive-resource-scope-gate"
+            )
+            self.assertEqual(run.call_args.args[0], (
+                "/usr/bin/python3", "-ISB",
+                str(stage / "loader/bin/install-the-hive-resource-scope-gate"),
+                "--verify-native-release", "--uid", "1000", "--generation", revision,
+                "--manifest-sha256", pin,
+            ))

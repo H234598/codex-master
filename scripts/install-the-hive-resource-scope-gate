@@ -1,10 +1,11 @@
 #!/usr/bin/python3
-"""Install only the operator-pinned gate from a current user release."""
+"""Install the operator-pinned native gate or supervisor for a current release."""
 
 from __future__ import annotations
 
 import argparse
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager, ExitStack
 import ctypes
 import errno
 import fcntl
@@ -15,6 +16,8 @@ from pathlib import Path
 import pwd
 import re
 import stat
+import subprocess
+from uuid import uuid4
 
 
 _GATE_NAME = "the-hive-resource-scope-gate"
@@ -27,6 +30,10 @@ _MAX_MANIFEST_BYTES = 1024 * 1024
 _MAX_GATE_BYTES = 1024 * 1024
 _RELEASE_ROOT_RELATIVE = (".local", "lib", "the-hive-runtime")
 _TARGET_DIRECTORY = Path("/usr/libexec")
+_NATIVE_STAGE_DIRECTORY = Path("/var/lib/the-hive-native-runtime")
+_NATIVE_UNIT_DIRECTORY = Path("/etc/systemd/system")
+_NATIVE_UNIT = "the-hive-native-mcp.service"
+_SYSTEMCTL = "/usr/bin/systemctl"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
 _GENERATION = re.compile(r"^[0-9a-f]{40}$")
 _UID = re.compile(r"^[1-9][0-9]*$")
@@ -822,21 +829,181 @@ def _parse_uid(value: str) -> int:
     return uid
 
 
+def _systemctl(*arguments: str) -> str:
+    try:
+        return subprocess.run(
+            (_SYSTEMCTL, "--no-pager", *arguments), check=True,
+            capture_output=True, text=True, timeout=30,
+            env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
+        ).stdout
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise _fail("native_unit_systemd_failed") from exc
+
+
+def _native_unit_manager_state() -> dict[str, str]:
+    output = _systemctl("show", _NATIVE_UNIT, "--property=LoadState,FragmentPath,DropInPaths")
+    values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
+    if set(values) != {"LoadState", "FragmentPath", "DropInPaths"} or values["DropInPaths"]:
+        raise _fail("native_unit_systemd_untrusted")
+    return values
+
+
+def _publish_native_unit(directory_fd: int, raw: bytes) -> None:
+    try:
+        os.stat(_NATIVE_UNIT, dir_fd=directory_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        pending = f".native-mcp-install-{uuid4().hex}"
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC,
+                     0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(fd, 0o644)
+            _write_all(fd, raw)
+            os.fsync(fd)
+            _rename_noreplace(directory_fd, pending, _NATIVE_UNIT)
+        finally:
+            os.close(fd)
+            try:
+                os.unlink(pending, dir_fd=directory_fd)
+            except FileNotFoundError:
+                pass
+        os.fsync(directory_fd)
+    installed, _ = _read_regular_at(
+        directory_fd, _NATIVE_UNIT, uid=0, mode=0o644, maximum=16384,
+        error="native_unit_installed_untrusted",
+    )
+    if installed != raw:
+        raise _fail("native_unit_installed_mismatch")
+
+
+def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, unit_sha256: str) -> bytes:
+    stage = _NATIVE_STAGE_DIRECTORY / generation
+    with ExitStack() as held:
+        stage_fd, _ = _open_directory_chain(stage, root_protected=True)
+        held.callback(os.close, stage_fd)
+        raw, _ = _read_regular_at(stage_fd, _NATIVE_UNIT, uid=0, mode=0o644, maximum=16384,
+                                  error="native_unit_stage_untrusted")
+        credential = stage / "credentials" / "native-mcp-generation"
+        credential_fd, _ = _open_directory_chain(credential.parent, root_protected=True)
+        held.callback(os.close, credential_fd)
+        config, _ = _read_regular_at(
+            credential_fd, credential.name, uid=0, mode=0o400, maximum=16384,
+            error="native_unit_credential_untrusted",
+        )
+    expected = {
+        "version": 1, "uid": uid, "manifest_digest": f"sha256:{manifest_sha256}",
+        "image": str(stage / "view" / "generations" / generation),
+        "private_origin": str(stage / "private" / "generations" / generation),
+    }
+    value = _parse_json(config, error="native_unit_credential_untrusted")
+    if any(value.get(key) != pin for key, pin in expected.items()):
+        raise _fail("native_unit_credential_mismatch")
+    required_lines = {
+        f"LoadCredential={credential.name}:{credential}",
+        f"ExecCondition={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --check-release",
+        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service",
+        f"Environment=THE_HIVE_NATIVE_OWNER_UID={uid}",
+    }
+    if hashlib.sha256(raw).hexdigest() != unit_sha256 or not required_lines.issubset(
+        line.decode("ascii", errors="replace") for line in raw.splitlines()
+    ):
+        raise _fail("native_unit_stage_pin_mismatch")
+    return raw
+
+
+def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], bytes]) -> None:
+    unit_fd, _ = _open_directory_chain(_NATIVE_UNIT_DIRECTORY, root_protected=True)
+    try:
+        fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        target = str(_NATIVE_UNIT_DIRECTORY / _NATIVE_UNIT)
+        before = _native_unit_manager_state()
+        if before["FragmentPath"] not in {"", target} or before["LoadState"] not in {"not-found", "loaded"}:
+            raise _fail("native_unit_systemd_untrusted")
+        if _systemctl("is-active", f"user@{uid}.service").strip() != "active":
+            raise _fail("native_unit_user_manager_inactive")
+        verify_source()
+        _publish_native_unit(unit_fd, raw)
+        _systemctl("enable", _NATIVE_UNIT)
+        after = _native_unit_manager_state()
+        if after["LoadState"] != "loaded" or after["FragmentPath"] != target:
+            raise _fail("native_unit_systemd_untrusted")
+        verify_source()
+        _systemctl("start", _NATIVE_UNIT)
+        if _systemctl("is-active", _NATIVE_UNIT).strip() != "active":
+            raise _fail("native_unit_start_unverified")
+    finally:
+        os.close(unit_fd)
+
+
+@contextmanager
+def _hold_current_native_gate(
+    uid: int, generation: str, manifest_sha256: str,
+) -> Iterator[Callable[[], bytes]]:
+    if os.geteuid() != 0:
+        raise _fail("root_required")
+    try:
+        release_root = Path(pwd.getpwuid(uid).pw_dir).joinpath(*_RELEASE_ROOT_RELATIVE)
+        release_fd, release_info, lock_fd = _open_release_read_lease(release_root, uid=uid)
+        with ExitStack() as held:
+            held.callback(os.close, release_fd)
+            held.callback(os.close, lock_fd)
+
+            def revalidate() -> bytes:
+                return _read_pinned_gate(
+                    release_root, uid=uid, generation=generation, manifest_sha256=manifest_sha256,
+                    release_fd=release_fd, release_info=release_info, lock_fd=lock_fd,
+                )
+
+            pinned_gate = revalidate()
+            gate_fd, _ = _open_directory_chain(_TARGET_DIRECTORY, root_protected=True)
+            held.callback(os.close, gate_fd)
+            installed_gate, _ = _read_regular_at(
+                gate_fd, _GATE_NAME, uid=0, mode=0o755, maximum=_MAX_GATE_BYTES,
+                error="native_unit_gate_untrusted",
+            )
+            if installed_gate != pinned_gate:
+                raise _fail("native_unit_gate_mismatch")
+            yield revalidate
+    except (KeyError, OSError) as exc:
+        raise _fail("native_unit_install_failed") from exc
+
+
+def _enable_pinned_native_unit(
+    uid: int, generation: str, manifest_sha256: str, unit_sha256: str,
+) -> str:
+    if _DIGEST.fullmatch(unit_sha256) is None:
+        raise _fail("operator_pin_invalid")
+    with _hold_current_native_gate(uid, generation, manifest_sha256) as verify_source:
+        raw = _read_pinned_native_unit(generation, uid, manifest_sha256, unit_sha256)
+        _activate_native_unit(uid, raw, verify_source)
+    return "native_unit_enabled_and_active"
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="install-the-hive-resource-scope-gate")
     parser.add_argument("--uid", required=True, type=_parse_uid)
     parser.add_argument("--generation", required=True)
     parser.add_argument("--manifest-sha256", required=True)
-    parser.add_argument("--expected-installed-sha256")
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--expected-installed-sha256")
+    action.add_argument("--enable-native-mcp-unit-sha256")
+    action.add_argument("--verify-native-release", action="store_true")
     args = parser.parse_args(argv)
     try:
-        status = _install_for_uid(
-            args.uid, args.generation, args.manifest_sha256,
-            **(
-                {"expected_installed_sha256": args.expected_installed_sha256}
-                if args.expected_installed_sha256 is not None else {}
-            ),
-        )
+        if args.verify_native_release:
+            with _hold_current_native_gate(args.uid, args.generation, args.manifest_sha256):
+                status = "native_release_and_gate_verified"
+        elif args.enable_native_mcp_unit_sha256 is not None:
+            status = _enable_pinned_native_unit(
+                args.uid, args.generation, args.manifest_sha256, args.enable_native_mcp_unit_sha256,
+            )
+        else:
+            status = _install_for_uid(
+                args.uid, args.generation, args.manifest_sha256,
+                **(
+                    {"expected_installed_sha256": args.expected_installed_sha256}
+                    if args.expected_installed_sha256 is not None else {}
+                ),
+            )
     except GateInstallError as exc:
         print(json.dumps({"error": str(exc)}, sort_keys=True))
         return 1
