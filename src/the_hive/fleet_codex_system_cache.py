@@ -30,6 +30,12 @@ _NATIVE_X64_0174_SHA256 = (
     "3ad531ae35b6619a9a6545d8d337aefb6efe9a63c7595da813a2c1e837944c1f"
 )
 _CURRENT_TREE = "df36360d554f01e949d0f6934aec037ce609f37355fd3875d1eac1c7f51ebc0a"
+# The protected 0.177.4 client from af7bfaeaa6 regenerates a different
+# tree in app-server skills/list, both fresh and from the two retained seeds.
+_REPLACEMENT_CACHE_TREES = {
+    "797556eeb7316f59f86f2491954f4b8e3219b75b2d071d86edadff79348e2f65":
+        "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d",
+}
 _TREE_0147 = "1b21bd2c4272569d19125c30345e6b63f90bf4a04fe00e1eece6d81fd7e8ef60"
 _TREE_0148 = "b361fa63c62752def92945a339011fef592d2f483c942d1a453adc8bfa4f2974"
 _PREDECESSOR_BY_HOME = {
@@ -69,16 +75,17 @@ class CodexSystemCacheProof:
             "schema_version", "executable_sha256", "system_skill_cache_sha256",
             "app_server_skills_list", "refreshed_trees",
         })
+        current_tree = _REPLACEMENT_CACHE_TREES.get(executable_sha256, _CURRENT_TREE)
         _require(type(value["schema_version"]) is int and value["schema_version"] == 1
                  and value["executable_sha256"] == executable_sha256
                  and re.fullmatch(r"[a-f0-9]{64}", executable_sha256) is not None
                  and value["app_server_skills_list"] is True
-                 and value["system_skill_cache_sha256"] == _CURRENT_TREE)
+                 and value["system_skill_cache_sha256"] == current_tree)
         refreshed = value["refreshed_trees"]
         _require(type(refreshed) is list and len(refreshed) <= 2
                  and all(type(tree) is str and tree in {_TREE_0147, _TREE_0148} for tree in refreshed)
                  and len(set(refreshed)) == len(refreshed))
-        return cls(executable_sha256, _CURRENT_TREE, frozenset(refreshed))
+        return cls(executable_sha256, current_tree, frozenset(refreshed))
 
 
 def _identity(info: os.stat_result) -> tuple[int, ...]:
@@ -266,12 +273,13 @@ def codex_system_cache_state(
 
     if cache_digest is None:
         return "absent"
+    current_tree = _REPLACEMENT_CACHE_TREES.get(native_digest or "", _CURRENT_TREE)
     if native_digest != _NATIVE_X64_0174_SHA256:
         _require(type(proof) is CodexSystemCacheProof
                  and proof.executable_sha256 == native_digest
-                 and proof.current_tree_sha256 == _CURRENT_TREE
-                 and (cache_digest == _CURRENT_TREE or cache_digest in proof.refreshed_trees))
-    if cache_digest == _CURRENT_TREE:
+                 and proof.current_tree_sha256 == current_tree
+                 and (cache_digest == current_tree or cache_digest in proof.refreshed_trees))
+    if cache_digest == current_tree:
         return "current"
     _require(_PREDECESSOR_BY_HOME.get(home_id) == cache_digest)
     return "vendor_refresh"

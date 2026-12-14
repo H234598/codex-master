@@ -151,6 +151,24 @@ def test_candidate_cache_proof_cannot_promote_a_library_only_or_foreign_executab
             cache.CodexSystemCacheProof.from_wire(wire | changed, executable_sha256=native)
 
 
+def test_protected_0177_client_requires_its_measured_tree_and_exact_binary() -> None:
+    native = "797556eeb7316f59f86f2491954f4b8e3219b75b2d071d86edadff79348e2f65"
+    current = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+    historic = cache._TREE_0147
+    receipt = cache.CodexSystemCacheProof(native, current, frozenset({historic})).wire()
+    proof = cache.CodexSystemCacheProof.from_wire(receipt, executable_sha256=native)
+    assert cache.codex_system_cache_state("q2", current, native, proof=proof) == "current"
+    assert cache.codex_system_cache_state("q2", historic, native, proof=proof) == "vendor_refresh"
+    with pytest.raises(cache.CodexSystemCacheError):
+        cache.CodexSystemCacheProof.from_wire(
+            receipt | {"system_skill_cache_sha256": cache._CURRENT_TREE},
+            executable_sha256=native,
+        )
+    for tree, selected in ((current, "2" * 64), (cache._CURRENT_TREE, native)):
+        with pytest.raises(cache.CodexSystemCacheError):
+            cache.codex_system_cache_state("q2", tree, selected, proof=proof)
+
+
 def test_system_cache_caps_walk_before_reading_all_directory_entries(
     home: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
