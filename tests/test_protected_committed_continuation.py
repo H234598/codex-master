@@ -492,9 +492,26 @@ def test_committed_scope_accepts_only_qualified_root_observations(monkeypatch):
     guard = lifecycle_owner._only_protected_root_observations_changed
     assert guard(config(previous), config(current))
 
+    from the_hive.hive.lifecycle_boot import _observed_vault_config
+
+    def observed_config(data):
+        return SimpleNamespace(
+            canonical_payload=lambda: data,
+            vault_metadata=SimpleNamespace(directories=data["vault_metadata"]["directories"]),
+        )
+
+    predecessor = observed_config(previous)
+    remounted = observed_config(current)
+    assert _observed_vault_config(predecessor, remounted, needs_bridge=False) is remounted
+    assert _observed_vault_config(predecessor, remounted, needs_bridge=True) is remounted
+    changed_disk = deepcopy(current)
+    changed_disk["vault_metadata"]["historical_protections"][0]["physical_boundary"]["terminal_directory"]["mount"]["source"] = "foreign-volume"
+    assert _observed_vault_config(predecessor, observed_config(changed_disk), needs_bridge=False) is predecessor
+
     replaced_root = deepcopy(current)
     replaced_root["vault_metadata"]["directories"][1]["identity"]["inode"] = 13
     assert guard(config(previous), config(replaced_root))
+    assert _observed_vault_config(predecessor, observed_config(replaced_root), needs_bridge=False) is predecessor
 
     only_root = deepcopy(previous)
     only_root["vault_metadata"]["protection_owner"]["revision"] = 4
