@@ -3,10 +3,11 @@
 These tests prove thread and resource lifetime behavior, not provenance issuance
 or delegated-cgroup availability. No real repository metadata is opened.
 """
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import replace
 import io
+import json
 import os
 import secrets
 import threading
@@ -29,7 +30,7 @@ from the_hive.hive.lifecycle_owner import (
 )
 from the_hive.hive.repositories import StorageAccess
 from the_hive.hive.state import HiveStateError, _LIFECYCLE_AGENT_LOCK_HELD
-from the_hive.native_owner_dispatch import native_owner_scope, owner_input
+from the_hive.native_owner_dispatch import NativeOwnerDispatch, native_owner_scope, owner_input
 from the_hive.native_original import NativeOriginal, NativeBindingError
 from the_hive.worktree_lifecycle import UseLease, WorktreeBinding
 
@@ -299,7 +300,7 @@ def test_memory_protocol_fixture_preserves_original_stream():
         assert owner_input(stream) is stream
 
 
-@pytest.mark.parametrize("failure", [None, "handshake", "worker", "start", "cancel"])
+@pytest.mark.parametrize("failure", [None, "handshake", "worker", "start", "cancel", "witness"])
 @pytest.mark.parametrize("pool_available", [True, False])
 def test_adoption_uses_actual_borrow_and_dispatcher_return(
     held_worktree, monkeypatch, failure, pool_available
@@ -342,9 +343,14 @@ def test_adoption_uses_actual_borrow_and_dispatcher_return(
             device=scope_stat.st_dev, inode=scope_stat.st_ino,
             control_group="/fixture-only"))
         original.control_group = "/fixture-only"
-        original.release_exec = Mock(
-            side_effect=lambda: lifecycle.bind_native_admission.assert_called_once()
-        )
+        confirm = Mock()
+        if failure != "witness":
+            monkeypatch.setattr(NativeOwnerDispatch, "confirm_native_launch",
+                                lambda _owner, candidate: confirm(candidate), raising=False)
+        def release_exec():
+            lifecycle.bind_native_admission.assert_called_once()
+            confirm.assert_called_once_with(original)
+        original.release_exec = Mock(side_effect=release_exec)
         original.read = Mock(return_value={"version": 2, "sequence": 0, "phase": "hello"})
         original.write = Mock()
         original.wait_family_end = Mock()
@@ -406,6 +412,14 @@ def test_adoption_uses_actual_borrow_and_dispatcher_return(
                             original, owner, admission, lease=lease, resources=resources,
                             lifecycle=lifecycle, reference_id=reference_id
                         )
+                elif failure == "witness":
+                    with pytest.raises(RuntimeError, match="native_witness_registration_unavailable"):
+                        server._adopt_original_native_source(
+                            original, owner, admission, lease=lease, resources=resources,
+                            lifecycle=lifecycle, reference_id=reference_id
+                        )
+                    original.release_exec.assert_not_called()
+                    original.read.assert_not_called()
                 elif failure in {"handshake", "start", "cancel"}:
                     with pytest.raises((RuntimeError, KeyboardInterrupt)):
                         server._adopt_original_native_source(
@@ -1092,3 +1106,238 @@ def test_original_claim_is_consumed_and_closed_handles_are_not_reused():
             lifecycle=object(), reference_id="fixture")
     original.wait_family_end.assert_not_called()
     original.close_after_end.assert_not_called()
+
+
+@pytest.mark.parametrize("case", ["unicode_reserve", "commit_boundary", "commit_overflow"])
+def test_native_original_checks_echo_budget_before_effect(monkeypatch, tmp_path, case):
+    reservation = "a" * 64
+    instance = "b" * 64
+    thread_id = str(uuid.uuid4())
+    view = {
+        "model": "gpt-6-sol", "project": str(tmp_path), "provider_id": "openai",
+        "provider_base_url": None, "executor": "local",
+        "hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:call"],
+        "delegated_hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:call"],
+        "original_tool": "spawn_agent",
+        "original_input": {}, "reasoning_effort": "low", "routes": {},
+        "executor_view": {"local": {}},
+    }
+    from the_hive.native_original import native_loaded_view_fingerprints
+    executors, environment = native_loaded_view_fingerprints(view)
+    view.update(loaded_executors_sha256=executors, session_environment_sha256=environment)
+    target = {
+        "operation": "spawn", "thread_id": thread_id, "agent_path": None,
+        "effective_environment": {}, "executor_view": {"local": {"fixture": ""}},
+    }
+    preflight = {
+        "version": 2, "sequence": 2, "instance": instance, "phase": "preflight",
+        "generation": 1, "tool_use_id": "call", "thread_id": str(uuid.uuid4()),
+        "turn_id": "turn", "view": view, "target": None, "reservation": None,
+    }
+    bind = {"version": 2, "sequence": 1, "instance": instance, "phase": "bind_root",
+            "thread_id": preflight["thread_id"]}
+    reserve = dict(preflight, sequence=3, phase="reserve", target=target)
+    commit = dict(reserve, sequence=4, phase="commit", reservation=reservation)
+
+    def wire_size(message, *, ascii_only=True):
+        return len(json.dumps(message, separators=(",", ":"), ensure_ascii=ascii_only).encode()) + 1
+
+    def reply_size(request):
+        return wire_size({
+            "version": 2, "sequence": request["sequence"], "instance": instance,
+            "phase": request["phase"], "allowed": True, "request": request,
+            "reservation": reservation,
+        })
+
+    if case == "unicode_reserve":
+        target["executor_view"]["local"]["fixture"] = "🙂" * 5600
+        assert wire_size(reserve, ascii_only=False) < 65536 < reply_size(reserve)
+    else:
+        size = 65536 + (case == "commit_overflow")
+        target["executor_view"]["local"]["fixture"] = "x" * (size - reply_size(commit))
+        assert reply_size(commit) == size and reply_size(reserve) < 65536
+        assert wire_size(commit) < 65536
+
+    reserve_effect = Mock(return_value=reservation)
+    commit_effect = Mock()
+    monkeypatch.setattr(server, "_reserve_original_native_effect", reserve_effect)
+    monkeypatch.setattr(server, "_commit_original_native_effect", commit_effect)
+    owner = SimpleNamespace(_lock=threading.RLock(), _native_targets={}, _native_revalidate=Mock())
+    admission = SimpleNamespace(repo_id="fixture", resource=SimpleNamespace(model_id=view["model"]))
+    connection = Mock()
+    project_fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        original = NativeOriginal(connection, -1, -1, project_fd, -1, 42, "fixture")
+        original.read = Mock(side_effect=[bind, preflight, reserve, commit, EOFError()])
+        original.verify_running = Mock()
+        admission_runtime.ServerAdmissionRuntime._serve_native_original(
+            owner, original, admission, Mock(), nullcontext(), instance, Mock(),
+        )
+    finally:
+        os.close(project_fd)
+
+    if case == "unicode_reserve":
+        reserve_effect.assert_not_called()
+        commit_effect.assert_not_called()
+        assert owner._native_targets == {}
+        assert connection.sendall.call_count == 2
+    elif case == "commit_overflow":
+        reserve_effect.assert_called_once()
+        commit_effect.assert_not_called()
+        assert owner._native_targets == {("fixture", thread_id): instance}
+        assert connection.sendall.call_count == 3
+    else:
+        reserve_effect.assert_called_once()
+        commit_effect.assert_called_once()
+        assert owner._native_targets == {}
+        assert len(connection.sendall.call_args.args[0]) == 65536
+    connection.close.assert_called_once()
+
+
+def test_native_hello_binds_the_supervisor_manifest_without_granting_a_hook_exception():
+    from the_hive.native_original import NativeBindingError, native_original_hello_reply
+
+    manifest = "sha256:" + "a" * 64
+    hello = native_original_hello_reply("b" * 64, hook_manifest=manifest)
+    assert hello == {"version": 2, "sequence": 0, "instance": "b" * 64,
+                     "allowed": True, "phase": "hello", "hook_manifest": manifest}
+    assert "hook_manifest" not in native_original_hello_reply("b" * 64, hook_manifest=None)
+    with pytest.raises(NativeBindingError, match="native_hook_manifest_binding"):
+        native_original_hello_reply("b" * 64, hook_manifest="sha256:unsigned-other-release")
+
+
+def test_supervised_mcp_startup_carries_the_fixed_registrar_to_nested_launcher(monkeypatch):
+    from the_hive.native_owner_dispatch import current_native_owner
+    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeWitnessProcess
+
+    registrar = NativeLaunchRegistrar(
+        NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
+    )
+    monkeypatch.setattr(server, "_connect_masterjet_admin_socket", Mock(return_value=False))
+    monkeypatch.setattr(server, "_disconnect_masterjet_admin_socket", Mock())
+    def observe(*, autonomous_runtime_surface):
+        assert not autonomous_runtime_surface
+        assert current_native_owner().registrar is registrar
+        with native_owner_scope() as nested:
+            assert nested.registrar is registrar
+        with pytest.raises(RuntimeError, match="native_witness_registration_rebound"):
+            with native_owner_scope(registrar=replace(registrar)):
+                pytest.fail("nested scope changed the registrar")
+        return 0
+    monkeypatch.setattr(server, "_serve_mcp_impl", observe)
+    assert server.serve_mcp(native_registrar=registrar) == 0
+    with pytest.raises(RuntimeError, match="native_witness_registration_requires_regular_mcp"):
+        server.serve_mcp(autonomous_runtime_surface=True, native_registrar=registrar)
+
+
+def test_dispatcher_cannot_close_wake_pipe_mid_completion(monkeypatch):
+    dispatcher = NativeOwnerDispatch()
+    original_write = os.write
+    original_close = os.close
+    entered_write = threading.Event()
+    release_write = threading.Event()
+    reader_closed = threading.Event()
+    errors = []
+    returned = Mock()
+    completed = dispatcher.register(returned)
+
+    def intercept_write(fd, value):
+        if fd == dispatcher.writer:
+            entered_write.set()
+            assert release_write.wait(3)
+        return original_write(fd, value)
+
+    def intercept_close(fd):
+        original_close(fd)
+        if fd == dispatcher.reader:
+            reader_closed.set()
+
+    def finish():
+        try:
+            completed()
+        except OSError as error:
+            errors.append(error)
+
+    def unblock():
+        # With a locked wake pipe, close waits for the bounded write. The
+        # former dispatcher closed it immediately and the write then failed.
+        reader_closed.wait(.3)
+        release_write.set()
+
+    monkeypatch.setattr(os, "write", intercept_write)
+    monkeypatch.setattr(os, "close", intercept_close)
+    worker = threading.Thread(target=finish)
+    releaser = threading.Thread(target=unblock)
+    worker.start()
+    try:
+        assert entered_write.wait(3)
+        dispatcher.drain()
+        returned.assert_called_once_with()
+        releaser.start()
+        dispatcher.close()
+    finally:
+        release_write.set()
+        worker.join(3)
+        if releaser.ident is not None:
+            releaser.join(3)
+    assert not worker.is_alive()
+    assert errors == []
+
+
+def test_native_hello_carries_only_the_bound_credential_digest():
+    from the_hive.native_original import NativeBindingError, native_original_hello_reply
+
+    manifest = "sha256:" + "a" * 64
+    digest = "c" * 64
+    reply = native_original_hello_reply("b" * 64, hook_manifest=manifest, auth_sha256=digest)
+    assert reply["auth_sha256"] == digest
+    assert set(reply) == {
+        "version", "sequence", "instance", "allowed", "phase", "hook_manifest", "auth_sha256",
+    }
+    for invalid in ("", "c" * 63, "x" * 64, {"digest": digest}, False):
+        with pytest.raises(NativeBindingError, match="native_auth_binding"):
+            native_original_hello_reply("b" * 64, hook_manifest=manifest, auth_sha256=invalid)
+    with pytest.raises(NativeBindingError, match="native_auth_binding"):
+        native_original_hello_reply("b" * 64, hook_manifest=None, auth_sha256=digest)
+
+
+def test_native_g5_adoption_forwards_pin_to_its_original_owner_only():
+    from the_hive import server
+
+    runtime = Mock()
+    original, admission = object(), object()
+    options = {"lease": object(), "resources": object(), "lifecycle": object(),
+               "reference_id": "native-fixture", "producer": None}
+    server._adopt_original_native_source(original, runtime, admission, **options)
+    runtime.adopt_native_original.assert_called_once_with(original, admission, **options)
+    runtime.reset_mock()
+    roots = (("/fixture/project/src", 9, 11, "directory"),)
+    server._adopt_original_native_source(
+        original, runtime, admission, auth_sha256="c" * 64, write_roots=roots, **options,
+    )
+    runtime.adopt_native_original.assert_called_once_with(
+        original, admission, auth_sha256="c" * 64, write_roots=roots, **options,
+    )
+
+
+def test_native_hello_carries_unique_bounded_roots_with_the_same_auth_pin():
+    from the_hive.native_original import NativeBindingError, native_original_hello_reply
+
+    args = {"instance": "b" * 64, "hook_manifest": "sha256:" + "a" * 64,
+            "auth_sha256": "c" * 64}
+    pins = (("/fixture/project/src", 9, 11, "directory"), ("/fixture/project/docs", 9, 12, "file"))
+    reply = native_original_hello_reply(**args, write_roots=pins)
+    assert reply["write_roots"] == [
+        {"path": "/fixture/project/src", "device": 9, "inode": 11, "kind": "directory"},
+        {"path": "/fixture/project/docs", "device": 9, "inode": 12, "kind": "file"},
+    ]
+    with pytest.raises(NativeBindingError, match="native_write_root_binding"):
+        native_original_hello_reply(**(args | {"auth_sha256": None}), write_roots=pins)
+    for invalid in (
+        pins + (("/fixture/project/src", 10, 13, "directory"),),
+        (("relative", 9, 1, "directory"),), (("/fixture/../escape", 9, 1, "directory"),),
+        (("/fixture/project/src", True, 1, "directory"),),
+        tuple((f"/fixture/project/{i}/" + "a" * 990, 9, i + 1, "directory") for i in range(65)),
+    ):
+        with pytest.raises(NativeBindingError, match="native_write_root_binding"):
+            native_original_hello_reply(**args, write_roots=invalid)

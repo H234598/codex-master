@@ -1,4 +1,5 @@
 from datetime import datetime, timezone
+from dataclasses import replace
 from pathlib import Path, PurePosixPath
 
 import pytest
@@ -201,6 +202,52 @@ def test_registry_persists_principals_and_bindings(tmp_path: Path) -> None:
     second = PrincipalRegistry(state)
     assert second.get("queen-repo").repo_id == "repo-one"
     assert second.public_bindings()[0]["binding_id"] == "bind-one"
+
+
+def test_native_assignment_roles_preserve_declarations_and_fence_execution(tmp_path):
+    """A second runtime must see the same roles without altering the declared root."""
+    state = HiveStateStore(tmp_path / "hive")
+    owner = PrincipalRegistry(state)
+    owner.create(principal("godbee-main", "gottbiene", None, None))
+    owner.create(principal("queen-repo", "koenigin", "godbee-main", "repo-one"))
+    declared = owner.list()
+    lead, specialist = owner.register_native_assignment_roles(
+        queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a1",
+    )
+    reopened = PrincipalRegistry(state)
+    assert reopened.list() == declared
+    assert reopened.get(lead.principal_id) == lead
+    assert reopened.get(specialist.principal_id) == specialist
+    assert lead.class_id == "teamleiterin" and lead.parent_principal_id == "queen-repo"
+    assert specialist.class_id == "spezialistin"
+    assert specialist.parent_principal_id == lead.principal_id
+    assert reopened.assignment_dispatch(specialist.principal_id) == "dispatch-one"
+    assert reopened.assignment_dispatch("queen-repo") is None
+
+    start = replace(binding(), principal_id=specialist.principal_id)
+    for other in (
+        replace(start, dispatch_id="dispatch-other"),
+        replace(start, agent_id="a2"),
+        replace(start, principal_id=lead.principal_id),
+    ):
+        with pytest.raises(PrincipalError, match="native_assignment_binding_mismatch"):
+            reopened.bind_execution(other)
+    assert reopened.public_bindings() == ()
+    reopened.bind_execution(start)
+    assert PrincipalRegistry(state).get_active_execution_binding(
+        start.binding_id, specialist.principal_id, "repo-one", now=NOW,
+    ) == start
+    with pytest.raises(PrincipalError, match="native_assignment_role_collision"):
+        reopened.register_native_assignment_roles(
+            queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a2",
+        )
+    with pytest.raises(PrincipalError, match="native_assignment_queen_unbound"):
+        reopened.register_native_assignment_roles(
+            queen_id="queen-repo", repo_id="repo-other", dispatch_id="dispatch-two", agent_id="a1",
+        )
+    assert reopened.register_native_assignment_roles(
+        queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a1",
+    ) == (lead, specialist)
 
 
 @pytest.mark.parametrize("valid", (True, False))

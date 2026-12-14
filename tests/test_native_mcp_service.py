@@ -1,0 +1,136 @@
+import os
+import unittest
+from pathlib import Path
+
+
+class NativeMcpServiceTests(unittest.TestCase):
+    @unittest.skipIf(os.geteuid() == 0, "needs a nonroot service candidate")
+    def test_service_rejects_an_unprivileged_start_before_binding_an_endpoint(self):
+        from the_hive.native_mcp_service import serve_native_mcp_supervisor
+        from the_hive.native_original import NativeBindingError
+
+        with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_root"):
+            serve_native_mcp_supervisor(
+                image=Path("/must-not-be-accessed"), private_origin=Path("/must-not-be-accessed"),
+                manifest_digest="sha256:" + "0" * 64, uid=os.geteuid(),
+            )
+
+    def test_missing_peer_pidfd_stops_service_before_opening_endpoints(self):
+        import errno
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        left, right = MagicMock(), MagicMock()
+        left.__enter__.return_value = left
+        right.__enter__.return_value = right
+        left.getsockopt.side_effect = OSError(errno.ENOPROTOOPT, "missing socket option")
+        with (
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
+            patch.object(native_mcp_service.socket, "socketpair", return_value=(left, right)),
+            patch.object(native_mcp_service.pwd, "getpwuid",
+                         return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator")),
+            patch.object(native_mcp_service, "_open_witness_cgroup",
+                         side_effect=AssertionError("service reached cgroup setup")) as cgroup,
+            patch.object(native_mcp_service, "_root_service_listener") as listener,
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_peer_pidfd_unavailable"):
+                native_mcp_service.serve_native_mcp_supervisor(
+                    image=Path("/not-used"), private_origin=Path("/not-used"),
+                    manifest_digest="sha256:" + "0" * 64, uid=1000,
+                )
+            cgroup.assert_not_called()
+            listener.assert_not_called()
+
+    def test_g5_slice_is_derived_from_the_managed_systemd_identity(self):
+        from the_hive.native_mcp_service import _managed_g5_slice
+        from the_hive.native_original import NativeBindingError
+
+        self.assertEqual(_managed_g5_slice(1000),
+                         "/user.slice/user-1000.slice/user@1000.service/the.slice/the-hive.slice")
+        for invalid in (0, -1, True, "1000", 2**32):
+            with self.subTest(invalid=invalid), self.assertRaises(NativeBindingError):
+                _managed_g5_slice(invalid)
+
+
+class NativeServiceGenerationTest(unittest.TestCase):
+    def test_exact_native_generation_read_and_lexical_denials(self):
+        import json
+        from the_hive.native_mcp_service import _parse_service_config
+        from the_hive.native_original import NativeBindingError
+
+        full = {
+            "version": 1,
+            "uid": 1000,
+            "image": "/run/the-hive/fixture-image",
+            "private_origin": "/var/lib/the-hive/fixture-source",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "native_codex": {"path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64},
+        }
+        def encoded(value):
+            return json.dumps(value, separators=(",", ":")).encode()
+
+        accepted = _parse_service_config(encoded(full))
+        self.assertEqual(accepted.uid, 1000)
+        self.assertEqual(accepted.image, Path(full["image"]))
+        self.assertEqual(accepted.native_codex,
+                         (Path("/usr/local/libexec/fixture-codex"), "b" * 64))
+
+        for changes in (
+            {"version": True}, {"uid": 0}, {"uid": True},
+            {"unknown_field": False}, {"image": "fixture/relative"},
+            {"image": "/run/the-hive/../fixture-image"},
+            {"private_origin": full["image"] + "/alias"},
+            {"manifest_digest": "sha256:" + "F" * 64},
+            {"native_codex": {"path": "/valid", "sha256": "b" * 63}},
+        ):
+            with self.subTest(changes=changes), self.assertRaises(NativeBindingError):
+                _parse_service_config(encoded(full | changes))
+        with self.assertRaisesRegex(NativeBindingError, "duplicate"):
+            _parse_service_config(encoded(full)[:-1] + b',"uid":1000}')
+        with self.assertRaises(NativeBindingError):
+            _parse_service_config(b" " * (16 * 1024 + 1))
+
+
+    def test_service_credential_must_match_the_rendered_user_unit(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        raw = json.dumps({
+            "version": 1,
+            "uid": 1000,
+            "image": "/run/the-hive/fixture-image",
+            "private_origin": "/var/lib/the-hive/fixture-source",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "native_codex": {"path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64},
+        }).encode()
+        interpreter = SimpleNamespace(argv=["fixture"], flags=SimpleNamespace(isolated=True))
+        with (
+            patch.object(native_mcp_service, "sys", interpreter),
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "_read_service_credential", return_value=raw) as read,
+            patch.object(native_mcp_service, "serve_native_mcp_supervisor", return_value=0) as serve,
+            patch.dict(native_mcp_service.os.environ, {
+                "CREDENTIALS_DIRECTORY": "/run/credentials/fixture",
+                "THE_HIVE_NATIVE_OWNER_UID": "1001",
+            }),
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_config_owner_mismatch"):
+                native_mcp_service.main()
+            serve.assert_not_called()
+            native_mcp_service.os.environ["THE_HIVE_NATIVE_OWNER_UID"] = "1000"
+            self.assertEqual(native_mcp_service.main(), 0)
+            read.assert_called_with(Path("/run/credentials/fixture"))
+            serve.assert_called_once_with(
+                image=Path("/run/the-hive/fixture-image"),
+                private_origin=Path("/var/lib/the-hive/fixture-source"),
+                manifest_digest="sha256:" + "a" * 64,
+                uid=1000,
+                native_codex=(Path("/usr/local/libexec/fixture-codex"), "b" * 64),
+            )

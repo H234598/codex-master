@@ -347,6 +347,7 @@ class CgroupSystemAdapter(Protocol):
         socket_name: str,
         session_name: str,
         runner_target: RunnerExecutionTargetV1 | None = None,
+        held_native: bool = False,
     ) -> PreparedAgentScope: ...
 
     def verify_scope(
@@ -407,6 +408,7 @@ class _OwnedScope:
     released: bool = False
     confirmed: bool = False
     native_original: object | None = None
+    held_native: bool = False
 
 
 def _validate_tmux_name(value: object) -> str:
@@ -1313,9 +1315,12 @@ class SystemdUserCgroupAdapter:
         socket_name: str,
         session_name: str,
         runner_target: RunnerExecutionTargetV1 | None = None,
+        held_native: bool = False,
     ) -> PreparedAgentScope:
         _validate_tmux_name(socket_name)
         _validate_tmux_name(session_name)
+        if type(held_native) is not bool or (held_native and runner_target is None):
+            _fail()
         slice_evidence = self._target_slice_evidence()
         if slice_evidence is None:
             _fail()
@@ -1371,6 +1376,8 @@ class SystemdUserCgroupAdapter:
                 str(runner_target.device),
                 str(runner_target.inode),
             )
+            if held_native:
+                runner_arguments += ("--native-original",)
         argv = (
             SYSTEMD_RUN_PATH,
             "--user",
@@ -1429,6 +1436,7 @@ class SystemdUserCgroupAdapter:
                 runner_identity=(runner_target.device, runner_target.inode)
                 if runner_target is not None
                 else None,
+                held_native=held_native,
             )
             return scope
         except Exception as exc:
@@ -1492,7 +1500,7 @@ class SystemdUserCgroupAdapter:
 
     def release_scope(self, scope: PreparedAgentScope) -> None:
         owned = self._owned_scope(scope)
-        if owned.released:
+        if owned.released or owned.held_native:
             _fail()
         control_group = self._show_scope(
             scope.unit_name,
@@ -1592,7 +1600,7 @@ class SystemdUserCgroupAdapter:
                              project: int, argv: tuple[str, ...],
                              environment: dict[str, str]):
         owned = self._owned_scope(scope)
-        if owned.released or owned.control.peer_pid() != scope.gate_pid:
+        if not owned.held_native or owned.released or owned.control.peer_pid() != scope.gate_pid:
             _fail()
         group = self._show_scope(scope.unit_name,
                                  expected_slice_control_group=owned.slice_control_group)

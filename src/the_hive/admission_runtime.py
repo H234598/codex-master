@@ -45,6 +45,25 @@ _NATIVE_RUNTIMES: set[ServerAdmissionRuntime] = set()
 _NATIVE_RUNTIME_LOCK = RLock()
 
 
+def _has_exact_native_hook_trace(runs: object, delegated: object, call_id: str) -> bool:
+    # The authenticated approved executable is the source of the hook outcome.
+    # This reference only binds that outcome to a call. It grants no effects.
+    if (type(runs) is not list or type(delegated) is not list
+            or not 1 <= len(runs) <= 64 or len(delegated) != 1
+            or any(type(run) is not str or not 1 <= len(run) <= 8192 for run in runs)
+            or len(set(runs)) != len(runs)
+            or type(delegated[0]) is not str or delegated[0] not in runs
+            or any(not run.endswith(":" + call_id) for run in runs)):
+        return False
+    scope, separator, handler = delegated[0].removesuffix(":" + call_id).partition(":")
+    if not separator or scope != "pre-tool-use":
+        return False
+    order, separator, path = handler.partition(":")
+    return (bool(separator) and 1 <= len(order) <= 20 and order.isascii() and order.isdigit()
+            and path.startswith("/") and path.endswith("/hooks/hooks.json") and path.isprintable()
+            and all(part not in {"", ".", ".."} for part in path[1:].split("/")))
+
+
 def collect_native_originals_on_owner_thread() -> None:
     """Collect completed loans only on their issuer, including dispatcher wakes."""
     import os
@@ -419,14 +438,16 @@ class ServerAdmissionRuntime:
     def adopt_native_original(self, original: object, admission: AdmissionRecord,
                               *, lease: object, resources: object,
                               lifecycle: object, reference_id: str,
-                              producer: tuple[str, Path] | None = None) -> None:
+                              producer: tuple[str, Path] | None = None,
+                              auth_sha256: str | None = None,
+                              write_roots: tuple[tuple[str, int, int, str], ...] | None = None) -> None:
         """Retain originals acquired by the actual G5 launch inside execute().
 
         The source does not issue a context. This runtime revalidates its own
         admission and exclusively reserves each effect. An ambiguous failure
         keeps its reservations and original handles until kernel family end.
         """
-        from the_hive.native_original import NativeOriginal
+        from the_hive.native_original import NativeOriginal, native_original_hello_reply
         from the_hive.worktree_lifecycle import UseLease
         from the_hive.server import ResourceGateRuntime, _RESOURCE_GATE_RUNTIME
         from the_hive.native_owner_dispatch import current_native_owner
@@ -616,14 +637,21 @@ class ServerAdmissionRuntime:
                     # run() has exited, including validation and error paths.
                     completed()
         try:
+            registrar = getattr(dispatcher, "registrar", None)
+            hello_reply = native_original_hello_reply(
+                instance, hook_manifest=registrar.hook_manifest if registrar is not None else None,
+                auth_sha256=auth_sha256, write_roots=write_roots,
+            )
             worker = Thread(target=run, name="hive-native-original", daemon=True)
             loan.bind_worker(worker)
+            # Root must bind this exact, still-held original before it can
+            # reach the managed client's bootstrap on the control descriptor.
+            dispatcher.confirm_native_launch(original)
             original.release_exec()
             hello = original.read(initial_timeout=5.0)
             if hello != {"version": 2, "sequence": 0, "phase": "hello"}:
                 raise AdmissionRuntimeError("native_original_hello")
-            original.write({"version": 2, "sequence": 0, "instance": instance,
-                            "allowed": True, "phase": "hello"})
+            original.write(hello_reply)
         except BaseException:
             original.connection.close()
             try:
@@ -666,10 +694,15 @@ class ServerAdmissionRuntime:
 
     def _serve_native_original(self, original, admission, lease, resources, instance: str,
                                revalidate_resume: Callable[[], None]) -> None:
-        from the_hive.native_original import NativeBindingError
+        from the_hive.native_original import (
+            NativeBindingError, encode_native_frame, native_loaded_view_fingerprints,
+        )
+        from the_hive.native_registry import NATIVE_EARLY_EFFECT_OPERATIONS, NATIVE_SPAWN_TOOL_NAMES
         import os
+        import uuid
 
         sequence = 1
+        root_thread = None
         generations: dict[int, object] = {}
         invocations: dict[tuple[str, str, str], dict[str, object]] = {}
         try:
@@ -681,6 +714,21 @@ class ServerAdmissionRuntime:
                         or request.get("instance") != instance):
                     raise NativeBindingError("native_replay_or_instance")
                 sequence += 1
+                if request.get("phase") == "bind_root":
+                    root = request.get("thread_id")
+                    if (sequence != 2 or set(request) != {
+                            "version", "sequence", "instance", "phase", "thread_id"}
+                            or type(root) is not str or str(uuid.UUID(root)) != root):
+                        raise NativeBindingError("native_root_thread_binding")
+                    original.verify_running()
+                    root_thread = root
+                    original.write({
+                        "version": 2, "sequence": request["sequence"], "instance": instance,
+                        "phase": "bind_root", "allowed": True, "request": request, "reservation": None,
+                    })
+                    continue
+                if root_thread is None:
+                    raise NativeBindingError("native_root_thread_unbound")
                 expected = {"version", "sequence", "instance", "phase", "generation",
                             "tool_use_id", "thread_id", "turn_id", "view", "target", "reservation"}
                 if set(request) != expected:
@@ -697,13 +745,9 @@ class ServerAdmissionRuntime:
                         "reasoning_effort", "routes", "executor_view"}:
                     raise NativeBindingError("native_loaded_view_fields")
                 runs, delegated = view["hook_runs"], view["delegated_hook_runs"]
-                if (type(runs) is not list or type(delegated) is not list
-                        or len(runs) > 64 or len(delegated) > 64
-                        or any(type(run) is not str or not 1 <= len(run) <= 8192 for run in runs)
-                        or any(run not in runs for run in delegated)
+                if (not _has_exact_native_hook_trace(runs, delegated, key[2])
                         or type(view["executor_view"]) is not dict or not view["executor_view"]):
                     raise NativeBindingError("native_loaded_runs_unresolved")
-                import uuid
                 if str(uuid.UUID(key[0])) != key[0]:
                     raise NativeBindingError("native_thread_uuid")
                 if any(not all(char.isascii() and (char.isalnum() or char in "_.:-")
@@ -713,9 +757,18 @@ class ServerAdmissionRuntime:
                     raise NativeBindingError("native_connection_budget")
                 loaded = (view.get("loaded_executors_sha256"),
                           view.get("session_environment_sha256"))
-                if (any(type(value) is not str or len(value) != 64 for value in loaded)
+                if (loaded != native_loaded_view_fingerprints(view)
                         or generation in generations and generations[generation] != loaded):
                     raise NativeBindingError("native_generation_changed")
+                if phase not in ("preflight", "reserve", "commit"):
+                    raise NativeBindingError("native_phase")
+                # The reply echoes the request and ASCII-escapes non-ASCII text.
+                # Check that it fits before reserving or committing any target.
+                # The reserve owner issues exactly 64 lowercase hex characters.
+                reply = {"version": 2, "sequence": request["sequence"], "instance": instance,
+                         "phase": phase, "allowed": True, "request": request,
+                         "reservation": ("0" * 64 if phase == "reserve" else request["reservation"])}
+                encode_native_frame(reply)
                 generations[generation] = loaded
                 if phase == "preflight":
                     if (key in invocations or request["target"] is not None
@@ -751,21 +804,37 @@ class ServerAdmissionRuntime:
                             or request["reservation"] is not None
                             or type(target) is not dict
                             or set(target) != {"operation", "thread_id", "agent_path", "effective_environment", "executor_view"}
-                            or target["operation"] not in {"spawn", "resume", "reload"}
+                            or target["operation"] not in {"spawn", "resume", "reload", *NATIVE_EARLY_EFFECT_OPERATIONS}
                             or type(target["thread_id"]) is not str):
                         raise NativeBindingError("native_target_unbound")
-                    import uuid
                     if str(uuid.UUID(target["thread_id"])) != target["thread_id"]:
                         raise NativeBindingError("native_target_uuid")
+                    if (target["operation"] == "spawn"
+                            and (view["original_tool"] not in NATIVE_SPAWN_TOOL_NAMES
+                                 or target["thread_id"] in {key[0], root_thread})):
+                        raise NativeBindingError("native_spawn_original_unbound")
+                    if target["operation"] == "resume":
+                        args = view["original_input"]
+                        selected = args.get("id") if type(args) is dict else None
+                        try:
+                            requested_thread = str(uuid.UUID(selected)) if type(selected) is str else None
+                        except ValueError:
+                            requested_thread = None
+                        if (view["original_tool"] not in {"resume_agent", "multi_agent_v1__resume_agent"}
+                                or requested_thread != target["thread_id"]
+                                or target["thread_id"] in {key[0], root_thread}):
+                            raise NativeBindingError("native_resume_original_unbound")
                     path = target["agent_path"]
                     if path is not None and (type(path) is not str or len(path) > 4096
                             or not path.startswith("/") or any(ord(char) < 32 for char in path)
                             or path != "/" and any(part in {"", ".", ".."} for part in path[1:].split("/"))):
                         raise NativeBindingError("native_target_path")
-                    if (target["thread_id"] in invocation["effect_targets"]
+                    ancillary = target["operation"] in NATIVE_EARLY_EFFECT_OPERATIONS
+                    effect_key = (target["operation"] if ancillary else "agent", target["thread_id"])
+                    if (effect_key in invocation["effect_targets"]
                             or len(invocation["effect_targets"]) >= 64):
                         raise NativeBindingError("native_effect_replay_or_budget")
-                    invocation["effect_targets"].add(target["thread_id"])
+                    invocation["effect_targets"].add(effect_key)
                     # Exclusivity is held by the existing admission owner, not
                     # the producer. No TTL or tool-turn end releases this set.
                     target_key = (admission.repo_id, target["thread_id"])
@@ -775,7 +844,8 @@ class ServerAdmissionRuntime:
                         self._native_targets[target_key] = instance
                         invocation["target_key"] = target_key
                     from the_hive.server import (
-                        _RESOURCE_GATE_RUNTIME, _reserve_original_native_effect,
+                        _RESOURCE_GATE_RUNTIME, _authorize_original_early_effect,
+                        _reserve_original_native_effect,
                     )
                     # Acquire a fresh owner entry on this thread. Never copy a
                     # caller's stale lock-prefix/contextvars into a worker.
@@ -784,8 +854,14 @@ class ServerAdmissionRuntime:
                         try:
                             self._native_revalidate(admission)
                             original.verify_running()
-                            reservation = _reserve_original_native_effect(
-                                original, lease, target, view, instance, revalidate_resume)
+                            if ancillary:
+                                _authorize_original_early_effect(original, lease, target, view, instance,
+                                                                 root_thread, key[0], revalidate_resume)
+                                reservation = secrets.token_hex(32)
+                            else:
+                                reservation = _reserve_original_native_effect(
+                                    original, lease, target, view, instance, revalidate_resume,
+                                    root_thread=root_thread, invoking_thread=key[0])
                         finally:
                             _RESOURCE_GATE_RUNTIME.reset(token)
                     invocation["reservation"] = reservation
@@ -799,7 +875,8 @@ class ServerAdmissionRuntime:
                             or invocation["reservation"] != request["reservation"]):
                         raise NativeBindingError("native_commit_replay")
                     from the_hive.server import (
-                        _RESOURCE_GATE_RUNTIME, _commit_original_native_effect,
+                        _RESOURCE_GATE_RUNTIME, _authorize_original_early_effect,
+                        _commit_original_native_effect,
                     )
                     reservation = invocation["reservation"]
                     with self._lock:
@@ -809,18 +886,19 @@ class ServerAdmissionRuntime:
                         token = _RESOURCE_GATE_RUNTIME.set(resources)
                         try:
                             self._native_revalidate(admission)
-                            _commit_original_native_effect(original, lease, request["target"],
-                                                           instance, reservation)
+                            target = request["target"]
+                            if target["operation"] in NATIVE_EARLY_EFFECT_OPERATIONS:
+                                _authorize_original_early_effect(original, lease, target, view, instance,
+                                                                 root_thread, key[0], revalidate_resume)
+                            else:
+                                _commit_original_native_effect(original, lease, target, instance, reservation)
                         finally:
                             _RESOURCE_GATE_RUNTIME.reset(token)
                     invocation["committed"] = True
                     with self._lock:
                         self._native_targets.pop(invocation["target_key"], None)
-                else:
-                    raise NativeBindingError("native_phase")
-                original.write({"version": 2, "sequence": request["sequence"],
-                    "instance": instance, "phase": phase, "allowed": True,
-                    "request": request, "reservation": reservation})
+                reply["reservation"] = reservation
+                original.write(reply)
         except (Exception,):
             # A transport/policy failure has no positive reply and no release.
             pass

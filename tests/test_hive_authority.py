@@ -10,6 +10,7 @@ from the_hive.hive.authority import (
     AuthorityError,
     AuthorityRequest,
 )
+from the_hive.hive.config import load_agent_class_catalog
 from the_hive.hive.principals import Principal, PrincipalRegistry
 from the_hive.hive.repositories import RepositoryBinding, RepositoryRegistry
 from the_hive.hive.state import HiveStateStore
@@ -316,6 +317,74 @@ def test_grant_requires_parent_capability_subset_and_scope(tmp_path: Path) -> No
         )
 
 
+@pytest.mark.parametrize("lead_role, specialist_role", [
+    ("teamleiterin", "spezialistin"), ("teamlead", "specialist"),
+])
+def test_catalog_teamlead_can_delegate_task_execution_but_cannot_execute_it(
+    tmp_path, lead_role, specialist_role,
+):
+    """Direct capabilities and narrowly delegated work are different rights."""
+    catalog = load_agent_class_catalog(
+        Path(__file__).parents[1] / "codex-agent-classes.json"
+    )
+    existing = engine(tmp_path)
+    principals = PrincipalRegistry()
+    for pid, role, parent, repo in (
+        ("godbee-main", "gottbiene", None, None),
+        ("queen-repo", "koenigin", "godbee-main", "repo-one"),
+        ("lead-one", lead_role, "queen-repo", "repo-one"),
+        ("specialist-one", specialist_role, "lead-one", "repo-one"),
+    ):
+        profile = catalog[{"teamlead": "teamleiterin", "specialist": "spezialistin"}.get(role, role)]
+        principals.create(Principal(
+            pid, role, parent, profile.authority_profile, profile.scope_kind,
+            repo, "active", DIGEST, 1,
+        ))
+    authority = AuthorityEngine(AuthorityContext(
+        principals, existing.context.repositories,
+        {profile.authority_profile: frozenset(profile.capabilities)
+         for profile in catalog.values()},
+    ), now=lambda: NOW)
+    assert not authority.authorize(request(capability="hive.task.execute")).allowed
+    inputs = dict(
+        grant_id="catalog-execution", issuer_principal_id="lead-one",
+        subject_principal_id="specialist-one", repo_id="repo-one",
+        dispatch_id="dispatch-one", capabilities=("hive.task.execute",),
+        scope=("src",), write_paths=("src/task.py",), max_delegation_depth=1,
+        issued_at_utc=NOW, expires_at_utc=NOW + timedelta(minutes=5),
+        nonce="catalog-nonce", request_digest=REQUEST_DIGEST,
+    )
+    issued = authority.issue_grant(**inputs)
+    assert issued.capabilities == ("hive.task.execute",)
+    check = dict(
+        subject_principal_id="specialist-one", repo_id="repo-one",
+        dispatch_id="dispatch-one", scope=("src",), write_paths=("src/task.py",),
+        capability="hive.task.execute",
+    )
+    assert authority.validate_grant(issued.grant_id, **check).allowed
+    assert not authority.validate_grant(
+        issued.grant_id, **(check | {"dispatch_id": "dispatch-other"})
+    ).allowed
+    assert not authority.validate_grant(
+        issued.grant_id,
+        **(check | {"scope": iter(("tests",)), "write_paths": iter(("tests/out.py",))}),
+    ).allowed
+    with pytest.raises(AuthorityError):
+        authority.issue_grant(**(inputs | {
+            "grant_id": "unscoped-execution", "dispatch_id": None,
+        }))
+    with pytest.raises(AuthorityError):
+        authority.issue_grant(**(inputs | {
+            "grant_id": "excessive-delegation", "max_delegation_depth": 2,
+        }))
+    with pytest.raises(AuthorityError):
+        authority.issue_grant(**(inputs | {
+            "grant_id": "parent-right", "capabilities": ("hive.workpackage.assign",),
+        }))
+    principals.retire("lead-one", expected_version=1)
+    assert not authority.validate_grant(issued.grant_id, **check).allowed
+
+
 def test_consume_is_nonce_bound_request_bound_and_single_use(tmp_path: Path) -> None:
     authority = engine(tmp_path)
     grant(authority)
@@ -335,6 +404,34 @@ def test_consume_is_nonce_bound_request_bound_and_single_use(tmp_path: Path) -> 
         authority.consume_grant("grant-one", "nonce-one", REQUEST_DIGEST).reason_code
         == "grant_replayed"
     )
+
+
+def test_native_assignment_roles_cannot_grant_to_another_dispatch(tmp_path):
+    existing = engine(tmp_path)
+    lead, specialist = existing.context.principals.register_native_assignment_roles(
+        queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a1",
+    )
+    authority = AuthorityEngine(AuthorityContext(
+        existing.context.principals, existing.context.repositories,
+        {"teamlead": frozenset({"hive.workpackage.assign"}),
+         "specialist": frozenset({"hive.task.execute"})},
+    ), now=lambda: NOW)
+    options = dict(
+        grant_id="native-grant", issuer_principal_id=lead.principal_id,
+        subject_principal_id=specialist.principal_id, repo_id="repo-one",
+        capabilities=("hive.task.execute",), scope=("src",), write_paths=("src/x",),
+        max_delegation_depth=1, issued_at_utc=NOW, expires_at_utc=NOW + timedelta(minutes=5),
+        nonce="native-dispatch-nonce", request_digest=REQUEST_DIGEST,
+    )
+    with pytest.raises(AuthorityError, match="native_assignment_dispatch_mismatch"):
+        authority.issue_grant(dispatch_id="dispatch-other", **options)
+    assert authority.issue_grant(dispatch_id="dispatch-one", **options).status == "active"
+    for dispatch, allowed in (("dispatch-one", True), ("dispatch-other", False)):
+        decision = authority.authorize(AuthorityRequest(
+            lead.principal_id, "hive.workpackage.assign", "repo-one", dispatch,
+            "wp-one", ("src",), ("src/x",),
+        ))
+        assert decision.allowed is allowed
 
 
 def test_file_backed_consume_reloads_under_cross_process_lock(tmp_path: Path) -> None:

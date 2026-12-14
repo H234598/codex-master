@@ -11,16 +11,28 @@ import os
 from queue import Empty, SimpleQueue
 import select
 import threading
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from the_hive.native_owner_witness import NativeLaunchRegistrar
 
 
 _OWNER = ContextVar("native-owner-dispatch", default=None)
 
 
 class NativeOwnerDispatch:
-    def __init__(self):
+    def __init__(self, *, registrar: NativeLaunchRegistrar | None = None):
+        if registrar is not None:
+            from the_hive.native_owner_witness import NativeLaunchRegistrar
+
+            if type(registrar) is not NativeLaunchRegistrar:
+                raise RuntimeError("native_witness_registration_invalid")
+        self.registrar = registrar
         self.pid = os.getpid()
         self.thread = threading.current_thread()
         self.reader, self.writer = os.pipe2(os.O_CLOEXEC | os.O_NONBLOCK)
+        self._wake_lock = threading.Lock()
+        self._wake_closed = False
         self.pending = {}
         self.completed = SimpleQueue()
         self.failures = []
@@ -29,6 +41,12 @@ class NativeOwnerDispatch:
     def check_owner(self):
         if self.pid != os.getpid() or self.thread is not threading.current_thread():
             raise RuntimeError("native_return_dispatch_owner_mismatch")
+
+    def confirm_native_launch(self, original: object) -> None:
+        self.check_owner()
+        if self.registrar is None:
+            raise RuntimeError("native_witness_registration_unavailable")
+        self.registrar.confirm(original)
 
     def register(self, callback):
         self.check_owner()
@@ -43,11 +61,14 @@ class NativeOwnerDispatch:
                 if notified:
                     return
                 notified = True
-                self.completed.put(key)
-                try:
-                    os.write(self.writer, b"\0")
-                except BlockingIOError:
-                    pass  # An unread wake already exists; the queue is authoritative.
+                with self._wake_lock:
+                    if self._wake_closed:
+                        raise RuntimeError("native_return_dispatch_closed")
+                    self.completed.put(key)
+                    try:
+                        os.write(self.writer, b"\0")
+                    except BlockingIOError:
+                        pass  # Already-readable pipe; the queue is authoritative.
 
         return finished
 
@@ -109,8 +130,12 @@ class NativeOwnerDispatch:
                     interruption = error
             self.drain()
         finally:
-            os.close(self.reader)
-            os.close(self.writer)
+            # drain() may already have consumed the queue entry before the
+            # worker's wake write. Retire both descriptors only after it ends.
+            with self._wake_lock:
+                self._wake_closed = True
+                os.close(self.reader)
+                os.close(self.writer)
         if self.failures:
             raise RuntimeError("native_owner_return_failed") from self.failures[0][1]
         if interruption is not None:
@@ -161,13 +186,15 @@ def owner_input(stream):
 
 
 @contextmanager
-def native_owner_scope():
+def native_owner_scope(*, registrar: NativeLaunchRegistrar | None = None):
     owner = _OWNER.get()
     if owner is not None:
         owner.check_owner()
+        if registrar is not None and registrar is not owner.registrar:
+            raise RuntimeError("native_witness_registration_rebound")
         yield owner
         return
-    owner = NativeOwnerDispatch()
+    owner = NativeOwnerDispatch(registrar=registrar)
     token = _OWNER.set(owner)
     try:
         yield owner

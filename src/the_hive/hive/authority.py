@@ -25,6 +25,7 @@ _DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}\Z")
 _GRANT_STATES = {"active", "consumed", "revoked", "expired"}
 MAX_GRANT_TTL_SECONDS = 24 * 60 * 60
 MAX_GRANT_PATHS = 256
+SPECIALIST_EXECUTION_CAPABILITY = "hive.task.execute"
 
 
 class AuthorityError(ValueError):
@@ -217,6 +218,8 @@ class AuthorityEngine:
             return AuthorityDecision(False, "principal_not_found")
         if actor.state != "active":
             return AuthorityDecision(False, "principal_inactive")
+        if not self._matches_assignment_dispatch(actor.principal_id, request.dispatch_id):
+            return AuthorityDecision(False, "native_assignment_dispatch_mismatch")
         if request.capability not in self._capabilities(actor):
             return AuthorityDecision(False, "capability_denied")
         if request.repo_id != actor.repo_id:
@@ -354,7 +357,23 @@ class AuthorityEngine:
                 or capability not in grant.capabilities
             ):
                 return AuthorityDecision(False, "grant_binding_mismatch", grant_id)
-            if not self._scope_allowed(repo_id, tuple(scope), tuple(write_paths)):
+            if not all(self._matches_assignment_dispatch(principal, dispatch_id) for principal in (
+                grant.issuer_principal_id, subject_principal_id
+            )):
+                return AuthorityDecision(False, "native_assignment_dispatch_mismatch", grant_id)
+            if capability == SPECIALIST_EXECUTION_CAPABILITY:
+                try:
+                    issuer = self._context.principals.get(grant.issuer_principal_id)
+                except PrincipalError:
+                    return AuthorityDecision(False, "principal_not_found", grant_id)
+                if issuer.state != "active":
+                    return AuthorityDecision(False, "principal_inactive", grant_id)
+                if not self._may_delegate_specialist_execution(
+                    issuer, subject, repo_id, grant.dispatch_id, grant.max_delegation_depth
+                ):
+                    return AuthorityDecision(False, "capability_subset_denied", grant_id)
+            scope, write_paths = tuple(scope), tuple(write_paths)
+            if not self._scope_allowed(repo_id, scope, write_paths):
                 return AuthorityDecision(False, "scope_denied", grant_id)
             if not all(
                 any(_within(self._context.repositories.resolve_path(repo_id, value), self._context.repositories.resolve_path(repo_id, allowed)) for allowed in grant.scope)
@@ -382,6 +401,9 @@ class AuthorityEngine:
             raise AuthorityError("principal_inactive")
         if subject.parent_principal_id != issuer.principal_id:
             raise AuthorityError("parent_mismatch")
+        if not all(self._matches_assignment_dispatch(p.principal_id, values["dispatch_id"])
+                   for p in (issuer, subject)):
+            raise AuthorityError("native_assignment_dispatch_mismatch")
         repo_id = values["repo_id"]
         if issuer.repo_id not in {None, repo_id} or subject.repo_id != repo_id:
             raise AuthorityError("repository_mismatch")
@@ -392,8 +414,17 @@ class AuthorityEngine:
         capabilities = tuple(sorted(set(values["capabilities"])))
         scope = tuple(dict.fromkeys(values["scope"]))
         write_paths = tuple(dict.fromkeys(values["write_paths"]))
-        if not capabilities or any(capability not in self._capabilities(issuer) for capability in capabilities):
+        if not capabilities:
             raise AuthorityError("capability_subset_denied")
+        for capability in capabilities:
+            if capability == SPECIALIST_EXECUTION_CAPABILITY:
+                allowed = self._may_delegate_specialist_execution(
+                    issuer, subject, repo_id, values["dispatch_id"], values["max_delegation_depth"]
+                )
+            else:
+                allowed = capability in self._capabilities(issuer)
+            if not allowed:
+                raise AuthorityError("capability_subset_denied")
         if any(capability not in self._capabilities(subject) for capability in capabilities):
             raise AuthorityError("subject_capability_denied")
         if not self._scope_allowed(repo_id, scope, write_paths):
@@ -425,6 +456,28 @@ class AuthorityEngine:
 
     def _capabilities(self, principal: Principal) -> frozenset[str]:
         return self._context.capabilities.get(principal.authority_profile, frozenset())
+
+    def _matches_assignment_dispatch(self, principal_id: str, dispatch_id: object) -> bool:
+        expected = self._context.principals.assignment_dispatch(principal_id)
+        return expected is None or expected == dispatch_id
+
+    def _may_delegate_specialist_execution(
+        self, issuer: Principal, subject: Principal, repo_id: object,
+        dispatch_id: object, max_depth: object,
+    ) -> bool:
+        # Assigning a scoped task is not permission for the lead to execute it.
+        return (
+            issuer.class_id in {"teamleiterin", "teamlead"}
+            and subject.class_id in {"spezialistin", "specialist"}
+            and "hive.workpackage.assign" in self._capabilities(issuer)
+            and SPECIALIST_EXECUTION_CAPABILITY in self._capabilities(subject)
+            and subject.parent_principal_id == issuer.principal_id
+            and issuer.repo_id == subject.repo_id == repo_id
+            and isinstance(dispatch_id, str)
+            and bool(dispatch_id)
+            and type(max_depth) is int
+            and 0 <= max_depth <= 1
+        )
 
     def _scope_allowed(self, repo_id: str | None, scope: Iterable[str], write_paths: Iterable[str]) -> bool:
         if repo_id is None:

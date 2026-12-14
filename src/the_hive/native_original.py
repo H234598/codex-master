@@ -10,13 +10,17 @@ from __future__ import annotations
 
 import array
 import errno
+from hashlib import sha256
 import json
 import os
+import re
 import select
 import socket
 import stat
 import struct
 import time
+from collections.abc import Callable
+from contextlib import ExitStack
 from typing import Any
 from threading import RLock
 
@@ -26,6 +30,81 @@ _UNCLAIMED_LOCK = RLock()
 
 class NativeBindingError(RuntimeError):
     pass
+
+
+def native_loaded_view_fingerprints(view: dict[str, Any]) -> tuple[str, str]:
+    """Digest the exact executor and session-environment projections on the wire."""
+    environment = {key: view[key] for key in (
+        "model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url",
+    )}
+
+    def digest(domain: bytes, value: Any) -> str:
+        canonical = json.dumps(value, ensure_ascii=False, sort_keys=True,
+                               separators=(",", ":"), allow_nan=False).encode("utf-8")
+        return sha256(domain + b"\0" + canonical).hexdigest()
+
+    return (digest(b"hive-v2-executors", view["executor_view"]),
+            digest(b"hive-v2-session-environment", environment))
+
+
+def encode_native_frame(message: dict[str, Any]) -> bytes:
+    raw = json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n"
+    if len(raw) > 65536:
+        raise NativeBindingError("native_reply_size")
+    return raw
+
+
+def native_write_roots_payload(
+    roots: tuple[tuple[str, int, int, str], ...],
+) -> list[dict[str, str | int]]:
+    from pathlib import PurePosixPath
+
+    if type(roots) is not tuple or not 1 <= len(roots) <= 256:
+        raise NativeBindingError("native_write_root_binding")
+    seen: set[str] = set()
+    result: list[dict[str, str | int]] = []
+    for entry in roots:
+        if type(entry) is not tuple or len(entry) != 4:
+            raise NativeBindingError("native_write_root_binding")
+        path, device, inode, kind = entry
+        if (
+            type(path) is not str or not 1 < len(path) <= 4096 or not path.isprintable()
+            or not path.startswith("/") or path.startswith("//") or path in seen
+            or ".." in PurePosixPath(path).parts or PurePosixPath(path).as_posix() != path
+            or type(device) is not int or not 0 <= device < 2**64
+            or type(inode) is not int or not 0 < inode < 2**64
+            or type(kind) is not str or kind not in {"directory", "file"}
+        ):
+            raise NativeBindingError("native_write_root_binding")
+        seen.add(path)
+        result.append({"path": path, "device": device, "inode": inode, "kind": kind})
+    # Preserve headroom for the bounded authenticated hello fields.
+    if len(json.dumps(result, separators=(",", ":"), allow_nan=False).encode()) > 60_000:
+        raise NativeBindingError("native_write_root_binding")
+    return result
+
+
+def native_original_hello_reply(
+    instance: str, *, hook_manifest: str | None, auth_sha256: str | None = None,
+    write_roots: tuple[tuple[str, int, int, str], ...] | None = None,
+) -> dict[str, Any]:
+    result: dict[str, Any] = {
+        "version": 2, "sequence": 0, "instance": instance, "allowed": True, "phase": "hello",
+    }
+    if hook_manifest is not None:
+        if type(hook_manifest) is not str or not re.fullmatch(r"sha256:[a-f0-9]{64}", hook_manifest):
+            raise NativeBindingError("native_hook_manifest_binding")
+        result["hook_manifest"] = hook_manifest
+    if auth_sha256 is not None:
+        if (hook_manifest is None or type(auth_sha256) is not str
+                or not re.fullmatch(r"[a-f0-9]{64}", auth_sha256)):
+            raise NativeBindingError("native_auth_binding")
+        result["auth_sha256"] = auth_sha256
+    if write_roots is not None:
+        if auth_sha256 is None:
+            raise NativeBindingError("native_write_root_binding")
+        result["write_roots"] = native_write_roots_payload(write_roots)
+    return result
 
 
 class NativeOriginal:
@@ -42,6 +121,7 @@ class NativeOriginal:
         self._claimed = False
         self._systemd_retired = False
         self._state_lock = RLock()
+        self._executable_verifier: tuple[Callable[[], None], Callable[[], None]] | None = None
 
     @classmethod
     def receive(cls, connection: socket.socket, *, executable: int,
@@ -101,13 +181,23 @@ class NativeOriginal:
     def release_exec(self) -> None:
         self.connection.sendall(b"exec\n")
 
+    def bind_executable_verifier(self, check: Callable[[], None], close: Callable[[], None]) -> None:
+        with self._state_lock:
+            if self._closed or not self._claimed or self._executable_verifier is not None:
+                raise NativeBindingError("native_original_executable_verifier")
+            self._executable_verifier = check, close
+
     def verify_running(self) -> None:
         if self._closed or select.select([self.pidfd], [], [], 0)[0]:
             raise NativeBindingError("native_original_exited")
-        held = os.fstat(self.executable)
-        actual = os.stat(f"/proc/{self.pid}/exe")
-        if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
-            raise NativeBindingError("native_original_elf")
+        verifier = self._executable_verifier
+        if verifier is None:
+            held = os.fstat(self.executable)
+            actual = os.stat(f"/proc/{self.pid}/exe")
+            if (held.st_dev, held.st_ino) != (actual.st_dev, actual.st_ino):
+                raise NativeBindingError("native_original_elf")
+        else:
+            verifier[0]()
         with open(f"/proc/{self.pid}/cgroup", "rb") as source:
             if source.read(4097) != b"0::" + self.control_group.encode("ascii") + b"\n":
                 raise NativeBindingError("native_original_scope")
@@ -163,10 +253,7 @@ class NativeOriginal:
         raise NativeBindingError("native_frame_size")
 
     def write(self, message: dict[str, Any]) -> None:
-        raw = json.dumps(message, separators=(",", ":"), allow_nan=False).encode() + b"\n"
-        if len(raw) > 65536:
-            raise NativeBindingError("native_reply_size")
-        self.connection.sendall(raw)
+        self.connection.sendall(encode_native_frame(message))
 
     def _scope_directory_removed(self) -> bool:
         return os.fstat(self.scope).st_nlink == 0
@@ -242,11 +329,16 @@ class NativeOriginal:
             if not self.family_ended():
                 raise NativeBindingError("native_family_end_unproven")
             self._closed = True
-            self.connection.close()
-            for descriptor in (self.pidfd, self.executable, self.project, self.scope):
-                os.close(descriptor)
-            with _UNCLAIMED_LOCK:
-                _UNCLAIMED.discard(self)
+            try:
+                with ExitStack() as cleanup:
+                    for descriptor in (self.scope, self.project, self.executable, self.pidfd):
+                        cleanup.callback(os.close, descriptor)
+                    if self._executable_verifier is not None:
+                        cleanup.callback(self._executable_verifier[1])
+                    self.connection.close()
+            finally:
+                with _UNCLAIMED_LOCK:
+                    _UNCLAIMED.discard(self)
 
 
 def collect_unclaimed_originals() -> None:
