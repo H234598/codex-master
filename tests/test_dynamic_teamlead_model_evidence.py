@@ -62,6 +62,7 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
     monkeypatch.setattr(
         model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
+    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: model._CODEX_CLI)
 
     def run(arguments, _home, _deadline, _maximum):
         if arguments[0] == "/private/cli/bin/python":
@@ -136,3 +137,20 @@ def test_insufficient_deadline_does_not_invoke_the_paid_cli(monkeypatch):
     )
     with pytest.raises(GatewaySocketError, match="start_evidence_deadline"):
         model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 60 * 10**9)
+
+
+def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
+    evidence = SimpleNamespace(
+        producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER
+    )
+    monkeypatch.setattr(model, "_snapshot", lambda _model_id: (evidence, False))
+    monkeypatch.setattr(
+        model,
+        "read_probe_gate",
+        lambda: {"allowed": False, "reason_code": "probe_model_evidence_required"},
+    )
+    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex")
+    monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
+    with pytest.raises(GatewaySocketError, match="start_codex_cli_unavailable"):
+        model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 240 * 10**9)

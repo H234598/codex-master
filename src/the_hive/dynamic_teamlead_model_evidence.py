@@ -5,6 +5,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import pwd
+import shutil
 import signal
 import stat
 import subprocess
@@ -24,6 +25,8 @@ _CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-10efa7a7"
 _CLI_PACKAGE_SHA256 = "7edb9fd872fd567fab2745e523b7317a024b269d57ca88458c2f8adc468c7e9d"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
+_CODEX_CLI = "/usr/local/bin/codex"
+_GATEWAY_PATH = "/usr/local/bin:/usr/bin:/bin"
 _ACCOUNT = "GPT1"
 LEGACY_START_SOL_MODEL = "gpt-6-sol"
 START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
@@ -96,7 +99,7 @@ def _run(
         cwd=home,
         env={
             "HOME": str(home),
-            "PATH": f"{home}/.local/bin:/usr/bin:/bin",
+            "PATH": _GATEWAY_PATH,
             "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}",
         },
         stdin=subprocess.DEVNULL,
@@ -142,6 +145,8 @@ def prepare_start_model_evidence(
         if deadline_ns - monotonic_ns() <= 65 * 10**9:
             raise GatewaySocketError("start_evidence_deadline")
         python = _usage_python(home)
+        if shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
+            raise GatewaySocketError("start_codex_cli_unavailable")
         _run(
             [
                 str(python),
