@@ -121,7 +121,10 @@ class OwnerTransitions(unittest.TestCase):
         definitions("src/the_hive/server.py", ["_verify_original_native_project", "_reserve_original_native_effect",
             "_commit_original_native_effect", "_end_original_native_family", "_native_effect_target_binding",
             "_native_tool_name_matches", "_validate_original_native_effect_environment",
-            "_native_early_effect_is_load", "_validate_original_early_effect_target",
+            "_native_early_effect_is_load", "_committed_original_effect_child",
+            "_native_early_effect_requests_checkpoint", "_validate_native_early_effect_checkpoint",
+            "_native_early_effect_delivery_matches", "_validate_native_early_effect_recipient",
+            "_validate_original_early_effect_target",
             "_authorize_original_early_effect"], self.server.__dict__)
         lifecycle_module = types.ModuleType("the_hive.worktree_lifecycle")
         lifecycle_module.RuntimeEndEvidence = types.SimpleNamespace(observe=Mock(return_value=object()))

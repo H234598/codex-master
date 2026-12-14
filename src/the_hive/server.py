@@ -408,6 +408,7 @@ if TYPE_CHECKING:
     from the_hive.dynamic_pool import DynamicPoolInventoryV1
     from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
+    from the_hive.usage_snapshot import PoolAuthorityV2
 
 
 STATE_ROOT = Path(
@@ -7059,6 +7060,85 @@ def _native_early_effect_is_load(tool: str) -> bool:
     return tool in NATIVE_AGENT_LOAD_TARGET_FIELDS or _native_tool_name_matches(tool, "send_input")
 
 
+def _committed_original_effect_child(rows, thread_id: str, *, instance: str,
+                                     lease_session: str) -> dict | None:
+    matches = [row for row in rows if row.get("kind") == "native_original"
+               and row.get("thread_id") == thread_id]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if (row.get("instance") == instance and row.get("parent_session_id") == lease_session
+            and row.get("phase") == "committed"):
+        return row
+    return None
+
+
+def _native_early_effect_requests_checkpoint(tool: str, arguments: dict) -> bool:
+    if _native_tool_name_matches(tool, "spawn_agent"):
+        return arguments.get("fork_context") is True
+    turns = arguments.get("fork_turns")
+    mode = (turns.strip().lower() or "all") if isinstance(turns, str) else "all"
+    number = mode.removeprefix("+")
+    digits = number.lstrip("0")
+    legacy_nonzero = (number.isascii() and number.isdecimal() and 0 < len(digits) <= 20
+                      and int(digits) <= 2**64 - 1)
+    return (arguments.get("fork_context") is None and (turns is None or isinstance(turns, str))
+            and (mode == "all" or legacy_nonzero))
+
+
+def _validate_native_early_effect_checkpoint(target: dict, tool: str, arguments: dict, *,
+                                             root_thread: str, invoking_thread: str) -> bool:
+    thread = target["thread_id"]
+    if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
+        raise AgentError("native_early_effect_checkpoint_unbound")
+    if not _native_early_effect_requests_checkpoint(tool, arguments):
+        raise AgentError("native_early_effect_checkpoint_not_requested")
+    if thread != root_thread:
+        return False
+    if target["agent_path"] not in {None, "/root"}:
+        raise AgentError("native_early_effect_path_unbound")
+    return True
+
+
+def _native_early_effect_delivery_matches(reference: str, target: dict, invoking_thread: str,
+                                          caller: dict | None) -> bool:
+    try:
+        return str(uuid.UUID(reference)) == target["thread_id"]
+    except ValueError:
+        path = target["agent_path"]
+        if reference.startswith("/"):
+            return path == reference
+        if type(path) is not str or (prefix := path.removesuffix("/" + reference)) == path:
+            return False
+        # The child's bound path must resolve relative to the bound caller path.
+        if caller is None:
+            return prefix == "/root"
+        return caller.get("target_binding") == _native_effect_target_binding(
+            {"thread_id": invoking_thread, "agent_path": prefix}
+        )
+
+
+def _validate_native_early_effect_recipient(target: dict, tool: str, arguments: dict, *,
+                                            root_thread: str, invoking_thread: str,
+                                            caller: dict | None) -> bool:
+    reference = arguments.get("target")
+    if type(reference) is not str or not reference.strip() or not reference.isprintable():
+        raise AgentError("native_early_effect_recipient_unbound")
+    if _native_tool_name_matches(tool, "send_input"):
+        try:
+            matches = str(uuid.UUID(reference)) == target["thread_id"]
+        except ValueError:
+            matches = False
+        if not matches or (target["operation"] == "interrupt" and arguments.get("interrupt") is not True):
+            raise AgentError("native_early_effect_recipient_unbound")
+        return False
+    if (target["operation"] != "deliver" or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) != "target"
+            or not _native_early_effect_delivery_matches(reference, target, invoking_thread, caller)):
+        raise AgentError("native_early_effect_recipient_unbound")
+    return (target["thread_id"] == root_thread and target["agent_path"] == "/root"
+            and tool in {"send_message", "collaborationsend_message", "collaboration__send_message"})
+
+
 def _validate_original_early_effect_target(target: dict, view: dict, *, root_thread: str,
                                           lease_session: str, invoking_thread: str,
                                           instance: str, rows) -> None:
@@ -7067,80 +7147,32 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
     tool, arguments = view.get("original_tool"), view.get("original_input")
     if type(tool) is not str or type(arguments) is not dict:
         raise AgentError("native_early_effect_tool_unbound")
-    def committed_child(thread_id):
-        matches = [row for row in rows if row.get("kind") == "native_original"
-                   and row.get("thread_id") == thread_id]
-        if len(matches) != 1:
-            return None
-        row = matches[0]
-        if (row.get("instance") == instance and row.get("parent_session_id") == lease_session
-                and row.get("phase") == "committed"):
-            return row
-        return None
-
-    caller = committed_child(invoking_thread) if invoking_thread != root_thread else None
-    if invoking_thread != root_thread and caller is None:
-        raise AgentError("native_early_effect_caller_unbound")
+    caller = None
+    if invoking_thread != root_thread:
+        caller = _committed_original_effect_child(
+            rows, invoking_thread, instance=instance, lease_session=lease_session,
+        )
+        if caller is None:
+            raise AgentError("native_early_effect_caller_unbound")
     if operation == "checkpoint":
-        if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
-            raise AgentError("native_early_effect_checkpoint_unbound")
-        if _native_tool_name_matches(tool, "spawn_agent"):
-            fork = arguments.get("fork_context") is True
-        else:
-            turns = arguments.get("fork_turns")
-            mode = (turns.strip().lower() or "all") if isinstance(turns, str) else "all"
-            number = mode.removeprefix("+")
-            digits = number.lstrip("0")
-            legacy_nonzero = (number.isascii() and number.isdecimal() and 0 < len(digits) <= 20
-                              and int(digits) <= 2**64 - 1)
-            fork = (arguments.get("fork_context") is None and (turns is None or isinstance(turns, str))
-                    and (mode == "all" or legacy_nonzero))
-        if not fork:
-            raise AgentError("native_early_effect_checkpoint_not_requested")
-        if thread == root_thread:
-            if target["agent_path"] not in {None, "/root"}:
-                raise AgentError("native_early_effect_path_unbound")
+        if _validate_native_early_effect_checkpoint(
+            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+        ):
             return
     elif operation == "evict":
-        if (thread in {root_thread, invoking_thread}
-                or (tool not in NATIVE_SPAWN_TOOL_NAMES and not _native_early_effect_is_load(tool)
-                    and not _native_tool_name_matches(tool, "send_input"))):
+        if thread in {root_thread, invoking_thread} or not (
+            tool in NATIVE_SPAWN_TOOL_NAMES or _native_early_effect_is_load(tool)
+        ):
             raise AgentError("native_early_effect_eviction_unbound")
     elif operation in {"deliver", "interrupt"}:
-        reference = arguments.get("target")
-        path = target["agent_path"]
-        if type(reference) is not str or not reference.strip() or not reference.isprintable():
-            raise AgentError("native_early_effect_recipient_unbound")
-        if _native_tool_name_matches(tool, "send_input"):
-            try:
-                matches = str(uuid.UUID(reference)) == thread
-            except ValueError:
-                matches = False
-            if not matches or (operation == "interrupt" and arguments.get("interrupt") is not True):
-                raise AgentError("native_early_effect_recipient_unbound")
-        elif operation == "deliver" and NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) == "target":
-            try:
-                matches = str(uuid.UUID(reference)) == thread
-            except ValueError:
-                if reference.startswith("/"):
-                    matches = path == reference
-                elif type(path) is str and (prefix := path.removesuffix("/" + reference)) != path:
-                    # The child's bound path must resolve relative to the bound caller path.
-                    matches = (prefix == "/root" if caller is None else
-                               caller.get("target_binding") == _native_effect_target_binding(
-                                   {"thread_id": invoking_thread, "agent_path": prefix}))
-                else:
-                    matches = False
-            if not matches:
-                raise AgentError("native_early_effect_recipient_unbound")
-            if (thread == root_thread and path == "/root"
-                    and tool in {"send_message", "collaborationsend_message", "collaboration__send_message"}):
-                return
-        else:
-            raise AgentError("native_early_effect_recipient_unbound")
+        if _validate_native_early_effect_recipient(
+            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+            caller=caller,
+        ):
+            return
     else:
         raise AgentError("native_early_effect_operation")
-    row = committed_child(thread)
+    row = _committed_original_effect_child(rows, thread, instance=instance, lease_session=lease_session)
     if row is None or row.get("target_binding") != _native_effect_target_binding(target):
         raise AgentError("native_early_effect_target_unbound")
 
@@ -46748,11 +46780,7 @@ class _NativeCodexAssignmentStart:
         )
 
 
-def _prepare_native_codex_assignment_start(
-    *, repo_id: str, agent: str, cwd: Path, prompt: str, reasoning_effort: str,
-) -> tuple[str, _NativeCodexAssignmentStart, DynamicPoolInventoryV1]:
-    """Resolve the existing enforced-pilot target before any assignment write."""
-    from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:
     from the_hive.hive.dispatch import _PILOT_QUEENS, _PILOT_REPOSITORIES
     from the_hive.native_owner_dispatch import current_native_owner
 
@@ -46775,6 +46803,42 @@ def _prepare_native_codex_assignment_start(
     )
     if repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS:
         raise AgentError("native_assignment_queen_project_unbound")
+    return queens[0], resources
+
+
+def _native_assignment_pool_authority(
+    evidence: UsageEvidenceV2, account_id: str, model_family: str,
+    reasoning_effort: str, now: _dt.datetime,
+) -> PoolAuthorityV2:
+    if current_account_quota(evidence, account_id=account_id, now=now) is None:
+        raise AgentError("native_assignment_quota_unavailable")
+    authorities = tuple(
+        item for item in evidence.pool_authorities if item.account_id == account_id
+    )
+    if len(authorities) != 1:
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    authority = authorities[0]
+    if (
+        authority.provider != "openai" or not authority.hive_available
+        or model_family not in authority.allowed_model_families
+        or "binding" not in authority.allowed_lifecycles
+        or not (
+            REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+            <= REASONING_RANK.get(reasoning_effort, -1)
+            <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+        )
+    ):
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    return authority
+
+
+def _prepare_native_codex_assignment_start(
+    *, repo_id: str, agent: str, cwd: Path, prompt: str, reasoning_effort: str,
+) -> tuple[str, _NativeCodexAssignmentStart, DynamicPoolInventoryV1]:
+    """Resolve the existing enforced-pilot target before any assignment write."""
+    from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+
+    queen, resources = _native_assignment_queen(repo_id)
     if not isinstance(cwd, Path) or not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
         raise AgentError("native_assignment_worktree_changed")
     inventory = current_agent_inventory()
@@ -46802,32 +46866,16 @@ def _prepare_native_codex_assignment_start(
     auth_sha256 = _native_codex_auth_sha256(home, descriptor.account_id)
     now = _dt.datetime.now(_dt.timezone.utc)
     evidence = read_usage_evidence_v2(clock=lambda: now)
-    if current_account_quota(evidence, account_id=descriptor.account_id, now=now) is None:
-        raise AgentError("native_assignment_quota_unavailable")
-    authorities = tuple(
-        item for item in evidence.pool_authorities if item.account_id == descriptor.account_id
+    authority = _native_assignment_pool_authority(
+        evidence, descriptor.account_id, model_family, reasoning_effort, now,
     )
-    if len(authorities) != 1:
-        raise AgentError("native_assignment_pool_binding_mismatch")
-    authority = authorities[0]
-    if (
-        authority.provider != "openai" or not authority.hive_available
-        or model_family not in authority.allowed_model_families
-        or "binding" not in authority.allowed_lifecycles
-        or not (
-            REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
-            <= REASONING_RANK.get(reasoning_effort, -1)
-            <= REASONING_RANK.get(authority.reasoning_maximum, -1)
-        )
-    ):
-        raise AgentError("native_assignment_pool_binding_mismatch")
     _require_model_runner_admission(agent, descriptor.model, descriptor=descriptor, evidence=evidence)
     worktree = resources.native_start_binding(repo_id, cwd)
     target = _NativeCodexAssignmentTarget(
         agent, descriptor.account_id, descriptor.model,
         (observed.st_dev, observed.st_ino), worktree, auth_sha256,
     )
-    return queens[0], _NativeCodexAssignmentStart(
+    return queen, _NativeCodexAssignmentStart(
         target=target, prompt=normalized_prompt, reasoning_effort=reasoning_effort,
     ), DynamicPoolInventoryV1({
         agent: DynamicPoolInventoryEntryV1(
@@ -46861,15 +46909,9 @@ def _native_assignment_claim(agent: str):
                 _release_agent_unlocked(agent)
 
 
-def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
-    """Join one supervised write request to the existing native admission owner."""
-    from the_hive.admission_journal import FileCompletionJournal
-    from the_hive.hive.control_plane_store import HiveControlPlaneStore
-    from the_hive.hive.state import HiveStateError
-    from the_hive.hive.types import DispatchPriority
-    from the_hive.native_original import NativeBindingError, native_write_roots_payload
-    from the_hive.selection import SelectionBand, SelectionResult
-
+def _native_write_assignment_request(
+    args: Mapping[str, object],
+) -> tuple[str, Path, str, tuple[str, ...], tuple[str, ...], str]:
     details = args.get("native_assignment")
     if (
         set(args) - NATIVE_WRITE_ARGUMENTS
@@ -46887,6 +46929,19 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
     reasoning = args.get("reasoning_effort", "low")
     if not isinstance(reasoning, str) or not scope or not paths:
         raise AgentError("native_assignment_request_invalid")
+    return repo_id, cwd, task, scope, paths, reasoning
+
+
+def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
+    """Join one supervised write request to the existing native admission owner."""
+    from the_hive.admission_journal import FileCompletionJournal
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.state import HiveStateError
+    from the_hive.hive.types import DispatchPriority
+    from the_hive.native_original import NativeBindingError, native_write_roots_payload
+    from the_hive.selection import SelectionBand, SelectionResult
+
+    repo_id, cwd, task, scope, paths, reasoning = _native_write_assignment_request(args)
 
     with _resource_gate_composer_scope(), _optional_agent_owner_prefix() as owner_held:
         if not owner_held:
