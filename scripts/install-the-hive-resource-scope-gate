@@ -833,7 +833,7 @@ def _systemctl(*arguments: str) -> str:
     try:
         return subprocess.run(
             (_SYSTEMCTL, "--no-pager", *arguments), check=True,
-            capture_output=True, text=True, timeout=30,
+            capture_output=True, text=True, timeout=120,
             env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
         ).stdout
     except (OSError, subprocess.SubprocessError) as exc:
@@ -841,9 +841,10 @@ def _systemctl(*arguments: str) -> str:
 
 
 def _native_unit_manager_state() -> dict[str, str]:
-    output = _systemctl("show", _NATIVE_UNIT, "--property=LoadState,FragmentPath,DropInPaths")
+    properties = "LoadState,FragmentPath,DropInPaths,Type,NotifyAccess"
+    output = _systemctl("show", _NATIVE_UNIT, "--property=" + properties)
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    if set(values) != {"LoadState", "FragmentPath", "DropInPaths"} or values["DropInPaths"]:
+    if set(values) != set(properties.split(",")) or values["DropInPaths"]:
         raise _fail("native_unit_systemd_untrusted")
     return values
 
@@ -895,12 +896,22 @@ def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, un
         "private_origin": str(stage / "private" / "generations" / generation),
     }
     value = _parse_json(config, error="native_unit_credential_untrusted")
-    if any(value.get(key) != pin for key, pin in expected.items()):
+    if any(type(value.get(key)) is not type(pin) or value[key] != pin for key, pin in expected.items()):
+        raise _fail("native_unit_credential_mismatch")
+    native_codex = value.get("native_codex")
+    if (
+        set(value) != {*expected, "native_codex"} or not isinstance(native_codex, dict)
+        or set(native_codex) != {"path", "sha256"}
+        or native_codex["path"] != str(stage / "payload" / "codex")
+        or not isinstance(native_codex["sha256"], str)
+        or _DIGEST.fullmatch(native_codex["sha256"]) is None
+    ):
         raise _fail("native_unit_credential_mismatch")
     required_lines = {
+        "Type=notify", "NotifyAccess=main",
         f"LoadCredential={credential.name}:{credential}",
         f"ExecCondition={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --check-release",
-        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service",
+        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start",
         f"Environment=THE_HIVE_NATIVE_OWNER_UID={uid}",
     }
     if hashlib.sha256(raw).hexdigest() != unit_sha256 or not required_lines.issubset(
@@ -924,7 +935,8 @@ def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], byte
         _publish_native_unit(unit_fd, raw)
         _systemctl("enable", _NATIVE_UNIT)
         after = _native_unit_manager_state()
-        if after["LoadState"] != "loaded" or after["FragmentPath"] != target:
+        if (after["LoadState"] != "loaded" or after["FragmentPath"] != target
+                or after["Type"] != "notify" or after["NotifyAccess"] != "main"):
             raise _fail("native_unit_systemd_untrusted")
         verify_source()
         _systemctl("start", _NATIVE_UNIT)

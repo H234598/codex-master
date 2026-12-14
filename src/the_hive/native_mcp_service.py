@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import contextmanager, ExitStack
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, ExitStack
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -14,7 +14,6 @@ import pwd
 import signal
 import socket
 import stat
-import subprocess
 import sys
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
@@ -100,9 +99,23 @@ def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[s
                     path.unlink()
 
 
+def _notify_ready() -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address is None:
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    elif not address.startswith("/"):
+        raise NativeBindingError("native_mcp_service_notify_address")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.settimeout(1)
+        channel.sendto(b"READY=1", address)
+
+
 def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
     native_codex: tuple[Path, str] | None = None,
+    hold_release: Callable[[], AbstractContextManager[object]] | None = None,
 ) -> int:
     """Serve the fixed Linux endpoints for one root-approved existing owner."""
     if os.geteuid() != 0 or not sys.flags.isolated:
@@ -112,7 +125,9 @@ def serve_native_mcp_supervisor(
     account = pwd.getpwuid(uid)
     if account.pw_uid != uid or account.pw_gid <= 0 or not Path(account.pw_dir).is_absolute():
         raise NativeBindingError("native_mcp_service_account")
-    with ExitStack() as held:
+    with ExitStack() as held, ExitStack() as startup:
+        if hold_release is not None:
+            startup.enter_context(hold_release())
         payload = (held.enter_context(hold_root_native_codex(*native_codex))
                    if native_codex is not None else None)
         descriptor = held.enter_context(_open_witness_cgroup(scope))
@@ -144,6 +159,8 @@ def serve_native_mcp_supervisor(
         for event in (signal.SIGTERM, signal.SIGINT):
             previous = signal.signal(event, request_stop)
             held.callback(signal.signal, event, previous)
+        _notify_ready()
+        startup.close()
         while not stop:
             supervisor.step(1)
     return 0
@@ -253,32 +270,29 @@ def _read_service_credential(directory: Path) -> bytes:
         os.close(dfd)
 
 
-def _check_current_release(generation: NativeServiceGeneration) -> None:
+def _current_release_guard(
+    generation: NativeServiceGeneration,
+) -> Callable[[], AbstractContextManager[object]]:
     stage = Path(sys.prefix).parent
     revision = generation.image.name
     if stage.name != revision or generation.image != stage / "view" / "generations" / revision:
         raise NativeBindingError("native_mcp_service_stage_pin")
     loader = stage / "loader"
+    if not Path(__file__).resolve().is_relative_to(loader / "src"):
+        raise NativeBindingError("native_mcp_service_stage_pin")
     layout = attest_supervised_mcp_release(loader, generation.manifest_digest)
     member = "bin/install-the-hive-resource-scope-gate"
-    layout.read_attested_file(member)
-    try:
-        subprocess.run(
-            ("/usr/bin/python3", "-ISB", str(loader / member), "--verify-native-release",
-             "--uid", str(generation.uid), "--generation", revision,
-             "--manifest-sha256", generation.manifest_digest.removeprefix("sha256:")),
-            check=True, capture_output=True, timeout=30,
-            env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
-        )
-    except (OSError, subprocess.SubprocessError) as exc:
-        raise NativeBindingError("native_mcp_service_current_release") from exc
+    installer: dict = {"__name__": "_hive_native_release_owner"}
+    exec(compile(layout.read_attested_file(member), str(loader / member), "exec"), installer)
+    hold_gate = installer["_hold_current_native_gate"]
+    return lambda: hold_gate(generation.uid, revision, generation.manifest_digest.removeprefix("sha256:"))
 
 
 def main() -> int:
     # ExecStart must use the root-owned installed interpreter and its isolated
     # module search, not a user-provided Python source or a CLI override.
     arguments = sys.argv[1:]
-    if arguments not in ([], ["--check-release"]) or os.geteuid() != 0 or not sys.flags.isolated:
+    if arguments not in ([], ["--check-release"], ["--managed-start"]) or os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
     directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
     if not directory.is_absolute() or ".." in directory.parts:
@@ -286,8 +300,10 @@ def main() -> int:
     generation = _parse_service_config(_read_service_credential(directory))
     if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
         raise NativeBindingError("native_mcp_service_config_owner_mismatch")
-    if arguments:
-        _check_current_release(generation)
+    guard = _current_release_guard(generation) if arguments else None
+    if arguments == ["--check-release"] and guard is not None:
+        with guard():
+            pass
         return 0
     return serve_native_mcp_supervisor(
         image=generation.image,
@@ -295,6 +311,7 @@ def main() -> int:
         manifest_digest=generation.manifest_digest,
         uid=generation.uid,
         native_codex=generation.native_codex,
+        **({"hold_release": guard} if guard is not None else {}),
     )
 
 

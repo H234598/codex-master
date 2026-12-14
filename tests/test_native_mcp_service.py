@@ -4,6 +4,58 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_pins_release_until_both_listeners_are_ready(self):
+        from contextlib import contextmanager, nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import native_mcp_service as service
+
+        calls = []
+
+        @contextmanager
+        def release():
+            calls.append("release_held")
+            yield
+            calls.append("release_closed")
+
+        supervisor = Mock()
+        supervisor.add_mcp_listener.side_effect = lambda *_, **__: calls.append("ingress_watched")
+        handlers = {}
+
+        def step(_timeout):
+            calls.append("serve")
+            handlers[service.signal.SIGTERM]()
+
+        supervisor.step.side_effect = step
+        with (
+            patch.object(service.os, "geteuid", return_value=0),
+            patch.object(service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
+            patch.object(service, "require_native_mcp_peer_pidfd"),
+            patch.object(service.pwd, "getpwuid", return_value=SimpleNamespace(
+                pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator",
+            )),
+            patch.object(service, "_open_witness_cgroup", return_value=nullcontext(13)),
+            patch.object(service, "_read_kernel_membership", return_value=b" ".join(service._G5_CONTROLLERS)),
+            patch.object(service, "prepare_protected_mcp_launcher", return_value=nullcontext(Mock())),
+            patch.object(service, "_hold_native_listener_owner", return_value=nullcontext()),
+            patch.object(service, "_root_service_listener", side_effect=lambda *_, witness, **__: (
+                calls.append("witness_bound" if witness else "ingress_bound") or nullcontext(Mock())
+            )),
+            patch.object(service, "NativeWitnessSupervisor", return_value=nullcontext(supervisor)),
+            patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({
+                signum: callback,
+            })),
+            patch.object(service, "_notify_ready", side_effect=lambda: calls.append("ready")),
+        ):
+            self.assertEqual(service.serve_native_mcp_supervisor(
+                image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
+                manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
+            ), 0)
+        self.assertEqual(calls, [
+            "release_held", "witness_bound", "ingress_bound", "ingress_watched",
+            "ready", "release_closed", "serve",
+        ])
+
     @unittest.skipIf(os.geteuid() == 0, "needs a nonroot service candidate")
     def test_service_rejects_an_unprivileged_start_before_binding_an_endpoint(self):
         from the_hive.native_mcp_service import serve_native_mcp_supervisor
@@ -172,12 +224,19 @@ class NativeServiceGenerationTest(unittest.TestCase):
                 native_codex=(Path("/usr/local/libexec/fixture-codex"), "b" * 64),
             )
             interpreter.argv.append("--check-release")
-            with patch.object(native_mcp_service, "_check_current_release") as verify:
+            with patch.object(native_mcp_service, "_current_release_guard") as verify:
                 self.assertEqual(native_mcp_service.main(), 0)
                 verify.assert_called_once_with(native_mcp_service._parse_service_config(raw))
+                verify.return_value.return_value.__enter__.assert_called_once()
             self.assertEqual(serve.call_count, 1)
+            interpreter.argv[1:] = ["--managed-start"]
+            with patch.object(native_mcp_service, "_current_release_guard") as verify:
+                self.assertEqual(native_mcp_service.main(), 0)
+                self.assertIs(serve.call_args.kwargs["hold_release"], verify.return_value)
 
     def test_release_precheck_uses_the_attested_root_installer(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
         from the_hive import native_mcp_service
 
         revision = "a" * 40
@@ -192,17 +251,27 @@ class NativeServiceGenerationTest(unittest.TestCase):
         )
         with (
             patch.object(native_mcp_service, "sys", SimpleNamespace(prefix=str(stage / "venv"))),
+            patch.object(native_mcp_service, "__file__", str(stage / "loader/src/the_hive/native_mcp_service.py")),
             patch.object(native_mcp_service, "attest_supervised_mcp_release") as attest,
-            patch.object(native_mcp_service.subprocess, "run") as run,
         ):
-            native_mcp_service._check_current_release(generation)
+            attest.return_value.read_attested_file.return_value = b"def _hold_current_native_gate(*pins): return pins"
+            guard = native_mcp_service._current_release_guard(generation)
             attest.assert_called_once_with(stage / "loader", "sha256:" + pin)
             attest.return_value.read_attested_file.assert_called_once_with(
                 "bin/install-the-hive-resource-scope-gate"
             )
-            self.assertEqual(run.call_args.args[0], (
-                "/usr/bin/python3", "-ISB",
-                str(stage / "loader/bin/install-the-hive-resource-scope-gate"),
-                "--verify-native-release", "--uid", "1000", "--generation", revision,
-                "--manifest-sha256", pin,
-            ))
+            self.assertEqual(guard(), (1000, revision, pin))
+
+    def test_notifies_systemd_using_the_expected_datagram(self) -> None:
+        import socket
+        from unittest.mock import patch
+        from uuid import uuid4
+        from the_hive import native_mcp_service
+
+        name = f"the-hive-notify-test-{uuid4().hex}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind("\0" + name)
+            receiver.settimeout(1)
+            with patch.dict(os.environ, {"NOTIFY_SOCKET": "@" + name}):
+                native_mcp_service._notify_ready()
+            self.assertEqual(receiver.recv(32), b"READY=1")

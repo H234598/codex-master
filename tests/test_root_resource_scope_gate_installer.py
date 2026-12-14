@@ -434,7 +434,7 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
 
 
 @pytest.mark.parametrize("case", (
-    "success", "wrong_unit_pin", "wrong_credential", "wrong_gate",
+    "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
     "existing_foreign_unit", "drop_in", "enable_failure_retry",
 ))
 def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
@@ -453,18 +453,23 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     _write(gate_dir / consumer["_GATE_NAME"], gate, 0o755)
     unit_name = consumer["_NATIVE_UNIT"]
     raw = (
+        "Type=notify\n"
+        "NotifyAccess=main\n"
         f"LoadCredential={credential.name}:{credential}\n"
         f"ExecCondition={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --check-release\n"
-        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service\n"
+        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start\n"
         f"Environment=THE_HIVE_NATIVE_OWNER_UID={uid}\n"
     ).encode()
     _write(stage / unit_name, raw, 0o644)
-    _write(credential, json.dumps({
+    config = {
         "version": 1, "uid": uid,
         "manifest_digest": f"sha256:{'0' * 64 if case == 'wrong_credential' else manifest}",
         "image": str(stage / "view" / "generations" / generation),
         "private_origin": str(stage / "private" / "generations" / generation),
-    }).encode(), 0o400)
+    }
+    if case != "missing_payload":
+        config["native_codex"] = {"path": str(stage / "payload" / "codex"), "sha256": "b" * 64}
+    _write(credential, json.dumps(config).encode(), 0o400)
     target = systemd / unit_name
     if case == "existing_foreign_unit":
         _write(target, b"foreign unit\n", 0o644)
@@ -494,7 +499,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
             load = "loaded" if loaded else "not-found"
             path = str(target) if loaded else ""
             drop_in = "/etc/foo.conf" if case == "drop_in" else ""
-            return f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\n"
+            return f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\nType=notify\nNotifyAccess=main\n"
         if arguments[0] == "enable":
             assert target.read_bytes() == raw
             if case == "enable_failure_retry" and calls.count(arguments) == 1:
@@ -513,6 +518,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     expected_error = {
         "wrong_unit_pin": "native_unit_stage_pin_mismatch",
         "wrong_credential": "native_unit_credential_mismatch",
+        "missing_payload": "native_unit_credential_mismatch",
         "wrong_gate": "native_unit_gate_mismatch",
         "existing_foreign_unit": "native_unit_installed_mismatch",
         "drop_in": "native_unit_systemd_untrusted",
