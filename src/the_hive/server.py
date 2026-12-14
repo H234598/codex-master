@@ -11323,6 +11323,7 @@ def _materialize_managed_codex_runtime_class(
     codegraph_section: str | None = None,
     existing_runtime_profile: str | None = None,
     model: str | None = None,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> bool:
     """Project resolver-selected class context into one stopped, pinned Fleet home."""
 
@@ -11940,6 +11941,7 @@ def _materialize_managed_codex_runtime_class(
                     AGENT_POOL_ROOT,
                     descriptor,
                     strict_contents=True,
+                    protected_payload=protected_payload,
                 )
                 return False
 
@@ -12026,6 +12028,7 @@ def _materialize_managed_codex_runtime_class(
                     AGENT_POOL_ROOT,
                     descriptor,
                     strict_contents=False,
+                    protected_payload=protected_payload,
                 )
             except BaseException as exc:
                 if not rollback(home_fd):
@@ -15049,6 +15052,7 @@ def _start_agent_unlocked(
                 codegraph_section=codegraph_section,
                 existing_runtime_profile=existing_runtime_profile,
                 model=model,
+                protected_payload=protected_payload,
             )
             if refreshed:
                 managed_wrapper_snapshot = _managed_codex_wrapper_snapshot(runner)
@@ -33998,12 +34002,14 @@ def _fleet_managed_home_state(
     *,
     entry_name: str | None = None,
     strict_contents: bool,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> os.stat_result:
     return _fleet_managed_home_details(
         root,
         agent,
         entry_name=entry_name,
         strict_contents=strict_contents,
+        protected_payload=protected_payload,
     )[0]
 
 

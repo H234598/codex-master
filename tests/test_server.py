@@ -33275,6 +33275,43 @@ google_accounts:
 
                 self.assertEqual(managed_home_tree_for_test(home), before)
 
+    def test_managed_class_projection_revalidates_the_protected_refreshed_cache(self) -> None:
+        native = "64551dbab93e744827a5d92c3ec5387d0df1fa0551b7350096c25e711bb4b4e6"
+        refreshed = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+        proof = server_module.CodexSystemCacheProof(native, refreshed, frozenset())
+        payload = SimpleNamespace(sha256=native, cache_proof=proof, checked_stat=Mock())
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor, _ = write_managed_class_home_for_test(Path(tmp), agent="a1")
+            home = descriptor.home
+            cache = home / "skills" / ".system"
+            cache.mkdir(mode=0o700)
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(server_module, "portable_gemini_skill_artifacts", return_value={}),
+                patch.object(server_module, "codex_system_cache_digest", return_value=refreshed),
+                patch.object(server_module, "native_codex_payload_digest", return_value=native),
+            ):
+                def project() -> bool:
+                    return server_module._materialize_managed_codex_runtime_class(
+                        descriptor, "arbeitsbiene",
+                        expected_pool_parent_stat=pool.parent.lstat(),
+                        expected_pool_root_stat=pool.lstat(),
+                        expected_home_stat=home.lstat(),
+                        model_reasoning_effort="low",
+                        protected_payload=payload,
+                    )
+
+                self.assertTrue(project())
+                self.assertFalse(project())
+                self.assertEqual(payload.checked_stat.call_count, 4)
+                fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    server_module._fleet_revalidate_start_codex_cache(
+                        descriptor, home.lstat(), fd, proof=proof,
+                    )
+                finally:
+                    os.close(fd)
+
     def test_attested_codex_cache_qualifies_only_its_required_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pool, descriptor = write_s2b1_policy_home_for_test(Path(tmp), server_module.RunnerKind.CODEX_CLI)
