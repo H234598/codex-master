@@ -56,6 +56,10 @@ _ACTIVE_PRODUCER_IDENTITIES = (
         "0.6.542-a27499c34b7f2b94",
         "a27499c34b7f2b9432ca8837e56a7b4b8e401267bcb357c7691821f5f4e60c38",
     ),
+    (
+        "0.6.542-266ff83c3610a0fd",
+        "266ff83c3610a0fd57ebb5507ba158af365f0e1ada32e2ad6ae4a3c958cc1d84",
+    ),
 )
 _HISTORICAL_PRODUCER_IDENTITIES = (
     (
