@@ -178,6 +178,28 @@ def _resolved_home_map(agent_homes: Mapping[str, Path]) -> dict[str, str] | None
         return None
 
 
+def _environment_home(
+    pid_dir: Path, env: Mapping[str, str] | None, codex_like: bool,
+    home_by_path: Mapping[str, str],
+) -> tuple[Path | None, bool]:
+    cwd, unavailable = _resolve_proc_cwd(pid_dir)
+    if env is None:
+        # Unreadable Codex identity within a managed home is ambiguous.
+        if unavailable:
+            return None, not codex_like
+        if codex_like and cwd is not None and str(cwd) in home_by_path:
+            return None, False
+        return cwd, True
+    configured_home = env.get("CODEX_HOME", "")
+    if configured_home:
+        if not Path(configured_home).expanduser().is_absolute() and unavailable:
+            return None, not codex_like
+        return _resolve_configured_home(configured_home, cwd), True
+    if unavailable:
+        return None, not codex_like
+    return cwd, True
+
+
 def _process_snapshot(
     pid_dir: Path,
     status: Mapping[str, str],
@@ -197,32 +219,10 @@ def _process_snapshot(
             return None, True
         resolved_home = Path(observed_home)
         attested = True
-    elif env is None:
-        cwd, unavailable = _resolve_proc_cwd(pid_dir)
-        # An unreadable foreign process outside a managed home is normal on a
-        # multi-user host.  Only an unreadable process that could belong to a
-        # managed home makes the complete observation unsafe.
-        if unavailable:
-            return None, not codex_like
-        resolved_home = cwd
-        if (
-            codex_like
-            and resolved_home is not None
-            and str(resolved_home) in home_by_path
-        ):
-            return None, False
     else:
-        cwd, unavailable = _resolve_proc_cwd(pid_dir)
-        configured_home = env.get("CODEX_HOME", "")
-        if configured_home:
-            configured_path = Path(configured_home).expanduser()
-            if not configured_path.is_absolute() and unavailable:
-                return None, not codex_like
-            resolved_home = _resolve_configured_home(configured_home, cwd)
-        else:
-            if unavailable:
-                return None, not codex_like
-            resolved_home = cwd
+        resolved_home, readable = _environment_home(pid_dir, env, codex_like, home_by_path)
+        if not readable:
+            return None, False
     if resolved_home is None:
         return None, True
     home_key = home_by_path.get(str(resolved_home))

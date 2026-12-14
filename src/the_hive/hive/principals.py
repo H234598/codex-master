@@ -703,27 +703,7 @@ class PrincipalRegistry:
             or not isinstance(raw_bindings, list)
         ):
             raise PrincipalError("principal_state_invalid")
-        receipt = payload.get("config_transition")
-        if receipt is not None:
-            if (
-                not isinstance(receipt, dict)
-                or set(receipt) != {"previous_digest", "target_digest", "versions"}
-                or any(
-                    type(receipt[key]) is not str
-                    or not _DIGEST_RE.fullmatch(receipt[key])
-                    for key in ("previous_digest", "target_digest")
-                )
-                or receipt["previous_digest"] == receipt["target_digest"]
-                or not isinstance(receipt["versions"], dict)
-                or any(
-                    type(key) is not str
-                    or type(value) is not int
-                    or not 1 <= value < 10**12
-                    for key, value in receipt["versions"].items()
-                )
-            ):
-                raise PrincipalError("principal_state_invalid")
-            self._config_transition = receipt
+        self._config_transition = self._config_transition_from_payload(payload.get("config_transition"))
         for raw in raw_principals:
             principal = self._principal_from_payload(raw)
             if principal.principal_id in self._principals:
@@ -743,6 +723,27 @@ class PrincipalRegistry:
             if binding.binding_id in self._bindings:
                 raise PrincipalError("duplicate_execution_binding")
             self._bindings[binding.binding_id] = binding
+
+    @staticmethod
+    def _config_transition_from_payload(receipt: object) -> dict[str, object] | None:
+        if receipt is None:
+            return None
+        if (
+            not isinstance(receipt, dict)
+            or set(receipt) != {"previous_digest", "target_digest", "versions"}
+            or any(
+                type(receipt[key]) is not str or not _DIGEST_RE.fullmatch(receipt[key])
+                for key in ("previous_digest", "target_digest")
+            )
+            or receipt["previous_digest"] == receipt["target_digest"]
+            or not isinstance(receipt["versions"], dict)
+            or any(
+                type(key) is not str or type(value) is not int or not 1 <= value < 10**12
+                for key, value in receipt["versions"].items()
+            )
+        ):
+            raise PrincipalError("principal_state_invalid")
+        return receipt
 
     def _persist(self) -> None:
         if self._state is None:

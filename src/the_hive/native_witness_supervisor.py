@@ -351,7 +351,7 @@ class NativeWitnessSupervisor:
         except (NativeBindingError, OSError):
             self._retire(item)
 
-    def step(self, timeout: float | None = None) -> None:
+    def _query_timeout(self, timeout: float | None) -> float | None:
         now = time.monotonic()
         deadlines = []
         for owner in self._owners.values():
@@ -374,8 +374,11 @@ class NativeWitnessSupervisor:
                 deadlines.append(query.deadline)
         if deadlines:
             bound = max(0.0, min(deadlines) - now)
-            timeout = bound if timeout is None else min(timeout, bound)
-        events = self._selector.select(timeout)
+            return bound if timeout is None else min(timeout, bound)
+        return timeout
+
+    def step(self, timeout: float | None = None) -> None:
+        events = self._selector.select(self._query_timeout(timeout))
         # Withdraw already-ended processes before servicing queued requests.
         for key, _ in events:
             kind, target = key.data
@@ -384,21 +387,23 @@ class NativeWitnessSupervisor:
             elif kind == "end":
                 self._retire(target)
         for key, _ in events:
-            kind, target = key.data
-            if kind == "listen":
-                self._accept_witness()
-            elif kind == "mcp_ingress" and self._mcp_ingress is not None:
-                self._accept_mcp(self._mcp_ingress)
-            elif (kind == "verify"
-                  and self._registrations.get(target.scope.requester.pid) is target):
-                self._verify(target)
-            elif kind == "witness" and target in self._witnesses:
-                self._answer_witness(target)
-            elif kind in {"control", "register"} and self._owners.get(target.process.pid) is target:
-                if kind == "control" and target.control.fileno() >= 0:
-                    self._offer(target, key.fd)
-                elif kind == "register":
-                    self._activate(target, key.fileobj)
+            self._service_ready_connection(key)
+
+    def _service_ready_connection(self, key: selectors.SelectorKey) -> None:
+        kind, target = key.data
+        if kind == "listen":
+            self._accept_witness()
+        elif kind == "mcp_ingress" and self._mcp_ingress is not None:
+            self._accept_mcp(self._mcp_ingress)
+        elif kind == "verify" and self._registrations.get(target.scope.requester.pid) is target:
+            self._verify(target)
+        elif kind == "witness" and target in self._witnesses:
+            self._answer_witness(target)
+        elif kind in {"control", "register"} and self._owners.get(target.process.pid) is target:
+            if kind == "control" and target.control.fileno() >= 0:
+                self._offer(target, key.fd)
+            elif kind == "register":
+                self._activate(target, key.fileobj)
 
     def run(self) -> None:
         while self._owners or self._mcp_ingress is not None:

@@ -14333,6 +14333,29 @@ def _observe_protected_codex_pane(original_pid: int, pane_pid: int, agent: str) 
     return False
 
 
+def _match_managed_pane_process(
+    process_summary: dict[str, Any], process_count: int, managed_process_count: int,
+    pane_process_id: int | None, protected_agent: str | None,
+) -> bool:
+    managed_process_ids = process_summary.get("managed_process_ids")
+    if not (
+        isinstance(managed_process_ids, list)
+        and managed_process_count <= len(managed_process_ids) <= process_count
+        and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                for pid in managed_process_ids)
+        and len(managed_process_ids) == len(set(managed_process_ids))
+        and type(pane_process_id) is int and pane_process_id > 0
+    ):
+        return False
+    if pane_process_id in managed_process_ids:
+        return True
+    roots = process_summary.get("managed_root_process_ids")
+    if (protected_agent is not None and managed_process_count == 1
+            and type(roots) is list and len(roots) == 1 and roots[0] in managed_process_ids):
+        return _observe_protected_codex_pane(roots[0], pane_process_id, protected_agent)
+    return False
+
+
 def agent_identity_guard(
     running: bool,
     process_summary: dict[str, Any],
@@ -14352,33 +14375,13 @@ def agent_identity_guard(
             managed_process_count + external_process_count <= process_count
             and (managed_process_count > 0 or external_process_count == process_count)
         )
-    managed_process_ids = process_summary.get("managed_process_ids")
     pane_process_identity_checked = running
     pane_process_identity_match: bool | None = None
     if pane_process_identity_checked:
-        managed_process_ids_valid = (
-            counts_available
-            and isinstance(managed_process_ids, list)
-            and managed_process_count <= len(managed_process_ids) <= process_count
-            and all(
-                isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-                for pid in managed_process_ids
-            )
-            and len(managed_process_ids) == len(set(managed_process_ids))
+        pane_process_identity_match = counts_available and _match_managed_pane_process(
+            process_summary, process_count, managed_process_count,
+            pane_process_id, protected_agent,
         )
-        if managed_process_ids_valid and type(pane_process_id) is int and pane_process_id > 0:
-            pane_process_identity_match = pane_process_id in managed_process_ids
-            roots = process_summary.get("managed_root_process_ids")
-            if (
-                not pane_process_identity_match and protected_agent is not None
-                and managed_process_count == 1 and type(roots) is list
-                and len(roots) == 1 and roots[0] in managed_process_ids
-            ):
-                pane_process_identity_match = _observe_protected_codex_pane(
-                    roots[0], pane_process_id, protected_agent,
-                )
-        else:
-            pane_process_identity_match = False
     if not counts_available:
         state = "blocked_process_scan_unavailable"
         ok = False

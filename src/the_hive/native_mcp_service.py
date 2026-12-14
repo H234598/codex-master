@@ -165,52 +165,60 @@ class NativeServiceGeneration:
     native_codex: tuple[Path, str]
 
 
-def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
-    def invalid() -> NativeBindingError:
-        return NativeBindingError("native_mcp_service_config_invalid")
+def _service_config_invalid() -> NativeBindingError:
+    return NativeBindingError("native_mcp_service_config_invalid")
 
-    def absolute(value: object) -> Path:
-        if type(value) is not str or len(value) > 4096 or not value.isprintable():
-            raise invalid()
-        path = Path(value)
-        if not path.is_absolute() or path.as_posix() != value or ".." in path.parts or path == Path("/"):
-            raise invalid()
-        return path
 
-    def digest(value: object) -> str:
-        if type(value) is not str or len(value) != 64 or any(bit not in "0123456789abcdef" for bit in value):
-            raise invalid()
-        return value
+def _service_config_path(value: object) -> Path:
+    if type(value) is not str or len(value) > 4096 or not value.isprintable():
+        raise _service_config_invalid()
+    path = Path(value)
+    if not path.is_absolute() or path.as_posix() != value or ".." in path.parts or path == Path("/"):
+        raise _service_config_invalid()
+    return path
 
+
+def _service_config_digest(value: object) -> str:
+    if type(value) is not str or len(value) != 64 or any(bit not in "0123456789abcdef" for bit in value):
+        raise _service_config_invalid()
+    return value
+
+
+def _decode_service_config(raw: bytes) -> dict:
     if not 0 < len(raw) <= _SERVICE_CONFIG_MAX_BYTES:
-        raise invalid()
+        raise _service_config_invalid()
     try:
         config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_service_config_pairs)
     except (UnicodeError, ValueError, RecursionError) as error:
-        raise invalid() from error
+        raise _service_config_invalid() from error
     if type(config) is not dict or set(config) != {
         "version", "uid", "image", "private_origin", "manifest_digest", "native_codex",
     } or type(config["version"]) is not int or config["version"] != 1:
-        raise invalid()
+        raise _service_config_invalid()
+    return config
+
+
+def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
+    config = _decode_service_config(raw)
     manifest = config["manifest_digest"]
     if type(manifest) is not str or not manifest.startswith("sha256:"):
-        raise invalid()
-    digest(manifest[len("sha256:"):])
+        raise _service_config_invalid()
+    _service_config_digest(manifest[len("sha256:"):])
     payload = config["native_codex"]
     if type(payload) is not dict or set(payload) != {"path", "sha256"}:
-        raise invalid()
+        raise _service_config_invalid()
     uid = config["uid"]
     _managed_g5_slice(uid)
-    image = absolute(config["image"])
-    origin = absolute(config["private_origin"])
+    image = _service_config_path(config["image"])
+    origin = _service_config_path(config["private_origin"])
     if image == origin or image in origin.parents or origin in image.parents:
-        raise invalid()
+        raise _service_config_invalid()
     return NativeServiceGeneration(
         image=image,
         private_origin=origin,
         manifest_digest=manifest,
         uid=uid,
-        native_codex=(absolute(payload["path"]), digest(payload["sha256"])),
+        native_codex=(_service_config_path(payload["path"]), _service_config_digest(payload["sha256"])),
     )
 
 
