@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, ExitStack
+import ctypes
 from dataclasses import dataclass
 import errno
 import fcntl
@@ -99,17 +100,24 @@ def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[s
                     path.unlink()
 
 
-def _notify_ready() -> None:
+def _notify_ready(*, managed: bool = False) -> None:
     address = os.environ.get("NOTIFY_SOCKET")
     if address is None:
+        if managed:
+            raise NativeBindingError("native_mcp_service_notify_address")
         return
     if address.startswith("@"):
         address = "\0" + address[1:]
     elif not address.startswith("/"):
         raise NativeBindingError("native_mcp_service_notify_address")
+    barrier = ctypes.CDLL("libsystemd.so.0").sd_notify_barrier
+    barrier.argtypes = [ctypes.c_int, ctypes.c_uint64]
+    barrier.restype = ctypes.c_int
     with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
         channel.settimeout(1)
         channel.sendto(b"READY=1", address)
+    if barrier(0, 5_000_000) <= 0:
+        raise NativeBindingError("native_mcp_service_notify_unacknowledged")
 
 
 def serve_native_mcp_supervisor(
@@ -159,7 +167,7 @@ def serve_native_mcp_supervisor(
         for event in (signal.SIGTERM, signal.SIGINT):
             previous = signal.signal(event, request_stop)
             held.callback(signal.signal, event, previous)
-        _notify_ready()
+        _notify_ready(managed=hold_release is not None)
         startup.close()
         while not stop:
             supervisor.step(1)

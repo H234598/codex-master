@@ -45,7 +45,9 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({
                 signum: callback,
             })),
-            patch.object(service, "_notify_ready", side_effect=lambda: calls.append("ready")),
+            patch.object(service, "_notify_ready", side_effect=lambda *, managed: (
+                calls.append("ready" if managed else "unmanaged_ready")
+            )),
         ):
             self.assertEqual(service.serve_native_mcp_supervisor(
                 image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
@@ -272,6 +274,21 @@ class NativeServiceGenerationTest(unittest.TestCase):
         with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
             receiver.bind("\0" + name)
             receiver.settimeout(1)
-            with patch.dict(os.environ, {"NOTIFY_SOCKET": "@" + name}):
+            with (
+                patch.dict(os.environ, {"NOTIFY_SOCKET": "@" + name}),
+                patch.object(native_mcp_service.ctypes, "CDLL") as library,
+            ):
+                library.return_value.sd_notify_barrier.return_value = 1
                 native_mcp_service._notify_ready()
+                library.return_value.sd_notify_barrier.assert_called_once_with(0, 5_000_000)
             self.assertEqual(receiver.recv(32), b"READY=1")
+
+    def test_managed_notification_requires_a_systemd_address(self) -> None:
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        with patch.dict(os.environ):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_notify_address"):
+                native_mcp_service._notify_ready(managed=True)
