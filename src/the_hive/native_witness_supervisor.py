@@ -241,7 +241,7 @@ class NativeWitnessSupervisor:
                     owner.control, owner=owner.process,
                     observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
                     observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
-                    prepare=prepare,
+                    prepare=prepare, wait=False,
                 )
                 if fresh is not None:
                     owner.pending = fresh

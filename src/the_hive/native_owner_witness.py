@@ -794,8 +794,9 @@ def _control_remaining(deadline: float) -> float:
 
 
 def _read_control(connection: socket.socket, sender: NativeWitnessProcess, *, deadline: float,
-                  fd_count: int, received: list[int]) -> tuple[bytes, bytes]:
-    connection.settimeout(_control_remaining(deadline))
+                  fd_count: int, received: list[int], wait: bool = True) -> tuple[bytes, bytes]:
+    remaining = _control_remaining(deadline)
+    connection.settimeout(remaining if wait else 0)
     packet, ancillary, flags, _ = connection.recvmsg(
         _CONTROL_FRAME.size + 1, _CONTROL_BYTES, socket.MSG_CMSG_CLOEXEC)
     observed = []
@@ -821,8 +822,9 @@ def _read_control(connection: socket.socket, sender: NativeWitnessProcess, *, de
 
 
 def _write_control(connection: socket.socket, phase: bytes, nonce: bytes, *, deadline: float,
-                   descriptor: int | None = None) -> None:
-    connection.settimeout(_control_remaining(deadline))
+                   descriptor: int | None = None, wait: bool = True) -> None:
+    remaining = _control_remaining(deadline)
+    connection.settimeout(remaining if wait else 0)
     control = [(socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
                 _RECORD.pack(os.getpid(), os.getuid(), os.getgid()))]
     if descriptor is not None:
@@ -837,6 +839,7 @@ def offer_registration_channel(
     observe_home: Callable[[int, bytes], bool | None] | None = None,
     observe_pane: Callable[[int, int], bool] | None = None,
     prepare: Callable[[socket.socket], None] | None = None,
+    wait: bool = True,
 ) -> socket.socket | None:
     """Issue a fresh one-shot registration channel to the supervised owner.
 
@@ -848,15 +851,16 @@ def offer_registration_channel(
     try:
         _control_socket(control)
         phase, nonce = _read_control(control, owner, deadline=deadline, fd_count=0,
-                                     received=received)
+                                     received=received, wait=wait)
         if phase == b"obs2" and observe_home is not None:
             matched = observe_home(*_HOME_OBSERVATION.unpack(nonce))
             result = b"home" if matched is True else b"othr" if matched is False else b"none"
-            _write_control(control, result, nonce, deadline=deadline)
+            _write_control(control, result, nonce, deadline=deadline, wait=wait)
             return None
         if phase == b"pan2" and observe_pane is not None:
             matched = observe_pane(*_PANE_OBSERVATION.unpack(nonce))
-            _write_control(control, b"pane" if matched else b"none", nonce, deadline=deadline)
+            _write_control(control, b"pane" if matched else b"none", nonce, deadline=deadline,
+                           wait=wait)
             return None
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
@@ -866,7 +870,8 @@ def offer_registration_channel(
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 if prepare is not None:
                     prepare(parent)
-                _write_control(control, b"ack2", nonce, deadline=deadline, descriptor=child.fileno())
+                _write_control(control, b"ack2", nonce, deadline=deadline, descriptor=child.fileno(),
+                               wait=wait)
         except BaseException:
             parent.close()
             raise
