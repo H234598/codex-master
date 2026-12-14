@@ -9539,6 +9539,46 @@ class ServerHelpersTest(unittest.TestCase):
         self.assertEqual(result["visible_running_agents"], ["e1"])
         self.assertEqual(result["overflow"], 0)
 
+    def test_watchdog_active_is_empty_when_tmux_has_no_server(self) -> None:
+        completed = subprocess.CompletedProcess(
+            [],
+            1,
+            "",
+            "error connecting to /tmp/tmux-1000/default (No such file or directory)\n",
+        )
+        inventory = server_module.current_agent_inventory()
+        with (
+            patch.object(
+                server_module,
+                "effective_observation_inventory",
+                return_value=(inventory, True),
+            ),
+            patch.object(server_module, "run_tmux", return_value=completed),
+        ):
+            result = server_module.fleet_watchdog("active", action="stop", dry_run=True)
+
+        self.assertEqual(result["status"], "ok")
+        self.assertEqual(result["results"], [])
+
+    def test_active_selector_preserves_tmux_permission_errors(self) -> None:
+        completed = subprocess.CompletedProcess(
+            [],
+            1,
+            "",
+            "error connecting to /tmp/tmux-1000/default (Permission denied)\n",
+        )
+        inventory = server_module.current_agent_inventory()
+        with (
+            patch.object(
+                server_module,
+                "effective_observation_inventory",
+                return_value=(inventory, True),
+            ),
+            patch.object(server_module, "run_tmux", return_value=completed),
+            self.assertRaisesRegex(AgentError, "applet status backend unavailable"),
+        ):
+            server_module.agent_ids("active")
+
     def test_legacy_migration_dry_run_is_redacted_and_read_only(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
