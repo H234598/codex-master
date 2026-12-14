@@ -1056,7 +1056,7 @@ def test_teamlead_prefers_latest_attested_sol_for_a_new_implicit_selection(
 def test_implicit_selection_compares_gpt_versions_numerically_within_a_family() -> None:
     classes = (CLASSES[0],)
     models = (
-        ModelPolicy("gpt-6.2-sol", "sol", 40, ("low", "high")),
+        ModelPolicy("gpt-6.2-sol", "sol", 40, ("low", "high", "xhigh")),
         ModelPolicy("gpt-6.10-sol", "sol", 41, ("low",)),
         ModelPolicy("gpt-7-luna", "luna", 20, ("low", "high")),
     )
@@ -1072,6 +1072,12 @@ def test_implicit_selection_compares_gpt_versions_numerically_within_a_family() 
             available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
         )
         assert (qualified.model, qualified.reasoning) == ("gpt-6.2-sol", "high")
+    capped = resolve_agent_selection(
+        ResolutionRequest("write", "complex", requested_reasoning="max"),
+        classes=classes, models=models,
+        available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
+    )
+    assert (capped.model, capped.reasoning) == ("gpt-6.2-sol", "xhigh")
     assert resolve_agent_selection(
         request, classes=classes, models=models,
         available_models={model.model_id for model in models},
