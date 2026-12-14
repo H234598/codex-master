@@ -246,3 +246,21 @@ def test_local_mcp_binding_round_trips_the_root_owned_probe_request(kernel_peer)
         mcp._decode_gateway_mcp_binding(raw.replace(b'"schema_version":2', b'"schema_version":1'))
     with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
         mcp.encode_gateway_mcp_binding(replace(binding, probe_request_id="0" * 32))
+
+
+def test_local_mcp_binding_round_trips_the_selected_sol_model(kernel_peer):
+    binding = mcp.GatewayMCPBinding(
+        mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip(),
+        kernel_peer,
+        kernel_peer,
+        monotonic_ns() + 2_000_000_000,
+        probe_request_id="b" * 32,
+        probe_model_id="gpt-6.2-sol",
+    )
+    raw = mcp.encode_gateway_mcp_binding(binding)
+    assert b'"schema_version":3' in raw
+    assert mcp._decode_gateway_mcp_binding(raw) == binding
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp.encode_gateway_mcp_binding(replace(binding, probe_request_id=None))
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._decode_gateway_mcp_binding(raw.replace(b"gpt-6.2-sol", b"gpt-6-luna"))

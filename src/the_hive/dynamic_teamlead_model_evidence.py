@@ -20,15 +20,16 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-dd08979b"
-_CLI_PACKAGE_SHA256 = "b95a468148cc4a5bf85f6f2d529f3899ea9edf41bc56f192a83294de52db7318"
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-10efa7a7"
+_CLI_PACKAGE_SHA256 = "7edb9fd872fd567fab2745e523b7317a024b269d57ca88458c2f8adc468c7e9d"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _ACCOUNT = "GPT1"
-_MODEL = "gpt-6-sol"
+LEGACY_START_SOL_MODEL = "gpt-6-sol"
+START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
 
 
-def _snapshot() -> tuple[UsageEvidenceV2, bool]:
+def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
     now = datetime.now(UTC)
     evidence = read_usage_evidence_v2(clock=lambda: now)
     authorities = [
@@ -44,7 +45,7 @@ def _snapshot() -> tuple[UsageEvidenceV2, bool]:
     ):
         raise GatewaySocketError("start_usage_unavailable")
     capability = find_model_invocability(
-        evidence, account_id=_ACCOUNT, model_id=_MODEL, runner_id="codex_cli", now=now
+        evidence, account_id=_ACCOUNT, model_id=model_id, runner_id="codex_cli", now=now
     )
     if capability is not None and not (
         capability.catalog_visible
@@ -120,14 +121,18 @@ def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
     _run(["/usr/bin/systemctl", "--user", "start", unit], home, deadline_ns, 75)
 
 
-def prepare_start_model_evidence(request_id: str, deadline_ns: int) -> None:
+def prepare_start_model_evidence(
+    request_id: str, deadline_ns: int, *, model_id: str = LEGACY_START_SOL_MODEL
+) -> None:
+    if type(model_id) is not str or model_id not in START_EVIDENCE_SOL_MODELS:
+        raise GatewaySocketError("start_model_unavailable")
     gate = read_probe_gate()
     if (
         gate["allowed"] is not True
         and gate["reason_code"] != "probe_model_evidence_required"
     ):
         raise GatewaySocketError("start_probe_unavailable")
-    evidence, ready = _snapshot()
+    evidence, ready = _snapshot(model_id)
     if ready and gate["allowed"] is True:
         return
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
@@ -148,17 +153,19 @@ def prepare_start_model_evidence(request_id: str, deadline_ns: int) -> None:
                 "prepare-hive-start-evidence",
                 "--request-id",
                 request_id,
+                "--model",
+                model_id,
             ],
             home,
             deadline_ns - 30 * 10**9,
             90,
         )
         _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
-        if not _snapshot()[1]:
+        if not _snapshot(model_id)[1]:
             # The first start may have joined a timer job that read before the probe.
             _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
-            if not _snapshot()[1]:
+            if not _snapshot(model_id)[1]:
                 raise GatewaySocketError("start_model_evidence_unpublished")
     _start_user_unit(_HOURLY_PROBE, home, deadline_ns)
-    if read_probe_gate()["allowed"] is not True or not _snapshot()[1]:
+    if read_probe_gate()["allowed"] is not True or not _snapshot(model_id)[1]:
         raise GatewaySocketError("start_probe_unavailable")

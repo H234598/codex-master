@@ -57,6 +57,7 @@ from the_hive.dynamic_teamlead import (
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
+from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
 from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
@@ -3171,13 +3172,13 @@ def _read_approved_v1_pool_plan(
             ),
             None,
         )
-        if principal is None:
+        if principal is None or principal.model not in START_EVIDENCE_SOL_MODELS:
             _fail("control2_activation_selection_mismatch")
         requested = DynamicTeamleadRequest(
             principal.principal_id,
             principal.account_id,
             snapshot.generation,
-            "gpt-6-sol",
+            principal.model,
             "low",
         )
         plan = prepare_dynamic_teamlead(snapshot, requested, profile)
@@ -3370,6 +3371,7 @@ class _RootNativeCompletion:
     receipt: _activation_journal._V1ActivationConsumption
     profile: ProfileBinding
     backend_account_sha256: str
+    approved_model: str
 
 
 def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
@@ -3382,7 +3384,7 @@ def _publish_v1_native_completion(completion: _RootNativeCompletion) -> None:
     if (
         profile.profile_id != "GPT1"
         or approval.preparation_sha256 is None
-        or (native.model, native.reasoning) != ("gpt-6-sol", "low")
+        or (native.model, native.reasoning) != (completion.approved_model, "low")
         or native.catalog_visible is not True
         or native.meter_visible is not True
         or type(observed) is not datetime
@@ -5645,12 +5647,15 @@ def _run_approved_v1_control2_gateway(
                 *pidfs_identity(pidfd),
             )
             probe_request_id = (
-                activation.activation_id
-                if source._profile.profile_id == "GPT1" and plan.request.model == "gpt-6-sol"
-                else None
+                activation.activation_id if source._profile.profile_id == "GPT1" else None
             )
             binding = GatewayMCPBinding(
-                activation.boot_id, peer, mcp_peer, deadline, probe_request_id
+                activation.boot_id,
+                peer,
+                mcp_peer,
+                deadline,
+                probe_request_id,
+                plan.request.model if probe_request_id is not None else None,
             )
             done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
             with lease_v1_gateway_client_binding(
@@ -6232,7 +6237,9 @@ def _run_installed_v1_activation(
                 _installed_v1_start_effect, service, cancelled, peer_fd
             ),
         )
-    return _RootNativeCompletion(proof, receipt, profile, backend_account_sha256)
+    return _RootNativeCompletion(
+        proof, receipt, profile, backend_account_sha256, plan.request.model
+    )
 
 
 def run_installed_control2(

@@ -1334,11 +1334,12 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         assert not opened
 
 
+@pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol"))
 @pytest.mark.parametrize("drift", (None, "bytes", "generation", "principal", "profile"))
-def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift):
+def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift, model_id):
     snapshot = registry_snapshot()
     (principal,) = snapshot.runtime_principals
-    principal = replace(principal, profile_id="GPT1", reasoning="low")
+    principal = replace(principal, profile_id="GPT1", model=model_id, reasoning="low")
     snapshot = replace(snapshot, runtime_principals=(principal,))
     raw = _fleet_bytes(snapshot)
     root = tmp_path / "pool-state"
@@ -1363,7 +1364,7 @@ def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, dr
         )
         assert plan.principal == principal
         assert plan.profile_binding is profile
-        assert (plan.request.model, plan.request.reasoning) == ("gpt-6-sol", "low")
+        assert (plan.request.model, plan.request.reasoning) == (model_id, "low")
     else:
         with pytest.raises(system_bus.RootSystemBusError) as caught:
             system_bus._read_approved_v1_pool_plan(
@@ -1613,6 +1614,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert approved is activation and binding.mcp is queen
             assert binding.gateway.pid == permit.service.main_pid
             assert binding.probe_request_id == activation.activation_id
+            assert binding.probe_model_id == source._selection.model
             with pytest.raises(boot_scope.CanaryProxyError, match="gateway_boot_client_binding_invalid"):
                 boot_scope.lease_v1_gateway_client_binding(
                     replace(binding, probe_request_id="c" * 32), approved, *_args
@@ -1683,7 +1685,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "stale-catalog", "same-invocation", "no-resume", "meter"]
+    "drift", [None, "stale-catalog", "same-invocation", "no-resume", "meter", "model"]
 )
 def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
     capsys, drift
@@ -1708,7 +1710,7 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         minutes=16 if drift == "stale-catalog" else 0
     )
     native = system_bus.NativeCodexCanaryProof(
-        "gpt-6-sol", "low", True, drift != "meter", "private-thread", observed
+        "gpt-6-sol" if drift == "model" else "gpt-6.2-sol", "low", True, drift != "meter", "private-thread", observed
     )
     proof = system_bus._RootNativeCanaryProof(
         native,
@@ -1717,7 +1719,7 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         if drift == "no-resume"
         else ("4" if drift == "same-invocation" else "5") * 32,
     )
-    completion = system_bus._RootNativeCompletion(proof, receipt, profile, "f" * 64)
+    completion = system_bus._RootNativeCompletion(proof, receipt, profile, "f" * 64, "gpt-6.2-sol")
     if drift is not None:
         with pytest.raises(
             system_bus.RootSystemBusError, match="control2_native_completion_invalid"
@@ -1746,7 +1748,7 @@ def test_root_completion_journal_contains_only_current_turn_and_resume_evidence(
         "catalog_observed_at": observed.isoformat().replace("+00:00", "Z"),
         "turn_invocation_id": "5" * 32,
         "resume_invocation_id": "4" * 32,
-        "model": "gpt-6-sol",
+        "model": "gpt-6.2-sol",
         "reasoning": "low",
     }
 

@@ -18,6 +18,11 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     lease_gateway_socket_start_control,
     require_gateway_socket_peer,
 )
+from the_hive.dynamic_teamlead_model_evidence import (
+    LEGACY_START_SOL_MODEL,
+    START_EVIDENCE_SOL_MODELS,
+    prepare_start_model_evidence,
+)
 from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 
@@ -39,6 +44,7 @@ class GatewayMCPBinding:
     mcp: GatewaySocketPeer
     deadline_ns: int
     probe_request_id: str | None = None
+    probe_model_id: str | None = None
 
 
 def _peer_fields(peer: GatewaySocketPeer) -> list[int]:
@@ -70,6 +76,15 @@ def encode_gateway_mcp_binding(binding: GatewayMCPBinding) -> bytes:
             raise GatewaySocketError("gateway_client_binding_invalid")
         document["schema_version"] = 2
         document["probe_request_id"] = binding.probe_request_id
+    if binding.probe_model_id is not None:
+        if (
+            binding.probe_request_id is None
+            or type(binding.probe_model_id) is not str
+            or binding.probe_model_id not in START_EVIDENCE_SOL_MODELS
+        ):
+            raise GatewaySocketError("gateway_client_binding_invalid")
+        document["schema_version"] = 3
+        document["probe_model_id"] = binding.probe_model_id
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -84,6 +99,7 @@ def _decode_gateway_mcp_binding(raw: bytes) -> GatewayMCPBinding:
             GatewaySocketPeer(*document["mcp"]),
             document["deadline_ns"],
             document.get("probe_request_id"),
+            document.get("probe_model_id"),
         )
         if raw == encode_gateway_mcp_binding(binding):
             return binding
@@ -183,9 +199,11 @@ def lease_installed_gateway_start_control() -> Iterator[
             _connect_gateway(runtime, endpoint, binding.deadline_ns)
             prepare = None
             if binding.probe_request_id is not None:
-                from the_hive.dynamic_teamlead_model_evidence import prepare_start_model_evidence
-
-                prepare = partial(prepare_start_model_evidence, binding.probe_request_id)
+                prepare = partial(
+                    prepare_start_model_evidence,
+                    binding.probe_request_id,
+                    model_id=binding.probe_model_id or LEGACY_START_SOL_MODEL,
+                )
             control = lease.enter_context(
                 lease_gateway_socket_start_control(
                     endpoint, binding.gateway, deadline_ns=binding.deadline_ns, prepare=prepare
