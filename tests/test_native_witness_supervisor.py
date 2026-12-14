@@ -49,11 +49,12 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
             with connection:
                 assert connection.recv(1) == b"R"
                 with registry.supervise(owner=owner, requester=pinned):
-                    prepare(held)
-                    assert supervisor._selector.get_key(pinned.pidfd).data[0] == "end"
-                    assert supervisor._selector.get_key(connection).data[0] == "verify"
-                    connection.sendall(b"A")
-                    yield held
+                    with ExitStack() as watchers:
+                        watchers.callback(prepare(held))
+                        assert supervisor._selector.get_key(pinned.pidfd).data[0] == "end"
+                        assert supervisor._selector.get_key(connection).data[0] == "verify"
+                        connection.sendall(b"A")
+                        yield held
             retired.append(pinned.pid)
 
         monkeypatch.setattr(supervised, "register_transferred_g5_launch", register)

@@ -493,7 +493,7 @@ class DelegatedNativeG5Slice:
 def register_transferred_g5_launch(
     connection: socket.socket, *, registry: NativeWitnessRegistry,
     owner: NativeWitnessProcess, authority: DelegatedNativeG5Slice,
-    prepare: Callable[[HeldNativeG5Scope], None],
+    prepare: Callable[[HeldNativeG5Scope], Callable[[], None]],
 ) -> Iterator[HeldNativeG5Scope]:
     """Bind the existing G5 launch handles from the protected MCP peer.
 
@@ -533,7 +533,7 @@ def register_transferred_g5_launch(
                     held.verify_presentation_scope(_pidfd_process(held.presentation_pidfd))
                 _live_identity(owner.pidfd, owner.pid)
                 launch.enter_context(registry.supervise(requester=requester, owner=owner))
-                prepare(held)
+                launch.callback(prepare(held))
                 _send_pin_record(connection, requester, deadline)
             except (OSError, ValueError, struct.error) as exc:
                 raise NativeBindingError("native_witness_registration_io") from exc

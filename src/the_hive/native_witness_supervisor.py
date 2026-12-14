@@ -242,22 +242,23 @@ class NativeWitnessSupervisor:
         self._selector.unregister(connection)
         owner.pending = None
         try:
-            with ExitStack() as launch, ExitStack() as watches:
-                def prepare(scope: HeldNativeG5Scope) -> None:
+            with ExitStack() as launch:
+                def prepare(scope: HeldNativeG5Scope) -> Callable[[], None]:
                     item = _Registration(owner, scope, connection, launch)
-                    pidfd = scope.requester.pidfd
-                    self._selector.register(pidfd, selectors.EVENT_READ, ("end", item))
-                    watches.callback(self._selector.unregister, pidfd)
-                    descriptor = connection.fileno()
-                    self._selector.register(descriptor, selectors.EVENT_READ, ("verify", item))
-                    watches.callback(self._selector.unregister, descriptor)
+                    with ExitStack() as watches:
+                        pidfd = scope.requester.pidfd
+                        self._selector.register(pidfd, selectors.EVENT_READ, ("end", item))
+                        watches.callback(self._selector.unregister, pidfd)
+                        descriptor = connection.fileno()
+                        self._selector.register(descriptor, selectors.EVENT_READ, ("verify", item))
+                        watches.callback(self._selector.unregister, descriptor)
+                        return watches.pop_all().close
 
                 scope = launch.enter_context(register_transferred_g5_launch(
                     connection, registry=self._registry, owner=owner.process,
                     authority=owner.authority, prepare=prepare))
                 item = self._selector.get_key(scope.requester.pidfd).data[1]
                 item.held = launch.pop_all()
-                item.held.callback(watches.pop_all().close)
                 self._registrations[scope.requester.pid] = item
         except (NativeBindingError, OSError, ValueError, KeyError):
             connection.close()
