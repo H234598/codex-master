@@ -386,6 +386,7 @@ def lease_v1_gateway_client_binding(
         type(activation) is not activation_journal._V1ActivationBinding
         or type(binding) is not GatewayMCPBinding
         or binding.boot_id != activation.boot_id
+        or binding.probe_request_id not in (None, activation.activation_id)
     ):
         raise CanaryProxyError("gateway_boot_client_binding_invalid")
     return _lease_boot_credential(

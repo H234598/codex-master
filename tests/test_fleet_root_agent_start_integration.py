@@ -1612,6 +1612,11 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         def client(binding, approved, *_args):
             assert approved is activation and binding.mcp is queen
             assert binding.gateway.pid == permit.service.main_pid
+            assert binding.probe_request_id == activation.activation_id
+            with pytest.raises(boot_scope.CanaryProxyError, match="gateway_boot_client_binding_invalid"):
+                boot_scope.lease_v1_gateway_client_binding(
+                    replace(binding, probe_request_id="c" * 32), approved, *_args
+                )
             assert calls == ["gateway ready", "root armed"]
             calls.append("client connected")
             os.write(writable, b"finished")

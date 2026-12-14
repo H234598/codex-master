@@ -21,6 +21,7 @@ from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartCont
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
+_PROBE_REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}", re.ASCII)
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _RUNTIME_PARENT = "the-hive-home-broker"
 _CLIENT_BINDING = "v1-control-client.json"
@@ -36,6 +37,7 @@ class GatewayMCPBinding:
     gateway: GatewaySocketPeer
     mcp: GatewaySocketPeer
     deadline_ns: int
+    probe_request_id: str | None = None
 
 
 def _peer_fields(peer: GatewaySocketPeer) -> list[int]:
@@ -59,6 +61,14 @@ def encode_gateway_mcp_binding(binding: GatewayMCPBinding) -> bytes:
         "mcp": _peer_fields(binding.mcp),
         "deadline_ns": binding.deadline_ns,
     }
+    if binding.probe_request_id is not None:
+        if (
+            type(binding.probe_request_id) is not str
+            or _PROBE_REQUEST_ID.fullmatch(binding.probe_request_id) is None
+        ):
+            raise GatewaySocketError("gateway_client_binding_invalid")
+        document["schema_version"] = 2
+        document["probe_request_id"] = binding.probe_request_id
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -72,6 +82,7 @@ def _decode_gateway_mcp_binding(raw: bytes) -> GatewayMCPBinding:
             GatewaySocketPeer(*document["gateway"]),
             GatewaySocketPeer(*document["mcp"]),
             document["deadline_ns"],
+            document.get("probe_request_id"),
         )
         if raw == encode_gateway_mcp_binding(binding):
             return binding
