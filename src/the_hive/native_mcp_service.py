@@ -5,6 +5,8 @@ from __future__ import annotations
 from collections.abc import Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -36,14 +38,50 @@ def _managed_g5_slice(uid: int) -> str:
 
 
 @contextmanager
-def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[socket.socket]:
-    base = path.parent.lstat()
+def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
+    base = directory.lstat()
     if not stat.S_ISDIR(base.st_mode) or base.st_uid != 0 or base.st_mode & 0o022:
         raise NativeBindingError("native_mcp_service_socket_directory")
+    descriptor = os.open(
+        directory / ".native-mcp-owner.lock",
+        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600,
+    )
+    try:
+        info = os.fstat(descriptor)
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+            raise NativeBindingError("native_mcp_service_socket_lock")
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise NativeBindingError("native_mcp_service_socket_busy") from exc
+        yield
+    finally:
+        os.close(descriptor)
+
+
+def _reclaim_stale_native_listener(path: Path) -> None:
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(original.st_mode) or original.st_uid != 0:
+        raise NativeBindingError("native_mcp_service_socket_occupied")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as probe:
+        if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+            raise NativeBindingError("native_mcp_service_socket_occupied")
+    if not os.path.samestat(original, path.lstat()):
+        raise NativeBindingError("native_mcp_service_socket_changed")
+    path.unlink()
+
+
+@contextmanager
+def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[socket.socket]:
+    _reclaim_stale_native_listener(path)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
         if witness:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        listener.bind(str(path))  # Existing paths are never replaced.
+        listener.bind(str(path))
         original = path.lstat()
         try:
             os.chown(path, 0, gid, follow_symlinks=False)
@@ -87,6 +125,7 @@ def serve_native_mcp_supervisor(
                 "XDG_RUNTIME_DIR": f"/run/user/{uid}",
             },
         ))
+        held.enter_context(_hold_native_listener_owner(ROOT_MCP_SOCKET.parent))
         witness = held.enter_context(_root_service_listener(ROOT_WITNESS_SOCKET, gid=account.pw_gid,
                                                             witness=True))
         ingress = held.enter_context(_root_service_listener(ROOT_MCP_SOCKET, gid=account.pw_gid,

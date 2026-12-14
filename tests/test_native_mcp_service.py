@@ -45,6 +45,43 @@ class NativeMcpServiceTests(unittest.TestCase):
             cgroup.assert_not_called()
             listener.assert_not_called()
 
+    def test_reclaim_unlinks_only_a_disconnected_root_socket(self):
+        import socket
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive.native_mcp_service import _reclaim_stale_native_listener
+        from the_hive.native_original import NativeBindingError
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, directory_fd)
+            endpoint = Path(f"/proc/self/fd/{directory_fd}/native.sock")
+            lstat = Path.lstat
+
+            def root_socket(path):
+                node = lstat(path)
+                return SimpleNamespace(
+                    st_uid=0, st_mode=node.st_mode, st_ino=node.st_ino, st_dev=node.st_dev,
+                )
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(endpoint))
+                listener.listen(1)
+                with patch.object(Path, "lstat", root_socket):
+                    with self.assertRaisesRegex(NativeBindingError, "socket_occupied"):
+                        _reclaim_stale_native_listener(endpoint)
+            with patch.object(Path, "lstat", root_socket):
+                _reclaim_stale_native_listener(endpoint)
+            self.assertFalse(endpoint.exists())
+
+            endpoint.write_text("foreign file")
+            with patch.object(Path, "lstat", root_socket):
+                with self.assertRaisesRegex(NativeBindingError, "socket_occupied"):
+                    _reclaim_stale_native_listener(endpoint)
+            self.assertEqual(endpoint.read_text(), "foreign file")
+
     def test_g5_slice_is_derived_from_the_managed_systemd_identity(self):
         from the_hive.native_mcp_service import _managed_g5_slice
         from the_hive.native_original import NativeBindingError

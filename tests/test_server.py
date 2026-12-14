@@ -34766,7 +34766,24 @@ google_accounts:
                         idle_agent,
                     ),
                 ):
-                    sync = server_module.fleet_sync_skill_projections()
+                    cache = home / "skills/.system"
+                    cache.mkdir(mode=0o700)
+                    skill = cache / "SKILL.md"
+                    skill.write_bytes(b"fixture of the measured replacement cache")
+                    skill.chmod(0o600)
+                    refreshed = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+                    with (
+                        patch.object(server_module, "codex_system_cache_digest", return_value=refreshed) as digest,
+                        patch.object(server_module, "require_vendor_codex_payload") as verify_stock,
+                    ):
+                        sync = server_module.fleet_sync_skill_projections()
+                        verify_stock.assert_called_once()
+                        self.assertEqual(skill.read_bytes(), b"fixture of the measured replacement cache")
+                        digest.return_value = "0" * 64
+                        rejected = server_module.fleet_sync_skill_projections()
+                        self.assertEqual(rejected["failed"][0]["reason"], "fleet_home_content_invalid")
+                    skill.unlink()
+                    cache.rmdir()
 
                 marker = json.loads(
                     (home / server_module.FLEET_AGENT_MARKER_FILE).read_text(
@@ -44221,6 +44238,40 @@ class CliLifecycleTest(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_call_tool.assert_called_once_with("master_timeout_policy", {})
         mock_print_json.assert_called_once()
+
+    def test_supervised_raw_log_writer_uses_the_paired_current_release(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            release_root = home / ".local/lib/the-hive-runtime"
+            generation = "a" * 40
+            digest = "sha256:" + "b" * 64
+            image = Path("/var/lib/the-hive-native-runtime/view/generations") / generation
+            entrypoint = release_root / "generations" / generation / "bin/the-hive-mcp"
+            raw = home / "path with space.log"
+            token = server_module._SUPERVISED_MCP_REQUESTER.set(())
+            try:
+                with (
+                    patch.object(server_module, "_runtime_layout",
+                                 return_value=SimpleNamespace(root=image, manifest_digest=digest)),
+                    patch.object(server_module.pwd, "getpwuid",
+                                 return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(RuntimeLayout, "from_current_release",
+                                 return_value=SimpleNamespace(mcp_entrypoint=entrypoint)) as attest,
+                ):
+                    command = shlex.split(server_module.raw_log_writer_command(raw))
+                    self.assertEqual(command, [
+                        str(entrypoint), str(release_root), generation, digest,
+                        "raw-log-writer", str(raw), "--max-bytes", str(server_module.MAX_RAW_LOG_BYTES),
+                    ])
+                    attest.assert_called_once_with(release_root, generation, digest)
+                    from the_hive.runtime_layout import LayoutError
+                    attest.side_effect = LayoutError("fixture pointer changed")
+                    with self.assertRaisesRegex(AgentError, "runtime_mcp_entrypoint_unavailable"):
+                        server_module.raw_log_writer_command(raw)
+            finally:
+                server_module._SUPERVISED_MCP_REQUESTER.reset(token)
 
     @patch("the_hive.server.ensure_state")
     @patch("builtins.print")

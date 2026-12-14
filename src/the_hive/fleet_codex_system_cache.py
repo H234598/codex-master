@@ -265,6 +265,11 @@ def require_vendor_codex_payload(fd: int) -> None:
     _require(native_codex_payload_digest(fd) == _NATIVE_X64_0174_SHA256)
 
 
+def is_known_replacement_cache_tree(cache_digest: str) -> bool:
+    """Recognize the fully measured bytes of an approved replacement tree."""
+    return cache_digest in _REPLACEMENT_CACHE_TREES.values()
+
+
 def codex_system_cache_state(
     home_id: str, cache_digest: str | None, native_digest: str | None,
     *, proof: CodexSystemCacheProof | None = None,

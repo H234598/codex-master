@@ -246,6 +246,7 @@ from the_hive.fleet_codex_system_cache import (
     CodexSystemCacheProof,
     codex_system_cache_digest,
     codex_system_cache_state,
+    is_known_replacement_cache_tree,
     native_codex_payload_digest,
     require_vendor_codex_payload,
 )
@@ -13606,15 +13607,29 @@ def raw_log_retention_status() -> dict[str, Any]:
 
 
 def raw_log_writer_command(raw_log: Path) -> str:
-    return shlex.join(
-        [
-            str(_runtime_mcp_entrypoint()),
-            "raw-log-writer",
-            str(raw_log),
-            "--max-bytes",
-            str(MAX_RAW_LOG_BYTES),
-        ]
-    )
+    arguments = ["raw-log-writer", str(raw_log), "--max-bytes", str(MAX_RAW_LOG_BYTES)]
+    if _SUPERVISED_MCP_REQUESTER.get() is None:
+        return shlex.join([str(_runtime_mcp_entrypoint()), *arguments])
+
+    from the_hive.runtime_layout import LayoutError, RuntimeLayout
+
+    # pipe-pane runs in the tmux server's mount namespace. The protected
+    # service's read-only image is visible only in its own mount namespace.
+    layout = _runtime_layout()
+    try:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        if not home.is_absolute() or home.resolve(strict=True) != home:
+            raise AgentError("runtime_mcp_entrypoint_unavailable")
+        release_root = home / ".local/lib/the-hive-runtime"
+        paired = RuntimeLayout.from_current_release(
+            release_root, layout.root.name, layout.manifest_digest,
+        )
+    except (KeyError, LayoutError, OSError, RuntimeError) as exc:
+        raise AgentError("runtime_mcp_entrypoint_unavailable") from exc
+    return shlex.join([
+        str(paired.mcp_entrypoint), str(release_root), layout.root.name,
+        layout.manifest_digest, *arguments,
+    ])
 
 
 def read_proc_environ(pid_dir: Path) -> dict[str, str] | None:
@@ -33738,7 +33753,12 @@ def _fleet_attested_codex_cache(
             native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
                 raise AgentError(error)
-            codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
+            if is_known_replacement_cache_tree(cache_digest):
+                # Classify the measured files for Home inspection. Execution
+                # paths still require the selected binary and its own proof.
+                require_vendor_codex_payload(native_fd)
+            else:
+                codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
             yield frozenset({"skills/.system"})
             if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
                 raise AgentError(error)
