@@ -7,7 +7,7 @@ import errno
 import fcntl
 import hashlib
 import os
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 import stat
 import subprocess
@@ -631,6 +631,39 @@ def test_spawn_gate_accepts_only_a_fresh_complete_service_green_v4_record() -> N
     stale = NOW.replace(hour=0).isoformat()
     assert probe_spawn_gate(service_probe(stale), now=NOW)["reason_code"] == "probe_stale"
     assert MAX_PROBE_AGE_SECONDS == 4 * 60 * 60
+
+
+@pytest.mark.parametrize(
+    ("readiness_reason", "freshness", "other_failure", "age", "expected"),
+    (
+        ("model_capability_missing", "fresh", False, 0, "probe_model_evidence_required"),
+        ("model_capability_stale", "stale", False, 0, "probe_model_evidence_required"),
+        ("model_capability_missing", "fresh", True, 0, "probe_red"),
+        ("pool_authority_missing", "fresh", False, 0, "probe_red"),
+        ("model_capability_missing", "fresh", False, MAX_PROBE_AGE_SECONDS + 1, "probe_stale"),
+    ),
+)
+def test_spawn_gate_reports_only_current_model_evidence_block(
+    readiness_reason, freshness, other_failure, age, expected
+) -> None:
+    record = service_probe((NOW - timedelta(seconds=age)).isoformat())
+    readiness = record["global_pilot_readiness"]
+    readiness.update(
+        pilot="blocked", freshness=freshness, candidate_count=0, reason_codes=[readiness_reason]
+    )
+    checks = record["service_checks"]
+    checks["usage"] = False
+    checks["state"] = not other_failure
+    alarm = record["service_alarm"]
+    alarm.update(
+        status="active",
+        reason_codes=sorted(name for name, ready in checks.items() if not ready),
+    )
+
+    assert valid_probe_record(record)
+    assert probe_spawn_gate(record, now=NOW) == {
+        "allowed": False, "reason_code": expected, "raw_output": "not_returned"
+    }
 
 
 def test_probe_record_validation_accepts_consistent_green_and_red_records() -> None:

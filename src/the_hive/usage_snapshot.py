@@ -50,6 +50,7 @@ _PRODUCER_SOURCE_MANIFEST_SHA256 = (
     "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320"
 )
 _PRODUCER_RELEASE_ID = "0.6.542-6484bbb4b53aebeb"
+ONE_HOUR_MODEL_EVIDENCE_PRODUCER = "0.6.542-266ff83c3610a0fd"
 _ACTIVE_PRODUCER_IDENTITIES = (
     (_PRODUCER_RELEASE_ID, _PRODUCER_SOURCE_MANIFEST_SHA256),
     (
@@ -57,7 +58,7 @@ _ACTIVE_PRODUCER_IDENTITIES = (
         "a27499c34b7f2b9432ca8837e56a7b4b8e401267bcb357c7691821f5f4e60c38",
     ),
     (
-        "0.6.542-266ff83c3610a0fd",
+        ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
         "266ff83c3610a0fd57ebb5507ba158af365f0e1ada32e2ad6ae4a3c958cc1d84",
     ),
 )
@@ -276,6 +277,7 @@ class UsageEvidenceV2:
     pool_authorities: tuple["PoolAuthorityV2", ...] = ()
     model_invocability: ModelInvocabilityProjectionV1 = _UNATTESTED_MODEL_INVOCABILITY
     generation_id: str | None = None
+    producer_release_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -2833,6 +2835,7 @@ def _read_chain_v2(
     tuple[PoolAuthorityV2, ...],
     ModelInvocabilityProjectionV1,
     str,
+    str,
 ]:
     if type(state_home) is not type(Path()) or not state_home.is_absolute():
         raise _Invalid()
@@ -2943,6 +2946,7 @@ def _read_chain_v2(
             current.authorities,
             current.model_invocability,
             current.binding.generation_id,
+            active.release_id,
         )
     finally:
         for descriptor in reversed(locked):
@@ -3034,6 +3038,7 @@ def read_usage_evidence_v2(
             authorities,
             model_invocability,
             generation_id,
+            producer_release_id,
         ) = _read_chain_v2(state_home or _default_state_home(), now)
         return UsageEvidenceV2(
             accounts,
@@ -3043,6 +3048,7 @@ def read_usage_evidence_v2(
             authorities,
             model_invocability,
             generation_id,
+            producer_release_id,
         )
     except _Busy:
         return UsageEvidenceV2((), "busy", None, None)

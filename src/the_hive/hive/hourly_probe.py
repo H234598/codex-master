@@ -709,6 +709,25 @@ def valid_probe_record(payload: object) -> bool:
     return False
 
 
+def _service_spawn_readiness(payload: Mapping[str, Any]) -> str:
+    if any(value is not True for value in payload["commands"].values()) or any(
+        not _valid_diagnostic(payload["diagnostics"][name], command_ready=True)
+        for name in _PROBE_COMMAND_KEYS
+    ):
+        return "probe_red"
+    failed_checks = {
+        name for name, ready in payload["service_checks"].items() if ready is not True
+    }
+    if failed_checks == {"usage"} and payload["global_pilot_readiness"]["reason_codes"] in (
+        ["model_capability_missing"],
+        ["model_capability_stale"],
+    ):
+        return "probe_model_evidence_required"
+    if failed_checks or payload["service_alarm"].get("status") != "cleared":
+        return "probe_red"
+    return "probe_ready"
+
+
 def probe_spawn_gate(
     payload: Mapping[str, Any],
     *,
@@ -721,15 +740,8 @@ def probe_spawn_gate(
         return {"allowed": False, "reason_code": "probe_schema_legacy", "raw_output": "not_returned"}
     if payload.get("schema_version") != 4 or not _valid_probe_record_v4(payload):
         return {"allowed": False, "reason_code": "probe_red", "raw_output": "not_returned"}
-    service_checks = payload["service_checks"]
-    commands = payload["commands"]
-    diagnostics = payload["diagnostics"]
-    if (
-        any(value is not True for value in service_checks.values())
-        or any(value is not True for value in commands.values())
-        or any(not _valid_diagnostic(diagnostics[name], command_ready=True) for name in _PROBE_COMMAND_KEYS)
-        or payload["service_alarm"].get("status") != "cleared"
-    ):
+    readiness = _service_spawn_readiness(payload)
+    if readiness == "probe_red":
         return {"allowed": False, "reason_code": "probe_red", "raw_output": "not_returned"}
     checked_at = payload.get("checked_at")
     if not isinstance(checked_at, str) or not 1 <= len(checked_at) <= 40:
@@ -761,7 +773,11 @@ def probe_spawn_gate(
             "reason_code": "probe_stale",
             "raw_output": "not_returned",
         }
-    return {"allowed": True, "reason_code": "probe_ready", "raw_output": "not_returned"}
+    return {
+        "allowed": readiness == "probe_ready",
+        "reason_code": readiness,
+        "raw_output": "not_returned",
+    }
 
 
 def _read_private_probe_state(path: Path) -> Mapping[str, Any]:

@@ -7,6 +7,7 @@ from time import monotonic_ns
 import pytest
 
 from the_hive import dynamic_teamlead_gateway_mcp as mcp
+from the_hive import dynamic_teamlead_gateway_socket as gateway_socket
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
@@ -69,6 +70,85 @@ def test_gateway_relays_one_fixed_start_through_existing_control(
             assert control.start_dynamic_teamlead()["status"] == "unavailable"
         future.result(2)
     assert calls == ["one argument-free start"]
+
+
+def test_gateway_prepares_only_during_its_one_start(kernel_peer, gateway_pair):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 120_000_000_000
+    calls = []
+
+    class RootExchange:
+        def call_start_dynamic_teamlead(self):
+            calls.append("start")
+            return 2, "started", "none"
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            serve_gateway_socket_start_once,
+            gateway,
+            kernel_peer,
+            SystemBusDynamicTeamleadStartControl(RootExchange()),
+            deadline_ns=deadline,
+        )
+        with lease_gateway_socket_start_control(
+            client,
+            kernel_peer,
+            deadline_ns=deadline,
+            prepare=lambda preparation_deadline: calls.append(preparation_deadline),
+        ) as control:
+            assert calls == []
+            assert control.start_dynamic_teamlead()["status"] == "started"
+            assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        future.result(2)
+    assert calls == [deadline - 60_000_000_000, "start"]
+
+
+def test_gateway_sends_nothing_when_preparation_fails(kernel_peer, gateway_pair):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 120_000_000_000
+    attempts = []
+
+    def prepare(_deadline_ns):
+        attempts.append(True)
+        raise GatewaySocketError("start_usage_unavailable")
+
+    with lease_gateway_socket_start_control(
+        client, kernel_peer, deadline_ns=deadline, prepare=prepare
+    ) as control:
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+    assert attempts == [True]
+    with pytest.raises(BlockingIOError):
+        gateway.recv(2, socket.MSG_DONTWAIT)
+
+
+@pytest.mark.parametrize("remaining_seconds", [30, 120])
+def test_gateway_reserves_time_for_root_even_when_preparation_overruns(
+    kernel_peer, gateway_pair, monkeypatch, remaining_seconds
+):
+    client, gateway = gateway_pair
+    now = monotonic_ns()
+    deadline = now + remaining_seconds * 10**9
+    attempted = []
+    monkeypatch.setattr(gateway_socket, "monotonic_ns", lambda: now)
+
+    def prepare(prepare_deadline):
+        nonlocal now
+        attempted.append(prepare_deadline)
+        now = prepare_deadline
+
+    with lease_gateway_socket_start_control(
+        client, kernel_peer, deadline_ns=deadline, prepare=prepare
+    ) as control:
+        assert control.start_dynamic_teamlead() == {
+            "schema_version": 2,
+            "status": "unavailable",
+            "reason_code": "dynamic_teamlead_root_control_invalid",
+        }
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+    assert attempted == ([deadline - 60_000_000_000] if remaining_seconds == 120 else [])
+    with pytest.raises(BlockingIOError):
+        gateway.recv(2, socket.MSG_DONTWAIT)
 
 
 @pytest.mark.parametrize("acknowledgement", (b"\x02\x03", b"\x02\x00", None))
@@ -151,3 +231,18 @@ def test_local_mcp_binding_checks_the_current_boot_and_pidfs(kernel_peer):
         )
     with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
         mcp._decode_gateway_mcp_binding(raw + b"\n")
+
+
+def test_local_mcp_binding_round_trips_the_root_owned_probe_request(kernel_peer):
+    boot = mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip()
+    binding = mcp.GatewayMCPBinding(
+        boot, kernel_peer, kernel_peer, monotonic_ns() + 2_000_000_000,
+        probe_request_id="b" * 32,
+    )
+    raw = mcp.encode_gateway_mcp_binding(binding)
+    assert mcp._decode_gateway_mcp_binding(raw) == binding
+    assert b'"schema_version":2' in raw
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._decode_gateway_mcp_binding(raw.replace(b'"schema_version":2', b'"schema_version":1'))
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp.encode_gateway_mcp_binding(replace(binding, probe_request_id="0" * 32))

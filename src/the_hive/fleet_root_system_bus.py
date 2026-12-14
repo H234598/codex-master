@@ -5644,7 +5644,14 @@ def _run_approved_v1_control2_gateway(
                 permit.process.effective_gid,
                 *pidfs_identity(pidfd),
             )
-            binding = GatewayMCPBinding(activation.boot_id, peer, mcp_peer, deadline)
+            probe_request_id = (
+                activation.activation_id
+                if source._profile.profile_id == "GPT1" and plan.request.model == "gpt-6-sol"
+                else None
+            )
+            binding = GatewayMCPBinding(
+                activation.boot_id, peer, mcp_peer, deadline, probe_request_id
+            )
             done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
             with lease_v1_gateway_client_binding(
                 binding, activation, directory, group_id
