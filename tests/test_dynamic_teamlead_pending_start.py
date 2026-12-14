@@ -63,6 +63,7 @@ class Operations:
         self.now = 20
         self.stat = FdStat(10, 20, 0o40700, 0, 0)
         self.closed = []
+        self.close_succeeded = False
         self.before_stat = None
         self.close_fails = False
 
@@ -78,6 +79,7 @@ class Operations:
     def close(self, fd):
         self.closed.append(fd)
         os.close(fd)
+        self.close_succeeded = True
         if self.close_fails:
             raise OSError("close reporting failure")
 
@@ -194,8 +196,8 @@ def claim(
 def assert_closed_once(io):
     operations, fd = io
     assert operations.closed == [fd]
-    with pytest.raises(OSError):
-        os.fstat(fd)
+    # Other threads may reuse the descriptor number after close returns.
+    assert operations.close_succeeded
 
 
 @pytest.fixture
