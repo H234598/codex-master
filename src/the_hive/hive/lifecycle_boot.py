@@ -102,6 +102,23 @@ def hold_vault_boot_admission(committed_frames, successor_frame):
         yield revalidate, check_current
 
 
+def _observed_vault_config(previous, successor, *, needs_bridge):
+    from the_hive.hive.lifecycle_owner import _only_protected_root_observations_changed
+
+    if needs_bridge:
+        return successor
+    # The previous revision can be the first after a boot. A later historical
+    # remount in that boot has no bridge proof for the previous mount ID. Keep
+    # the old authority and pin the new observation only if the existing
+    # continuation rules prove the mount-only delta.
+    if (
+        previous.vault_metadata.directories == successor.vault_metadata.directories
+        and _only_protected_root_observations_changed(previous, successor)
+    ):
+        return successor
+    return previous
+
+
 def _open_vault_boot_predecessor(stack, record_digest, previous, successor, successor_raw):
     from the_hive import server
     from the_hive.hive.config import _validate_protection_current, load_agent_class_catalog_snapshot_bytes
@@ -154,7 +171,8 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor, succ
     if needs_bridge:
         _require(digest(catalog.content) == observation["catalog"], "vault_host_catalog_changed")
     classes = load_agent_class_catalog_snapshot_bytes(catalog.content).classes
-    current_config = successor if needs_bridge else previous
+    current_config = _observed_vault_config(previous, successor, needs_bridge=needs_bridge)
+    remount = not needs_bridge and current_config is successor
     # The successor is not accepted yet. Principal generation advances only
     # after this Vault CAS through the separate principal owner.
     principals = _expected_principals(previous, classes)
@@ -243,16 +261,16 @@ def _open_vault_boot_predecessor(stack, record_digest, previous, successor, succ
         pin.revalidate()
         info = os.fstat(pin.fd)
         _require((info.st_mtime_ns, info.st_ctime_ns) == stamp, "vault_host_native_changed")
-        if not needs_bridge:
-            _validate_protection_current(previous)
-        elif approval is not None:
+        if remount or approval is not None:
             check_current(successor_raw)
+        elif not needs_bridge:
+            _validate_protection_current(previous)
 
     def check_current(raw):
         _require(raw == successor_raw, "vault_host_observation_changed")
         _validate_protection_current(successor, held_metadata=metadata)
 
-    return verify, check_current if approval is not None else None
+    return verify, check_current if remount or approval is not None else None
 
 
 class _BootScope:
