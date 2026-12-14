@@ -724,11 +724,19 @@ def probe_spawn_gate(
     service_checks = payload["service_checks"]
     commands = payload["commands"]
     diagnostics = payload["diagnostics"]
+    failed_checks = {name for name, ready in service_checks.items() if ready is not True}
+    readiness_reasons = payload["global_pilot_readiness"]["reason_codes"]
+    only_model_evidence_missing = (
+        failed_checks == {"usage"}
+        and readiness_reasons in (["model_capability_missing"], ["model_capability_stale"])
+    )
     if (
-        any(value is not True for value in service_checks.values())
-        or any(value is not True for value in commands.values())
+        any(value is not True for value in commands.values())
         or any(not _valid_diagnostic(diagnostics[name], command_ready=True) for name in _PROBE_COMMAND_KEYS)
-        or payload["service_alarm"].get("status") != "cleared"
+        or (
+            not only_model_evidence_missing
+            and (failed_checks or payload["service_alarm"].get("status") != "cleared")
+        )
     ):
         return {"allowed": False, "reason_code": "probe_red", "raw_output": "not_returned"}
     checked_at = payload.get("checked_at")
@@ -759,6 +767,12 @@ def probe_spawn_gate(
         return {
             "allowed": False,
             "reason_code": "probe_stale",
+            "raw_output": "not_returned",
+        }
+    if only_model_evidence_missing:
+        return {
+            "allowed": False,
+            "reason_code": "probe_model_evidence_required",
             "raw_output": "not_returned",
         }
     return {"allowed": True, "reason_code": "probe_ready", "raw_output": "not_returned"}
