@@ -319,10 +319,12 @@
         "lifecycle": { "const": "persistent" },
         "provider": { "const": "openai_chatgpt" },
         "runner": { "const": "codex_cli" },
-        "model": { "enum": ["gpt-5.6-terra", "gpt-6-sol"] },
-        "reasoning": { "const": "xhigh" },
+        "model": { "enum": ["gpt-5.6-terra", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"] },
+        "reasoning": { "enum": ["low", "medium", "high", "xhigh"] },
         "enabled": { "type": "boolean" }
-      }
+      },
+      "if": { "properties": { "model": { "const": "gpt-5.6-terra" } } },
+      "then": { "properties": { "reasoning": { "const": "xhigh" } } }
     },
     "resolution_value": {
       "type": "string",

@@ -565,6 +565,10 @@ def resolve_agent_selection(
             if request.requested_reasoning in REASONING_RANK
             else _default_reasoning(request.complexity)
         )
+        target_reasoning_rank = max(
+            REASONING_RANK[class_policy.min_reasoning],
+            min(REASONING_RANK[target_reasoning], REASONING_RANK[class_policy.max_reasoning]),
+        )
         model = max(
             (
                 candidate for candidate in candidates
@@ -572,7 +576,10 @@ def resolve_agent_selection(
                 and _allowed_reasoning_levels(candidate, class_policy)
             ),
             key=lambda candidate: (
-                target_reasoning in _allowed_reasoning_levels(candidate, class_policy),
+                any(
+                    REASONING_RANK[level] == target_reasoning_rank
+                    for level in _allowed_reasoning_levels(candidate, class_policy)
+                ),
                 gpt_model_version(candidate.model_id),
             ),
             default=model,
