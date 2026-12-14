@@ -340,10 +340,21 @@ def test_prerequisite_legacy_capacity_denies_when_pid1_has_the_v2_admission_moun
     admission = server_module.spawn_admission_decision()
     assert admission["allowed"] is False
     assert admission["reason_codes"] == ["legacy_v2_admission_held"]
+    offers = server_module.agent_spawn_offers()
+    assert offers["offers"] == []
+    assert offers["reason_codes"] == ["legacy_v2_admission_held"]
+    with pytest.raises(server_module.AgentCapacityError) as capacity_error:
+        server_module.require_spawn_capacity()
+    assert capacity_error.value.payload["reason_codes"] == ["legacy_v2_admission_held"]
 
     mounts.write_text("6 1 0:42 / /run rw - tmpfs tmpfs rw\n", encoding="ascii")
     with server_module.hive_capacity_probe_guard("agent_start") as gate:
         assert gate["allowed"] is True
+
+    mounts.unlink()
+    unavailable = server_module.agent_spawn_offers()
+    assert unavailable["offers"] == []
+    assert unavailable["reason_codes"] == ["legacy_v2_admission_unavailable"]
 
 
 

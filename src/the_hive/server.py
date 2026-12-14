@@ -738,6 +738,10 @@ RESOURCE_REASON_CODES = frozenset(
         "replacement_reservation_pending",
     }
 )
+SPAWN_ADMISSION_REASON_CODES = RESOURCE_REASON_CODES | {
+    "legacy_v2_admission_held",
+    "legacy_v2_admission_unavailable",
+}
 MAX_CODEX_USAGE_SNAPSHOT_BYTES = 64 * 1024
 MAX_CODEX_USAGE_DECISION_BYTES = 64 * 1024
 MAX_CODEX_USAGE_BACKEND_ACCOUNT_ID = 512
@@ -8762,7 +8766,7 @@ def require_spawn_capacity(
     reason_codes = [
         reason
         for reason in admission.get("reason_codes", [])
-        if isinstance(reason, str) and reason in RESOURCE_REASON_CODES
+        if isinstance(reason, str) and reason in SPAWN_ADMISSION_REASON_CODES
     ]
     if not reason_codes:
         reason_codes = ["resource_snapshot_invalid"]
@@ -8910,7 +8914,7 @@ def agent_spawn_offers(required_slots: int = 1) -> dict[str, Any]:
         reason_codes = [
             reason
             for reason in internal_reason_codes
-            if isinstance(reason, str) and reason in RESOURCE_REASON_CODES
+            if isinstance(reason, str) and reason in SPAWN_ADMISSION_REASON_CODES
         ]
     if not allowed and not reason_codes:
         reason_codes = ["resource_snapshot_invalid"]
