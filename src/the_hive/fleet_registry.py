@@ -46,6 +46,7 @@ MAX_RUNTIME_PRINCIPALS = 64
 MAX_AGENTS = 1000
 MAX_SERIES_COUNT = 100
 MAX_GENERATION = 2**63 - 1
+DYNAMIC_TEAMLEAD_SOL_MODELS = frozenset({"gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"})
 DYNAMIC_TEAMLEAD_REASONING_LEVELS = tuple(
     level
     for level, rank in REASONING_RANK.items()
@@ -1013,7 +1014,7 @@ def _runtime_principal(
     model = _runtime_principal_model(raw["model"], code=code)
     reasoning = raw["reasoning"]
     allowed_reasoning = (
-        DYNAMIC_TEAMLEAD_REASONING_LEVELS if model == "gpt-6-sol" else ("xhigh",)
+        DYNAMIC_TEAMLEAD_REASONING_LEVELS if model in DYNAMIC_TEAMLEAD_SOL_MODELS else ("xhigh",)
     )
     if type(reasoning) is not str or reasoning not in allowed_reasoning:
         _fail(code)
@@ -1047,7 +1048,7 @@ def _runtime_principal_model(value: object, *, code: str) -> str:
     # Persisted V2 principals predate the GPT-6 pin. They must remain readable
     # until an explicit registry migration updates their binding.
     model = _text(value, minimum=1, maximum=len("gpt-5.6-terra"), code=code)
-    if model not in {"gpt-5.6-terra", "gpt-6-sol"}:
+    if model != "gpt-5.6-terra" and model not in DYNAMIC_TEAMLEAD_SOL_MODELS:
         _fail(code)
     return model
 

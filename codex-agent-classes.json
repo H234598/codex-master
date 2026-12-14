@@ -60,7 +60,7 @@
       "public_lifecycle": "persistent",
       "allowed_lifecycles": ["persistent"],
       "allowed_model_families": ["sol"],
-      "allowed_model_ids": ["gpt-6-sol"],
+      "allowed_model_ids": ["gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"],
       "min_reasoning": "low",
       "max_reasoning": "xhigh",
       "introduces_to_user": true

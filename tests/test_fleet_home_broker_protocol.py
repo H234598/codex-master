@@ -727,14 +727,15 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     )
 
 
+@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol"))
 @pytest.mark.parametrize("reasoning", ("low", "medium", "high", "xhigh"))
-def test_private_envelope_preserves_the_exact_codex_effort(reasoning):
+def test_private_envelope_preserves_the_exact_codex_effort(model, reasoning):
     envelope = agent_start_envelope(
-        codex_selection=AgentStartCodexSelection("gpt-6-sol", reasoning)
+        codex_selection=AgentStartCodexSelection(model, reasoning)
     )
     raw = encode_chpb_message(envelope)
     assert json.loads(raw)["codex_selection"] == {
-        "model": "gpt-6-sol",
+        "model": model,
         "reasoning": reasoning,
     }
     assert decode_chpb_message(raw).codex_selection == envelope.codex_selection

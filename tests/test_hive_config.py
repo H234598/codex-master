@@ -197,7 +197,9 @@ def test_public_classes_expose_resolver_profiles() -> None:
         "low",
         "xhigh",
     )
-    assert classes["teamleiterin"].allowed_model_ids == ("gpt-6-sol",)
+    assert classes["teamleiterin"].allowed_model_ids == (
+        "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
+    )
     assert classes["spezialistin"].resolver_profile == (
         "binding",
         ("binding",),

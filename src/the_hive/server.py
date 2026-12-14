@@ -19317,6 +19317,7 @@ def limit_model_pool(model: Any) -> str:
                 "gpt-6.1-terra",
                 "gpt-6-sol",
                 "gpt-6.1-sol",
+                "gpt-6.2-sol",
                 "gpt-6-astra",
             )
         )
@@ -19354,6 +19355,7 @@ def model_from_status_text(text: str) -> str | None:
         return WRITE_AGENT_MODEL
     for model_id in (
         "gpt-6.1-terra",
+        "gpt-6.2-sol",
         "gpt-6.1-sol",
         "gpt-6-astra",
         "gpt-6-sol",

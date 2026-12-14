@@ -37,7 +37,7 @@
     },
     {
       "model_id": "gpt-6.1-sol",
-      "aliases": ["sol-latest"],
+      "aliases": [],
       "role": "primary",
       "provider": "openai",
       "capabilities": [
@@ -51,6 +51,26 @@
       "family": "sol",
       "rank": 41,
       "reasoning_levels": ["low", "medium", "high", "xhigh"],
+      "default_reasoning": "low",
+      "cost_tier": "standard",
+      "spawn_behavior": "manual"
+    },
+    {
+      "model_id": "gpt-6.2-sol",
+      "aliases": ["sol-latest"],
+      "role": "primary",
+      "provider": "openai",
+      "capabilities": [
+        "tools",
+        "complex_task_eligible",
+        "read",
+        "write",
+        "leadership"
+      ],
+      "budget_key": "sol-6.2",
+      "family": "sol",
+      "rank": 42,
+      "reasoning_levels": ["low", "medium", "high", "xhigh", "max"],
       "default_reasoning": "low",
       "cost_tier": "standard",
       "spawn_behavior": "manual"

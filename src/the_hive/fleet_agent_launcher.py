@@ -648,7 +648,7 @@ def _prepare_agent_start_launch(
                     expected.executable.path,
                     "--no-daemon",
                     "-c",
-                    'model="gpt-6-sol"',
+                    f'model="{selection.model}"',
                     "-c",
                     f'model_reasoning_effort="{selection.reasoning}"',
                     "-c",

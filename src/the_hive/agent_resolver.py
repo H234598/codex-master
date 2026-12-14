@@ -8,7 +8,7 @@ import json
 from collections.abc import Mapping
 from typing import Any, Iterable
 
-from the_hive.selection.model_policy import gpt_model_family, is_disallowed_model
+from the_hive.selection.model_policy import gpt_model_family, gpt_model_version, is_disallowed_model
 
 
 REASONING_RANK = {"low": 10, "medium": 20, "high": 30, "xhigh": 40, "max": 50}
@@ -557,6 +557,21 @@ def resolve_agent_selection(
                 if _allowed_reasoning_levels(candidate, class_policy)
             ),
             candidates[0],
+        )
+        # Keep the task-appropriate family. Prefer its newest admitted revision
+        # that supports the target effort, when that effort is available.
+        target_reasoning = request.requested_reasoning or _default_reasoning(request.complexity)
+        model = max(
+            (
+                candidate for candidate in candidates
+                if candidate.family == model.family
+                and _allowed_reasoning_levels(candidate, class_policy)
+            ),
+            key=lambda candidate: (
+                target_reasoning in _allowed_reasoning_levels(candidate, class_policy),
+                gpt_model_version(candidate.model_id),
+            ),
+            default=model,
         )
         if request.requested_model is None:
             reasons.append("model_defaulted")

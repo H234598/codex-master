@@ -11,6 +11,10 @@ from the_hive.fleet_control_release_v2 import (
     encode_control_release_v2,
 )
 from the_hive.fleet_home_broker_identity import BrokerIdentity
+from the_hive.fleet_registry import (
+    DYNAMIC_TEAMLEAD_REASONING_LEVELS,
+    DYNAMIC_TEAMLEAD_SOL_MODELS,
+)
 
 
 CHPB_PROTOCOL = "CHPB/2"
@@ -702,11 +706,9 @@ def validate_agent_start_codex_selection(value: object) -> AgentStartCodexSelect
         or type(value.reasoning) is not str
     ):
         _fail(ChpbValidationCode.INVALID_TYPE)
-    if value.model != "gpt-6-sol" or value.reasoning not in (
-        "low",
-        "medium",
-        "high",
-        "xhigh",
+    if (
+        value.model not in DYNAMIC_TEAMLEAD_SOL_MODELS
+        or value.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
     ):
         _fail(ChpbValidationCode.INVALID_FIELD)
     return value

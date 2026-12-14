@@ -18,13 +18,19 @@ GPT_MODEL_FAMILIES = ("luna", "sol", "astra")
 
 
 _GPT_MODEL_ID = re.compile(
-    rf"gpt-\d+(?:\.\d+)*-({'|'.join(GPT_MODEL_FAMILIES)})(?:-[a-z0-9]+)*"
+    rf"gpt-(?P<version>\d+(?:\.\d+)*)-(?P<family>{'|'.join(GPT_MODEL_FAMILIES)})(?:-[a-z0-9]+)*"
 )
 
 
 def gpt_model_family(model_id: str) -> str | None:
     match = _GPT_MODEL_ID.fullmatch(model_id.casefold().strip().rsplit("/", 1)[-1])
-    return match[1] if match else None
+    return match["family"] if match else None
+
+
+def gpt_model_version(model_id: str) -> tuple[int, ...]:
+    """Order catalog revisions numerically without interpreting model suffixes."""
+    match = _GPT_MODEL_ID.fullmatch(model_id.casefold().strip().rsplit("/", 1)[-1])
+    return tuple(int(part) for part in match["version"].split(".")) if match else ()
 
 
 def is_disallowed_model(selector: str | None) -> bool:

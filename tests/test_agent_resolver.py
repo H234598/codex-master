@@ -226,6 +226,7 @@ def runtime_model_invocability_evidence() -> UsageEvidenceV2:
                     "gpt-6-luna",
                     "gpt-6-sol",
                     "gpt-6.1-sol",
+                    "gpt-6.2-sol",
                     "gpt-6-astra",
                 )
             ),
@@ -606,7 +607,7 @@ def test_root_catalog_goettin_defaults_to_persistent_sol_max_red_then_green() ->
         decision.lifecycle,
         decision.model,
         decision.reasoning,
-    ) == ("goettin", "persistent", "gpt-6-sol", "max")
+    ) == ("goettin", "persistent", "gpt-6.2-sol", "max")
     assert decision.fallback is False
 
 
@@ -1027,6 +1028,53 @@ def test_checked_in_catalogs_drive_resolver_without_hardcoded_model_ids() -> Non
     )
 
 
+@pytest.mark.parametrize(
+    ("available", "requested", "expected"),
+    (
+        ({"gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"}, None, "gpt-6.2-sol"),
+        ({"gpt-6-sol", "gpt-6.1-sol"}, None, "gpt-6.1-sol"),
+        ({"gpt-6-sol", "gpt-6.2-sol"}, "gpt-6-sol", "gpt-6-sol"),
+    ),
+)
+def test_teamlead_prefers_latest_attested_sol_for_a_new_implicit_selection(
+    available, requested, expected,
+) -> None:
+    root = Path(__file__).resolve().parents[1]
+    classes, models = policies_from_catalogs(
+        load_agent_class_catalog(root / "codex-agent-classes.json"),
+        load_model_policy(root / "codex-model-policy.json"),
+    )
+    decision = resolve_agent_selection(
+        ResolutionRequest("write", "simple", requested_class="teamleiterin", requested_model=requested),
+        classes=classes,
+        models=models,
+        available_models=available,
+    )
+    assert (decision.model, decision.reasoning) == (expected, "low")
+
+
+def test_implicit_selection_compares_gpt_versions_numerically_within_a_family() -> None:
+    classes = (CLASSES[0],)
+    models = (
+        ModelPolicy("gpt-6.2-sol", "sol", 40, ("low", "high")),
+        ModelPolicy("gpt-6.10-sol", "sol", 41, ("low",)),
+        ModelPolicy("gpt-7-luna", "luna", 20, ("low", "high")),
+    )
+    request = ResolutionRequest("write", "simple")
+    assert resolve_agent_selection(
+        request, classes=classes, models=models,
+        available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
+    ).model == "gpt-6.10-sol"
+    assert resolve_agent_selection(
+        ResolutionRequest("write", "complex"), classes=classes, models=models,
+        available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
+    ).model == "gpt-6.2-sol"
+    assert resolve_agent_selection(
+        request, classes=classes, models=models,
+        available_models={model.model_id for model in models},
+    ).model == "gpt-7-luna"
+
+
 def test_agent_base_args_enforces_catalog_and_class_reasoning() -> None:
     sol = agent_base_args("gpt-6-sol", "high")
     assert sol[:3] == ["--no-daemon", "--model", "gpt-6-sol"]
@@ -1397,7 +1445,7 @@ def test_bound_teamlead_selection_uses_standard_sol_low_for_simple_task() -> Non
     ) == (
         "teamleiterin",
         "persistent",
-        "gpt-6-sol",
+        "gpt-6.2-sol",
         "low",
     )
 
