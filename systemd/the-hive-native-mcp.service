@@ -20,4 +20,4 @@ Restart=on-failure
 RestartSec=5s
 
 [Install]
-WantedBy=multi-user.target
+WantedBy=user@@THE_HIVE_NATIVE_OWNER_UID@.service

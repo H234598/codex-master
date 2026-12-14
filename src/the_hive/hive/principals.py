@@ -358,7 +358,7 @@ class PrincipalRegistry:
             previous = self._native_assignments.get(dispatch_id)
             if previous != record:
                 self._index_native_assignment(record)
-                self._persist()
+            self._persist()
             return record.principals()
 
     def assignment_dispatch(self, principal_id: str) -> str | None:

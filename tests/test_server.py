@@ -30940,12 +30940,12 @@ google_accounts:
         }
         with patch.object(server_module, "_observe_protected_codex_pane") as observe:
             observe.return_value = True
-            accepted = agent_identity_guard(True, summary, pane_process_id=456)
+            accepted = agent_identity_guard(True, summary, pane_process_id=456, protected_agent="a1")
             self.assertTrue(accepted["ok"])
             self.assertEqual(accepted["home_managed_process_count"], 1)
-            observe.assert_called_once_with(123, 456)
+            observe.assert_called_once_with(123, 456, "a1")
             observe.return_value = False
-            rejected = agent_identity_guard(True, summary, pane_process_id=789)
+            rejected = agent_identity_guard(True, summary, pane_process_id=789, protected_agent="a1")
             self.assertEqual(rejected["state"], "blocked_tmux_session_identity_mismatch")
 
     def test_agent_identity_guard_blocks_orphaned_managed_home_process(self) -> None:
@@ -33429,13 +33429,16 @@ google_accounts:
                     side_effect=AgentError("runner_reached"),
                 ) as start_scope,
             ):
+                enter_effect = Mock()
                 with self.assertRaisesRegex(AgentError, "^fleet_home_content_invalid$"):
                     server_module._start_agent_unlocked(
-                        descriptor.agent_id, cwd=str(root), lease=lease
+                        descriptor.agent_id, cwd=str(root), lease=lease,
+                        native_enter_effect=enter_effect,
                     )
 
             lease_guard.assert_called_once_with(descriptor.agent_id, lease)
             start_scope.assert_not_called()
+            enter_effect.assert_not_called()
 
     def test_current_class_materialization_checks_active_roots_before_noop(
         self,

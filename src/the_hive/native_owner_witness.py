@@ -43,6 +43,14 @@ class NativeWitnessProcess:
         return _RECORD.pack(self.pid, self.uid, self.gid)
 
 
+def _pidfd_process(pidfd: int) -> int:
+    with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii") as info:
+        pid = next((line[4:].strip() for line in info if line.startswith("Pid:")), "")
+    if not pid.isascii() or not pid.isdecimal() or not 0 < int(pid) < 2**31:
+        raise NativeBindingError("native_witness_pidfd")
+    return int(pid)
+
+
 def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
     if expected_pid <= 0:
         raise NativeBindingError("native_witness_pidfd")
@@ -53,9 +61,7 @@ def _live_identity(pidfd: int, expected_pid: int) -> tuple[int, int]:
     if descriptor_name not in ("anon_inode:[pidfd]", f"pidfd:[{status.st_ino}]"):
         raise NativeBindingError("native_witness_pidfd")
     # Read pidfd metadata only, never inspect a caller-selected process path.
-    with open(f"/proc/self/fdinfo/{pidfd}", encoding="ascii") as info:
-        pid = next((line[4:].strip() for line in info if line.startswith("Pid:")), None)
-    if pid != str(expected_pid):
+    if _pidfd_process(pidfd) != expected_pid:
         raise NativeBindingError("native_witness_pidfd")
     poller = select.poll()
     poller.register(pidfd, select.POLLIN)
@@ -333,15 +339,23 @@ class HeldNativeG5Scope:
     executable: int | None = None
     presentation_pidfd: int | None = None
 
-    def observes_presentation(self, pane_pid: int) -> bool:
-        if self.executable is None or self.presentation_pidfd is None or pane_pid == self.requester.pid:
-            return False
-        self.verify_executable(self.executable)
+    def verify_presentation_scope(self, pane_pid: int) -> None:
+        if self.presentation_pidfd is None or pane_pid == self.requester.pid:
+            raise NativeBindingError("native_witness_presentation")
+        self.verify(self.requester)
         expected = _live_identity(self.presentation_pidfd, pane_pid)
         group = _read_kernel_membership(None, f"/proc/{pane_pid}/cgroup", 4096)
         self.verify(self.requester)
-        return (group == b"0::" + self.control_group.encode("ascii") + b"\n"
-                and _live_identity(self.presentation_pidfd, pane_pid) == expected)
+        if (group != b"0::" + self.control_group.encode("ascii") + b"\n"
+                or _live_identity(self.presentation_pidfd, pane_pid) != expected):
+            raise NativeBindingError("native_witness_presentation_scope")
+
+    def observes_presentation(self, pane_pid: int) -> bool:
+        if self.executable is None:
+            return False
+        self.verify_executable(self.executable)
+        self.verify_presentation_scope(pane_pid)
+        return True
 
     def observes_codex_home(self, expected: bytes) -> bool:
         if self.executable is None:
@@ -514,6 +528,8 @@ def register_transferred_g5_launch(
                     held, executable=received[2],
                     presentation_pidfd=received[3] if len(received) == 4 else None,
                 )
+                if held.presentation_pidfd is not None:
+                    held.verify_presentation_scope(_pidfd_process(held.presentation_pidfd))
                 _live_identity(owner.pidfd, owner.pid)
                 launch.enter_context(registry.supervise(requester=requester, owner=owner))
                 _send_pin_record(connection, requester, deadline)
@@ -646,9 +662,9 @@ class NativeLaunchRegistrar:
             return None
         return self.open_channel.observe_codex_home(pid, home)
 
-    def observe_codex_pane(self, original_pid: int, pane_pid: int) -> bool:
+    def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
-                and self.open_channel.observe_codex_pane(original_pid, pane_pid))
+                and self.open_channel.observe_codex_pane(original_pid, pane_pid, home))
 
     def confirm(self, original: object) -> None:
         from the_hive.native_original import NativeOriginal
@@ -657,9 +673,11 @@ class NativeLaunchRegistrar:
             raise NativeBindingError("native_witness_original_unavailable")
         if self.supervisor.uid != 0:
             raise NativeBindingError("native_witness_not_root")
-        if (self.codex_payload is not None
-                and not os.path.samestat(self.codex_payload.checked_stat(), os.fstat(original.executable))):
-            raise NativeBindingError("native_witness_original_executable")
+        if self.codex_payload is not None:
+            if original.presentation_pidfd is None:
+                raise NativeBindingError("native_witness_presentation")
+            if not os.path.samestat(self.codex_payload.checked_stat(), os.fstat(original.executable)):
+                raise NativeBindingError("native_witness_original_executable")
         received: list[int] = []
         deadline = time.monotonic() + _DEADLINE_SECONDS
         try:
@@ -887,10 +905,21 @@ class NativeRegistrationChannelFactory:
         phase = self._observe_process(b"obs2", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid)
         return {b"home": True, b"othr": False}.get(phase)
 
-    def observe_codex_pane(self, original_pid: int, pane_pid: int) -> bool:
+    def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         if not all(type(pid) is int and 0 < pid < 2**31 for pid in (original_pid, pane_pid)):
             return False
-        return self._observe_process(b"pan2", _PANE_OBSERVATION.pack(original_pid, pane_pid), pane_pid) == b"pane"
+        try:
+            with ExitStack() as held:
+                original = os.pidfd_open(original_pid, 0)
+                held.callback(os.close, original)
+                identity = _live_identity(original, original_pid)
+                if self.observe_codex_home(original_pid, home) is not True:
+                    return False
+                request = _PANE_OBSERVATION.pack(original_pid, pane_pid)
+                return (self._observe_process(b"pan2", request, pane_pid) == b"pane"
+                        and _live_identity(original, original_pid) == identity)
+        except (NativeBindingError, OSError, ValueError):
+            return False
 
     def _observe_process(self, operation: bytes, observation: bytes, pid: int) -> bytes | None:
         received: list[int] = []

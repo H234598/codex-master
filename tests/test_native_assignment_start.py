@@ -162,11 +162,12 @@ def test_native_assignment_runs_only_under_the_exact_claimed_lease(
             enter_effect.assert_not_called()
         else:
             assert start(pending, fresh_lease, **args)["status"] == "started"
-            enter_effect.assert_called_once_with()
+            enter_effect.assert_not_called()
             launcher.assert_called_once_with(
                 "a1", str(tree), "Bound canary", lease=fresh_lease,
                 model="gpt-6-sol", model_reasoning_effort="high",
                 agent_class="spezialistin", native_target=target,
+                native_enter_effect=enter_effect,
             )
     finally:
         admission_runtime._EXECUTION.reset(token)

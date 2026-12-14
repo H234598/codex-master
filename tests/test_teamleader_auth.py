@@ -111,6 +111,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
         registrar = NativeLaunchRegistrar(
             NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
         )
+        inventory = server.current_agent_inventory()
         first, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
         with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
             for peer_env, managed, allowed in (
@@ -123,6 +124,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                 with (
                     self.subTest(peer_env_matches=peer_env == {"CODEX_HOME": str(home)}, managed=managed),
                     patch.object(server, "codex_home_context", return_value={"home_kind": "main_home"}),
+                    patch.object(server, "effective_observation_inventory", return_value=(inventory, True)),
                     patch.object(server, "read_hive_principals", return_value={
                         digest: {"class": "koenigin", "agent_id": None},
                     }),
@@ -135,10 +137,43 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                     self.assertIs(status["authorized"], allowed)
                     read_env.assert_called_with(Path("/proc") / str(proof.process.pid))
                     if allowed:
-                        ancestry.assert_called_with(start_pid=proof.process.pid)
+                        ancestry.assert_called_with(start_pid=proof.process.pid, inventory=inventory)
                         admin.assert_called_once()
                     else:
                         admin.assert_not_called()
+
+    @unittest.skipIf(os.geteuid() == 0, "needs a real nonprivileged MCP requester")
+    def test_cold_supervised_fleet_teamlead_uses_read_only_inventory(self) -> None:
+        import socket
+        from types import SimpleNamespace
+        from the_hive.native_owner_witness import pin_native_mcp_requester
+
+        home = server.active_codex_home_path()
+        digest = server.teamleader_principal_digest(home)
+        inventory = SimpleNamespace(agent_ids=("q1",))
+        first, second = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
+            token = server._SUPERVISED_MCP_REQUESTER.set((proof, first))
+            try:
+                with (
+                    patch.object(server, "effective_observation_inventory", return_value=(inventory, True)) as observe,
+                    patch.object(server, "current_agent_inventory",
+                                 side_effect=AssertionError("unscoped inventory read")),
+                    patch.object(server, "agent_config", return_value={"home": home}) as lookup,
+                    patch.object(server, "read_proc_environ", return_value={"CODEX_HOME": str(home)}),
+                    patch.object(server, "read_proc_status",
+                                 return_value={"Uid": str(os.geteuid()), "PPid": "1"}),
+                    patch.object(server, "read_hive_principals", return_value={
+                        digest: {"class": "teamleiterin", "agent_id": "q1"},
+                    }),
+                ):
+                    self.assertEqual(server.master_tool_access_status()["principal_class"], "teamleiterin")
+                    self.assertEqual(lookup.call_count, 2)
+                    lookup.assert_called_with("q1", inventory)
+                    observe.return_value = (None, False)
+                    self.assertFalse(server.master_tool_access_status()["authorized"])
+            finally:
+                server._SUPERVISED_MCP_REQUESTER.reset(token)
 
     def test_legacy_registry_migration_keeps_only_current_default_home(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

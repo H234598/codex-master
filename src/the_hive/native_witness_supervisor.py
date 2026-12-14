@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
+import errno
 import os
 import selectors
 import socket
@@ -136,23 +137,32 @@ class NativeWitnessSupervisor:
             self._mcp_ingress = _McpIngress(listener, replace(authority, directory=directory),
                                              launch, held.pop_all())
 
-    def _accept_mcp(self, ingress: _McpIngress) -> None:
+    @staticmethod
+    def _accept(listener: socket.socket) -> socket.socket | None:
         try:
-            connection, _ = ingress.listener.accept()
+            connection, _ = listener.accept()
+            return connection
         except BlockingIOError:
+            return None
+        except OSError as exc:
+            if exc.errno not in {errno.EMFILE, errno.ENFILE, errno.ENOBUFS, errno.ENOMEM}:
+                raise
+            time.sleep(0.05)
+            return None
+
+    def _accept_mcp(self, ingress: _McpIngress) -> None:
+        connection = self._accept(ingress.listener)
+        if connection is None:
             return
         try:
             with connection, pin_native_mcp_requester(connection, uid=ingress.authority.uid) as peer:
                 with ExitStack() as lifetime:
-                    try:
-                        control, owner = lifetime.enter_context(ingress.launch(connection, peer))
-                    except OSError:
-                        return  # A failed child start must not retire existing MCP owners.
+                    control, owner = lifetime.enter_context(ingress.launch(connection, peer))
                     peer.revalidate(connection)
                     self.add_owner(control, owner=owner, authority=ingress.authority)
                     self._owners[owner.pid].held.callback(lifetime.pop_all().close)
-        except NativeBindingError:
-            pass  # Never start an owner for an unresolved original requester.
+        except (NativeBindingError, OSError):
+            pass  # Rejection or resource exhaustion affects only this new connection.
 
     def _retire(self, item: _Registration) -> None:
         if self._registrations.get(item.scope.requester.pid) is item:
@@ -203,8 +213,10 @@ class NativeWitnessSupervisor:
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.pending is not None:
-            self._close_control(owner)
-            return
+            if owner.expires > time.monotonic():
+                self._close_control(owner)
+                return
+            self._discard_pending(owner)
         try:
             fresh = offer_registration_channel(
                 owner.control, owner=owner.process,
@@ -249,9 +261,8 @@ class NativeWitnessSupervisor:
             connection.close()  # No reply and no live registration.
 
     def _accept_witness(self) -> None:
-        try:
-            connection, _ = self._listener.accept()
-        except BlockingIOError:
+        connection = self._accept(self._listener)
+        if connection is None:
             return
         if (len(self._witnesses) >= _WITNESS_BACKLOG
                 or not self._registry.accepts_requester(connection)):

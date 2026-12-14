@@ -3020,9 +3020,10 @@ def normalized_compare_path(path: Path) -> Path:
         return expanded.absolute()
 
 
-def codex_home_context() -> dict[str, Any]:
+def codex_home_context(*, inventory: InventorySnapshot | None = None) -> dict[str, Any]:
     raw_codex_home = os.environ.get("CODEX_HOME")
-    classification = classify_codex_home(raw_codex_home)
+    classification = (classify_codex_home(raw_codex_home, inventory=inventory)
+                      if inventory is not None else classify_codex_home(raw_codex_home))
 
     return {
         "name": "codex_home_context",
@@ -3036,7 +3037,9 @@ def codex_home_context() -> dict[str, Any]:
     }
 
 
-def classify_codex_home(raw_codex_home: str | None) -> dict[str, Any]:
+def classify_codex_home(
+    raw_codex_home: str | None, *, inventory: InventorySnapshot | None = None,
+) -> dict[str, Any]:
     active_home = (
         Path(raw_codex_home).expanduser() if raw_codex_home else Path.home() / ".codex"
     )
@@ -3044,7 +3047,8 @@ def classify_codex_home(raw_codex_home: str | None) -> dict[str, Any]:
     default_home_cmp = normalized_compare_path(Path.home() / ".codex")
 
     matched_agent = None
-    inventory = current_agent_inventory()
+    if inventory is None:
+        inventory = current_agent_inventory()
     for agent in inventory.agent_ids:
         cfg = agent_config(agent, inventory)
         if active_home_cmp == normalized_compare_path(cfg["home"]):
@@ -3960,6 +3964,7 @@ def managed_home_in_process_ancestry(
     *,
     start_pid: int | None = None,
     proc_root: Path = Path("/proc"),
+    inventory: InventorySnapshot | None = None,
 ) -> bool | None:
     pid = os.getppid() if start_pid is None else start_pid
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -3988,12 +3993,13 @@ def managed_home_in_process_ancestry(
         if env is None:
             return None
         configured_home = env.get("CODEX_HOME")
-        if (
-            configured_home
-            and classify_codex_home(configured_home)["home_kind"]
-            == "managed_agent_home"
-        ):
-            return True
+        if configured_home:
+            classification = (
+                classify_codex_home(configured_home, inventory=inventory)
+                if inventory is not None else classify_codex_home(configured_home)
+            )
+            if classification["home_kind"] == "managed_agent_home":
+                return True
         if parent <= 0:
             return False
         pid = parent
@@ -4029,7 +4035,7 @@ def read_supervised_mcp_requester_home(
 
 
 def _supervised_mcp_home(
-    proof: NativeMcpRequester, connection: Socket,
+    proof: NativeMcpRequester, connection: Socket, *, inventory: InventorySnapshot,
 ) -> tuple[Path, bool] | None:
     from the_hive.native_original import NativeBindingError
 
@@ -4040,7 +4046,7 @@ def _supervised_mcp_home(
         active_home = active_codex_home_path()
         if normalized_compare_path(peer_home) != active_home:
             return None
-        ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid)
+        ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid, inventory=inventory)
         proof.revalidate(connection)
         if ancestry is not None and active_codex_home_path() == active_home:
             return active_home, ancestry
@@ -4051,7 +4057,8 @@ def _supervised_mcp_home(
 
 def master_tool_access_status() -> dict[str, Any]:
     requester = _SUPERVISED_MCP_REQUESTER.get()
-    bound = _supervised_mcp_home(*requester) if requester else None
+    inventory = effective_observation_inventory()[0] if requester else None
+    bound = _supervised_mcp_home(*requester, inventory=inventory) if requester and inventory is not None else None
     if requester is not None and bound is None:
         # The registrar attests new native processes, not the MCP caller.
         return {
@@ -4061,7 +4068,7 @@ def master_tool_access_status() -> dict[str, Any]:
             "visible_tool_count": 0,
             "raw_output": "not_returned",
         }
-    context = codex_home_context()
+    context = codex_home_context(inventory=inventory) if inventory is not None else codex_home_context()
     principal_class: str | None = None
     active_home, ancestry_managed = (
         bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
@@ -14289,14 +14296,17 @@ def pool_home_processes(
     return sorted(processes, key=lambda item: item["pid"])
 
 
-def _observe_protected_codex_pane(original_pid: int, pane_pid: int) -> bool:
+def _observe_protected_codex_pane(original_pid: int, pane_pid: int, agent: str) -> bool:
     from the_hive.native_owner_dispatch import current_native_owner
 
     try:
         registrar = current_native_owner().registrar
-        return registrar is not None and registrar.observe_codex_pane(original_pid, pane_pid)
-    except RuntimeError:
-        return False
+        if registrar is not None:
+            home = agent_config(agent)["home"].expanduser().resolve(strict=False)
+            return registrar.observe_codex_pane(original_pid, pane_pid, home)
+    except (AgentError, OSError, RuntimeError):
+        pass
+    return False
 
 
 def agent_identity_guard(
@@ -14304,6 +14314,7 @@ def agent_identity_guard(
     process_summary: dict[str, Any],
     *,
     pane_process_id: int | None = None,
+    protected_agent: str | None = None,
 ) -> dict[str, Any]:
     process_count = process_summary.get("process_count")
     external_process_count = process_summary.get("external_process_count")
@@ -14335,10 +14346,13 @@ def agent_identity_guard(
             pane_process_identity_match = pane_process_id in managed_process_ids
             roots = process_summary.get("managed_root_process_ids")
             if (
-                not pane_process_identity_match and managed_process_count == 1
-                and type(roots) is list and len(roots) == 1 and roots[0] in managed_process_ids
+                not pane_process_identity_match and protected_agent is not None
+                and managed_process_count == 1 and type(roots) is list
+                and len(roots) == 1 and roots[0] in managed_process_ids
             ):
-                pane_process_identity_match = _observe_protected_codex_pane(roots[0], pane_process_id)
+                pane_process_identity_match = _observe_protected_codex_pane(
+                    roots[0], pane_process_id, protected_agent,
+                )
         else:
             pane_process_identity_match = False
     if not counts_available:
@@ -14398,7 +14412,7 @@ def require_managed_tmux_session(
         if "managed_process_ids" in summary
         else None
     )
-    guard = agent_identity_guard(True, summary, pane_process_id=pane_process_id)
+    guard = agent_identity_guard(True, summary, pane_process_id=pane_process_id, protected_agent=agent)
     if (
         not guard.get("ok")
         and summary.get("process_count") == 1
@@ -14896,6 +14910,7 @@ def _start_agent_unlocked(
     replacement_reservation_id: str | None = None,
     confirm_home_refresh: bool = False,
     native_target: _NativeCodexAssignmentTarget | None = None,
+    native_enter_effect: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
@@ -15316,12 +15331,10 @@ def _start_agent_unlocked(
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
+            effect_started = False
             try:
                 if producer_revalidate is not None:
                     producer_revalidate()
-                tracked_worktree_use = _bind_tracked_g5_start(
-                    tracked_worktree_use, g5_scope,
-                )
                 if managed_codex:
                     project_fd = os.open(start_cwd, os.O_RDONLY | os.O_DIRECTORY
                                          | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -15349,6 +15362,10 @@ def _start_agent_unlocked(
                             native_target.require_matching_write_roots(
                                 native_admission.scope.paths, project_fd=project_fd,
                             )
+                        tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                        if native_enter_effect is not None:
+                            native_enter_effect()
+                        effect_started = True
                         original, native_started_at_utc = _release_timed_native_scope(
                             g5_runtime.cgroup_adapter, g5_scope,
                             executable=runner_target.fd, project=project_fd,
@@ -15370,12 +15387,16 @@ def _start_agent_unlocked(
                         close_runner_execution_fd(agent)
                     cp = subprocess.CompletedProcess(args=(), returncode=0)
                 else:
+                    tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                    effect_started = True
                     cp = run_tmux(
                         [*tmux_prefix, "send-keys", "-t", session,
                          f"cd {shlex.quote(str(start_cwd))} && exec {command}", "Enter"],
                         check=False)
             except Exception:
                 _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                if not effect_started:
+                    _abort_tracked_worktree_use_before_spawn(tracked_worktree_use, producer_tmpdir)
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
@@ -20465,7 +20486,7 @@ def status_agent(
         else None
     )
     identity_guard = agent_identity_guard(
-        running, process_summary, pane_process_id=session_pid
+        running, process_summary, pane_process_id=session_pid, protected_agent=agent,
     )
     if tmux_routing_unavailable:
         identity_guard = {
@@ -20643,6 +20664,7 @@ def require_invocation_status(
         running,
         process_summary,
         pane_process_id=pane_process_identity,
+        protected_agent=agent,
     )
     # A few embedders expose only the historical process_count field.  The
     # real scanner always emits the complete managed/external fields; accept
@@ -21861,6 +21883,7 @@ def _usage_watchdog_agent_unlocked(
             pane_process_id=(
                 pane_pid(session) if "managed_process_ids" in process_summary else None
             ),
+            protected_agent=agent,
         )
         if not identity_guard["ok"]:
             base["identity_guard"] = identity_guard
@@ -28165,6 +28188,7 @@ def doctor() -> dict[str, Any]:
             observed_running is True,
             process_summary,
             pane_process_id=pane_process_id,
+            protected_agent=agent,
         )
         if observed_running is None:
             identity_guard.update(ok=False, state="tmux_routing_unavailable")
@@ -40447,6 +40471,7 @@ def applet_agent_observation(
         running,
         process_summary,
         pane_process_id=pane_process_id,
+        protected_agent=agent,
     )
     identity_verified = identity_guard.get("ok") is True
     identity_state = (
@@ -46247,13 +46272,11 @@ def _start_admitted_native_codex_assignment(
     if not target.matches_home(home.lstat()):
         raise AgentError("native_assignment_home_changed")
     target.require_matching_auth(home)
-    if enter_effect is not None:
-        enter_effect()
     return _start_agent_unlocked(
         agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
         model=admission.resource.model_id,
         model_reasoning_effort=reasoning_effort, agent_class=agent_class,
-        native_target=target,
+        native_target=target, native_enter_effect=enter_effect,
     )
 
 
@@ -46421,7 +46444,8 @@ def _server_runtime_process_gate(admission: Any) -> RuntimeGateDecision:
         summary = agent_home_process_summary(descriptor.agent_id)
         running = tmux_alive(descriptor.session)
         pane_process_id = pane_pid(descriptor.session) if running else None
-        guard = agent_identity_guard(running, summary, pane_process_id=pane_process_id)
+        guard = agent_identity_guard(running, summary, pane_process_id=pane_process_id,
+                                     protected_agent=descriptor.agent_id)
     except (AgentError, OSError, RuntimeError, ValueError):
         return _runtime_decision(False, "process_gate_unavailable")
     return _runtime_decision(

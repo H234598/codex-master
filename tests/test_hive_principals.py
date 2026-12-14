@@ -204,6 +204,26 @@ def test_registry_persists_principals_and_bindings(tmp_path: Path) -> None:
     assert second.public_bindings()[0]["binding_id"] == "bind-one"
 
 
+def test_native_assignment_retry_repeats_durable_state_publication(tmp_path, monkeypatch):
+    state = HiveStateStore(tmp_path / "hive")
+    owner = PrincipalRegistry(state)
+    owner.create(principal("godbee-main", "gottbiene", None, None))
+    owner.create(principal("queen-repo", "koenigin", "godbee-main", "repo-one"))
+    options = dict(queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-one", agent_id="a1")
+    roles = owner.register_native_assignment_roles(**options)
+    reopened = PrincipalRegistry(state)
+    calls = []
+    persist = reopened._persist
+
+    def track_persist():
+        calls.append(True)
+        persist()
+
+    monkeypatch.setattr(reopened, "_persist", track_persist)
+    assert reopened.register_native_assignment_roles(**options) == roles
+    assert calls == [True]
+
+
 def test_native_assignment_roles_preserve_declarations_and_fence_execution(tmp_path):
     """A second runtime must see the same roles without altering the declared root."""
     state = HiveStateStore(tmp_path / "hive")
