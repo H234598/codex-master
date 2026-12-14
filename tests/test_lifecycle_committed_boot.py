@@ -1,6 +1,7 @@
 """Private disk fixtures for the quiescent Host/State/Witness boot CAS."""
 
 from copy import deepcopy
+from contextlib import ExitStack
 from dataclasses import asdict, dataclass, replace
 import json
 import os
@@ -10,11 +11,35 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive.hive import config, lifecycle_boot, lifecycle_owner as owner, repositories, state
+from the_hive.hook_session_pin_store import _binding_name
+from the_hive.native_registry import empty_registry
 from the_hive.hive.lifecycle_owner import digest, encode
 from the_hive.hive.lifecycle_boot_observations import _BootObservations
 from the_hive import worktree_lifecycle as lifecycle
 from the_hive.runtime_process import G5ScopeIdentity
 from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _STATE_PATH, WorktreeLifecycleStore
+
+
+def test_native_certificate_keeps_one_pin_directory_open(tmp_path):
+    registry = tmp_path / "native.json"
+    registry.write_bytes(encode(empty_registry()))
+    pin_root = tmp_path / "pins"
+    pin_root.mkdir()
+    sessions = ("first", "second")
+    for session in sessions:
+        (pin_root / _binding_name(session)).write_bytes(session.encode())
+    pins = SimpleNamespace(
+        _store=SimpleNamespace(state_root=pin_root),
+        session_ids=lambda: sessions,
+        revalidate=lambda: None,
+    )
+
+    with ExitStack() as stack:
+        inputs, pin, _, _, certificate = owner._capture_native_inputs(registry, pins, stack)
+        assert len(inputs) == len(certificate["files"]) == 3
+        assert all(value.parent is pin for value in inputs[1:])
+        for value in inputs:
+            value.revalidate()
 
 
 def test_approved_mount_pairs_are_accounted_for_when_regular_checks_pass():

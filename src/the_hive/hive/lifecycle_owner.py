@@ -621,33 +621,34 @@ def _capture_native_inputs(native_registry_path, pins, stack):
     inputs = []
     observations = []
 
-    def read(path):
-        parent = _open_data_directory(path.parent)
-        stack.callback(parent.close)
+    def read(parent, path):
         value = _SourceInput(parent, path.name)
         stack.callback(value.close)
         inputs.append(value)
         observations.append({"path": str(path), "stamp": _native_stamp(os.fstat(value.fd)), "digest": digest(value.content)})
         return value.content
 
-    raw = read(native_registry_path)
+    native_parent = _open_data_directory(native_registry_path.parent)
+    stack.callback(native_parent.close)
+    raw = read(native_parent, native_registry_path)
     try:
         native = json.loads(raw)
         if normalize_registry(native) != native:
             raise ValueError("noncanonical Native state")
     except (TypeError, ValueError) as exc:
         raise HiveStateError("lifecycle_native_source_invalid") from exc
-    for session in sorted(pins.session_ids()):
-        read(pins._store.state_root / _binding_name(session))
-    directory = _open_data_directory(pins._store.state_root)
+    pin_root = pins._store.state_root
+    directory = _open_data_directory(pin_root)
     stack.callback(directory.close)
+    for session in sorted(pins.session_ids()):
+        read(directory, pin_root / _binding_name(session))
     info = os.fstat(directory.fd)
     pins.revalidate()
     certificate = {
-        "files": observations, "pin_root": str(pins._store.state_root),
+        "files": observations, "pin_root": str(pin_root),
         "pin_identity": _native_stamp(info)[:5],
         "pin_stamp": [info.st_mtime_ns, info.st_ctime_ns],
-        "native_parent": _native_stamp(os.fstat(inputs[0].parent.fd))[:5],
+        "native_parent": _native_stamp(os.fstat(native_parent.fd))[:5],
     }
     return inputs, directory, tuple(certificate["pin_stamp"]), digest(certificate), certificate
 
