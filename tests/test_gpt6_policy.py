@@ -64,19 +64,22 @@ def test_teamlead_resolves_qualified_sol_with_task_based_effort(
         models=models,
         available_models={model.model_id for model in models},
     )
-    assert (decision.model, decision.reasoning) == ("gpt-6-sol", expected_reasoning)
+    assert (decision.model, decision.reasoning) == ("gpt-6.2-sol", expected_reasoning)
 
 
 def test_teamlead_refuses_other_available_models_when_qualified_sol_is_missing():
     classes, models = _catalogs()
     request = ResolutionRequest("write", "simple", requested_class="teamleiterin")
 
-    with pytest.raises(ValueError, match="^required_model_unavailable:gpt-6-sol$"):
+    with pytest.raises(
+        ValueError,
+        match=r"^required_model_unavailable:gpt-6-sol,gpt-6\.1-sol,gpt-6\.2-sol$",
+    ):
         resolve_agent_selection(
             request,
             classes=classes,
             models=models,
-            available_models={model.model_id for model in models} - {"gpt-6-sol"},
+            available_models={model.model_id for model in models if model.family != "sol"},
         )
 
 
@@ -100,7 +103,7 @@ def test_teamlead_refuses_explicit_sol_effort_above_its_class():
 
 
 def test_gpt6_limit_status_preserves_model_and_uses_main_pool():
-    for model_id in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6-astra"):
+    for model_id in ("gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-6-astra"):
         assert limit_model_pool(model_id) == "default_agent_model"
         assert (
             model_from_status_text(f"Session model: {model_id}. Weekly limit reached")

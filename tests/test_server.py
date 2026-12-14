@@ -22662,7 +22662,10 @@ google_accounts:
         )
         with (
             server_module.temporary_agent_inventory(inventory),
-            attested_codex_model_reader_for_test("d254-offer-a1"),
+            attested_codex_model_reader_for_test(
+                "d254-offer-a1",
+                model_ids=("gpt-6-luna", "gpt-6-sol", "gpt-6.2-sol"),
+            ),
         ):
             result = call_tool(
                 "agent_selection_options",
@@ -22682,9 +22685,10 @@ google_accounts:
                 {
                     "class": "teamleiterin",
                     "lifecycle": "persistent",
-                    "model": "gpt-6-sol",
+                    "model": model,
                     "reasoning": reasoning,
                 }
+                for model in ("gpt-6-sol", "gpt-6.2-sol")
                 for reasoning in ("low", "medium", "high", "xhigh")
             ],
         )
