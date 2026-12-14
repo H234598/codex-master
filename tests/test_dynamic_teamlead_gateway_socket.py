@@ -71,6 +71,53 @@ def test_gateway_relays_one_fixed_start_through_existing_control(
     assert calls == ["one argument-free start"]
 
 
+def test_gateway_prepares_only_during_its_one_start(kernel_peer, gateway_pair):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+    calls = []
+
+    class RootExchange:
+        def call_start_dynamic_teamlead(self):
+            calls.append("start")
+            return 2, "started", "none"
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(
+            serve_gateway_socket_start_once,
+            gateway,
+            kernel_peer,
+            SystemBusDynamicTeamleadStartControl(RootExchange()),
+            deadline_ns=deadline,
+        )
+        with lease_gateway_socket_start_control(
+            client, kernel_peer, deadline_ns=deadline, prepare=lambda: calls.append("prepare")
+        ) as control:
+            assert calls == []
+            assert control.start_dynamic_teamlead()["status"] == "started"
+            assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        future.result(2)
+    assert calls == ["prepare", "start"]
+
+
+def test_gateway_sends_nothing_when_preparation_fails(kernel_peer, gateway_pair):
+    client, gateway = gateway_pair
+    deadline = monotonic_ns() + 2_000_000_000
+    attempts = []
+
+    def prepare():
+        attempts.append(True)
+        raise GatewaySocketError("start_usage_unavailable")
+
+    with lease_gateway_socket_start_control(
+        client, kernel_peer, deadline_ns=deadline, prepare=prepare
+    ) as control:
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+    assert attempts == [True]
+    with pytest.raises(BlockingIOError):
+        gateway.recv(2, socket.MSG_DONTWAIT)
+
+
 @pytest.mark.parametrize("acknowledgement", (b"\x02\x03", b"\x02\x00", None))
 def test_gateway_stays_available_until_the_bound_client_acknowledges(
     kernel_peer, gateway_pair, acknowledgement

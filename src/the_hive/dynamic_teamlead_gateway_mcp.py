@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -180,9 +181,16 @@ def lease_installed_gateway_start_control() -> Iterator[
                 socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             )
             _connect_gateway(runtime, endpoint, binding.deadline_ns)
+            prepare = None
+            if binding.probe_request_id is not None:
+                from the_hive.dynamic_teamlead_model_evidence import prepare_start_model_evidence
+
+                prepare = partial(
+                    prepare_start_model_evidence, binding.probe_request_id, binding.deadline_ns
+                )
             control = lease.enter_context(
                 lease_gateway_socket_start_control(
-                    endpoint, binding.gateway, deadline_ns=binding.deadline_ns
+                    endpoint, binding.gateway, deadline_ns=binding.deadline_ns, prepare=prepare
                 )
             )
         except (OSError, ValueError):

@@ -1,0 +1,153 @@
+"""Prepare evidence only for the already-qualified GPT1/Sol Gateway request."""
+
+from datetime import UTC, datetime
+from hashlib import sha256
+import os
+from pathlib import Path
+import pwd
+import stat
+import subprocess
+from time import monotonic_ns
+
+from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+from the_hive.hive.hourly_probe import read_probe_gate
+from the_hive.usage_snapshot import (
+    ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+    UsageEvidenceV2,
+    current_account_quota,
+    find_model_invocability,
+    read_usage_evidence_v2,
+)
+
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-dd08979b"
+_CLI_PACKAGE_SHA256 = "b95a468148cc4a5bf85f6f2d529f3899ea9edf41bc56f192a83294de52db7318"
+_PUBLISHER = "codex-usage.service"
+_HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
+_ACCOUNT = "GPT1"
+_MODEL = "gpt-6-sol"
+
+
+def _snapshot() -> tuple[UsageEvidenceV2, bool]:
+    now = datetime.now(UTC)
+    evidence = read_usage_evidence_v2(clock=lambda: now)
+    authorities = [
+        item for item in evidence.pool_authorities if item.account_id == _ACCOUNT
+    ]
+    if (
+        current_account_quota(evidence, account_id=_ACCOUNT, now=now) is None
+        or len(authorities) != 1
+        or authorities[0].provider != "openai"
+        or authorities[0].hive_available is not True
+        or "sol" not in authorities[0].allowed_model_families
+        or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
+    ):
+        raise GatewaySocketError("start_usage_unavailable")
+    capability = find_model_invocability(
+        evidence, account_id=_ACCOUNT, model_id=_MODEL, runner_id="codex_cli", now=now
+    )
+    if capability is not None and not (
+        capability.catalog_visible
+        and capability.meter_visible
+        and capability.runner_invocable
+        and capability.supported_in_api
+    ):
+        raise GatewaySocketError("start_model_unavailable")
+    return evidence, capability is not None
+
+
+def _usage_python(home: Path) -> Path:
+    release = home / _CLI_RELEASE
+    info = release.lstat()
+    if (
+        not stat.S_ISDIR(info.st_mode)
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or info.st_uid != os.geteuid()
+        or release.resolve(strict=True) != release
+    ):
+        raise GatewaySocketError("start_usage_cli_unavailable")
+    site = release / "lib/python3.15/site-packages"
+    if any(site.glob("*.pth")):
+        raise GatewaySocketError("start_usage_cli_unavailable")
+    package = site / "codex_usage"
+    digest = sha256()
+    for path in sorted(package.rglob("*.py")):
+        if path.resolve(strict=True) != path:
+            raise GatewaySocketError("start_usage_cli_unavailable")
+        digest.update(str(path.relative_to(package)).encode() + b"\0")
+        digest.update(sha256(path.read_bytes()).digest())
+    if digest.hexdigest() != _CLI_PACKAGE_SHA256:
+        raise GatewaySocketError("start_usage_cli_unavailable")
+    python = release / "bin/python"
+    if python.resolve(strict=True) != Path("/usr/bin/python3.15"):
+        raise GatewaySocketError("start_usage_cli_unavailable")
+    return python
+
+
+def _run(
+    arguments: list[str], home: Path, deadline_ns: int, maximum_seconds: int
+) -> None:
+    remaining = (deadline_ns - monotonic_ns()) / 10**9
+    if remaining <= 1:
+        raise GatewaySocketError("start_evidence_deadline")
+    subprocess.run(
+        arguments,
+        cwd=home,
+        env={
+            "HOME": str(home),
+            "PATH": f"{home}/.local/bin:/usr/bin:/bin",
+            "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}",
+        },
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        timeout=min(maximum_seconds, remaining - 1),
+        check=True,
+    )
+
+
+def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
+    _run(["/usr/bin/systemctl", "--user", "start", unit], home, deadline_ns, 75)
+
+
+def prepare_start_model_evidence(request_id: str, deadline_ns: int) -> None:
+    gate = read_probe_gate()
+    if (
+        gate["allowed"] is not True
+        and gate["reason_code"] != "probe_model_evidence_required"
+    ):
+        raise GatewaySocketError("start_probe_unavailable")
+    evidence, ready = _snapshot()
+    if ready and gate["allowed"] is True:
+        return
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if not ready:
+        if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
+            raise GatewaySocketError("start_usage_producer_unavailable")
+        if deadline_ns - monotonic_ns() <= 65 * 10**9:
+            raise GatewaySocketError("start_evidence_deadline")
+        python = _usage_python(home)
+        _run(
+            [
+                str(python),
+                "-IB",
+                "-X",
+                "pycache_prefix=/dev/null",
+                "-c",
+                "from codex_usage.cli import main; raise SystemExit(main())",
+                "prepare-hive-start-evidence",
+                "--request-id",
+                request_id,
+            ],
+            home,
+            deadline_ns - 30 * 10**9,
+            90,
+        )
+        _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
+        if not _snapshot()[1]:
+            # The first start may have joined a timer job that read before the probe.
+            _start_user_unit(_PUBLISHER, home, deadline_ns - 15 * 10**9)
+            if not _snapshot()[1]:
+                raise GatewaySocketError("start_model_evidence_unpublished")
+    _start_user_unit(_HOURLY_PROBE, home, deadline_ns)
+    if read_probe_gate()["allowed"] is not True or not _snapshot()[1]:
+        raise GatewaySocketError("start_probe_unavailable")

@@ -1,6 +1,6 @@
 """Pass one role-checked MCP action to the independently pinned V2 Gateway."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import os
@@ -91,6 +91,10 @@ def _wait(channel: socket.socket, pidfd: int, interest: int, deadline_ns: int) -
             if (
                 pidfd in flags
                 or not flags.get(channel.fileno(), 0) & interest
+                or (
+                    interest == select.POLLOUT
+                    and flags[channel.fileno()] & (select.POLLERR | select.POLLHUP)
+                )
                 or monotonic_ns() >= deadline_ns
             ):
                 _fail()
@@ -161,11 +165,13 @@ class _GatewayExchange:
         peer: GatewaySocketPeer,
         pidfd: int,
         deadline_ns: int,
+        prepare: Callable[[], None] | None,
     ) -> None:
         self._channel = channel
         self._peer = peer
         self._pidfd = pidfd
         self._deadline_ns = deadline_ns
+        self._prepare = prepare
         self._owner_thread = current_thread()
         self._used = False
 
@@ -173,6 +179,9 @@ class _GatewayExchange:
         if self._used or current_thread() is not self._owner_thread:
             _fail()
         self._used = True
+        if self._prepare is not None:
+            _wait(self._channel, self._pidfd, select.POLLOUT, self._deadline_ns)
+            self._prepare()
         _send(self._channel, self._pidfd, _REQUEST, self._deadline_ns)
         reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
         if reply not in (_STARTED, _UNAVAILABLE):
@@ -185,11 +194,15 @@ class _GatewayExchange:
 
 @contextmanager
 def lease_gateway_socket_start_control(
-    channel: socket.socket, peer: GatewaySocketPeer, *, deadline_ns: int
+    channel: socket.socket,
+    peer: GatewaySocketPeer,
+    *,
+    deadline_ns: int,
+    prepare: Callable[[], None] | None = None,
 ) -> Iterator[SystemBusDynamicTeamleadStartControl]:
     """Borrow the exclusive Gateway connection from the MCP session owner."""
     with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
-        exchange = _GatewayExchange(channel, peer, pidfd, deadline_ns)
+        exchange = _GatewayExchange(channel, peer, pidfd, deadline_ns, prepare)
         try:
             yield SystemBusDynamicTeamleadStartControl(exchange)
         finally:
