@@ -4,6 +4,7 @@ from dataclasses import replace
 from contextlib import nullcontext
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
+import os
 import tomllib
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -20,7 +21,53 @@ from the_hive.admission import (
     create_admission,
 )
 from the_hive.dynamic_pool import AccountPoolBindingV1
+from the_hive.fleet_codex_system_cache import CodexSystemCacheProof
+from the_hive.native_original import NativeBindingError
 from the_hive.usage_snapshot import AccountUsageEvidenceV2, CurrentQuotaV2, PoolAuthorityV2, UsageEvidenceV2
+
+
+def test_protected_start_checks_the_refreshed_cache_against_the_launch_payload(
+    monkeypatch, tmp_path,
+):
+    native = "64551dbab93e744827a5d92c3ec5387d0df1fa0551b7350096c25e711bb4b4e6"
+    refreshed = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+    prior = "1b21bd2c4272569d19125c30345e6b63f90bf4a04fe00e1eece6d81fd7e8ef60"
+    home = tmp_path / "q2"
+    home.mkdir(mode=0o700)
+    agent = SimpleNamespace(agent_id="q2", home=home)
+    checked = Mock()
+    proof = CodexSystemCacheProof(native, refreshed, frozenset({prior}))
+    payload = SimpleNamespace(sha256=native, cache_proof=proof, checked_stat=checked)
+    observed = Mock()
+    monkeypatch.setattr(server, "codex_system_cache_digest", observed)
+    monkeypatch.setattr(server, "native_codex_payload_digest", lambda _fd: native)
+    unwanted_wrapper_lookup = Mock(side_effect=AssertionError("stock wrapper consulted"))
+    monkeypatch.setattr(server, "_managed_codex_wrapper_snapshot", unwanted_wrapper_lookup)
+
+    home_fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        # The same Home must be admitted before the first protected launch and
+        # again after Codex replaces its previously attested cache.
+        for digest in (prior, refreshed):
+            observed.return_value = digest
+            with server._fleet_attested_codex_cache(home_fd, agent, protected_payload=payload) as roots:
+                assert roots == frozenset({"skills/.system"})
+            server._fleet_revalidate_start_codex_cache(agent, home.stat(), home_fd, proof=proof)
+        assert checked.call_count == 4
+        unwanted_wrapper_lookup.assert_not_called()
+
+        payload.cache_proof = None
+        with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+            with server._fleet_attested_codex_cache(home_fd, agent, protected_payload=payload):
+                pytest.fail("unattested new tree was declared opaque")
+
+        payload.cache_proof = proof
+        checked.side_effect = [None, NativeBindingError("native_codex_payload_binding")]
+        with pytest.raises(server.AgentError, match="fleet_home_content_invalid"):
+            with server._fleet_attested_codex_cache(home_fd, agent, protected_payload=payload):
+                pass
+    finally:
+        os.close(home_fd)
 
 
 @pytest.mark.parametrize(

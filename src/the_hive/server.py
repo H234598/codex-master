@@ -406,6 +406,7 @@ if TYPE_CHECKING:
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
     from the_hive.dynamic_pool import DynamicPoolInventoryV1
+    from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
 
 
@@ -15007,10 +15008,7 @@ def _start_agent_unlocked(
                 )
                 if codegraph_state != "configured":
                     raise AgentError("codegraph_config_invalid")
-            _home_stat, existing_runtime_profile = _fleet_managed_home_details(
-                AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None
-            )
-
+        protected_payload: NativeCodexPayload | None = None
         if managed_codex:
             from the_hive.native_owner_dispatch import current_native_owner
 
@@ -15021,6 +15019,14 @@ def _start_agent_unlocked(
             if registrar is None or registrar.codex_payload is None:
                 raise AgentError("native_codex_payload_unavailable")
             protected_payload = registrar.codex_payload
+
+        if managed_fleet_home and descriptor is not None:
+            _home_stat, existing_runtime_profile = _fleet_managed_home_details(
+                AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None,
+                protected_payload=protected_payload,
+            )
+
+        if protected_payload is not None:
             qualified_configured_runner = _managed_codex_configured_binary(
                 agent, managed_home, runner, managed_wrapper_snapshot,
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
@@ -15087,7 +15093,7 @@ def _start_agent_unlocked(
             )
         )
 
-        if managed_codex:
+        if protected_payload is not None:
             _require_managed_codex_daemon_free(managed_home)
             configured = _managed_codex_configured_binary(
                 agent,
@@ -33664,14 +33670,25 @@ def _fleet_gemini_tree_matches(
 
 @contextlib.contextmanager
 def _fleet_attested_codex_cache(
-    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None
+    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> Iterator[frozenset[str]]:
+    from the_hive.native_original import NativeBindingError
+
     error = "fleet_home_content_invalid"
     native_fd = -1
     try:
         cache_digest = codex_system_cache_digest(home_fd)
         if cache_digest is None:
             yield frozenset()
+        elif protected_payload is not None:
+            protected_payload.checked_stat()
+            codex_system_cache_state(
+                agent.agent_id, cache_digest, protected_payload.sha256,
+                proof=protected_payload.cache_proof,
+            )
+            yield frozenset({"skills/.system"})
+            protected_payload.checked_stat()
         else:
             if verified_native is None:
                 wrapper = agent.home / "codex"
@@ -33691,7 +33708,7 @@ def _fleet_attested_codex_cache(
                 raise AgentError(error)
         if codex_system_cache_digest(home_fd) != cache_digest:
             raise AgentError(error)
-    except (CodexSystemCacheError, OSError) as exc:
+    except (CodexSystemCacheError, NativeBindingError, OSError) as exc:
         raise AgentError(error) from exc
     finally:
         if native_fd >= 0:
@@ -33787,6 +33804,7 @@ def _fleet_validate_codex_home_tree(
     home_fd: int, root: Path, agent: AgentDescriptor, expected_files: set[str], *,
     strict_contents: bool, verified_native: Path | None = None,
     retire_q_caches: bool = False,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     if retire_q_caches and (
@@ -33803,7 +33821,7 @@ def _fleet_validate_codex_home_tree(
         if agent.agent_id != f"{agent.series_prefix}1" else contextlib.nullcontext({})
     )
     with shared_runtime as symlinks, _fleet_attested_codex_cache(
-        home_fd, agent, verified_native=verified_native
+        home_fd, agent, verified_native=verified_native, protected_payload=protected_payload,
     ) as system_cache:
         runtime_roots = _FLEET_CODEX_RUNTIME_DIRECTORIES | system_cache
         actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
@@ -33841,6 +33859,7 @@ def _fleet_managed_home_details(
     *,
     entry_name: str | None = None,
     strict_contents: bool,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> tuple[os.stat_result, str | None]:
     home = root / (entry_name or agent.agent_id)
     try:
@@ -33950,7 +33969,10 @@ def _fleet_managed_home_details(
         ):
             raise AgentError("common_policy_generation_stale")
         if agent.runner is RunnerKind.CODEX_CLI:
-            _fleet_validate_codex_home_tree(home_fd, root, agent, expected_files, strict_contents=strict_contents)
+            _fleet_validate_codex_home_tree(
+                home_fd, root, agent, expected_files, strict_contents=strict_contents,
+                protected_payload=protected_payload,
+            )
         else:
             error = "fleet_home_content_invalid"
             actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
