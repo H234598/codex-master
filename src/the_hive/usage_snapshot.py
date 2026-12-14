@@ -56,6 +56,10 @@ _ACTIVE_PRODUCER_IDENTITIES = (
         "0.6.542-a27499c34b7f2b94",
         "a27499c34b7f2b9432ca8837e56a7b4b8e401267bcb357c7691821f5f4e60c38",
     ),
+    (
+        "0.6.542-266ff83c3610a0fd",
+        "266ff83c3610a0fd57ebb5507ba158af365f0e1ada32e2ad6ae4a3c958cc1d84",
+    ),
 )
 _HISTORICAL_PRODUCER_IDENTITIES = (
     (
@@ -77,6 +81,7 @@ _PROVIDER_RE = re.compile(r"^[a-z][a-z0-9-]{0,31}$")
 _MODEL_FAMILY_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 _REASONING_LEVELS = ("low", "medium", "high", "xhigh", "max", "ultra")
 _MODEL_INVOCABILITY_SOURCE = "pool_authority-v3.model_capabilities"
+_MODEL_INVOCABILITY_LIFETIMES = (timedelta(minutes=15), timedelta(hours=1))
 _LIFECYCLES = frozenset(("ephemeral", "session", "persistent"))
 _PAYLOAD_STATUSES = frozenset(
     ("ok", "partial", "error", "login_required", "unknown", "api_key")
@@ -1010,13 +1015,9 @@ def _model_invocability_v1(
             runner_id = _payload_token(raw["runner_id"], 64)
             observed_at = _canonical_timestamp(raw["catalog_observed_at"])
             fresh_until = _canonical_timestamp(raw["catalog_fresh_until"])
-            try:
-                expected_fresh_until = observed_at + timedelta(minutes=15)
-            except OverflowError:
-                return _invalid_model_invocability()
             if (
                 observed_at > issued_at
-                or fresh_until != expected_fresh_until
+                or fresh_until - observed_at not in _MODEL_INVOCABILITY_LIFETIMES
                 or issued_at >= fresh_until
             ):
                 raise _Invalid()
