@@ -247,7 +247,10 @@ def test_existing_write_tool_routes_only_an_explicit_native_assignment(monkeypat
     route.assert_called_once()
 
 
-@pytest.mark.parametrize("outcome", ["escape", "started", "before_callback", "denied", "replaced_lease", "after_callback"])
+@pytest.mark.parametrize("outcome", [
+    "escape", "started", "audit_unconfirmed", "before_callback", "denied",
+    "replaced_lease", "after_callback",
+])
 def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeypatch, tmp_path, outcome):
     from the_hive.dynamic_pool import AccountPoolBindingV1, DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
     from the_hive.hive.admission import create_assignment_admission
@@ -330,7 +333,10 @@ def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeyp
             options["enter_effect"]()
         if outcome == "after_callback":
             raise RuntimeError("simulated launch failure")
-        return {"status": "started", "lease": "private-value"}
+        result = {"status": "started", "lease": "private-value"}
+        if outcome == "audit_unconfirmed":
+            result["assignment_audit"] = "unconfirmed"
+        return result
 
     launch = Mock(side_effect=native_effect)
     monkeypatch.setattr(server, "_start_admitted_native_codex_assignment", launch)
@@ -405,7 +411,9 @@ def test_native_ingress_binds_the_grant_before_forwarding_existing_lease(monkeyp
                 release.assert_not_called()
         else:
             result = server._execute_native_write_assignment("a1", request)
-            assert result["status"] == ("started" if outcome == "started" else "not_started")
+            expected = "started" if outcome in {"started", "audit_unconfirmed"} else "not_started"
+            assert result["status"] == expected
+            assert result.get("assignment_audit") == ("unconfirmed" if outcome == "audit_unconfirmed" else None)
             assert "lease" not in result
             if outcome == "denied":
                 launch.assert_not_called()
@@ -513,8 +521,10 @@ def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(
     current = {"native_assignment_id": "dispatch-new", "started_at_utc": start_time}
     seen = Mock()
     monkeypatch.setattr(server, "record_assignment", seen)
-    server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
+    assert server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
     row = seen.call_args.args[0]
+    seen.side_effect = OSError("audit write unavailable")
+    assert not server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
     assert row["assignment_id"] == "dispatch-new"
     assert row["created_at_utc"] == current["started_at_utc"]
     assert row["model_reasoning_effort"] == "low"

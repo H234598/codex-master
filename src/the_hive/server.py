@@ -15356,10 +15356,6 @@ def _start_agent_unlocked(
         try:
             write_meta(agent, data)
             _start_g5_warmup(g5_runtime)
-            if native_target is not None:
-                _record_started_native_assignment(
-                    agent, data, effective_model, reasoning_effort, agent_class,
-                )
         except Exception:
             _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
             close_runner_execution_fd(agent)
@@ -15380,6 +15376,10 @@ def _start_agent_unlocked(
             "raw_log_max_bytes": MAX_RAW_LOG_BYTES,
             "raw_output": "not_returned",
         }
+        if native_target is not None and not _record_started_native_assignment(
+            agent, data, effective_model, reasoning_effort, agent_class,
+        ):
+            result["assignment_audit"] = "unconfirmed"
         if managed_fleet_home:
             result["codegraph_status"] = codegraph_state
         return result
@@ -23383,19 +23383,24 @@ def sanitize_assignment_record(record: dict[str, Any]) -> dict[str, Any]:
 def _record_started_native_assignment(
     agent: str, meta: Mapping[str, object], model: str, reasoning: str | None,
     agent_class: str | None,
-) -> None:
-    record_assignment({
-        "assignment_id": meta["native_assignment_id"],
-        "created_at_utc": meta["started_at_utc"],
-        "agent": agent,
-        "role": agent_class,
-        "model": model,
-        "model_reasoning_effort": reasoning,
-        "write_policy": "explicit_paths_only",
-        "submitted": True,
-        "prompt_output": "not_returned",
-        "response_output": "not_returned",
-    })
+) -> bool:
+    try:
+        record_assignment({
+            "assignment_id": meta["native_assignment_id"],
+            "created_at_utc": meta["started_at_utc"],
+            "agent": agent,
+            "role": agent_class,
+            "model": model,
+            "model_reasoning_effort": reasoning,
+            "write_policy": "explicit_paths_only",
+            "submitted": True,
+            "prompt_output": "not_returned",
+            "response_output": "not_returned",
+        })
+    except (AgentError, OSError):
+        # The owner already released the process and published its run metadata.
+        return False
+    return True
 
 
 def record_assignment(record: dict[str, Any]) -> None:
@@ -46962,11 +46967,16 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
                     native_start=dataclass_replace(start, enter_effect=enter_effect),
                 )
     effect = result.get("result")
-    return {
-        "status": "started" if isinstance(effect, Mapping) and effect.get("status") == "started" else "not_started",
+    response = {
+        "status": "not_started",
         "agent": agent, "dispatch_id": dispatch_id, "model": target.model_id,
         "reasoning_effort": reasoning, "raw_output": "not_returned",
     }
+    if isinstance(effect, Mapping) and effect.get("status") == "started":
+        response["status"] = "started"
+        if effect.get("assignment_audit") == "unconfirmed":
+            response["assignment_audit"] = "unconfirmed"
+    return response
 
 
 def dispatch_server_hive_assignment(
