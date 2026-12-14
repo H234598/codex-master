@@ -5587,7 +5587,7 @@ def _run_approved_v1_control2_gateway(
     group_id: int,
     *,
     mcp_pidfd: int,
-    manager: _BootSystemdOperations | None = None,
+    manager: _Pid1BootManager,
 ) -> _RootNativeCanaryProof:
     """Keep the Root, Gateway and existing Queen scope for the single trigger."""
     if (
@@ -5597,6 +5597,9 @@ def _run_approved_v1_control2_gateway(
         or type(receipt) is not _activation_journal._V1ActivationConsumption
         or not service._control2_only
         or attempt._observer._host is not service._host
+        or type(manager) is not _Pid1BootManager
+        or manager._observer._host is not service._host
+        or manager._observer._connection is attempt._observer._connection
         or receipt.binding.release is not service._release
         or GLib.MainContext.default().is_owner()
     ):
@@ -5609,7 +5612,9 @@ def _run_approved_v1_control2_gateway(
     )
     if plan.request != source._selection:
         _fail("control2_activation_selection_mismatch")
-    observer = attempt._observer
+    # The agent worker closes its observer as part of completion.
+    # The Boot owner retains the Gateway reference and its connection until exit.
+    observer = manager._observer
     bus_id = observer._read_daemon("GetId", "s", (), deadline)
     if type(bus_id) is not dbus.String:
         _fail("control2_gateway_boot_invalid")
