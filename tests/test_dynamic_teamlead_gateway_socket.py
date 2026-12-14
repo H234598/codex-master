@@ -7,6 +7,7 @@ from time import monotonic_ns
 import pytest
 
 from the_hive import dynamic_teamlead_gateway_mcp as mcp
+from the_hive import dynamic_teamlead_gateway_socket as gateway_socket
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
@@ -73,7 +74,7 @@ def test_gateway_relays_one_fixed_start_through_existing_control(
 
 def test_gateway_prepares_only_during_its_one_start(kernel_peer, gateway_pair):
     client, gateway = gateway_pair
-    deadline = monotonic_ns() + 2_000_000_000
+    deadline = monotonic_ns() + 120_000_000_000
     calls = []
 
     class RootExchange:
@@ -90,21 +91,24 @@ def test_gateway_prepares_only_during_its_one_start(kernel_peer, gateway_pair):
             deadline_ns=deadline,
         )
         with lease_gateway_socket_start_control(
-            client, kernel_peer, deadline_ns=deadline, prepare=lambda: calls.append("prepare")
+            client,
+            kernel_peer,
+            deadline_ns=deadline,
+            prepare=lambda preparation_deadline: calls.append(preparation_deadline),
         ) as control:
             assert calls == []
             assert control.start_dynamic_teamlead()["status"] == "started"
             assert control.start_dynamic_teamlead()["status"] == "unavailable"
         future.result(2)
-    assert calls == ["prepare", "start"]
+    assert calls == [deadline - 60_000_000_000, "start"]
 
 
 def test_gateway_sends_nothing_when_preparation_fails(kernel_peer, gateway_pair):
     client, gateway = gateway_pair
-    deadline = monotonic_ns() + 2_000_000_000
+    deadline = monotonic_ns() + 120_000_000_000
     attempts = []
 
-    def prepare():
+    def prepare(_deadline_ns):
         attempts.append(True)
         raise GatewaySocketError("start_usage_unavailable")
 
@@ -114,6 +118,35 @@ def test_gateway_sends_nothing_when_preparation_fails(kernel_peer, gateway_pair)
         assert control.start_dynamic_teamlead()["status"] == "unavailable"
         assert control.start_dynamic_teamlead()["status"] == "unavailable"
     assert attempts == [True]
+    with pytest.raises(BlockingIOError):
+        gateway.recv(2, socket.MSG_DONTWAIT)
+
+
+@pytest.mark.parametrize("remaining_seconds", [30, 120])
+def test_gateway_reserves_time_for_root_even_when_preparation_overruns(
+    kernel_peer, gateway_pair, monkeypatch, remaining_seconds
+):
+    client, gateway = gateway_pair
+    now = monotonic_ns()
+    deadline = now + remaining_seconds * 10**9
+    attempted = []
+    monkeypatch.setattr(gateway_socket, "monotonic_ns", lambda: now)
+
+    def prepare(prepare_deadline):
+        nonlocal now
+        attempted.append(prepare_deadline)
+        now = prepare_deadline
+
+    with lease_gateway_socket_start_control(
+        client, kernel_peer, deadline_ns=deadline, prepare=prepare
+    ) as control:
+        assert control.start_dynamic_teamlead() == {
+            "schema_version": 2,
+            "status": "unavailable",
+            "reason_code": "dynamic_teamlead_root_control_invalid",
+        }
+        assert control.start_dynamic_teamlead()["status"] == "unavailable"
+    assert attempted == ([deadline - 60_000_000_000] if remaining_seconds == 120 else [])
     with pytest.raises(BlockingIOError):
         gateway.recv(2, socket.MSG_DONTWAIT)
 

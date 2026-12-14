@@ -185,9 +185,7 @@ def lease_installed_gateway_start_control() -> Iterator[
             if binding.probe_request_id is not None:
                 from the_hive.dynamic_teamlead_model_evidence import prepare_start_model_evidence
 
-                prepare = partial(
-                    prepare_start_model_evidence, binding.probe_request_id, binding.deadline_ns
-                )
+                prepare = partial(prepare_start_model_evidence, binding.probe_request_id)
             control = lease.enter_context(
                 lease_gateway_socket_start_control(
                     endpoint, binding.gateway, deadline_ns=binding.deadline_ns, prepare=prepare
