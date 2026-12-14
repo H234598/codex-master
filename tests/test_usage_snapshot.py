@@ -204,27 +204,28 @@ def refresh_current_binding(paths: dict[str, Path]) -> None:
 
 
 @pytest.mark.parametrize(
-    ("status", "remaining", "reset_at", "stale", "short_remaining", "expected", "with_failed_peer"),
+    ("status", "remaining", "reset_at", "stale", "short_remaining", "expected", "with_failed_peer", "generated_at"),
     (
-        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, False),
-        ("partial", 72.0, "2026-09-02T12:00:00Z", False, None, None, False),
-        ("ok", 0.0, "2026-09-02T12:00:00Z", False, None, None, False),
-        ("ok", 72.0, "2026-08-31T12:00:30Z", False, None, None, False),
-        ("ok", 72.0, "2026-09-09T12:00:00Z", False, None, None, False),
-        ("ok", 72.0, "2026-09-07T12:00:01Z", False, None, 72.0, False),
-        ("ok", 72.0, "2026-09-07T12:00:03Z", False, None, None, False),
-        ("ok", 72.0, "2026-09-02T12:00:00Z", True, None, None, False),
-        ("ok", 72.0, "2026-09-02T12:00:00Z", False, 0.0, None, False),
-        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, True),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, False, "2026-08-31T12:00:02Z"),
+        ("partial", 72.0, "2026-09-02T12:00:00Z", False, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 0.0, "2026-09-02T12:00:00Z", False, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-08-31T12:00:30Z", False, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-09T12:00:00Z", False, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-07T12:00:01Z", False, None, 72.0, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-07T12:00:03Z", False, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-07T12:01:01Z", False, None, None, False, "2026-08-31T12:02:00Z"),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", True, None, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, 0.0, None, False, "2026-08-31T12:00:02Z"),
+        ("ok", 72.0, "2026-09-02T12:00:00Z", False, None, 72.0, True, "2026-08-31T12:00:02Z"),
     ),
     ids=(
         "fresh-no-trend", "partial-account", "exhausted", "elapsed", "outside-window",
-        "reset-during-collection", "outside-published-window", "stale",
+        "reset-during-collection", "outside-published-window", "future-publication", "stale",
         "short-window-exhausted", "stale-failed-peer",
     ),
 )
 def test_current_weekly_quota_is_independent_of_missing_forecast(
-    status, remaining, reset_at, stale, short_remaining, expected, with_failed_peer
+    status, remaining, reset_at, stale, short_remaining, expected, with_failed_peer, generated_at
 ) -> None:
     document = {
         "accounts": [
@@ -248,7 +249,7 @@ def test_current_weekly_quota_is_independent_of_missing_forecast(
                 "tracker_evidence": [],
             },
         ],
-        "generated_at": "2026-08-31T12:00:02Z",
+        "generated_at": generated_at,
         "schema_version": 2,
     }
     if short_remaining is not None:
@@ -289,7 +290,8 @@ def test_current_weekly_quota_is_independent_of_missing_forecast(
         evidence, known_account_ids=frozenset({"synthetic-alpha", "synthetic-beta"})
     )
     if stale or reset_at in {
-        "2026-08-31T12:00:30Z", "2026-09-07T12:00:03Z", "2026-09-09T12:00:00Z",
+        "2026-08-31T12:00:30Z", "2026-09-07T12:00:03Z",
+        "2026-09-07T12:01:01Z", "2026-09-09T12:00:00Z",
     }:
         assert display == usage_snapshot.UsageSnapshot(
             (), "unavailable", True, ("usage_unavailable",)

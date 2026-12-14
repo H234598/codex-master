@@ -2615,7 +2615,7 @@ def _payload_v2(
         )
         # A request can begin before the backend sets its first reset boundary.
         # The attested publication bounds collection, without extending quota freshness.
-        latest_window_start = min(generated_at, fresh_until)
+        latest_window_start = min(generated_at, fresh_until, now)
         display_usage = None
         if (
             status in {"ok", "partial"}
