@@ -608,9 +608,11 @@ def _native_assignment_write_roots(
                 raise AgentError("native_assignment_worktree_changed")
             for raw in declared_paths:
                 relative = PurePosixPath(raw)
+                path = cwd / relative
                 if (
                     not raw or not raw.isprintable() or relative.is_absolute()
                     or ".." in relative.parts or relative.as_posix() != raw
+                    or any(character in str(path) for character in "*?[]")
                 ):
                     raise AgentError("native_assignment_filesystem_path_invalid")
                 current = os.dup(fd)
@@ -627,7 +629,7 @@ def _native_assignment_write_roots(
                         kind = "file"
                     else:
                         raise AgentError("native_assignment_filesystem_target_type")
-                    roots.append((str(cwd / relative), opened.st_dev, opened.st_ino, kind))
+                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
                 finally:
                     os.close(current)
         finally:
@@ -20339,6 +20341,9 @@ def status_agent(
         else None
     )
     session = cfg["session"]
+    # Native start publishes metadata before the assignment journal entry.
+    # Sample the journal first so a new entry cannot pair with older metadata.
+    latest_assignment = latest_assignment_summary(agent, initialize_state=initialize_state)
     meta = read_meta(agent)
     raw_log = meta.get("raw_log")
     raw_log_identity = allowed_agent_raw_log_identity(agent, raw_log)
@@ -20402,9 +20407,7 @@ def status_agent(
         raw_log_identity[1] if raw_log_identity is not None else None
     )
     raw_log_info = raw_log_metadata(raw_log_path, expected_stat=raw_log_expected_stat)
-    latest_assignment = _assignment_for_native_session(
-        meta, latest_assignment_summary(agent, initialize_state=initialize_state),
-    )
+    latest_assignment = _assignment_for_native_session(meta, latest_assignment)
     auth = agent_auth_status(agent)
     pane_is_managed = running and identity_guard["ok"]
     pane_text = (

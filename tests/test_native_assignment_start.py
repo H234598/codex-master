@@ -536,6 +536,18 @@ def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(
     assert result["result_tool"] == "agent_assignment_report"
 
 
+@pytest.mark.parametrize(("project_name", "declared_path"), [
+    ("project", "literal*.txt"), ("project", "literal?.txt"),
+    ("project", "literal[0].txt"), ("project[0]", "literal.txt"),
+])
+def test_native_write_root_rejects_paths_codex_treats_as_globs(tmp_path, project_name, declared_path):
+    project = tmp_path / project_name
+    project.mkdir()
+    (project / declared_path).touch()
+    with pytest.raises(server.AgentError, match="native_assignment_filesystem_path_invalid"):
+        server._native_assignment_write_roots(project, (declared_path,))
+
+
 def test_native_write_root_binding_denies_replacement_at_each_recheck(tmp_path):
     project = tmp_path / "project"
     owned = project / "src" / "generated"
