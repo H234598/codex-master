@@ -109,7 +109,8 @@ def native_original_hello_reply(
 
 class NativeOriginal:
     def __init__(self, connection: socket.socket, pidfd: int, executable: int,
-                 project: int, scope: int, pid: int, control_group: str) -> None:
+                 project: int, scope: int, pid: int, control_group: str,
+                 presentation_pidfd: int | None = None) -> None:
         self.connection = connection
         self.pidfd = pidfd
         self.executable = executable
@@ -117,6 +118,7 @@ class NativeOriginal:
         self.scope = scope
         self.pid = pid
         self.control_group = control_group
+        self.presentation_pidfd = presentation_pidfd
         self._closed = False
         self._claimed = False
         self._systemd_retired = False
@@ -133,13 +135,15 @@ class NativeOriginal:
                 socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i")))
             if pid <= 0 or uid != os.getuid():
                 raise NativeBindingError("native_original_peer")
-            data, ancillary, flags, _ = connection.recvmsg(9, socket.CMSG_SPACE(4))
+            data, ancillary, flags, _ = connection.recvmsg(
+                9, socket.CMSG_SPACE(2 * array.array("i").itemsize), socket.MSG_CMSG_CLOEXEC,
+            )
             for level, kind, raw in ancillary:
                 if (level, kind) == (socket.SOL_SOCKET, socket.SCM_RIGHTS):
                     descriptors = array.array("i")
                     descriptors.frombytes(raw[:len(raw) - len(raw) % descriptors.itemsize])
                     owned.extend(descriptors)
-            if (flags or len(ancillary) != 1
+            if (flags & ~socket.MSG_CMSG_CLOEXEC or len(ancillary) != 1
                     or ancillary[0][:2] != (socket.SOL_SOCKET, socket.SCM_RIGHTS)):
                 raise NativeBindingError("native_original_handles")
             while len(data) < 9:
@@ -147,7 +151,7 @@ class NativeOriginal:
                 if not part:
                     raise NativeBindingError("native_original_eof")
                 data += part
-            if data != b"original\n" or len(owned) != 1:
+            if data != b"original\n" or len(owned) not in {1, 2}:
                 raise NativeBindingError("native_original_handles")
             os.set_inheritable(owned[0], False)
             # fdinfo is read only for the FD just transferred by our own gate.
@@ -155,13 +159,19 @@ class NativeOriginal:
                 fields = dict(line.strip().split(":", 1) for line in info if ":" in line)
             if int(fields.get("Pid", "-1")) != pid:
                 raise NativeBindingError("native_original_pidfd")
-            owned.extend([os.dup(executable), os.dup(project)])
-            owned.append(os.open("/sys/fs/cgroup" + control_group,
-                                 os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW))
-            if not stat.S_ISDIR(os.fstat(owned[2]).st_mode):
+            presentation = owned[1] if len(owned) == 2 else None
+            executable_fd = os.dup(executable)
+            owned.append(executable_fd)
+            project_fd = os.dup(project)
+            owned.append(project_fd)
+            scope_fd = os.open("/sys/fs/cgroup" + control_group,
+                               os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            owned.append(scope_fd)
+            if not stat.S_ISDIR(os.fstat(project_fd).st_mode):
                 raise NativeBindingError("native_original_project")
             connection.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            result = cls(connection, *owned, pid, control_group)
+            result = cls(connection, owned[0], executable_fd, project_fd, scope_fd, pid,
+                         control_group, presentation_pidfd=presentation)
             owned = []
             with _UNCLAIMED_LOCK:
                 _UNCLAIMED.add(result)
@@ -333,6 +343,8 @@ class NativeOriginal:
                 with ExitStack() as cleanup:
                     for descriptor in (self.scope, self.project, self.executable, self.pidfd):
                         cleanup.callback(os.close, descriptor)
+                    if self.presentation_pidfd is not None:
+                        cleanup.callback(os.close, self.presentation_pidfd)
                     if self._executable_verifier is not None:
                         cleanup.callback(self._executable_verifier[1])
                     self.connection.close()

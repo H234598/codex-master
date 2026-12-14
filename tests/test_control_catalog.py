@@ -166,6 +166,8 @@ class ControlCatalogTest(unittest.TestCase):
         self.assertEqual(len(catalog), len(TOOLS))
         self.assertTrue(all(tool.enabled for tool in catalog))
         self.assertTrue(all(isinstance(tool.fields, tuple) for tool in catalog))
+        assignment = next(tool for tool in catalog if tool.name == "agent_assign_write")
+        self.assertNotIn("native_assignment", {field.name for field in assignment.fields})
         status = next(tool for tool in catalog if tool.name == "agent_status")
         with self.assertRaises(dataclasses.FrozenInstanceError):
             status.enabled = False

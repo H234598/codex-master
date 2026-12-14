@@ -30930,6 +30930,24 @@ google_accounts:
     ) -> None:
         self.assertFalse(same_path_text("", Path.cwd()))
 
+    def test_agent_identity_guard_requires_the_root_bound_presentation(self):
+        summary = {
+            "process_count": 1,
+            "managed_process_count": 1,
+            "external_process_count": 0,
+            "managed_process_ids": [123],
+            "managed_root_process_ids": [123],
+        }
+        with patch.object(server_module, "_observe_protected_codex_pane") as observe:
+            observe.return_value = True
+            accepted = agent_identity_guard(True, summary, pane_process_id=456)
+            self.assertTrue(accepted["ok"])
+            self.assertEqual(accepted["home_managed_process_count"], 1)
+            observe.assert_called_once_with(123, 456)
+            observe.return_value = False
+            rejected = agent_identity_guard(True, summary, pane_process_id=789)
+            self.assertEqual(rejected["state"], "blocked_tmux_session_identity_mismatch")
+
     def test_agent_identity_guard_blocks_orphaned_managed_home_process(self) -> None:
         summary = {
             "process_count": 1,
@@ -34698,6 +34716,36 @@ google_accounts:
 
             self.assertFalse(changed)
             replace_bytes.assert_not_called()
+
+    def test_protected_codex_process_uses_root_home_observation(self):
+        uid = os.getuid()
+        home = Path("/home/fixture/.codex-agents/a1")
+        proc = Path("/proc")
+        protected_pid = proc / "123"
+        with (
+            patch.object(server_module, "canonical_agent_id", return_value="a1"),
+            patch.object(server_module, "agent_config", return_value={"home": home}),
+            patch.object(server_module, "_managed_g5_native_pane_evidence", return_value=None),
+            patch.object(Path, "iterdir", return_value=iter([protected_pid])),
+            patch.object(server_module, "read_proc_status",
+                         return_value={"State": "S", "Name": "codex", "Uid": str(uid)}),
+            patch.object(server_module, "read_proc_environ", return_value=None),
+            patch.object(server_module, "read_proc_cmdline", return_value=["codex"]),
+            patch.object(server_module, "_observe_protected_codex_home") as observe,
+        ):
+            for observed in (None, False, True):
+                with self.subTest(observed=observed):
+                    with patch.object(Path, "iterdir", return_value=iter([protected_pid])):
+                        observe.return_value = observed
+                        processes = server_module.agent_home_processes("a1")
+                    observe.assert_called_with(123, home)
+                    if observed is None:
+                        self.assertIsNone(processes)
+                    elif not observed:
+                        self.assertEqual(processes, [])
+                    else:
+                        self.assertTrue(processes[0]["managed_by_masterjet"])
+                        self.assertEqual(processes[0]["pid"], 123)
 
     def test_runtime_worker_profile_validates_and_survives_registry_skill_sync(
         self,

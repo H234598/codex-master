@@ -13999,6 +13999,18 @@ def public_config_path_state(path: Any) -> str:
     return "configured" if public_path(path) is not None else "not_configured"
 
 
+def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    try:
+        registrar = current_native_owner().registrar
+        if registrar is not None:
+            return registrar.observe_codex_home(pid, home.expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
 def agent_home_processes(
     agent: str, proc_root: Path = Path("/proc")
 ) -> list[dict[str, Any]] | None:
@@ -14032,15 +14044,21 @@ def agent_home_processes(
         if env is None:
             argv = read_proc_cmdline(pid_dir)
             if proc_is_codex_like(status, argv):
-                return None
-            current_dir, unavailable = resolve_proc_cwd(pid_dir)
-            if not unavailable and current_dir is not None:
-                try:
-                    matches_home = current_dir.resolve(
-                        strict=False
-                    ) == home.expanduser().resolve(strict=False)
-                except (OSError, RuntimeError):
-                    matches_home = False
+                if proc_root != Path("/proc"):
+                    return None
+                observed = _observe_protected_codex_home(pid, home)
+                if observed is None:
+                    return None
+                matches_home = managed = observed
+            else:
+                current_dir, unavailable = resolve_proc_cwd(pid_dir)
+                if not unavailable and current_dir is not None:
+                    try:
+                        matches_home = current_dir.resolve(
+                            strict=False
+                        ) == home.expanduser().resolve(strict=False)
+                    except (OSError, RuntimeError):
+                        matches_home = False
         else:
             configured_home = env.get("CODEX_HOME", "") or env.get(
                 "GEMINI_CLI_HOME", ""
@@ -14271,6 +14289,16 @@ def pool_home_processes(
     return sorted(processes, key=lambda item: item["pid"])
 
 
+def _observe_protected_codex_pane(original_pid: int, pane_pid: int) -> bool:
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    try:
+        registrar = current_native_owner().registrar
+        return registrar is not None and registrar.observe_codex_pane(original_pid, pane_pid)
+    except RuntimeError:
+        return False
+
+
 def agent_identity_guard(
     running: bool,
     process_summary: dict[str, Any],
@@ -14303,13 +14331,16 @@ def agent_identity_guard(
             )
             and len(managed_process_ids) == len(set(managed_process_ids))
         )
-        pane_process_identity_match = (
-            managed_process_ids_valid
-            and isinstance(pane_process_id, int)
-            and not isinstance(pane_process_id, bool)
-            and pane_process_id > 0
-            and pane_process_id in managed_process_ids
-        )
+        if managed_process_ids_valid and type(pane_process_id) is int and pane_process_id > 0:
+            pane_process_identity_match = pane_process_id in managed_process_ids
+            roots = process_summary.get("managed_root_process_ids")
+            if (
+                not pane_process_identity_match and managed_process_count == 1
+                and type(roots) is list and len(roots) == 1 and roots[0] in managed_process_ids
+            ):
+                pane_process_identity_match = _observe_protected_codex_pane(roots[0], pane_process_id)
+        else:
+            pane_process_identity_match = False
     if not counts_available:
         state = "blocked_process_scan_unavailable"
         ok = False
@@ -15064,11 +15095,10 @@ def _start_agent_unlocked(
 
             try:
                 registrar = current_native_owner().registrar
-            except RuntimeError as exc:
-                raise AgentError("native_codex_payload_unavailable") from exc
-            if registrar is None or registrar.codex_payload is None:
-                raise AgentError("native_codex_payload_unavailable")
-            protected_payload = registrar.codex_payload
+            except RuntimeError:
+                registrar = None
+            if registrar is not None:
+                protected_payload = registrar.codex_payload
 
         if managed_fleet_home and descriptor is not None:
             _home_stat, existing_runtime_profile = _fleet_managed_home_details(
@@ -15076,6 +15106,8 @@ def _start_agent_unlocked(
                 protected_payload=protected_payload,
             )
 
+        if managed_codex and protected_payload is None:
+            raise AgentError("native_codex_payload_unavailable")
         if protected_payload is not None:
             qualified_configured_runner = _managed_codex_configured_binary(
                 agent, managed_home, runner, managed_wrapper_snapshot,
@@ -15184,6 +15216,7 @@ def _start_agent_unlocked(
             write_private_new_bytes(raw_log, b"")
             raw_log_created = True
             prune_raw_logs()
+            pipe_command = raw_log_writer_command(raw_log)
         except Exception:
             if raw_log_created:
                 with contextlib.suppress(Exception):
@@ -15361,7 +15394,6 @@ def _start_agent_unlocked(
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
         try:
-            pipe_command = raw_log_writer_command(raw_log)
             pipe = run_tmux(
                 [*tmux_prefix, "pipe-pane", "-o", "-t", session, pipe_command],
                 check=False,

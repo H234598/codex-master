@@ -6,7 +6,9 @@ import array
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
+from hashlib import sha256
 import os
+from pathlib import Path
 import re
 import select
 import socket
@@ -23,7 +25,7 @@ if TYPE_CHECKING:
 
 _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
-_CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(3 * _FD_BYTES)
+_CONTROL_BYTES = socket.CMSG_SPACE(_RECORD.size) + socket.CMSG_SPACE(4 * _FD_BYTES)
 _DEADLINE_SECONDS = 5.0
 
 
@@ -136,7 +138,11 @@ def pin_native_mcp_requester(connection: socket.socket, *, uid: int) -> Iterator
 
 def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProcess,
                        deadline: float, received: list[int], *,
-                       record_size: int = _RECORD.size, descriptor_count: int = 1) -> bytes:
+                       record_size: int = _RECORD.size, descriptor_count: int = 1,
+                       alternate_descriptor_count: int | None = None) -> bytes:
+    counts = {descriptor_count}
+    if alternate_descriptor_count is not None:
+        counts.add(alternate_descriptor_count)
     payload = bytearray()
     while len(payload) < record_size:
         remaining = deadline - time.monotonic()
@@ -152,13 +158,14 @@ def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProces
                 rights = array.array("i")
                 rights.frombytes(value[:len(value) - len(value) % _FD_BYTES])
                 received.extend(rights)
-                unexpected |= bool(payload) or len(value) != descriptor_count * _FD_BYTES
+                unexpected |= (bool(payload) or len(value) % _FD_BYTES != 0
+                               or len(rights) not in counts)
             elif (level, kind) == (socket.SOL_SOCKET, socket.SCM_CREDENTIALS):
                 observed.append(value)
             else:
                 unexpected = True
         if (not chunk or unexpected or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-                or observed != [requester.record] or len(received) != descriptor_count):
+                or observed != [requester.record] or len(received) not in counts):
             raise NativeBindingError("native_witness_request_binding")
         payload.extend(chunk)
     if len(payload) != record_size:
@@ -168,12 +175,13 @@ def _receive_pin_query(connection: socket.socket, requester: NativeWitnessProces
 
 def _send_pin_record(connection: socket.socket, process: NativeWitnessProcess,
                      deadline: float, *, held_group: bytes = b"",
-                     scope_fd: int | None = None, executable_fd: int | None = None) -> None:
+                     scope_fd: int | None = None, executable_fd: int | None = None,
+                     presentation_fd: int | None = None) -> None:
     remaining = deadline - time.monotonic()
     if remaining <= 0:
         raise TimeoutError
     connection.settimeout(remaining)
-    descriptors = [fd for fd in (process.pidfd, scope_fd, executable_fd) if fd is not None]
+    descriptors = [fd for fd in (process.pidfd, scope_fd, executable_fd, presentation_fd) if fd is not None]
     sent = connection.sendmsg([process.record, held_group], [
         (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", descriptors)),
         (socket.SOL_SOCKET, socket.SCM_CREDENTIALS,
@@ -323,6 +331,35 @@ class HeldNativeG5Scope:
     control_group: str
     scope: int
     executable: int | None = None
+    presentation_pidfd: int | None = None
+
+    def observes_presentation(self, pane_pid: int) -> bool:
+        if self.executable is None or self.presentation_pidfd is None or pane_pid == self.requester.pid:
+            return False
+        self.verify_executable(self.executable)
+        expected = _live_identity(self.presentation_pidfd, pane_pid)
+        group = _read_kernel_membership(None, f"/proc/{pane_pid}/cgroup", 4096)
+        self.verify(self.requester)
+        return (group == b"0::" + self.control_group.encode("ascii") + b"\n"
+                and _live_identity(self.presentation_pidfd, pane_pid) == expected)
+
+    def observes_codex_home(self, expected: bytes) -> bool:
+        if self.executable is None:
+            raise NativeBindingError("native_witness_original_executable")
+        self.verify_executable(self.executable)
+        environment = _read_kernel_membership(
+            None, f"/proc/{self.requester.pid}/environ", 128 * 1024,
+        ).split(b"\0")
+        homes = [entry.removeprefix(b"CODEX_HOME=") for entry in environment
+                 if entry.startswith(b"CODEX_HOME=")]
+        markers = (b"CODEX_AGENT_MCP=1", b"THE_HIVE_MCP=1")
+        if len(homes) != 1 or any(environment.count(marker) != 1 for marker in markers):
+            raise NativeBindingError("native_witness_home_binding")
+        home = Path(os.fsdecode(homes[0]))
+        if not home.is_absolute() or home.resolve(strict=True) != home:
+            raise NativeBindingError("native_witness_home_binding")
+        self.verify_executable(self.executable)
+        return _home_observation_token(home) == expected
 
     def verify_executable(self, executable: int) -> None:
         """Bind the held launcher file to the supervised process's current image."""
@@ -466,13 +503,17 @@ def register_transferred_g5_launch(
                     raise NativeBindingError("native_witness_g5_scope_path")
                 raw = _receive_pin_query(
                     connection, owner, deadline, received,
-                    record_size=authority.registration_frame_size, descriptor_count=3)
+                    record_size=authority.registration_frame_size, descriptor_count=3,
+                    alternate_descriptor_count=4)
                 requester = NativeWitnessProcess(*_RECORD.unpack_from(raw), received[0])
                 group = raw[_RECORD.size:].decode("ascii")
                 held = authority.bind(owner, requester, group, received[1])
                 if not stat.S_ISREG(os.fstat(received[2]).st_mode):
                     raise NativeBindingError("native_witness_original_executable")
-                held = replace(held, executable=received[2])
+                held = replace(
+                    held, executable=received[2],
+                    presentation_pidfd=received[3] if len(received) == 4 else None,
+                )
                 _live_identity(owner.pidfd, owner.pid)
                 launch.enter_context(registry.supervise(requester=requester, owner=owner))
                 _send_pin_record(connection, requester, deadline)
@@ -600,6 +641,15 @@ class NativeLaunchRegistrar:
     codex_payload: NativeCodexPayload | None = None
     hook_manifest: str | None = None
 
+    def observe_codex_home(self, pid: int, home: Path) -> bool | None:
+        if type(self.open_channel) is not NativeRegistrationChannelFactory:
+            return None
+        return self.open_channel.observe_codex_home(pid, home)
+
+    def observe_codex_pane(self, original_pid: int, pane_pid: int) -> bool:
+        return (type(self.open_channel) is NativeRegistrationChannelFactory
+                and self.open_channel.observe_codex_pane(original_pid, pane_pid))
+
     def confirm(self, original: object) -> None:
         from the_hive.native_original import NativeOriginal
 
@@ -630,7 +680,8 @@ class NativeLaunchRegistrar:
                 if not 0 < len(group) <= 4096 - _RECORD.size:
                     raise NativeBindingError("native_witness_g5_scope_path")
                 _send_pin_record(connection, requester, deadline, held_group=group,
-                                 scope_fd=original.scope, executable_fd=original.executable)
+                                 scope_fd=original.scope, executable_fd=original.executable,
+                                 presentation_fd=original.presentation_pidfd)
                 receipt = _receive_pin_query(connection, self.supervisor, deadline, received)
                 if (receipt != requester.record
                         or _live_identity(received[0], requester.pid) != expected
@@ -648,6 +699,13 @@ class NativeLaunchRegistrar:
 
 
 _CONTROL_FRAME = struct.Struct("!4s16s")
+_HOME_OBSERVATION = struct.Struct("!I12s")
+_PANE_OBSERVATION = struct.Struct("!II8x")
+
+
+def _home_observation_token(home: Path) -> bytes:
+    return sha256(os.fsencode(home)).digest()[:12]
+
 
 
 def open_registration_control_pair() -> tuple[socket.socket, socket.socket]:
@@ -716,8 +774,11 @@ def _write_control(connection: socket.socket, phase: bytes, nonce: bytes, *, dea
         raise NativeBindingError("native_witness_control_binding")
 
 
-def offer_registration_channel(control: socket.socket, *, owner: NativeWitnessProcess,
-                               ) -> socket.socket:
+def offer_registration_channel(
+    control: socket.socket, *, owner: NativeWitnessProcess,
+    observe_home: Callable[[int, bytes], bool | None] | None = None,
+    observe_pane: Callable[[int, int], bool] | None = None,
+) -> socket.socket | None:
     """Issue a fresh one-shot registration channel to the supervised owner.
 
     Issuance itself grants no registration. The returned supervisor endpoint
@@ -729,6 +790,15 @@ def offer_registration_channel(control: socket.socket, *, owner: NativeWitnessPr
         _control_socket(control)
         phase, nonce = _read_control(control, owner, deadline=deadline, fd_count=0,
                                      received=received)
+        if phase == b"obs2" and observe_home is not None:
+            matched = observe_home(*_HOME_OBSERVATION.unpack(nonce))
+            result = b"home" if matched is True else b"othr" if matched is False else b"none"
+            _write_control(control, result, nonce, deadline=deadline)
+            return None
+        if phase == b"pan2" and observe_pane is not None:
+            matched = observe_pane(*_PANE_OBSERVATION.unpack(nonce))
+            _write_control(control, b"pane" if matched else b"none", nonce, deadline=deadline)
+            return None
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -810,3 +880,43 @@ class NativeRegistrationChannelFactory:
     def __call__(self) -> socket.socket:
         with self._lock:
             return _request_registration_channel(self._control, self._supervisor)
+
+    def observe_codex_home(self, pid: int, home: Path) -> bool | None:
+        if type(pid) is not int or not 0 < pid < 2**31 or not home.is_absolute():
+            return None
+        phase = self._observe_process(b"obs2", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid)
+        return {b"home": True, b"othr": False}.get(phase)
+
+    def observe_codex_pane(self, original_pid: int, pane_pid: int) -> bool:
+        if not all(type(pid) is int and 0 < pid < 2**31 for pid in (original_pid, pane_pid)):
+            return False
+        return self._observe_process(b"pan2", _PANE_OBSERVATION.pack(original_pid, pane_pid), pane_pid) == b"pane"
+
+    def _observe_process(self, operation: bytes, observation: bytes, pid: int) -> bytes | None:
+        received: list[int] = []
+        try:
+            with ExitStack() as held:
+                descriptor = os.pidfd_open(pid, 0)
+                held.callback(os.close, descriptor)
+                expected = _live_identity(descriptor, pid)
+                with self._lock:
+                    try:
+                        deadline = time.monotonic() + _DEADLINE_SECONDS
+                        _write_control(self._control, operation, observation, deadline=deadline)
+                        phase, echoed = _read_control(
+                            self._control, self._supervisor, deadline=deadline, fd_count=0,
+                            received=received,
+                        )
+                        if echoed != observation:
+                            raise NativeBindingError("native_witness_control_binding")
+                    except (NativeBindingError, OSError, ValueError):
+                        self._control.close()
+                        return None
+                if _live_identity(descriptor, pid) == expected:
+                    return phase
+        except (NativeBindingError, OSError, ValueError):
+            pass
+        finally:
+            for descriptor in received:
+                os.close(descriptor)
+        return None

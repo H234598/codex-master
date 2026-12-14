@@ -183,16 +183,40 @@ class NativeWitnessSupervisor:
                 self._retire(item)
         owner.held.close()
 
+    def _observe_codex_home(self, uid: int, pid: int, expected: bytes) -> bool | None:
+        item = self._registrations.get(pid)
+        if item is None or item.scope.requester.uid != uid:
+            return None
+        try:
+            return item.scope.observes_codex_home(expected)
+        except (NativeBindingError, OSError, ValueError, RuntimeError):
+            return None
+
+    def _observe_codex_pane(self, uid: int, original_pid: int, pane_pid: int) -> bool:
+        item = self._registrations.get(original_pid)
+        if item is None or item.scope.requester.uid != uid:
+            return False
+        try:
+            return item.scope.observes_presentation(pane_pid)
+        except (NativeBindingError, OSError, ValueError):
+            return False
+
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.pending is not None:
             self._close_control(owner)
             return
         try:
-            fresh = offer_registration_channel(owner.control, owner=owner.process)
+            fresh = offer_registration_channel(
+                owner.control, owner=owner.process,
+                observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
+                observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
+            )
         except NativeBindingError:
             # offer_registration_channel already closed its end. epoll still
             # has the old selector key even after the underlying fd is closed.
             self._selector.unregister(descriptor)
+            return
+        if fresh is None:
             return
         try:
             self._selector.register(fresh, selectors.EVENT_READ, ("register", owner))

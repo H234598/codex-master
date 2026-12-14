@@ -6,6 +6,7 @@ import struct
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -355,6 +356,59 @@ def test_supervisor_control_issues_fresh_one_shot_registration_channels(operatio
             upstream.settimeout(4)
             downstream.sendall(marker)
             assert upstream.recv(len(marker)) == marker
+
+
+@pytest.mark.parametrize(("observed", "expected"), [(True, b"home"), (False, b"othr"), (None, b"none")])
+def test_private_control_can_query_only_the_requested_native_home(observed, expected):
+    from the_hive.native_owner_witness import (
+        _HOME_OBSERVATION, _read_control, _write_control,
+        open_registration_control_pair, offer_registration_channel,
+    )
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        child_side, root_side = open_registration_control_pair()
+        cleanup.enter_context(child_side)
+        cleanup.enter_context(root_side)
+        deadline = time.monotonic() + 4
+        sampled = []
+        observation = _HOME_OBSERVATION.pack(owner.pid, b"x" * 12)
+        _write_control(child_side, b"obs2", observation, deadline=deadline)
+
+        def lookup(pid, home):
+            sampled.append((pid, home))
+            return observed
+
+        assert offer_registration_channel(root_side, owner=owner, observe_home=lookup) is None
+        received = []
+        assert _read_control(child_side, owner, deadline=deadline, fd_count=0, received=received) == (
+            expected, observation,
+        )
+        assert sampled == [(owner.pid, b"x" * 12)] and received == []
+        assert root_side.fileno() >= 0  # Queries do not spend a registration channel.
+
+
+def test_private_control_can_verify_the_bound_presentation_process():
+    from the_hive.native_owner_witness import (
+        _PANE_OBSERVATION, _read_control, _write_control,
+        open_registration_control_pair, offer_registration_channel,
+    )
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        child_side, root_side = open_registration_control_pair()
+        cleanup.enter_context(child_side)
+        cleanup.enter_context(root_side)
+        deadline = time.monotonic() + 4
+        for pane, expected in ((456, b"pane"), (999, b"none")):
+            observation = _PANE_OBSERVATION.pack(123, pane)
+            _write_control(child_side, b"pan2", observation, deadline=deadline)
+            assert offer_registration_channel(
+                root_side, owner=owner, observe_pane=lambda original, candidate: (original, candidate) == (123, 456),
+            ) is None
+            assert _read_control(child_side, owner, deadline=deadline, fd_count=0, received=[]) == (
+                expected, observation,
+            )
 
 
 def test_supervised_owner_rejects_a_stale_control_reply():

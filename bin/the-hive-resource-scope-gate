@@ -146,6 +146,13 @@ def _native_exec(control: socket.socket, device: int, inode: int,
                 _reject()
             presentation, _ = terminal.accept()
             with presentation:
+                peer_credentials = presentation.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12)
+                if struct.unpack("=iII", peer_credentials)[1] != os.getuid():
+                    _reject()
+                peer_pid = struct.calcsize("=i")
+                (presentation_pidfd,) = struct.unpack("=i", presentation.getsockopt(
+                    socket.SOL_SOCKET, getattr(socket, "SO_PEERPIDFD", 77), peer_pid,
+                ))
                 presentation.sendmsg([b"T"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
                                                array.array("i", [master]))])
         os.close(master)
@@ -154,8 +161,9 @@ def _native_exec(control: socket.socket, device: int, inode: int,
         pidfd = os.pidfd_open(os.getpid(), 0)
         try:
             control.sendmsg([b"original\n"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS,
-                                              array.array("i", [pidfd]))])
+                                              array.array("i", [pidfd, presentation_pidfd]))])
         finally:
+            os.close(presentation_pidfd)
             os.close(pidfd)
         release = bytearray()
         while len(release) < 5:
