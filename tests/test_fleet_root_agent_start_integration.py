@@ -1501,9 +1501,25 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     broker._release = SPEC
     broker._bus = SimpleNamespace(get_unique_name=lambda: ":1.30")
     attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    worker_connection = SimpleNamespace(closed=False)
+    boot_connection = SimpleNamespace(closed=False)
+
+    def reject_closed_worker_completion(*_args):
+        assert worker_connection.closed
+        raise system_bus.RootSystemBusError("pid1_read_failed")
+
     attempt._observer = SimpleNamespace(
-        _host=host, _read_daemon=lambda *_args: dbus.String("a" * 32)
+        _host=host,
+        _connection=worker_connection,
+        _read_daemon=lambda *_args: dbus.String("a" * 32),
+        _wait_for_invocation_completion=reject_closed_worker_completion,
     )
+    boot_observer = SimpleNamespace(
+        _host=host,
+        _connection=boot_connection,
+        _read_daemon=lambda *_args: dbus.String("a" * 32),
+    )
+    boot_manager = system_bus._Pid1BootManager(boot_observer)
     attempt._deadline_ns = monotonic_ns() + 2_000_000_000
     source = object.__new__(system_bus._RootRegistryAgentStartSource)
     source._selection = teamlead_request(reasoning="low")
@@ -1538,7 +1554,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
     @contextmanager
     def gateway(_receipt, binding, *_args, manager=None):
         assert _receipt is receipt and binding.mcp_peer is queen
-        assert manager is None
+        assert manager is boot_manager
         calls.append("gateway ready")
         try:
             yield ":1.31"
@@ -1564,6 +1580,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             cleanup_confirmed=completion != "cleanup-failed",
             queued_proof=None if completion == "no-proof" else proof,
         )
+        worker_connection.closed = True
         done.set()
         return done
 
@@ -1579,11 +1596,12 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert fd == readable
             assert deadline == attempt._deadline_ns
             assert not cancelled.is_set()
+            assert worker_connection.closed and not boot_connection.closed
             calls.append("gateway completion checked")
             if completion == "gateway-failed":
                 raise system_bus.RootSystemBusError("pid1_invocation_completion_invalid")
 
-        attempt._observer._wait_for_invocation_completion = verify_gateway_completion
+        boot_observer._wait_for_invocation_completion = verify_gateway_completion
 
         @contextmanager
         def pidfd(pid):
@@ -1630,7 +1648,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         if completion == "clean":
             assert (
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
                 )
                 is proof
             )
@@ -1644,7 +1662,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
                 ),
             ):
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
                 )
     finally:
         os.close(writable)
