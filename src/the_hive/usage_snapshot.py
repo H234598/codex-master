@@ -229,6 +229,7 @@ class AccountUsageEvidenceV2:
     tracker_evidence: tuple[TrackerEvidenceV2, ...]
     current_quota: CurrentQuotaV2 | None = None
     is_api_key: bool = False
+    display_usage: AccountUsage | None = None
 
 
 ModelInvocabilityStatus = Literal["complete", "unattested", "invalid", "stale"]
@@ -2609,6 +2610,27 @@ def _payload_v2(
             for (pool, window), (used, remaining, reset_at) in sorted(limits.items())
             if (pool, window) in trackers and reset_at is not None
         )
+        display_usage = None
+        if (
+            status in {"ok", "partial"}
+            and not account_stale
+            and captured_at <= now < fresh_until
+        ):
+            display_limits = tuple(
+                UsageLimit(pool, window, used, remaining, reset_at)
+                for (pool, window), (used, remaining, reset_at) in sorted(
+                    limits.items()
+                )
+                if reset_at is None
+                or (
+                    now < reset_at
+                    and reset_at - captured_at <= timedelta(seconds=window)
+                )
+            )
+            if display_limits:
+                display_usage = AccountUsage(
+                    account_id, status, captured_at, False, display_limits, (), ()
+                )
         current_quota = None
         weekly = limits.get(("main", 604800))
         if (
@@ -2637,6 +2659,7 @@ def _payload_v2(
                 (),
                 tuple(trackers[key] for key in sorted(trackers)),
                 current_quota,
+                display_usage=display_usage,
             )
         )
     if accounts and not captured_values:
@@ -3100,15 +3123,31 @@ def display_snapshot_from_evidence(
     evidence: UsageEvidenceV2, *, known_account_ids: frozenset[str]
 ) -> UsageSnapshot:
     """One-way, side-effect-free display projection from verified V2 evidence."""
-    if (
-        type(evidence) is not UsageEvidenceV2
-        or evidence.status != "complete"
-        or evidence.captured_at is None
-    ):
+    if type(evidence) is not UsageEvidenceV2 or evidence.status not in {
+        "complete",
+        "partial",
+    }:
         return UsageSnapshot((), "unavailable", True, ("usage_unavailable",))
     if not isinstance(known_account_ids, frozenset) or any(
         type(item) is not str for item in known_account_ids
     ):
+        return UsageSnapshot((), "unavailable", True, ("usage_unavailable",))
+    if evidence.status == "partial":
+        observed = tuple(
+            account.display_usage
+            for account in evidence.accounts
+            if account.display_usage is not None
+        )
+        if not observed:
+            return UsageSnapshot((), "unavailable", True, ("usage_unavailable",))
+        accounts = tuple(
+            account for account in observed if account.account_id in known_account_ids
+        )
+        warnings = ("usage_partial",)
+        if not accounts:
+            warnings += ("usage_account_mapping_missing",)
+        return UsageSnapshot(accounts, "live", False, warnings)
+    if evidence.captured_at is None:
         return UsageSnapshot((), "unavailable", True, ("usage_unavailable",))
     accounts = tuple(
         AccountUsage(

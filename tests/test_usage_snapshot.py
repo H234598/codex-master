@@ -279,6 +279,32 @@ def test_current_weekly_quota_is_independent_of_missing_forecast(
         evidence, account_id="synthetic-alpha", now=PRODUCER_NOW
     )
     assert (quota.weekly_remaining if quota is not None else None) == expected
+
+    display = usage_snapshot.display_snapshot_from_evidence(
+        evidence, known_account_ids=frozenset({"synthetic-alpha", "synthetic-beta"})
+    )
+    if stale or reset_at in {"2026-08-31T12:00:30Z", "2026-09-09T12:00:00Z"}:
+        assert display == usage_snapshot.UsageSnapshot(
+            (), "unavailable", True, ("usage_unavailable",)
+        )
+    else:
+        assert display.source == "live"
+        assert display.warnings == ("usage_partial",)
+        (shown,) = display.accounts
+        assert shown.account_id == "synthetic-alpha"
+        assert shown.status == status
+        assert shown.captured_at == datetime(2026, 8, 31, 12, 0, tzinfo=UTC)
+        assert not shown.stale
+        assert tuple(limit.remaining_percent for limit in shown.limits) == (
+            (remaining,) if short_remaining is None else (short_remaining, remaining)
+        )
+        unmatched = usage_snapshot.display_snapshot_from_evidence(
+            evidence, known_account_ids=frozenset({"synthetic-beta"})
+        )
+        assert unmatched == usage_snapshot.UsageSnapshot(
+            (), "live", False, ("usage_partial", "usage_account_mapping_missing")
+        )
+
     if with_failed_peer:
         assert usage_snapshot.current_account_quota(
             evidence, account_id="synthetic-beta", now=PRODUCER_NOW

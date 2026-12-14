@@ -230,20 +230,24 @@ def usage_triplet(
     )
 
 
-def test_unique_live_usage_triplet_enriches_account_and_agent_rows() -> None:
+@pytest.mark.parametrize("warnings", [(), ("usage_partial",)])
+def test_unique_live_usage_triplet_enriches_account_and_agent_rows(
+    warnings: tuple[str, ...],
+) -> None:
     snapshot = v2_snapshot()
     inventory = build_inventory(snapshot, POOL)
     base = build_fleet_overview(snapshot, inventory, created_at=CREATED)
-    enriched = enrich_fleet_overview_usage(base, usage_triplet())
+    usage = replace(usage_triplet(), warnings=warnings)
+    enriched = enrich_fleet_overview_usage(base, usage)
     built = build_fleet_overview(
-        snapshot, inventory, created_at=CREATED, usage_snapshot=usage_triplet()
+        snapshot, inventory, created_at=CREATED, usage_snapshot=usage
     )
 
     account = enriched.account_limits[0]
     agent = enriched.agents[0]
     assert enriched == built
     assert enriched.integration_freshness == "fresh"
-    assert enriched.warnings == ()
+    assert enriched.warnings == warnings
     assert (account.short_remaining_percent, account.week_remaining_percent) == (
         75.0,
         60.0,

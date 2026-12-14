@@ -272,8 +272,17 @@ def _validate_usage_snapshot(usage_snapshot: UsageSnapshot) -> None:
             or type(usage_snapshot.warnings) is not tuple
         ):
             _invalid_overview_input()
-        if source == "live" and (usage_snapshot.stale or usage_snapshot.warnings != ()):
-            _invalid_overview_input()
+        if source == "live":
+            expected_partial = (
+                ("usage_partial",)
+                if usage_snapshot.accounts
+                else ("usage_partial", "usage_account_mapping_missing")
+            )
+            if usage_snapshot.stale or usage_snapshot.warnings not in (
+                (),
+                expected_partial,
+            ):
+                _invalid_overview_input()
         if source == "cache" and (
             not usage_snapshot.stale or usage_snapshot.warnings != ()
         ):
