@@ -232,24 +232,21 @@ class NativeWitnessSupervisor:
                 return
             self._discard_pending(owner)
         try:
-            with ExitStack() as watch:
-                def prepare(connection: socket.socket) -> None:
-                    self._selector.register(connection, selectors.EVENT_READ, ("register", owner))
-                    watch.callback(self._selector.unregister, connection.fileno())
+            def prepare(connection: socket.socket) -> Callable[[], None]:
+                stream_fd = connection.fileno()
+                self._selector.register(connection, selectors.EVENT_READ, ("register", owner))
+                return lambda: self._selector.unregister(stream_fd)
 
-                fresh = offer_registration_channel(
-                    owner.control, owner=owner.process,
-                    observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
-                    observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
-                    prepare=prepare, wait=False,
-                )
-                if fresh is not None:
-                    owner.pending = fresh
-                    owner.query = _PinQuery(
-                        owner.process.record, time.monotonic() + _WINDOW_SECONDS,
-                        owner.authority.registration_frame_size, (3, 4),
-                    )
-                    watch.pop_all()
+            fresh = offer_registration_channel(
+                owner.control, owner=owner.process,
+                observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
+                observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
+                prepare=prepare, wait=False,
+            )
+            if fresh is not None:
+                owner.pending = fresh
+                owner.query = _PinQuery(owner.process.record, time.monotonic() + _WINDOW_SECONDS,
+                                        owner.authority.registration_frame_size, (3, 4))
         except (NativeBindingError, OSError, ValueError, KeyError):
             # offer_registration_channel already closed its end. epoll still
             # has the old selector key even after the underlying fd is closed.

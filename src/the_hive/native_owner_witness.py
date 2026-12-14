@@ -838,7 +838,7 @@ def offer_registration_channel(
     control: socket.socket, *, owner: NativeWitnessProcess,
     observe_home: Callable[[int, bytes], bool | None] | None = None,
     observe_pane: Callable[[int, int], bool] | None = None,
-    prepare: Callable[[socket.socket], None] | None = None,
+    prepare: Callable[[socket.socket], Callable[[], None]] | None = None,
     wait: bool = True,
 ) -> socket.socket | None:
     """Issue a fresh one-shot registration channel to the supervised owner.
@@ -865,16 +865,15 @@ def offer_registration_channel(
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
         parent, child = socket.socketpair(socket.AF_UNIX, socket.SOCK_STREAM)
-        try:
+        with ExitStack() as pending:
+            pending.callback(parent.close)
             with child:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 if prepare is not None:
-                    prepare(parent)
+                    pending.callback(prepare(parent))
                 _write_control(control, b"ack2", nonce, deadline=deadline, descriptor=child.fileno(),
                                wait=wait)
-        except BaseException:
-            parent.close()
-            raise
+            pending.pop_all()
         return parent
     except (OSError, ValueError, struct.error) as exc:
         control.close()

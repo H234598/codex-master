@@ -358,6 +358,32 @@ def test_supervisor_control_issues_fresh_one_shot_registration_channels(operatio
             assert upstream.recv(len(marker)) == marker
 
 
+def test_failed_control_ack_removes_watch_before_closing_stream(monkeypatch):
+    from the_hive import native_owner_witness as witness
+
+    watched = []
+    unwatched = []
+
+    def prepare(connection):
+        watched.append(connection)
+        return lambda: unwatched.append(os.fstat(connection.fileno()).st_ino)
+
+    def fail_ack(*_args, **_kwargs):
+        raise BlockingIOError
+
+    monkeypatch.setattr(witness, "_write_control", fail_ack)
+    with ExitStack() as cleanup:
+        supervisor = _pin(cleanup, os.getpid())
+        child, root = witness.open_registration_control_pair()
+        cleanup.enter_context(child)
+        cleanup.enter_context(root)
+        child.sendall(b"reg2" + b"x" * 16)
+        with pytest.raises(NativeBindingError, match="native_witness_control_io"):
+            witness.offer_registration_channel(root, owner=supervisor, prepare=prepare, wait=False)
+        assert len(unwatched) == 1
+        assert watched[0].fileno() == root.fileno() == -1
+
+
 @pytest.mark.parametrize(("observed", "expected"), [(True, b"home"), (False, b"othr"), (None, b"none")])
 def test_private_control_can_query_only_the_requested_native_home(observed, expected):
     from the_hive.native_owner_witness import (
