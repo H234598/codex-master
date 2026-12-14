@@ -798,6 +798,7 @@ def offer_registration_channel(
     control: socket.socket, *, owner: NativeWitnessProcess,
     observe_home: Callable[[int, bytes], bool | None] | None = None,
     observe_pane: Callable[[int, int], bool] | None = None,
+    prepare: Callable[[socket.socket], None] | None = None,
 ) -> socket.socket | None:
     """Issue a fresh one-shot registration channel to the supervised owner.
 
@@ -825,6 +826,8 @@ def offer_registration_channel(
         try:
             with child:
                 parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                if prepare is not None:
+                    prepare(parent)
                 _write_control(control, b"ack2", nonce, deadline=deadline, descriptor=child.fileno())
         except BaseException:
             parent.close()

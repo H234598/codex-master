@@ -216,25 +216,25 @@ class NativeWitnessSupervisor:
                 return
             self._discard_pending(owner)
         try:
-            fresh = offer_registration_channel(
-                owner.control, owner=owner.process,
-                observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
-                observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
-            )
-        except NativeBindingError:
+            with ExitStack() as watch:
+                def prepare(connection: socket.socket) -> None:
+                    self._selector.register(connection, selectors.EVENT_READ, ("register", owner))
+                    watch.callback(self._selector.unregister, connection.fileno())
+
+                fresh = offer_registration_channel(
+                    owner.control, owner=owner.process,
+                    observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
+                    observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
+                    prepare=prepare,
+                )
+                if fresh is not None:
+                    owner.pending = fresh
+                    owner.expires = time.monotonic() + _WINDOW_SECONDS
+                    watch.pop_all()
+        except (NativeBindingError, OSError, ValueError, KeyError):
             # offer_registration_channel already closed its end. epoll still
             # has the old selector key even after the underlying fd is closed.
             self._selector.unregister(descriptor)
-            return
-        if fresh is None:
-            return
-        try:
-            self._selector.register(fresh, selectors.EVENT_READ, ("register", owner))
-        except BaseException:
-            fresh.close()
-            raise
-        owner.pending = fresh
-        owner.expires = time.monotonic() + _WINDOW_SECONDS
 
     def _activate(self, owner: _Owner, connection: socket.socket) -> None:
         if owner.pending is not connection:
@@ -272,9 +272,9 @@ class NativeWitnessSupervisor:
             return
         try:
             self._selector.register(connection, selectors.EVENT_READ, ("witness", connection))
-        except BaseException:
+        except (OSError, ValueError, KeyError):
             connection.close()
-            raise
+            return
         self._witnesses[connection] = time.monotonic() + _WINDOW_SECONDS
 
     def _close_witness(self, connection: socket.socket) -> None:

@@ -8,6 +8,7 @@ import threading
 import pytest
 
 from the_hive import native_witness_supervisor as supervised
+from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess,
     _request_registration_channel, open_registration_control_pair,
@@ -63,17 +64,24 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
             owner.uid, "/fixture-only", scope_fd))
         original_register = supervisor._selector.register
 
+        reject_offer = False
+
         def register_watch(fileobj, events, data=None):
             if watch_failure and data[0] == "verify":
                 raise OSError("injected verify watch failure")
+            if reject_offer and data[0] == "register":
+                raise OSError("injected registration channel watch failure")
             return original_register(fileobj, events, data)
 
         monkeypatch.setattr(supervisor._selector, "register", register_watch)
 
         def request_channel():
-            with _request_registration_channel(child, owner) as channel:
+            try:
+                channel = cleanup.enter_context(_request_registration_channel(child, owner))
                 channel.sendall(b"R")
                 acknowledged.append(channel.recv(1))
+            except NativeBindingError:
+                acknowledged.append(None)
 
         work = threading.Thread(target=request_channel)
         work.start()
@@ -94,6 +102,14 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
             work.join(timeout=3)
             assert not work.is_alive()
         assert acknowledged[-1:] == [b"A"]
+        assert supervisor.registration_count == 1
+        reject_offer = True
+        work = threading.Thread(target=request_channel)
+        work.start()
+        supervisor.step(3)
+        work.join(timeout=3)
+        assert not work.is_alive()
+        assert acknowledged[-1:] == [None]
         assert supervisor.registration_count == 1
         requester.terminate()
         requester.wait(timeout=3)
