@@ -569,16 +569,26 @@ def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(
     current = {"native_assignment_id": "dispatch-new", "started_at_utc": start_time}
     seen = Mock()
     monkeypatch.setattr(server, "record_assignment", seen)
-    assert server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
+    assert server._record_started_native_assignment("a1", current, "gpt-6-luna", "low")
     row = seen.call_args.args[0]
     seen.side_effect = OSError("audit write unavailable")
-    assert not server._record_started_native_assignment("a1", current, "gpt-6-luna", "low", "spezialistin")
+    assert not server._record_started_native_assignment("a1", current, "gpt-6-luna", "low")
     assert row["assignment_id"] == "dispatch-new"
     assert row["created_at_utc"] == current["started_at_utc"]
     assert row["model_reasoning_effort"] == "low"
+    assert row["role"] == "arbeitsbiene"
     assert server._assignment_for_native_session(current, previous) is None
     assert server._assignment_for_native_session(current, row) == row
     assert server._assignment_for_native_session({}, previous) == previous
+
+    monkeypatch.setattr(server, "canonical_agent_id", lambda agent: agent)
+    monkeypatch.setattr(server, "read_meta", lambda _agent: current)
+    monkeypatch.setattr(server, "list_assignments", lambda *_args: {"records": [previous]})
+    sent = Mock(return_value={})
+    monkeypatch.setattr(server, "send_agent", sent)
+    report = server._request_agent_report_unlocked("a1", lease={"state": "held"})
+    assert report["assignment_id"] is None
+    assert sent.call_args.kwargs["report_assignment_id"] is None
     later = previous | {"created_at_utc": "2026-12-06T18:56:00+00:00"}
     assert server._assignment_for_native_session(current, later) == later
 
@@ -688,7 +698,7 @@ def test_native_report_keeps_output_emitted_during_process_release(monkeypatch):
     record = Mock()
     monkeypatch.setattr(server, "record_assignment", record)
     meta = {"native_assignment_id": "dispatch-early", "started_at_utc": started_at}
-    server._record_started_native_assignment("a1", meta, "gpt-6-luna", "low", "spezialistin")
+    server._record_started_native_assignment("a1", meta, "gpt-6-luna", "low")
     monkeypatch.setattr(server, "canonical_agent_id", lambda agent: agent)
     monkeypatch.setattr(server, "list_assignments", lambda *_args: {"records": [record.call_args.args[0]]})
     monkeypatch.setattr(server, "status_agent", lambda *_args, **_kw: {

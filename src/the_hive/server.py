@@ -15487,7 +15487,7 @@ def _start_agent_unlocked(
             "raw_output": "not_returned",
         }
         if native_target is not None and not _record_started_native_assignment(
-            agent, data, effective_model, reasoning_effort, agent_class,
+            agent, data, effective_model, reasoning_effort,
         ):
             result["assignment_audit"] = "unconfirmed"
         if managed_fleet_home:
@@ -23494,14 +23494,13 @@ def sanitize_assignment_record(record: dict[str, Any]) -> dict[str, Any]:
 
 def _record_started_native_assignment(
     agent: str, meta: Mapping[str, object], model: str, reasoning: str | None,
-    agent_class: str | None,
 ) -> bool:
     try:
         record_assignment({
             "assignment_id": meta["native_assignment_id"],
             "created_at_utc": meta["started_at_utc"],
             "agent": agent,
-            "role": agent_class,
+            "role": "arbeitsbiene",
             "model": model,
             "model_reasoning_effort": reasoning,
             "write_policy": "explicit_paths_only",
@@ -23918,7 +23917,8 @@ def _request_agent_report_unlocked(
     else:
         latest = list_assignments(agent, 1).get("records", [])
         if latest and isinstance(latest[0], dict):
-            candidate = latest[0].get("assignment_id")
+            current = _assignment_for_native_session(read_meta(agent), latest[0])
+            candidate = current.get("assignment_id") if current is not None else None
             if isinstance(candidate, str) and candidate:
                 resolved_assignment_id = candidate
     if resolved_assignment_id:
