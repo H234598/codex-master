@@ -28,6 +28,7 @@ from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _PROBE_REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}", re.ASCII)
+_ACCOUNT_SHA256 = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _RUNTIME_PARENT = "the-hive-home-broker"
 _CLIENT_BINDING = "v1-control-client.json"
@@ -45,6 +46,7 @@ class GatewayMCPBinding:
     deadline_ns: int
     probe_request_id: str | None = None
     probe_model_id: str | None = None
+    probe_backend_account_sha256: str | None = None
 
 
 def _peer_fields(peer: GatewaySocketPeer) -> list[int]:
@@ -76,15 +78,18 @@ def encode_gateway_mcp_binding(binding: GatewayMCPBinding) -> bytes:
             raise GatewaySocketError("gateway_client_binding_invalid")
         document["schema_version"] = 2
         document["probe_request_id"] = binding.probe_request_id
-    if binding.probe_model_id is not None:
+    if binding.probe_model_id is not None or binding.probe_backend_account_sha256 is not None:
         if (
             binding.probe_request_id is None
             or type(binding.probe_model_id) is not str
             or binding.probe_model_id not in START_EVIDENCE_SOL_MODELS
+            or type(binding.probe_backend_account_sha256) is not str
+            or _ACCOUNT_SHA256.fullmatch(binding.probe_backend_account_sha256) is None
         ):
             raise GatewaySocketError("gateway_client_binding_invalid")
         document["schema_version"] = 3
         document["probe_model_id"] = binding.probe_model_id
+        document["probe_backend_account_sha256"] = binding.probe_backend_account_sha256
     return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
@@ -100,6 +105,7 @@ def _decode_gateway_mcp_binding(raw: bytes) -> GatewayMCPBinding:
             document["deadline_ns"],
             document.get("probe_request_id"),
             document.get("probe_model_id"),
+            document.get("probe_backend_account_sha256"),
         )
         if raw == encode_gateway_mcp_binding(binding):
             return binding
@@ -203,6 +209,7 @@ def lease_installed_gateway_start_control() -> Iterator[
                     prepare_start_model_evidence,
                     binding.probe_request_id,
                     model_id=binding.probe_model_id or LEGACY_START_SOL_MODEL,
+                    backend_account_sha256=binding.probe_backend_account_sha256,
                 )
             control = lease.enter_context(
                 lease_gateway_socket_start_control(

@@ -21,8 +21,8 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-10efa7a7"
-_CLI_PACKAGE_SHA256 = "7edb9fd872fd567fab2745e523b7317a024b269d57ca88458c2f8adc468c7e9d"
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-ba5abe23"
+_CLI_PACKAGE_SHA256 = "1947639108ffa9b35141a1260f193c5555296e5ed3dcb09986ae7363d35101fe"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
@@ -125,7 +125,11 @@ def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
 
 
 def prepare_start_model_evidence(
-    request_id: str, deadline_ns: int, *, model_id: str = LEGACY_START_SOL_MODEL
+    request_id: str,
+    deadline_ns: int,
+    *,
+    model_id: str = LEGACY_START_SOL_MODEL,
+    backend_account_sha256: str | None = None,
 ) -> None:
     if type(model_id) is not str or model_id not in START_EVIDENCE_SOL_MODELS:
         raise GatewaySocketError("start_model_unavailable")
@@ -160,6 +164,11 @@ def prepare_start_model_evidence(
                 request_id,
                 "--model",
                 model_id,
+                *(
+                    ["--backend-account-sha256", backend_account_sha256]
+                    if backend_account_sha256 is not None
+                    else []
+                ),
             ],
             home,
             deadline_ns - 30 * 10**9,

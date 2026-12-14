@@ -5589,6 +5589,7 @@ def _run_approved_v1_control2_gateway(
     *,
     mcp_pidfd: int,
     manager: _Pid1BootManager,
+    backend_account_sha256: str,
 ) -> _RootNativeCanaryProof:
     """Keep the Root, Gateway and existing Queen scope for the single trigger."""
     if (
@@ -5656,6 +5657,7 @@ def _run_approved_v1_control2_gateway(
                 deadline,
                 probe_request_id,
                 plan.request.model if probe_request_id is not None else None,
+                backend_account_sha256 if probe_request_id is not None else None,
             )
             done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
             with lease_v1_gateway_client_binding(
@@ -5710,6 +5712,7 @@ def _run_prepared_v1_boot_activation(
     broker_group: int,
     native_executable_mode: int,
     staged_auth_sha256: str,
+    backend_account_sha256: str,
     deadline_ns: int,
     start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
 ) -> _RootNativeCanaryProof:
@@ -5813,6 +5816,7 @@ def _run_prepared_v1_boot_activation(
                 broker_group,
                 mcp_pidfd=mcp_pidfd,
                 manager=manager,
+                backend_account_sha256=backend_account_sha256,
             )
 
 
@@ -6232,6 +6236,7 @@ def _run_installed_v1_activation(
             broker_group=broker_group,
             native_executable_mode=executable_mode,
             staged_auth_sha256=staged_auth_sha256,
+            backend_account_sha256=backend_account_sha256,
             deadline_ns=deadline,
             start_guard=partial(
                 _installed_v1_start_effect, service, cancelled, peer_fd

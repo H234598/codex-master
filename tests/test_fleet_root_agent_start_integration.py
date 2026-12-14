@@ -1615,6 +1615,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
             assert binding.gateway.pid == permit.service.main_pid
             assert binding.probe_request_id == activation.activation_id
             assert binding.probe_model_id == source._selection.model
+            assert binding.probe_backend_account_sha256 == "a" * 64
             with pytest.raises(boot_scope.CanaryProxyError, match="gateway_boot_client_binding_invalid"):
                 boot_scope.lease_v1_gateway_client_binding(
                     replace(binding, probe_request_id="c" * 32), approved, *_args
@@ -1655,7 +1656,8 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         if completion == "clean":
             assert (
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager,
+                    backend_account_sha256="a" * 64,
                 )
                 is proof
             )
@@ -1669,7 +1671,8 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
                 ),
             ):
                 system_bus._run_approved_v1_control2_gateway(
-                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager
+                    *args, mcp_pidfd=live_mcp_pidfd, manager=boot_manager,
+                    backend_account_sha256="a" * 64,
                 )
     finally:
         os.close(writable)
@@ -1892,9 +1895,10 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
         finally:
             calls.append("relay released")
 
-    def gateway(service, attempt, actual_receipt, *args, manager, mcp_pidfd):
+    def gateway(service, attempt, actual_receipt, *args, manager, mcp_pidfd, backend_account_sha256):
         assert service is broker and actual_receipt is receipt
         assert mcp_pidfd == live_mcp_pidfd
+        assert backend_account_sha256 == "a" * 64
         assert type(manager) is system_bus._Pid1BootManager
         assert calls == [
             "bus acquired",
@@ -1942,6 +1946,7 @@ def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
             broker_group=17,
             native_executable_mode=0o755,
             staged_auth_sha256="f" * 64,
+            backend_account_sha256="a" * 64,
             deadline_ns=deadline,
         )
         if not prep_matches:
