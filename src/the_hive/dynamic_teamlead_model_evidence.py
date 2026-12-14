@@ -5,6 +5,7 @@ from hashlib import sha256
 import os
 from pathlib import Path
 import pwd
+import signal
 import stat
 import subprocess
 from time import monotonic_ns
@@ -89,7 +90,7 @@ def _run(
     remaining = (deadline_ns - monotonic_ns()) / 10**9
     if remaining <= 1:
         raise GatewaySocketError("start_evidence_deadline")
-    subprocess.run(
+    with subprocess.Popen(
         arguments,
         cwd=home,
         env={
@@ -100,9 +101,19 @@ def _run(
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
-        timeout=min(maximum_seconds, remaining - 1),
-        check=True,
-    )
+        start_new_session=True,
+    ) as process:
+        try:
+            status = process.wait(timeout=min(maximum_seconds, remaining - 1))
+        except BaseException:
+            if process.returncode is None:
+                try:
+                    os.killpg(process.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            raise
+        if status:
+            raise subprocess.CalledProcessError(status, arguments)
 
 
 def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:

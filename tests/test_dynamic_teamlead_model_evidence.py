@@ -113,3 +113,20 @@ def test_snapshot_rejects_an_explicit_negative_result_for_the_exact_runner(monke
     monkeypatch.setattr(model, "find_model_invocability", lookup)
     with pytest.raises(GatewaySocketError, match="start_model_unavailable"):
         model._snapshot()
+
+
+def test_insufficient_deadline_does_not_invoke_the_paid_cli(monkeypatch):
+    evidence = SimpleNamespace(
+        producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER
+    )
+    monkeypatch.setattr(model, "_snapshot", lambda: (evidence, False))
+    monkeypatch.setattr(
+        model,
+        "read_probe_gate",
+        lambda: {"allowed": False, "reason_code": "probe_model_evidence_required"},
+    )
+    monkeypatch.setattr(
+        model, "_run", lambda *_args: pytest.fail("unexpected subprocess")
+    )
+    with pytest.raises(GatewaySocketError, match="start_evidence_deadline"):
+        model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 60 * 10**9)
