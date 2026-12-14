@@ -929,6 +929,25 @@ def _model_capability_entry(**overrides: object) -> dict[str, object]:
     return entry
 
 
+@pytest.mark.parametrize(
+    ("expires", "at", "expected"),
+    [
+        ("12:15:00", "12:10:00", "complete"),
+        ("13:00:00", "12:45:00", "complete"),
+        ("13:00:00", "13:00:00", "stale"),
+        ("13:00:01", "12:45:00", "invalid"),
+    ],
+)
+def test_model_invocability_preserves_the_observation_deadline(expires, at, expected):
+    observed = datetime.fromisoformat("2026-08-31T12:00:00+00:00")
+    now = datetime.fromisoformat(f"2026-08-31T{at}+00:00")
+    capability = _model_capability_entry(catalog_fresh_until=f"2026-08-31T{expires}Z")
+    projection = usage_snapshot._model_invocability_v1(
+        _model_invocability_projection(capability), issued_at=observed, now=now
+    )
+    assert projection.status == expected
+
+
 def _rebind_model_invocability(paths: dict[str, Path], projection: object) -> None:
     """Bind a V3 model-capability projection through the real generation chain."""
     authority = json.loads(paths["authority"].read_text(encoding="utf-8"))
