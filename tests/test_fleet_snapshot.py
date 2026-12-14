@@ -5,7 +5,7 @@ import unittest
 from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from the_hive.fleet_snapshot import (
     AgentProcessSnapshot,
@@ -275,6 +275,33 @@ class FleetSnapshotTests(unittest.TestCase):
         summary = summarize_agent_processes(snapshot, "a1")
         self.assertIsNone(summary["process_count"])
         self.assertEqual(summary["raw_output"], "not_returned")
+
+    def test_snapshot_uses_supervisor_binding_for_unreadable_codex_home(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            proc_root = root / "proc"
+            proc_root.mkdir()
+            home = root / "a1-home"
+            home.mkdir()
+            self._write_process(proc_root, 101, home=home, name="codex", managed=True)
+            (proc_root / "101" / "environ").unlink()
+
+            for binding, available, count in (
+                ((True, str(home)), True, 1),
+                ((True, None), True, 0),
+                ((False, None), False, None),
+                ((True, str(root / "foreign")), False, None),
+            ):
+                with self.subTest(binding=binding):
+                    observer = Mock(return_value=binding)
+                    with patch("the_hive.fleet_snapshot._read_proc_environ", return_value=None):
+                        snapshot = create_fleet_snapshot(
+                            agent_homes={"a1": home}, agent_sessions={}, proc_root=proc_root,
+                            observe_protected_home=observer,
+                        )
+                    observer.assert_called_once_with(proc_root / "101", (str(home),))
+                    self.assertEqual(snapshot.process_scan_available, available)
+                    self.assertEqual(summarize_agent_processes(snapshot, "a1")["managed_process_count"], count)
 
     def test_snapshot_fails_closed_on_foreign_process_uid(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:

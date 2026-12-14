@@ -14018,6 +14018,30 @@ def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
     return None
 
 
+def _observe_protected_fleet_home(
+    pid_dir: Path, homes: tuple[str, ...],
+) -> tuple[bool, str | None]:
+    if pid_dir.parent != Path("/proc"):
+        return False, None
+    pid = int(pid_dir.name)
+    try:
+        pidfd = os.pidfd_open(pid)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(pidfd, selectors.EVENT_READ)
+                for home in homes:
+                    matched = _observe_protected_codex_home(pid, Path(home))
+                    if matched is None:
+                        return False, None
+                    if matched:
+                        return not selector.select(0), home
+                return not selector.select(0), None
+        finally:
+            os.close(pidfd)
+    except OSError:
+        return False, None
+
+
 def agent_home_processes(
     agent: str, proc_root: Path = Path("/proc")
 ) -> list[dict[str, Any]] | None:
@@ -20799,6 +20823,7 @@ def applet_status(
                 for agent_id in status_poll_ids
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
     except (AgentError, OSError, RuntimeError, ValueError):
         watchdog_snapshot_degraded = True
@@ -22050,6 +22075,7 @@ def fleet_watchdog(
                 item: str(config["session"]) for item, config in configs.items()
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
     except Exception:
         snapshot = None
@@ -43638,6 +43664,7 @@ def _hive_metrics_local_admin(
                 for agent_id in inventory.agent_ids
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
         contexts: dict[str, FleetOverviewAgentContext] = {}
         observation_errors = 0
