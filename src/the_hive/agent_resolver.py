@@ -560,7 +560,11 @@ def resolve_agent_selection(
         )
         # Keep the task-appropriate family. Prefer its newest admitted revision
         # that supports the target effort, when that effort is available.
-        target_reasoning = request.requested_reasoning or _default_reasoning(request.complexity)
+        target_reasoning = (
+            request.requested_reasoning
+            if request.requested_reasoning in REASONING_RANK
+            else _default_reasoning(request.complexity)
+        )
         model = max(
             (
                 candidate for candidate in candidates

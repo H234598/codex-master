@@ -1065,10 +1065,13 @@ def test_implicit_selection_compares_gpt_versions_numerically_within_a_family() 
         request, classes=classes, models=models,
         available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
     ).model == "gpt-6.10-sol"
-    assert resolve_agent_selection(
-        ResolutionRequest("write", "complex"), classes=classes, models=models,
-        available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
-    ).model == "gpt-6.2-sol"
+    for requested_effort in (None, "unsupported"):
+        qualified = resolve_agent_selection(
+            ResolutionRequest("write", "complex", requested_reasoning=requested_effort),
+            classes=classes, models=models,
+            available_models={"gpt-6.2-sol", "gpt-6.10-sol"},
+        )
+        assert (qualified.model, qualified.reasoning) == ("gpt-6.2-sol", "high")
     assert resolve_agent_selection(
         request, classes=classes, models=models,
         available_models={model.model_id for model in models},
