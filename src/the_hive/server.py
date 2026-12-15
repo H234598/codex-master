@@ -43686,6 +43686,71 @@ def _goddess_report_cli(argv: list[str]) -> int:
         return 1
 
 
+def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
+    """Resolve an operator's explicit profile choice without reading auth data."""
+    root = CODEX_USAGE_PROFILES_ROOT
+    for origin in (cwd, codex_home):
+        if origin == root or not origin.is_relative_to(root):
+            continue
+        components = origin.relative_to(root).parts
+        if components[1:] not in ((), ("codex-home",)):
+            raise AgentError("queen_starter_profile_context_invalid")
+        account = components[0]
+        profile = root / account
+        profile_home = profile / "codex-home"
+        if account in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(account):
+            raise AgentError("queen_starter_profile_context_invalid")
+        if not directory_chain_is_real_no_symlink(profile_home):
+            raise AgentError("queen_starter_profile_context_invalid")
+        try:
+            for path in (root, profile, profile_home):
+                _fleet_private_directory_stat(
+                    path.lstat(), "queen_starter_profile_context_invalid"
+                )
+            result = subprocess.run(
+                ["codex-usage", "account", "overview", "--config-only", "--format", "json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            accounts = json.loads(result.stdout)["accounts"]
+            if not isinstance(accounts, list):
+                raise ValueError("unexpected account configuration")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            raise AgentError("queen_starter_profile_catalog_unavailable") from exc
+        matches = [
+            item for item in accounts
+            if isinstance(item, dict) and item.get("id") == account
+        ]
+        if len(matches) != 1 or matches[0].get("profile_dir") != str(profile):
+            raise AgentError("queen_starter_profile_unregistered")
+        return account
+    return None
+
+
+def _queen_starter_cli(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
+    parser.add_argument("action", choices=("preflight",))
+    parser.parse_args(argv)
+    try:
+        requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        account = _queen_starter_profile(Path.cwd(), requested)
+    except (AgentError, OSError, RuntimeError) as exc:
+        code = str(exc) if isinstance(exc, AgentError) else "queen_starter_profile_context_invalid"
+        print_json({"error": code})
+        return 1
+    return print_json(
+        {
+            "read_only": True,
+            "account_selection": "explicit_profile" if account is not None else "hive_default",
+            "requested_profile": account,
+            "execution_home": "isolated_queen_home",
+        }
+    )
+
+
 def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
 
@@ -43704,6 +43769,8 @@ def main_cli(argv: list[str]) -> int:
         return 0
     if argv[:1] == ["worktree-maintenance"]:
         return _main_cli_impl(argv)
+    if argv[:1] == ["queen-starter"]:
+        return _queen_starter_cli(argv[1:])
     if argv[:2] == ["fleet", "overview"]:
         return _fleet_overview_cli(argv[2:])
     if argv[:2] == ["goddess", "report"]:

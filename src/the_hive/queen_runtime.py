@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 from typing import Any, Iterator
 
@@ -38,6 +39,10 @@ class QueenRuntimeHome:
     generation: int
     path: Path
 
+    @property
+    def codex_home(self) -> Path:
+        return self.path / "codex-home"
+
 
 def _valid_identifier(value: object) -> bool:
     return isinstance(value, str) and bool(_IDENTIFIER_RE.fullmatch(value))
@@ -45,12 +50,29 @@ def _valid_identifier(value: object) -> bool:
 
 def _private_directory(path: Path) -> None:
     try:
-        path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700, parents=True)
-    if not path.is_dir() or path.is_symlink():
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise QueenRuntimeError("queen_runtime_root_invalid")
-    os.chmod(path, 0o700)
+
+
+def _validate_private_file(info: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise QueenRuntimeError("queen_runtime_file_invalid")
+
+
+def _read_private_json(path: Path) -> Any:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        _validate_private_file(os.fstat(handle.fileno()))
+        return json.load(handle)
 
 
 class QueenRuntimeHomeManager:
@@ -70,21 +92,27 @@ class QueenRuntimeHomeManager:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         _private_directory(self.state_root)
-        handle = self._lock_path.open("a+", encoding="utf-8")
         try:
-            os.chmod(self._lock_path, 0o600)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fd = os.open(
+                self._lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                0o600,
+            )
+        except OSError as exc:
+            raise QueenRuntimeError("queen_runtime_lock_invalid") from exc
+        try:
+            _validate_private_file(os.fstat(fd))
+            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            handle.close()
+            os.close(fd)
 
     def _load_registry(self) -> dict[str, Any]:
         try:
-            raw = json.loads(self._registry_path.read_text(encoding="utf-8"))
+            raw = _read_private_json(self._registry_path)
         except FileNotFoundError:
             return {"schema_version": 1, "next_ordinal": 1, "homes": {}}
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, QueenRuntimeError, TypeError, ValueError) as exc:
             raise QueenRuntimeError("queen_runtime_registry_invalid") from exc
         if (
             not isinstance(raw, dict)
@@ -97,22 +125,24 @@ class QueenRuntimeHomeManager:
         return raw
 
     def _save_registry(self, registry: dict[str, Any]) -> None:
-        temporary = self._registry_path.with_name(self._registry_path.name + ".tmp")
+        descriptor, name = tempfile.mkstemp(
+            prefix=f".{self._registry_path.name}.", dir=self.state_root
+        )
+        temporary = Path(name)
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(registry, handle, sort_keys=True, separators=(",", ":"))
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self._registry_path)
-            os.chmod(self._registry_path, 0o600)
-        except Exception:
+            directory = os.open(self.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _entry(runtime: QueenRuntimeHome, *, state: str) -> dict[str, Any]:
@@ -126,6 +156,48 @@ class QueenRuntimeHomeManager:
             "home_name": runtime.path.name,
         }
 
+    def _existing_home(
+        self,
+        registry: dict[str, Any],
+        *,
+        principal_id: str,
+        repository_id: str,
+        lease_id: str,
+        fence: str,
+        generation: int,
+    ) -> QueenRuntimeHome | None:
+        existing = None
+        for key, entry in registry["homes"].items():
+            if not isinstance(entry, dict):
+                raise QueenRuntimeError("queen_runtime_registry_invalid")
+            if entry.get("lease_id") != lease_id:
+                continue
+            if entry.get("state") == "released" and entry.get("generation") != generation:
+                continue
+            match = _HOME_RE.fullmatch(f"Queen{key}")
+            if match is None or existing is not None:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            path = self.root / match.group()
+            runtime = QueenRuntimeHome(
+                int(match[1]), principal_id, repository_id, lease_id, fence, generation, path
+            )
+            if entry != self._entry(runtime, state="active"):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            metadata = path / ".queen-runtime.json"
+            try:
+                for directory in (path, runtime.codex_home):
+                    if directory.is_symlink() or not directory.is_dir():
+                        raise QueenRuntimeError("queen_runtime_home_invalid")
+                    info = directory.stat()
+                    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                        raise QueenRuntimeError("queen_runtime_home_invalid")
+                if _read_private_json(metadata) != entry:
+                    raise QueenRuntimeError("queen_runtime_metadata_mismatch")
+            except (OSError, ValueError) as exc:
+                raise QueenRuntimeError("queen_runtime_home_invalid") from exc
+            existing = runtime
+        return existing
+
     def materialize(
         self,
         *,
@@ -135,7 +207,7 @@ class QueenRuntimeHomeManager:
         fence: str,
         generation: int,
     ) -> QueenRuntimeHome:
-        """Create one new numbered home, atomically bound to its lease."""
+        """Return the lease's active home or atomically allocate its first one."""
         if not all(
             _valid_identifier(item)
             for item in (principal_id, repository_id, lease_id, fence)
@@ -150,6 +222,16 @@ class QueenRuntimeHomeManager:
         with self._locked():
             _private_directory(self.root)
             registry = self._load_registry()
+            existing = self._existing_home(
+                registry,
+                principal_id=principal_id,
+                repository_id=repository_id,
+                lease_id=lease_id,
+                fence=fence,
+                generation=generation,
+            )
+            if existing is not None:
+                return existing
             ordinal = registry["next_ordinal"]
             if ordinal > 999_999_999:
                 raise QueenRuntimeError("queen_runtime_ordinal_exhausted")
@@ -201,10 +283,8 @@ class QueenRuntimeHomeManager:
             ):
                 raise QueenRuntimeError("queen_runtime_path_invalid")
             try:
-                metadata = json.loads(
-                    (runtime.path / ".queen-runtime.json").read_text(encoding="utf-8")
-                )
-            except (OSError, TypeError, ValueError):
+                metadata = _read_private_json(runtime.path / ".queen-runtime.json")
+            except (OSError, QueenRuntimeError, TypeError, ValueError):
                 metadata = None
             if metadata != self._entry(runtime, state="active"):
                 registry["homes"][str(runtime.ordinal)] = self._entry(
