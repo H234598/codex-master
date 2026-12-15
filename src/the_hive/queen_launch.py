@@ -73,9 +73,11 @@ def _queen_working_root_arguments(cwd: Path, registered_root: Path, *, trust: bo
     return arguments
 
 
-def _ensure_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> None:
+def _ensure_configuration(
+    home_fd: int, config: bytes, uid: int, gid: int, *, trusted_project: Path | None = None,
+) -> None:
     try:
-        _verify_configuration(home_fd, config, uid, gid)
+        _verify_configuration(home_fd, config, uid, gid, trusted_project=trusted_project)
     except FileNotFoundError:
         temporary = f".queen-config-{secrets.token_hex(16)}.tmp"
         descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
@@ -97,10 +99,12 @@ def _ensure_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> No
                 os.fsync(home_fd)
             finally:
                 os.close(descriptor)
-        _verify_configuration(home_fd, config, uid, gid)
+        _verify_configuration(home_fd, config, uid, gid, trusted_project=trusted_project)
 
 
-def _verify_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> None:
+def _verify_configuration(
+    home_fd: int, config: bytes, uid: int, gid: int, *, trusted_project: Path | None,
+) -> None:
     descriptor = os.open("config.toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
     try:
         info = os.fstat(descriptor)
@@ -117,9 +121,15 @@ def _verify_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> No
         except (UnicodeError, ValueError) as exc:
             raise QueenRuntimeError("queen_runtime_configuration_changed") from exc
         tui = parsed.pop("tui", None)
-        if (len(observed) != info.st_size or parsed != expected or not isinstance(tui, dict)
-                or tui.keys() != {"screen_reader_detection_done"}
-                or type(tui["screen_reader_detection_done"]) is not bool):
+        projects = parsed.pop("projects", None)
+        valid_tui = tui is None or (
+            isinstance(tui, dict) and tui.keys() == {"screen_reader_detection_done"}
+            and type(tui["screen_reader_detection_done"]) is bool
+        )
+        valid_projects = projects is None or (
+            trusted_project is not None and projects == {str(trusted_project): {"trust_level": "trusted"}}
+        )
+        if len(observed) != info.st_size or parsed != expected or not valid_tui or not valid_projects:
             raise QueenRuntimeError("queen_runtime_configuration_changed")
     finally:
         os.close(descriptor)
@@ -233,7 +243,10 @@ def supervise_queen_resume(
         QueenRuntimeHomeManager._resume_link(
             runtime.codex_home, runtime.resume_source, create=False, owner_uid=account.pw_uid,
         )
-        _ensure_configuration(home_fd, _QUEEN_HOME_CONFIG, account.pw_uid, account.pw_gid)
+        _ensure_configuration(
+            home_fd, _QUEEN_HOME_CONFIG, account.pw_uid, account.pw_gid,
+            trusted_project=cwd if trust_working_root else None,
+        )
         lease = owner.enter_context(authority.lease_queen_access(qualification, expected_binding, home_fd, identity))
         command = [
             "/usr/bin/setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",

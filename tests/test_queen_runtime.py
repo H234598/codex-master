@@ -76,6 +76,16 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
         (tmp_path / "config.toml").write_bytes(tui_config)
         queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
         assert (tmp_path / "config.toml").read_bytes() == tui_config
+        project = tmp_path / "repo"
+        project_config = tui_config + f'\n[projects."{project}"]\ntrust_level = "trusted"\n'.encode()
+        (tmp_path / "config.toml").write_bytes(project_config)
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+        )
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+            queen_launch._ensure_configuration(
+                descriptor, config, os.geteuid(), os.getegid(), trusted_project=tmp_path,
+            )
         (tmp_path / "config.toml").write_bytes(tui_config + b'\n[mcp_servers.extra]\ncommand = "sh"\n')
         with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
             queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
