@@ -2881,22 +2881,24 @@ def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
     native.require_alive(pidfd)
 
 
-def _qualify_control2_gateway_boot_permit(
-    server: dbus.bus.BusConnection,
+@contextmanager
+def _lease_control2_gateway_process(
     observer: _Pid1StartObserver,
-    activation: _activation_journal._V1ActivationBinding,
     gateway_sender: str,
     helper: _Pid1UnitFileSpec,
     *,
     deadline_ns: int,
-) -> _Control2GatewayInvocationPermit:
-    """Bind the install owner's approved helper to one running Gateway invocation."""
+) -> Iterator[
+    tuple[
+        _Pid1ServiceObservation, _Pid1StartProcObservation,
+        tuple[int, int], _Control2CallerIdentity, int,
+    ]
+]:
+    """Keep the live Gateway pinned while its caller checks request authority."""
     observer._require_observation_thread()
     _pid1_now(deadline_ns)
     if (
-        type(activation) is not _activation_journal._V1ActivationBinding
-        or activation.boot_id != _control2_boot_id()
-        or type(gateway_sender) is not str
+        type(gateway_sender) is not str
         or _PID1_UNIQUE_NAME.fullmatch(gateway_sender) is None
         or type(helper) is not _Pid1UnitFileSpec
         or helper.path != _CONTROL2_GATEWAY_HELPER
@@ -2906,13 +2908,6 @@ def _qualify_control2_gateway_boot_permit(
     ):
         _fail("control2_gateway_boot_invalid")
     _validate_pid1_unit_file_spec(helper)
-    state = observer._host.snapshot()
-    if (
-        state.host_generation != activation.host_generation
-        or state.reconciled is not True
-        or state.admission_stopped
-    ):
-        _fail("control2_gateway_boot_invalid")
 
     def binding() -> tuple[_Pid1ServiceObservation, int, int]:
         observer._check_owner(deadline_ns)
@@ -2973,13 +2968,49 @@ def _qualify_control2_gateway_boot_permit(
             borrow,
             check_proc=check_proc,
         )
-        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
         if (
-            type(bus_id) is not dbus.String
-            or groups is None
+            groups is None
+            or process.effective_uid != uid
+            or process.effective_gid not in groups
             or binding() != (service, pid, uid)
             or _read_pid1_unit_file(root_fd, helper) != file_pin
         ):
+            _fail("control2_gateway_boot_invalid")
+        _require_control2_pidfd(pidfd, pid)
+        yield service, process, cgroup_id, _Control2CallerIdentity(
+            pid, uid, groups, _CONTROL2_GATEWAY_LABEL,
+        ), pidfd
+
+
+def _qualify_control2_gateway_boot_permit(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    activation: _activation_journal._V1ActivationBinding,
+    gateway_sender: str,
+    helper: _Pid1UnitFileSpec,
+    *,
+    deadline_ns: int,
+) -> _Control2GatewayInvocationPermit:
+    """Bind the install owner's approval to one Gateway invocation."""
+    observer._require_observation_thread()
+    _pid1_now(deadline_ns)
+    if (
+        type(activation) is not _activation_journal._V1ActivationBinding
+        or activation.boot_id != _control2_boot_id()
+    ):
+        _fail("control2_gateway_boot_invalid")
+    state = observer._host.snapshot()
+    if (
+        state.host_generation != activation.host_generation
+        or state.reconciled is not True
+        or state.admission_stopped
+    ):
+        _fail("control2_gateway_boot_invalid")
+    with _lease_control2_gateway_process(
+        observer, gateway_sender, helper, deadline_ns=deadline_ns,
+    ) as (service, process, cgroup_id, credentials, pidfd):
+        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
+        if type(bus_id) is not dbus.String:
             _fail("control2_gateway_boot_invalid")
         permit = _Control2GatewayInvocationPermit(
             release=activation.release,
@@ -3000,14 +3031,12 @@ def _qualify_control2_gateway_boot_permit(
             service=service,
             process=process,
             cgroup_id=cgroup_id,
-            credentials=_Control2CallerIdentity(
-                pid, uid, groups, _CONTROL2_GATEWAY_LABEL
-            ),
+            credentials=credentials,
             expires_at_ns=deadline_ns,
         )
         _control2_permit_deadline(permit, activation.release, deadline_ns)
         _require_control2_bus(server, observer, permit, deadline_ns)
-        _require_control2_pidfd(pidfd, pid)
+        _require_control2_pidfd(pidfd, credentials.pid)
         _require_control2_admission(observer._host, permit)
         return permit
 

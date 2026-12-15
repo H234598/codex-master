@@ -1456,7 +1456,7 @@ def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, dr
         assert caught.value.code == "control2_activation_selection_mismatch"
 
 
-@pytest.mark.parametrize("drift", (None, "command", "label", "helper", "pid"))
+@pytest.mark.parametrize("drift", (None, "command", "label", "helper", "pid", "uid", "gid"))
 def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
     monkeypatch, drift
 ):
@@ -1517,7 +1517,8 @@ def test_root_gateway_permit_binds_the_installed_helper_and_manager_invocation(
         assert (unit, service, pidfd) == (service_name, manager, 41)
         check_proc(43)
         return system_bus._Pid1StartProcObservation(
-            73, 1000, 1000, manager.control_group
+            73, 1001 if drift == "uid" else 1000,
+            1001 if drift == "gid" else 1000, manager.control_group,
         ), (1, 8)
 
     observer = SimpleNamespace(
