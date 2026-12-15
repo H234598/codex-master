@@ -20,6 +20,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
     _ACKNOWLEDGED,
     _CREDENTIALS,
+    _REQUEST_BUDGET_NS,
     _STARTED,
     _UNAVAILABLE,
     _peer_lease,
@@ -50,7 +51,6 @@ _CREDENTIAL = "v1-control-gateway"
 _SOCKET = "/run/the-hive-home-broker/control-gateway.sock"
 _BUS_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _UNIQUE = re.compile(r":[0-9]{1,16}\.[0-9]{1,16}", re.ASCII)
-_REQUEST_BUDGET_NS = 120_000_000_000
 _AUTHORIZATION_FRAME_NS = 5_000_000_000
 
 
