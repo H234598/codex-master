@@ -262,7 +262,7 @@ def test_starter_preflight_prefers_explicit_working_profile(
         return subprocess.CompletedProcess(command, 0, json.dumps({"accounts": accounts}).encode())
 
     monkeypatch.setattr(subprocess, "run", config_only)
-    assert server.main_cli(["queen-starter", "preflight"]) == 0
+    assert server.main_cli(["queen-starter", "preflight", "--profile", "GPT2"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result == {
         "read_only": True,
@@ -278,6 +278,12 @@ def test_starter_preflight_prefers_explicit_working_profile(
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
     assert server.main_cli(["queen-starter", "preflight"]) == 0
     assert json.loads(capsys.readouterr().out)["account_selection"] == "hive_default"
+    assert server.main_cli(["queen-starter", "preflight", "--profile", "GPT1"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["requested_profile"] == "GPT1"
+    assert result["account_selection"] == "hive_selected"
+    assert server.main_cli(["queen-starter", "preflight", "--profile", "../GPT1"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
 
 
 def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, capsys) -> None:
@@ -354,6 +360,15 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     assert continued["home_generation"] == 7
     assert continued["home_name"] == prepared["home_name"]
     assert continued["fence"] == prepared["fence"]
+    monkeypatch.setattr(server, "_queen_starter_profile", lambda cwd, home, selected_profile=None: selected_profile)
+    assert server.main_cli([*args, "--profile", "GPT2"]) == 0
+    hive_retry = json.loads(capsys.readouterr().out)
+    assert hive_retry["account_selection"] == "registered_resume"
+    assert hive_retry["requested_profile"] == "GPT1"
+    assert hive_retry["home_name"] == prepared["home_name"]
+    assert hive_retry["execution_lease"] == prepared["execution_lease"]
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+        owner.prepared_resume_profile(principal_id="queen-1", repository_id="another-repo", session_id=session)
     resume = find_queen_resume_source(profile / "codex-home", tmp_path / "shared", session)
     reopened = owner.read_prepared_resume(
         prepared["home_name"], principal_id="queen-1", repository_id="repo",

@@ -381,6 +381,27 @@ class QueenRuntimeHomeManager:
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
 
+    def prepared_resume_profile(
+        self, *, principal_id: str, repository_id: str, session_id: str,
+    ) -> str | None:
+        """Recover the registered account for a Hive-initiated retry."""
+        registry = self._load_registry()
+        entries = [
+            entry for entry in registry["homes"].values()
+            if isinstance(entry, dict) and entry.get("state") == "active"
+            and entry.get("lease_id") == f"resume-{session_id}"
+        ]
+        if not entries:
+            return None
+        entry = entries[0]
+        profile = entry.get("profile_id")
+        if (
+            len(entries) != 1 or entry.get("principal_id") != principal_id
+            or entry.get("repository_id") != repository_id or not _valid_identifier(profile)
+        ):
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        return profile
+
     def prepare_resume(
         self, *, principal_id: str, repository_id: str, fence: str, generation: int,
         resume_source: QueenResumeSource, profile_id: str,

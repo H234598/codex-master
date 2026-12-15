@@ -44446,10 +44446,17 @@ def _goddess_report_cli(argv: list[str]) -> int:
         return 1
 
 
-def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
-    """Resolve an operator's explicit profile choice without reading auth data."""
+def _queen_starter_profile(cwd: Path, codex_home: Path, selected_profile: str | None = None) -> str | None:
+    """Verify a Codex Usage profile, preferring the operator's profile context."""
     root = CODEX_USAGE_PROFILES_ROOT
-    for origin in (cwd, codex_home):
+    if selected_profile is not None and (
+        selected_profile in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(selected_profile)
+    ):
+        raise AgentError("queen_starter_profile_context_invalid")
+    origins = (cwd, codex_home)
+    if selected_profile is not None:
+        origins += (root / selected_profile,)
+    for origin in origins:
         if origin == root or not origin.is_relative_to(root):
             continue
         components = origin.relative_to(root).parts
@@ -44513,7 +44520,7 @@ def _queen_starter_cli(argv: list[str]) -> int:
     parser.add_argument("--resume-session")
     parser.add_argument("--principal")
     parser.add_argument("--repo")
-    parser.add_argument("--profile")
+    parser.add_argument("--profile", help="Hive-selected profile or exact profile to inspect")
     parser.add_argument("--execution-home", type=Path)
     process = parser.add_mutually_exclusive_group()
     process.add_argument("--codex-pid", type=int)
@@ -44544,8 +44551,8 @@ def _queen_starter_cli(argv: list[str]) -> int:
         return print_json({"verified": True, "principal_id": proof.principal_id,
                            "repo_id": proof.repository_id, "profile_id": proof.profile_id,
                            "resume_session": proof.session_id})
-    if any(value is not None for value in (args.profile, args.execution_home, args.codex_pid, args.relay_pid)):
-        parser.error("--profile, --execution-home, --codex-pid, and --relay-pid require inspect-role")
+    if any(value is not None for value in (args.execution_home, args.codex_pid, args.relay_pid)):
+        parser.error("--execution-home, --codex-pid, and --relay-pid require inspect-role")
     if (args.principal is None) != (args.repo is None):
         parser.error("--principal and --repo must be provided together")
     if args.action == "prepare" and (args.principal is None or args.resume_session is None):
@@ -44553,6 +44560,20 @@ def _queen_starter_cli(argv: list[str]) -> int:
     try:
         requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         account = _queen_starter_profile(Path.cwd(), requested)
+        account_selection = "explicit_profile" if account is not None else "hive_default"
+        manager = QueenRuntimeHomeManager() if args.principal and args.resume_session else None
+        if account is None and (args.profile is not None or manager is not None):
+            bound_profile = (
+                manager.prepared_resume_profile(
+                    principal_id=args.principal, repository_id=args.repo, session_id=args.resume_session,
+                )
+                if manager is not None else None
+            )
+            account = _queen_starter_profile(Path.cwd(), requested, bound_profile or args.profile)
+            if bound_profile is not None:
+                account_selection = "registered_resume"
+            elif account is not None:
+                account_selection = "hive_selected"
         if args.action == "prepare" and account is None:
             raise QueenRuntimeError("queen_starter_profile_selection_required")
         resume = None
@@ -44573,12 +44594,12 @@ def _queen_starter_cli(argv: list[str]) -> int:
                 raise QueenRuntimeError("queen_starter_principal_scope_denied")
         prepared = None
         if args.action == "prepare":
-            assert resume is not None and identity is not None and account is not None
+            assert resume is not None and identity is not None and account is not None and manager is not None
             fence = hashlib.sha256(json.dumps(
                 [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
                 separators=(",", ":"),
             ).encode()).hexdigest()
-            prepared = QueenRuntimeHomeManager().prepare_resume(
+            prepared = manager.prepare_resume(
                 principal_id=args.principal, repository_id=args.repo,
                 fence=fence, generation=identity.version,
                 resume_source=resume, profile_id=account,
@@ -44593,7 +44614,7 @@ def _queen_starter_cli(argv: list[str]) -> int:
     return print_json(
         {
             "read_only": args.action == "preflight",
-            "account_selection": "explicit_profile" if account is not None else "hive_default",
+            "account_selection": account_selection,
             "requested_profile": account,
             "execution_home": "isolated_queen_home",
             **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
