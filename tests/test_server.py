@@ -43359,10 +43359,18 @@ class CliLifecycleTest(unittest.TestCase):
         self, mock_call_tool, mock_print_json
     ) -> None:
         mock_print_json.return_value = 0
+        status = mock_call_tool.return_value
+
+        def observe_status(*_args):
+            self.assertIsNotNone(server_module.current_local_native_observer())
+            return status
+
+        mock_call_tool.side_effect = observe_status
 
         result = main_cli(["applet-status", "a1", "b1"])
 
         self.assertEqual(result, 0)
+        self.assertIsNone(server_module.current_local_native_observer())
         mock_call_tool.assert_called_once_with(
             "master_applet_status", {"agents": ["a1", "b1"], "schema_version": 1}
         )
@@ -50045,6 +50053,11 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         ],
     }
     paths = SimpleNamespace(lock=Path("/unused/fleet.lock"))
+
+    def capture_with_observer(**_kwargs):
+        assert server_module.current_local_native_observer() is not None
+        return capture
+
     with (
         patch.object(server_module.FleetPaths, "from_state_root", return_value=paths),
         patch.object(
@@ -50057,7 +50070,7 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         ),
         patch.object(server_module, "build_inventory", return_value=inventory),
         patch.object(
-            server_module, "create_fleet_snapshot", return_value=capture
+            server_module, "create_fleet_snapshot", side_effect=capture_with_observer
         ) as create_capture,
         patch.object(
             server_module,
@@ -50088,6 +50101,7 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         )
 
     assert result == "rendered"
+    assert server_module.current_local_native_observer() is None
     create_capture.assert_called_once()
     status.assert_called_once_with("q1", initialize_state=False, snapshot=capture)
     observe.assert_called_once_with(capture)

@@ -66,6 +66,12 @@ from the_hive.mcp_runtime_surface import (
 )
 
 from the_hive import __version__
+from the_hive.native_mcp_observation import (
+    NATIVE_OBSERVATION_METHOD,
+    current_local_native_observer,
+    local_native_observation,
+    serve_observation_stream,
+)
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2AuthorityPort,
     FleetHomeV2CutoverError,
@@ -14006,13 +14012,23 @@ def public_config_path_state(path: Any) -> str:
     return "configured" if public_path(path) is not None else "not_configured"
 
 
-def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
+def _protected_process_observer():
     from the_hive.native_owner_dispatch import current_native_owner
 
     try:
         registrar = current_native_owner().registrar
         if registrar is not None:
-            return registrar.observe_codex_home(pid, home.expanduser().resolve(strict=False))
+            return registrar
+    except RuntimeError:
+        pass
+    return current_local_native_observer()
+
+
+def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
+    observer = _protected_process_observer()
+    try:
+        if observer is not None:
+            return observer.observe_codex_home(pid, home.expanduser().resolve(strict=False))
     except (OSError, RuntimeError):
         pass
     return None
@@ -14321,13 +14337,11 @@ def pool_home_processes(
 
 
 def _observe_protected_codex_pane(original_pid: int, pane_pid: int, agent: str) -> bool:
-    from the_hive.native_owner_dispatch import current_native_owner
-
+    observer = _protected_process_observer()
     try:
-        registrar = current_native_owner().registrar
-        if registrar is not None:
+        if observer is not None:
             home = agent_config(agent)["home"].expanduser().resolve(strict=False)
-            return registrar.observe_codex_pane(original_pid, pane_pid, home)
+            return observer.observe_codex_pane(original_pid, pane_pid, home)
     except (AgentError, OSError, RuntimeError):
         pass
     return False
@@ -43511,46 +43525,74 @@ def serve_mcp(
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
     requester_context = _SUPERVISED_MCP_REQUESTER.set(requester)
-    try:
-        if not autonomous_runtime_surface and (
-            requester is None or master_tool_access_status()["authorized"]
-        ):
+
+    def connect_regular_admin() -> None:
+        nonlocal admin_socket_created
+        if requester is None or master_tool_access_status()["authorized"]:
             try:
                 admin_socket_created = _connect_masterjet_admin_socket()
             except AgentError:
                 pass
+
+    try:
+        if not autonomous_runtime_surface and requester is None:
+            connect_regular_admin()
+        begin_regular = connect_regular_admin if requester else None
         from the_hive.native_owner_dispatch import native_owner_scope
         with native_owner_scope(registrar=native_registrar):
             if autonomous_runtime_surface or dynamic_teamlead_control_lease is None:
                 return _serve_mcp_impl(
-                    autonomous_runtime_surface=autonomous_runtime_surface
+                    autonomous_runtime_surface=autonomous_runtime_surface,
+                    begin_regular=begin_regular,
                 )
             with dynamic_teamlead_control_lease as control:
-                return _serve_mcp_impl(runtime=MasterjetRuntime(control))
+                return _serve_mcp_impl(runtime=MasterjetRuntime(control), begin_regular=begin_regular)
     finally:
         _SUPERVISED_MCP_REQUESTER.reset(requester_context)
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
 
 
+def _serve_native_observation(first: dict[str, Any]) -> int:
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    if not requester:
+        return 1
+    registrar = current_native_owner().registrar
+    if registrar is None:
+        return 1
+    proof, connection = requester
+    return serve_observation_stream(
+        first, registrar=registrar, revalidate=lambda: proof.revalidate(connection),
+        read=read_message, write=write_message,
+    )
+
+
 def _serve_mcp_impl(
     *,
     autonomous_runtime_surface: bool = False,
     runtime: MasterjetRuntime | None = None,
+    begin_regular: Callable[[], None] | None = None,
 ) -> int:
     global _FLEET_STARTUP_ERROR
     initialized_regular_surface = False
+    first = True
     while True:
         try:
             msg = read_message()
             if msg is None:
                 return 0
-            if autonomous_runtime_surface:
+            if first:
+                first = False
+                if isinstance(msg, dict) and msg.get("method") == NATIVE_OBSERVATION_METHOD:
+                    return _serve_native_observation(msg)
+                if begin_regular is not None:
+                    begin_regular()
+            if autonomous_runtime_surface or _unauthenticated_mcp_request(msg):
                 response = _sterile_runtime_surface_response(
-                    msg, autonomous_runtime_surface=True
+                    msg, autonomous_runtime_surface=autonomous_runtime_surface
                 )
-            elif _unauthenticated_mcp_request(msg):
-                response = _sterile_runtime_surface_response(msg)
             else:
                 if not initialized_regular_surface:
                     ensure_state()
@@ -43646,6 +43688,7 @@ def _fleet_overview_local_admin(
         raise AgentError("fleet_overview_unavailable") from None
 
 
+@local_native_observation()
 def _hive_metrics_local_admin(
     *, clock: Callable[[], _dt.datetime] | None = None
 ) -> str:
@@ -45753,16 +45796,18 @@ def _main_cli_impl(argv: list[str]) -> int:
             launch_values = {"page": args.page} if args.page else {}
             return print_json(launch_control_center_detached(**launch_values))
         if args.command == "applet-status":
-            return print_json(
-                call_validated_tool(
-                    "master_applet_status",
-                    {"agents": args.agents, "schema_version": args.schema_version},
+            with local_native_observation():
+                return print_json(
+                    call_validated_tool(
+                        "master_applet_status",
+                        {"agents": args.agents, "schema_version": args.schema_version},
+                    )
                 )
-            )
         if args.command == "applet-action":
-            return print_json(
-                applet_action(args.action, args.agent, args.context_token)
-            )
+            with local_native_observation():
+                return print_json(
+                    applet_action(args.action, args.agent, args.context_token)
+                )
         if args.command == "pool":
             common = {
                 "spec": args.spec,
