@@ -214,6 +214,44 @@ def test_queen_observation_is_limited_to_the_attached_requester(monkeypatch):
     assert not check(owner, 123, token)
 
 
+def test_start_authorization_uses_the_attached_queen_and_actual_worker(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from the_hive import queen_role, queen_start_authorization
+    from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+
+    home = Path("/home/approved/codex-home")
+    role = queen_role.QueenProcessBinding("queen", "repo", "GPT1", "lease", "session")
+    worker = SimpleNamespace(pid=123, uid=1000, gid=1000, pidfd=5)
+    requester = object(), object()
+    owner = SimpleNamespace(requester=requester, process=worker)
+    samples = iter(((home, role), None))
+
+    def observe(*attached):
+        assert attached == requester
+        return next(samples)
+
+    def identity(pidfd, pid):
+        assert (pidfd, pid) == (5, 123)
+        return 2, 4
+
+    def seal(principal, repository, peer):
+        assert (principal, repository, peer) == (
+            "queen", "repo", GatewaySocketPeer(123, 1000, 1000, 2, 4),
+        )
+        return 6
+
+    monkeypatch.setattr(queen_role, "observe_supervised_queen", observe)
+    monkeypatch.setattr(
+        queen_start_authorization, "seal_queen_start_authorization", seal,
+    )
+    monkeypatch.setattr(supervised, "_live_identity", identity)
+    issue = supervised.NativeWitnessSupervisor._authorize_queen_start
+    assert issue(owner) == 6 and issue(owner) is None
+    owner.requester = None
+    assert issue(owner) is None
+
+
 @pytest.mark.parametrize("error", [ValueError("pidfd unavailable"), KeyError("broker group missing")])
 def test_ingress_rejects_a_worker_qualification_failure_without_stopping_supervisor(monkeypatch, error):
     from types import SimpleNamespace

@@ -442,6 +442,83 @@ def test_private_control_can_verify_the_bound_presentation_process():
             )
 
 
+def test_private_control_returns_a_descriptor_only_for_an_authorized_queen_start():
+    from the_hive.native_owner_witness import (
+        _read_control, _write_control, open_registration_control_pair,
+        offer_registration_channel,
+    )
+
+    with ExitStack() as cleanup:
+        owner = _pin(cleanup, os.getpid())
+        child, root = open_registration_control_pair()
+        cleanup.enter_context(child)
+        cleanup.enter_context(root)
+        original = os.memfd_create("start-scope-fixture", os.MFD_CLOEXEC)
+        cleanup.callback(os.close, original)
+        deadline = time.monotonic() + 4
+        nonce = b"x" * 16
+        for enabled, response in ((False, b"none"), (True, b"qstr"), (False, b"none")):
+            authorize = (lambda: os.dup(original)) if enabled else None
+            _write_control(child, b"qst1", nonce, deadline=deadline)
+            assert offer_registration_channel(
+                root, owner=owner, authorize_queen_start=authorize,
+            ) is None
+            received = []
+            try:
+                assert _read_control(
+                    child, owner, deadline=deadline, fd_count=(0, 1), received=received,
+                ) == (response, nonce)
+                assert [_identity(fd) for fd in received] == (
+                    [_identity(original)] if enabled else []
+                )
+            finally:
+                for descriptor in received:
+                    os.close(descriptor)
+
+
+def test_queen_start_client_holds_the_supervisor_descriptor(monkeypatch):
+    from the_hive import native_owner_witness as witness
+    from the_hive import queen_start_authorization as grant
+
+    with ExitStack() as cleanup:
+        supervisor = _pin(cleanup, os.getpid())
+        child, root = witness.open_registration_control_pair()
+        cleanup.enter_context(child)
+        cleanup.enter_context(root)
+        factory = object.__new__(witness.NativeRegistrationChannelFactory)
+        factory._control, factory._supervisor = child, supervisor
+        factory._lock = threading.Lock()
+        registrar = witness.NativeLaunchRegistrar(supervisor, factory)
+        original = os.memfd_create("start-scope-fixture", os.MFD_CLOEXEC)
+        cleanup.callback(os.close, original)
+        scope, sampled = object(), []
+
+        def verify(descriptor, peer):
+            sampled.append(peer)
+            assert _identity(descriptor) == _identity(original)
+            return scope
+
+        def respond():
+            return witness.offer_registration_channel(
+                root, owner=supervisor, authorize_queen_start=lambda: os.dup(original),
+            )
+
+        monkeypatch.setattr(grant, "read_queen_start_authorization", verify)
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            answer = pool.submit(respond)
+            with registrar.lease_queen_start_authorization() as accepted:
+                assert accepted is not None
+                witness_scope, descriptor = accepted
+                assert witness_scope is scope and os.fstat(descriptor).st_size == 0
+                assert not os.get_inheritable(descriptor)
+            assert answer.result(timeout=2) is None
+        assert len(sampled) == 1 and sampled[0].pid == os.getpid()
+        with pytest.raises(OSError):
+            os.fstat(descriptor)
+
+
 def test_presentation_rechecks_the_home_on_the_held_original(monkeypatch):
     from the_hive import native_owner_witness as witness
 

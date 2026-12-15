@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import array
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, field, replace
 from hashlib import sha256
 import os
@@ -22,6 +22,7 @@ from the_hive.native_original import NativeBindingError
 
 if TYPE_CHECKING:
     from the_hive.native_codex_payload import NativeCodexPayload
+    from the_hive.queen_start_authorization import QueenStartAuthorization
 
 _RECORD = struct.Struct("=iII")
 _FD_BYTES = array.array("i").itemsize
@@ -711,6 +712,13 @@ class NativeLaunchRegistrar:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
                 and self.open_channel.observe_queen_binding(pid, token))
 
+    def lease_queen_start_authorization(
+        self,
+    ) -> AbstractContextManager[tuple[QueenStartAuthorization, int] | None]:
+        if type(self.open_channel) is not NativeRegistrationChannelFactory:
+            return nullcontext()
+        return self.open_channel.lease_queen_start_authorization()
+
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
                 and self.open_channel.observe_codex_pane(original_pid, pane_pid, home))
@@ -806,7 +814,8 @@ def _control_remaining(deadline: float) -> float:
 
 
 def _read_control(connection: socket.socket, sender: NativeWitnessProcess, *, deadline: float,
-                  fd_count: int, received: list[int], wait: bool = True) -> tuple[bytes, bytes]:
+                  fd_count: int | tuple[int, ...], received: list[int],
+                  wait: bool = True) -> tuple[bytes, bytes]:
     remaining = _control_remaining(deadline)
     connection.settimeout(remaining if wait else 0)
     packet, ancillary, flags, _ = connection.recvmsg(
@@ -825,9 +834,11 @@ def _read_control(connection: socket.socket, sender: NativeWitnessProcess, *, de
             observed.append(value)
         else:
             unexpected = True
+    allowed_counts = (fd_count,) if isinstance(fd_count, int) else fd_count
     if (len(packet) != _CONTROL_FRAME.size or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
-            or observed != [sender.record] or unexpected or len(received) != fd_count
-            or rights_messages != fd_count):
+            or observed != [sender.record] or unexpected
+            or len(received) not in allowed_counts
+            or rights_messages != len(received)):
         raise NativeBindingError("native_witness_control_binding")
     _live_identity(sender.pidfd, sender.pid)
     return _CONTROL_FRAME.unpack(packet)
@@ -851,6 +862,7 @@ def offer_registration_channel(
     observe_home: Callable[[int, bytes], bool | None] | None = None,
     observe_pane: Callable[[int, bytes], bool] | None = None,
     observe_queen: Callable[[int, bytes], bool] | None = None,
+    authorize_queen_start: Callable[[], int | None] | None = None,
     prepare: Callable[[socket.socket], Callable[[], None]] | None = None,
     wait: bool = True,
 ) -> socket.socket | None:
@@ -878,6 +890,19 @@ def offer_registration_channel(
         if phase == b"qen1":
             matched = observe_queen is not None and observe_queen(*_HOME_OBSERVATION.unpack(nonce))
             _write_control(control, b"qeen" if matched else b"none", nonce, deadline=deadline, wait=wait)
+            return None
+        if phase == b"qst1":
+            descriptor = (
+                authorize_queen_start() if authorize_queen_start is not None else None
+            )
+            try:
+                _write_control(
+                    control, b"qstr" if descriptor is not None else b"none", nonce,
+                    deadline=deadline, descriptor=descriptor, wait=wait,
+                )
+            finally:
+                if descriptor is not None:
+                    os.close(descriptor)
             return None
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
@@ -973,6 +998,48 @@ class NativeRegistrationChannelFactory:
         if type(pid) is not int or not 0 < pid < 2**31 or type(token) is not bytes or len(token) != 12:
             return False
         return self._observe_process(b"qen1", _HOME_OBSERVATION.pack(pid, token), pid) == b"qeen"
+
+    @contextmanager
+    def lease_queen_start_authorization(
+        self,
+    ) -> Iterator[tuple[QueenStartAuthorization, int] | None]:
+        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+        from the_hive.queen_start_authorization import read_queen_start_authorization
+
+        received: list[int] = []
+        try:
+            with self._lock:
+                try:
+                    nonce = os.urandom(16)
+                    deadline = time.monotonic() + _DEADLINE_SECONDS
+                    _write_control(self._control, b"qst1", nonce, deadline=deadline)
+                    phase, echoed = _read_control(
+                        self._control, self._supervisor, deadline=deadline,
+                        fd_count=(0, 1), received=received,
+                    )
+                    if echoed != nonce or (phase, len(received)) not in (
+                        (b"none", 0), (b"qstr", 1),
+                    ):
+                        raise NativeBindingError("native_witness_control_binding")
+                except (NativeBindingError, OSError, ValueError):
+                    self._control.close()
+                    raise
+            if not received:
+                yield None
+                return
+            pid = os.getpid()
+            pidfd = os.pidfd_open(pid)
+            try:
+                peer = GatewaySocketPeer(
+                    pid, os.getuid(), os.getgid(), *_live_identity(pidfd, pid),
+                )
+                authorization = read_queen_start_authorization(received[0], peer)
+            finally:
+                os.close(pidfd)
+            yield authorization, received[0]
+        finally:
+            for descriptor in received:
+                os.close(descriptor)
 
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         if not home.is_absolute() or not all(

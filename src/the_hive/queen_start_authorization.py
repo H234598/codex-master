@@ -1,0 +1,112 @@
+"""Transfer a live Queen observation without opening her Home in the broker."""
+
+from dataclasses import dataclass
+import fcntl
+import json
+import os
+import re
+import stat
+from time import monotonic_ns
+from uuid import uuid4
+
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketPeer,
+    require_gateway_socket_peer,
+)
+from the_hive.native_original import NativeBindingError
+
+
+_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
+_REQUEST_ID = re.compile(r"[a-f0-9]{32}", re.ASCII)
+_MAX_BYTES = 1024
+_LIFETIME_NS = 10_000_000_000
+_SEALS = (
+    fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
+)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class QueenStartAuthorization:
+    request_id: str
+    principal_id: str
+    repository_id: str
+    worker: GatewaySocketPeer
+    issued_ns: int
+
+
+def _encode(authorization: QueenStartAuthorization) -> bytes:
+    peer = authorization.worker
+    require_gateway_socket_peer(peer)
+    if (
+        type(authorization.request_id) is not str
+        or _REQUEST_ID.fullmatch(authorization.request_id) is None
+        or any(type(value) is not str or _IDENTIFIER.fullmatch(value) is None
+               for value in (authorization.principal_id, authorization.repository_id))
+        or type(authorization.issued_ns) is not int
+        or not 1 <= authorization.issued_ns < 2**63
+    ):
+        raise NativeBindingError("queen_start_authorization_invalid")
+    return json.dumps(
+        [
+            1, authorization.request_id, authorization.principal_id,
+            authorization.repository_id,
+            [peer.pid, peer.uid, peer.gid, peer.pidfs_device, peer.pidfs_inode],
+            authorization.issued_ns,
+        ],
+        separators=(",", ":"),
+    ).encode("ascii")
+
+
+def seal_queen_start_authorization(
+    principal_id: str, repository_id: str, worker: GatewaySocketPeer,
+) -> int:
+    """Return one sealed descriptor from the trusted native supervisor."""
+    if os.geteuid() != 0:
+        raise NativeBindingError("queen_start_authorization_invalid")
+    raw = _encode(QueenStartAuthorization(
+        uuid4().hex, principal_id, repository_id, worker, monotonic_ns(),
+    ))
+    descriptor = os.memfd_create(
+        "the-hive-queen-start", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING,
+    )
+    try:
+        if os.write(descriptor, raw) != len(raw):
+            raise NativeBindingError("queen_start_authorization_invalid")
+        fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, _SEALS)
+    except BaseException:
+        os.close(descriptor)
+        raise
+    return descriptor
+
+
+def read_queen_start_authorization(
+    descriptor: int, expected_worker: GatewaySocketPeer,
+) -> QueenStartAuthorization:
+    """Bind the witness to an independently identified, current socket peer."""
+    try:
+        require_gateway_socket_peer(expected_worker)
+        if (
+            os.get_inheritable(descriptor)
+            or fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) & _SEALS != _SEALS
+        ):
+            raise NativeBindingError("queen_start_authorization_invalid")
+        info = os.fstat(descriptor)
+        if (
+            info.st_uid != 0 or info.st_nlink != 0 or not stat.S_ISREG(info.st_mode)
+            or not 0 < info.st_size <= _MAX_BYTES
+        ):
+            raise NativeBindingError("queen_start_authorization_invalid")
+        raw = os.pread(descriptor, info.st_size + 1, 0)
+        version, request, principal, repository, peer, issued = json.loads(raw)
+        authorization = QueenStartAuthorization(
+            request, principal, repository, GatewaySocketPeer(*peer), issued,
+        )
+        if (
+            version != 1 or _encode(authorization) != raw
+            or authorization.worker != expected_worker
+            or not 0 <= monotonic_ns() - authorization.issued_ns < _LIFETIME_NS
+        ):
+            raise NativeBindingError("queen_start_authorization_invalid")
+        return authorization
+    except (OSError, ValueError, TypeError, RecursionError):
+        raise NativeBindingError("queen_start_authorization_invalid") from None

@@ -237,6 +237,27 @@ class NativeWitnessSupervisor:
         scope = observe_supervised_queen(*owner.requester)
         return scope is not None and queen_binding_token(*scope) == expected
 
+    @staticmethod
+    def _authorize_queen_start(owner: _Owner) -> int | None:
+        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+        from the_hive.queen_role import observe_supervised_queen
+        from the_hive.queen_start_authorization import seal_queen_start_authorization
+
+        if owner.requester is None:
+            return None
+        scope = observe_supervised_queen(*owner.requester)
+        if scope is None:
+            return None
+        _, binding = scope
+        worker = owner.process
+        identity = _live_identity(worker.pidfd, worker.pid)
+        peer = GatewaySocketPeer(
+            worker.pid, worker.uid, worker.gid, *identity,
+        )
+        return seal_queen_start_authorization(
+            binding.principal_id, binding.repository_id, peer,
+        )
+
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.query is not None and owner.query.deadline <= time.monotonic():
             self._discard_pending(owner)
@@ -255,6 +276,7 @@ class NativeWitnessSupervisor:
                     owner.process.uid, original, expected,
                 ),
                 observe_queen=lambda pid, home: self._observe_queen(owner, pid, home),
+                authorize_queen_start=lambda: self._authorize_queen_start(owner),
                 prepare=prepare, wait=False,
             )
             if fresh is not None:
