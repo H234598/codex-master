@@ -13,6 +13,7 @@ from the_hive.fleet_control_release_v2 import _SYSTEM_BUS_INTERFACE, _SYSTEM_BUS
 if TYPE_CHECKING:
     import dbus
     from dbus.lowlevel import MethodCallMessage
+    from the_hive.queen_start_authorization import QueenStartAuthorization
 
 _BUS_NAME = "org.the_hive.HomeBrokerControl"
 _BUS_PATH = "/org/the_hive/HomeBrokerControl"
@@ -184,6 +185,9 @@ class _StartControlBusExchange:
                 raise ValueError
 
     def call_start_dynamic_teamlead(self) -> tuple[object, ...]:
+        return self._call_start(None)
+
+    def _call_start(self, scope: bytes | None) -> tuple[object, ...]:
         import dbus
         from dbus.lowlevel import MethodCallMessage
 
@@ -214,6 +218,8 @@ class _StartControlBusExchange:
             method=_SYSTEM_BUS_METHOD,
         )
         request.set_auto_start(False)
+        if scope is not None:
+            request.append(dbus.ByteArray(scope), signature="ay")
         reply = self._reply(request, self._root_owner, "uss")
         if (
             len(reply) != 3
@@ -225,6 +231,37 @@ class _StartControlBusExchange:
         self._verify_owners()
         self._timeout()
         return int(reply[0]), str(reply[1]), str(reply[2])
+
+
+def request_regular_teamlead_start(
+    connection: dbus.bus.BusConnection,
+    authorization: QueenStartAuthorization,
+    *,
+    deadline_ns: int,
+) -> dict[str, int | str]:
+    """Forward a verified regular Gateway request, pinned to this bus owner."""
+    from the_hive.queen_start_authorization import encode_queen_start_authorization
+
+    remaining = (deadline_ns - monotonic_ns()) / 1e9
+    if remaining <= 0:
+        return _invalid_result()
+    gateway_owner = connection.get_unique_name()
+    bus_id = connection.call_blocking(
+        _DBUS_NAME, _DBUS_PATH, _DBUS_NAME, "GetId", "", (), timeout=remaining,
+    )
+    remaining = (deadline_ns - monotonic_ns()) / 1e9
+    if remaining <= 0:
+        return _invalid_result()
+    root_owner = connection.call_blocking(
+        _DBUS_NAME, _DBUS_PATH, _DBUS_NAME, "GetNameOwner", "s", (_BUS_NAME,),
+        timeout=remaining,
+    )
+    exchange = _StartControlBusExchange(
+        connection, str(bus_id), gateway_owner, str(root_owner), deadline_ns,
+    )
+    return _decode_reply(exchange._call_start(
+        encode_queen_start_authorization(authorization),
+    ))
 
 
 @contextmanager
@@ -255,4 +292,5 @@ __all__ = (
     "RootControlExchangeOperations",
     "SystemBusDynamicTeamleadStartControl",
     "lease_system_bus_start_control",
+    "request_regular_teamlead_start",
 )

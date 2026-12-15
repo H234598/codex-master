@@ -465,6 +465,43 @@ def test_outgoing_control2_private_bus_one_attempt(
     )
 
 
+@pytest.mark.parametrize("reply_mode", ("reply", "drop-owner", "foreign-reply"))
+def test_regular_start_forwards_only_the_verified_scope_to_the_pinned_root(
+    wire_control2, reply_mode,
+):
+    import dbus
+    from time import monotonic_ns
+    from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+    from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
+    from the_hive.queen_start_authorization import (
+        QueenStartAuthorization, decode_queen_start_authorization,
+    )
+
+    root, gateway, _, _, replies, requests = wire_control2
+    proof = QueenStartAuthorization(
+        "5" * 32, "queen", "repository",
+        GatewaySocketPeer(123, 1000, 1000, 1, 456),
+        monotonic_ns(),
+    )
+    replies.put(("uss", (2, "started", "none"), reply_mode))
+    deadline = monotonic_ns() + 1_000_000_000
+    if reply_mode == "reply":
+        assert request_regular_teamlead_start(
+            gateway, proof, deadline_ns=deadline,
+        ) == STARTED
+    else:
+        with pytest.raises((ValueError, dbus.DBusException)):
+            request_regular_teamlead_start(gateway, proof, deadline_ns=deadline)
+    (request,) = requests
+    assert request[:6] == (
+        root.get_unique_name(), gateway.get_unique_name(),
+        "/org/the_hive/HomeBrokerControl", "org.the_hive.HomeBrokerControl2",
+        "ay", True,
+    )
+    (payload,) = request[6]
+    assert decode_queen_start_authorization(bytes(payload)) == proof
+
+
 def test_unused_connection_lease_cannot_be_used_after_exit(wire_control2):
     from time import monotonic_ns
     from the_hive.dynamic_teamlead_root_ipc import lease_system_bus_start_control

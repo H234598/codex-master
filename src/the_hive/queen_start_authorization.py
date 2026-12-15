@@ -42,7 +42,7 @@ class QueenStartAuthorization:
     issued_ns: int
 
 
-def _encode(authorization: QueenStartAuthorization) -> bytes:
+def encode_queen_start_authorization(authorization: QueenStartAuthorization) -> bytes:
     peer = authorization.worker
     require_gateway_socket_peer(peer)
     if (
@@ -65,6 +65,25 @@ def _encode(authorization: QueenStartAuthorization) -> bytes:
     ).encode("ascii")
 
 
+def decode_queen_start_authorization(raw: bytes) -> QueenStartAuthorization:
+    """Decode the scope after the caller has authenticated its sender."""
+    try:
+        if type(raw) is not bytes or not 0 < len(raw) <= _MAX_BYTES:
+            raise NativeBindingError("queen_start_authorization_invalid")
+        version, request, principal, repository, peer, issued = json.loads(raw)
+        authorization = QueenStartAuthorization(
+            request, principal, repository, GatewaySocketPeer(*peer), issued,
+        )
+        if (
+            version != 1 or encode_queen_start_authorization(authorization) != raw
+            or not 0 <= monotonic_ns() - authorization.issued_ns < _LIFETIME_NS
+        ):
+            raise NativeBindingError("queen_start_authorization_invalid")
+        return authorization
+    except (ValueError, TypeError, RecursionError):
+        raise NativeBindingError("queen_start_authorization_invalid") from None
+
+
 def _require_gateway_binding_label(descriptor: int) -> None:
     if (
         _SELINUX_ENFORCE.exists()
@@ -80,7 +99,7 @@ def seal_queen_start_authorization(
     """Return one sealed descriptor from the trusted native supervisor."""
     if os.geteuid() != 0:
         raise NativeBindingError("queen_start_authorization_invalid")
-    raw = _encode(QueenStartAuthorization(
+    raw = encode_queen_start_authorization(QueenStartAuthorization(
         uuid4().hex, principal_id, repository_id, worker, monotonic_ns(),
     ))
     descriptor = os.memfd_create(
@@ -117,16 +136,10 @@ def read_queen_start_authorization(
             or not 0 < info.st_size <= _MAX_BYTES
         ):
             raise NativeBindingError("queen_start_authorization_invalid")
-        raw = os.pread(descriptor, info.st_size + 1, 0)
-        version, request, principal, repository, peer, issued = json.loads(raw)
-        authorization = QueenStartAuthorization(
-            request, principal, repository, GatewaySocketPeer(*peer), issued,
+        authorization = decode_queen_start_authorization(
+            os.pread(descriptor, info.st_size + 1, 0),
         )
-        if (
-            version != 1 or _encode(authorization) != raw
-            or authorization.worker != expected_worker
-            or not 0 <= monotonic_ns() - authorization.issued_ns < _LIFETIME_NS
-        ):
+        if authorization.worker != expected_worker:
             raise NativeBindingError("queen_start_authorization_invalid")
         return authorization
     except (OSError, ValueError, TypeError, RecursionError):

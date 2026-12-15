@@ -109,7 +109,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             stored = replace(scope, request_id="c" * 32)
         sealed = os.memfd_create("start-scope", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         held.callback(os.close, sealed)
-        os.write(sealed, grant._encode(stored))
+        os.write(sealed, grant.encode_queen_start_authorization(stored))
         if drift != "fd":
             fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, grant._SEALS)
 
