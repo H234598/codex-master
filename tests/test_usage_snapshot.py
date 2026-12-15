@@ -184,6 +184,64 @@ def read_golden(state_home: Path) -> usage_snapshot.UsageEvidenceV2:
     )
 
 
+def test_root_pool_handoff_keeps_source_generation_and_owner_boundary(tmp_path, monkeypatch):
+    if not os.geteuid() or not os.getegid():
+        pytest.skip("pool publisher fixture requires an unprivileged user and group")
+    state_home, paths = write_producer_golden(tmp_path / "source", monkeypatch)
+    authorities = json.loads(paths["authority"].read_bytes())["authorities"]
+    payload = _payload_with_complete_evidence(paths)
+    (account,) = payload["accounts"]
+    for row in (*account["limits"], *account["tracker_evidence"]):
+        row["pool"] = "main"
+    _rebind_payload_and_authority(paths, _producer_canonical_payload(payload), authorities)
+    original = read_golden(state_home)
+    handoff = tmp_path / "handoff"
+    handoff.mkdir()
+    handoff.chmod(0o2750)
+    descriptor = os.open(handoff, os.O_RDONLY | os.O_DIRECTORY)
+    owner = {
+        "publisher_uid": os.geteuid(),
+        "broker_gid": os.getegid(),
+        "expected_release_id": original.producer_release_id,
+        "clock": lambda: PRODUCER_NOW,
+    }
+
+    def read(**changes):
+        return usage_snapshot.read_pool_start_usage(descriptor, **(owner | changes))
+
+    try:
+        usage_snapshot.publish_pool_start_usage(
+            descriptor, broker_gid=os.getegid(), state_home=state_home,
+            clock=lambda: PRODUCER_NOW,
+        )
+        observed = read()
+        assert observed.status == "partial"
+        assert observed.generation_id == original.generation_id
+        assert observed.pool_authorities == original.pool_authorities
+        assert observed.model_invocability == original.model_invocability
+        expected = usage_snapshot.current_account_quota(
+            original, account_id="synthetic-alpha", now=PRODUCER_NOW,
+        )
+        assert expected is not None
+        assert usage_snapshot.current_account_quota(
+            observed, account_id="synthetic-alpha", now=PRODUCER_NOW,
+        ) == expected
+        assert all(not row.limits and not row.trends and row.display_usage is None for row in observed.accounts)
+        assert read(publisher_uid=os.geteuid() + 1).status == "invalid"
+        assert read(expected_release_id="wrong").status == "invalid"
+        assert read(clock=lambda: PRODUCER_NOW + timedelta(minutes=16)).status == "stale"
+
+        filename = handoff / usage_snapshot._POOL_START_USAGE_FILE
+        filename.chmod(0o644)
+        assert read().status == "invalid"
+        backup = handoff / "backup"
+        filename.rename(backup)
+        filename.symlink_to(backup.name)
+        assert read().status == "invalid"
+    finally:
+        os.close(descriptor)
+
+
 def refresh_current_binding(paths: dict[str, Path]) -> None:
     binding = json.loads(paths["binding"].read_text(encoding="utf-8"))
     payload = paths["payload"].read_bytes()

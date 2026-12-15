@@ -44650,6 +44650,28 @@ def _queen_starter_cli(argv: list[str]) -> int:
 def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
 
+    if argv[:1] == ["publish-pool-start-usage"]:
+        from the_hive.usage_snapshot import publish_pool_start_usage
+
+        parser = argparse.ArgumentParser(prog="the-hive-mcp publish-pool-start-usage")
+        parser.add_argument("--directory", required=True, type=Path)
+        parser.add_argument("--broker-gid", required=True, type=int)
+        args = parser.parse_args(argv[1:])
+        if not args.directory.is_absolute() or args.broker_gid <= 0:
+            parser.error("an absolute handoff directory and a positive broker group are required")
+        try:
+            fd = os.open(
+                args.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+            try:
+                publish_pool_start_usage(fd, broker_gid=args.broker_gid)
+            finally:
+                os.close(fd)
+        except Exception:
+            print("pool_start_usage_unavailable", file=sys.stderr)
+            return 1
+        return 0
+
     if argv[:1] == ["_guard-codex-daemon-free"]:
         if len(argv) != 3 or not all(Path(argument).is_absolute() for argument in argv[1:]):
             return 64
