@@ -258,12 +258,17 @@ def apply_prepared_control_release_successor(
         if [asset.target for asset in old] != [asset.target for asset in new]:
             raise stage._InstallStageError("host_successor_layout_changed")
         observed = _read_retained_labels(root, install, incoming, incoming_tree)
-        required = {**contexts, **{path: node.required for path, node in observed.items()}}
-        _policy_file_contexts(
-            selinux, journal, profile.data,
-            {asset.target: stat.S_IFREG | asset.member.mode for asset in new} | {path: node.mode for path, node in observed.items()},
-            required=required,
-        )
+        modes = {asset.target: stat.S_IFREG | asset.member.mode for asset in new} | {
+            path: node.mode for path, node in observed.items()
+        }
+        required = {path: node.required for path, node in observed.items()}
+
+        def verify_file_contexts() -> None:
+            resolved = _policy_file_contexts(selinux, journal, profile.data, modes, required=required)
+            if {asset.target: resolved[asset.target] for asset in new} != contexts:
+                raise stage._InstallStageError("host_policy_file_contexts_changed")
+
+        verify_file_contexts()
         if any(before != after and before.target not in record["host"]["owned"]
                for before, after in zip(old, new, strict=True)):
             raise stage._InstallStageError("host_successor_asset_not_owned")
@@ -276,6 +281,7 @@ def apply_prepared_control_release_successor(
         with _lease_policy_store() as store:
             if not record["committed"]:
                 store.replace(journal, package.data, previous_policy_sha)
+                verify_file_contexts()
         owned = {}
         for before, after in zip(old, new, strict=True):
             pin = _advance_asset(root, journal, record, before, after, verify)

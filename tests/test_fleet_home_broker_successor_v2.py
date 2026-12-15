@@ -12,7 +12,7 @@ from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 
 
-@pytest.mark.parametrize("interrupt", [None, "policy", "receipts", "pointer", "registry_replaced"])
+@pytest.mark.parametrize("interrupt", [None, "policy", "receipts", "pointer", "registry_replaced", "context_drift"])
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
     previous, incoming = "a" * 64, "b" * 64
@@ -110,6 +110,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             check_mask()
             assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
 
+        def resolve_file_contexts(_selinux, _journal, _profile, modes, *, required):
+            assert old_asset.target in modes and old_asset.target not in required
+            return {old_asset.target: "drift" if interrupt == "context_drift" else "fixture"}
+
         def verify_selection(*_args):
             assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
 
@@ -164,7 +168,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(successor, "_reconcile_retained_labels", lambda *_a, **_kw: check_mask())
         monkeypatch.setattr(successor, "_lease_policy_store", lambda: nullcontext(SimpleNamespace(replace=replace_policy)))
         monkeypatch.setattr(successor, "_lease_file_context_api", lambda _: nullcontext(object()))
-        monkeypatch.setattr(successor, "_policy_file_contexts", lambda *_a, **_kw: {})
+        monkeypatch.setattr(successor, "_policy_file_contexts", resolve_file_contexts)
         monkeypatch.setattr(successor, "lease_legacy_admission_fence", lambda _: nullcontext())
         monkeypatch.setattr(successor, "require_admission_mount", verify_fence)
         monkeypatch.setattr(successor, "_registry_asset", lambda _: registry)
@@ -184,6 +188,13 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 apply()
             assert current_policy == old_policy_digest
             assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
+            assert loaded(successor._RECEIPT) is None
+            return
+
+        if interrupt == "context_drift":
+            with pytest.raises(stage._InstallStageError, match="host_policy_file_contexts_changed"):
+                apply()
+            assert current_policy == old_policy_digest
             assert loaded(successor._RECEIPT) is None
             return
 
