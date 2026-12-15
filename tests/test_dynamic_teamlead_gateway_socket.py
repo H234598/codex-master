@@ -290,14 +290,14 @@ def test_regular_mcp_binding_is_current_and_cannot_request_a_local_probe(kernel_
         mcp._require_current_mcp(replace(binding, deadline_ns=1))
 
 
-@pytest.mark.parametrize("authorized", [True, False])
+@pytest.mark.parametrize("authorized, challenge_mode", [(True, None), (False, None), (True, "ready"), (True, "failed")])
 def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
-    kernel_peer, monkeypatch, authorized,
+    kernel_peer, monkeypatch, authorized, challenge_mode,
 ):
     calls = []
     binding = mcp.RegularGatewayMCPBinding(
         mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip(),
-        kernel_peer, monotonic_ns() + 5_000_000_000,
+        kernel_peer, monotonic_ns() + 150_000_000_000,
     )
     authorization = queen.QueenStartAuthorization(
         "a" * 32, "queen", "repository", kernel_peer, monotonic_ns(),
@@ -321,11 +321,23 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
         assert os.pread(fd, 100, 0) == b"supervisor witness"
         return authorization
 
-    def request_root(bus, proof, *, deadline_ns):
+    def request_root(bus, proof, *, deadline_ns, on_challenge):
         assert bus is bus_marker and proof == authorization
         assert deadline_ns == binding.deadline_ns
         calls.append("request Root")
+        if challenge_mode is not None and not on_challenge(mcp.RegularModelChallenge(
+            proof.request_id, "gpt-6.2-sol", "a" * 64,
+        )):
+            return {"schema_version": 2, "status": "unavailable"}
         return {"schema_version": 2, "status": "started", "reason_code": "none"}
+
+    def prepare_model(request_id, deadline_ns, *, model_id, backend_account_sha256):
+        assert challenge_mode is not None
+        assert (request_id, model_id, backend_account_sha256) == (authorization.request_id, "gpt-6.2-sol", "a" * 64)
+        assert monotonic_ns() < deadline_ns < binding.deadline_ns
+        calls.append("prepare model evidence")
+        if challenge_mode == "failed":
+            raise GatewaySocketError("fixture denied")
 
     def connect(_runtime, endpoint, _deadline):
         endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
@@ -354,7 +366,7 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
     )
     monkeypatch.setattr(
         mcp, "prepare_start_model_evidence",
-        lambda *_args, **_kwargs: pytest.fail("regular MCP invoked a model"),
+        prepare_model,
     )
     monkeypatch.setattr(queen, "read_queen_start_authorization", check_witness)
     monkeypatch.setattr(gateway_service, "request_regular_teamlead_start", request_root)
@@ -372,9 +384,12 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
         with mcp.lease_installed_gateway_start_control() as control:
             assert calls == []
             assert control.start_dynamic_teamlead()["status"] == (
-                "started" if authorized else "unavailable"
+                "started" if authorized and challenge_mode != "failed" else "unavailable"
             )
             assert control.start_dynamic_teamlead()["status"] == "unavailable"
         future.result(5)
 
-    assert calls == (["observe Queen", "request Root"] if authorized else ["observe Queen"])
+    expected = ["observe Queen", "request Root"] if authorized else ["observe Queen"]
+    if challenge_mode is not None:
+        expected.append("prepare model evidence")
+    assert calls == expected

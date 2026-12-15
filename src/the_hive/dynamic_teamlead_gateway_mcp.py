@@ -10,12 +10,13 @@ from pathlib import Path
 import re
 import socket
 import stat
+from subprocess import SubprocessError
 from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
-    _REQUEST_BUDGET_NS,
+    _REGULAR_REQUEST_BUDGET_NS,
     lease_gateway_socket_start_control,
     require_gateway_socket_peer,
 )
@@ -24,7 +25,7 @@ from the_hive.dynamic_teamlead_model_evidence import (
     START_EVIDENCE_SOL_MODELS,
     prepare_start_model_evidence,
 )
-from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
+from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, SystemBusDynamicTeamleadStartControl
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.native_owner_dispatch import current_native_owner
 from the_hive.queen_start_authorization import send_gateway_queen_start_authorization
@@ -208,7 +209,7 @@ def _connect_gateway(runtime: int, endpoint: socket.socket, deadline_ns: int) ->
         raise GatewaySocketError("gateway_client_binding_invalid")
 
 
-def _send_regular_authorization(endpoint: socket.socket, deadline_ns: int) -> None:
+def _send_regular_authorization(endpoint: socket.socket, deadline_ns: int) -> str:
     registrar = current_native_owner().registrar
     if registrar is None:
         raise GatewaySocketError("gateway_client_authorization_unavailable")
@@ -219,6 +220,17 @@ def _send_regular_authorization(endpoint: socket.socket, deadline_ns: int) -> No
         send_gateway_queen_start_authorization(
             endpoint, authorization, descriptor, deadline_ns=deadline_ns,
         )
+        return authorization.request_id
+
+
+def _prepare_regular_model(challenge: RegularModelChallenge, deadline_ns: int) -> None:
+    try:
+        prepare_start_model_evidence(
+            challenge.request_id, deadline_ns, model_id=challenge.model_id,
+            backend_account_sha256=challenge.account_sha256,
+        )
+    except SubprocessError:
+        raise GatewaySocketError("start_model_evidence_unavailable") from None
 
 
 @contextmanager
@@ -235,15 +247,17 @@ def lease_installed_gateway_start_control() -> Iterator[
             _require_current_mcp(binding)
             deadline_ns = binding.deadline_ns
             if type(binding) is RegularGatewayMCPBinding:
-                deadline_ns = min(deadline_ns, monotonic_ns() + _REQUEST_BUDGET_NS)
+                deadline_ns = min(deadline_ns, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
             endpoint = lease.enter_context(
                 socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             )
             _connect_gateway(runtime, endpoint, deadline_ns)
             prepare = None
+            prepare_regular = None
             send_authorization = None
             if type(binding) is RegularGatewayMCPBinding:
                 send_authorization = partial(_send_regular_authorization, endpoint)
+                prepare_regular = _prepare_regular_model
             elif binding.probe_request_id is not None:
                 prepare = partial(
                     prepare_start_model_evidence,
@@ -255,6 +269,7 @@ def lease_installed_gateway_start_control() -> Iterator[
                 lease_gateway_socket_start_control(
                     endpoint, binding.gateway, deadline_ns=deadline_ns,
                     prepare=prepare, send_authorization=send_authorization,
+                    prepare_regular=prepare_regular,
                 )
             )
         except (OSError, ValueError):

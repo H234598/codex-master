@@ -2691,9 +2691,12 @@ def _call_control2(gateway, root_owner):
     return tuple(reply.get_args_list())
 
 
+@pytest.mark.parametrize("challenge_mode", [None, "ready", "denied"])
 def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
-    private_bus, monkeypatch, live_mcp_pidfd,
+    private_bus, monkeypatch, live_mcp_pidfd, challenge_mode,
 ):
+    from the_hive.dynamic_teamlead_root_ipc import request_regular_teamlead_start
+
     if not os.getuid() or not os.getgid():
         pytest.skip("Gateway fixture uses an unprivileged peer")
     host = reconciled_host()
@@ -2742,7 +2745,7 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         else:
             original_pidfd_check(fd, expected_pid)
 
-    def consume(proof, worker_fd, deadline, require_current):
+    def consume(proof, worker_fd, deadline, require_current, request_model=None):
         require_current()
         assert gateway_live.is_set()
         assert deadline > monotonic_ns()
@@ -2752,6 +2755,13 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             host.mark_participant_lost(
                 RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
             )
+        elif challenge_mode is not None:
+            assert request_model is not None
+            ready = request_model(system_bus.RegularModelChallenge(
+                proof.request_id, "gpt-6.2-sol", "a" * 64,
+            ))
+            assert ready is (challenge_mode == "ready")
+            return ready
         return True
 
     def request(sender, raw, *, destination=None):
@@ -2770,7 +2780,9 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
     with private_reader() as gw, private_reader() as other, ThreadPoolExecutor(1) as pool:
         other.request_name(system_bus._SYSTEMD_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
         GLib.idle_add(ready.set)
-        future = pool.submit(broker.run_regular_starts, helper, consume)
+        future = pool.submit(
+            broker.run_regular_starts, helper, consume, model_challenges=challenge_mode is not None,
+        )
         try:
             assert ready.wait(2)
             proof = QueenStartAuthorization(
@@ -2786,7 +2798,22 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             replaced_worker = replace(worker, pidfs_inode=worker.pidfs_inode + 1)
             assert request(gw, encode(replace(proof, worker=replaced_worker))) == unavailable
             assert received == []
-            assert request(gw, encode(proof)) == (2, "started", "none")
+            visited = []
+
+            def prepare_model(challenge):
+                assert challenge.request_id == proof.request_id
+                assert challenge.model_id == "gpt-6.2-sol"
+                visited.append(challenge)
+                assert request(other, challenge.answer(True)) == unavailable
+                foreign = replace(challenge, request_id="d" * 32)
+                assert request(gw, foreign.answer(True)) == unavailable
+                return challenge_mode == "ready"
+
+            result = request_regular_teamlead_start(
+                gw, proof, deadline_ns=monotonic_ns() + 5_000_000_000, on_challenge=prepare_model,
+            )
+            assert result["status"] == ("unavailable" if challenge_mode == "denied" else "started")
+            assert len(visited) == (0 if challenge_mode is None else 1)
             assert request(gw, encode(proof)) == unavailable
             assert received == [proof]
             revoked = replace(proof, repository_id="revoked", request_id="c" * 32)
@@ -2994,15 +3021,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         )
         return system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
 
-    def prepare_model(plan, accepted, deadline):
-        assert plan.principal.profile_id == "GPT1" and accepted is proof
+    def request_model(challenge):
+        assert challenge == system_bus.RegularModelChallenge(proof.request_id, first.model, "a" * 64)
         assert host.snapshot().active_leases_or_reservations == 1
-        assert deadline > monotonic_ns() and not ended
-        probes.append(accepted.request_id)
+        assert not ended
+        probes.append(challenge.request_id)
         if failure == "home_replaced_during_probe":
             replace_home()
         if failure != "probe_unpublished":
             publish_model()
+        return True
 
     def idle_runner(source, checked_host, *, deadline_ns):
         assert checked_host is host and source._selection.agent_id == first.principal_id
@@ -3010,10 +3038,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         runner_checks.append(bool(probes))
         return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
 
-    def dispatch(self, _helper, operation):
-        assert self is broker
+    def dispatch(self, _helper, operation, *, model_challenges):
+        assert self is broker and model_challenges is True
         def call():
-            return operation(proof, -1, monotonic_ns() + 10**9, lambda: None)
+            return operation(proof, -1, monotonic_ns() + 10**9, lambda: None, request_model)
 
         if failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
             with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
@@ -3033,7 +3061,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
     monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
     broker.run_regular_pool_starts(
-        object(), registry, lambda: usage, reserve, start, prepare_model=prepare_model,
+        object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
     )
     assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
     assert ended == ["GPT1"]

@@ -20,7 +20,9 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
     _ACKNOWLEDGED,
     _CREDENTIALS,
-    _REQUEST_BUDGET_NS,
+    _MODEL_READY,
+    _MODEL_REQUEST,
+    _REGULAR_REQUEST_BUDGET_NS,
     _STARTED,
     _UNAVAILABLE,
     _peer_lease,
@@ -30,6 +32,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     serve_gateway_socket_start_once,
 )
 from the_hive.dynamic_teamlead_root_ipc import (
+    RegularModelChallenge,
     lease_system_bus_start_control,
     request_regular_teamlead_start,
 )
@@ -208,9 +211,17 @@ def _serve_regular_start(
     with lease_gateway_queen_start_authorization(
         channel, deadline_ns=authorization_deadline,
     ) as authorization, _peer_lease(authorization.worker) as pidfd:
+        def request_model(challenge: RegularModelChallenge) -> bool:
+            try:
+                _send(channel, pidfd, _MODEL_REQUEST + challenge.encode(), deadline_ns)
+                answer = _receive(channel, authorization.worker, pidfd, deadline_ns)
+            except (OSError, GatewaySocketError):
+                return False
+            return answer == _MODEL_READY
+
         try:
             reply = request_regular_teamlead_start(
-                bus, authorization, deadline_ns=deadline_ns,
+                bus, authorization, deadline_ns=deadline_ns, on_challenge=request_model,
             )
         except (dbus.DBusException, ValueError, OSError, NativeBindingError):
             reply = None
@@ -230,7 +241,7 @@ def _serve_regular_listener(
             channel, _ = listener.accept()
             with channel:
                 _serve_regular_start(
-                    channel, bus, deadline_ns=monotonic_ns() + _REQUEST_BUDGET_NS,
+                    channel, bus, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS,
                 )
         except (NativeBindingError, ValueError, OSError):
             continue

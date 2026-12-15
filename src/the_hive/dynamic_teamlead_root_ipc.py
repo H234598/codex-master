@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import re
@@ -9,6 +9,7 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING, Protocol
 
 from the_hive.fleet_control_release_v2 import _SYSTEM_BUS_INTERFACE, _SYSTEM_BUS_METHOD
+from the_hive.fleet_registry import _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH, is_dynamic_teamlead_sol_model
 
 if TYPE_CHECKING:
     import dbus
@@ -21,6 +22,39 @@ _DBUS_NAME = "org.freedesktop.DBus"
 _DBUS_PATH = "/org/freedesktop/DBus"
 _BUS_ID = re.compile(r"[0-9a-f]{32}")
 _UNIQUE_NAME = re.compile(r":[0-9]+\.[0-9]+")
+_MODEL_CHALLENGE = "model_evidence_required"
+_MODEL_ACK_PREFIX = b"\x04"
+_MODEL_CHALLENGE_LIMIT = 32 + 64 + _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH + 2
+_REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}")
+_ACCOUNT_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class RegularModelChallenge:
+    request_id: str
+    model_id: str
+    account_sha256: str
+
+    def encode(self) -> bytes:
+        if (
+            not _REQUEST_ID.fullmatch(self.request_id)
+            or not is_dynamic_teamlead_sol_model(self.model_id)
+            or not _ACCOUNT_DIGEST.fullmatch(self.account_sha256)
+        ):
+            raise ValueError("regular model challenge invalid")
+        return f"{self.request_id} {self.model_id} {self.account_sha256}".encode("ascii")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> RegularModelChallenge:
+        if not 0 < len(raw) <= _MODEL_CHALLENGE_LIMIT:
+            raise ValueError("regular model challenge invalid")
+        request, model, account = raw.decode("ascii").split(" ")
+        result = cls(request, model, account)
+        result.encode()
+        return result
+
+    def answer(self, ready: bool) -> bytes:
+        return _MODEL_ACK_PREFIX + self.request_id.encode("ascii") + bytes((ready is True,))
 
 
 class RootControlExchangeOperations(Protocol):
@@ -187,9 +221,12 @@ class _StartControlBusExchange:
     def call_start_dynamic_teamlead(self) -> tuple[object, ...]:
         return self._call_start(None)
 
-    def _call_start(self, scope: bytes | None) -> tuple[object, ...]:
+    def _call_start(
+        self, scope: bytes | None, *,
+        on_challenge: Callable[[RegularModelChallenge], bool] | None = None,
+        request_id: str | None = None,
+    ) -> tuple[object, ...]:
         import dbus
-        from dbus.lowlevel import MethodCallMessage
 
         if current_thread() is not self._thread or self._used:
             return ()
@@ -210,6 +247,19 @@ class _StartControlBusExchange:
             or self._gateway_owner == self._root_owner
         ):
             return ()
+        result = self._call_start_message(scope)
+        if on_challenge is not None and result[:2] == (2, _MODEL_CHALLENGE):
+            challenge = RegularModelChallenge.decode(result[2].encode("ascii"))
+            if challenge.request_id != request_id:
+                return ()
+            ready = on_challenge(challenge)
+            return self._call_start_message(challenge.answer(ready))
+        return result
+
+    def _call_start_message(self, scope: bytes | None) -> tuple[int, str, str] | tuple[()]:
+        import dbus
+        from dbus.lowlevel import MethodCallMessage
+
         self._verify_owners()
         request = MethodCallMessage(
             destination=self._root_owner,
@@ -238,6 +288,7 @@ def request_regular_teamlead_start(
     authorization: QueenStartAuthorization,
     *,
     deadline_ns: int,
+    on_challenge: Callable[[RegularModelChallenge], bool] | None = None,
 ) -> dict[str, int | str]:
     """Forward a verified regular Gateway request, pinned to this bus owner."""
     from the_hive.queen_start_authorization import encode_queen_start_authorization
@@ -261,6 +312,7 @@ def request_regular_teamlead_start(
     )
     return _decode_reply(exchange._call_start(
         encode_queen_start_authorization(authorization),
+        on_challenge=on_challenge, request_id=authorization.request_id,
     ))
 
 

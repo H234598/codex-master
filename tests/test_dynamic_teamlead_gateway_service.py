@@ -72,7 +72,7 @@ def test_regular_start_only_forwards_a_live_verified_queen_scope(
     channel, bus = object(), object()
     proof = SimpleNamespace(worker=object())
     triggered_at = 100
-    deadline = triggered_at + gateway._REQUEST_BUDGET_NS
+    deadline = triggered_at + gateway._REGULAR_REQUEST_BUDGET_NS
     monkeypatch.setattr(gateway, "monotonic_ns", lambda: triggered_at)
     seen = []
 
@@ -86,8 +86,9 @@ def test_regular_start_only_forwards_a_live_verified_queen_scope(
         yield proof
         seen.append("authorization released")
 
-    def request(connection, authorization, *, deadline_ns):
+    def request(connection, authorization, *, deadline_ns, on_challenge):
         assert (connection, authorization, deadline_ns) == (bus, proof, deadline)
+        assert callable(on_challenge)
         assert seen == ["authorization held"]
         seen.append("Root request")
         if not started:

@@ -63,9 +63,12 @@ from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
 from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding, GatewayRegularBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
+    _REGULAR_REQUEST_BUDGET_NS,
     _REQUEST_BUDGET_NS,
+    _ROOT_START_RESERVE_NS,
     require_gateway_socket_peer,
 )
+from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
 from the_hive.queen_start_authorization import (
     QueenStartAuthorization,
     _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
@@ -5389,9 +5392,6 @@ class HomeBrokerControlService(dbus.service.Object):
         runtime_directory: DirectoryIdentity,
         broker_group: int,
         native_executable_mode: int,
-        prepare_model: Callable[
-            [DynamicTeamleadPlan, QueenStartAuthorization, int], None
-        ] | None = None,
     ) -> None:
         self.run_regular_pool_starts(
             helper, registry, read_usage, reserve,
@@ -5400,7 +5400,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 relay_assets=relay_assets, runtime_directory=runtime_directory,
                 broker_group=broker_group, native_executable_mode=native_executable_mode,
             ),
-            prepare_model=prepare_model,
+            model_account_sha256=staged.account_sha256,
         )
 
     def run_regular_pool_starts(
@@ -5418,15 +5418,12 @@ class HomeBrokerControlService(dbus.service.Object):
             _RootManagedAgentSession | None,
         ],
         *,
-        prepare_model: Callable[
-            [DynamicTeamleadPlan, QueenStartAuthorization, int], None
-        ] | None = None,
+        model_account_sha256: str,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
 
-        probe_models = START_EVIDENCE_SOL_MODELS if prepare_model is not None else frozenset()
         sessions = _RootManagedPoolSessions(self._host)
 
         def rank(
@@ -5435,7 +5432,7 @@ class HomeBrokerControlService(dbus.service.Object):
             with registry._lease_current_snapshot() as snapshot:
                 evidence, now = read_usage(), datetime.now(UTC)
                 plans = rank_registered_teamleads(
-                    snapshot, evidence, now=now, probe_models=probe_models,
+                    snapshot, evidence, now=now, probe_models=START_EVIDENCE_SOL_MODELS,
                 )
                 evidenced = candidate is not None and candidate in rank_registered_teamleads(
                     snapshot, evidence, now=now, probe_models=frozenset(),
@@ -5447,6 +5444,7 @@ class HomeBrokerControlService(dbus.service.Object):
             worker_fd: int,
             deadline: int,
             require_current: Callable[[], None],
+            request_model: Callable[[RegularModelChallenge], bool],
         ) -> bool:
             initial, _ = rank()
             for plan in initial:
@@ -5474,9 +5472,10 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         if not evidenced:
-                            if prepare_model is None:
+                            if not request_model(RegularModelChallenge(
+                                proof.request_id, plan.request.model, model_account_sha256,
+                            )):
                                 _fail("root_agent_start_selection_invalid")
-                            prepare_model(plan, proof, deadline)
                             _, evidenced = rank(plan)
                             if not evidenced:
                                 _fail("root_agent_start_selection_invalid")
@@ -5515,14 +5514,16 @@ class HomeBrokerControlService(dbus.service.Object):
             return False
 
         try:
-            self.run_regular_starts(helper, start_reserved)
+            self.run_regular_starts(helper, start_reserved, model_challenges=True)
         finally:
             sessions.close()
 
     def run_regular_starts(
         self,
         helper: _Pid1UnitFileSpec,
-        start: Callable[[QueenStartAuthorization, int, int, Callable[[], None]], bool],
+        start: Callable[..., bool],
+        *,
+        model_challenges: bool = False,
     ) -> None:
         """Serve the existing start call with the installed owner's Pool operation."""
         with self._host._lock:
@@ -5540,16 +5541,32 @@ class HomeBrokerControlService(dbus.service.Object):
             host_generation = self._host._host_generation
             cancelled = self._regular_cancelled = Event()
         recent: dict[str, int] = {}
-        pending = False
+        pending: MethodCallMessage | None = None
+        challenge: RegularModelChallenge | None = None
+        answer_call: MethodCallMessage | None = None
+        challenge_sender: str | None = None
+        answer = False
+        answered = Event()
 
         def finish(message: MethodCallMessage, result: tuple[int, str, str]) -> None:
-            nonlocal pending
-            pending = False
-            if not cancelled.is_set():
-                self._reply_control2(message, result)
+            nonlocal pending, challenge, answer_call, challenge_sender
+            if pending is not message:
+                return
+            target = message if challenge is None else answer_call
+            pending = None
+            challenge = answer_call = challenge_sender = None
+            if target is not None and not cancelled.is_set():
+                self._reply_control2(target, result)
+
+        def send_challenge(message: MethodCallMessage, model: RegularModelChallenge) -> None:
+            nonlocal challenge, challenge_sender
+            if pending is not message or cancelled.is_set() or challenge is not None:
+                return
+            challenge, challenge_sender = model, message.get_sender()
+            self._reply_control2(message, (2, _MODEL_CHALLENGE, model.encode().decode("ascii")))
 
         def receive(connection, message) -> int:
-            nonlocal pending
+            nonlocal pending, answer_call, answer
             if (
                 connection is not self._bus
                 or type(message) is not MethodCallMessage
@@ -5560,12 +5577,28 @@ class HomeBrokerControlService(dbus.service.Object):
                 return HANDLER_RESULT_NOT_YET_HANDLED
             if message.get_no_reply():
                 return HANDLER_RESULT_HANDLED
-            if cancelled.is_set() or pending or message.get_signature() != "ay":
+            if (
+                pending is not None and challenge is not None and answer_call is None
+                and message.get_sender() == challenge_sender
+                and message.get_destination() == self._bus.get_unique_name()
+                and not message.get_allow_interactive_authorization()
+                and message.get_signature() == "ay"
+            ):
+                body = message.get_args_list(byte_arrays=True)
+                if len(body) == 1 and type(body[0]) is dbus.ByteArray:
+                    raw = bytes(body[0])
+                    ready = raw == challenge.answer(True)
+                    if ready or raw == challenge.answer(False):
+                        answer, answer_call = ready, message
+                        answered.set()
+                        return HANDLER_RESULT_HANDLED
+            if cancelled.is_set() or pending is not None or message.get_signature() != "ay":
                 self._reply_control2(message, _unavailable_dynamic_teamlead_control2_result())
                 return HANDLER_RESULT_HANDLED
-            pending = True
+            pending = message
+            answered.clear()
             try:
-                worker.submit(handle, message, monotonic_ns() + _REQUEST_BUDGET_NS)
+                worker.submit(handle, message, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
             except RuntimeError:
                 finish(message, _unavailable_dynamic_teamlead_control2_result())
             return HANDLER_RESULT_HANDLED
@@ -5613,7 +5646,28 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("control2_ingress_unavailable")
                         recent[proof.request_id] = proof.issued_ns + _QUEEN_SCOPE_LIFETIME_NS
                         require_current()
-                        if start(proof, worker_fd, deadline, require_current) is True:
+                        requested = False
+
+                        def request_model(model: RegularModelChallenge) -> bool:
+                            nonlocal requested
+                            require_current()
+                            cutoff = deadline - _ROOT_START_RESERVE_NS
+                            _pid1_now(cutoff)
+                            if requested or model.request_id != proof.request_id:
+                                _fail("control2_ingress_unavailable")
+                            requested = True
+                            model.encode()
+                            GLib.idle_add(send_challenge, message, model)
+                            while not answered.wait(0.25):
+                                _pid1_now(cutoff)
+                                require_current()
+                            _pid1_now(cutoff)
+                            require_current()
+                            return answer
+
+                        args = (proof, worker_fd, deadline, require_current)
+                        started = start(*args, request_model) if model_challenges else start(*args)
+                        if started is True:
                             require_current()
                             result = _started_dynamic_teamlead_control2_result()
             except Exception as error:
