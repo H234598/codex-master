@@ -168,6 +168,11 @@ def test_v2_exact_file_contexts() -> None:
     assert r"/run/the-hive-home-broker/broker\.sock -s " in contexts
     assert r"/run/the-hive-home-broker/v1-stdio\.sock -s " in contexts
     assert "/run/the-hive-home-broker -d " in contexts
+    assert [line for line in contexts.splitlines() if "the-hive-pool-usage" in line] == [
+        "/run/the-hive-pool-usage -d system_u:object_r:the_hive_home_broker_config_t:s0",
+        r"/run/the-hive-pool-usage/pool-start-usage\.json -- "
+        "system_u:object_r:the_hive_home_broker_config_t:s0",
+    ]
     assert "/usr/libexec/the-hive-v1-openai-relay -- " in contexts
     assert (
         r"/run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- "

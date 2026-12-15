@@ -3847,6 +3847,33 @@ def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocat
     assert connection.close_calls == 1
 
 
+def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success(
+    pid1_reference_inputs,
+):
+    observer, connection, release = pid1_reference_inputs
+    unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
+    connection.fields.update(
+        {
+            (unit, "InvocationID"): dbus.ByteArray(INVOCATION),
+            (unit, "SubState"): dbus.String("dead"),
+            (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
+            (service, "MainPID"): dbus.UInt32(0),
+            (service, "Result"): dbus.String("exit-code"),
+        }
+    )
+    with observer.lease_start_unit(
+        PID1_AGENT_MCS, _pid1_reference_pin(release), deadline_ns=PID1_DEADLINE,
+        managed_start=True,
+    ) as current:
+        assert current.pre_start.prior_invocation_id == INVOCATION.hex()
+        current.require_pre_start_current()
+        connection.fields[unit, "Job"] = dbus.Struct((dbus.UInt32(8), dbus.ObjectPath("/job/8")))
+        with pytest.raises(RootSystemBusError, match="pid1_prior_invocation_incomplete"):
+            current.require_pre_start_current()
+    assert not connection.reference
+    assert connection.close_calls == 1
+
+
 def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
     pid1_reference_inputs,
 ):

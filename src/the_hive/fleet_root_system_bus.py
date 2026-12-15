@@ -1706,6 +1706,7 @@ class _Pid1UnitReference:
     _generation: tuple[int, int]
     _deadline_ns: int
     _observer: _Pid1StartObserver
+    _managed_start: bool = False
 
     @property
     def release(self) -> ControlReleaseSpecV2:
@@ -2161,6 +2162,7 @@ class _Pid1StartObserver:
         *,
         deadline_ns: int,
         prior_invocation_id: str | None = None,
+        managed_start: bool = False,
     ) -> Iterator[_Pid1UnitReference]:
         """Own one private connection through preparation, observation and terminal close.
 
@@ -2180,7 +2182,9 @@ class _Pid1StartObserver:
             try:
                 unit = agent_unit_name_for_mcs(mcs_pair)
                 if (
-                    type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
+                    type(managed_start) is not bool
+                    or (managed_start and prior_invocation_id is not None)
+                    or type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
                     or type(pin.unit_name) is not str
                     or pin.unit_name != unit
                     or not _pid1_unit_file_path(pin.fragment_path)
@@ -2209,10 +2213,14 @@ class _Pid1StartObserver:
             first_path = None
             for _ in range(2):
                 path, invocation = self._pre_unit(unit, deadline_ns)
+                if managed_start and first_path is None:
+                    prior_invocation_id = invocation
                 if invocation != prior_invocation_id:
                     _fail("pid1_pre_state_invalid")
-                if prior_invocation_id is not None:
-                    self._require_completed_invocation(path, deadline_ns)
+                if managed_start or prior_invocation_id is not None:
+                    self._require_completed_invocation(
+                        path, deadline_ns, require_success=not managed_start,
+                    )
                 if first_path is not None and path != first_path:
                     _fail("pid1_unit_drift")
                 self._check_released_unit_files(path, pin, deadline_ns)
@@ -2222,7 +2230,7 @@ class _Pid1StartObserver:
                 unit, "inactive", prior_invocation_id, _pid1_now(deadline_ns)
             )
             self._unit_reference = _Pid1UnitReference(
-                pre, pin, path, generation, deadline_ns, self
+                pre, pin, path, generation, deadline_ns, self, managed_start,
             )
             yield self._unit_reference
         except BaseException as exc:
@@ -2370,13 +2378,17 @@ class _Pid1StartObserver:
                 or invocation != reference.pre_start.prior_invocation_id
             ):
                 _fail("pid1_unit_drift")
-            if invocation is not None:
-                self._require_completed_invocation(path, deadline_ns)
+            if reference._managed_start or invocation is not None:
+                self._require_completed_invocation(
+                    path, deadline_ns, require_success=not reference._managed_start,
+                )
             self._check_released_unit_files(path, reference._pin, deadline_ns)
             self._finish_read(reference._generation, deadline_ns)
             _pid1_now(deadline_ns)
 
-    def _require_completed_invocation(self, path: str, deadline_ns: int) -> None:
+    def _require_completed_invocation(
+        self, path: str, deadline_ns: int, *, require_success: bool = True,
+    ) -> None:
         substate = self._property(path, _UNIT_INTERFACE, "SubState", deadline_ns)
         main_pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
         job = self._property(path, _UNIT_INTERFACE, "Job", deadline_ns)
@@ -2393,7 +2405,7 @@ class _Pid1StartObserver:
             or type(job[1]) is not dbus.ObjectPath
             or job[1] != "/"
             or type(result) is not dbus.String
-            or result != "success"
+            or (require_success and result != "success")
         ):
             _fail("pid1_prior_invocation_incomplete")
 
@@ -4379,6 +4391,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 prior_invocation_id=resume.invocation_id
                 if resume is not None
                 else None,
+                managed_start=self._managed,
             ) as reference:
                 with (
                     self._source.lease_home_parent(deadline_ns=deadline_ns) as (
@@ -7114,7 +7127,6 @@ def _run_installed_regular_v1(
         _fail("control2_boot_activation_invalid")
     registry = RootFleetV2RegistryStore(_V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity)
     profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
-    plan = _read_approved_v1_pool_plan(registry, preparation, profile, deadline_ns=deadline)
     identity = BrokerIdentity(**inputs["identity"])
     home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
     parent = _validate_directory_identity(DirectoryIdentity(**inputs["home_parent"]))
@@ -7122,14 +7134,11 @@ def _run_installed_regular_v1(
         ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
         home, identity.mcs_pair, inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
     )
-    binding = PendingStartBinding(
-        release, plan.request.registry_generation, plan.principal.principal_id, identity,
-        home, inputs["preparation_ref"], 65534, 65534,
-        _validate_executable_pin(AgentStartExecutablePin(
-            inputs["executable_path"], identity.executable_fingerprint,
-        )),
-        AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
-    )
+    executable = _validate_executable_pin(AgentStartExecutablePin(
+        inputs["executable_path"], identity.executable_fingerprint,
+    ))
+    if identity.agent_id != preparation.principal_id:
+        _fail("control2_activation_selection_mismatch")
     pins = _installed_v1_file_pins(inputs)
     runner = next(item for item in participants if item.participant is RootHostParticipant.RUNNER_UNITS)
     broker_group = inputs["broker_group"]
@@ -7165,12 +7174,21 @@ def _run_installed_regular_v1(
         @contextmanager
         def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
             _pid1_now(deadline_ns)
-            if selected != plan:
+            if (
+                selected.principal.principal_id != preparation.principal_id
+                or selected.profile_binding != profile
+            ):
                 yield None
                 return
+            request = selected.request
+            binding = PendingStartBinding(
+                release, request.registry_generation, request.agent_id, identity, home,
+                inputs["preparation_ref"], 65534, 65534, executable,
+                AgentStartCodexSelection(request.model, request.reasoning),
+            )
             with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
                 yield _RootRegistryAgentStartSource(
-                    registry, plan.request, profile, binding, home_fd, parent,
+                    registry, request, profile, binding, home_fd, parent,
                     runner_view=view,
                 )
 

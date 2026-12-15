@@ -171,6 +171,7 @@ class _PrivateStartManager(PrivateManager):
         self.observe_methods = []
         self.reference_held = False
         self.started_us = None
+        self.previous_invocation = b""
         self.pidfd_key = pidfd_key
         self.gateway_started_us = None
         self.gateway_methods = []
@@ -221,8 +222,14 @@ class _PrivateStartManager(PrivateManager):
                 (_UNIT_INTERFACE, "ActiveState"): dbus.String(
                     "active" if started else "inactive", variant_level=1
                 ),
+                (_UNIT_INTERFACE, "SubState"): dbus.String(
+                    "running" if started else "dead", variant_level=1
+                ),
+                (_UNIT_INTERFACE, "Job"): dbus.Struct(
+                    (dbus.UInt32(0), dbus.ObjectPath("/")), variant_level=1
+                ),
                 (_UNIT_INTERFACE, "InvocationID"): dbus.ByteArray(
-                    INVOCATION if started else b"", variant_level=1
+                    INVOCATION if started else self.previous_invocation, variant_level=1
                 ),
                 (_UNIT_INTERFACE, "FragmentPath"): dbus.String(
                     PID1_FRAGMENT, variant_level=1
@@ -233,7 +240,13 @@ class _PrivateStartManager(PrivateManager):
                 (_UNIT_INTERFACE, "NeedDaemonReload"): dbus.Boolean(
                     False, variant_level=1
                 ),
-                (_SERVICE_INTERFACE, "MainPID"): dbus.UInt32(_PID, variant_level=1),
+                (_SERVICE_INTERFACE, "MainPID"): dbus.UInt32(
+                    _PID if started else 0, variant_level=1
+                ),
+                (_SERVICE_INTERFACE, "Result"): dbus.String(
+                    "exit-code" if self.previous_invocation and not started else "success",
+                    variant_level=1,
+                ),
                 (_SERVICE_INTERFACE, "ControlGroup"): dbus.String(
                     _GROUP, variant_level=1
                 ),
@@ -2522,6 +2535,7 @@ def test_root_holds_the_pid1_reference_across_the_resume_attempt(
     attempt._deadline_ns = monotonic_ns() + 2_000_000_000
     attempt._resume_proof = None
     attempt._activation_binding = None
+    attempt._managed = False
     attempt._home_operations = object()
     attempt._pin = SimpleNamespace(release=object())
     attempt._source = SimpleNamespace(
@@ -3320,6 +3334,8 @@ def test_private_root_owner_runs_one_prepared_attempt(
     }:
         request.getfixturevalue("require_agent_start_packet_label")
     manager = attempt_authority
+    if outcome == "pool-stdio-managed":
+        manager.previous_invocation = b"\x02" * 16
     control2 = outcome.startswith("pool-control2")
     stdio = outcome.startswith("pool-stdio-")
     observer_connection = _ObserverConnection(manager)

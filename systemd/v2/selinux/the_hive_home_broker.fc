@@ -9,6 +9,8 @@
 /var/lib/codex-master-home-broker(/.*)? system_u:object_r:the_hive_home_broker_state_t:s0
 /etc/the-hive/home-broker\.conf -- system_u:object_r:the_hive_home_broker_config_t:s0
 /etc/the-hive/home-broker/v1-boot\.json -- system_u:object_r:the_hive_home_broker_config_t:s0
+/run/the-hive-pool-usage -d system_u:object_r:the_hive_home_broker_config_t:s0
+/run/the-hive-pool-usage/pool-start-usage\.json -- system_u:object_r:the_hive_home_broker_config_t:s0
 /run/the-hive-home-broker -d system_u:object_r:the_hive_home_broker_runtime_t:s0
 /run/the-hive-home-broker/broker\.sock -s system_u:object_r:the_hive_home_broker_socket_t:s0
 /run/the-hive-home-broker/v1-stdio\.sock -s system_u:object_r:the_hive_home_broker_stdio_t:s0
