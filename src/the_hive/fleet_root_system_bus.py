@@ -197,6 +197,7 @@ from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
     _RUNTIME_PRINCIPAL_ID_RE,
+    is_dynamic_teamlead_sol_model,
 )
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
@@ -7104,6 +7105,18 @@ def _installed_pool_usage_available(root_fd: int) -> bool:
     return True
 
 
+def _matches_prepared_v1_pool_scope(
+    plan: DynamicTeamleadPlan, principal_id: str, profile: ProfileBinding,
+) -> bool:
+    """Limit the prepared Home to its GPT1 principal and the approved Sol/low route."""
+    return (
+        plan.request.agent_id == plan.principal.principal_id == principal_id
+        and plan.profile_binding == profile
+        and is_dynamic_teamlead_sol_model(plan.request.model)
+        and plan.request.reasoning == "low"
+    )
+
+
 def _run_installed_regular_v1(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -7174,10 +7187,7 @@ def _run_installed_regular_v1(
         @contextmanager
         def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
             _pid1_now(deadline_ns)
-            if (
-                selected.principal.principal_id != preparation.principal_id
-                or selected.profile_binding != profile
-            ):
+            if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
                 yield None
                 return
             request = selected.request

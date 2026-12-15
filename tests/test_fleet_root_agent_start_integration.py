@@ -2797,6 +2797,32 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
             future.result(5)
 
 
+@pytest.mark.parametrize("drift", [None, "principal", "account", "credential", "reasoning", "model"])
+def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift):
+    snapshot = registry_snapshot()
+    principal = replace(
+        snapshot.runtime_principals[0], profile_id="GPT1", model="gpt-6.2-sol", reasoning="low",
+    )
+    profile = system_bus.ProfileBinding(principal.profile_id, principal.credential_binding_id)
+    request = system_bus.DynamicTeamleadRequest(
+        principal.principal_id, principal.account_id, snapshot.generation + 1,
+        "gpt-6.2-sol", "low",
+    )
+    plan = system_bus.DynamicTeamleadPlan(request, profile, principal)
+    if drift == "principal":
+        plan = replace(plan, request=replace(request, agent_id="tl-" + "a" * 32))
+    elif drift == "account":
+        plan = replace(plan, profile_binding=replace(profile, profile_id="GPT2"))
+    elif drift == "credential":
+        plan = replace(plan, profile_binding=replace(profile, credential_binding_id="hmac-sha256:" + "b" * 64))
+    elif drift == "reasoning":
+        plan = replace(plan, request=replace(request, reasoning="high"))
+    elif drift == "model":
+        plan = replace(plan, request=replace(request, model="gpt-6-astra"))
+    eligible = system_bus._matches_prepared_v1_pool_scope(plan, principal.principal_id, profile)
+    assert eligible is (drift is None)
+
+
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
