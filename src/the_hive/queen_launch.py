@@ -51,8 +51,11 @@ os.execve(executable, sys.argv[3:], os.environ)
 _QUEEN_HOME_CONFIG = b'cli_auth_credentials_store = "file"\n'
 
 
-def _queen_relay_overrides(release_root: Path, generation: str, manifest: str) -> list[str]:
-    if (not release_root.is_absolute() or re.fullmatch(r"[0-9a-f]{40}", generation) is None
+def _queen_relay_overrides(
+    release_root: Path, generation: str, manifest: str, execution_home: Path,
+) -> list[str]:
+    if (not release_root.is_absolute() or not execution_home.is_absolute()
+            or re.fullmatch(r"[0-9a-f]{40}", generation) is None
             or re.fullmatch(r"sha256:[0-9a-f]{64}", manifest) is None):
         raise QueenRuntimeError("queen_runtime_release_invalid")
     wrapper = release_root / "generations" / generation / "bin/the-hive-mcp"
@@ -60,6 +63,7 @@ def _queen_relay_overrides(release_root: Path, generation: str, manifest: str) -
     return [
         "-c", f"mcp_servers.the_hive.command={json.dumps(str(wrapper), ensure_ascii=False)}",
         "-c", f"mcp_servers.the_hive.args={json.dumps(arguments, ensure_ascii=False)}",
+        "-c", f"mcp_servers.the_hive.env.CODEX_HOME={json.dumps(str(execution_home), ensure_ascii=False)}",
     ]
 
 
@@ -207,7 +211,9 @@ def supervise_queen_resume(
     endpoint = ROOT_MCP_SOCKET.lstat()
     if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0:
         raise QueenRuntimeError("queen_resume_native_mcp_unavailable")
-    relay_overrides = _queen_relay_overrides(release_root, release_generation, release_manifest)
+    relay_overrides = _queen_relay_overrides(
+        release_root, release_generation, release_manifest, runtime.codex_home,
+    )
     broker_gid = grp.getgrnam("the-hive-broker").gr_gid
     with ExitStack() as owner:
         home_fd = os.open(runtime.codex_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)

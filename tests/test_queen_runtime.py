@@ -53,21 +53,25 @@ def test_materialized_home_is_private_bound_and_monotonic(tmp_path: Path) -> Non
 
 def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(tmp_path):
     release = tmp_path / "runtime"
+    execution_home = tmp_path / "Queen1/codex-home"
     generation = "a" * 40
     digest = "sha256:" + "b" * 64
-    overrides = queen_launch._queen_relay_overrides(release, generation, digest)
-    assert overrides[::2] == ["-c", "-c"]
+    overrides = queen_launch._queen_relay_overrides(release, generation, digest, execution_home)
+    assert overrides[::2] == ["-c", "-c", "-c"]
     parsed = tomllib.loads("\n".join(overrides[1::2]))
     assert parsed["mcp_servers"]["the_hive"] == {
         "command": str(release / "generations" / generation / "bin/the-hive-mcp"),
         "args": [str(release), generation, digest, "--native-supervised-mcp"],
+        "env": {"CODEX_HOME": str(execution_home)},
     }
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     config = queen_launch._QUEEN_HOME_CONFIG
     try:
         queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
         initial = (tmp_path / "config.toml").stat()
-        next_release = queen_launch._queen_relay_overrides(release, "d" * 40, "sha256:" + "e" * 64)
+        next_release = queen_launch._queen_relay_overrides(
+            release, "d" * 40, "sha256:" + "e" * 64, execution_home,
+        )
         queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
         assert next_release != overrides
         assert (tmp_path / "config.toml").stat().st_ino == initial.st_ino
