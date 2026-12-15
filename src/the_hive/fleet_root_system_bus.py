@@ -61,7 +61,13 @@ from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
 from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
+    _REQUEST_BUDGET_NS,
     require_gateway_socket_peer,
+)
+from the_hive.queen_start_authorization import (
+    QueenStartAuthorization,
+    _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
+    decode_queen_start_authorization,
 )
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
@@ -2850,18 +2856,33 @@ def _require_control2_bus(
     permit: _Control2GatewayInvocationPermit,
     deadline_ns: int,
 ) -> None:
+    _require_control2_bus_owners(
+        server, observer, deadline_ns, bus_id=permit.bus_id,
+        root_sender=permit.service_sender, gateway_sender=permit.gateway_sender,
+    )
+
+
+def _require_control2_bus_owners(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    deadline_ns: int,
+    *,
+    bus_id: str,
+    root_sender: str,
+    gateway_sender: str,
+) -> None:
     if (
         not server.get_is_connected()
-        or server.get_unique_name() != permit.service_sender
+        or server.get_unique_name() != root_sender
     ):
         _fail("control2_requester_bus_invalid")
     server_id = observer._read_daemon("GetId", "s", (), deadline_ns, connection=server)
-    if type(server_id) is not dbus.String or server_id != permit.bus_id:
+    if type(server_id) is not dbus.String or server_id != bus_id:
         _fail("control2_requester_bus_invalid")
     for method, argument, expected in (
-        ("GetId", (), permit.bus_id),
-        ("GetNameOwner", (BUS_NAME,), permit.service_sender),
-        ("GetNameOwner", (permit.gateway_sender,), permit.gateway_sender),
+        ("GetId", (), bus_id),
+        ("GetNameOwner", (BUS_NAME,), root_sender),
+        ("GetNameOwner", (gateway_sender,), gateway_sender),
     ):
         observed = observer._read_daemon(method, "s", argument, deadline_ns)
         if type(observed) is not dbus.String or observed != expected:
@@ -3039,6 +3060,71 @@ def _qualify_control2_gateway_boot_permit(
         _require_control2_pidfd(pidfd, credentials.pid)
         _require_control2_admission(observer._host, permit)
         return permit
+
+
+@contextmanager
+def _lease_regular_control2_request(
+    server: dbus.bus.BusConnection,
+    message: MethodCallMessage,
+    observer: _Pid1StartObserver,
+    release: ControlReleaseSpecV2,
+    helper: _Pid1UnitFileSpec,
+    gateway_sender: str,
+    *,
+    deadline_ns: int,
+) -> Iterator[tuple[QueenStartAuthorization, int, Callable[[], None]]]:
+    """Borrow the verified Queen MCP process for a regular Root request."""
+    root_sender = server.get_unique_name()
+    if (
+        GLib.MainContext.default().is_owner()
+        or type(message) is not MethodCallMessage
+        or message.get_type() != MESSAGE_TYPE_METHOD_CALL
+        or message.get_path() != BUS_PATH
+        or message.get_interface() != release.system_bus_interface
+        or message.get_member() != BUS_METHOD
+        or message.get_destination() != root_sender
+        or message.get_sender() != gateway_sender
+        or root_sender == gateway_sender
+        or message.get_signature() != "ay"
+        or message.get_no_reply()
+        or message.get_allow_interactive_authorization()
+        or message.get_serial() <= 0
+    ):
+        _fail("control2_requester_message_invalid")
+    owner_at_start = observer._read_daemon("GetId", "s", (), deadline_ns)
+    if (
+        type(owner_at_start) is not dbus.String
+        or _CONTROL2_BUS_ID.fullmatch(owner_at_start) is None
+    ):
+        _fail("control2_requester_bus_invalid")
+    require_bus = partial(
+        _require_control2_bus_owners, server, observer, deadline_ns,
+        bus_id=str(owner_at_start), root_sender=root_sender, gateway_sender=gateway_sender,
+    )
+    require_bus()
+    with _lease_control2_gateway_process(
+        observer, gateway_sender, helper, deadline_ns=deadline_ns,
+    ) as (_, _, _, gateway, gateway_fd):
+        body = message.get_args_list(byte_arrays=True)
+        if type(body) is not list or len(body) != 1 or type(body[0]) is not dbus.ByteArray:
+            _fail("control2_requester_message_invalid")
+        raw = bytes(body[0])
+        proof = decode_queen_start_authorization(raw)
+        peer = proof.worker
+        if peer.pid == gateway.pid:
+            _fail("control2_requester_process_invalid")
+        with _lease_control2_requester_pidfd(peer.pid) as worker_fd:
+            _require_control2_pidfd(worker_fd, peer.pid)
+            if pidfs_identity(worker_fd) != (peer.pidfs_device, peer.pidfs_inode):
+                _fail("control2_requester_process_invalid")
+            def revalidate() -> None:
+                require_bus()
+                _require_control2_pidfd(gateway_fd, gateway.pid)
+                _require_control2_pidfd(worker_fd, peer.pid)
+
+            revalidate()
+            decode_queen_start_authorization(raw)
+            yield proof, worker_fd, revalidate
 
 
 @contextmanager
@@ -4893,6 +4979,7 @@ class HomeBrokerControlService(dbus.service.Object):
         "_loop",
         "_name",
         "_operations",
+        "_regular_cancelled",
         "_release",
         "_signal",
         "_system_bus",
@@ -4979,6 +5066,7 @@ class HomeBrokerControlService(dbus.service.Object):
         self._active = True
         self._closed = False
         self._control2: _Control2Ingress | None = None
+        self._regular_cancelled: Event | None = None
         self._control2_only = _control2_only
         self._credential_reader = _credential_reader
         self._operations = _operations
@@ -5033,6 +5121,120 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("service_stale")
         self._loop.run()
 
+    def run_regular_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        start: Callable[[QueenStartAuthorization, int, int, Callable[[], None]], bool],
+    ) -> None:
+        """Serve the existing start call with the installed owner's Pool operation."""
+        with self._host._lock:
+            if (
+                not self._control2_only
+                or not self._active
+                or self._closed
+                or self._control2 is not None
+                or self._regular_cancelled is not None
+                or not self._host._reconciled
+                or self._host._participant_generation != self._generation
+                or self._host._admission_stopped
+            ):
+                _fail("control2_ingress_unavailable")
+            host_generation = self._host._host_generation
+            cancelled = self._regular_cancelled = Event()
+        recent: dict[str, int] = {}
+        pending = False
+
+        def finish(message: MethodCallMessage, result: tuple[int, str, str]) -> None:
+            nonlocal pending
+            pending = False
+            if not cancelled.is_set():
+                self._reply_control2(message, result)
+
+        def receive(connection, message) -> int:
+            nonlocal pending
+            if (
+                connection is not self._bus
+                or type(message) is not MethodCallMessage
+                or message.get_path() != BUS_PATH
+                or message.get_interface() != self._release.system_bus_interface
+                or message.get_member() != BUS_METHOD
+            ):
+                return HANDLER_RESULT_NOT_YET_HANDLED
+            if message.get_no_reply():
+                return HANDLER_RESULT_HANDLED
+            if cancelled.is_set() or pending or message.get_signature() != "ay":
+                self._reply_control2(message, _unavailable_dynamic_teamlead_control2_result())
+                return HANDLER_RESULT_HANDLED
+            pending = True
+            try:
+                worker.submit(handle, message, monotonic_ns() + _REQUEST_BUDGET_NS)
+            except RuntimeError:
+                finish(message, _unavailable_dynamic_teamlead_control2_result())
+            return HANDLER_RESULT_HANDLED
+
+        def handle(message: MethodCallMessage, deadline: int) -> None:
+            result = _unavailable_dynamic_teamlead_control2_result()
+            try:
+                with _RootAgentStartAttempt._lease_native_system_bus() as reader:
+                    manager = reader.call_blocking(
+                        _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner",
+                        "s", (_SYSTEMD_NAME,),
+                        timeout=(deadline - _pid1_now(deadline)) / 1e9,
+                    )
+                    observer = _Pid1StartObserver(
+                        reader, str(manager), self._host,
+                        RootHostParticipantBinding(
+                            RootHostParticipant.RUNNER_UNITS, self._generation,
+                        ),
+                    )
+                    with _lease_regular_control2_request(
+                        self._bus, message, observer, self._release, helper,
+                        message.get_sender(), deadline_ns=deadline,
+                    ) as (proof, worker_fd, revalidate):
+                        now = _pid1_now(deadline)
+                        for key, expiry in tuple(recent.items()):
+                            if expiry <= now:
+                                del recent[key]
+                        def require_current() -> None:
+                            state = self._host.snapshot()
+                            if (
+                                cancelled.is_set()
+                                or not state.reconciled
+                                or state.admission_stopped
+                                or state.host_generation != host_generation
+                                or state.participant_generation != self._generation
+                            ):
+                                _fail("control2_ingress_unavailable")
+                            revalidate()
+
+                        if (
+                            not 0 <= now - proof.issued_ns < _QUEEN_SCOPE_LIFETIME_NS
+                            or proof.request_id in recent
+                            or len(recent) >= 1024
+                        ):
+                            _fail("control2_ingress_unavailable")
+                        recent[proof.request_id] = proof.issued_ns + _QUEEN_SCOPE_LIFETIME_NS
+                        require_current()
+                        if start(proof, worker_fd, deadline, require_current) is True:
+                            require_current()
+                            result = _started_dynamic_teamlead_control2_result()
+            except Exception as error:
+                _report_control2_failure(error)
+            finally:
+                GLib.idle_add(finish, message, result)
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                self._bus.add_message_filter(receive)
+                try:
+                    self.run()
+                finally:
+                    cancelled.set()
+                    self._bus.remove_message_filter(receive)
+        finally:
+            with self._host._lock:
+                self._regular_cancelled = None
+
     def _arm_control2(
         self,
         permit: _Control2GatewayInvocationPermit,
@@ -5084,6 +5286,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 not self._active
                 or self._closed
                 or self._control2 is not None
+                or getattr(self, "_regular_cancelled", None) is not None
                 or self._host._counts[_ActivityKind.PRINCIPAL_OR_AGENT.value]
                 or not self._host._reconciled
                 or self._host._admission_stopped
@@ -5451,6 +5654,9 @@ class HomeBrokerControlService(dbus.service.Object):
             if self._closed:
                 return
             self._closed = True
+            regular = getattr(self, "_regular_cancelled", None)
+            if regular is not None:
+                regular.set()
         participant_cleanup_failed = False
         if self._active:
             try:

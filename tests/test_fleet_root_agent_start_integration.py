@@ -38,6 +38,10 @@ from the_hive import fleet_root_system_bus as system_bus
 from the_hive import fleet_v1_boot_owner as boot_owner
 from the_hive import fleet_v1_boot_preparation as boot_preparation
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.queen_start_authorization import (
+    QueenStartAuthorization,
+    encode_queen_start_authorization,
+)
 from the_hive.fleet_home_broker_client import (
     AgentStartExpectation,
     receive_attested_agent_start,
@@ -2496,6 +2500,112 @@ def _call_control2(gateway, root_owner):
     reply = gateway.send_message_with_reply_and_block(_control2_request(root_owner), 5)
     assert reply.get_signature() == "uss"
     return tuple(reply.get_args_list())
+
+
+def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
+    private_bus, monkeypatch, live_mcp_pidfd,
+):
+    if not os.getuid() or not os.getgid():
+        pytest.skip("Gateway fixture uses an unprivileged peer")
+    host = reconciled_host()
+    broker = system_bus.HomeBrokerControlService(
+        host, 7, SPEC, private_bus_address=private_bus.address, _control2_only=True,
+    )
+    helper = system_bus._Pid1UnitFileSpec(
+        system_bus._CONTROL2_GATEWAY_HELPER, 0o755, "a" * 64, "release",
+    )
+    pid = os.getpid()
+    worker = system_bus.GatewaySocketPeer(
+        pid, os.getuid(), os.getgid(), *system_bus.pidfs_identity(live_mcp_pidfd),
+    )
+    gateway_pid = pid + 1
+    gateway_fd = 321
+    original_pidfd_check = system_bus._require_control2_pidfd
+    received = []
+    gateway_live = Event()
+    ready = Event()
+
+    @contextmanager
+    def private_reader():
+        bus = dbus.bus.BusConnection(private_bus.address)
+        try:
+            yield bus
+        finally:
+            bus.close()
+
+    @contextmanager
+    def lease_gateway(_observer, sender, pinned_helper, *, deadline_ns):
+        assert pinned_helper is helper and deadline_ns > monotonic_ns()
+        if sender != gw.get_unique_name():
+            raise system_bus.RootSystemBusError("control2_gateway_boot_invalid")
+        observed = system_bus._Control2CallerIdentity(
+            gateway_pid, worker.uid, (worker.gid,), system_bus._CONTROL2_GATEWAY_LABEL,
+        )
+        gateway_live.set()
+        try:
+            yield None, None, None, observed, gateway_fd
+        finally:
+            gateway_live.clear()
+
+    def check_pidfd(fd, expected_pid):
+        if fd == gateway_fd:
+            assert expected_pid == gateway_pid and gateway_live.is_set()
+        else:
+            original_pidfd_check(fd, expected_pid)
+
+    def consume(proof, worker_fd, deadline, require_current):
+        require_current()
+        assert gateway_live.is_set()
+        assert deadline > monotonic_ns()
+        assert system_bus.pidfs_identity(worker_fd) == system_bus.pidfs_identity(live_mcp_pidfd)
+        received.append(proof)
+        if proof.repository_id == "revoked":
+            host.mark_participant_lost(
+                RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
+            )
+        return True
+
+    def request(sender, raw, *, destination=None):
+        call = _control2_request(destination or broker._bus.get_unique_name())
+        call.append(dbus.ByteArray(raw), signature="ay")
+        reply = sender.send_message_with_reply_and_block(call, 5)
+        assert reply.get_signature() == "uss"
+        return tuple(reply.get_args_list())
+
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_native_system_bus",
+        staticmethod(private_reader),
+    )
+    monkeypatch.setattr(system_bus, "_lease_control2_gateway_process", lease_gateway)
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", check_pidfd)
+    with private_reader() as gw, private_reader() as other, ThreadPoolExecutor(1) as pool:
+        other.request_name(system_bus._SYSTEMD_NAME, dbus.bus.NAME_FLAG_DO_NOT_QUEUE)
+        GLib.idle_add(ready.set)
+        future = pool.submit(broker.run_regular_starts, helper, consume)
+        try:
+            assert ready.wait(2)
+            proof = QueenStartAuthorization(
+                "b" * 32, "queen", "repository", worker, monotonic_ns(),
+            )
+            encode = encode_queen_start_authorization
+            unavailable = (2, "unavailable", "dynamic_teamlead_runtime_unavailable")
+            assert request(gw, encode(proof), destination=system_bus.BUS_NAME) == unavailable
+            assert request(other, encode(proof)) == unavailable
+            assert request(gw, encode(proof) + b"\n") == unavailable
+            expired = replace(proof, issued_ns=monotonic_ns() - 11 * 10**9)
+            assert request(gw, encode(expired)) == unavailable
+            replaced_worker = replace(worker, pidfs_inode=worker.pidfs_inode + 1)
+            assert request(gw, encode(replace(proof, worker=replaced_worker))) == unavailable
+            assert received == []
+            assert request(gw, encode(proof)) == (2, "started", "none")
+            assert request(gw, encode(proof)) == unavailable
+            assert received == [proof]
+            revoked = replace(proof, repository_id="revoked", request_id="c" * 32)
+            assert request(gw, encode(revoked)) == unavailable
+            assert received == [proof, revoked]
+        finally:
+            GLib.idle_add(broker.close)
+            future.result(5)
 
 
 def _start_control2(gateway, root_owner):
