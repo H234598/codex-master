@@ -10,7 +10,6 @@ from pathlib import Path
 import time
 from typing import TYPE_CHECKING, Any
 
-from the_hive.mcp_runtime_surface import MCPFrameError, read_mcp_message
 from the_hive.native_mcp_relay import open_root_mcp_stream
 from the_hive.native_original import NativeBindingError
 
@@ -75,7 +74,6 @@ class LocalNativeObserver:
         self._resources = resources
         self._deadline = time.monotonic() + timeout
         self._connection = None
-        self._stream = None
         self._unavailable = False
 
     def observe_codex_home(self, pid: int, home: Path) -> bool | None:
@@ -90,20 +88,29 @@ class LocalNativeObserver:
             raise TimeoutError
         return min(remaining, _REQUEST_TIMEOUT)
 
+    def _read_response(self, connection) -> object:
+        frame = bytearray()
+        while not frame.endswith(b"\n"):
+            connection.settimeout(self._remaining())
+            chunk = connection.recv(_MAX_RESPONSE_BYTES + 1 - len(frame))
+            if not chunk or len(frame) + len(chunk) > _MAX_RESPONSE_BYTES:
+                raise ValueError
+            frame.extend(chunk)
+        self._remaining()
+        return json.loads(frame)
+
     def _request(self, params: dict[str, Any]) -> bool | None:
         if self._unavailable:
             return None
         try:
-            if self._stream is None:
+            if self._connection is None:
                 self._connection = self._resources.enter_context(open_root_mcp_stream(timeout=self._remaining()))
-                self._stream = self._resources.enter_context(self._connection.makefile("rb"))
             request = {
                 "jsonrpc": "2.0", "id": 1, "method": NATIVE_OBSERVATION_METHOD, "params": params,
             }
             self._connection.settimeout(self._remaining())
             self._connection.sendall(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\n")
-            self._connection.settimeout(self._remaining())
-            response = read_mcp_message(self._stream, max_bytes=_MAX_RESPONSE_BYTES)
+            response = self._read_response(self._connection)
             if (not isinstance(response, dict) or set(response) != {"jsonrpc", "id", "result"}
                     or response["jsonrpc"] != "2.0" or type(response["id"]) is not int
                     or response["id"] != 1):
@@ -112,7 +119,7 @@ class LocalNativeObserver:
             if result is not None and type(result) is not bool:
                 raise ValueError
             return result
-        except (NativeBindingError, MCPFrameError, OSError, ValueError):
+        except (NativeBindingError, OSError, ValueError):
             self._unavailable = True
             self._resources.close()
             return None

@@ -141,3 +141,29 @@ def test_observation_budget_is_shared_by_the_entire_sample(monkeypatch):
         assert observer.observe_codex_home(10, Path("/fixture/home")) is None
         assert observer.observe_codex_pane(10, 11, Path("/fixture/home")) is False
     connect.assert_not_called()
+
+
+def test_fragmented_reply_cannot_outlast_the_sample_deadline(monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    connection = Mock()
+    chunks = iter(((7.5, b'{"jsonrpc":"2.0","id":1,'), (8.1, b'"result":true}\n')))
+
+    def recv(_maximum):
+        timestamp, data = next(chunks)
+        elapsed[0] = timestamp
+        return data
+
+    connection.recv.side_effect = recv
+
+    @contextmanager
+    def connect(**_kwargs):
+        yield connection
+
+    monkeypatch.setattr(observation, "open_root_mcp_stream", connect)
+    with observation.local_native_observation(8):
+        observer = observation.current_local_native_observer()
+        assert observer.observe_codex_home(10, Path("/fixture/home")) is None
+        assert observer.observe_codex_home(10, Path("/fixture/home")) is None
+    connection.sendall.assert_called_once()
+    assert connection.settimeout.call_args_list[-1].args == (0.5,)
