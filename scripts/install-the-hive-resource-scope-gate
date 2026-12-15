@@ -894,6 +894,14 @@ def _publish_native_unit(directory_fd: int, raw: bytes) -> None:
         raise _fail("native_unit_installed_mismatch")
 
 
+def _native_unit_exec_start(raw: bytes) -> list[bytes]:
+    commands = [line.removeprefix(b"ExecStart=").split() for line in raw.splitlines()
+                if line.startswith(b"ExecStart=")]
+    if len(commands) != 1 or not commands[0]:
+        raise _fail("native_unit_start_unverified")
+    return commands[0]
+
+
 def _upgrade_native_unit(directory_fd: int, raw: bytes, previous_sha256: str) -> None:
     candidate_sha256 = hashlib.sha256(raw).hexdigest()
     pending = f".native-mcp-pending.{candidate_sha256}"
@@ -902,16 +910,24 @@ def _upgrade_native_unit(directory_fd: int, raw: bytes, previous_sha256: str) ->
     def read(name: str) -> tuple[bytes, os.stat_result] | None:
         return _read_published_gate(directory_fd, name, "native_unit_upgrade_untrusted", mode=0o644)
 
+    def require_distinct_predecessor(entry: tuple[bytes, os.stat_result]) -> None:
+        if _native_unit_exec_start(entry[0]) == _native_unit_exec_start(raw):
+            raise _fail("native_unit_predecessor_launch_unchanged")
+
     installed, stage, archive = read(_NATIVE_UNIT), read(pending), read(retained)
     if _is_pinned_gate(installed, candidate_sha256):
-        if archive is None and _is_pinned_gate(stage, previous_sha256):
+        if archive is None and stage is not None and _is_pinned_gate(stage, previous_sha256):
+            require_distinct_predecessor(stage)
             _rename_noreplace(directory_fd, pending, retained)
-        elif stage is not None or not _is_pinned_gate(archive, previous_sha256):
+        elif stage is not None or archive is None or not _is_pinned_gate(archive, previous_sha256):
             raise _fail("native_unit_predecessor_unverified")
+        else:
+            require_distinct_predecessor(archive)
         os.fsync(directory_fd)
         return
     if installed is None or not _is_pinned_gate(installed, previous_sha256) or archive is not None:
         raise _fail("native_unit_predecessor_unverified")
+    require_distinct_predecessor(installed)
     if stage is None:
         fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
                      0o600, dir_fd=directory_fd)
@@ -919,6 +935,16 @@ def _upgrade_native_unit(directory_fd: int, raw: bytes, previous_sha256: str) ->
             os.fchmod(fd, 0o644)
             _write_all(fd, raw)
             os.fsync(fd)
+        except (OSError, GateInstallError):
+            try:
+                current = os.stat(pending, dir_fd=directory_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                pass
+            else:
+                if _identity(current) == _identity(os.fstat(fd)):
+                    os.unlink(pending, dir_fd=directory_fd)
+                    os.fsync(directory_fd)
+            raise
         finally:
             os.close(fd)
         os.fsync(directory_fd)
@@ -932,8 +958,7 @@ def _native_unit_running_candidate(raw: bytes) -> bool:
     pid = _systemctl("show", "--property=MainPID", "--value", _NATIVE_UNIT).strip()
     if not pid.isdecimal() or int(pid) <= 1:
         return False
-    expected = next(line.removeprefix(b"ExecStart=").split() for line in raw.splitlines()
-                    if line.startswith(b"ExecStart="))
+    expected = _native_unit_exec_start(raw)
     try:
         with (Path("/proc") / pid / "cmdline").open("rb") as process:
             return process.read(16384).split(b"\0") == [*expected, b""]
@@ -1087,6 +1112,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.enable_native_mcp_unit_sha256 is not None:
             status = _enable_pinned_native_unit(
                 args.uid, args.generation, args.manifest_sha256, args.enable_native_mcp_unit_sha256,
+                previous_sha256=args.expected_native_unit_sha256,
             )
         else:
             status = _install_for_uid(
