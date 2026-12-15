@@ -375,6 +375,31 @@ class QueenRuntimeHomeManager:
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
 
+    def prepare_resume(
+        self, *, principal_id: str, repository_id: str, fence: str, generation: int,
+        resume_source: QueenResumeSource, profile_id: str,
+    ) -> QueenRuntimeHome:
+        """Reuse a bound Home after rechecking the same resume and account."""
+        lease_id = f"resume-{resume_source.session_id}"
+        with self._locked():
+            registry = self._load_registry()
+            for entry in registry["homes"].values():
+                if isinstance(entry, dict) and entry.get("lease_id") == lease_id and entry.get("state") == "active":
+                    if not _valid_identifier(entry.get("fence")) or type(entry.get("generation")) is not int:
+                        raise QueenRuntimeError("queen_runtime_registry_invalid")
+                    existing = self._existing_home(
+                        registry, principal_id=principal_id, repository_id=repository_id,
+                        lease_id=lease_id, fence=entry["fence"], generation=entry["generation"],
+                        resume_source=resume_source, profile_id=profile_id,
+                    )
+                    if existing is None:
+                        raise QueenRuntimeError("queen_runtime_binding_mismatch")
+                    return existing
+        return self.materialize(
+            principal_id=principal_id, repository_id=repository_id, lease_id=lease_id,
+            fence=fence, generation=generation, resume_source=resume_source, profile_id=profile_id,
+        )
+
     @contextmanager
     def lease_access(
         self, runtime: QueenRuntimeHome, authority: CodexUsageCredentialAuthority,

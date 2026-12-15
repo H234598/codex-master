@@ -318,3 +318,11 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     expected = owner.root / "Queen1/codex-home/sessions/2026/12/15" / source.name
     assert expected.readlink() == source
     assert not (owner.root / "Queen1/codex-home/auth.json").exists()
+    queen.version = 8
+    queen.config_digest = "sha256:" + "b" * 64
+    assert server.main_cli(args) == 0
+    continued = json.loads(capsys.readouterr().out)
+    assert continued["principal_version"] == 8
+    assert continued["home_generation"] == 7
+    assert continued["home_name"] == prepared["home_name"]
+    assert continued["fence"] == prepared["fence"]

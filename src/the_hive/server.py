@@ -44539,9 +44539,9 @@ def _queen_starter_cli(argv: list[str]) -> int:
                 [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
                 separators=(",", ":"),
             ).encode()).hexdigest()
-            prepared = QueenRuntimeHomeManager().materialize(
+            prepared = QueenRuntimeHomeManager().prepare_resume(
                 principal_id=args.principal, repository_id=args.repo,
-                lease_id=f"resume-{resume.session_id}", fence=fence, generation=identity.version,
+                fence=fence, generation=identity.version,
                 resume_source=resume, profile_id=account,
             )
     except QueenRuntimeError as exc:
@@ -44560,7 +44560,8 @@ def _queen_starter_cli(argv: list[str]) -> int:
             **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
             **({"principal_id": identity.principal_id, "repo_id": identity.repo_id} if identity else {}),
             **({"home_name": prepared.path.name, "execution_lease": prepared.lease_id,
-                "fence": prepared.fence, "principal_version": prepared.generation}
+                "fence": prepared.fence, "home_generation": prepared.generation,
+                "principal_version": identity.version}
                if prepared else {}),
         }
     )
