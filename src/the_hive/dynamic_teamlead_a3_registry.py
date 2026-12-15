@@ -1,13 +1,16 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
+from uuid import UUID
 
+from the_hive.dynamic_teamlead import DynamicTeamleadPlan, prepare_dynamic_teamlead
 from the_hive.dynamic_teamlead_coordinator import DynamicTeamleadRegistryOperations
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     MAX_GENERATION,
@@ -103,6 +106,58 @@ class RootFleetV2RegistryStore:
         return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
+
+    def bind_managed_thread(
+        self,
+        plan: DynamicTeamleadPlan,
+        *,
+        thread_id: str,
+        repository_id: str,
+        queen_id: str,
+        home: DirectoryIdentity,
+        before_create: Callable[[], None],
+    ) -> None:
+        """Register a native thread under the confirmed Pool owner and Home."""
+        try:
+            if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+                raise ValueError
+            relative = PurePosixPath(f"managed-thread-{thread_id}.json")
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                if prepare_dynamic_teamlead(snapshot, plan.request, plan.profile_binding) != plan:
+                    raise ValueError
+                payload = json.dumps({
+                    "schema_version": 1,
+                    "thread_id": thread_id,
+                    "repository_id": repository_id,
+                    "queen_id": queen_id,
+                    "registry_generation": snapshot.generation,
+                    "principal_id": plan.request.agent_id,
+                    "account_id": plan.request.account_id,
+                    "profile_id": plan.profile_binding.profile_id,
+                    "credential_binding_id": plan.profile_binding.credential_binding_id,
+                    "home": {"dev": home.dev, "ino": home.ino, "mode": home.mode},
+                    "model": plan.request.model,
+                    "reasoning": plan.request.reasoning,
+                }, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+                try:
+                    previous = self._state._read_private_bytes_locked(
+                        relative, max_bytes=4096, sync=True,
+                    )
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                    self._state._replace_private_bytes_locked(
+                        relative, payload, create_only=True, before_create=before_create,
+                    )
+                else:
+                    if previous != payload:
+                        raise ValueError
+                    before_create()
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
 
     def initialize_migrated_snapshot(
         self,

@@ -3106,7 +3106,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
-    "runner_busy", "runner_busy_during_probe",
+    "runner_busy", "runner_busy_during_probe", "record_conflict",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3147,6 +3147,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     _write_private_fixture(root / ".hive-state.lock")
     registry_path = root / "registry.json"
     _write_private_fixture(registry_path, _fleet_bytes(snapshot))
+    thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
+    thread_binding = root / f"managed-thread-{thread_id}.json"
+    if failure == "record_conflict":
+        _write_private_fixture(thread_binding, b'{"repository_id":"other-project"}\n')
     registry = _root_store(root)
     home_parent = tmp_path / "prepared"
     home_parent.mkdir(mode=0o700)
@@ -3272,7 +3276,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         pidfd = os.pidfd_open(_PID)
         resources.callback(os.close, pidfd)
         thread = system_bus.NativeCodexManagedThread(
-            "fixture", source._binding.codex_selection, (), b"",
+            thread_id, source._binding.codex_selection, (), b"",
         )
         return system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
 
@@ -3307,6 +3311,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         elif failure == "runner_busy_during_probe":
             with pytest.raises(system_bus.RootSystemBusError, match="pid1_pre_state_invalid"):
                 call()
+        elif failure == "record_conflict":
+            with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
+                call()
         else:
             assert call() is (failure in {None, "already_attested"})
             if failure == "already_attested":
@@ -3324,18 +3331,42 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         [proof.request_id]
         if failure in {
             None, "probe_unpublished", "start_failed", "home_replaced_during_probe",
-            "runner_busy_during_probe",
+            "runner_busy_during_probe", "record_conflict",
         }
         else []
     )
-    assert started == (["GPT1"] if failure in {None, "already_attested", "start_failed"} else [])
+    assert started == (
+        ["GPT1"] if failure in {None, "already_attested", "start_failed", "record_conflict"} else []
+    )
     assert host.snapshot().active_leases_or_reservations == 0
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
         [] if failure == "home_replaced"
-        else [False, bool(probes)] if failure in {None, "already_attested", "start_failed", "runner_busy_during_probe"}
+        else [False, bool(probes)] if failure in {
+            None, "already_attested", "start_failed", "runner_busy_during_probe", "record_conflict",
+        }
         else [False]
     )
+    if failure in {None, "already_attested"}:
+        assert thread_binding.stat().st_mode & 0o777 == 0o600
+        assert json.loads(thread_binding.read_bytes()) == {
+            "schema_version": 1,
+            "thread_id": thread_id,
+            "repository_id": proof.repository_id,
+            "queen_id": proof.principal_id,
+            "registry_generation": snapshot.generation,
+            "principal_id": first.principal_id,
+            "account_id": first.account_id,
+            "profile_id": first.profile_id,
+            "credential_binding_id": first.credential_binding_id,
+            "home": {"dev": home_pin.dev, "ino": home_pin.ino, "mode": home_pin.mode},
+            "model": first.model,
+            "reasoning": first.reasoning,
+        }
+    elif failure == "record_conflict":
+        assert thread_binding.read_bytes() == b'{"repository_id":"other-project"}\n'
+    else:
+        assert not thread_binding.exists()
 
 
 @pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [

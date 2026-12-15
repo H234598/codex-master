@@ -5501,7 +5501,20 @@ class HomeBrokerControlService(dbus.service.Object):
                                 or session.thread.selection != source._binding.codex_selection
                             ):
                                 _fail("root_agent_managed_session_unavailable")
-                            require_current()
+
+                            def verify_thread_owner() -> None:
+                                require_current()
+                                _require_control2_pidfd(
+                                    session.pidfd, session.process.main_process.pid,
+                                )
+                                _require_open_peer(session.stream)
+                                source.require_prepared_home(deadline_ns=deadline)
+
+                            registry.bind_managed_thread(
+                                plan, thread_id=session.thread.thread_id,
+                                repository_id=proof.repository_id, queen_id=proof.principal_id,
+                                home=source._binding.home, before_create=verify_thread_owner,
+                            )
                             sessions.adopt(plan.request.account_id, session, principal)
                             adopted = True
                             return True
