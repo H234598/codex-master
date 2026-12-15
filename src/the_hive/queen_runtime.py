@@ -123,21 +123,25 @@ def _private_directory(path: Path) -> None:
         raise QueenRuntimeError("queen_runtime_root_invalid")
 
 
-def _validate_private_file(info: os.stat_result) -> None:
+def _validate_private_file(info: os.stat_result, *, owner_uid: int | None = None) -> None:
+    uid = os.geteuid() if owner_uid is None else owner_uid
     if (
         not stat.S_ISREG(info.st_mode)
-        or info.st_uid != os.geteuid()
+        or info.st_uid != uid
         or info.st_nlink != 1
         or stat.S_IMODE(info.st_mode) != 0o600
     ):
         raise QueenRuntimeError("queen_runtime_file_invalid")
 
 
-def _read_private_json(path: Path) -> Any:
+def _read_private_json(path: Path, *, owner_uid: int | None = None) -> Any:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
     with os.fdopen(fd, encoding="utf-8") as handle:
-        _validate_private_file(os.fstat(handle.fileno()))
-        return json.load(handle)
+        info = os.fstat(handle.fileno())
+        _validate_private_file(info, owner_uid=owner_uid)
+        if info.st_size > 4 * 1024 * 1024:
+            raise QueenRuntimeError("queen_runtime_file_invalid")
+        return json.loads(handle.read(4 * 1024 * 1024 + 1))
 
 
 class QueenRuntimeHomeManager:
@@ -172,9 +176,9 @@ class QueenRuntimeHomeManager:
         finally:
             os.close(fd)
 
-    def _load_registry(self) -> dict[str, Any]:
+    def _load_registry(self, *, owner_uid: int | None = None) -> dict[str, Any]:
         try:
-            raw = _read_private_json(self._registry_path)
+            raw = _read_private_json(self._registry_path, owner_uid=owner_uid)
         except FileNotFoundError:
             return {"schema_version": 1, "next_ordinal": 1, "homes": {}}
         except (OSError, QueenRuntimeError, TypeError, ValueError) as exc:
@@ -259,7 +263,9 @@ class QueenRuntimeHomeManager:
         generation: int,
         resume_source: QueenResumeSource | None,
         profile_id: str | None,
+        owner_uid: int | None = None,
     ) -> QueenRuntimeHome | None:
+        uid = os.geteuid() if owner_uid is None else owner_uid
         existing = None
         for key, entry in registry["homes"].items():
             if not isinstance(entry, dict):
@@ -284,12 +290,12 @@ class QueenRuntimeHomeManager:
                     if directory.is_symlink() or not directory.is_dir():
                         raise QueenRuntimeError("queen_runtime_home_invalid")
                     info = directory.stat()
-                    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                    if info.st_uid != uid or info.st_mode & 0o077:
                         raise QueenRuntimeError("queen_runtime_home_invalid")
-                if _read_private_json(metadata) != entry:
+                if _read_private_json(metadata, owner_uid=uid) != entry:
                     raise QueenRuntimeError("queen_runtime_metadata_mismatch")
                 if resume_source is not None:
-                    self._resume_link(runtime.codex_home, resume_source, create=False)
+                    self._resume_link(runtime.codex_home, resume_source, create=False, owner_uid=uid)
             except (OSError, ValueError) as exc:
                 raise QueenRuntimeError("queen_runtime_home_invalid") from exc
             existing = runtime
@@ -399,6 +405,34 @@ class QueenRuntimeHomeManager:
             principal_id=principal_id, repository_id=repository_id, lease_id=lease_id,
             fence=fence, generation=generation, resume_source=resume_source, profile_id=profile_id,
         )
+
+    def read_prepared_resume(
+        self, home_name: str, *, principal_id: str, repository_id: str,
+        resume_source: QueenResumeSource, profile_id: str, owner_uid: int,
+    ) -> QueenRuntimeHome:
+        """Reopen the registered Home for the launch owner without creating state."""
+        match = _HOME_RE.fullmatch(home_name)
+        if match is None or os.geteuid() not in {0, owner_uid} or owner_uid <= 0:
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        for directory in (self.root, self.state_root):
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode) or info.st_uid != owner_uid or info.st_mode & 0o077:
+                raise QueenRuntimeError("queen_runtime_home_invalid")
+        registry = self._load_registry(owner_uid=owner_uid)
+        key = match[1]
+        entry = registry["homes"].get(key)
+        if (not isinstance(entry, dict) or entry.get("state") != "active"
+                or not _valid_identifier(entry.get("fence")) or type(entry.get("generation")) is not int):
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        runtime = self._existing_home(
+            registry, principal_id=principal_id, repository_id=repository_id,
+            lease_id=f"resume-{resume_source.session_id}", fence=entry["fence"], generation=entry["generation"],
+            resume_source=resume_source, profile_id=profile_id, owner_uid=owner_uid,
+        )
+        if (runtime is None or runtime.path.name != home_name
+                or self._load_registry(owner_uid=owner_uid)["homes"].get(key) != entry):
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        return runtime
 
     @contextmanager
     def lease_access(

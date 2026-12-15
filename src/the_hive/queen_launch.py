@@ -157,6 +157,7 @@ def supervise_queen_resume(
     terminal: int,
     model: ModelDefinition,
     reasoning: str,
+    home_manager: QueenRuntimeHomeManager | None = None,
 ) -> int:
     """Keep the chosen credential and role alive until the exact Codex process exits."""
     if (os.geteuid() != 0 or runtime.resume_source is None or runtime.profile_id != qualification.profile_id
@@ -184,6 +185,15 @@ def supervise_queen_resume(
                 or not os.isatty(terminal) or os.fstat(terminal).st_uid != info.st_uid
                 or os.tcgetpgrp(terminal) != os.getpgrp()):
             raise QueenRuntimeError("queen_resume_scope_unconfirmed")
+        manager = home_manager or QueenRuntimeHomeManager(
+            state_root=Path(account.pw_dir) / ".local/state/codex-master-mcp",
+        )
+        observed = manager.read_prepared_resume(
+            runtime.path.name, principal_id=runtime.principal_id, repository_id=runtime.repository_id,
+            resume_source=runtime.resume_source, profile_id=runtime.profile_id, owner_uid=account.pw_uid,
+        )
+        if observed != runtime:
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
         exe_fd = os.open(executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
         owner.callback(os.close, exe_fd)
         exe = os.fstat(exe_fd)

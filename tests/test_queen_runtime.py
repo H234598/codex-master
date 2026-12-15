@@ -343,3 +343,15 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     assert continued["home_generation"] == 7
     assert continued["home_name"] == prepared["home_name"]
     assert continued["fence"] == prepared["fence"]
+    resume = find_queen_resume_source(profile / "codex-home", tmp_path / "shared", session)
+    reopened = owner.read_prepared_resume(
+        prepared["home_name"], principal_id="queen-1", repository_id="repo",
+        resume_source=resume, profile_id="GPT1", owner_uid=os.geteuid(),
+    )
+    assert reopened.codex_home == owner.root / "Queen1/codex-home"
+    assert reopened.fence == prepared["fence"]
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+        owner.read_prepared_resume(
+            prepared["home_name"], principal_id="queen-1", repository_id="repo",
+            resume_source=resume, profile_id="GPT2", owner_uid=os.geteuid(),
+        )
