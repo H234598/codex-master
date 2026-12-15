@@ -91,7 +91,7 @@ def verify_root_code_mode_host(codex: Path, sha256: str) -> None:
     host = codex.with_name("codex-code-mode-host")
     try:
         with _hold_root_native_payload(host, sha256, read_cache_proof=False):
-            pass
+            return
     except NativeBindingError as exc:
         raise NativeBindingError("native_codex_code_mode_host_binding") from exc
 

@@ -19,7 +19,10 @@ import sys
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
-from the_hive.native_codex_payload import hold_root_native_codex, verify_root_code_mode_host
+from the_hive.native_codex_payload import (
+    hold_root_native_codex,
+    verify_root_code_mode_host,
+)
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
@@ -253,7 +256,10 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
         raise _service_config_invalid()
     _service_config_digest(manifest[len("sha256:"):])
     payload = config["native_codex"]
-    if type(payload) is not dict or set(payload) - {"code_mode_host_sha256"} != {"path", "sha256"}:
+    if (
+        type(payload) is not dict
+        or set(payload) - {"code_mode_host_sha256"} != {"path", "sha256"}
+    ):
         raise _service_config_invalid()
     uid = config["uid"]
     _managed_g5_slice(uid)
@@ -336,7 +342,9 @@ def main() -> int:
     if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
         raise NativeBindingError("native_mcp_service_config_owner_mismatch")
     if generation.code_mode_host_sha256 is not None:
-        verify_root_code_mode_host(generation.native_codex[0], generation.code_mode_host_sha256)
+        verify_root_code_mode_host(
+            generation.native_codex[0], generation.code_mode_host_sha256,
+        )
     guard = _current_release_guard(generation) if arguments else None
     if arguments == ["--check-release"] and guard is not None:
         with guard():

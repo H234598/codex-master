@@ -472,7 +472,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     if case != "missing_payload":
         config["native_codex"] = {"path": str(stage / "payload" / "codex"), "sha256": "b" * 64}
     if case in {"code_mode_host", "invalid_code_mode_host"}:
-        config["native_codex"]["code_mode_host_sha256"] = "c" * 64 if case == "code_mode_host" else None
+        config["native_codex"]["code_mode_host_sha256"] = (
+            "c" * 64 if case == "code_mode_host" else None
+        )
     _write(credential, json.dumps(config).encode(), 0o400)
     target = systemd / unit_name
     if case == "existing_foreign_unit":

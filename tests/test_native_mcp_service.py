@@ -214,7 +214,9 @@ class NativeServiceGenerationTest(unittest.TestCase):
         with_host = full | {
             "native_codex": full["native_codex"] | {"code_mode_host_sha256": "c" * 64},
         }
-        self.assertEqual(_parse_service_config(encoded(with_host)).code_mode_host_sha256, "c" * 64)
+        self.assertEqual(
+            _parse_service_config(encoded(with_host)).code_mode_host_sha256, "c" * 64,
+        )
 
         for changes in (
             {"version": True}, {"uid": 0}, {"uid": True},
@@ -224,7 +226,11 @@ class NativeServiceGenerationTest(unittest.TestCase):
             {"manifest_digest": "sha256:" + "F" * 64},
             {"native_codex": {"path": "/valid", "sha256": "b" * 63}},
             {"native_codex": full["native_codex"] | {"code_mode_host_sha256": None}},
-            {"native_codex": full["native_codex"] | {"code_mode_host_path": "/untrusted"}},
+            {
+                "native_codex": full["native_codex"] | {
+                    "code_mode_host_path": "/untrusted",
+                },
+            },
         ):
             with self.subTest(changes=changes), self.assertRaises(NativeBindingError):
                 _parse_service_config(encoded(full | changes))
@@ -258,7 +264,9 @@ class NativeServiceGenerationTest(unittest.TestCase):
             patch.object(native_mcp_service.os, "geteuid", return_value=0),
             patch.object(native_mcp_service, "_read_service_credential", return_value=raw) as read,
             patch.object(native_mcp_service, "serve_native_mcp_supervisor", return_value=0) as serve,
-            patch.object(native_mcp_service, "verify_root_code_mode_host") as verify_host,
+            patch.object(
+                native_mcp_service, "verify_root_code_mode_host",
+            ) as verify_host,
             patch.dict(native_mcp_service.os.environ, {
                 "CREDENTIALS_DIRECTORY": "/run/credentials/fixture",
                 "THE_HIVE_NATIVE_OWNER_UID": "1001",
@@ -268,13 +276,16 @@ class NativeServiceGenerationTest(unittest.TestCase):
                 native_mcp_service.main()
             serve.assert_not_called()
             native_mcp_service.os.environ["THE_HIVE_NATIVE_OWNER_UID"] = "1000"
-            verify_host.side_effect = NativeBindingError("native_codex_code_mode_host_binding")
-            with self.assertRaisesRegex(NativeBindingError, "native_codex_code_mode_host_binding"):
+            companion_error = "native_codex_code_mode_host_binding"
+            verify_host.side_effect = NativeBindingError(companion_error)
+            with self.assertRaisesRegex(NativeBindingError, companion_error):
                 native_mcp_service.main()
             serve.assert_not_called()
             verify_host.side_effect = None
             self.assertEqual(native_mcp_service.main(), 0)
-            verify_host.assert_called_with(Path("/usr/local/libexec/fixture-codex"), "c" * 64)
+            verify_host.assert_called_with(
+                Path("/usr/local/libexec/fixture-codex"), "c" * 64,
+            )
             read.assert_called_with(Path("/run/credentials/fixture"))
             serve.assert_called_once_with(
                 image=Path("/run/the-hive/fixture-image"),
