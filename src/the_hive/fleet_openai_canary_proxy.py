@@ -690,21 +690,24 @@ def _socket_network_namespace_cookie(connection: socket.socket) -> int:
 def serve_activated_openai_canary_attempt(
     *,
     expected_agent_namespace_cookie: int,
-    deadline_ns: int,
+    deadline_ns: int | None,
     cancelled: Event,
     ready: Callable[[], None] | None = None,
     stopping: Callable[[], bool] | None = None,
 ) -> None:
-    """Claim the live socket for the independent Boot owner's v1/GPT1 scope."""
+    """Claim the live socket for the qualified v1/GPT1 owner."""
     if (
         type(expected_agent_namespace_cookie) is not int
         or not 1 <= expected_agent_namespace_cookie < 2**64
-        or type(deadline_ns) is not int
+        or (deadline_ns is not None and type(deadline_ns) is not int)
         or type(cancelled) is not Event
     ):
         raise CanaryProxyError("activation_scope_invalid")
+    # A managed listener is stopped by its Root session owner and systemd.
+    # Network setup and cooperative per-connection polling remain bounded.
+    lifetime = (2**63 - 1) if deadline_ns is None else deadline_ns
     try:
-        _remaining_ms(deadline_ns, cancelled)
+        _remaining_ms(lifetime, cancelled)
         with _lease_systemd_activated_socket(OPENAI_CANARY_ACTIVATION_NAME) as listener:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as host:
                 # The relay keeps the host namespace for the bounded upstream.
@@ -718,7 +721,7 @@ def serve_activated_openai_canary_attempt(
                     raise CanaryProxyError("activation_scope_invalid")
             serve_openai_canary_attempt(
                 listener,
-                deadline_ns=deadline_ns,
+                deadline_ns=lifetime,
                 cancelled=cancelled,
                 ready=ready,
                 stopping=stopping,

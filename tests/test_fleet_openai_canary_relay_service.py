@@ -62,14 +62,16 @@ def test_credential_must_match_live_boot_release_and_deadline(binding, field):
         relay._decode_binding(raw, binding.release_manifest_sha256)
 
 
-def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypatch):
+@pytest.mark.parametrize("managed", [False, True])
+def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypatch, managed):
+    binding = replace(binding, managed=managed)
     events = []
 
     def serve(
         *, expected_agent_namespace_cookie, deadline_ns, cancelled, ready, stopping
     ):
         assert expected_agent_namespace_cookie == binding.agent_namespace_cookie
-        assert deadline_ns == binding.deadline_ns
+        assert deadline_ns == (None if managed else binding.deadline_ns)
         assert not cancelled.is_set()
         assert not stopping()
         assert events == ["restricted"]

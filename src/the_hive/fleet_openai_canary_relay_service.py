@@ -112,13 +112,14 @@ def restrict_relay_to_tls_port() -> None:
 
 @dataclass(frozen=True, slots=True)
 class OpenAICanaryRelayBinding:
-    """The relay inputs from one independently qualified Boot activation."""
+    """The fixed v1/GPT1 scope from the qualified Root launch owner."""
 
     activation_id: str
     boot_id: str
     release_manifest_sha256: str
     agent_namespace_cookie: int
     deadline_ns: int
+    managed: bool = False
 
 
 def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> bytes:
@@ -136,10 +137,11 @@ def encode_openai_canary_relay_binding(binding: OpenAICanaryRelayBinding) -> byt
         or not 1 <= binding.agent_namespace_cookie < 2**64
         or type(binding.deadline_ns) is not int
         or not 1 <= binding.deadline_ns < 2**63
+        or type(binding.managed) is not bool
     ):
         raise CanaryProxyError("relay_binding_invalid")
     document = {
-        "schema_version": 1,
+        "schema_version": 2 if binding.managed else 1,
         "agent": "v1",
         "profile": "GPT1",
         "activation_id": binding.activation_id,
@@ -213,6 +215,7 @@ def _decode_binding(raw: bytes, release_sha256: str) -> OpenAICanaryRelayBinding
             release_manifest_sha256=document["release_manifest_sha256"],
             agent_namespace_cookie=document["agent_namespace_cookie"],
             deadline_ns=document["deadline_ns"],
+            managed=document["schema_version"] == 2,
         )
         if raw != encode_openai_canary_relay_binding(binding):
             raise ValueError
@@ -286,7 +289,7 @@ def main(release_sha256: str) -> int:
             restrict_relay_to_tls_port()
             serve_activated_openai_canary_attempt(
                 expected_agent_namespace_cookie=binding.agent_namespace_cookie,
-                deadline_ns=binding.deadline_ns,
+                deadline_ns=None if binding.managed else binding.deadline_ns,
                 cancelled=cancelled,
                 ready=_notify_ready,
                 stopping=stopping,

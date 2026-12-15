@@ -559,23 +559,50 @@ def lease_openai_canary_boot_attempt(
     selection. This function accepts only the current process's persisted
     approval and leaves the single Control2 claim to the Root service.
     """
-    if (
-        os.geteuid() != 0
-        or type(units) is not tuple
-        or any(type(unit) is not OpenAICanaryInstalledUnit for unit in units)
-        or tuple(unit.name for unit in units)
-        != (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
-        or type(deadline_ns) is not int
-        or not monotonic_ns() < deadline_ns < 2**63
-    ):
-        raise CanaryProxyError("relay_boot_attempt_unverified")
+    _require_relay_scope(units, deadline_ns)
     try:
         approval = activation_journal._reserve_relay_preparation(receipt)
     except activation_journal._InstallActivationError:
         raise CanaryProxyError("relay_boot_attempt_unverified") from None
-    if _BOOT_ID_PATH.read_text(encoding="ascii") != approval.boot_id + "\n":
+    with _lease_openai_v1_relay(
+        approval.activation_id, approval.boot_id,
+        sha256(encode_control_release_v2(approval.release)).hexdigest(),
+        units, directory, group_id, deadline_ns=deadline_ns, manager=manager,
+    ) as binding:
+        yield binding
+
+
+def _require_relay_scope(
+    units: tuple[OpenAICanaryInstalledUnit, ...], deadline_ns: int,
+) -> None:
+    if (
+        os.geteuid() != 0
+        or type(units) is not tuple
+        or any(type(unit) is not OpenAICanaryInstalledUnit for unit in units)
+        or tuple(unit.name for unit in units) != (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+        or type(deadline_ns) is not int
+        or not monotonic_ns() < deadline_ns < 2**63
+    ):
         raise CanaryProxyError("relay_boot_attempt_unverified")
-    manifest_sha256 = sha256(encode_control_release_v2(approval.release)).hexdigest()
+
+
+@contextmanager
+def _lease_openai_v1_relay(
+    request_id: str,
+    boot_id: str,
+    manifest_sha256: str,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    directory: DirectoryIdentity,
+    group_id: int,
+    *,
+    deadline_ns: int,
+    manager: _BootSystemdOperations | None,
+    managed: bool = False,
+) -> Iterator[OpenAICanaryRelayBinding]:
+    """Lease the same fixed relay units for a qualified Root launch."""
+    _require_relay_scope(units, deadline_ns)
+    if _BOOT_ID_PATH.read_text(encoding="ascii") != boot_id + "\n":
+        raise CanaryProxyError("relay_boot_attempt_unverified")
     listener_unit, namespace_unit, relay_unit = units
     with _lease_invocation(
         listener_unit, "listening", deadline_ns, manager=manager
@@ -585,11 +612,12 @@ def lease_openai_canary_boot_attempt(
         ) as witness:
             cookie = _namespace_cookie(witness)
         binding = OpenAICanaryRelayBinding(
-            approval.activation_id,
-            approval.boot_id,
+            request_id,
+            boot_id,
             manifest_sha256,
             cookie,
             deadline_ns,
+            managed=managed,
         )
         with _lease_invocation(
             relay_unit,

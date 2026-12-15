@@ -1418,7 +1418,7 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
         "_lease_launcher_stdio",
         lambda _self, _pending, _stdio, _relay, listener: listener,
     )
-    pending = SimpleNamespace(logical_principal_id=principal)
+    pending = SimpleNamespace(logical_principal_id=principal, release=SPEC)
     if drift is None:
         assert attempt._lease_stdio(pending) is sentinel
         assert len(opened) == 1
@@ -1427,6 +1427,160 @@ def test_root_stdio_requires_same_one_time_openai_scope(monkeypatch, drift):
             attempt._lease_stdio(pending)
         assert caught.value.code == "root_agent_openai_scope_invalid"
         assert not opened
+
+
+@pytest.mark.parametrize("drift", [None, "boot", "request", "profile", "boot_approval"])
+def test_managed_stdio_requires_regular_request_and_fixed_gpt1_scope(monkeypatch, drift):
+    deadline = monotonic_ns() + 10_000_000_000
+    boot = "00000000-0000-0000-0000-000000000001"
+    principal = "tl-" + "1" * 32
+    release_sha = sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest()
+    relay = system_bus.OpenAICanaryRelayBinding(
+        "a" * 32, boot, release_sha, 17, deadline, managed=True,
+    )
+    attempt = object.__new__(system_bus._RootAgentStartAttempt)
+    attempt._managed = True
+    attempt._managed_request = ("b" if drift == "request" else "a") * 32
+    checked = []
+    attempt._managed_check = lambda: checked.append(True)
+    attempt._source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    attempt._source._profile = profile_binding(
+        profile_id="GPT1_API" if drift == "profile" else "GPT1",
+    )
+    attempt._activation_binding = object() if drift == "boot_approval" else None
+    attempt._deadline_ns = deadline
+    attempt._enforcement = object()
+    attempt._stdio_cancelled = Event()
+    attempt._stdio = system_bus._RootV1StdioHandoff(
+        DirectoryIdentity(1, 2, 0o40750), 17, principal, relay, 0o755, "e" * 64,
+    )
+    pending = SimpleNamespace(logical_principal_id=principal, release=SPEC)
+    sentinel = object()
+    monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: "" if drift == "boot" else boot)
+    monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", lambda *_a, **_kw: sentinel)
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_launcher_stdio",
+        lambda _self, _binding, _stdio, _relay, listener: listener,
+    )
+    if drift is None:
+        assert attempt._lease_stdio(pending) is sentinel
+        assert checked == [True]
+    else:
+        with pytest.raises(system_bus.RootSystemBusError, match="root_agent_openai_scope_invalid"):
+            attempt._lease_stdio(pending)
+        assert not checked
+
+
+def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch):
+    host = reconciled_host()
+    boot = "00000000-0000-0000-0000-000000000001"
+    broker = SimpleNamespace(_host=host, _release=SPEC)
+    runner = RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
+    view = system_bus._Pid1UnitViewAttestation(
+        boot, SPEC, runner, object(), (),
+    )
+    home = DirectoryIdentity(1, 2, 0o40700)
+    staging = system_bus._StagedV1CanaryAuth(
+        system_bus.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64),
+        home, MCS, "b" * 64, "c" * 64,
+    )
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    principal = "tl-" + "1" * 32
+    identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
+    source._binding = PendingStartBinding(
+        SPEC, GENERATION, principal, identity, home, "e" * 64, 65534, 65534, _EXECUTABLE,
+        AgentStartCodexSelection("gpt-6.2-sol", "low"),
+    )
+    source._runner_view = view
+    source._profile = system_bus.ProfileBinding("GPT1", staging.profile.binding_id)
+    descriptor = system_bus.GatewaySocketPeer(17, 1000, 1000, 1, 2)
+    proof = QueenStartAuthorization("d" * 32, "queen", "repository", descriptor, monotonic_ns())
+    deadline = monotonic_ns() + 2_000_000_000
+    events = []
+    relay_binding = system_bus.OpenAICanaryRelayBinding(
+        proof.request_id, boot, sha256(system_bus.encode_control_release_v2(SPEC)).hexdigest(),
+        19, deadline, managed=True,
+    )
+    assets = ()
+    directory = DirectoryIdentity(7, 8, 0o40750)
+    session = system_bus._RootManagedAgentSession(
+        object(), object(), object(), 31, ExitStack(),
+    )
+    buses = iter(("observe", "jobs", "relay"))
+
+    @contextmanager
+    def lease_bus(*, mainloop=None):
+        name = next(buses)
+        events.append(f"{name} opened")
+        try:
+            yield SimpleNamespace(call_blocking=lambda *args, **kwargs: ":1.19")
+        finally:
+            events.append(f"{name} closed")
+
+    class Attempt:
+        _lease_native_system_bus = staticmethod(lease_bus)
+
+        def __init__(self, _source, _activity, resources, *_args, **kwargs):
+            self._resources = resources
+            assert _source is source
+            assert kwargs["managed"] and kwargs["managed_request"] == proof.request_id
+            assert kwargs["stdio"].openai_relay == relay_binding
+
+        def run(self):
+            assert events[-1] == "relay open"
+            events.append("runner started")
+            return (2, "started", "none")
+
+        def take_managed_session(self):
+            return session
+
+        def close(self):
+            events.append("attempt released")
+
+    @contextmanager
+    def lease_relay(request_id, boot_id, manifest, units, runtime, gid, **options):
+        assert (request_id, boot_id, manifest, units, runtime, gid) == (
+            proof.request_id, boot, relay_binding.release_manifest_sha256, (), directory, 36,
+        )
+        assert options["managed"] and options["deadline_ns"] == deadline
+        events.append("relay open")
+        try:
+            yield relay_binding
+        finally:
+            events.append("relay stopped")
+
+    monkeypatch.setattr(system_bus, "_RootAgentStartAttempt", Attempt)
+    monkeypatch.setattr(system_bus, "_RootAgentStartResources", lambda *_: nullcontext())
+    monkeypatch.setattr(
+        system_bus, "_NativePid1ProcessOperations",
+        lambda: SimpleNamespace(lease_system_root=lambda: nullcontext(7)),
+    )
+    monkeypatch.setattr(
+        system_bus, "_Pid1StartObserver",
+        lambda *_a, **_kw: SimpleNamespace(
+            _check_owner=lambda _: None, _process=object(),
+            qualify_unit_release_pin=lambda *_a, **_kw: object(),
+        ),
+    )
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot)
+    monkeypatch.setattr(system_bus, "_require_control2_pidfd", lambda *_: None)
+    monkeypatch.setattr(
+        system_bus._RootRegistryAgentStartSource, "require_prepared_home", lambda *_a, **_kw: None,
+    )
+    monkeypatch.setattr(system_bus, "qualify_openai_canary_boot_units", lambda *_a, **_kw: ())
+    monkeypatch.setattr(system_bus, "_lease_openai_v1_relay", lease_relay)
+    result = system_bus._start_managed_v1_pool_attempt(
+        broker, source, proof, 9, deadline, lambda: None, host.begin_principal_or_agent(),
+        listener=object(), staged=staging, relay_assets=assets, runtime_directory=directory,
+        broker_group=36, native_executable_mode=0o755,
+    )
+    assert result is session
+    assert events == [
+        "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
+        "attempt released", "jobs closed", "observe closed",
+    ]
+    session.close()
+    assert events[-2:] == ["relay stopped", "relay closed"]
 
 
 @pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol"))

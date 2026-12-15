@@ -1,5 +1,7 @@
 [Unit]
 Description=The Hive private GPT1 canary socket
+BindsTo=the-hive-home-broker.service
+After=the-hive-home-broker.service
 
 [Socket]
 ListenStream=127.0.0.1:39777

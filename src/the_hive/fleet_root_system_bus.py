@@ -39,6 +39,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive.codex_usage_credential_authority import ProfileCredentialBinding, _StagedV1CanaryAuth
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
     pidfs_identity,
@@ -177,6 +178,7 @@ from the_hive.fleet_openai_canary_boot import (
     _BootStartNotSubmitted,
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
+    _lease_openai_v1_relay,
     lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
@@ -3722,6 +3724,8 @@ class _RootAgentStartAttempt(_NonTransferable):
         stdio: _RootV1StdioHandoff | None = None,
         resume_proof: _RootNativeCanaryProof | None = None,
         managed: bool = False,
+        managed_request: str | None = None,
+        managed_check: Callable[[], None] | None = None,
     ) -> None:
         if (
             (
@@ -3732,6 +3736,11 @@ class _RootAgentStartAttempt(_NonTransferable):
             or type(pin) is not _Pid1QualifiedUnitReleasePin
             or type(managed) is not bool
             or (managed and (type(stdio) is not _RootV1StdioHandoff or resume_proof is not None))
+            or (
+                managed_request is not None
+                and (not managed or _CONTROL2_BUS_ID.fullmatch(managed_request) is None)
+            )
+            or (managed_check is not None and (not managed or not callable(managed_check)))
             or (
                 linux_operations is None
                 and (
@@ -3776,6 +3785,8 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
         self._managed = managed
+        self._managed_request = managed_request
+        self._managed_check = managed_check
         self._managed_ready = False
         self._managed_session: _RootManagedAgentSession | None = None
 
@@ -3833,6 +3844,9 @@ class _RootAgentStartAttempt(_NonTransferable):
             return session
 
     def _require_active(self) -> None:
+        check = getattr(self, "_managed_check", None)
+        if check is not None:
+            check()
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
@@ -3867,6 +3881,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
     ) -> None:
         try:
+            self._require_active()
             timeout = (self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
             job = _SystemdJobOperations(
                 adapter, mcs_pair, self._observer._owner, timeout=timeout
@@ -4040,22 +4055,37 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
-            approval = self._activation_binding
             if (
-                type(approval) is not _activation_journal._V1ActivationBinding
-                or type(relay) is not OpenAICanaryRelayBinding
+                type(relay) is not OpenAICanaryRelayBinding
                 or type(self._source) is not _RootRegistryAgentStartSource
                 or self._source._profile.profile_id != "GPT1"
-                or approval.principal_id != binding.logical_principal_id
-                or relay.activation_id != approval.activation_id
-                or relay.boot_id != approval.boot_id
                 or relay.deadline_ns != self._deadline_ns
                 or type(stdio.native_executable_mode) is not int
                 or stdio.native_executable_mode not in (0o555, 0o755)
                 or type(stdio.staged_auth_sha256) is not str
                 or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
                 or relay.release_manifest_sha256
-                != sha256(encode_control_release_v2(approval.release)).hexdigest()
+                != sha256(encode_control_release_v2(binding.release)).hexdigest()
+            ):
+                _fail("root_agent_openai_scope_invalid")
+            approval = self._activation_binding
+            if relay.managed:
+                if (
+                    not getattr(self, "_managed", False)
+                    or approval is not None
+                    or relay.activation_id != self._managed_request
+                    or relay.boot_id != _control2_boot_id()
+                    or self._managed_check is None
+                ):
+                    _fail("root_agent_openai_scope_invalid")
+                self._managed_check()
+            elif (
+                getattr(self, "_managed", False)
+                or type(approval) is not _activation_journal._V1ActivationBinding
+                or approval.release is not binding.release
+                or approval.principal_id != binding.logical_principal_id
+                or relay.activation_id != approval.activation_id
+                or relay.boot_id != approval.boot_id
             ):
                 _fail("root_agent_openai_scope_invalid")
             encode_openai_canary_relay_binding(relay)
@@ -4191,6 +4221,9 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_agent_stdio_binding_invalid")
         _require_open_peer(stream)
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        check = getattr(self, "_managed_check", None)
+        if check is not None:
+            check()
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
@@ -5319,6 +5352,36 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("service_stale")
         self._loop.run()
 
+    def run_regular_v1_pool_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        registry: RootFleetV2RegistryStore,
+        read_usage: Callable[[], UsageEvidenceV2],
+        reserve: Callable[
+            [DynamicTeamleadPlan, str, int],
+            AbstractContextManager[_RootRegistryAgentStartSource | None],
+        ],
+        *,
+        listener: socket.socket,
+        staged: _StagedV1CanaryAuth,
+        relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
+        runtime_directory: DirectoryIdentity,
+        broker_group: int,
+        native_executable_mode: int,
+        prepare_model: Callable[
+            [DynamicTeamleadPlan, QueenStartAuthorization, int], None
+        ] | None = None,
+    ) -> None:
+        self.run_regular_pool_starts(
+            helper, registry, read_usage, reserve,
+            partial(
+                _start_managed_v1_pool_attempt, self, listener=listener, staged=staged,
+                relay_assets=relay_assets, runtime_directory=runtime_directory,
+                broker_group=broker_group, native_executable_mode=native_executable_mode,
+            ),
+            prepare_model=prepare_model,
+        )
+
     def run_regular_pool_starts(
         self,
         helper: _Pid1UnitFileSpec,
@@ -6246,6 +6309,124 @@ def _run_approved_v1_control2_gateway(
                     Event(),
                 )
                 return proof
+
+
+def _start_managed_v1_pool_attempt(
+    service: HomeBrokerControlService,
+    source: _RootRegistryAgentStartSource,
+    proof: QueenStartAuthorization,
+    worker_fd: int,
+    deadline_ns: int,
+    require_current: Callable[[], None],
+    activity: RootRuntimeActivityOwnership,
+    *,
+    listener: socket.socket,
+    staged: _StagedV1CanaryAuth,
+    relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    runtime_directory: DirectoryIdentity,
+    broker_group: int,
+    native_executable_mode: int,
+) -> _RootManagedAgentSession | None:
+    """Start the installed v1/GPT1 scope and transfer its restricted network lease."""
+    if (
+        type(source) is not _RootRegistryAgentStartSource
+        or type(proof) is not QueenStartAuthorization
+        or type(activity) is not RootRuntimeActivityOwnership
+    ):
+        _fail("root_agent_openai_scope_invalid")
+    prepared = source._binding
+    view = source._runner_view
+    if (
+        type(staged) is not _StagedV1CanaryAuth
+        or type(prepared) is not PendingStartBinding
+        or type(view) is not _Pid1UnitViewAttestation
+        or prepared.release is not service._release
+        or view.release is not prepared.release
+        or source._profile.profile_id != "GPT1"
+        or staged.profile != ProfileCredentialBinding(
+            source._profile.profile_id, source._profile.credential_binding_id,
+        )
+        or staged.home != prepared.home
+        or staged.mcs_pair != prepared.identity.mcs_pair
+        or not _valid_v1_auth_digests(staged.auth_sha256, staged.account_sha256)
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+    ):
+        _fail("root_agent_openai_scope_invalid")
+    require_current()
+    _require_control2_pidfd(worker_fd, proof.worker.pid)
+    source.require_prepared_home(deadline_ns=deadline_ns)
+
+    @contextmanager
+    def authorize_submission() -> Iterator[None]:
+        require_current()
+        yield
+
+    process = _NativePid1ProcessOperations()
+    with (
+        ExitStack() as lifetime,
+        process.lease_system_root() as root_fd,
+        _RootAgentStartAttempt._lease_native_system_bus() as observe_bus,
+        _RootAgentStartAttempt._lease_native_system_bus(mainloop=DBusGMainLoop()) as job_bus,
+    ):
+        if view.boot_id != _read_pid1_unit_boot_id(root_fd):
+            _fail("pid1_unit_view_invalid")
+        for asset in relay_assets:
+            spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
+            if _read_pid1_unit_file(root_fd, spec)[:2] != asset.identity:
+                _fail("pid1_unit_file_drift")
+        relay_bus = lifetime.enter_context(_RootAgentStartAttempt._lease_native_system_bus())
+        manager_owner = str(relay_bus.call_blocking(
+            _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s", (_SYSTEMD_NAME,),
+            timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+        ))
+        manager = _Pid1BootManager(
+            _Pid1StartObserver(relay_bus, manager_owner, service._host, view.runner_units),
+            authorize_submission,
+        )
+        observer = _Pid1StartObserver(
+            observe_bus, manager_owner, service._host, view.runner_units, pid1_unit_view=view,
+        )
+        observer._check_owner(deadline_ns)
+        pin = observer.qualify_unit_release_pin(
+            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
+        )
+        relay_units = qualify_openai_canary_boot_units(
+            relay_assets,
+            service_drop_in=next(
+                (asset for asset in relay_assets if asset.target == _FEDORA_SERVICE_DROP_IN), None,
+            ),
+            deadline_ns=deadline_ns, manager=manager,
+        )
+        relay = lifetime.enter_context(_lease_openai_v1_relay(
+            proof.request_id, view.boot_id,
+            sha256(encode_control_release_v2(prepared.release)).hexdigest(),
+            relay_units, runtime_directory, broker_group,
+            deadline_ns=deadline_ns, manager=manager, managed=True,
+        ))
+        attempt = _RootAgentStartAttempt(
+            source, activity, _RootAgentStartResources(observer, job_bus), pin,
+            observer._process, None, observer._process,
+            deadline_ns=deadline_ns, listener=listener,
+            stdio=_RootV1StdioHandoff(
+                runtime_directory, broker_group, prepared.logical_principal_id, relay,
+                native_executable_mode, staged.auth_sha256,
+            ),
+            managed=True, managed_request=proof.request_id, managed_check=require_current,
+        )
+        with attempt._resources:
+            try:
+                if attempt.run() != _started_dynamic_teamlead_control2_result():
+                    return None
+                session = attempt.take_managed_session()
+                try:
+                    session.retain_launch_resources(lifetime)
+                except BaseException:
+                    session.close()
+                    raise
+                return session
+            finally:
+                attempt.close()
 
 
 def _run_prepared_v1_boot_activation(
