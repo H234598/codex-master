@@ -81,6 +81,7 @@ class _StagedV1CanaryAuth:
 class QueenAccessLease:
     profile: ProfileCredentialBinding
     home: DirectoryIdentity
+    auth_fingerprint: tuple[int, ...]
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -859,6 +860,7 @@ class CodexUsageCredentialAuthority:
         try:
             yield QueenAccessLease(
                 ProfileCredentialBinding(qualification.profile_id, expected_binding), home_identity,
+                _metadata(opened),
             )
         finally:
             try:

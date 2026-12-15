@@ -3627,6 +3627,12 @@ def _is_codex_usage_profile_home(codex_home: Path) -> bool:
                or codex_home.is_relative_to(normalized_compare_path(root)) for root in roots)
 
 
+def _is_isolated_queen_home(codex_home: Path) -> bool:
+    from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT
+
+    return codex_home.is_relative_to(normalized_compare_path(DEFAULT_QUEEN_HOME_ROOT))
+
+
 def teamleader_principal_digest(codex_home: Path) -> str:
     normalized = normalized_compare_path(codex_home)
     material = b"codex-master-teamleader-v1\0" + os.fsencode(str(normalized))
@@ -3772,6 +3778,8 @@ def enroll_current_teamleader() -> dict[str, Any]:
     codex_home = active_codex_home_path()
     if _is_codex_usage_profile_home(codex_home):
         raise AgentError("queen_registration_requires_isolated_home")
+    if _is_isolated_queen_home(codex_home):
+        raise AgentError("queen_registration_requires_process_proof")
     ensure_private_dir(codex_home)
     try:
         home_stat = codex_home.lstat()
@@ -3918,12 +3926,16 @@ def managed_home_in_process_ancestry(
 
 
 def master_tool_access_status() -> dict[str, Any]:
+    from the_hive.queen_role import has_queen_process_role
+
     context = codex_home_context()
     principal_class: str | None = None
-    ancestry_managed = managed_home_in_process_ancestry()
     codex_home = active_codex_home_path()
-    digest = teamleader_principal_digest(codex_home)
-    record = read_hive_principals().get(digest)
+    is_isolated_queen = _is_isolated_queen_home(codex_home)
+    if (is_isolated_queen and not _is_codex_usage_profile_home(codex_home)
+            and has_queen_process_role(codex_home)):
+        principal_class = "koenigin"
+    record = None if is_isolated_queen else read_hive_principals().get(teamleader_principal_digest(codex_home))
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
             matched_agent = context.get("matched_agent")
@@ -3934,10 +3946,10 @@ def master_tool_access_status() -> dict[str, Any]:
             ):
                 principal_class = "teamleiterin"
         elif (
-            ancestry_managed is False
-            and record.get("class") == "koenigin"
+            record.get("class") == "koenigin"
             and record.get("agent_id") is None
             and not _is_codex_usage_profile_home(codex_home)
+            and managed_home_in_process_ancestry() is False
         ):
             principal_class = "koenigin"
     authorized = principal_class is not None

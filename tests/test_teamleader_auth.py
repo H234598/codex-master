@@ -104,6 +104,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             }
             with (
                 patch.object(server, "CODEX_USAGE_PROFILES_ROOT", profiles),
+                patch("the_hive.queen_runtime.DEFAULT_QUEEN_HOME_ROOT", isolated.parent.parent),
                 patch.object(server, "managed_home_in_process_ancestry", return_value=False),
                 patch.object(server, "read_hive_principals", return_value=records),
             ):
@@ -115,7 +116,13 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                         with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_isolated_home"):
                             server.enroll_current_teamleader()
                 with patch.dict(os.environ, {"CODEX_HOME": str(isolated)}, clear=False):
-                    self.assertTrue(server.master_tool_access_status()["authorized"])
+                    with patch("the_hive.queen_role.has_queen_process_role", return_value=False):
+                        self.assertFalse(server.master_tool_access_status()["authorized"])
+                        with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_process_proof"):
+                            server.enroll_current_teamleader()
+                    with patch("the_hive.queen_role.has_queen_process_role", return_value=True) as proof:
+                        self.assertTrue(server.master_tool_access_status()["authorized"])
+                        proof.assert_called_once_with(isolated)
 
     def test_managed_agent_home_is_denied_even_if_digest_is_registered(self) -> None:
         managed_home = server.AGENTS["a1"]["home"]
