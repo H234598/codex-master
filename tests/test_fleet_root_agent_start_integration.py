@@ -1572,7 +1572,7 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         )
         calls.append("root armed")
         done = Event()
-        broker._control2 = system_bus._Control2Ingress(
+        ingress = system_bus._Control2Ingress(
             permit,
             attempt,
             attempt._deadline_ns,
@@ -1583,7 +1583,8 @@ def test_root_opens_client_route_only_after_arming_and_keeps_gateway_through_rep
         )
         worker_connection.closed = True
         done.set()
-        return done
+        broker._control2 = ingress if completion == "cleanup-failed" else None
+        return ingress
 
     readable, writable = os.pipe2(os.O_CLOEXEC)
     try:
@@ -1775,9 +1776,6 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         replies.append(reply)
         return 0 if failure == "serial" else 12
 
-    def cleanup_error():
-        raise RuntimeError("cleanup failed")
-
     broker._bus = SimpleNamespace(send_message=send)
     state = host.snapshot()
     permit = SimpleNamespace(
@@ -1794,8 +1792,13 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         poller=SimpleNamespace(poll=lambda _: []),
         revoked=failure == "revoked",
     )
-    if failure == "cleanup":
-        ingress.resources.callback(cleanup_error)
+
+    def cleanup_resources():
+        assert broker._control2 is ingress and not ingress.done.is_set()
+        if failure == "cleanup":
+            raise RuntimeError("cleanup failed")
+
+    ingress.resources.callback(cleanup_resources)
     broker._control2 = ingress
     context = GLib.MainContext.default()
     assert context.acquire()
@@ -1807,12 +1810,21 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         context.release()
     assert ingress.done.is_set()
     assert ingress.cleanup_confirmed == (failure != "cleanup")
+    assert broker._control2 is (ingress if failure == "cleanup" else None)
     requester_stale = failure in {"revoked", "mcp-exited"}
     expected_reply = "unavailable" if requester_stale else "started"
     assert replies == ([] if failure == "reply" else [expected_reply])
     assert ingress.queued_proof is (
         None if requester_stale or failure in {"reply", "serial"} else proof
     )
+    if ingress.cleanup_confirmed:
+        successor = system_bus._Control2Ingress(
+            permit, ingress.attempt, ingress.deadline_ns, ingress.mcp_poller,
+        )
+        broker._control2 = successor
+        broker._revoke_control2(ingress)
+        broker._finish_control2(ingress)
+        assert broker._control2 is successor and not successor.revoked
 
 
 @pytest.mark.parametrize("prep_matches", [True, False])
@@ -3338,12 +3350,12 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             assert not broker._control2.claimed
                         finally:
                             finish_arming.set()
-                        completion = arm.result(timeout=3)
+                        completion = arm.result(timeout=3).done
                         _assert_unclaimed_rejections(private_bus, broker, gateway)
                     else:
                         completion = broker._arm_control2(
                             permit, activation_receipt, attempt, mcp_pidfd=live_mcp_pidfd
-                        )
+                        ).done
                     if outcome in fresh_control2:
                         if outcome == "pool-control2-close-fresh":
                             broker.close()
@@ -3709,6 +3721,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 assert stdio_agent.recv(1) == b""
                         if control2:
                             assert completion.wait(3)
+                            assert broker._control2 is None
                             assert manager.gateway_methods.count("GetUnitByPIDFD") == 2
                             with pytest.raises(dbus.DBusException) as replay:
                                 _call_control2(gateway, permit.service_sender)

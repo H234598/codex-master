@@ -5011,8 +5011,8 @@ class HomeBrokerControlService(dbus.service.Object):
         attempt: _RootAgentStartAttempt,
         *,
         mcp_pidfd: int,
-    ) -> Event:
-        """Arm one externally prepared attempt; retain borrowed inputs until done."""
+    ) -> _Control2Ingress:
+        """Arm one attempt and return its own completion and proof handle."""
         if (
             not self._control2_only
             or GLib.MainContext.default().is_owner()
@@ -5105,7 +5105,7 @@ class HomeBrokerControlService(dbus.service.Object):
                     _fail("control2_ingress_invalid")
                 ingress.require_live_locked(self._host, qualified=False)
                 ingress.arming = False
-            return ingress.done
+            return ingress
         except BaseException:
             with self._host._lock:
                 ingress.arming = False
@@ -5148,6 +5148,8 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _revoke_control2(self, ingress: _Control2Ingress) -> None:
         with self._host._lock:
+            if self._control2 is not ingress:
+                return
             ingress.revoked = True
             close_now = not ingress.arming and not ingress.claimed
         try:
@@ -5346,10 +5348,11 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _finish_control2(self, ingress: _Control2Ingress) -> None:
         with self._host._lock:
-            if ingress.finishing:
+            if self._control2 is not ingress or ingress.finishing:
                 return
             ingress.finishing = True
             timer, ingress.timer = ingress.timer, None
+        cleanup_confirmed = False
         try:
             with ExitStack() as cleanup:
                 cleanup.callback(ingress.resources.close)
@@ -5366,13 +5369,15 @@ class HomeBrokerControlService(dbus.service.Object):
                     )
                 if timer is not None:
                     cleanup.callback(timer.destroy)
+            cleanup_confirmed = True
         except Exception:
             pass
-        else:
-            with self._host._lock:
-                ingress.cleanup_confirmed = True
         finally:
-            ingress.done.set()
+            with self._host._lock:
+                if cleanup_confirmed:
+                    ingress.cleanup_confirmed = True
+                    self._control2 = None
+                ingress.done.set()
             if self._closed and not self._bus.get_is_connected():
                 self._loop.quit()
 
@@ -5659,20 +5664,16 @@ def _run_approved_v1_control2_gateway(
                 plan.request.model if probe_request_id is not None else None,
                 backend_account_sha256 if probe_request_id is not None else None,
             )
-            done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
+            ingress = service._arm_control2(
+                permit, receipt, attempt, mcp_pidfd=mcp_pidfd
+            )
             with lease_v1_gateway_client_binding(
                 binding, activation, directory, group_id
             ):
-                if not done.wait((deadline - _pid1_now(deadline)) / 10**9):
+                if not ingress.done.wait((deadline - _pid1_now(deadline)) / 10**9):
                     _fail("control2_gateway_boot_unconfirmed")
                 with service._host._lock:
-                    ingress = service._control2
-                    if (
-                        ingress is None
-                        or ingress.attempt is not attempt
-                        or ingress.done is not done
-                        or not ingress.cleanup_confirmed
-                    ):
+                    if not ingress.cleanup_confirmed:
                         _fail("control2_gateway_boot_unconfirmed")
                     proof = ingress.queued_proof
                     if (
