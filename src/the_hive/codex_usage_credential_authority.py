@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 import hashlib
 import hmac
 import json
 import os
 import re
+import secrets
 import stat
 from dataclasses import dataclass
 from threading import RLock
@@ -75,6 +78,12 @@ class _StagedV1CanaryAuth:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class QueenAccessLease:
+    profile: ProfileCredentialBinding
+    home: DirectoryIdentity
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class _OpenAIProfileQualificationInput:
     """One immutable mapping confirmed by the operator's trusted owner."""
 
@@ -86,6 +95,34 @@ class _OpenAIProfileQualificationInput:
 
 def _fail(code: str) -> NoReturn:
     raise CredentialAuthorityError(code) from None
+
+
+def _queen_auth_identity(info: os.stat_result) -> tuple[int, int]:
+    return info.st_dev, info.st_ino
+
+
+def _unlink_queen_auth(parent: int, credential: int, name: str, *, require_match: bool = True) -> None:
+    try:
+        current = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return
+    if _queen_auth_identity(current) != _queen_auth_identity(os.fstat(credential)):
+        if require_match:
+            _fail("credential_stage_unverified")
+        return
+    os.unlink(name, dir_fd=parent)
+
+
+def _remove_queen_auth(
+    parent: int | None, credential: int | None, temporary: str, installed: bool,
+) -> None:
+    if parent is None or credential is None:
+        return
+    try:
+        _unlink_queen_auth(parent, credential, "auth.json", require_match=installed)
+    finally:
+        _unlink_queen_auth(parent, credential, temporary)
+        os.fsync(parent)
 
 
 def _v1_gpt1_auth_context(mcs_pair: str) -> bytes:
@@ -663,7 +700,6 @@ class CodexUsageCredentialAuthority:
         home_fd = _fd(home_fd)
         with self._lock:
             self._require_open()
-            descriptor = None
             stage_fd = None
             try:
                 backing_id = _STATE_DIRECTORY_BACKING_ID
@@ -675,56 +711,7 @@ class CodexUsageCredentialAuthority:
                 home = _directory_metadata(os.fstat(stage_fd), backing_id, backing_id)
                 if DirectoryIdentity(home[0], home[1], home[2]) != home_identity:
                     _fail("credential_stage_unverified")
-                binding, descriptor = self._binding_and_fd(qualification.profile_id)
-                metadata = _file_metadata(
-                    os.fstat(descriptor),
-                    self._expected_uid,
-                    self._expected_gid,
-                    MAX_AUTH_BYTES,
-                )
-                auth = os.pread(descriptor, MAX_AUTH_BYTES + 1, 0)
-                if (
-                    len(auth) != metadata[6]
-                    or not hmac.compare_digest(binding, expected_binding)
-                    or not hmac.compare_digest(
-                        self._current_binding_id(qualification.profile_id, auth),
-                        expected_binding,
-                    )
-                    or _metadata(os.fstat(descriptor)) != metadata
-                ):
-                    _fail("credential_binding_mismatch")
-                document = _qualify_openai_profile_auth(auth, qualification)
-                tokens = document["tokens"]
-                last_refresh = document.get("last_refresh")
-                if (
-                    type(tokens) is not dict
-                    or not tokens.get("id_token")
-                    or not last_refresh
-                ):
-                    _fail("credential_canary_managed_auth_incomplete")
-                retained = {
-                    name: tokens[name]
-                    for name in ("access_token", "account_id", "id_token")
-                }
-                refresh_token = tokens["refresh_token"]
-                if any(
-                    refresh_token in value
-                    for value in (*retained.values(), last_refresh)
-                ):
-                    _fail("credential_canary_refresh_token_aliased")
-                # Codex's managed file decoder requires the field. Leaving it
-                # empty keeps token rotation with the existing profile owner.
-                retained["refresh_token"] = ""
-                managed_auth = {
-                    "auth_mode": "chatgpt",
-                    "OPENAI_API_KEY": None,
-                    "last_refresh": last_refresh,
-                    "tokens": retained,
-                }
-                projected = (
-                    json.dumps(managed_auth, ensure_ascii=True, separators=(",", ":"))
-                    + "\n"
-                ).encode("ascii")
+                projected = self._managed_access_only_auth(qualification, expected_binding)
                 filesystem = LocalFleetHomeV2Filesystem()
                 with filesystem.lease_written_file_at(
                     stage_fd, "auth.json", projected, 0o400, backing_id, backing_id
@@ -751,7 +738,7 @@ class CodexUsageCredentialAuthority:
                     finally:
                         os.close(readback)
                 return _StagedV1CanaryAuth(
-                    ProfileCredentialBinding(qualification.profile_id, binding),
+                    ProfileCredentialBinding(qualification.profile_id, expected_binding),
                     home_identity,
                     mcs_pair,
                     hashlib.sha256(projected).hexdigest(),
@@ -762,7 +749,122 @@ class CodexUsageCredentialAuthority:
             except (OSError, FleetHomeV2CutoverError):
                 _fail("credential_stage_unverified")
             finally:
-                _close(descriptor)
+                _close(stage_fd)
+
+    def _managed_access_only_auth(
+        self, qualification: _OpenAIProfileQualificationInput, expected_binding: str,
+    ) -> bytes:
+        binding, descriptor = self._binding_and_fd(qualification.profile_id)
+        try:
+            metadata = _file_metadata(
+                os.fstat(descriptor), self._expected_uid, self._expected_gid, MAX_AUTH_BYTES,
+            )
+            auth = os.pread(descriptor, MAX_AUTH_BYTES + 1, 0)
+            if (
+                len(auth) != metadata[6]
+                or not hmac.compare_digest(binding, expected_binding)
+                or not hmac.compare_digest(
+                    self._current_binding_id(qualification.profile_id, auth), expected_binding,
+                )
+                or _metadata(os.fstat(descriptor)) != metadata
+            ):
+                _fail("credential_binding_mismatch")
+        finally:
+            _close(descriptor)
+        document = _qualify_openai_profile_auth(auth, qualification)
+        tokens = document["tokens"]
+        last_refresh = document.get("last_refresh")
+        if (
+            document["auth_mode"] != "chatgpt"
+            or type(tokens) is not dict
+            or not tokens.get("id_token")
+            or not tokens.get("refresh_token")
+            or not last_refresh
+        ):
+            _fail("credential_canary_managed_auth_incomplete")
+        retained = {name: tokens[name] for name in ("access_token", "account_id", "id_token")}
+        if any(tokens["refresh_token"] in value for value in (*retained.values(), last_refresh)):
+            _fail("credential_canary_refresh_token_aliased")
+        # Codex expects the field even when refresh stays with the profile owner.
+        retained["refresh_token"] = ""
+        managed_auth = {
+            "auth_mode": "chatgpt", "OPENAI_API_KEY": None,
+            "last_refresh": last_refresh, "tokens": retained,
+        }
+        return (json.dumps(managed_auth, ensure_ascii=True, separators=(",", ":")) + "\n").encode("ascii")
+
+    @contextmanager
+    def lease_queen_access(
+        self, qualification: _OpenAIProfileQualificationInput, expected_binding: str,
+        home_fd: int, home_identity: DirectoryIdentity,
+    ) -> Iterator[QueenAccessLease]:
+        """Publish access-only auth in the pinned Home for the owner's process lifetime."""
+        _validate_openai_profile_batch((qualification,))
+        expected_binding = _binding_id(expected_binding)
+        if type(self) is not CodexUsageCredentialAuthority or type(home_identity) is not DirectoryIdentity:
+            _fail("credential_stage_unverified")
+        home_fd = _fd(home_fd)
+        stage_fd = secret_fd = None
+        temporary = f".queen-auth-{secrets.token_hex(16)}.tmp"
+        installed = False
+        try:
+            stage_fd = os.open(".", _DIRECTORY_FLAGS, dir_fd=home_fd)
+            home = _directory_metadata(os.fstat(stage_fd), self._expected_uid, self._expected_gid)
+            if DirectoryIdentity(home[0], home[1], home[2]) != home_identity:
+                _fail("credential_stage_unverified")
+            with self._lock:
+                self._require_open()
+                data = self._managed_access_only_auth(qualification, expected_binding)
+            secret_fd = os.open(
+                temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                0o400, dir_fd=stage_fd,
+            )
+            os.fchmod(secret_fd, 0o400)
+            os.fchown(secret_fd, self._expected_uid, self._expected_gid)
+            payload = memoryview(data)
+            while payload:
+                written = os.write(secret_fd, payload)
+                if written <= 0:
+                    _fail("credential_stage_unverified")
+                payload = payload[written:]
+            os.fsync(secret_fd)
+            os.link(temporary, "auth.json", src_dir_fd=stage_fd, dst_dir_fd=stage_fd,
+                    follow_symlinks=False)
+            installed = True
+            _unlink_queen_auth(stage_fd, secret_fd, temporary)
+            os.fsync(stage_fd)
+            opened = os.fstat(secret_fd)
+            named = os.stat("auth.json", dir_fd=stage_fd, follow_symlinks=False)
+            if (
+                _queen_auth_identity(opened) != _queen_auth_identity(named)
+                or opened.st_nlink != 1
+                or opened.st_size != len(data)
+                or (opened.st_uid, opened.st_gid, stat.S_IMODE(opened.st_mode))
+                != (self._expected_uid, self._expected_gid, 0o400)
+                or _directory_metadata(os.fstat(stage_fd), self._expected_uid, self._expected_gid)[:6]
+                != home[:6]
+            ):
+                _fail("credential_stage_unverified")
+            del data, payload
+        except BaseException as exc:
+            try:
+                _remove_queen_auth(stage_fd, secret_fd, temporary, installed)
+            finally:
+                _close(secret_fd)
+                _close(stage_fd)
+            if not isinstance(exc, Exception) or isinstance(exc, CredentialAuthorityError):
+                raise
+            _fail("credential_stage_unverified")
+
+        try:
+            yield QueenAccessLease(
+                ProfileCredentialBinding(qualification.profile_id, expected_binding), home_identity,
+            )
+        finally:
+            try:
+                _remove_queen_auth(stage_fd, secret_fd, temporary, installed)
+            finally:
+                _close(secret_fd)
                 _close(stage_fd)
 
     def close(self) -> None:
@@ -780,5 +882,6 @@ __all__ = (
     "MAX_AUTH_BYTES",
     "MAX_BINDING_KEY_BYTES",
     "ProfileCredentialBinding",
+    "QueenAccessLease",
     "validate_openai_auth_json",
 )

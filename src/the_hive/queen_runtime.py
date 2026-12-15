@@ -19,6 +19,13 @@ import tempfile
 from typing import Any, Iterator
 from uuid import UUID
 
+from the_hive.codex_usage_credential_authority import (
+    CodexUsageCredentialAuthority,
+    QueenAccessLease,
+    _OpenAIProfileQualificationInput,
+)
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+
 
 DEFAULT_QUEEN_HOME_ROOT = Path("/home/teladi/.codex-agents/Queens")
 DEFAULT_STATE_ROOT = Path.home() / ".local/state/codex-master-mcp"
@@ -94,6 +101,7 @@ class QueenRuntimeHome:
     generation: int
     path: Path
     resume_source: QueenResumeSource | None = None
+    profile_id: str | None = None
 
     @property
     def codex_home(self) -> Path:
@@ -217,6 +225,8 @@ class QueenRuntimeHomeManager:
                 "relative_path": str(source.relative_path),
                 "device": source.device, "inode": source.inode,
             }
+        if runtime.profile_id is not None:
+            entry["profile_id"] = runtime.profile_id
         return entry
 
     @staticmethod
@@ -245,6 +255,7 @@ class QueenRuntimeHomeManager:
         fence: str,
         generation: int,
         resume_source: QueenResumeSource | None,
+        profile_id: str | None,
     ) -> QueenRuntimeHome | None:
         existing = None
         for key, entry in registry["homes"].items():
@@ -260,7 +271,7 @@ class QueenRuntimeHomeManager:
             path = self.root / match.group()
             runtime = QueenRuntimeHome(
                 int(match[1]), principal_id, repository_id, lease_id, fence,
-                generation, path, resume_source,
+                generation, path, resume_source, profile_id,
             )
             if entry != self._entry(runtime, state="active"):
                 raise QueenRuntimeError("queen_runtime_binding_mismatch")
@@ -290,6 +301,7 @@ class QueenRuntimeHomeManager:
         fence: str,
         generation: int,
         resume_source: QueenResumeSource | None = None,
+        profile_id: str | None = None,
     ) -> QueenRuntimeHome:
         """Return the lease's active home or atomically allocate its first one."""
         if not all(
@@ -297,6 +309,8 @@ class QueenRuntimeHomeManager:
             for item in (principal_id, repository_id, lease_id, fence)
         ):
             raise QueenRuntimeError("invalid_queen_runtime_binding")
+        if profile_id is not None and not _valid_identifier(profile_id):
+            raise QueenRuntimeError("invalid_queen_runtime_profile")
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
@@ -314,6 +328,7 @@ class QueenRuntimeHomeManager:
                 fence=fence,
                 generation=generation,
                 resume_source=resume_source,
+                profile_id=profile_id,
             )
             if existing is not None:
                 return existing
@@ -325,7 +340,7 @@ class QueenRuntimeHomeManager:
                 raise QueenRuntimeError("queen_runtime_home_collision")
             runtime = QueenRuntimeHome(
                 ordinal, principal_id, repository_id, lease_id, fence,
-                generation, path, resume_source,
+                generation, path, resume_source, profile_id,
             )
             registry["next_ordinal"] = ordinal + 1
             registry["homes"][str(ordinal)] = self._entry(runtime, state="allocating")
@@ -356,6 +371,32 @@ class QueenRuntimeHomeManager:
                     shutil.rmtree(staging, ignore_errors=True)
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
+
+    @contextmanager
+    def lease_access(
+        self, runtime: QueenRuntimeHome, authority: CodexUsageCredentialAuthority,
+        qualification: _OpenAIProfileQualificationInput, expected_binding: str,
+    ) -> Iterator[QueenAccessLease]:
+        """Lease the chosen profile's access to this registered Queen Home."""
+        if runtime.profile_id is None or runtime.profile_id != qualification.profile_id:
+            raise QueenRuntimeError("queen_runtime_profile_mismatch")
+        with self._locked():
+            registered = self._existing_home(
+                self._load_registry(), principal_id=runtime.principal_id,
+                repository_id=runtime.repository_id, lease_id=runtime.lease_id,
+                fence=runtime.fence, generation=runtime.generation,
+                resume_source=runtime.resume_source, profile_id=runtime.profile_id,
+            )
+            if registered != runtime:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            home_fd = os.open(runtime.codex_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(home_fd)
+            home = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+            with authority.lease_queen_access(qualification, expected_binding, home_fd, home) as lease:
+                yield lease
+        finally:
+            os.close(home_fd)
 
     def release(self, runtime: QueenRuntimeHome) -> dict[str, Any]:
         """Remove only a matching active home; preserve any mismatch for review."""
