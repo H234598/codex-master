@@ -44474,8 +44474,11 @@ def _queen_starter_profile(cwd: Path, codex_home: Path, selected_profile: str | 
                 _fleet_private_directory_stat(
                     path.lstat(), "queen_starter_profile_context_invalid"
                 )
+            usage_cli = "codex-usage"
+            if shutil.which(usage_cli) is None:
+                usage_cli = str(Path.home() / ".local/bin/codex-usage")
             result = subprocess.run(
-                ["codex-usage", "account", "overview", "--config-only", "--format", "json"],
+                [usage_cli, "account", "overview", "--config-only", "--format", "json"],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,

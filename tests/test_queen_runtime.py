@@ -254,6 +254,7 @@ def test_starter_preflight_prefers_explicit_working_profile(
     monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", profiles)
     monkeypatch.chdir(explicit)
     monkeypatch.setenv("CODEX_HOME", str(inherited / "codex-home"))
+    monkeypatch.setattr(server.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     def config_only(command, **kwargs):
         assert command == ["codex-usage", "account", "overview", "--config-only", "--format", "json"]
@@ -284,6 +285,15 @@ def test_starter_preflight_prefers_explicit_working_profile(
     assert result["account_selection"] == "hive_selected"
     assert server.main_cli(["queen-starter", "preflight", "--profile", "../GPT1"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
+
+    def local_config_only(command, **kwargs):
+        assert command[0] == str(Path.home() / ".local/bin/codex-usage")
+        return config_only(["codex-usage", *command[1:]], **kwargs)
+
+    monkeypatch.setattr(server.shutil, "which", lambda _: None)
+    monkeypatch.setattr(subprocess, "run", local_config_only)
+    assert server.main_cli(["queen-starter", "preflight", "--profile", "GPT1"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT1"
 
 
 def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, capsys) -> None:
