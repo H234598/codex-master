@@ -550,14 +550,14 @@ def _rename_exchange(directory_fd: int, source: str, target: str) -> None:
 
 
 def _read_published_gate(
-    directory_fd: int, name: str, error: str
+    directory_fd: int, name: str, error: str, *, mode: int = 0o755
 ) -> tuple[bytes, os.stat_result] | None:
     try:
         os.stat(name, dir_fd=directory_fd, follow_symlinks=False)
     except FileNotFoundError:
         return None
     return _read_regular_at(
-        directory_fd, name, uid=os.geteuid(), mode=0o755, maximum=_MAX_GATE_BYTES, error=error
+        directory_fd, name, uid=os.geteuid(), mode=mode, maximum=_MAX_GATE_BYTES, error=error
     )
 
 
@@ -568,22 +568,23 @@ def _is_pinned_gate(entry: tuple[bytes, os.stat_result] | None, digest: str) -> 
 def _exchange_pinned_gate(
     directory_fd: int, stage: str, retained: str,
     previous: tuple[bytes, os.stat_result], candidate: tuple[bytes, os.stat_result],
+    *, target: str = _GATE_NAME, mode: int = 0o755,
 ) -> None:
     def matches(name: str, expected: tuple[bytes, os.stat_result]) -> bool:
-        entry = _read_published_gate(directory_fd, name, "gate_upgrade_race")
+        entry = _read_published_gate(directory_fd, name, "gate_upgrade_race", mode=mode)
         return entry is not None and entry[0] == expected[0] and _identity(entry[1]) == _identity(expected[1])
 
-    if not matches(stage, candidate) or not matches(_GATE_NAME, previous):
+    if not matches(stage, candidate) or not matches(target, previous):
         raise _fail("gate_upgrade_race")
-    _rename_exchange(directory_fd, stage, _GATE_NAME)
+    _rename_exchange(directory_fd, stage, target)
     try:
-        if not matches(_GATE_NAME, candidate) or not matches(stage, previous):
+        if not matches(target, candidate) or not matches(stage, previous):
             raise _fail("gate_upgrade_race")
     except GateInstallError:
         # Return the exchanged entry to its original name only while the live
         # entry is still our candidate. Do not overwrite another owner's gate.
-        if matches(_GATE_NAME, candidate):
-            _rename_exchange(directory_fd, stage, _GATE_NAME)
+        if matches(target, candidate):
+            _rename_exchange(directory_fd, stage, target)
             os.fsync(directory_fd)
         raise
     os.fsync(directory_fd)
@@ -893,6 +894,53 @@ def _publish_native_unit(directory_fd: int, raw: bytes) -> None:
         raise _fail("native_unit_installed_mismatch")
 
 
+def _upgrade_native_unit(directory_fd: int, raw: bytes, previous_sha256: str) -> None:
+    candidate_sha256 = hashlib.sha256(raw).hexdigest()
+    pending = f".native-mcp-pending.{candidate_sha256}"
+    retained = f".native-mcp-retained.{previous_sha256}"
+
+    def read(name: str) -> tuple[bytes, os.stat_result] | None:
+        return _read_published_gate(directory_fd, name, "native_unit_upgrade_untrusted", mode=0o644)
+
+    installed, stage, archive = read(_NATIVE_UNIT), read(pending), read(retained)
+    if _is_pinned_gate(installed, candidate_sha256):
+        if archive is None and _is_pinned_gate(stage, previous_sha256):
+            _rename_noreplace(directory_fd, pending, retained)
+        elif stage is not None or not _is_pinned_gate(archive, previous_sha256):
+            raise _fail("native_unit_predecessor_unverified")
+        os.fsync(directory_fd)
+        return
+    if installed is None or not _is_pinned_gate(installed, previous_sha256) or archive is not None:
+        raise _fail("native_unit_predecessor_unverified")
+    if stage is None:
+        fd = os.open(pending, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_CLOEXEC | os.O_NOFOLLOW,
+                     0o600, dir_fd=directory_fd)
+        try:
+            os.fchmod(fd, 0o644)
+            _write_all(fd, raw)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.fsync(directory_fd)
+        stage = read(pending)
+    if stage is None or stage[0] != raw:
+        raise _fail("native_unit_upgrade_untrusted")
+    _exchange_pinned_gate(directory_fd, pending, retained, installed, stage, target=_NATIVE_UNIT, mode=0o644)
+
+
+def _native_unit_running_candidate(raw: bytes) -> bool:
+    pid = _systemctl("show", "--property=MainPID", "--value", _NATIVE_UNIT).strip()
+    if not pid.isdecimal() or int(pid) <= 1:
+        return False
+    expected = next(line.removeprefix(b"ExecStart=").split() for line in raw.splitlines()
+                    if line.startswith(b"ExecStart="))
+    try:
+        with (Path("/proc") / pid / "cmdline").open("rb") as process:
+            return process.read(16384).split(b"\0") == [*expected, b""]
+    except (OSError, ValueError):
+        return False
+
+
 def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, unit_sha256: str) -> bytes:
     stage = _NATIVE_STAGE_DIRECTORY / generation
     with ExitStack() as held:
@@ -938,7 +986,9 @@ def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, un
     return raw
 
 
-def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], bytes]) -> None:
+def _activate_native_unit(
+    uid: int, raw: bytes, verify_source: Callable[[], bytes], *, previous_sha256: str | None = None,
+) -> None:
     unit_fd, _ = _open_directory_chain(_NATIVE_UNIT_DIRECTORY, root_protected=True)
     try:
         fcntl.flock(unit_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -949,7 +999,10 @@ def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], byte
         if _systemctl("is-active", f"user@{uid}.service").strip() != "active":
             raise _fail("native_unit_user_manager_inactive")
         verify_source()
-        _publish_native_unit(unit_fd, raw)
+        if previous_sha256 is None:
+            _publish_native_unit(unit_fd, raw)
+        else:
+            _upgrade_native_unit(unit_fd, raw, previous_sha256)
         _systemctl("daemon-reload")
         after = _native_unit_manager_state()
         if (after["LoadState"] != "loaded" or after["FragmentPath"] != target
@@ -957,8 +1010,12 @@ def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], byte
             raise _fail("native_unit_systemd_untrusted")
         verify_source()
         _systemctl("enable", "--no-reload", _NATIVE_UNIT)
-        _systemctl("start", _NATIVE_UNIT)
-        if _systemctl("is-active", _NATIVE_UNIT).strip() != "active":
+        if previous_sha256 is None:
+            _systemctl("start", _NATIVE_UNIT)
+        elif not _native_unit_running_candidate(raw):
+            _systemctl("restart", _NATIVE_UNIT)
+        if (_systemctl("is-active", _NATIVE_UNIT).strip() != "active"
+                or previous_sha256 is not None and not _native_unit_running_candidate(raw)):
             raise _fail("native_unit_start_unverified")
     finally:
         os.close(unit_fd)
@@ -999,12 +1056,14 @@ def _hold_current_native_gate(
 
 def _enable_pinned_native_unit(
     uid: int, generation: str, manifest_sha256: str, unit_sha256: str,
+    *, previous_sha256: str | None = None,
 ) -> str:
-    if _DIGEST.fullmatch(unit_sha256) is None:
+    if (_DIGEST.fullmatch(unit_sha256) is None or previous_sha256 is not None
+            and (_DIGEST.fullmatch(previous_sha256) is None or previous_sha256 == unit_sha256)):
         raise _fail("operator_pin_invalid")
     with _hold_current_native_gate(uid, generation, manifest_sha256) as verify_source:
         raw = _read_pinned_native_unit(generation, uid, manifest_sha256, unit_sha256)
-        _activate_native_unit(uid, raw, verify_source)
+        _activate_native_unit(uid, raw, verify_source, previous_sha256=previous_sha256)
     return "native_unit_enabled_and_active"
 
 
@@ -1017,8 +1076,11 @@ def main(argv: list[str] | None = None) -> int:
     action.add_argument("--expected-installed-sha256")
     action.add_argument("--enable-native-mcp-unit-sha256")
     action.add_argument("--verify-native-release", action="store_true")
+    parser.add_argument("--expected-native-unit-sha256")
     args = parser.parse_args(argv)
     try:
+        if args.expected_native_unit_sha256 is not None and args.enable_native_mcp_unit_sha256 is None:
+            raise _fail("operator_pin_invalid")
         if args.verify_native_release:
             with _hold_current_native_gate(args.uid, args.generation, args.manifest_sha256):
                 status = "native_release_and_gate_verified"

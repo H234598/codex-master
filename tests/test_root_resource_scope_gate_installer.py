@@ -437,6 +437,8 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
     "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
     "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
+    "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
+    "native_unit_retention_retry",
 ))
 def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
     fixture = _fixture(tmp_path)
@@ -474,6 +476,11 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     target = systemd / unit_name
     if case == "existing_foreign_unit":
         _write(target, b"foreign unit\n", 0o644)
+    previous = b"previous protected unit\n"
+    previous_pin = None
+    if case.startswith("native_unit_"):
+        _write(target, previous, 0o644)
+        previous_pin = "0" * 64 if case == "native_unit_wrong_predecessor" else hashlib.sha256(previous).hexdigest()
     fedora_cases = {"fedora_timeout", "changed_fedora_timeout", "extra_fedora_drop_in", "wrong_timeout_mode"}
     vendor_directory = tmp_path / "vendor"
     vendor_directory.mkdir()
@@ -498,11 +505,23 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     real_read = consumer["_read_regular_at"]
     monkeypatch.setitem(consumer, "_read_regular_at", lambda fd, name, **options:
                         real_read(fd, name, **(options | {"uid": os.getuid()})))
+    if case == "native_unit_retention_retry":
+        original_rename = consumer["_rename_noreplace"]
+        stage_interruptions = []
+
+        def interrupt_retention(directory, source, destination):
+            if destination.startswith(".native-mcp-retained.") and not stage_interruptions:
+                stage_interruptions.append(destination)
+                raise consumer["GateInstallError"]("injected retention failure")
+            original_rename(directory, source, destination)
+
+        monkeypatch.setitem(consumer, "_rename_noreplace", interrupt_retention)
     calls = []
-    loaded = False
+    loaded = previous_pin is not None
+    running_candidate = False
 
     def manager(*arguments):
-        nonlocal loaded
+        nonlocal loaded, running_candidate
         calls.append(arguments)
         if arguments[0] == "show":
             load = "loaded" if loaded else "not-found"
@@ -526,15 +545,20 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
             assert loaded
             if case == "enable_failure_retry" and calls.count(arguments) == 1:
                 raise consumer["GateInstallError"]("injected manager failure")
+        if arguments[0] == "restart":
+            if case == "native_unit_restart_failure" and calls.count(arguments) == 1:
+                raise consumer["GateInstallError"]("injected restart failure")
+            running_candidate = True
         if arguments[0] == "is-active":
             return "active\n"
         return ""
 
     monkeypatch.setitem(consumer, "_systemctl", manager)
+    monkeypatch.setitem(consumer, "_native_unit_running_candidate", lambda candidate: candidate == raw and running_candidate)
     unit_pin = hashlib.sha256(raw).hexdigest() if case != "wrong_unit_pin" else "0" * 64
 
     def enable():
-        return consumer["_enable_pinned_native_unit"](uid, generation, manifest, unit_pin)
+        return consumer["_enable_pinned_native_unit"](uid, generation, manifest, unit_pin, previous_sha256=previous_pin)
 
     expected_error = {
         "wrong_unit_pin": "native_unit_stage_pin_mismatch",
@@ -547,6 +571,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "extra_fedora_drop_in": "native_unit_systemd_untrusted",
         "wrong_timeout_mode": "native_unit_systemd_untrusted",
         "enable_failure_retry": "injected manager failure",
+        "native_unit_wrong_predecessor": "native_unit_predecessor_unverified",
+        "native_unit_restart_failure": "injected restart failure",
+        "native_unit_retention_retry": "injected retention failure",
     }.get(case)
     if expected_error:
         with pytest.raises(consumer["GateInstallError"], match=expected_error):
@@ -554,7 +581,10 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         assert ("start", unit_name) not in calls
         if case == "existing_foreign_unit":
             assert target.read_bytes() == b"foreign unit\n"
-        elif case == "enable_failure_retry":
+        elif case == "native_unit_wrong_predecessor":
+            assert target.read_bytes() == previous
+            assert ("restart", unit_name) not in calls
+        elif case in ("enable_failure_retry", "native_unit_restart_failure", "native_unit_retention_retry"):
             assert enable() == "native_unit_enabled_and_active"
         elif case in fedora_cases:
             assert target.read_bytes() == raw
@@ -566,6 +596,12 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         assert enable() == "native_unit_enabled_and_active"
         assert target.read_bytes() == raw
         assert not list(systemd.glob(".native-mcp-install-*"))
+        if case == "native_unit_upgrade":
+            assert calls.count(("restart", unit_name)) == 1
+    if case in ("native_unit_upgrade", "native_unit_restart_failure", "native_unit_retention_retry"):
+        assert not list(systemd.glob(".native-mcp-pending.*"))
+        retained = systemd / f".native-mcp-retained.{previous_pin}"
+        assert retained.read_bytes() == previous
 
 
 def test_root_publisher_preserves_racing_foreign_target(
