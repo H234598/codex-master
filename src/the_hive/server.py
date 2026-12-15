@@ -44484,35 +44484,59 @@ def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
 
 def _queen_starter_cli(argv: list[str]) -> int:
     from the_hive.hive.status import queen_status
-    from the_hive.queen_runtime import QueenRuntimeError, find_queen_resume_source
+    from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager, find_queen_resume_source
 
     parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
-    parser.add_argument("action", choices=("preflight",))
+    parser.add_argument("action", choices=("preflight", "prepare"))
     parser.add_argument("--resume-session")
     parser.add_argument("--principal")
     parser.add_argument("--repo")
     args = parser.parse_args(argv)
     if (args.principal is None) != (args.repo is None):
         parser.error("--principal and --repo must be provided together")
+    if args.action == "prepare" and (args.principal is None or args.resume_session is None):
+        parser.error("prepare requires --principal, --repo, and --resume-session")
     try:
         requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         account = _queen_starter_profile(Path.cwd(), requested)
+        if args.action == "prepare" and account is None:
+            raise QueenRuntimeError("queen_starter_profile_selection_required")
         resume = None
         if args.resume_session is not None:
             personal = Path.home() / ".codex"
             source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
             resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
         principal = None
+        identity = None
         if args.principal is not None:
             try:
                 with build_current_hive_runtime(
                     repository_roots=None, materialize_principals=False, read_only=True,
                 ) as runtime:
                     principal = queen_status(args.principal, registry=runtime.principals)
+                    if args.action == "prepare":
+                        identity = runtime.principals.get(args.principal)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
             if principal["repo_id"] != args.repo or principal["state"] != "active":
                 raise QueenRuntimeError("queen_starter_principal_scope_denied")
+            if identity is not None and (
+                identity.repo_id != args.repo or identity.state != "active"
+                or identity.class_id not in {"koenigin", "queen"}
+            ):
+                raise QueenRuntimeError("queen_starter_principal_scope_denied")
+        prepared = None
+        if args.action == "prepare":
+            assert resume is not None and identity is not None and principal is not None and account is not None
+            fence = hashlib.sha256(json.dumps(
+                [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
+                separators=(",", ":"),
+            ).encode()).hexdigest()
+            prepared = QueenRuntimeHomeManager().materialize(
+                principal_id=args.principal, repository_id=args.repo,
+                lease_id=f"resume-{resume.session_id}", fence=fence, generation=identity.version,
+                resume_source=resume, profile_id=account,
+            )
     except QueenRuntimeError as exc:
         print_json({"error": str(exc)})
         return 1
@@ -44522,13 +44546,16 @@ def _queen_starter_cli(argv: list[str]) -> int:
         return 1
     return print_json(
         {
-            "read_only": True,
+            "read_only": args.action == "preflight",
             "account_selection": "explicit_profile" if account is not None else "hive_default",
             "requested_profile": account,
             "execution_home": "isolated_queen_home",
             **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
             **({"principal_id": principal["principal_id"], "repo_id": principal["repo_id"]}
                if principal else {}),
+            **({"home_name": prepared.path.name, "execution_lease": prepared.lease_id,
+                "fence": prepared.fence, "principal_version": prepared.generation}
+               if prepared else {}),
         }
     )
 

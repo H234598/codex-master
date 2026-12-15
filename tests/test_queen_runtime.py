@@ -288,3 +288,31 @@ def test_starter_preflight_reads_the_existing_queen_scope(tmp_path, monkeypatch,
     queen.state = "disabled"
     assert server.main_cli([*args, "repo"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
+
+
+def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, monkeypatch, capsys):
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    catalog = profile / "codex-home/sessions/2026/12/15"
+    catalog.mkdir(parents=True)
+    source = catalog / f"rollout-fixture-{session}.jsonl"
+    source.write_text("fixture session", encoding="utf-8")
+    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active",
+                            config_digest="sha256:" + "a" * 64, version=7)
+    registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
+    monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", tmp_path)
+    monkeypatch.setattr(server, "_queen_starter_profile", lambda *_: "GPT1")
+    monkeypatch.setattr(server, "build_current_hive_runtime", lambda **_: nullcontext(SimpleNamespace(principals=registry)))
+    owner = manager(tmp_path)
+    monkeypatch.setattr(queen_runtime, "QueenRuntimeHomeManager", lambda: owner)
+    args = ["queen-starter", "prepare", "--principal", "queen-1", "--repo", "repo", "--resume-session", session]
+    assert server.main_cli(args) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared["read_only"] is False
+    assert prepared["home_name"] == "Queen1"
+    assert prepared["principal_version"] == 7
+    assert server.main_cli(args) == 0
+    assert json.loads(capsys.readouterr().out) == prepared
+    expected = owner.root / "Queen1/codex-home/sessions/2026/12/15" / source.name
+    assert expected.readlink() == source
+    assert not (owner.root / "Queen1/codex-home/auth.json").exists()
