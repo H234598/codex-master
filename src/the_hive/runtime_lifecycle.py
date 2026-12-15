@@ -6620,6 +6620,19 @@ def _v2_recovery_input(
         raise _error("runtime_lifecycle_recovery_hold") from exc
     expected = {unit: dict(state) for unit, state in payload["manager_pre"].items()}
     service = expected[_NEW_SERVICE]
+    prior_failure = (
+        service.get("ActiveState") == "failed"
+        and service.get("Result") == "exit-code"
+    )
+    # A probe against the predecessor's loaded unit can fail with EX_USAGE
+    # after install has published the successor. reset-failed clears Result
+    # and ActiveState, but systemd retains that invocation's ExecMainStatus.
+    reset_layout_failure = (
+        status == 64
+        and service.get("ActiveState") == "inactive"
+        and service.get("Result") == "success"
+        and service.get("ExecMainStatus") == "0"
+    )
     if (
         not canonical
         or not stat.S_ISDIR(info.st_mode)
@@ -6629,8 +6642,7 @@ def _v2_recovery_input(
         or type(status) is not int
         or not 1 <= status <= 255
         or service.get("LoadState") != "loaded"
-        or service.get("ActiveState") != "failed"
-        or service.get("Result") != "exit-code"
+        or not (prior_failure or reset_layout_failure)
     ):
         raise _error("runtime_lifecycle_recovery_hold")
     service["ExecMainStatus"] = str(status)

@@ -11318,7 +11318,9 @@ def test_cli_continuation_options_reach_public_owner(monkeypatch, capsys, comman
     assert json.loads(capsys.readouterr().out)["status"] == result
 
 
-def _recovery_handoff_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def _recovery_handoff_fixture(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, reset_probe: bool = False,
+):
     sources = []
     for name in ("original", "owner"):
         source = tmp_path / name
@@ -11374,7 +11376,9 @@ def _recovery_handoff_fixture(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
             if unit.endswith(".service"):
                 state.update(UnitFileState="static", ExecMainStatus="0")
         value["manager_pre"][runtime_lifecycle._NEW_SERVICE].update(
-            ActiveState="failed", Result="exit-code", ExecMainStatus="1"
+            ActiveState="inactive" if reset_probe else "failed",
+            Result="success" if reset_probe else "exit-code",
+            ExecMainStatus="0" if reset_probe else "1",
         )
         value["plan_sha256"] = hashlib.sha256(
             runtime_lifecycle._d320_canonical_json(value["plan"])
@@ -11475,6 +11479,31 @@ def test_public_recover_explicitly_binds_original_source_owner_and_probe_status(
         runtime_lifecycle._source_tree_binding(p) for p in (original, owner)
     ] == before
 
+
+@pytest.mark.parametrize("exit_status", (64, 65))
+def test_public_recover_accepts_only_the_reset_layout_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exit_status: int,
+) -> None:
+    kwargs, _payload, _journal, generation, _original, _owner, states, actions = (
+        _recovery_handoff_fixture(tmp_path, monkeypatch, reset_probe=True)
+    )
+    service = states[runtime_lifecycle._NEW_SERVICE]
+    service["ExecMainStatus"] = str(exit_status)
+    kwargs["recovery_exec_main_status"] = exit_status
+    journal_path = runtime_lifecycle._v2_journal_path(kwargs["home"])
+    before = journal_path.read_bytes()
+
+    result = runtime_lifecycle.cutover(**kwargs)
+
+    if exit_status == 64:
+        assert result["status"] == "runtime_lifecycle_recovery_complete", result
+        assert not generation.exists()
+        assert ("daemon-reload",) in actions
+    else:
+        assert result["status"] == "runtime_lifecycle_recovery_hold", result
+        assert journal_path.read_bytes() == before
+        assert generation.exists()
+        assert not actions
 
 @pytest.mark.parametrize(
     "drift",
