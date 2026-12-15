@@ -92,6 +92,23 @@ def test_isolated_queen_relay_waits_for_its_root_role(tmp_path, monkeypatch):
     assert len(observed) == 2
 
 
+def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "Queens"
+    home = root / "Queen1/codex-home"
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    binding = queen_role.QueenProcessBinding("queen-codex-master", "codex-master", "GPT1", "lease-1", session)
+    monkeypatch.setattr(queen_runtime, "DEFAULT_QUEEN_HOME_ROOT", root)
+    inspect = Mock(return_value=binding)
+    monkeypatch.setattr(queen_role, "inspect_queen_process_role", inspect)
+    args = ["queen-starter", "inspect-role", "--principal", "queen-codex-master", "--repo", "codex-master",
+            "--resume-session", session, "--execution-home", str(home), "--codex-pid", "72", "--profile"]
+    assert server.main_cli([*args, "GPT1"]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    inspect.assert_called_once_with(home, 72)
+    assert server.main_cli([*args, "GPT2"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_process_role_unconfirmed"}
+
+
 def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:
     runtime = materialize(manager(tmp_path))
     session = runtime.codex_home / "session.jsonl"

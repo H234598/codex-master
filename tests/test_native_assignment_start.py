@@ -23,7 +23,25 @@ from the_hive.admission import (
 from the_hive.dynamic_pool import AccountPoolBindingV1
 from the_hive.fleet_codex_system_cache import CodexSystemCacheProof
 from the_hive.native_original import NativeBindingError
+from the_hive.queen_role import QueenProcessBinding
 from the_hive.usage_snapshot import AccountUsageEvidenceV2, CurrentQuotaV2, PoolAuthorityV2, UsageEvidenceV2
+
+
+def test_isolated_queen_cannot_request_a_native_start_for_another_repository(monkeypatch, tmp_path):
+    requester = object()
+    home = tmp_path / "Queens/Queen1/codex-home"
+    bound = QueenProcessBinding("queen-other", "other", "GPT1", "resume-fixture",
+                                "019b2a1c-2236-7d70-8519-57851144d16c")
+    monkeypatch.setattr(server, "active_codex_home_path", lambda: home)
+    monkeypatch.setattr(server, "_is_isolated_queen_home", lambda current: current == home)
+    monkeypatch.setattr(server, "master_tool_access_status", lambda: {"authorized": True, "principal_class": "koenigin"})
+    monkeypatch.setattr(server, "_queen_process_role_for_mcp", lambda current, peer: bound if (current, peer) == (home, requester) else None)
+    token = server._SUPERVISED_MCP_REQUESTER.set(requester)
+    try:
+        with pytest.raises(server.AgentError, match="native_assignment_queen_project_unbound"):
+            server._native_assignment_queen("codex-master")
+    finally:
+        server._SUPERVISED_MCP_REQUESTER.reset(token)
 
 
 def test_protected_start_checks_the_refreshed_cache_against_the_launch_payload(

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 import grp
 import hashlib
 import json
@@ -24,6 +25,15 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _SEARCH_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _MAX_PROOF = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class QueenProcessBinding:
+    principal_id: str
+    repository_id: str
+    profile_id: str
+    lease_id: str
+    session_id: str
 
 
 def _deny() -> None:
@@ -142,7 +152,12 @@ def grant_queen_process_role(
         issuer = os.getpid()
         issuer_fd = os.pidfd_open(issuer)
         try:
-            record = {"issuer": issuer, "issuer_pidfs": list(pidfs_identity(issuer_fd)), "subject": subject}
+            binding = {
+                "principal_id": runtime.principal_id, "repository_id": runtime.repository_id,
+                "profile_id": runtime.profile_id, "lease_id": runtime.lease_id,
+            }
+            record = {"issuer": issuer, "issuer_pidfs": list(pidfs_identity(issuer_fd)),
+                      "subject": subject, "binding": binding}
         finally:
             os.close(issuer_fd)
         with _proof_directory(create=True) as directory:
@@ -170,11 +185,9 @@ def grant_queen_process_role(
         os.close(pidfd)
 
 
-def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
-    """Accept only the current Codex parent and the matching live Root proof."""
+def _read_role_for_uid(home: Path, pid: int, owner_uid: int) -> QueenProcessBinding | None:
     try:
         _initial_namespace()
-        pid = os.getppid() if pid is None else pid
         gid = grp.getgrnam("the-hive-broker").gr_gid
         pidfd = os.pidfd_open(pid)
         try:
@@ -183,20 +196,41 @@ def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
                 with os.fdopen(descriptor, "rb") as handle:
                     info = os.fstat(handle.fileno())
                     if not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink) != (0, gid, 0o440, 1):
-                        return False
+                        return None
                     data = handle.read(_MAX_PROOF + 1)
                     proof = json.loads(data) if len(data) <= _MAX_PROOF else None
-            if not isinstance(proof, dict) or set(proof) != {"issuer", "issuer_pidfs", "subject"}:
-                return False
+            if not isinstance(proof, dict) or set(proof) != {"issuer", "issuer_pidfs", "subject", "binding"}:
+                return None
             issuer_fd = os.pidfd_open(proof["issuer"])
             try:
                 subject = proof["subject"]
-                return (proof["issuer_pidfs"] == list(pidfs_identity(issuer_fd)) and _alive(issuer_fd)
-                        and subject == _observe(pid, pidfd, home, subject["session_id"], gid)
-                        and subject["uid"] == os.geteuid() and _alive(issuer_fd))
+                if (proof["issuer_pidfs"] != list(pidfs_identity(issuer_fd)) or not _alive(issuer_fd)
+                        or subject != _observe(pid, pidfd, home, subject["session_id"], gid)
+                        or subject["uid"] != owner_uid or not _alive(issuer_fd)):
+                    return None
+                binding = QueenProcessBinding(session_id=subject["session_id"], **proof["binding"])
+                return binding if all(isinstance(value, str) and value for value in (
+                    binding.principal_id, binding.repository_id, binding.profile_id, binding.lease_id,
+                )) else None
             finally:
                 os.close(issuer_fd)
         finally:
             os.close(pidfd)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, LauncherError, QueenRuntimeError):
-        return False
+        return None
+
+
+def read_queen_process_role(home: Path, *, pid: int | None = None) -> QueenProcessBinding | None:
+    """Return the binding attested for the current process and active Root lease."""
+    return _read_role_for_uid(home, os.getppid() if pid is None else pid, os.geteuid())
+
+
+def inspect_queen_process_role(home: Path, pid: int) -> QueenProcessBinding | None:
+    """Read the same live binding from the trusted host operator namespace."""
+    if os.geteuid() != 0 or os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt"):
+        _deny()
+    return _read_role_for_uid(home, pid, home.stat().st_uid)
+
+
+def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
+    return read_queen_process_role(home, pid=pid) is not None

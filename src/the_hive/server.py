@@ -416,6 +416,7 @@ if TYPE_CHECKING:
     from the_hive.hive.principals import Principal
     from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
+    from the_hive.queen_role import QueenProcessBinding
     from the_hive.usage_snapshot import PoolAuthorityV2
 
 
@@ -4082,21 +4083,21 @@ def _supervised_mcp_home(
 
 def _queen_process_role_for_mcp(
     home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
-) -> bool:
+) -> QueenProcessBinding | None:
     from the_hive.native_original import NativeBindingError
-    from the_hive.queen_role import has_queen_process_role
+    from the_hive.queen_role import read_queen_process_role
 
     if requester is None:
-        return has_queen_process_role(home)
+        return read_queen_process_role(home)
     proof, connection = requester
     try:
         proof.revalidate(connection)
         parent = int(read_proc_status(Path("/proc") / str(proof.process.pid)).get("PPid", "0"))
-        allowed = parent > 0 and has_queen_process_role(home, pid=parent)
+        binding = read_queen_process_role(home, pid=parent) if parent > 0 else None
         proof.revalidate(connection)
-        return allowed
+        return binding
     except (NativeBindingError, OSError, ValueError):
-        return False
+        return None
 
 
 def master_tool_access_status() -> dict[str, Any]:
@@ -4119,7 +4120,7 @@ def master_tool_access_status() -> dict[str, Any]:
     )
     is_isolated_queen = _is_isolated_queen_home(active_home)
     if (is_isolated_queen and not _is_codex_usage_profile_home(active_home)
-            and _queen_process_role_for_mcp(active_home, requester)):
+            and _queen_process_role_for_mcp(active_home, requester) is not None):
         principal_class = "koenigin"
     record = None if is_isolated_queen else read_hive_principals().get(teamleader_principal_digest(active_home))
     if record is not None:
@@ -44502,11 +44503,34 @@ def _queen_starter_cli(argv: list[str]) -> int:
     from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager, find_queen_resume_source
 
     parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
-    parser.add_argument("action", choices=("preflight", "prepare"))
+    parser.add_argument("action", choices=("preflight", "prepare", "inspect-role"))
     parser.add_argument("--resume-session")
     parser.add_argument("--principal")
     parser.add_argument("--repo")
+    parser.add_argument("--profile")
+    parser.add_argument("--execution-home", type=Path)
+    parser.add_argument("--codex-pid", type=int)
     args = parser.parse_args(argv)
+    if args.action == "inspect-role":
+        from the_hive.queen_role import inspect_queen_process_role
+
+        if not (args.principal and args.repo and args.profile and args.resume_session
+                and args.execution_home and args.execution_home.is_absolute() and args.codex_pid and args.codex_pid > 0):
+            parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and Codex PID")
+        try:
+            proof = inspect_queen_process_role(args.execution_home, args.codex_pid) if _is_isolated_queen_home(args.execution_home) else None
+        except (OSError, QueenRuntimeError):
+            proof = None
+        if proof is None or (proof.principal_id, proof.repository_id, proof.profile_id, proof.session_id) != (
+            args.principal, args.repo, args.profile, args.resume_session,
+        ):
+            print_json({"error": "queen_process_role_unconfirmed"})
+            return 1
+        return print_json({"verified": True, "principal_id": proof.principal_id,
+                           "repo_id": proof.repository_id, "profile_id": proof.profile_id,
+                           "resume_session": proof.session_id})
+    if args.profile is not None or args.execution_home is not None or args.codex_pid is not None:
+        parser.error("--profile, --execution-home, and --codex-pid require inspect-role")
     if (args.principal is None) != (args.repo is None):
         parser.error("--principal and --repo must be provided together")
     if args.action == "prepare" and (args.principal is None or args.resume_session is None):
@@ -47112,6 +47136,12 @@ def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:
     role = master_tool_access_status() if requester else {}
     if role.get("authorized") is not True or role.get("principal_class") != "koenigin":
         raise AgentError("native_assignment_queen_required")
+    home = active_codex_home_path()
+    binding = None
+    if _is_isolated_queen_home(home):
+        binding = _queen_process_role_for_mcp(home, requester)
+        if binding is None or binding.repository_id != repo_id:
+            raise AgentError("native_assignment_queen_project_unbound")
     try:
         registrar = current_native_owner().registrar
     except RuntimeError as exc:
@@ -47125,7 +47155,8 @@ def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:
         p.principal_id for p in resources.hive_runtime.principals.list()
         if p.class_id == "koenigin" and p.state == "active" and p.repo_id == repo_id
     )
-    if repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS:
+    if (repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS
+            or (binding is not None and binding.principal_id != queens[0])):
         raise AgentError("native_assignment_queen_project_unbound")
     return queens[0], resources
 

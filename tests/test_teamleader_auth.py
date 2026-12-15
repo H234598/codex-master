@@ -171,7 +171,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                         patch.object(server, "managed_home_in_process_ancestry", return_value=False),
                         patch.object(server, "read_proc_status", return_value={"PPid": "4321"}) as status,
                         patch.object(server, "read_hive_principals", side_effect=AssertionError("unscoped registry")),
-                        patch("the_hive.queen_role.has_queen_process_role", return_value=True) as role,
+                        patch("the_hive.queen_role.read_queen_process_role", return_value=object()) as role,
                     ):
                         self.assertEqual(server.master_tool_access_status()["principal_class"], "koenigin")
                         status.assert_called_once_with(Path("/proc") / str(proof.process.pid))
@@ -279,11 +279,11 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                         with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_isolated_home"):
                             server.enroll_current_teamleader()
                 with patch.dict(os.environ, {"CODEX_HOME": str(isolated)}, clear=False):
-                    with patch("the_hive.queen_role.has_queen_process_role", return_value=False):
+                    with patch("the_hive.queen_role.read_queen_process_role", return_value=None):
                         self.assertFalse(server.master_tool_access_status()["authorized"])
                         with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_process_proof"):
                             server.enroll_current_teamleader()
-                    with patch("the_hive.queen_role.has_queen_process_role", return_value=True) as proof:
+                    with patch("the_hive.queen_role.read_queen_process_role", return_value=object()) as proof:
                         self.assertTrue(server.master_tool_access_status()["authorized"])
                         proof.assert_called_once_with(isolated)
 
