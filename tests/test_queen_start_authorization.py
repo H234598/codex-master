@@ -1,5 +1,6 @@
 from contextlib import ExitStack
 from dataclasses import replace
+import errno
 import fcntl
 import os
 import socket
@@ -37,17 +38,22 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
         def memfd(name, flags):
             return os.memfd_create(name, flags)
 
+        def file_identity(descriptor):
+            info = os.fstat(descriptor)
+            return info.st_dev, info.st_ino
+
         def setxattr(descriptor, property_name, label):
             assert property_name == "security.selinux"
             assert label == b"system_u:object_r:the_hive_control_gateway_binding_t:s0\0"
-            labels[descriptor] = label
+            labels[file_identity(descriptor)] = label
 
         monkeypatch.setattr(grant, "os", SimpleNamespace(
             geteuid=lambda: 0, fstat=fstat, memfd_create=memfd, write=os.write,
-            pread=os.pread, close=os.close, MFD_CLOEXEC=os.MFD_CLOEXEC,
+            pread=os.pread, close=os.close, open=os.open,
+            O_RDONLY=os.O_RDONLY, O_CLOEXEC=os.O_CLOEXEC, MFD_CLOEXEC=os.MFD_CLOEXEC,
             MFD_ALLOW_SEALING=os.MFD_ALLOW_SEALING,
             get_inheritable=os.get_inheritable,
-            setxattr=setxattr, getxattr=lambda descriptor, _: labels[descriptor],
+            setxattr=setxattr, getxattr=lambda descriptor, _: labels[file_identity(descriptor)],
         ))
         monkeypatch.setattr(grant, "monotonic_ns", lambda: issued)
         if drift == "unsealed":
@@ -67,7 +73,7 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
         elif drift == "inheritable":
             os.set_inheritable(descriptor, True)
         elif drift == "label":
-            labels[descriptor] = b"system_u:object_r:tmpfs_t:s0\0"
+            labels[file_identity(descriptor)] = b"system_u:object_r:tmpfs_t:s0\0"
         if drift is not None:
             with pytest.raises(
                 NativeBindingError, match="queen_start_authorization_invalid",
@@ -78,8 +84,10 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
         assert observed == grant.QueenStartAuthorization(
             observed.request_id, "queen-repo", "repo", peer, issued,
         )
-        with pytest.raises(PermissionError):
+        assert fcntl.fcntl(descriptor, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+        with pytest.raises(OSError) as exc:
             os.pwrite(descriptor, b"x", 0)
+        assert exc.value.errno == errno.EBADF
 
 
 @pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")

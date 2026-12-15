@@ -96,7 +96,7 @@ def _require_gateway_binding_label(descriptor: int) -> None:
 def seal_queen_start_authorization(
     principal_id: str, repository_id: str, worker: GatewaySocketPeer,
 ) -> int:
-    """Return one sealed descriptor from the trusted native supervisor."""
+    """Return one sealed, read-only descriptor from the trusted native supervisor."""
     if os.geteuid() != 0:
         raise NativeBindingError("queen_start_authorization_invalid")
     raw = encode_queen_start_authorization(QueenStartAuthorization(
@@ -112,10 +112,10 @@ def seal_queen_start_authorization(
             os.setxattr(descriptor, "security.selinux", _GATEWAY_BINDING_LABEL + b"\0")
             _require_gateway_binding_label(descriptor)
         fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, _SEALS)
-    except BaseException:
+        # SELinux checks the transferred file's access mode even after sealing.
+        return os.open(f"/proc/self/fd/{descriptor}", os.O_RDONLY | os.O_CLOEXEC)
+    finally:
         os.close(descriptor)
-        raise
-    return descriptor
 
 
 def read_queen_start_authorization(
