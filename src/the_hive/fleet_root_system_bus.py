@@ -6018,6 +6018,52 @@ def _record_installed_v1_boot_witness(
         os.close(descriptor)
 
 
+def _installed_v1_preparation_is_spent(
+    root_fd: int, approved_sha256: str, inputs: dict,
+) -> bool:
+    """Recognize the spent boot without deriving any fresh start authority."""
+    group = inputs.get("broker_group")
+    if type(group) is not int or not 0 < group < _UINT32_MAX:
+        _fail("control2_boot_activation_invalid")
+    with _lease_installed_v1_runtime(root_fd, group) as (runtime, identity):
+        if DirectoryIdentity(**inputs["runtime_directory"]) != identity:
+            _fail("control2_boot_witness_unavailable")
+        try:
+            descriptor = os.open(
+                _V1_BOOT_WITNESS,
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=runtime,
+            )
+        except FileNotFoundError:
+            return False
+        except OSError:
+            _fail("control2_boot_witness_unavailable")
+        try:
+            boot = _read_pid1_unit_boot_id(root_fd)
+            expected = f"{boot} {approved_sha256}\n".encode("ascii")
+            observed = os.fstat(descriptor)
+            if (
+                observed.st_mode != (stat.S_IFREG | 0o400)
+                or (observed.st_uid, observed.st_gid) != (0, 0)
+                or observed.st_nlink != 1
+                or observed.st_size != len(expected)
+                or os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+                != _V1_BOOT_WITNESS_LABEL
+                or os.pread(descriptor, len(expected) + 1, 0) != expected
+            ):
+                _fail("control2_boot_witness_unavailable")
+            named = os.stat(_V1_BOOT_WITNESS, dir_fd=runtime, follow_symlinks=False)
+            if not os.path.samestat(named, observed) or (
+                named.st_ctime_ns != observed.st_ctime_ns
+            ):
+                _fail("control2_boot_witness_unavailable")
+        except OSError:
+            _fail("control2_boot_witness_unavailable")
+        finally:
+            os.close(descriptor)
+        return True
+
+
 @contextmanager
 def _installed_v1_start_effect(
     service: HomeBrokerControlService, cancelled: Event, mcp_pidfd: int
@@ -6276,11 +6322,16 @@ def run_installed_control2(
     host = FleetRootRuntimeHost()
     with process.lease_system_root() as root_fd:
         preparation = read_v1_boot_preparation(root_fd)
+        admission = None
+        if preparation is not None:
+            approved, _, inputs = preparation
+            admission = legacy_admission_identity(inputs)
+            if _installed_v1_preparation_is_spent(root_fd, approved, inputs):
+                preparation = None
     participants = (
         _installed_boot_participants(preparation[2]) if preparation is not None else ()
     )
     generation = participants[0].generation if participants else 1
-    admission = legacy_admission_identity(preparation[2]) if preparation is not None else None
     with lease_agent_start_listener(admission) as listener, ExitStack() as cleanup:
         service = HomeBrokerControlService(
             host, generation, release, _control2_only=True

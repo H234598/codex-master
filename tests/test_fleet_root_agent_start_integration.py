@@ -896,13 +896,75 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
     assert calls == events
 
 
-@pytest.mark.parametrize("disconnect", [False, True])
-def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnect):
+@pytest.mark.parametrize(
+    "case", ["absent", "matching", "foreign", "mode", "label", "symlink"]
+)
+def test_installed_broker_recognizes_only_the_bound_spent_witness(
+    tmp_path, monkeypatch, case
+):
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    approved = "a" * 64
+    witness = tmp_path / system_bus._V1_BOOT_WITNESS
+    if case == "symlink":
+        witness.symlink_to(tmp_path / "missing")
+    elif case != "absent":
+        witness.write_text(f"{boot} {('b' * 64) if case == 'foreign' else approved}\n")
+        witness.chmod(0o600 if case == "mode" else 0o400)
+    info = tmp_path.stat()
+    runtime = system_bus.DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+    def root_owned_fstat(fd):
+        observed = os.fstat(fd)
+        return SimpleNamespace(
+            st_dev=observed.st_dev, st_ino=observed.st_ino,
+            st_mode=observed.st_mode, st_nlink=observed.st_nlink,
+            st_uid=0, st_gid=0, st_size=observed.st_size,
+            st_ctime_ns=observed.st_ctime_ns,
+        )
+
+    monkeypatch.setattr(
+        system_bus, "os", SimpleNamespace(
+            **{
+                **vars(os),
+                "fstat": root_owned_fstat,
+                "getxattr": lambda *_: (
+                    b"foreign" if case == "label" else system_bus._V1_BOOT_WITNESS_LABEL
+                ),
+            }
+        ),
+    )
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        monkeypatch.setattr(
+            system_bus, "_lease_installed_v1_runtime",
+            lambda *_: nullcontext((descriptor, runtime)),
+        )
+        monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot)
+        inputs = {
+            "broker_group": 1000,
+            "runtime_directory": {
+                "dev": info.st_dev, "ino": info.st_ino, "mode": info.st_mode,
+            },
+        }
+        check = system_bus._installed_v1_preparation_is_spent
+        if case in {"absent", "matching"}:
+            assert check(3, approved, inputs) is (case == "matching")
+        else:
+            with pytest.raises(
+                system_bus.RootSystemBusError, match="control2_boot_witness_unavailable"
+            ):
+                check(3, approved, inputs)
+    finally:
+        os.close(descriptor)
+
+
+@pytest.mark.parametrize("case", ["activate", "disconnect", "spent"])
+def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
     inputs.update(
         schema_version=1,
         participants={participant.value: 7 for participant in RootHostParticipant},
-        deadline_ns=monotonic_ns() + 2_000_000_000,
+        deadline_ns=0 if case == "spent" else monotonic_ns() + 2_000_000_000,
         legacy_admission=[1, 23, 1000, 1000],
     )
     marker = object()
@@ -910,6 +972,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
     listener_closed = Event()
     activation_started = Event()
     published = []
+    signal_callbacks = []
 
     @contextmanager
     def listener_scope(admission):
@@ -941,12 +1004,15 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
 
     class Broker:
         def __init__(self, host, generation, release, *, _control2_only):
-            assert generation == 7 and release == SPEC and _control2_only
+            assert generation == (1 if case == "spent" else 7)
+            assert release == SPEC and _control2_only
             assert not host.snapshot().reconciled
             self.loop = GLib.MainLoop()
 
         def run(self):
-            if disconnect:
+            if case == "spent":
+                signal_callbacks[0]()
+            elif case == "disconnect":
                 assert activation_started.wait(1)
             else:
                 self.loop.run()
@@ -957,6 +1023,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
     def activate(
         service, listener, approved_sha, inputs_sha, data, participants, cancelled
     ):
+        assert case != "spent"
         assert isinstance(service, Broker) and listener is marker
         assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
         assert len(participants) == len(RootHostParticipant)
@@ -972,14 +1039,30 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, disconnec
     monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
     monkeypatch.setattr(system_bus, "lease_agent_start_listener", listener_scope)
     monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
-    if disconnect:
+    if case == "spent":
+        monkeypatch.setattr(
+            GLib, "unix_signal_source_new",
+            lambda _: SimpleNamespace(
+                set_callback=signal_callbacks.append,
+                attach=lambda: None,
+                destroy=lambda: None,
+            ),
+        )
+    if case == "disconnect":
         monkeypatch.setattr(GLib, "idle_add", lambda *_args: None)
     monkeypatch.setattr(
         system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
     )
     monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
+    monkeypatch.setattr(
+        system_bus, "_installed_v1_preparation_is_spent",
+        lambda *_: case == "spent",
+    )
     manifest = system_bus.encode_control_release_v2(SPEC)
-    if disconnect:
+    if case == "spent":
+        assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is None
+        assert listener_closed.is_set() and not published
+    elif case == "disconnect":
         with pytest.raises(system_bus.RootSystemBusError, match="service_disconnected"):
             system_bus.run_installed_control2(manifest, SPEC.payload_version)
         assert listener_closed.is_set() and not published
