@@ -5391,11 +5391,13 @@ class HomeBrokerControlService(dbus.service.Object):
             self._lose_participant()
 
     def _lose_participant(self) -> None:
-        if not self._active:
-            return
-        self._active = False
-        if self._control2 is not None:
-            self._revoke_control2(self._control2)
+        with self._host._lock if self._control2_only else nullcontext():
+            if not self._active:
+                return
+            self._active = False
+            ingress = self._control2
+        if ingress is not None:
+            self._revoke_control2(ingress)
         self._clear_issuance()
         cleanup_failed = False
         try:
@@ -5452,7 +5454,8 @@ class HomeBrokerControlService(dbus.service.Object):
             self._bus.close()
         except Exception:
             pass
-        if self._control2 is None or self._control2.done.is_set():
+        ingress = self._control2
+        if ingress is None or ingress.done.is_set():
             self._loop.quit()
         consumer_cleanup_failed = False
         try:

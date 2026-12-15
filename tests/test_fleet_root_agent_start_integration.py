@@ -1827,6 +1827,42 @@ def test_root_records_completion_only_for_the_queued_successful_reply(failure):
         assert broker._control2 is successor and not successor.revoked
 
 
+def test_control2_close_revokes_a_snapshot_if_completion_reaps_the_ingress(monkeypatch):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host, broker._active, broker._closed = host, True, False
+    broker._control2_only = True
+    broker._consumer = broker._system_bus = broker._issued = None
+    broker._issuance_lock = Lock()
+    broker._generation = host.snapshot().participant_generation
+    calls = []
+    broker._signal = SimpleNamespace(remove=lambda: calls.append("signal"))
+    broker._bus = SimpleNamespace(
+        release_name=lambda _: calls.append("name"),
+        close=lambda: calls.append("bus"),
+        get_is_connected=lambda: "bus" not in calls,
+    )
+    broker._loop = SimpleNamespace(quit=lambda: calls.append("loop"))
+    ingress = system_bus._Control2Ingress(
+        None, None, monotonic_ns() + 2_000_000_000, SimpleNamespace(),
+    )
+    broker._control2 = ingress
+    revoke = system_bus.HomeBrokerControlService._revoke_control2
+
+    def finish_before_revoke(service, observed):
+        assert observed is ingress and not host._lock.locked()
+        service._dispatch_control2_cleanup(observed)
+        revoke(service, observed)
+
+    monkeypatch.setattr(
+        system_bus.HomeBrokerControlService, "_revoke_control2", finish_before_revoke,
+    )
+    broker.close()
+    assert broker._control2 is None and ingress.cleanup_confirmed
+    assert not ingress.revoked and not host.snapshot().reconciled
+    assert calls == ["signal", "name", "bus", "loop"]
+
+
 @pytest.mark.parametrize("prep_matches", [True, False])
 def test_root_holds_the_relay_and_buses_for_one_approved_gateway_invocation(
     monkeypatch, private_bus, prep_matches, live_mcp_pidfd
