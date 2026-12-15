@@ -1,5 +1,6 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
@@ -26,7 +27,7 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadSourceV2,
     encode_control_release_v2,
 )
-from the_hive.fleet_home_broker_install_host_v2 import _lease_parent
+from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
@@ -60,11 +61,12 @@ from the_hive.fleet_v1_boot_preparation import (
     _decode,
     encode_v1_boot_preparation,
     legacy_admission_identity,
+    read_regular_v1_preparation,
     read_v1_boot_preparation,
     regular_v1_preparation_name,
     v1_boot_inputs_sha256,
 )
-from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
+from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
 
 
 @contextmanager
@@ -485,6 +487,7 @@ def publish_installed_v1_regular(
     owner: journal._InstallJournalOwner,
     preparation: bytes,
     expected_preparation_sha256: str,
+    expected_previous_sha256: str | None = None,
 ) -> _ControlReleaseHostAssetPin:
     """Publish the approved regular scope while the selected pool and fence are held."""
     if (
@@ -493,6 +496,10 @@ def publish_installed_v1_regular(
         or owner.uid != 0
         or type(preparation) is not bytes
         or sha256(preparation).hexdigest() != expected_preparation_sha256
+        or (expected_previous_sha256 is not None and (
+            type(expected_previous_sha256) is not str
+            or root._UNIT_FILE_SHA256.fullmatch(expected_previous_sha256) is None
+        ))
     ):
         root._fail("control2_regular_preparation_invalid")
     scope = RegularV1Preparation.decode(preparation)
@@ -527,6 +534,7 @@ def publish_installed_v1_regular(
             root._openat2, pid1_root, str(root._V1_BOOT_STATE_ROOT).removeprefix("/"),
             root._DIRECTORY_FLAGS,
         ) as pid1_state,
+        process._lease(root._openat2, pid1_root, root._POOL_USAGE_DIRECTORY, root._DIRECTORY_FLAGS) as usage_fd,
         root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]) as (runtime_fd, runtime),
         _require_installed_v1_selection(
             pid1_root, scope.release_sha256, scope.boot_id, scope.registry_sha256,
@@ -535,6 +543,7 @@ def publish_installed_v1_regular(
         registry._state.existing_pinned_locked(owner.lock_identity, exclusive=True, nonblocking=True),
     ):
         _require_pid1_state_owner(pid1_state, owner)
+        _check_pool_start_directory(usage_fd, legacy.owner[0], inputs["broker_group"])
         raw_registry = registry._read_bytes()
         if (
             scope.boot_id != root._read_pid1_unit_boot_id(pid1_root)
@@ -547,6 +556,12 @@ def publish_installed_v1_regular(
             root._decode_pool_snapshot(raw_registry), scope.principal_id,
             ProfileBinding(profile.profile_id, profile.binding_id),
         )
+        previous = read_regular_v1_preparation(pid1_root, boot_id=scope.boot_id, release_sha256=scope.release_sha256)
+        previous_bytes = None if previous is None else previous.encode()
+        if previous_bytes != preparation and (
+            None if previous_bytes is None else sha256(previous_bytes).hexdigest()
+        ) != expected_previous_sha256:
+            root._fail("control2_regular_preparation_changed")
         # A regular authorization uses the existing legacy admission fence. It
         # never reads, consumes, or changes the one-use Boot journal or witness.
         verify_legacy_source()
@@ -565,9 +580,48 @@ def publish_installed_v1_regular(
                 root._fail("control2_regular_preparation_invalid")
             verify_legacy_source()
 
+        if previous_bytes is not None and previous_bytes != preparation:
+            return _replace_regular_preparation(
+                pid1_root, identity.mcs_pair, asset, previous_bytes,
+                expected_preparation_sha256, verify_publication,
+            )
         (published,) = _install_host_asset_projection(
             pid1_root, (asset,), (0, 0), before_publication=verify_publication,
         )
+        return published
+
+
+def _replace_regular_preparation(
+    root_fd: int,
+    mcs_pair: str,
+    asset: _ControlReleaseHostAsset,
+    previous: bytes,
+    next_digest: str,
+    verify_publication: Callable[[], None],
+) -> _ControlReleaseHostAssetPin:
+    """Publish the new bytes atomically under the existing masked-unit window."""
+    owner = (0, 0)
+    previous_asset = replace(asset, member=replace(asset.member, data=previous))
+    staged_name = f".the-hive-regular-v1-{next_digest}.next"
+    staged_asset = replace(asset, target=f"/run/{staged_name}")
+    with (
+        _lease_masked_units(root_fd, owner, mcs_pair) as require_masks,
+        _lease_parent(root_fd, asset.target, owner) as (directory, final_name),
+    ):
+        prior = _read_host_asset_pin(root_fd, previous_asset, owner)
+        (staged,) = _install_host_asset_projection(root_fd, (staged_asset,), owner)
+        verify_publication()
+        require_masks()
+        if (
+            _read_host_asset_pin(root_fd, previous_asset, owner) != prior
+            or _read_host_asset_pin(root_fd, staged_asset, owner) != staged
+        ):
+            root._fail("control2_regular_preparation_changed")
+        os.replace(staged_name, final_name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        published = _read_host_asset_pin(root_fd, asset, owner)
+        if published.identity != staged.identity:
+            root._fail("control2_regular_preparation_changed")
         return published
 
 

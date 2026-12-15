@@ -7342,7 +7342,7 @@ def run_installed_control2(
         if installed_scope is not None:
             admission = legacy_admission_identity(installed_scope.inputs)
             if not _installed_pool_usage_available(root_fd):
-                installed_scope = None
+                _fail("control2_pool_usage_unavailable")
         else:
             preparation = read_v1_boot_preparation(root_fd)
             if preparation is not None:

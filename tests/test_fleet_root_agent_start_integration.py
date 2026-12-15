@@ -666,7 +666,7 @@ def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatc
     assert scope.inputs == inputs and set(scope.inputs).isdisjoint({"mcp_peer", "deadline_ns"})
 
 
-@pytest.mark.parametrize("drift", [None, "approval", "boot", "registry", "admission"])
+@pytest.mark.parametrize("drift", [None, "approval", "boot", "registry", "admission", "previous", "replace", "replay"])
 def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypatch, drift):
     owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
     boot = "01234567-89ab-cdef-0123-456789abcdef"
@@ -690,6 +690,7 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         "b" * 32, boot, "a" * 64, principal, sha256(raw_registry).hexdigest(), inputs,
     )
     raw = scope.encode()
+    previous_scope = replace(scope, preparation_id="f" * 32)
     observed = []
 
     @contextmanager
@@ -706,12 +707,16 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
     def require_state(pid1_state, actual_owner):
         assert pid1_state == 3 and actual_owner is owner
 
+    def require_usage(fd, uid, gid):
+        assert (fd, uid, gid) == (3, 1000, 17)
+
     def install(root_fd, assets, owner_ids, *, before_publication):
         assert root_fd == 3 and owner_ids == (0, 0)
         (asset,) = assets
         assert asset.member.data == raw and asset.member.mode == 0o400
         assert asset.target == f"/run/{boot_preparation.regular_v1_preparation_name(scope.release_sha256)}"
-        before_publication(asset, 4, "staged", (1, 2))
+        if drift != "replay":
+            before_publication(asset, 4, "staged", (1, 2))
         observed.append("published")
         return (asset,)
 
@@ -722,6 +727,11 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
     monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: "wrong" if drift == "boot" else boot)
     monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", selected)
     monkeypatch.setattr(boot_owner, "_require_pid1_state_owner", require_state)
+    monkeypatch.setattr(boot_owner, "_check_pool_start_directory", require_usage)
+    monkeypatch.setattr(
+        boot_owner, "read_regular_v1_preparation",
+        lambda *_a, **_kw: scope if drift == "replay" else previous_scope if drift in {"previous", "replace"} else None,
+    )
     monkeypatch.setattr(boot_owner, "publish_admission_mount", mount)
     monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
     state = SimpleNamespace(
@@ -735,10 +745,87 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         activation_journal, "_V2InstallActivationJournal",
         lambda *_a, **_kw: pytest.fail("regular publication used the Boot journal"),
     )
+    def publish_replacement(root_fd, mcs_pair, asset, previous, next_digest, verify_publication):
+        assert drift == "replace" and (root_fd, mcs_pair, previous) == (3, MCS, previous_scope.encode())
+        assert next_digest == sha256(raw).hexdigest() and asset.member.data == raw
+        verify_publication()
+        observed.append("published")
+        return asset
+
+    monkeypatch.setattr(boot_owner, "_replace_regular_preparation", publish_replacement)
     digest = "f" * 64 if drift == "approval" else sha256(raw).hexdigest()
-    with pytest.raises(system_bus.RootSystemBusError) if drift else nullcontext():
-        boot_owner.publish_installed_v1_regular(owner=owner, preparation=raw, expected_preparation_sha256=digest)
-    assert observed == ([] if drift else ["legacy verified", "mounted", "legacy verified", "published"])
+    denied = drift not in {None, "replace", "replay"}
+    expected_previous = sha256(previous_scope.encode()).hexdigest() if drift in {"replace", "replay"} else None
+    with pytest.raises(system_bus.RootSystemBusError) if denied else nullcontext():
+        boot_owner.publish_installed_v1_regular(
+            owner=owner, preparation=raw, expected_preparation_sha256=digest,
+            expected_previous_sha256=expected_previous,
+        )
+    expected = ["legacy verified", "mounted", "published"]
+    if drift != "replay":
+        expected.insert(2, "legacy verified")
+    assert observed == ([] if denied else expected)
+
+
+@pytest.mark.parametrize("drift", [None, "unmasked", "previous-changed"])
+def test_regular_preparation_replacement_is_atomic_and_requires_closed_units(tmp_path, monkeypatch, drift):
+    final = tmp_path / "scope.json"
+    final.write_bytes(b"old")
+    asset = boot_owner._ControlReleaseHostAsset(
+        "/run/scope.json", boot_owner.ReleasePayloadSourceV2(final.name, 0o400, b"new"),
+        boot_preparation._SELINUX_CONTEXT,
+    )
+    held = False
+    checks = []
+
+    @contextmanager
+    def masks(*_args):
+        nonlocal held
+        if drift == "unmasked":
+            raise boot_owner._InstallStageError("host_asset_runtime_masks_unverified")
+        held = True
+        try:
+            yield lambda: checks.append("units masked")
+        finally:
+            held = False
+
+    def read_pin(_fd, projected, _owner):
+        assert held
+        path = tmp_path / Path(projected.target).name
+        data = path.read_bytes()
+        if data != projected.member.data:
+            raise boot_owner._InstallStageError("release_host_assets_unverified")
+        stat = path.stat()
+        return boot_owner._ControlReleaseHostAssetPin(
+            projected.target, (stat.st_dev, stat.st_ino), projected.member.mode, sha256(data).hexdigest(),
+        )
+
+    def install(_fd, all_assets, _owner):
+        (staged,) = all_assets
+        path = tmp_path / Path(staged.target).name
+        with path.open("xb") as stream:
+            stream.write(staged.member.data)
+        return (read_pin(_fd, staged, _owner),)
+
+    def verify_publication():
+        assert held and final.read_bytes() == b"old"
+        checks.append("registry verified")
+        if drift == "previous-changed":
+            final.write_bytes(b"different")
+
+    monkeypatch.setattr(boot_owner, "_lease_masked_units", masks)
+    monkeypatch.setattr(boot_owner, "_read_host_asset_pin", read_pin)
+    monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
+    fd = os.open(tmp_path, os.O_DIRECTORY | os.O_CLOEXEC)
+    try:
+        monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((fd, final.name)))
+        with pytest.raises(boot_owner._InstallStageError) if drift else nullcontext():
+            boot_owner._replace_regular_preparation(fd, MCS, asset, b"old", sha256(b"new").hexdigest(), verify_publication)
+    finally:
+        os.close(fd)
+    expected = {None: b"new", "unmasked": b"old", "previous-changed": b"different"}
+    assert final.read_bytes() == expected[drift]
+    assert checks == ([] if drift == "unmasked" else ["registry verified", "units masked"])
 
 
 @pytest.mark.parametrize("legacy_drift", [None, "occupied-admission", "changed-registry"])
@@ -1217,7 +1304,11 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
         lambda *_: case in {"spent", "regular"},
     )
     monkeypatch.setattr(system_bus, "_installed_pool_usage_available", lambda _: case in {"regular", "direct"})
-    if direct or case in {"spent", "regular"}:
+    if case == "direct-no-publisher":
+        with pytest.raises(system_bus.RootSystemBusError, match="control2_pool_usage_unavailable"):
+            system_bus.run_installed_control2(manifest, SPEC.payload_version)
+        assert not published and not regular_started and not listener_closed.is_set()
+    elif direct or case in {"spent", "regular"}:
         assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is None
         assert listener_closed.is_set() and not published
         assert regular_started == ([True] if case in {"regular", "direct"} else [])
