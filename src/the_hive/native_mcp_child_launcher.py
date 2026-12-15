@@ -22,7 +22,7 @@ from the_hive.native_owner_witness import (
     NativeMcpRequester, NativeWitnessProcess, open_registration_control_pair,
 )
 from the_hive.native_witness_supervisor import McpOwnerLauncher
-from the_hive.queen_role import _NATIVE_MCP_PEER_PREFIX, observe_supervised_queen_home
+from the_hive.queen_role import _NATIVE_MCP_PEER_PREFIX, observe_supervised_queen
 
 _BOOTSTRAP = "src/the_hive/native_mcp_bootstrap.py"
 _ENVIRONMENT_KEYS = frozenset({
@@ -103,9 +103,9 @@ def prepare_protected_mcp_launcher(
             if requester.process.uid != uid or os.getpid() != credentials[0]:
                 raise NativeBindingError("native_mcp_worker_target")
             requester.revalidate(connection)
-            queen_home = observe_supervised_queen_home(requester, connection)
+            queen_scope = observe_supervised_queen(requester, connection)
             worker_groups = groups
-            if queen_home is not None:
+            if queen_scope is not None:
                 broker_group = grp.getgrnam("the-hive-broker").gr_gid
                 worker_groups = tuple(dict.fromkeys((*groups, broker_group)))
             with ExitStack() as child_lifetime:
@@ -136,8 +136,8 @@ def prepare_protected_mcp_launcher(
                 child_control.close()
                 pidfd = os.pidfd_open(worker.pid)
                 child_lifetime.callback(os.close, pidfd)
-                if queen_home is not None:
-                    if observe_supervised_queen_home(requester, connection) != queen_home:
+                if queen_scope is not None:
+                    if observe_supervised_queen(requester, connection) != queen_scope:
                         raise NativeBindingError("native_mcp_queen_role_changed")
                     # The boot owner can reconcile the relay with the actual Gateway
                     # client. PID values alone cannot identify either process.

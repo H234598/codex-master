@@ -185,12 +185,14 @@ def test_one_requester_cannot_occupy_multiple_witness_slots(tmp_path, monkeypatc
 
 
 def test_queen_observation_is_limited_to_the_attached_requester(monkeypatch):
+    from dataclasses import replace
     from pathlib import Path
     from types import SimpleNamespace
     from the_hive import queen_role
-    from the_hive.native_owner_witness import _home_observation_token
 
     home = Path("/home/approved/codex-home")
+    role = queen_role.QueenProcessBinding("queen", "repo", "GPT1", "lease", "session")
+    token = queen_role.queen_binding_token(home, role)
     requester = SimpleNamespace(process=SimpleNamespace(pid=123))
     connection = object()
     owner = SimpleNamespace(requester=(requester, connection))
@@ -198,14 +200,45 @@ def test_queen_observation_is_limited_to_the_attached_requester(monkeypatch):
 
     def observe(peer, accepted):
         observed.append((peer, accepted))
-        return home
+        return home, role
 
-    monkeypatch.setattr(queen_role, "observe_supervised_queen_home", observe)
+    monkeypatch.setattr(queen_role, "observe_supervised_queen", observe)
     check = supervised.NativeWitnessSupervisor._observe_queen
-    assert not check(owner, 456, _home_observation_token(home))
+    assert not check(owner, 456, token)
     assert observed == []
-    assert not check(owner, 123, _home_observation_token(home.parent / "foreign"))
-    assert check(owner, 123, _home_observation_token(home))
-    assert observed == [(requester, connection), (requester, connection)]
+    assert not check(owner, 123, queen_role.queen_binding_token(home.parent / "foreign", role))
+    assert not check(owner, 123, queen_role.queen_binding_token(home, replace(role, repository_id="other")))
+    assert check(owner, 123, token)
+    assert observed == [(requester, connection)] * 3
     owner.requester = None
-    assert not check(owner, 123, _home_observation_token(home))
+    assert not check(owner, 123, token)
+
+
+@pytest.mark.parametrize("error", [ValueError("pidfd unavailable"), KeyError("broker group missing")])
+def test_ingress_rejects_a_worker_qualification_failure_without_stopping_supervisor(monkeypatch, error):
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    with ExitStack() as stack:
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        supervisor = stack.enter_context(supervised.NativeWitnessSupervisor(listener))
+        accepted, client = socket.socketpair()
+        stack.enter_context(accepted)
+        stack.enter_context(client)
+        monkeypatch.setattr(supervisor, "_accept", lambda _: accepted)
+
+        @contextmanager
+        def pin(connection, *, uid):
+            assert uid == 1000 and connection.fileno() >= 0
+            yield object()
+
+        launch = Mock(side_effect=error)
+
+        monkeypatch.setattr(supervised, "pin_native_mcp_requester", pin)
+        owner = Mock()
+        monkeypatch.setattr(supervisor, "add_owner", owner)
+        ingress = SimpleNamespace(listener=listener, authority=SimpleNamespace(uid=1000), launch=launch)
+        supervisor._accept_mcp(ingress)
+        owner.assert_not_called()
+        assert accepted.fileno() == -1
+        assert supervisor._selector.get_key(listener).data == ("listen", None)

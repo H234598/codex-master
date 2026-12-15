@@ -416,6 +416,7 @@ if TYPE_CHECKING:
     from the_hive.hive.principals import Principal
     from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
+    from the_hive.queen_role import QueenProcessBinding
     from the_hive.usage_snapshot import PoolAuthorityV2
 
 
@@ -4082,22 +4083,26 @@ def _supervised_mcp_home(
 
 def _queen_process_role_for_mcp(
     home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
-) -> bool:
+) -> QueenProcessBinding | None:
     from the_hive.native_original import NativeBindingError
     from the_hive.native_owner_dispatch import current_native_owner
-    from the_hive.queen_role import read_queen_process_role
+    from the_hive.queen_role import queen_binding_token, read_published_queen_binding, read_queen_process_role
 
     if requester is None:
-        return read_queen_process_role(home) is not None
+        return read_queen_process_role(home)
     proof, connection = requester
     try:
         proof.revalidate(connection)
+        relay = proof.process.pid
+        parent = int(read_proc_status(Path("/proc") / str(relay)).get("PPid", "0"))
         registrar = current_native_owner().registrar
-        role = registrar is not None and registrar.observe_queen_home(proof.process.pid, home)
+        binding = read_published_queen_binding(home, pid=parent) if parent > 1 and registrar else None
+        if binding is None or not registrar.observe_queen_binding(relay, queen_binding_token(home, binding)):
+            return None
         proof.revalidate(connection)
-        return role
-    except (NativeBindingError, OSError, RuntimeError):
-        return False
+        return binding
+    except (NativeBindingError, OSError, RuntimeError, ValueError):
+        return None
 
 
 def master_tool_access_status() -> dict[str, Any]:

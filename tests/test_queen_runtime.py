@@ -137,7 +137,9 @@ def test_relay_waits_on_the_root_grant_without_authorizing_the_queen(monkeypatch
     finally:
         os.close(process)
     proof = {"issuer": pid, "issuer_pidfs": identity,
-             "subject": {"pid": pid, "pidfs": identity, "uid": os.geteuid(), "home": str(home)}}
+             "subject": {"pid": pid, "pidfs": identity, "uid": os.geteuid(), "home": str(home), "session_id": "s"},
+             "binding": {"principal_id": "queen", "repository_id": "repo", "profile_id": "GPT1",
+                         "lease_id": "lease"}}
     monkeypatch.setattr(queen_role, "_initial_namespace", Mock())
     monkeypatch.setattr(queen_role.grp, "getgrnam", Mock(return_value=SimpleNamespace(gr_gid=965)))
     monkeypatch.setattr(queen_role, "_read_process_proof", Mock(return_value=proof))

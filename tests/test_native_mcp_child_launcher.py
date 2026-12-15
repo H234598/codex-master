@@ -54,7 +54,7 @@ def test_worker_uses_the_root_supervisor_interpreter(tmp_path, queen_home, capsy
         patch.object(launcher.os, "geteuid", return_value=0),
         patch.object(launcher, "sys", runtime),
         patch.object(launcher, "verify_protected_mcp_view"),
-        patch.object(launcher, "observe_supervised_queen_home", return_value=queen_home),
+        patch.object(launcher, "observe_supervised_queen", return_value=(queen_home, object()) if queen_home else None),
         patch.object(launcher.grp, "getgrnam", return_value=SimpleNamespace(gr_gid=965)),
         patch.object(launcher.subprocess, "Popen", return_value=worker) as spawn,
     ):

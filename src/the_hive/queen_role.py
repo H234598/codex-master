@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from typing import TYPE_CHECKING
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import grp
 import hashlib
 import json
@@ -295,8 +295,8 @@ def hold_queen_relay_role(
         os.close(relay_fd)
 
 
-def queen_role_published(home: Path, *, pid: int) -> bool:
-    """Synchronize relay startup with the Root grant without reading protected proc data."""
+def read_published_queen_binding(home: Path, *, pid: int) -> QueenProcessBinding | None:
+    """Read the Root grant metadata. Tool access requires live supervisor confirmation."""
     try:
         _initial_namespace()
         gid = grp.getgrnam("the-hive-broker").gr_gid
@@ -305,19 +305,33 @@ def queen_role_published(home: Path, *, pid: int) -> bool:
             held.callback(os.close, pidfd)
             proof = _read_process_proof(pid, pidfd, gid)
             if proof is None:
-                return False
+                return None
             subject = proof["subject"]
             issuer = os.pidfd_open(proof["issuer"])
             held.callback(os.close, issuer)
-            return (subject["pid"] == pid and subject["pidfs"] == list(pidfs_identity(pidfd))
+            if (subject["pid"] == pid and subject["pidfs"] == list(pidfs_identity(pidfd))
                     and subject["uid"] == os.geteuid() and subject["home"] == str(home)
                     and proof["issuer_pidfs"] == list(pidfs_identity(issuer))
-                    and _alive(issuer) and _alive(pidfd))
+                    and _alive(issuer) and _alive(pidfd)):
+                return QueenProcessBinding(session_id=subject["session_id"], **proof["binding"])
     except (OSError, KeyError, TypeError, ValueError, RecursionError, LauncherError, QueenRuntimeError):
-        return False
+        pass
+    return None
 
 
-def observe_supervised_queen_home(requester: NativeMcpRequester, connection: socket.socket) -> Path | None:
+def queen_role_published(home: Path, *, pid: int) -> bool:
+    """Synchronize relay startup with the Root grant without reading protected proc data."""
+    return read_published_queen_binding(home, pid=pid) is not None
+
+
+def queen_binding_token(home: Path, binding: QueenProcessBinding) -> bytes:
+    payload = json.dumps([str(home), asdict(binding)], sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(payload.encode()).digest()[:12]
+
+
+def observe_supervised_queen(
+    requester: NativeMcpRequester, connection: socket.socket,
+) -> tuple[Path, QueenProcessBinding] | None:
     """Use the protected supervisor to inspect the live owner of this MCP stream."""
     if os.geteuid() != 0:
         return None
@@ -345,12 +359,12 @@ def observe_supervised_queen_home(requester: NativeMcpRequester, connection: soc
                 return None
             home = Path(os.fsdecode(homes[0]))
             if (home.name != "codex-home" or home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
-                    or home.resolve(strict=True) != home or not _alive(queen_fd)
-                    or _read_role_for_uid(home, queen, uid) is None):
+                    or home.resolve(strict=True) != home or not _alive(queen_fd)):
                 return None
+            binding = _read_role_for_uid(home, queen, uid)
             requester.revalidate(connection)
-            if _alive(queen_fd) and parent() == queen:
-                return home
+            if binding is not None and _alive(queen_fd) and parent() == queen:
+                return home, binding
         finally:
             os.close(queen_fd)
     except (NativeBindingError, OSError, KeyError, TypeError, ValueError, QueenRuntimeError):

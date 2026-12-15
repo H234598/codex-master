@@ -15,7 +15,7 @@ from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
     NativeWitnessRegistry, _PinQuery, _VERIFY_NONCE_SIZE,
-    _home_observation_token, _live_identity, offer_registration_channel, pin_native_mcp_requester,
+    _live_identity, offer_registration_channel, pin_native_mcp_requester,
     register_transferred_g5_launch, verify_registered_executable,
 )
 
@@ -172,7 +172,7 @@ class NativeWitnessSupervisor:
                 peer.revalidate(original)
                 self.add_owner(control, owner=owner, authority=ingress.authority, requester=(peer, original))
                 self._owners[owner.pid].held.callback(lifetime.pop_all().close)
-        except (NativeBindingError, OSError):
+        except (NativeBindingError, OSError, ValueError, KeyError):
             pass  # Rejection or resource exhaustion affects only this new connection.
 
     def _retire(self, item: _Registration) -> None:
@@ -230,12 +230,12 @@ class NativeWitnessSupervisor:
 
     @staticmethod
     def _observe_queen(owner: _Owner, pid: int, expected: bytes) -> bool:
-        from the_hive.queen_role import observe_supervised_queen_home
+        from the_hive.queen_role import observe_supervised_queen, queen_binding_token
 
         if owner.requester is None or owner.requester[0].process.pid != pid:
             return False
-        home = observe_supervised_queen_home(*owner.requester)
-        return home is not None and _home_observation_token(home) == expected
+        scope = observe_supervised_queen(*owner.requester)
+        return scope is not None and queen_binding_token(*scope) == expected
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.query is not None and owner.query.deadline <= time.monotonic():

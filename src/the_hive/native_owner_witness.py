@@ -707,9 +707,9 @@ class NativeLaunchRegistrar:
             return None
         return self.open_channel.observe_codex_home(pid, home)
 
-    def observe_queen_home(self, pid: int, home: Path) -> bool:
+    def observe_queen_binding(self, pid: int, token: bytes) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
-                and self.open_channel.observe_queen_home(pid, home))
+                and self.open_channel.observe_queen_binding(pid, token))
 
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
@@ -969,10 +969,10 @@ class NativeRegistrationChannelFactory:
         phase = self._observe_process(b"obs2", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid)
         return {b"home": True, b"othr": False}.get(phase)
 
-    def observe_queen_home(self, pid: int, home: Path) -> bool:
-        if type(pid) is not int or not 0 < pid < 2**31 or not home.is_absolute():
+    def observe_queen_binding(self, pid: int, token: bytes) -> bool:
+        if type(pid) is not int or not 0 < pid < 2**31 or type(token) is not bytes or len(token) != 12:
             return False
-        return self._observe_process(b"qen1", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid) == b"qeen"
+        return self._observe_process(b"qen1", _HOME_OBSERVATION.pack(pid, token), pid) == b"qeen"
 
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         if not home.is_absolute() or not all(

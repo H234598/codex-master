@@ -154,7 +154,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
         import socket
         from types import SimpleNamespace
 
-        from the_hive import native_owner_dispatch
+        from the_hive import native_owner_dispatch, queen_role
         from the_hive.native_owner_witness import pin_native_mcp_requester
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -164,13 +164,16 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             first, second = socket.socketpair()
             with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
                 context = server._SUPERVISED_MCP_REQUESTER.set((proof, first))
-                registrar = SimpleNamespace(observe_queen_home=Mock(return_value=True))
+                registrar = SimpleNamespace(observe_queen_binding=Mock(return_value=True))
+                binding = queen_role.QueenProcessBinding("queen", "repo", "GPT1", "lease", "session")
                 try:
                     with (
                         patch.dict(os.environ, {"CODEX_HOME": str(home)}, clear=False),
                         patch("the_hive.queen_runtime.DEFAULT_QUEEN_HOME_ROOT", root),
                         patch.object(server, "effective_observation_inventory",
                                      side_effect=AssertionError("unrelated inventory for an isolated Queen")),
+                        patch.object(server, "read_proc_status", return_value={"PPid": "4321"}),
+                        patch.object(queen_role, "read_published_queen_binding", return_value=binding),
                         patch.object(server, "read_proc_environ", return_value={"CODEX_HOME": str(home)}),
                         patch.object(server, "managed_home_in_process_ancestry", return_value=False),
                         patch.object(server, "read_hive_principals", side_effect=AssertionError("unscoped registry")),
@@ -180,8 +183,10 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                               side_effect=AssertionError("protected parent must be read by Root")),
                     ):
                         self.assertEqual(server.master_tool_access_status()["principal_class"], "koenigin")
-                        registrar.observe_queen_home.assert_called_once_with(proof.process.pid, home)
-                        registrar.observe_queen_home.return_value = False
+                        registrar.observe_queen_binding.assert_called_once_with(
+                            proof.process.pid, queen_role.queen_binding_token(home, binding))
+                        self.assertIs(server._queen_process_role_for_mcp(home, (proof, first)), binding)
+                        registrar.observe_queen_binding.return_value = False
                         self.assertFalse(server.master_tool_access_status()["authorized"])
                 finally:
                     server._SUPERVISED_MCP_REQUESTER.reset(context)
