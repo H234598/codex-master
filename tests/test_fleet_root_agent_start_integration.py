@@ -2764,12 +2764,29 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         home_path.rename(home_parent / "former")
         home_path.mkdir(mode=0o700)
 
-    def start(source, accepted, _worker, _deadline, require_current):
+    def start(source, accepted, _worker, _deadline, require_current, activity):
         require_current()
         assert accepted is proof and host.snapshot().active_leases_or_reservations == 1
+        assert activity.host_generation == host.snapshot().host_generation
+        assert host.snapshot().active_principals_or_agents == 1
         assert source._selection.agent_id == first.principal_id
         started.append(source._profile.profile_id)
-        return failure != "start_failed"
+        if failure == "start_failed":
+            return None
+        stream, peer = socket.socketpair()
+        resources = ExitStack()
+        resources.enter_context(stream)
+        resources.enter_context(peer)
+        process = system_bus.Pid1PostStart(
+            UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
+            _UID, _GID, PidfdIdentity(_PID, _START_TICKS),
+        )
+        pidfd = os.pidfd_open(_PID)
+        resources.callback(os.close, pidfd)
+        thread = system_bus.NativeCodexManagedThread(
+            "fixture", source._binding.codex_selection, (), b"",
+        )
+        return system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
 
     def prepare_model(plan, accepted, deadline):
         assert plan.principal.profile_id == "GPT1" and accepted is proof
@@ -2803,13 +2820,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 call()
         else:
             assert call() is (failure in {None, "already_attested"})
+            if failure == "already_attested":
+                assert host.snapshot().active_principals_or_agents == 1
+                assert call() is False
 
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
     monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, prepare_model=prepare_model,
     )
-    assert attempts == ["GPT2", "GPT1"]
+    assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
     assert ended == ["GPT1"]
     assert probes == (
         [proof.request_id]
@@ -2821,6 +2841,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     )
     assert started == (["GPT1"] if failure in {None, "already_attested", "start_failed"} else [])
     assert host.snapshot().active_leases_or_reservations == 0
+    assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
         [] if failure == "home_replaced"
         else [False, bool(probes)] if failure in {None, "already_attested", "start_failed", "runner_busy_during_probe"}
@@ -2889,6 +2910,72 @@ def test_regular_pool_runner_requires_verified_unit_without_pending_job(
     monkeypatch.setattr(system_bus, "_Pid1BootManager", lambda _: SimpleNamespace(unit_state=unit_state))
     assert source.idle_runner(host, deadline_ns=deadline) is idle
     assert calls == ["check manager", "qualify files", "check unit state and jobs"]
+
+
+@pytest.mark.parametrize(("exit_first", "network_failure"), [
+    (True, False), (False, False), (True, True),
+])
+def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
+    exit_first, network_failure,
+):
+    host = reconciled_host()
+    activity = host.begin_principal_or_agent()
+    sessions = system_bus._RootManagedPoolSessions(host)
+    closed = []
+    with (
+        subprocess.Popen(
+            [sys.executable, "-I", "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
+        ) as process,
+        ExitStack() as lease,
+    ):
+        stream, peer = socket.socketpair()
+        peer.settimeout(2)
+        lease.enter_context(peer)
+        with ExitStack() as channel:
+            channel.enter_context(stream)
+            pidfd = os.pidfd_open(process.pid)
+            channel.callback(os.close, pidfd)
+            post = system_bus.Pid1PostStart(
+                UNIT, INVOCATION.hex(), *_CGROUP, GENERATION, monotonic_ns(),
+                _UID, _GID, PidfdIdentity(process.pid, _START_TICKS),
+            )
+            identified = system_bus.NativeCodexManagedThread(
+                "fixture", AgentStartCodexSelection("gpt-6-sol", "low"), (), b"",
+            )
+            session = system_bus._RootManagedAgentSession(
+                identified, post, stream, pidfd, channel.pop_all(),
+            )
+        def close_network():
+            closed.append(stream.fileno())
+            if network_failure:
+                raise RuntimeError("network cleanup unconfirmed")
+
+        with ExitStack() as network:
+            network.callback(close_network)
+            session.retain_launch_resources(network)
+        try:
+            sessions.adopt("account", session, activity)
+            assert sessions.occupied("account") and not closed
+            assert host.snapshot().active_principals_or_agents == 1
+            if exit_first:
+                watcher = sessions._watchers["account"]
+                process.stdin.close()
+                assert process.wait(timeout=3) == 0
+                watcher.join(timeout=3)
+                assert not watcher.is_alive()
+            else:
+                sessions.close()
+            assert sessions.occupied("account") is network_failure
+            assert host.snapshot().active_principals_or_agents == int(network_failure)
+            assert closed == [-1] and peer.recv(1) == b""
+            if network_failure:
+                with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):
+                    sessions.close()
+        finally:
+            sessions.close()
+            session.close()
+            process.stdin.close()
 
 
 def _start_control2(gateway, root_owner):

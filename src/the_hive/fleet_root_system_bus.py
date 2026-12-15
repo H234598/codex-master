@@ -3538,9 +3538,94 @@ class _RootManagedAgentSession(_NonTransferable):
     stream: socket.socket
     pidfd: int
     _resources: ExitStack
+    _launch_resources: ExitStack = dataclass_field(default_factory=ExitStack)
+
+    def retain_launch_resources(self, resources: ExitStack) -> None:
+        """Take the installed owner's running-unit and network leases."""
+        self._launch_resources.callback(resources.pop_all().close)
 
     def close(self) -> None:
-        self._resources.close()
+        try:
+            self._resources.close()
+        finally:
+            self._launch_resources.close()
+
+
+class _RootManagedPoolSessions:
+    """Keep the Root reservation through process exit or broker shutdown."""
+
+    def __init__(self, host: FleetRootRuntimeHost) -> None:
+        self._host = host
+        self._lock = Lock()
+        self._watchers: dict[str, Thread] = {}
+        self._closing = False
+        self._stop = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+
+    def occupied(self, account_id: str) -> bool:
+        with self._lock:
+            return account_id in self._watchers
+
+    def adopt(
+        self,
+        account_id: str,
+        session: _RootManagedAgentSession,
+        activity: RootRuntimeActivityOwnership,
+    ) -> None:
+        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+        _require_open_peer(session.stream)
+        watcher = Thread(
+            target=self._watch, args=(account_id, session, activity),
+            name="hive-managed-agent-exit",
+        )
+        with self._lock:
+            if self._closing or account_id in self._watchers:
+                _fail("root_agent_managed_session_unavailable")
+            self._watchers[account_id] = watcher
+            try:
+                watcher.start()
+            except BaseException:
+                del self._watchers[account_id]
+                raise
+
+    def _watch(
+        self,
+        account_id: str,
+        session: _RootManagedAgentSession,
+        activity: RootRuntimeActivityOwnership,
+    ) -> None:
+        try:
+            try:
+                poller = select.poll()
+                poller.register(session.pidfd, select.POLLIN)
+                poller.register(self._stop, select.POLLIN)
+                ready = dict(poller.poll())
+                if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
+                    _fail("root_agent_managed_cleanup_unconfirmed")
+            finally:
+                session.close()
+            self._host.end_principal_or_agent(activity)
+        except Exception as error:
+            # The account stays occupied while its cleanup is unconfirmed.
+            _report_control2_failure(error)
+        else:
+            with self._lock:
+                del self._watchers[account_id]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            watchers = tuple(self._watchers.values())
+        try:
+            os.eventfd_write(self._stop, 1)
+            for watcher in watchers:
+                watcher.join()
+            with self._lock:
+                if self._watchers:
+                    _fail("root_agent_managed_cleanup_unconfirmed")
+        finally:
+            os.close(self._stop)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -5245,7 +5330,8 @@ class HomeBrokerControlService(dbus.service.Object):
         ],
         start: Callable[
             [_RootRegistryAgentStartSource, QueenStartAuthorization, int, int,
-             Callable[[], None]], bool
+             Callable[[], None], RootRuntimeActivityOwnership],
+            _RootManagedAgentSession | None,
         ],
         *,
         prepare_model: Callable[
@@ -5257,6 +5343,7 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("root_agent_start_selection_invalid")
 
         probe_models = START_EVIDENCE_SOL_MODELS if prepare_model is not None else frozenset()
+        sessions = _RootManagedPoolSessions(self._host)
 
         def rank(
             candidate: DynamicTeamleadPlan | None = None,
@@ -5279,6 +5366,8 @@ class HomeBrokerControlService(dbus.service.Object):
         ) -> bool:
             initial, _ = rank()
             for plan in initial:
+                if sessions.occupied(plan.request.account_id):
+                    continue
                 require_current()
                 activity = self._host.begin_lease_or_reservation()
                 try:
@@ -5311,12 +5400,40 @@ class HomeBrokerControlService(dbus.service.Object):
                         source.require_prepared_home(deadline_ns=deadline)
                         if not source.idle_runner(self._host, deadline_ns=deadline):
                             _fail("pid1_pre_state_invalid")
-                        return start(source, proof, worker_fd, deadline, require_current)
+                        require_current()
+                        principal = self._host.begin_principal_or_agent()
+                        session = None
+                        adopted = False
+                        try:
+                            session = start(
+                                source, proof, worker_fd, deadline, require_current, principal,
+                            )
+                            if session is None:
+                                return False
+                            if (
+                                type(session) is not _RootManagedAgentSession
+                                or session.process.unit_name
+                                != agent_unit_name_for_mcs(source._binding.identity.mcs_pair)
+                                or session.thread.selection != source._binding.codex_selection
+                            ):
+                                _fail("root_agent_managed_session_unavailable")
+                            require_current()
+                            sessions.adopt(plan.request.account_id, session, principal)
+                            adopted = True
+                            return True
+                        finally:
+                            if not adopted:
+                                if type(session) is _RootManagedAgentSession:
+                                    session.close()
+                                self._host.end_principal_or_agent(principal)
                 finally:
                     self._host.end_lease_or_reservation(activity)
             return False
 
-        self.run_regular_starts(helper, start_reserved)
+        try:
+            self.run_regular_starts(helper, start_reserved)
+        finally:
+            sessions.close()
 
     def run_regular_starts(
         self,
