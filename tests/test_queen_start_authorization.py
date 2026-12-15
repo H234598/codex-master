@@ -13,13 +13,17 @@ from the_hive.native_original import NativeBindingError
 
 
 @pytest.mark.parametrize(
-    "drift", (None, "worker", "owner", "unsealed", "expired", "inheritable"),
+    "drift", (None, "worker", "owner", "unsealed", "expired", "inheritable", "label"),
 )
 def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
-    monkeypatch, drift,
+    monkeypatch, tmp_path, drift,
 ):
     peer = GatewaySocketPeer(123, 1000, 1000, 5, 6)
     issued = 100_000_000_000
+    enforce = tmp_path / "enforce"
+    enforce.write_text("1")
+    monkeypatch.setattr(grant, "_SELINUX_ENFORCE", enforce)
+    labels = {}
     with ExitStack() as held:
         # Use real Linux seals. Simulate root ownership on an unprivileged runner.
         def fstat(descriptor):
@@ -33,11 +37,17 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
         def memfd(name, flags):
             return os.memfd_create(name, flags)
 
+        def setxattr(descriptor, property_name, label):
+            assert property_name == "security.selinux"
+            assert label == b"system_u:object_r:the_hive_control_gateway_binding_t:s0\0"
+            labels[descriptor] = label
+
         monkeypatch.setattr(grant, "os", SimpleNamespace(
             geteuid=lambda: 0, fstat=fstat, memfd_create=memfd, write=os.write,
             pread=os.pread, close=os.close, MFD_CLOEXEC=os.MFD_CLOEXEC,
             MFD_ALLOW_SEALING=os.MFD_ALLOW_SEALING,
             get_inheritable=os.get_inheritable,
+            setxattr=setxattr, getxattr=lambda descriptor, _: labels[descriptor],
         ))
         monkeypatch.setattr(grant, "monotonic_ns", lambda: issued)
         if drift == "unsealed":
@@ -56,6 +66,8 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
             monkeypatch.setattr(grant, "monotonic_ns", lambda: issued + 10_000_000_000)
         elif drift == "inheritable":
             os.set_inheritable(descriptor, True)
+        elif drift == "label":
+            labels[descriptor] = b"system_u:object_r:tmpfs_t:s0\0"
         if drift is not None:
             with pytest.raises(
                 NativeBindingError, match="queen_start_authorization_invalid",
@@ -72,7 +84,10 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
 
 @pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")
 @pytest.mark.parametrize("drift", (None, "worker", "request", "fd"))
-def test_gateway_reads_only_the_connected_workers_start_scope(monkeypatch, drift):
+def test_gateway_reads_only_the_connected_workers_start_scope(
+    monkeypatch, tmp_path, drift,
+):
+    monkeypatch.setattr(grant, "_SELINUX_ENFORCE", tmp_path / "disabled")
     with ExitStack() as held:
         pid = os.getpid()
         pidfd = os.pidfd_open(pid)

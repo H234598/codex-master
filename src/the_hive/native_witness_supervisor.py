@@ -250,13 +250,14 @@ class NativeWitnessSupervisor:
             return None
         _, binding = scope
         worker = owner.process
-        identity = _live_identity(worker.pidfd, worker.pid)
-        peer = GatewaySocketPeer(
-            worker.pid, worker.uid, worker.gid, *identity,
-        )
-        return seal_queen_start_authorization(
-            binding.principal_id, binding.repository_id, peer,
-        )
+        try:
+            identity = _live_identity(worker.pidfd, worker.pid)
+            peer = GatewaySocketPeer(worker.pid, worker.uid, worker.gid, *identity)
+            return seal_queen_start_authorization(
+                binding.principal_id, binding.repository_id, peer,
+            )
+        except (NativeBindingError, OSError, ValueError):
+            return None
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.query is not None and owner.query.deadline <= time.monotonic():

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import socket
 import stat
@@ -25,6 +26,8 @@ _REQUEST_ID = re.compile(r"[a-f0-9]{32}", re.ASCII)
 _MAX_BYTES = 1024
 _LIFETIME_NS = 10_000_000_000
 _GATEWAY_REQUEST = b"qgt1"
+_SELINUX_ENFORCE = Path("/sys/fs/selinux/enforce")
+_GATEWAY_BINDING_LABEL = b"system_u:object_r:the_hive_control_gateway_binding_t:s0"
 _SEALS = (
     fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
 )
@@ -62,6 +65,15 @@ def _encode(authorization: QueenStartAuthorization) -> bytes:
     ).encode("ascii")
 
 
+def _require_gateway_binding_label(descriptor: int) -> None:
+    if (
+        _SELINUX_ENFORCE.exists()
+        and os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+        != _GATEWAY_BINDING_LABEL
+    ):
+        raise NativeBindingError("queen_start_authorization_invalid")
+
+
 def seal_queen_start_authorization(
     principal_id: str, repository_id: str, worker: GatewaySocketPeer,
 ) -> int:
@@ -77,6 +89,9 @@ def seal_queen_start_authorization(
     try:
         if os.write(descriptor, raw) != len(raw):
             raise NativeBindingError("queen_start_authorization_invalid")
+        if _SELINUX_ENFORCE.exists():
+            os.setxattr(descriptor, "security.selinux", _GATEWAY_BINDING_LABEL + b"\0")
+            _require_gateway_binding_label(descriptor)
         fcntl.fcntl(descriptor, fcntl.F_ADD_SEALS, _SEALS)
     except BaseException:
         os.close(descriptor)
@@ -95,6 +110,7 @@ def read_queen_start_authorization(
             or fcntl.fcntl(descriptor, fcntl.F_GET_SEALS) & _SEALS != _SEALS
         ):
             raise NativeBindingError("queen_start_authorization_invalid")
+        _require_gateway_binding_label(descriptor)
         info = os.fstat(descriptor)
         if (
             info.st_uid != 0 or info.st_nlink != 0 or not stat.S_ISREG(info.st_mode)

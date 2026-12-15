@@ -225,7 +225,7 @@ def test_start_authorization_uses_the_attached_queen_and_actual_worker(monkeypat
     worker = SimpleNamespace(pid=123, uid=1000, gid=1000, pidfd=5)
     requester = object(), object()
     owner = SimpleNamespace(requester=requester, process=worker)
-    samples = iter(((home, role), None))
+    samples = iter(((home, role), None, (home, role)))
 
     def observe(*attached):
         assert attached == requester
@@ -248,6 +248,14 @@ def test_start_authorization_uses_the_attached_queen_and_actual_worker(monkeypat
     monkeypatch.setattr(supervised, "_live_identity", identity)
     issue = supervised.NativeWitnessSupervisor._authorize_queen_start
     assert issue(owner) == 6 and issue(owner) is None
+
+    def deny_label(*_args):
+        raise PermissionError("could not label authorization")
+
+    monkeypatch.setattr(
+        queen_start_authorization, "seal_queen_start_authorization", deny_label,
+    )
+    assert issue(owner) is None
     owner.requester = None
     assert issue(owner) is None
 
