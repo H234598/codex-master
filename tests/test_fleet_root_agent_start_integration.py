@@ -2618,7 +2618,8 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
 
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "drift", "model_denied", "quota_expired",
-    "probe_unpublished", "start_failed",
+    "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
+    "runner_busy", "runner_busy_during_probe",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure,
@@ -2658,6 +2659,14 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     registry_path = root / "registry.json"
     _write_private_fixture(registry_path, _fleet_bytes(snapshot))
     registry = _root_store(root)
+    home_parent = tmp_path / "prepared"
+    home_parent.mkdir(mode=0o700)
+    home_name = system_bus.agent_start_home_path_for_mcs(MCS).rsplit("/", 1)[-1]
+    home_path = home_parent / home_name
+    home_path.mkdir(mode=0o700)
+    home_info, parent_info = home_path.stat(), home_parent.stat()
+    home_pin = DirectoryIdentity(home_info.st_dev, home_info.st_ino, home_info.st_mode)
+    parent_pin = DirectoryIdentity(parent_info.st_dev, parent_info.st_ino, parent_info.st_mode)
     now = datetime.now(UTC)
     usage = UsageEvidenceV2(
         tuple(
@@ -2691,6 +2700,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     probes = []
     started = []
     ended = []
+    runner_checks = []
     proof = QueenStartAuthorization("a" * 32, "queen", "repository", object(), monotonic_ns())
 
     def publish_model():
@@ -2717,10 +2727,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         identity = BrokerIdentity(
             plan.principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4,
         )
-        home = DirectoryIdentity(1, 3, 0o40700)
         pending = PendingStartBinding(
-            SPEC, snapshot.generation, plan.principal.principal_id, identity, home,
-            "e" * 64, 65534, 65534, _EXECUTABLE,
+            SPEC, snapshot.generation, plan.principal.principal_id, identity, home_pin,
+            "e" * 64, home_info.st_uid, home_info.st_gid, _EXECUTABLE,
             AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
         )
         if failure == "drift":
@@ -2739,12 +2748,20 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             usage = replace(
                 usage, accounts=(replace(usage.accounts[0], current_quota=expired), *usage.accounts[1:])
             )
+        if failure == "home_replaced":
+            replace_home()
+        parent_fd = os.open(home_parent, os.O_RDONLY | os.O_DIRECTORY)
         try:
             yield system_bus._RootRegistryAgentStartSource(
-                registry, plan.request, plan.profile_binding, pending, -1, home,
+                registry, plan.request, plan.profile_binding, pending, parent_fd, parent_pin,
             )
         finally:
+            os.close(parent_fd)
             ended.append(plan.principal.profile_id)
+
+    def replace_home():
+        home_path.rename(home_parent / "former")
+        home_path.mkdir(mode=0o700)
 
     def start(source, accepted, _worker, _deadline, require_current):
         require_current()
@@ -2758,8 +2775,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert host.snapshot().active_leases_or_reservations == 1
         assert deadline > monotonic_ns() and not ended
         probes.append(accepted.request_id)
+        if failure == "home_replaced_during_probe":
+            replace_home()
         if failure != "probe_unpublished":
             publish_model()
+
+    def idle_runner(source, checked_host, *, deadline_ns):
+        assert checked_host is host and source._selection.agent_id == first.principal_id
+        assert deadline_ns > monotonic_ns()
+        runner_checks.append(bool(probes))
+        return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
 
     def dispatch(self, _helper, operation):
         assert self is broker
@@ -2769,18 +2794,100 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         if failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
             with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
                 call()
+        elif failure in {"home_replaced", "home_replaced_during_probe"}:
+            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_home_changed"):
+                call()
+        elif failure == "runner_busy_during_probe":
+            with pytest.raises(system_bus.RootSystemBusError, match="pid1_pre_state_invalid"):
+                call()
         else:
             assert call() is (failure in {None, "already_attested"})
 
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
+    monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, prepare_model=prepare_model,
     )
     assert attempts == ["GPT2", "GPT1"]
     assert ended == ["GPT1"]
-    assert probes == ([proof.request_id] if failure in {None, "probe_unpublished", "start_failed"} else [])
+    assert probes == (
+        [proof.request_id]
+        if failure in {
+            None, "probe_unpublished", "start_failed", "home_replaced_during_probe",
+            "runner_busy_during_probe",
+        }
+        else []
+    )
     assert started == (["GPT1"] if failure in {None, "already_attested", "start_failed"} else [])
     assert host.snapshot().active_leases_or_reservations == 0
+    assert runner_checks == (
+        [] if failure == "home_replaced"
+        else [False, bool(probes)] if failure in {None, "already_attested", "start_failed", "runner_busy_during_probe"}
+        else [False]
+    )
+
+
+@pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [
+    ("inactive", "dead", False, True),
+    ("inactive", "dead", True, False),
+    ("active", "running", False, False),
+])
+def test_regular_pool_runner_requires_verified_unit_without_pending_job(
+    monkeypatch, active, substate, job_present, idle,
+):
+    host = reconciled_host()
+    runner = RootHostParticipantBinding(RootHostParticipant.RUNNER_UNITS, 7)
+    unit = system_bus.agent_unit_name_for_mcs(MCS)
+    unit_file = system_bus._Pid1UnitFileSpec(PID1_FRAGMENT, 0o644, "a" * 64, "release")
+    drop_in = system_bus._Pid1UnitFileSpec(PID1_DROP_INS[0], 0o644, "b" * 64, "host")
+    profile = system_bus._Pid1UnitFileProfile(unit, "c" * 64, unit_file, (drop_in,))
+    view = system_bus._Pid1UnitViewAttestation(
+        "00000000-0000-0000-0000-000000000001", SPEC, runner, profile, ((1, 2), (1, 3)),
+    )
+    source = object.__new__(system_bus._RootRegistryAgentStartSource)
+    source._binding = SimpleNamespace(release=SPEC, identity=SimpleNamespace(mcs_pair=MCS))
+    source._runner_view = view
+    deadline = monotonic_ns() + 2_000_000_000
+    calls = []
+
+    def manager_owner(*args, timeout):
+        assert args[3:] == ("GetNameOwner", "s", (system_bus._SYSTEMD_NAME,))
+        assert timeout > 0
+        return ":1.3"
+
+    reader = SimpleNamespace(call_blocking=manager_owner)
+
+    def check_owner(value):
+        assert value == deadline
+        calls.append("check manager")
+
+    def qualify(root, release, target_profile, mcs_pair, *, deadline_ns):
+        assert (root, release, target_profile, mcs_pair, deadline_ns) == (
+            None, SPEC, profile, MCS, deadline,
+        )
+        calls.append("qualify files")
+
+    def observer(connection, owner, checked_host, checked_runner, *, pid1_unit_view):
+        assert (connection, owner, checked_host, checked_runner, pid1_unit_view) == (
+            reader, ":1.3", host, runner, view,
+        )
+        return SimpleNamespace(_check_owner=check_owner, qualify_unit_release_pin=qualify)
+
+    def unit_state(target, observed_deadline):
+        assert (target.name, target.fragment, target.drop_ins, observed_deadline) == (
+            unit, PID1_FRAGMENT, (PID1_DROP_INS[0],), deadline,
+        )
+        calls.append("check unit state and jobs")
+        return SimpleNamespace(active=active, substate=substate, job_present=job_present)
+
+    monkeypatch.setattr(
+        system_bus._RootAgentStartAttempt, "_lease_native_system_bus",
+        staticmethod(lambda: nullcontext(reader)),
+    )
+    monkeypatch.setattr(system_bus, "_Pid1StartObserver", observer)
+    monkeypatch.setattr(system_bus, "_Pid1BootManager", lambda _: SimpleNamespace(unit_state=unit_state))
+    assert source.idle_runner(host, deadline_ns=deadline) is idle
+    assert calls == ["check manager", "qualify files", "check unit state and jobs"]
 
 
 def _start_control2(gateway, root_owner):

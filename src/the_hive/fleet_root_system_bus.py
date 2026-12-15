@@ -3339,6 +3339,8 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         binding: PendingStartBinding,
         parent_fd: int,
         parent_identity: DirectoryIdentity,
+        *,
+        runner_view: _Pid1UnitViewAttestation | None = None,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
@@ -3348,6 +3350,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._binding = binding
         self._parent_fd = parent_fd
         self._parent_identity = parent_identity
+        self._runner_view = runner_view
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -3355,6 +3358,64 @@ class _RootRegistryAgentStartSource(_NonTransferable):
 
     def lease_current_selection(self, *, deadline_ns: int) -> _ExistingReadContext:
         return _ExistingReadContext(self._current_selection(deadline_ns))
+
+    def require_plan_binding(self, plan: DynamicTeamleadPlan) -> AgentStartCodexSelection:
+        binding = self._binding
+        selection = AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
+        if (
+            self._selection != plan.request
+            or self._profile != plan.profile_binding
+            or type(binding) is not PendingStartBinding
+            or type(binding.identity) is not BrokerIdentity
+            or type(binding.snapshot_generation) is not int
+            or binding.snapshot_generation != plan.request.registry_generation
+            or type(binding.logical_principal_id) is not str
+            or binding.logical_principal_id != plan.principal.principal_id
+            or type(binding.identity.agent_id) is not str
+            or binding.identity.agent_id != plan.principal.principal_id
+            or validate_agent_start_codex_selection(binding.codex_selection) != selection
+        ):
+            _fail("root_agent_start_selection_invalid")
+        return selection
+
+    def require_prepared_home(self, *, deadline_ns: int) -> None:
+        """Check the held Home reservation with directory metadata alone."""
+        _pid1_now(deadline_ns)
+        _require_root_prepared_home(self._parent_fd, self._parent_identity, self._binding)
+        _pid1_now(deadline_ns)
+
+    def idle_runner(self, host: FleetRootRuntimeHost, *, deadline_ns: int) -> bool:
+        """Check the released Systemd unit before requesting model evidence."""
+        binding, view = self._binding, self._runner_view
+        unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+        if (
+            type(view) is not _Pid1UnitViewAttestation
+            or view.release is not binding.release
+            or view.profile.unit_name != unit
+        ):
+            _fail("pid1_unit_view_invalid")
+        with _RootAgentStartAttempt._lease_native_system_bus() as bus:
+            owner = bus.call_blocking(
+                _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner",
+                "s", (_SYSTEMD_NAME,),
+                timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+            )
+            observer = _Pid1StartObserver(
+                bus, str(owner), host, view.runner_units, pid1_unit_view=view,
+            )
+            observer._check_owner(deadline_ns)
+            observer.qualify_unit_release_pin(
+                None, binding.release, view.profile, binding.identity.mcs_pair,
+                deadline_ns=deadline_ns,
+            )
+            state = _Pid1BootManager(observer).unit_state(
+                OpenAICanaryInstalledUnit(
+                    unit, view.profile.fragment.path,
+                    tuple(item.path for item in view.profile.drop_ins),
+                ),
+                deadline_ns,
+            )
+            return (state.active, state.substate) == ("inactive", "dead") and not state.job_present
 
     @contextmanager
     def _current_selection(self, deadline_ns: int) -> Iterator[None]:
@@ -3368,28 +3429,12 @@ class _RootRegistryAgentStartSource(_NonTransferable):
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
             plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
-            codex_selection = AgentStartCodexSelection(
-                plan.request.model, plan.request.reasoning
-            )
-            binding = self._binding
-            if (
-                type(binding) is not PendingStartBinding
-                or type(binding.identity) is not BrokerIdentity
-                or type(binding.snapshot_generation) is not int
-                or binding.snapshot_generation != snapshot.generation
-                or type(binding.logical_principal_id) is not str
-                or binding.logical_principal_id != plan.principal.principal_id
-                or type(binding.identity.agent_id) is not str
-                or binding.identity.agent_id != plan.principal.principal_id
-                or validate_agent_start_codex_selection(binding.codex_selection)
-                != codex_selection
-            ):
-                _fail("root_agent_start_selection_invalid")
+            codex_selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
             _pid1_now(deadline_ns)
-            self._binding = replace(binding, codex_selection=codex_selection)
+            self._binding = replace(self._binding, codex_selection=codex_selection)
             self._owner = (os.getpid(), thread)
             self._registry_bytes = raw
             try:
@@ -5177,17 +5222,14 @@ class HomeBrokerControlService(dbus.service.Object):
                         if (
                             type(source) is not _RootRegistryAgentStartSource
                             or source._registry is not registry
-                            or source._selection != plan.request
-                            or source._profile != plan.profile_binding
                             or type(source._binding) is not PendingStartBinding
                             or source._binding.release is not self._release
-                            or source._binding.snapshot_generation != plan.request.registry_generation
-                            or source._binding.logical_principal_id != plan.principal.principal_id
-                            or source._binding.identity.agent_id != plan.principal.principal_id
-                            or validate_agent_start_codex_selection(source._binding.codex_selection)
-                            != AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
                         ):
                             _fail("root_agent_start_selection_invalid")
+                        source.require_plan_binding(plan)
+                        source.require_prepared_home(deadline_ns=deadline)
+                        if not source.idle_runner(self._host, deadline_ns=deadline):
+                            continue
                         plans, evidenced = rank(plan)
                         if plan not in plans:
                             _fail("root_agent_start_selection_invalid")
@@ -5200,6 +5242,9 @@ class HomeBrokerControlService(dbus.service.Object):
                             if not evidenced:
                                 _fail("root_agent_start_selection_invalid")
                             require_current()
+                        source.require_prepared_home(deadline_ns=deadline)
+                        if not source.idle_runner(self._host, deadline_ns=deadline):
+                            _fail("pid1_pre_state_invalid")
                         return start(source, proof, worker_fd, deadline, require_current)
                 finally:
                     self._host.end_lease_or_reservation(activity)
@@ -6237,6 +6282,30 @@ def _installed_v1_file_pins(inputs: dict) -> dict[str, _ControlReleaseHostAssetP
     return pins
 
 
+def _require_root_prepared_home(
+    parent: int, home_parent: DirectoryIdentity, binding: PendingStartBinding,
+) -> os.stat_result:
+    child_name = agent_start_home_path_for_mcs(binding.identity.mcs_pair).rsplit(
+        "/", 1
+    )[-1]
+    try:
+        parent_info = os.fstat(parent)
+        child_info = os.stat(child_name, dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        _fail("root_agent_start_home_changed")
+    for observed, pin, owner in (
+        (parent_info, home_parent, (os.geteuid(), os.getegid())),
+        (child_info, binding.home, (binding.backing_uid, binding.backing_gid)),
+    ):
+        if (
+            observed.st_mode != (stat.S_IFDIR | 0o700)
+            or DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != pin
+            or (observed.st_uid, observed.st_gid) != owner
+        ):
+            _fail("root_agent_start_home_changed")
+    return child_info
+
+
 @contextmanager
 def _lease_installed_v1_home_parent(
     root_fd: int, binding: PendingStartBinding, home_parent: DirectoryIdentity
@@ -6249,20 +6318,13 @@ def _lease_installed_v1_home_parent(
         _openat2, root_fd, "var/lib/private", _DIRECTORY_FLAGS
     ) as parent:
         with process._lease(_openat2, parent, child_name, _DIRECTORY_FLAGS) as child:
-            parent_stat, child_stat = os.fstat(parent), os.fstat(child)
-            for observed, pin, owner in (
-                (parent_stat, home_parent, (0, 0)),
-                (child_stat, binding.home, (binding.backing_uid, binding.backing_gid)),
-            ):
-                if (
-                    DirectoryIdentity(
-                        observed.st_dev, observed.st_ino, observed.st_mode
-                    )
-                    != pin
-                    or (observed.st_uid, observed.st_gid) != owner
-                ):
-                    _fail("control2_boot_activation_invalid")
-        yield parent
+            try:
+                verified = _require_root_prepared_home(parent, home_parent, binding)
+                if not os.path.samestat(os.fstat(child), verified):
+                    _fail("root_agent_start_home_changed")
+            except RootSystemBusError:
+                _fail("control2_boot_activation_invalid")
+            yield parent
 
 
 @contextmanager
