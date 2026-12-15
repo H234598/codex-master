@@ -2904,6 +2904,7 @@ def test_public_install_rejects_unavailable_or_untrusted_lifecycle_lock(
     assert not (hive / "runtime-lifecycle-journal-v2.json").exists()
 
 
+@pytest.mark.usefixtures("private_pin_host")
 @pytest.mark.parametrize(
     "crash_point",
     [
