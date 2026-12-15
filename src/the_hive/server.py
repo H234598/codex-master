@@ -41634,7 +41634,13 @@ TOOLS: list[dict[str, Any]] = [
         "description": "Start a dynamic Teamleiterin or resume a Root-bound native thread by ID. Returns only status.",
         "inputSchema": {
             "type": "object",
-            "properties": {"resume_thread_id": {"type": "string", "format": "uuid"}},
+            "properties": {
+                "resume_thread_id": {
+                    "type": "string",
+                    "description": "Canonical UUID of an existing native thread.",
+                    "maxLength": 36,
+                },
+            },
             "additionalProperties": False,
         },
     },
