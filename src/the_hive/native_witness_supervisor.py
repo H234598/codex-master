@@ -226,13 +226,12 @@ class NativeWitnessSupervisor:
             return False
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
-        if owner.pending is not None:
-            if owner.query is not None and owner.query.deadline > time.monotonic():
-                self._close_control(owner)
-                return
+        if owner.query is not None and owner.query.deadline <= time.monotonic():
             self._discard_pending(owner)
         try:
             def prepare(connection: socket.socket) -> Callable[[], None]:
+                if owner.pending is not None:
+                    raise NativeBindingError("native_witness_registration_pending")
                 stream_fd = connection.fileno()
                 self._selector.register(connection, selectors.EVENT_READ, ("register", owner))
                 return lambda: self._selector.unregister(stream_fd)
@@ -250,6 +249,7 @@ class NativeWitnessSupervisor:
         except (NativeBindingError, OSError, ValueError, KeyError):
             # offer_registration_channel already closed its end. epoll still
             # has the old selector key even after the underlying fd is closed.
+            self._discard_pending(owner)
             self._selector.unregister(descriptor)
 
     def _activate(self, owner: _Owner, connection: socket.socket) -> None:

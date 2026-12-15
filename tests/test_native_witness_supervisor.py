@@ -5,6 +5,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
@@ -12,7 +13,8 @@ from the_hive import native_witness_supervisor as supervised
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeWitnessProcess,
-    _request_registration_channel, open_registration_control_pair,
+    _HOME_OBSERVATION, _read_control, _request_registration_channel, _write_control,
+    open_registration_control_pair,
 )
 
 
@@ -98,6 +100,12 @@ def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watc
         supervisor.step(3)
         assert supervisor._owners[owner.pid].query.payload == b"R"
         assert supervisor.registration_count == 0
+        deadline = time.monotonic() + 2
+        probe_home = _HOME_OBSERVATION.pack(pinned.pid, b"fixture-home")
+        _write_control(child, b"obs2", probe_home, deadline=deadline)
+        supervisor.step(2)
+        assert _read_control(child, owner, deadline=deadline, fd_count=0, received=[]) == (b"none", probe_home)
+        assert supervisor._owners[owner.pid].query.payload == b"R"
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as stranger:
             stranger.settimeout(.2)
             stranger.connect("witness")
