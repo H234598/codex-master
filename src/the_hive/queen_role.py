@@ -195,21 +195,29 @@ def grant_queen_process_role(
         os.close(pidfd)
 
 
+def _read_process_proof(pid: int, pidfd: int, gid: int) -> dict | None:
+    with _proof_directory(create=False) as directory:
+        descriptor = os.open(_proof_name(pid, pidfd), _FILE_FLAGS, dir_fd=directory)
+        with os.fdopen(descriptor, "rb") as handle:
+            info = os.fstat(handle.fileno())
+            if not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode),
+                                                 info.st_nlink) != (0, gid, 0o440, 1):
+                return None
+            data = handle.read(_MAX_PROOF + 1)
+    proof = json.loads(data) if len(data) <= _MAX_PROOF else None
+    if isinstance(proof, dict) and set(proof) == {"issuer", "issuer_pidfs", "subject", "binding"}:
+        return proof
+    return None
+
+
 def _read_role_for_uid(home: Path, pid: int, owner_uid: int) -> QueenProcessBinding | None:
     try:
         _initial_namespace()
         gid = grp.getgrnam("the-hive-broker").gr_gid
         pidfd = os.pidfd_open(pid)
         try:
-            with _proof_directory(create=False) as directory:
-                descriptor = os.open(_proof_name(pid, pidfd), _FILE_FLAGS, dir_fd=directory)
-                with os.fdopen(descriptor, "rb") as handle:
-                    info = os.fstat(handle.fileno())
-                    if not stat.S_ISREG(info.st_mode) or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode), info.st_nlink) != (0, gid, 0o440, 1):
-                        return None
-                    data = handle.read(_MAX_PROOF + 1)
-                    proof = json.loads(data) if len(data) <= _MAX_PROOF else None
-            if not isinstance(proof, dict) or set(proof) != {"issuer", "issuer_pidfs", "subject", "binding"}:
+            proof = _read_process_proof(pid, pidfd, gid)
+            if proof is None:
                 return None
             issuer_fd = os.pidfd_open(proof["issuer"])
             try:
@@ -287,8 +295,26 @@ def hold_queen_relay_role(
         os.close(relay_fd)
 
 
-def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
-    return read_queen_process_role(home, pid=pid) is not None
+def queen_role_published(home: Path, *, pid: int) -> bool:
+    """Synchronize relay startup with the Root grant without reading protected proc data."""
+    try:
+        _initial_namespace()
+        gid = grp.getgrnam("the-hive-broker").gr_gid
+        with ExitStack() as held:
+            pidfd = os.pidfd_open(pid)
+            held.callback(os.close, pidfd)
+            proof = _read_process_proof(pid, pidfd, gid)
+            if proof is None:
+                return False
+            subject = proof["subject"]
+            issuer = os.pidfd_open(proof["issuer"])
+            held.callback(os.close, issuer)
+            return (subject["pid"] == pid and subject["pidfs"] == list(pidfs_identity(pidfd))
+                    and subject["uid"] == os.geteuid() and subject["home"] == str(home)
+                    and proof["issuer_pidfs"] == list(pidfs_identity(issuer))
+                    and _alive(issuer) and _alive(pidfd))
+    except (OSError, KeyError, TypeError, ValueError, RecursionError, LauncherError, QueenRuntimeError):
+        return False
 
 
 def observe_supervised_queen_home(requester: NativeMcpRequester, connection: socket.socket) -> Path | None:

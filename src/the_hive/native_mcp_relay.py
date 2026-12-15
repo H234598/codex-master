@@ -148,7 +148,7 @@ def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int =
 
 
 def _await_queen_role() -> bool:
-    from the_hive.queen_role import has_queen_process_role
+    from the_hive.queen_role import queen_role_published
     from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT
 
     raw = os.environ.get("CODEX_HOME")
@@ -163,7 +163,7 @@ def _await_queen_role() -> bool:
         poll = select.poll()
         poll.register(descriptor, select.POLLIN)
         deadline = time.monotonic() + 5.0
-        while not has_queen_process_role(home, pid=parent):
+        while not queen_role_published(home, pid=parent):
             if os.getppid() != parent or time.monotonic() >= deadline or poll.poll(50):
                 return False
         return os.getppid() == parent and not poll.poll(0)

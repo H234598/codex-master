@@ -119,13 +119,33 @@ def test_isolated_queen_relay_waits_for_its_root_role(tmp_path, monkeypatch):
         observed.append((candidate, pid))
         return len(observed) == 2
 
-    monkeypatch.setattr(queen_role, "has_queen_process_role", role)
+    monkeypatch.setattr(queen_role, "queen_role_published", role)
     monkeypatch.setenv("CODEX_HOME", str(home))
     assert native_mcp_relay._await_queen_role()
     assert observed == [(home, os.getppid())] * 2
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other"))
     assert native_mcp_relay._await_queen_role()
     assert len(observed) == 2
+
+
+def test_relay_waits_on_the_root_grant_without_authorizing_the_queen(monkeypatch, tmp_path):
+    home = tmp_path / "Queen1/codex-home"
+    pid = os.getpid()
+    process = os.pidfd_open(pid)
+    try:
+        identity = list(queen_role.pidfs_identity(process))
+    finally:
+        os.close(process)
+    proof = {"issuer": pid, "issuer_pidfs": identity,
+             "subject": {"pid": pid, "pidfs": identity, "uid": os.geteuid(), "home": str(home)}}
+    monkeypatch.setattr(queen_role, "_initial_namespace", Mock())
+    monkeypatch.setattr(queen_role.grp, "getgrnam", Mock(return_value=SimpleNamespace(gr_gid=965)))
+    monkeypatch.setattr(queen_role, "_read_process_proof", Mock(return_value=proof))
+    monkeypatch.setattr(queen_role, "_observe", Mock(side_effect=PermissionError("protected proc data")))
+    assert queen_role.queen_role_published(home, pid=pid)
+    assert not queen_role.queen_role_published(home.with_name("other"), pid=pid)
+    proof["issuer_pidfs"] = [1, 0]
+    assert not queen_role.queen_role_published(home, pid=pid)
 
 
 def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, monkeypatch, capsys):
