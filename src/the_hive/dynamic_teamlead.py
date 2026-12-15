@@ -22,7 +22,6 @@ from .fleet_home_broker_protocol import (
 from .fleet_registry import (
     AuthKind,
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
-    DYNAMIC_TEAMLEAD_SOL_MODELS,
     FleetAccountV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -30,6 +29,7 @@ from .fleet_registry import (
     Provider,
     RunnerKind,
     SecretState,
+    is_dynamic_teamlead_sol_model,
 )
 
 
@@ -191,8 +191,7 @@ def prepare_dynamic_teamlead(
     ):
         _fail(DynamicTeamleadCode.PROFILE_IDENTITY_MISMATCH)
     if (
-        type(selected.model) is not str
-        or selected.model not in DYNAMIC_TEAMLEAD_SOL_MODELS
+        not is_dynamic_teamlead_sol_model(selected.model)
         or type(selected.reasoning) is not str
         or selected.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
         or principal.class_id != "teamleiterin"

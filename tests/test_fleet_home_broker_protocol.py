@@ -727,7 +727,7 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     )
 
 
-@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol"))
+@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol", "gpt-12.14-sol"))
 @pytest.mark.parametrize("reasoning", ("low", "medium", "high", "xhigh"))
 def test_private_envelope_preserves_the_exact_codex_effort(model, reasoning):
     envelope = agent_start_envelope(
@@ -756,6 +756,8 @@ def test_private_envelope_preserves_the_exact_codex_effort(model, reasoning):
         {"model": "gpt-6.1-terra", "reasoning": "low"},
         {"model": "gpt-6-luna", "reasoning": "low"},
         {"model": "sol", "reasoning": "low"},
+        {"model": "gpt-6.2-sol-preview", "reasoning": "low"},
+        {"model": "gpt-6.2-sol\n", "reasoning": "low"},
     ),
 )
 def test_private_envelope_requires_a_closed_codex_selection(selection):

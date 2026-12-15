@@ -13,7 +13,7 @@ from the_hive.fleet_control_release_v2 import (
 from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_registry import (
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
-    DYNAMIC_TEAMLEAD_SOL_MODELS,
+    is_dynamic_teamlead_sol_model,
 )
 
 
@@ -707,7 +707,7 @@ def validate_agent_start_codex_selection(value: object) -> AgentStartCodexSelect
     ):
         _fail(ChpbValidationCode.INVALID_TYPE)
     if (
-        value.model not in DYNAMIC_TEAMLEAD_SOL_MODELS
+        not is_dynamic_teamlead_sol_model(value.model)
         or value.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
     ):
         _fail(ChpbValidationCode.INVALID_FIELD)

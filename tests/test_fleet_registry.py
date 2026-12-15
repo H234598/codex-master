@@ -1400,7 +1400,7 @@ def test_registry_schema_rejects_v1_provider_runner_regressions_and_invalid_v2_t
     v2 = load_fixture("fleet-registry-v2.json")
     assert not list(validator.iter_errors(v2))
     principal = v2["runtime_principals"][0]
-    for model in (*sorted(fleet_registry.DYNAMIC_TEAMLEAD_SOL_MODELS), "gpt-5.6-terra"):
+    for model in ("gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol", "gpt-12.14-sol", "gpt-5.6-terra"):
         for reasoning in (*fleet_registry.DYNAMIC_TEAMLEAD_REASONING_LEVELS, "max"):
             principal.update(model=model, reasoning=reasoning)
             expected = reasoning != "max" and (model != "gpt-5.6-terra" or reasoning == "xhigh")
@@ -1410,6 +1410,11 @@ def test_registry_schema_rejects_v1_provider_runner_regressions_and_invalid_v2_t
             else:
                 with pytest.raises(FleetValidationError):
                     normalize_fleet_document(v2)
+    for model in ("sol", "gpt-6.2-terra", "gpt-6.2-sol-preview", "gpt-6.2-sol\n"):
+        principal.update(model=model, reasoning="low")
+        assert not validator.is_valid(v2)
+        with pytest.raises(FleetValidationError):
+            normalize_fleet_document(v2)
     v2 = load_fixture("fleet-registry-v2.json")
     v2["series"][0]["members"][0]["model_override"] = ""
     assert list(validator.iter_errors(v2))
