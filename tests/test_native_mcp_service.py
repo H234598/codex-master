@@ -22,18 +22,29 @@ class NativeMcpServiceTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary, patch.object(os, "fstat", as_root):
             directory = Path(temporary) / "the-hive"
             lock = directory / ".native-mcp-owner.lock"
-            with _hold_native_listener_owner(directory):
-                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
-                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
-                with self.assertRaisesRegex(NativeBindingError, "socket_busy"):
-                    with _hold_native_listener_owner(directory):
-                        self.fail("second owner acquired the lock")
+            previous_umask = os.umask(0o077)
+            try:
+                with _hold_native_listener_owner(directory):
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                    self.assertEqual(os.umask(0o077), 0o077)
+                    with self.assertRaisesRegex(NativeBindingError, "socket_busy"):
+                        with _hold_native_listener_owner(directory):
+                            self.fail("second owner acquired the lock")
+            finally:
+                os.umask(previous_umask)
 
             alias = Path(temporary) / "alias"
             alias.symlink_to(directory, target_is_directory=True)
             with self.assertRaisesRegex(NativeBindingError, "socket_directory"):
                 with _hold_native_listener_owner(alias):
                     self.fail("owner opened a symlinked directory")
+            inaccessible = Path(temporary) / "inaccessible"
+            inaccessible.mkdir(mode=0o700)
+            with self.assertRaisesRegex(NativeBindingError, "socket_directory"):
+                with _hold_native_listener_owner(inaccessible):
+                    self.fail("owner accepted a directory that clients cannot traverse")
+            self.assertEqual(stat.S_IMODE(inaccessible.stat().st_mode), 0o700)
 
     def test_pins_release_until_both_listeners_are_ready(self):
         from contextlib import contextmanager, nullcontext

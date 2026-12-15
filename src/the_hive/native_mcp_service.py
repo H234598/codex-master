@@ -41,12 +41,15 @@ def _managed_g5_slice(uid: int) -> str:
 
 @contextmanager
 def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
-    created = False
+    # Startup is single-threaded here. Publish the traversable directory in one
+    # syscall, then restore the private service mask before opening the lock.
+    previous_umask = os.umask(0o022)
     try:
-        directory.mkdir(mode=0o700)
-        created = True
-    except FileExistsError:
-        pass
+        directory.mkdir(mode=0o755, exist_ok=True)
+    except OSError as exc:
+        raise NativeBindingError("native_mcp_service_socket_directory") from exc
+    finally:
+        os.umask(previous_umask)
     try:
         directory_fd = os.open(
             directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -55,11 +58,8 @@ def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
         raise NativeBindingError("native_mcp_service_socket_directory") from exc
     try:
         base = os.fstat(directory_fd)
-        if base.st_uid != 0 or base.st_mode & 0o022:
+        if base.st_uid != 0 or base.st_mode & 0o022 or not base.st_mode & stat.S_IXOTH:
             raise NativeBindingError("native_mcp_service_socket_directory")
-        if created:
-            # The service umask is private, but the client must reach the sockets.
-            os.fchmod(directory_fd, 0o755)
         descriptor = os.open(
             ".native-mcp-owner.lock",
             os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,

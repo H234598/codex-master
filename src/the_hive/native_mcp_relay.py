@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 import os
 from pathlib import Path
 import select
@@ -43,6 +44,71 @@ def open_root_mcp_stream(path: Path = ROOT_MCP_SOCKET, *, timeout: float = 5) ->
         yield connection
 
 
+@dataclass(slots=True)
+class _RelayFlow:
+    upstream: bytearray = field(default_factory=bytearray)
+    downstream: bytearray = field(default_factory=bytearray)
+    input_eof: bool = False
+    write_closed: bool = False
+    peer_eof: bool = False
+    peer_failed: bool = False
+
+    @property
+    def finished(self) -> bool:
+        return self.write_closed and self.peer_eof and not self.downstream
+
+    def finish_input(self, connection: socket.socket) -> None:
+        if self.input_eof and not self.upstream and not self.write_closed:
+            try:
+                connection.shutdown(socket.SHUT_WR)
+            except (BrokenPipeError, ConnectionResetError):
+                self.peer_failed = True
+            self.write_closed = True
+
+    def poll(self, in_fd: int, out_fd: int, channel: int) -> list[tuple[int, int]]:
+        poll = select.poll()
+        if not self.input_eof and len(self.upstream) < _BUFFER_BYTES:
+            poll.register(in_fd, select.POLLIN)
+        if self.downstream:
+            poll.register(out_fd, select.POLLOUT)
+        events = 0
+        if not self.peer_eof and len(self.downstream) < _BUFFER_BYTES:
+            events |= select.POLLIN
+        if self.upstream:
+            events |= select.POLLOUT
+        # A half-open socket can still report a later full close.
+        if events or not self.write_closed:
+            poll.register(channel, events)
+        return poll.poll()
+
+    def _peer_closed(self, *, failed: bool) -> None:
+        self.input_eof = self.write_closed = True
+        self.upstream.clear()
+        self.peer_failed |= failed
+
+    def advance_peer(self, connection: socket.socket, status: int) -> None:
+        terminal = status & (select.POLLHUP | select.POLLERR)
+        if terminal:
+            self._peer_closed(failed=bool(status & select.POLLERR))
+        if (
+            not self.peer_eof
+            and len(self.downstream) < _BUFFER_BYTES
+            and (status & select.POLLIN or terminal)
+        ):
+            try:
+                block = connection.recv(_BUFFER_BYTES - len(self.downstream))
+            except ConnectionResetError:
+                self._peer_closed(failed=True)
+                block = b""
+            self.peer_eof = not block
+            self.downstream.extend(block)
+        if self.upstream and status & select.POLLOUT:
+            try:
+                del self.upstream[:connection.send(self.upstream)]
+            except (BrokenPipeError, ConnectionResetError):
+                self._peer_closed(failed=True)
+
+
 def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int = 1) -> None:
     """Forward bytes both ways, with bounded buffering and independent EOF."""
     channel = connection.fileno()
@@ -50,71 +116,29 @@ def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int =
         raise NativeBindingError("native_mcp_relay_descriptors")
     blocking = (os.get_blocking(in_fd), os.get_blocking(out_fd))
     timeout = connection.gettimeout()
-    upstream, downstream = bytearray(), bytearray()
-    input_eof = write_closed = peer_eof = peer_failed = False
+    flow = _RelayFlow()
     try:
         os.set_blocking(in_fd, False)
         os.set_blocking(out_fd, False)
         connection.setblocking(False)
-        while not (write_closed and peer_eof and not downstream):
-            if input_eof and not upstream and not write_closed:
-                try:
-                    connection.shutdown(socket.SHUT_WR)
-                except (BrokenPipeError, ConnectionResetError):
-                    peer_failed = True
-                write_closed = True
-                if peer_eof and not downstream:
-                    break
-            poll = select.poll()
-            if not input_eof and len(upstream) < _BUFFER_BYTES:
-                poll.register(in_fd, select.POLLIN)
-            if downstream:
-                poll.register(out_fd, select.POLLOUT)
-            events = 0
-            if not peer_eof and len(downstream) < _BUFFER_BYTES:
-                events |= select.POLLIN
-            if upstream:
-                events |= select.POLLOUT
-            # Keep observing a write-half-open socket for a later full close.
-            # Once closed, wait for downstream capacity before draining it again.
-            if events or not write_closed:
-                poll.register(channel, events)
-            for fd, status in poll.poll():
+        while not flow.finished:
+            for fd, status in flow.poll(in_fd, out_fd, channel):
                 if status & select.POLLNVAL or (fd != channel and status & select.POLLERR):
                     raise NativeBindingError("native_mcp_relay_io")
                 try:
                     if fd == in_fd:
-                        if not input_eof:
-                            block = os.read(in_fd, _BUFFER_BYTES - len(upstream))
-                            input_eof = not block
-                            upstream.extend(block)
+                        if not flow.input_eof:
+                            block = os.read(in_fd, _BUFFER_BYTES - len(flow.upstream))
+                            flow.input_eof = not block
+                            flow.upstream.extend(block)
                     elif fd == out_fd:
-                        del downstream[:os.write(out_fd, downstream)]
+                        del flow.downstream[:os.write(out_fd, flow.downstream)]
                     else:
-                        terminal = status & (select.POLLHUP | select.POLLERR)
-                        if terminal:
-                            input_eof = write_closed = True
-                            upstream.clear()
-                            peer_failed |= bool(status & select.POLLERR)
-                        if (not peer_eof and len(downstream) < _BUFFER_BYTES
-                                and (status & select.POLLIN or terminal)):
-                            try:
-                                block = connection.recv(_BUFFER_BYTES - len(downstream))
-                            except ConnectionResetError:
-                                block = b""
-                                peer_failed = input_eof = write_closed = True
-                                upstream.clear()
-                            peer_eof = not block
-                            downstream.extend(block)
-                        if upstream and status & select.POLLOUT:
-                            try:
-                                del upstream[:connection.send(upstream)]
-                            except (BrokenPipeError, ConnectionResetError):
-                                peer_failed = input_eof = write_closed = True
-                                upstream.clear()
+                        flow.advance_peer(connection, status)
                 except BlockingIOError:
                     continue
-        if peer_failed:
+            flow.finish_input(connection)
+        if flow.peer_failed:
             raise NativeBindingError("native_mcp_relay_io")
     finally:
         connection.settimeout(timeout)
