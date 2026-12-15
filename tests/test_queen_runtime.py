@@ -2,13 +2,16 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
 import subprocess
+import tomllib
 from types import SimpleNamespace
 
 import pytest
 
 from the_hive import server
+from the_hive import native_mcp_relay, queen_launch, queen_role, queen_runtime
 from the_hive.queen_runtime import (
     QueenRuntimeError,
     QueenRuntimeHomeManager,
@@ -43,6 +46,48 @@ def test_materialized_home_is_private_bound_and_monotonic(tmp_path: Path) -> Non
     # The counter is durable; a restart cannot reuse a retired home name.
     second = materialize(manager(tmp_path), generation=2)
     assert second.path.name == "Queen2"
+
+
+def test_queen_launch_configuration_pins_the_native_relay_without_replacing_a_config(tmp_path):
+    release = tmp_path / "runtime"
+    generation = "a" * 40
+    digest = "sha256:" + "b" * 64
+    config = queen_launch._queen_configuration(release, generation, digest)
+    parsed = tomllib.loads(config.decode())
+    assert parsed["cli_auth_credentials_store"] == "file"
+    assert parsed["mcp_servers"]["the_hive"] == {
+        "command": str(release / "generations" / generation / "bin/the-hive-mcp"),
+        "args": [str(release), generation, digest, "--native-supervised-mcp"],
+    }
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+            queen_launch._ensure_configuration(descriptor, b"other config", os.geteuid(), os.getegid())
+    finally:
+        os.close(descriptor)
+    assert (tmp_path / "config.toml").read_bytes() == config
+
+
+def test_isolated_queen_relay_waits_for_its_root_role(tmp_path, monkeypatch):
+    root = tmp_path / "Queens"
+    home = root / "Queen1" / "codex-home"
+    home.mkdir(parents=True)
+    monkeypatch.setattr(queen_runtime, "DEFAULT_QUEEN_HOME_ROOT", root)
+    observed = []
+
+    def role(candidate, *, pid):
+        observed.append((candidate, pid))
+        return len(observed) == 2
+
+    monkeypatch.setattr(queen_role, "has_queen_process_role", role)
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    assert native_mcp_relay._await_queen_role()
+    assert observed == [(home, os.getppid())] * 2
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "other"))
+    assert native_mcp_relay._await_queen_role()
+    assert len(observed) == 2
 
 
 def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:

@@ -12,6 +12,7 @@ import socket
 import stat
 import struct
 import sys
+import time
 
 from the_hive.native_original import NativeBindingError
 
@@ -146,9 +147,35 @@ def relay_mcp_stream(connection: socket.socket, *, in_fd: int = 0, out_fd: int =
         os.set_blocking(out_fd, blocking[1])
 
 
+def _await_queen_role() -> bool:
+    from the_hive.queen_role import has_queen_process_role
+    from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT
+
+    raw = os.environ.get("CODEX_HOME")
+    if not raw:
+        return True
+    home = Path(raw).resolve()
+    if not home.is_relative_to(DEFAULT_QUEEN_HOME_ROOT.resolve()):
+        return True
+    parent = os.getppid()
+    descriptor = os.pidfd_open(parent)
+    try:
+        poll = select.poll()
+        poll.register(descriptor, select.POLLIN)
+        deadline = time.monotonic() + 5.0
+        while not has_queen_process_role(home, pid=parent):
+            if os.getppid() != parent or time.monotonic() >= deadline or poll.poll(50):
+                return False
+        return os.getppid() == parent and not poll.poll(0)
+    finally:
+        os.close(descriptor)
+
+
 def serve_supervised_mcp_stdio() -> int:
     """Use only the configured root endpoint, with no legacy fallback."""
     try:
+        if not _await_queen_role():
+            raise NativeBindingError("queen_process_role_unconfirmed")
         with open_root_mcp_stream() as connection:
             relay_mcp_stream(connection)
     except (NativeBindingError, OSError):

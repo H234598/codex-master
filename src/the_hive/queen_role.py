@@ -42,6 +42,12 @@ def _inode(info: os.stat_result) -> list[int]:
     return [info.st_dev, info.st_ino]
 
 
+def _alive(pidfd: int) -> bool:
+    poll = select.poll()
+    poll.register(pidfd, select.POLLIN)
+    return not poll.poll(0)
+
+
 def _initial_namespace() -> None:
     for kind in ("uid", "gid"):
         if _bounded(Path(f"/proc/self/{kind}_map"), 256).split() != [b"0", b"0", b"4294967295"]:
@@ -80,9 +86,7 @@ def _proof_directory(*, create: bool) -> Iterator[int]:
 def _observe(pid: int, pidfd: int, home: Path, session_id: str, gid: int) -> dict[str, object]:
     if str(UUID(session_id)) != session_id or home.resolve(strict=True) != home:
         _deny()
-    poll = select.poll()
-    poll.register(pidfd, select.POLLIN)
-    if poll.poll(0):
+    if not _alive(pidfd):
         _deny()
     proc = Path("/proc") / str(pid)
     status = dict(line.split(b":", 1) for line in _bounded(proc / "status", 32768).splitlines() if b":" in line)
@@ -109,7 +113,7 @@ def _observe(pid: int, pidfd: int, home: Path, session_id: str, gid: int) -> dic
         "home": str(home), "home_inode": _inode(home_info), "argv_sha256": hashlib.sha256(command).hexdigest(),
         "executable": _inode((proc / "exe").stat()), "auth": list(_metadata(auth)), "session_id": session_id,
     }
-    if poll.poll(0):
+    if not _alive(pidfd):
         _deny()
     return claim
 
@@ -135,9 +139,15 @@ def grant_queen_process_role(
                 or subject["home_inode"] != [lease.home.dev, lease.home.ino]
                 or subject["auth"] != list(lease.auth_fingerprint)):
             _deny()
+        issuer = os.getpid()
+        issuer_fd = os.pidfd_open(issuer)
+        try:
+            record = {"issuer": issuer, "issuer_pidfs": list(pidfs_identity(issuer_fd)), "subject": subject}
+        finally:
+            os.close(issuer_fd)
         with _proof_directory(create=True) as directory:
             name = _proof_name(pid, pidfd)
-            data = (json.dumps(subject, sort_keys=True) + "\n").encode()
+            data = (json.dumps(record, sort_keys=True) + "\n").encode()
             descriptor = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
                                  0o600, dir_fd=directory)
             try:
@@ -176,8 +186,16 @@ def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
                         return False
                     data = handle.read(_MAX_PROOF + 1)
                     proof = json.loads(data) if len(data) <= _MAX_PROOF else None
-            return (isinstance(proof, dict) and proof == _observe(pid, pidfd, home, proof["session_id"], gid)
-                    and proof["uid"] == os.geteuid())
+            if not isinstance(proof, dict) or set(proof) != {"issuer", "issuer_pidfs", "subject"}:
+                return False
+            issuer_fd = os.pidfd_open(proof["issuer"])
+            try:
+                subject = proof["subject"]
+                return (proof["issuer_pidfs"] == list(pidfs_identity(issuer_fd)) and _alive(issuer_fd)
+                        and subject == _observe(pid, pidfd, home, subject["session_id"], gid)
+                        and subject["uid"] == os.geteuid() and _alive(issuer_fd))
+            finally:
+                os.close(issuer_fd)
         finally:
             os.close(pidfd)
     except (OSError, KeyError, TypeError, ValueError, RecursionError, LauncherError, QueenRuntimeError):

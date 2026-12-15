@@ -45,13 +45,14 @@ class QueenResumeSource:
     device: int
     inode: int
 
-    def revalidate(self) -> None:
+    def revalidate(self, *, owner_uid: int | None = None) -> None:
         info = self.path.lstat()
+        uid = os.geteuid() if owner_uid is None else owner_uid
         if (
             self.path.resolve(strict=True) != self.path
             or not self.path.name.endswith(f"-{self.session_id}.jsonl")
             or not stat.S_ISREG(info.st_mode)
-            or info.st_uid != os.geteuid()
+            or info.st_uid != uid
             or info.st_mode & 0o022
             or (info.st_dev, info.st_ino) != (self.device, self.inode)
         ):
@@ -230,8 +231,10 @@ class QueenRuntimeHomeManager:
         return entry
 
     @staticmethod
-    def _resume_link(codex_home: Path, source: QueenResumeSource, *, create: bool) -> None:
-        source.revalidate()
+    def _resume_link(
+        codex_home: Path, source: QueenResumeSource, *, create: bool, owner_uid: int | None = None,
+    ) -> None:
+        source.revalidate(owner_uid=owner_uid)
         relative = source.relative_path
         if (relative.is_absolute() or len(relative.parts) != 4 or ".." in relative.parts
                 or source.path.name != relative.name):
@@ -243,7 +246,7 @@ class QueenRuntimeHomeManager:
         if (destination.parent.resolve(strict=True) != destination.parent
                 or destination.readlink() != source.path):
             raise QueenRuntimeError("queen_resume_link_changed")
-        source.revalidate()
+        source.revalidate(owner_uid=owner_uid)
 
     def _existing_home(
         self,
