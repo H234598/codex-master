@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Iterator, Mapping
 from contextlib import ExitStack, contextmanager
 import fcntl
+import grp
 from hashlib import sha256
 import json
 import os
@@ -13,6 +14,7 @@ import socket
 import subprocess
 import sys
 
+from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.native_mcp_bootstrap import verify_protected_mcp_view
 from the_hive.native_codex_payload import NativeCodexPayload
 from the_hive.native_original import NativeBindingError
@@ -20,6 +22,7 @@ from the_hive.native_owner_witness import (
     NativeMcpRequester, NativeWitnessProcess, open_registration_control_pair,
 )
 from the_hive.native_witness_supervisor import McpOwnerLauncher
+from the_hive.queen_role import _NATIVE_MCP_PEER_PREFIX, observe_supervised_queen_home
 
 _BOOTSTRAP = "src/the_hive/native_mcp_bootstrap.py"
 _ENVIRONMENT_KEYS = frozenset({
@@ -100,12 +103,17 @@ def prepare_protected_mcp_launcher(
             if requester.process.uid != uid or os.getpid() != credentials[0]:
                 raise NativeBindingError("native_mcp_worker_target")
             requester.revalidate(connection)
+            queen_home = observe_supervised_queen_home(requester, connection)
+            worker_groups = groups
+            if queen_home is not None:
+                broker_group = grp.getgrnam("the-hive-broker").gr_gid
+                worker_groups = tuple(dict.fromkeys((*groups, broker_group)))
             with ExitStack() as child_lifetime:
                 control, child_control = open_registration_control_pair()
                 child_lifetime.enter_context(control)
                 child_lifetime.enter_context(child_control)
                 spec = dict(image=str(image), private_origin=str(private_origin),
-                            manifest_digest=manifest_digest, uid=uid, gid=gid, groups=groups,
+                            manifest_digest=manifest_digest, uid=uid, gid=gid, groups=worker_groups,
                             supervisor_credentials=credentials, supervisor_pidfd=supervisor_pidfd,
                             registration_control_fd=child_control.fileno(),
                             requester_connection_fd=connection.fileno(), bootstrap_fd=bootstrap,
@@ -128,6 +136,18 @@ def prepare_protected_mcp_launcher(
                 child_control.close()
                 pidfd = os.pidfd_open(worker.pid)
                 child_lifetime.callback(os.close, pidfd)
+                if queen_home is not None:
+                    if observe_supervised_queen_home(requester, connection) != queen_home:
+                        raise NativeBindingError("native_mcp_queen_role_changed")
+                    # The boot owner can reconcile the relay with the actual Gateway
+                    # client. PID values alone cannot identify either process.
+                    observation = {
+                        "relay_pid": requester.process.pid,
+                        "relay_pidfs": pidfs_identity(requester.process.pidfd),
+                        "worker_pid": worker.pid,
+                        "worker_pidfs": pidfs_identity(pidfd),
+                    }
+                    print(_NATIVE_MCP_PEER_PREFIX + json.dumps(observation, sort_keys=True), flush=True)
                 yield control, NativeWitnessProcess(worker.pid, uid, gid, pidfd)
 
         yield launch

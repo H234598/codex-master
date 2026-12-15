@@ -707,6 +707,10 @@ class NativeLaunchRegistrar:
             return None
         return self.open_channel.observe_codex_home(pid, home)
 
+    def observe_queen_home(self, pid: int, home: Path) -> bool:
+        return (type(self.open_channel) is NativeRegistrationChannelFactory
+                and self.open_channel.observe_queen_home(pid, home))
+
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return (type(self.open_channel) is NativeRegistrationChannelFactory
                 and self.open_channel.observe_codex_pane(original_pid, pane_pid, home))
@@ -846,6 +850,7 @@ def offer_registration_channel(
     control: socket.socket, *, owner: NativeWitnessProcess,
     observe_home: Callable[[int, bytes], bool | None] | None = None,
     observe_pane: Callable[[int, bytes], bool] | None = None,
+    observe_queen: Callable[[int, bytes], bool] | None = None,
     prepare: Callable[[socket.socket], Callable[[], None]] | None = None,
     wait: bool = True,
 ) -> socket.socket | None:
@@ -869,6 +874,10 @@ def offer_registration_channel(
             matched = observe_pane(*_PANE_OBSERVATION.unpack(nonce))
             _write_control(control, b"pane" if matched else b"none", nonce, deadline=deadline,
                            wait=wait)
+            return None
+        if phase == b"qen1":
+            matched = observe_queen is not None and observe_queen(*_HOME_OBSERVATION.unpack(nonce))
+            _write_control(control, b"qeen" if matched else b"none", nonce, deadline=deadline, wait=wait)
             return None
         if phase != b"reg2":
             raise NativeBindingError("native_witness_control_binding")
@@ -959,6 +968,11 @@ class NativeRegistrationChannelFactory:
             return None
         phase = self._observe_process(b"obs2", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid)
         return {b"home": True, b"othr": False}.get(phase)
+
+    def observe_queen_home(self, pid: int, home: Path) -> bool:
+        if type(pid) is not int or not 0 < pid < 2**31 or not home.is_absolute():
+            return False
+        return self._observe_process(b"qen1", _HOME_OBSERVATION.pack(pid, _home_observation_token(home)), pid) == b"qeen"
 
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         if not home.is_absolute() or not all(

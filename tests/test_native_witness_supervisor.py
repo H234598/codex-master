@@ -182,3 +182,30 @@ def test_one_requester_cannot_occupy_multiple_witness_slots(tmp_path, monkeypatc
         assert connect().recv(1) == b""
         connect()
         assert [item.requester for item in supervisor._witnesses.values()] == [first, other]
+
+
+def test_queen_observation_is_limited_to_the_attached_requester(monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from the_hive import queen_role
+    from the_hive.native_owner_witness import _home_observation_token
+
+    home = Path("/home/approved/codex-home")
+    requester = SimpleNamespace(process=SimpleNamespace(pid=123))
+    connection = object()
+    owner = SimpleNamespace(requester=(requester, connection))
+    observed = []
+
+    def observe(peer, accepted):
+        observed.append((peer, accepted))
+        return home
+
+    monkeypatch.setattr(queen_role, "observe_supervised_queen_home", observe)
+    check = supervised.NativeWitnessSupervisor._observe_queen
+    assert not check(owner, 456, _home_observation_token(home))
+    assert observed == []
+    assert not check(owner, 123, _home_observation_token(home.parent / "foreign"))
+    assert check(owner, 123, _home_observation_token(home))
+    assert observed == [(requester, connection), (requester, connection)]
+    owner.requester = None
+    assert not check(owner, 123, _home_observation_token(home))

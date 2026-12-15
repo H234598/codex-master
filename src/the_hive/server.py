@@ -13,7 +13,7 @@ import contextlib
 import contextvars
 import ctypes
 import datetime as _dt
-from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
+from dataclasses import asdict, dataclass, field as dataclass_field, replace as dataclass_replace
 import errno
 import functools
 import fcntl
@@ -416,7 +416,6 @@ if TYPE_CHECKING:
     from the_hive.hive.principals import Principal
     from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
-    from the_hive.queen_role import QueenProcessBinding
     from the_hive.usage_snapshot import PoolAuthorityV2
 
 
@@ -4083,21 +4082,22 @@ def _supervised_mcp_home(
 
 def _queen_process_role_for_mcp(
     home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
-) -> QueenProcessBinding | None:
+) -> bool:
     from the_hive.native_original import NativeBindingError
+    from the_hive.native_owner_dispatch import current_native_owner
     from the_hive.queen_role import read_queen_process_role
 
     if requester is None:
-        return read_queen_process_role(home)
+        return read_queen_process_role(home) is not None
     proof, connection = requester
     try:
         proof.revalidate(connection)
-        parent = int(read_proc_status(Path("/proc") / str(proof.process.pid)).get("PPid", "0"))
-        binding = read_queen_process_role(home, pid=parent) if parent > 0 else None
+        registrar = current_native_owner().registrar
+        role = registrar is not None and registrar.observe_queen_home(proof.process.pid, home)
         proof.revalidate(connection)
-        return binding
-    except (NativeBindingError, OSError, ValueError):
-        return None
+        return role
+    except (NativeBindingError, OSError, RuntimeError):
+        return False
 
 
 def master_tool_access_status() -> dict[str, Any]:
@@ -4108,7 +4108,7 @@ def master_tool_access_status() -> dict[str, Any]:
         role = (
             "koenigin" if peer_home is not None and normalized_compare_path(peer_home) == home
             and not _is_codex_usage_profile_home(home) and not _is_codex_usage_profile_home(peer_home)
-            and _queen_process_role_for_mcp(home, requester) is not None else None
+            and _queen_process_role_for_mcp(home, requester) else None
         )
         return _master_role_status(role)
 
@@ -44528,19 +44528,26 @@ def _queen_starter_cli(argv: list[str]) -> int:
     process = parser.add_mutually_exclusive_group()
     process.add_argument("--codex-pid", type=int)
     process.add_argument("--relay-pid", type=int)
+    parser.add_argument("--gateway-peer", action="store_true", help="inspect the Root-supervised Gateway client")
     args = parser.parse_args(argv)
     if args.action == "inspect-role":
-        from the_hive.queen_role import hold_queen_relay_role, inspect_queen_process_role
+        from the_hive.queen_role import hold_queen_gateway_peer, hold_queen_relay_role, inspect_queen_process_role
 
         pid = args.relay_pid if args.relay_pid is not None else args.codex_pid
         if not (args.principal and args.repo and args.profile and args.resume_session
                 and args.execution_home and args.execution_home.is_absolute() and pid and pid > 0):
             parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and a process PID")
+        if args.gateway_peer and args.relay_pid is None:
+            parser.error("--gateway-peer requires --relay-pid")
         proof = None
+        gateway_peer = None
         try:
             if _is_isolated_queen_home(args.execution_home):
                 if args.relay_pid is None:
                     proof = inspect_queen_process_role(args.execution_home, pid)
+                elif args.gateway_peer:
+                    with hold_queen_gateway_peer(args.execution_home, pid) as (proof, peer, _):
+                        gateway_peer = asdict(peer)
                 else:
                     with hold_queen_relay_role(args.execution_home, pid) as (proof, _):
                         pass
@@ -44551,9 +44558,14 @@ def _queen_starter_cli(argv: list[str]) -> int:
         ):
             print_json({"error": "queen_process_role_unconfirmed"})
             return 1
-        return print_json({"verified": True, "principal_id": proof.principal_id,
-                           "repo_id": proof.repository_id, "profile_id": proof.profile_id,
-                           "resume_session": proof.session_id})
+        scope = {"verified": True, "principal_id": proof.principal_id,
+                 "repo_id": proof.repository_id, "profile_id": proof.profile_id,
+                 "resume_session": proof.session_id}
+        if gateway_peer is not None:
+            scope["gateway_peer"] = gateway_peer
+        return print_json(scope)
+    if args.gateway_peer:
+        parser.error("--gateway-peer requires inspect-role")
     if any(value is not None for value in (args.execution_home, args.codex_pid, args.relay_pid)):
         parser.error("--execution-home, --codex-pid, and --relay-pid require inspect-role")
     if (args.principal is None) != (args.repo is None):

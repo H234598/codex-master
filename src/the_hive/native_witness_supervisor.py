@@ -15,7 +15,7 @@ from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, HeldNativeG5Scope, NativeMcpRequester, NativeWitnessProcess,
     NativeWitnessRegistry, _PinQuery, _VERIFY_NONCE_SIZE,
-    _live_identity, offer_registration_channel, pin_native_mcp_requester,
+    _home_observation_token, _live_identity, offer_registration_channel, pin_native_mcp_requester,
     register_transferred_g5_launch, verify_registered_executable,
 )
 
@@ -31,6 +31,7 @@ class _Owner:
     held: ExitStack
     pending: socket.socket | None = None
     query: _PinQuery | None = None
+    requester: tuple[NativeMcpRequester, socket.socket] | None = None
 
 
 @dataclass
@@ -103,7 +104,8 @@ class NativeWitnessSupervisor:
         return len(self._registrations)
 
     def add_owner(self, control: socket.socket, *, owner: NativeWitnessProcess,
-                  authority: DelegatedNativeG5Slice) -> None:
+                  authority: DelegatedNativeG5Slice,
+                  requester: tuple[NativeMcpRequester, socket.socket] | None = None) -> None:
         if owner.pid in self._owners or owner.uid != authority.uid:
             control.close()
             raise NativeBindingError("native_witness_supervisor_owner")
@@ -115,7 +117,7 @@ class NativeWitnessSupervisor:
             directory = os.dup(authority.directory)
             held.callback(os.close, directory)
             entry = _Owner(replace(owner, pidfd=pidfd), replace(authority, directory=directory),
-                           control, ExitStack())
+                           control, ExitStack(), requester=requester)
             self._selector.register(pidfd, selectors.EVENT_READ, ("owner_end", entry))
             held.callback(self._selector.unregister, pidfd)
             self._selector.register(control, selectors.EVENT_READ, ("control", entry))
@@ -163,12 +165,13 @@ class NativeWitnessSupervisor:
         if connection is None:
             return
         try:
-            with connection, pin_native_mcp_requester(connection, uid=ingress.authority.uid) as peer:
-                with ExitStack() as lifetime:
-                    control, owner = lifetime.enter_context(ingress.launch(connection, peer))
-                    peer.revalidate(connection)
-                    self.add_owner(control, owner=owner, authority=ingress.authority)
-                    self._owners[owner.pid].held.callback(lifetime.pop_all().close)
+            with connection, ExitStack() as lifetime:
+                original = lifetime.enter_context(connection.dup())
+                peer = lifetime.enter_context(pin_native_mcp_requester(original, uid=ingress.authority.uid))
+                control, owner = lifetime.enter_context(ingress.launch(connection, peer))
+                peer.revalidate(original)
+                self.add_owner(control, owner=owner, authority=ingress.authority, requester=(peer, original))
+                self._owners[owner.pid].held.callback(lifetime.pop_all().close)
         except (NativeBindingError, OSError):
             pass  # Rejection or resource exhaustion affects only this new connection.
 
@@ -225,6 +228,15 @@ class NativeWitnessSupervisor:
         except (NativeBindingError, OSError, ValueError, RuntimeError):
             return False
 
+    @staticmethod
+    def _observe_queen(owner: _Owner, pid: int, expected: bytes) -> bool:
+        from the_hive.queen_role import observe_supervised_queen_home
+
+        if owner.requester is None or owner.requester[0].process.pid != pid:
+            return False
+        home = observe_supervised_queen_home(*owner.requester)
+        return home is not None and _home_observation_token(home) == expected
+
     def _offer(self, owner: _Owner, descriptor: int) -> None:
         if owner.query is not None and owner.query.deadline <= time.monotonic():
             self._discard_pending(owner)
@@ -242,6 +254,7 @@ class NativeWitnessSupervisor:
                 observe_pane=lambda original, expected: self._observe_codex_pane(
                     owner.process.uid, original, expected,
                 ),
+                observe_queen=lambda pid, home: self._observe_queen(owner, pid, home),
                 prepare=prepare, wait=False,
             )
             if fresh is not None:

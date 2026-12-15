@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
+from typing import TYPE_CHECKING
 from dataclasses import dataclass
 import grp
 import hashlib
@@ -11,12 +12,19 @@ import json
 import os
 from pathlib import Path
 import select
+import socket
 import stat
+import subprocess
 from uuid import UUID
 
 from the_hive.codex_usage_credential_authority import QueenAccessLease, _metadata
 from the_hive.fleet_agent_launch_service_v2 import LauncherError, pidfs_identity
-from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHome
+from the_hive.native_original import NativeBindingError
+from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT, QueenRuntimeError, QueenRuntimeHome
+
+if TYPE_CHECKING:
+    from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+    from the_hive.native_owner_witness import NativeMcpRequester
 
 
 _PARENT = Path("/run/the-hive")
@@ -25,6 +33,8 @@ _DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _SEARCH_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
 _MAX_PROOF = 4096
+_NATIVE_MCP_UNIT = "the-hive-native-mcp.service"
+_NATIVE_MCP_PEER_PREFIX = "HIVE_NATIVE_QUEEN_MCP "
 
 
 @dataclass(frozen=True, slots=True)
@@ -279,3 +289,119 @@ def hold_queen_relay_role(
 
 def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:
     return read_queen_process_role(home, pid=pid) is not None
+
+
+def observe_supervised_queen_home(requester: NativeMcpRequester, connection: socket.socket) -> Path | None:
+    """Use the protected supervisor to inspect the live owner of this MCP stream."""
+    if os.geteuid() != 0:
+        return None
+    relay = Path("/proc") / str(requester.process.pid)
+    uid = requester.process.uid
+
+    def parent() -> int:
+        fields = dict(line.split(b":", 1) for line in _bounded(relay / "status", 32768).splitlines()
+                      if b":" in line)
+        gid = grp.getgrnam("the-hive-broker").gr_gid
+        if fields[b"Uid"].split() != [str(uid).encode()] * 4 or str(gid).encode() not in fields[b"Groups"].split():
+            _deny()
+        return int(fields[b"PPid"])
+
+    try:
+        requester.revalidate(connection)
+        queen = parent()
+        if queen <= 1:
+            return None
+        queen_fd = os.pidfd_open(queen)
+        try:
+            environment = _bounded(relay / "environ", 262144).split(b"\0")
+            homes = [entry.removeprefix(b"CODEX_HOME=") for entry in environment if entry.startswith(b"CODEX_HOME=")]
+            if len(homes) != 1 or not homes[0].startswith(os.fsencode(DEFAULT_QUEEN_HOME_ROOT) + b"/"):
+                return None
+            home = Path(os.fsdecode(homes[0]))
+            if (home.name != "codex-home" or home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
+                    or home.resolve(strict=True) != home or not _alive(queen_fd)
+                    or _read_role_for_uid(home, queen, uid) is None):
+                return None
+            requester.revalidate(connection)
+            if _alive(queen_fd) and parent() == queen:
+                return home
+        finally:
+            os.close(queen_fd)
+    except (NativeBindingError, OSError, KeyError, TypeError, ValueError, QueenRuntimeError):
+        pass
+    return None
+
+
+def _read_gateway_worker(supervisor: int, relay: int, relay_identity: tuple[int, int]) -> tuple[int, tuple[int, int]]:
+    journal = subprocess.run(
+        ["/usr/bin/journalctl", "--boot", "--no-pager", "--quiet", "--output=cat",
+         f"_SYSTEMD_UNIT={_NATIVE_MCP_UNIT}", "_UID=0", f"_PID={supervisor}"],
+        stdin=subprocess.DEVNULL, capture_output=True, check=True, text=True, timeout=5,
+    )
+    workers = set()
+    for line in journal.stdout.splitlines():
+        if line.startswith(_NATIVE_MCP_PEER_PREFIX):
+            record = json.loads(line.removeprefix(_NATIVE_MCP_PEER_PREFIX))
+            if record["relay_pid"] == relay and record["relay_pidfs"] == list(relay_identity):
+                workers.add((record["worker_pid"], tuple(record["worker_pidfs"])))
+    if len(workers) != 1:
+        _deny()
+    return workers.pop()
+
+
+@contextmanager
+def hold_queen_gateway_peer(
+    home: Path, relay: int,
+) -> Iterator[tuple[QueenProcessBinding, GatewaySocketPeer, Callable[[], None]]]:
+    """Resolve the socket client from the current Root supervisor and live role."""
+    from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer, require_gateway_socket_peer
+
+    def supervisor_pid() -> int:
+        found = subprocess.run(
+            ["/usr/bin/systemctl", "--system", "--no-ask-password", "show", "--property=MainPID",
+             "--value", _NATIVE_MCP_UNIT],
+            stdin=subprocess.DEVNULL, capture_output=True, check=True, timeout=5,
+        )
+        return int(found.stdout)
+
+    with hold_queen_relay_role(home, relay) as (role, recheck_role), ExitStack() as held:
+        try:
+            supervisor = supervisor_pid()
+            if supervisor <= 1:
+                _deny()
+            supervisor_fd = os.pidfd_open(supervisor)
+            held.callback(os.close, supervisor_fd)
+            relay_fd = os.pidfd_open(relay)
+            held.callback(os.close, relay_fd)
+            relay_identity = pidfs_identity(relay_fd)
+            recheck_role()
+            worker, worker_identity = _read_gateway_worker(supervisor, relay, relay_identity)
+            worker_fd = os.pidfd_open(worker)
+            held.callback(os.close, worker_fd)
+            uid = home.stat().st_uid
+            gid = os.stat(f"/proc/{relay}").st_gid
+            broker = grp.getgrnam("the-hive-broker").gr_gid
+            peer = GatewaySocketPeer(worker, uid, gid, *worker_identity)
+            require_gateway_socket_peer(peer)
+        except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, LauncherError) as exc:
+            raise QueenRuntimeError("queen_gateway_peer_unconfirmed") from exc
+
+        def recheck() -> None:
+            recheck_role()
+            try:
+                status = dict(line.split(b":", 1) for line in _bounded(
+                    Path(f"/proc/{worker}/status"), 32768).splitlines() if b":" in line)
+                if (supervisor_pid() != supervisor or not _alive(supervisor_fd) or not _alive(relay_fd)
+                        or not _alive(worker_fd) or pidfs_identity(worker_fd) != worker_identity
+                        or int(status[b"PPid"]) != supervisor
+                        or status[b"Uid"].split() != [str(uid).encode()] * 4
+                        or status[b"Gid"].split() != [str(gid).encode()] * 4
+                        or str(broker).encode() not in status[b"Groups"].split()):
+                    _deny()
+            except (OSError, ValueError, KeyError, subprocess.SubprocessError, LauncherError) as exc:
+                raise QueenRuntimeError("queen_gateway_peer_unconfirmed") from exc
+            recheck_role()
+
+        recheck()
+        yield role, peer, recheck
+        recheck()

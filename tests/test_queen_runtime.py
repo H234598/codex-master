@@ -149,6 +149,36 @@ def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, mon
     assert server.main_cli([*relay_args, "GPT1"]) == 0
     assert json.loads(capsys.readouterr().out)["verified"] is True
     held.assert_called_once_with(home, 72)
+    from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
+
+    gateway = Mock(return_value=nullcontext((binding, GatewaySocketPeer(73, 1000, 1000, 3, 73), Mock())))
+    monkeypatch.setattr(queen_role, "hold_queen_gateway_peer", gateway)
+    assert server.main_cli([*relay_args, "GPT1", "--gateway-peer"]) == 0
+    assert json.loads(capsys.readouterr().out)["gateway_peer"]["pid"] == 73
+    gateway.assert_called_once_with(home, 72)
+
+
+def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
+    entries = [
+        {"relay_pid": 24, "relay_pidfs": [1, 200], "worker_pid": 31, "worker_pidfs": [1, 301]},
+        {"relay_pid": 24, "relay_pidfs": [1, 201], "worker_pid": 32, "worker_pidfs": [1, 302]},
+    ]
+    root_read = Mock()
+    monkeypatch.setattr(queen_role.subprocess, "run", root_read)
+
+    def journal():
+        root_read.return_value = SimpleNamespace(stdout="\n".join(
+            queen_role._NATIVE_MCP_PEER_PREFIX + json.dumps(entry) for entry in entries))
+
+    journal()
+    assert queen_role._read_gateway_worker(10, 24, (1, 201)) == (32, (1, 302))
+    assert {"--boot", "_UID=0", "_PID=10", "_SYSTEMD_UNIT=the-hive-native-mcp.service"} <= set(
+        root_read.call_args.args[0])
+    entries.append({**entries[-1], "worker_pid": 33, "worker_pidfs": [1, 303]})
+    journal()
+    for identity in ((1, 201), (1, 999)):
+        with pytest.raises(QueenRuntimeError, match="queen_process_role_unconfirmed"):
+            queen_role._read_gateway_worker(10, 24, identity)
 
 
 def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:
