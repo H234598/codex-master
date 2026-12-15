@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import socket
 from threading import Thread
+from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 import pytest
@@ -28,8 +29,8 @@ def test_local_observation_reuses_one_connection_and_preserves_three_states(monk
         opens = []
 
         @contextmanager
-        def connect():
-            opens.append(client)
+        def connect(*, timeout):
+            opens.append(timeout)
             with client:
                 yield client
 
@@ -63,6 +64,7 @@ def test_local_observation_reuses_one_connection_and_preserves_three_states(monk
             worker.join(timeout=3)
         assert outcome == [0]
         assert len(opens) == 1
+        assert 0 < opens[0] <= 5
 
 
 @pytest.mark.parametrize("pinned", (True, False))
@@ -125,4 +127,17 @@ def test_unavailable_root_endpoint_stays_unknown_within_one_sample(monkeypatch):
         connect.assert_not_called()
         assert observer.observe_codex_home(10, Path("/fixture/home")) is None
         assert observer.observe_codex_pane(10, 11, Path("/fixture/home")) is False
-    connect.assert_called_once_with()
+    connect.assert_called_once()
+
+
+def test_observation_budget_is_shared_by_the_entire_sample(monkeypatch):
+    elapsed = [0.0]
+    monkeypatch.setattr(observation, "time", SimpleNamespace(monotonic=lambda: elapsed[0]))
+    connect = Mock(side_effect=AssertionError("deadline must prevent any connection"))
+    monkeypatch.setattr(observation, "open_root_mcp_stream", connect)
+    with observation.local_native_observation(8):
+        observer = observation.current_local_native_observer()
+        elapsed[0] = 8.0
+        assert observer.observe_codex_home(10, Path("/fixture/home")) is None
+        assert observer.observe_codex_pane(10, 11, Path("/fixture/home")) is False
+    connect.assert_not_called()

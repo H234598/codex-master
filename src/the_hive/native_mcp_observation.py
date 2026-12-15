@@ -7,6 +7,7 @@ from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 import json
 from pathlib import Path
+import time
 from typing import TYPE_CHECKING, Any
 
 from the_hive.mcp_runtime_surface import MCPFrameError, read_mcp_message
@@ -70,8 +71,9 @@ def serve_observation_stream(
 
 
 class LocalNativeObserver:
-    def __init__(self, resources: ExitStack) -> None:
+    def __init__(self, resources: ExitStack, timeout: float) -> None:
         self._resources = resources
+        self._deadline = time.monotonic() + timeout
         self._connection = None
         self._stream = None
         self._unavailable = False
@@ -82,18 +84,25 @@ class LocalNativeObserver:
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
         return self._request({"pid": original_pid, "home": str(home), "pane_pid": pane_pid}) is True
 
+    def _remaining(self) -> float:
+        remaining = self._deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return min(remaining, _REQUEST_TIMEOUT)
+
     def _request(self, params: dict[str, Any]) -> bool | None:
         if self._unavailable:
             return None
         try:
             if self._stream is None:
-                self._connection = self._resources.enter_context(open_root_mcp_stream())
-                self._connection.settimeout(_REQUEST_TIMEOUT)
+                self._connection = self._resources.enter_context(open_root_mcp_stream(timeout=self._remaining()))
                 self._stream = self._resources.enter_context(self._connection.makefile("rb"))
             request = {
                 "jsonrpc": "2.0", "id": 1, "method": NATIVE_OBSERVATION_METHOD, "params": params,
             }
+            self._connection.settimeout(self._remaining())
             self._connection.sendall(json.dumps(request, separators=(",", ":")).encode("ascii") + b"\n")
+            self._connection.settimeout(self._remaining())
             response = read_mcp_message(self._stream, max_bytes=_MAX_RESPONSE_BYTES)
             if (not isinstance(response, dict) or set(response) != {"jsonrpc", "id", "result"}
                     or response["jsonrpc"] != "2.0" or type(response["id"]) is not int
@@ -117,9 +126,9 @@ def current_local_native_observer() -> LocalNativeObserver | None:
 
 
 @contextmanager
-def local_native_observation() -> Iterator[None]:
+def local_native_observation(timeout: float = _REQUEST_TIMEOUT) -> Iterator[None]:
     with ExitStack() as resources:
-        token = _LOCAL_OBSERVER.set(LocalNativeObserver(resources))
+        token = _LOCAL_OBSERVER.set(LocalNativeObserver(resources, timeout))
         try:
             yield
         finally:

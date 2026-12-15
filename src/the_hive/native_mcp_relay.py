@@ -20,7 +20,7 @@ _PEER = struct.Struct("=iII")
 
 
 @contextmanager
-def open_root_mcp_stream(path: Path = ROOT_MCP_SOCKET) -> Iterator[socket.socket]:
+def open_root_mcp_stream(path: Path = ROOT_MCP_SOCKET, *, timeout: float = 5) -> Iterator[socket.socket]:
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as connection:
         try:
             parent = path.parent.lstat()
@@ -29,7 +29,7 @@ def open_root_mcp_stream(path: Path = ROOT_MCP_SOCKET) -> Iterator[socket.socket
                     or parent.st_mode & 0o022 or not stat.S_ISSOCK(endpoint.st_mode)
                     or endpoint.st_uid != 0):
                 raise NativeBindingError("native_mcp_root_endpoint")
-            connection.settimeout(5)
+            connection.settimeout(timeout)
             connection.connect(str(path))
             pid, uid, _gid = _PEER.unpack(connection.getsockopt(
                 socket.SOL_SOCKET, socket.SO_PEERCRED, _PEER.size))

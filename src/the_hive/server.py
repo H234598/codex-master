@@ -43688,6 +43688,29 @@ def _fleet_overview_local_admin(
         raise AgentError("fleet_overview_unavailable") from None
 
 
+def _hive_metrics_agent_context(
+    agent_id: str, observation: FleetWatchdogSnapshot,
+) -> FleetOverviewAgentContext:
+    status = status_agent(agent_id, initialize_state=False, snapshot=observation)
+    identity = status.get("identity_guard")
+    if not isinstance(identity, dict) or identity.get("ok") is not True:
+        raise AgentError("agent_identity_unverified")
+    active = status.get("running") is True
+    last_assignment = status.get("last_assignment")
+    if not isinstance(last_assignment, dict):
+        last_assignment = {}
+    principal_role = read_meta(agent_id).get("agent_class")
+    if not isinstance(principal_role, str) or not principal_role:
+        principal_role = last_assignment.get("role")
+    dispatch_id = last_assignment.get("assignment_id")
+    return FleetOverviewAgentContext(
+        active,
+        "running" if active else "stopped",
+        principal_role if isinstance(principal_role, str) and principal_role else None,
+        dispatch_id if isinstance(dispatch_id, str) else None,
+    )
+
+
 @local_native_observation()
 def _hive_metrics_local_admin(
     *, clock: Callable[[], _dt.datetime] | None = None
@@ -43716,29 +43739,7 @@ def _hive_metrics_local_admin(
         observation_errors = 0
         for agent_id in inventory.agent_ids:
             try:
-                status = status_agent(
-                    agent_id, initialize_state=False, snapshot=observation
-                )
-                active = status.get("running") is True
-                last_assignment = (
-                    status.get("last_assignment")
-                    if isinstance(status.get("last_assignment"), dict)
-                    else {}
-                )
-                meta = read_meta(agent_id)
-                principal_role = meta.get("agent_class")
-                if not isinstance(principal_role, str) or not principal_role:
-                    principal_role = last_assignment.get("role")
-                if not isinstance(principal_role, str) or not principal_role:
-                    principal_role = None
-                contexts[agent_id] = FleetOverviewAgentContext(
-                    active,
-                    "running" if active else "stopped",
-                    principal_role,
-                    last_assignment.get("assignment_id")
-                    if isinstance(last_assignment.get("assignment_id"), str)
-                    else None,
-                )
+                contexts[agent_id] = _hive_metrics_agent_context(agent_id, observation)
             except Exception:
                 observation_errors += 1
                 contexts[agent_id] = FleetOverviewAgentContext(False, "unknown")
@@ -45796,7 +45797,7 @@ def _main_cli_impl(argv: list[str]) -> int:
             launch_values = {"page": args.page} if args.page else {}
             return print_json(launch_control_center_detached(**launch_values))
         if args.command == "applet-status":
-            with local_native_observation():
+            with local_native_observation(APPLET_STATUS_TIMEOUT_SECONDS):
                 return print_json(
                     call_validated_tool(
                         "master_applet_status",
@@ -45804,7 +45805,7 @@ def _main_cli_impl(argv: list[str]) -> int:
                     )
                 )
         if args.command == "applet-action":
-            with local_native_observation():
+            with local_native_observation(APPLET_STATUS_TIMEOUT_SECONDS):
                 return print_json(
                     applet_action(args.action, args.agent, args.context_token)
                 )

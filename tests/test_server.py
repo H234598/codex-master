@@ -49990,7 +49990,8 @@ def test_native_agent_observation_fails_closed_for_missing_or_invalid_action_key
     assert "native_count" not in result
 
 
-def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_recount() -> (
+@pytest.mark.parametrize("identity_ok", (True, False))
+def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_recount(identity_ok) -> (
     None
 ):
     capture = _native_observation_capture()
@@ -50058,6 +50059,11 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         assert server_module.current_local_native_observer() is not None
         return capture
 
+    def overview_for_context(*_args, contexts, **_kwargs):
+        assert contexts["q1"].active is identity_ok
+        assert contexts["q1"].state == ("running" if identity_ok else "unknown")
+        return overview if identity_ok else dataclass_replace(overview, agents=())
+
     with (
         patch.object(server_module.FleetPaths, "from_state_root", return_value=paths),
         patch.object(
@@ -50075,10 +50081,10 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         patch.object(
             server_module,
             "status_agent",
-            return_value={"running": True, "last_assignment": {}},
+            return_value={"running": True, "identity_guard": {"ok": identity_ok}, "last_assignment": {}},
         ) as status,
         patch.object(server_module, "read_meta", return_value={}),
-        patch.object(server_module, "build_fleet_overview", return_value=overview),
+        patch.object(server_module, "build_fleet_overview", side_effect=overview_for_context),
         patch.object(
             server_module, "native_agent_observation", return_value=native
         ) as observe,
@@ -50111,7 +50117,8 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
     assert values.call_args.kwargs == {"observed_at": capture.created_at}
     rendered_metrics = render.call_args.args[0]
     assert rendered_metrics["the_hive_bees_native"] == 1
-    assert rendered_metrics["the_hive_bees_total"] == 2
+    assert rendered_metrics["the_hive_bees_total"] == 1 + int(identity_ok)
+    assert rendered_metrics["the_hive_agent_observation_errors"] == int(not identity_ok)
 
 
 def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted() -> (
@@ -50135,7 +50142,8 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
                 server_module, "read_applet_action_key", return_value=b"k" * 32
             ),
         ):
-            server_module._write_native_agent_registry(
+            # The reader fixture needs no productive lifecycle writer.
+            with server_module.held_registry_encoding(
                 {
                     "schema_version": 2,
                     "agents": [
@@ -50156,8 +50164,14 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
                         }
                     ],
                     "reservations": [],
-                }
-            )
+                },
+                now=1_001.0,
+                stopped_managed_sessions=frozenset(),
+                max_bytes=server_module.MAX_NATIVE_AGENT_REGISTRY_BYTES,
+            ) as encoded:
+                server_module.replace_private_text(
+                    server_module.NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8")
+                )
             native = server_module.native_agent_observation(capture)
 
     assert native["state"] == "ready"
@@ -50231,7 +50245,7 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
         patch.object(
             server_module,
             "status_agent",
-            return_value={"running": True, "last_assignment": {}},
+            return_value={"running": True, "identity_guard": {"ok": True}, "last_assignment": {}},
         ),
         patch.object(server_module, "read_meta", return_value={}),
         patch.object(server_module, "build_fleet_overview", return_value=overview),
