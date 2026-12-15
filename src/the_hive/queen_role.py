@@ -92,7 +92,9 @@ def _proof_directory(*, create: bool) -> Iterator[int]:
         directory = os.open(_DIRECTORY, flags, dir_fd=parent)
         try:
             if created:
-                os.fchmod(directory, 0o711)
+                # The relay can look up a named proof without listing this directory.
+                # Access to each proof is restricted to Root and the broker group.
+                os.fchmod(directory, 0o711)  # nosec B103
             info = os.fstat(directory)
             if info.st_uid != 0 or info.st_mode & 0o022:
                 _deny()
