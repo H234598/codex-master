@@ -994,12 +994,16 @@ def _read_pinned_native_unit(generation: str, uid: int, manifest_sha256: str, un
     native_codex = value.get("native_codex")
     if (
         set(value) != {*expected, "native_codex"} or not isinstance(native_codex, dict)
-        or set(native_codex) != {"path", "sha256"}
+        or set(native_codex) - {"code_mode_host_sha256"} != {"path", "sha256"}
         or native_codex["path"] != str(stage / "payload" / "codex")
         or not isinstance(native_codex["sha256"], str)
         or _DIGEST.fullmatch(native_codex["sha256"]) is None
     ):
         raise _fail("native_unit_credential_mismatch")
+    if "code_mode_host_sha256" in native_codex:
+        host_sha256 = native_codex["code_mode_host_sha256"]
+        if not isinstance(host_sha256, str) or _DIGEST.fullmatch(host_sha256) is None:
+            raise _fail("native_unit_credential_mismatch")
     required_lines = {
         "Type=notify", "NotifyAccess=main",
         f"LoadCredential={credential.name}:{credential}",

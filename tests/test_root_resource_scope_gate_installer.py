@@ -435,6 +435,7 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
 
 @pytest.mark.parametrize("case", (
     "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
+    "invalid_code_mode_host", "null_code_mode_host", "unknown_payload_pin",
     "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
     "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
     "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
@@ -472,6 +473,14 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     }
     if case != "missing_payload":
         config["native_codex"] = {"path": str(stage / "payload" / "codex"), "sha256": "b" * 64}
+        if case in {"native_unit_upgrade", "invalid_code_mode_host", "null_code_mode_host"}:
+            config["native_codex"]["code_mode_host_sha256"] = {
+                "native_unit_upgrade": "c" * 64,
+                "invalid_code_mode_host": "C" * 64,
+                "null_code_mode_host": None,
+            }[case]
+        if case == "unknown_payload_pin":
+            config["native_codex"]["unexpected_sha256"] = "c" * 64
     _write(credential, json.dumps(config).encode(), 0o400)
     target = systemd / unit_name
     if case == "existing_foreign_unit":
@@ -586,6 +595,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "wrong_unit_pin": "native_unit_stage_pin_mismatch",
         "wrong_credential": "native_unit_credential_mismatch",
         "missing_payload": "native_unit_credential_mismatch",
+        "invalid_code_mode_host": "native_unit_credential_mismatch",
+        "null_code_mode_host": "native_unit_credential_mismatch",
+        "unknown_payload_pin": "native_unit_credential_mismatch",
         "wrong_gate": "native_unit_gate_mismatch",
         "existing_foreign_unit": "native_unit_installed_mismatch",
         "drop_in": "native_unit_systemd_untrusted",
