@@ -158,7 +158,6 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             root = Path(tmp) / "Queens"
             home = root / "Queen1" / "codex-home"
             home.mkdir(parents=True)
-            inventory = SimpleNamespace(agent_ids=())
             first, second = socket.socketpair()
             with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
                 context = server._SUPERVISED_MCP_REQUESTER.set((proof, first))
@@ -166,7 +165,8 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                     with (
                         patch.dict(os.environ, {"CODEX_HOME": str(home)}, clear=False),
                         patch("the_hive.queen_runtime.DEFAULT_QUEEN_HOME_ROOT", root),
-                        patch.object(server, "effective_observation_inventory", return_value=(inventory, True)),
+                        patch.object(server, "effective_observation_inventory",
+                                     side_effect=AssertionError("unrelated inventory for an isolated Queen")),
                         patch.object(server, "read_proc_environ", return_value={"CODEX_HOME": str(home)}),
                         patch.object(server, "managed_home_in_process_ancestry", return_value=False),
                         patch.object(server, "read_proc_status", return_value={"PPid": "4321"}) as status,

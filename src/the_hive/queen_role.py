@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 import grp
@@ -230,6 +230,51 @@ def inspect_queen_process_role(home: Path, pid: int) -> QueenProcessBinding | No
     if os.geteuid() != 0 or os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt"):
         _deny()
     return _read_role_for_uid(home, pid, home.stat().st_uid)
+
+
+@contextmanager
+def hold_queen_relay_role(
+    home: Path, relay_pid: int,
+) -> Iterator[tuple[QueenProcessBinding, Callable[[], None]]]:
+    """Keep the relay and its Queen parent pinned across a Root owner operation."""
+    if os.geteuid() != 0 or os.readlink("/proc/self/ns/mnt") != os.readlink("/proc/1/ns/mnt"):
+        _deny()
+
+    def relay_parent() -> int:
+        proc = Path("/proc") / str(relay_pid)
+        fields = dict(line.split(b":", 1) for line in _bounded(proc / "status", 32768).splitlines() if b":" in line)
+        uid = home.stat().st_uid
+        broker_gid = grp.getgrnam("the-hive-broker").gr_gid
+        if (fields[b"Uid"].split() != [str(uid).encode()] * 4
+                or str(broker_gid).encode() not in fields[b"Groups"].split()):
+            _deny()
+        parent = int(fields[b"PPid"])
+        if parent <= 1:
+            _deny()
+        return parent
+
+    relay_fd = os.pidfd_open(relay_pid)
+    try:
+        parent = relay_parent()
+        parent_fd = os.pidfd_open(parent)
+        try:
+            binding = inspect_queen_process_role(home, parent)
+            if binding is None:
+                _deny()
+
+            def revalidate() -> None:
+                if (not _alive(relay_fd) or not _alive(parent_fd) or relay_parent() != parent
+                        or inspect_queen_process_role(home, parent) != binding
+                        or not _alive(relay_fd) or not _alive(parent_fd)):
+                    _deny()
+
+            revalidate()
+            yield binding, revalidate
+            revalidate()
+        finally:
+            os.close(parent_fd)
+    finally:
+        os.close(relay_fd)
 
 
 def has_queen_process_role(home: Path, *, pid: int | None = None) -> bool:

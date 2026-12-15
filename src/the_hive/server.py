@@ -4102,27 +4102,29 @@ def _queen_process_role_for_mcp(
 
 def master_tool_access_status() -> dict[str, Any]:
     requester = _SUPERVISED_MCP_REQUESTER.get()
+    home = active_codex_home_path()
+    if _is_isolated_queen_home(home):
+        peer_home = read_supervised_mcp_requester_home(*requester) if requester else home
+        role = (
+            "koenigin" if peer_home is not None and normalized_compare_path(peer_home) == home
+            and not _is_codex_usage_profile_home(home) and not _is_codex_usage_profile_home(peer_home)
+            and _queen_process_role_for_mcp(home, requester) is not None else None
+        )
+        return _master_role_status(role)
+
     inventory = effective_observation_inventory()[0] if requester else None
     bound = _supervised_mcp_home(*requester, inventory=inventory) if requester and inventory is not None else None
     if requester is not None and bound is None:
         # The registrar attests new native processes, not the MCP caller.
-        return {
-            "authorized": False,
-            "role": "non_teamleader",
-            "principal_class": None,
-            "visible_tool_count": 0,
-            "raw_output": "not_returned",
-        }
+        return _master_role_status(None)
     context = codex_home_context(inventory=inventory) if inventory is not None else codex_home_context()
     principal_class: str | None = None
     active_home, ancestry_managed = (
         bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
     )
-    is_isolated_queen = _is_isolated_queen_home(active_home)
-    if (is_isolated_queen and not _is_codex_usage_profile_home(active_home)
-            and _queen_process_role_for_mcp(active_home, requester) is not None):
-        principal_class = "koenigin"
-    record = None if is_isolated_queen else read_hive_principals().get(teamleader_principal_digest(active_home))
+    if active_home != home:
+        return _master_role_status(None)
+    record = read_hive_principals().get(teamleader_principal_digest(active_home))
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
             matched_agent = context.get("matched_agent")
@@ -4140,6 +4142,10 @@ def master_tool_access_status() -> dict[str, Any]:
             and ancestry_managed is False
         ):
             principal_class = "koenigin"
+    return _master_role_status(principal_class)
+
+
+def _master_role_status(principal_class: str | None) -> dict[str, Any]:
     authorized = principal_class is not None
     visible_tool_count = (
         len(
@@ -44509,17 +44515,26 @@ def _queen_starter_cli(argv: list[str]) -> int:
     parser.add_argument("--repo")
     parser.add_argument("--profile")
     parser.add_argument("--execution-home", type=Path)
-    parser.add_argument("--codex-pid", type=int)
+    process = parser.add_mutually_exclusive_group()
+    process.add_argument("--codex-pid", type=int)
+    process.add_argument("--relay-pid", type=int)
     args = parser.parse_args(argv)
     if args.action == "inspect-role":
-        from the_hive.queen_role import inspect_queen_process_role
+        from the_hive.queen_role import hold_queen_relay_role, inspect_queen_process_role
 
+        pid = args.relay_pid if args.relay_pid is not None else args.codex_pid
         if not (args.principal and args.repo and args.profile and args.resume_session
-                and args.execution_home and args.execution_home.is_absolute() and args.codex_pid and args.codex_pid > 0):
-            parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and Codex PID")
+                and args.execution_home and args.execution_home.is_absolute() and pid and pid > 0):
+            parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and a process PID")
+        proof = None
         try:
-            proof = inspect_queen_process_role(args.execution_home, args.codex_pid) if _is_isolated_queen_home(args.execution_home) else None
-        except (OSError, QueenRuntimeError):
+            if _is_isolated_queen_home(args.execution_home):
+                if args.relay_pid is None:
+                    proof = inspect_queen_process_role(args.execution_home, pid)
+                else:
+                    with hold_queen_relay_role(args.execution_home, pid) as (proof, _):
+                        pass
+        except (OSError, KeyError, ValueError, QueenRuntimeError):
             proof = None
         if proof is None or (proof.principal_id, proof.repository_id, proof.profile_id, proof.session_id) != (
             args.principal, args.repo, args.profile, args.resume_session,
@@ -44529,8 +44544,8 @@ def _queen_starter_cli(argv: list[str]) -> int:
         return print_json({"verified": True, "principal_id": proof.principal_id,
                            "repo_id": proof.repository_id, "profile_id": proof.profile_id,
                            "resume_session": proof.session_id})
-    if args.profile is not None or args.execution_home is not None or args.codex_pid is not None:
-        parser.error("--profile, --execution-home, and --codex-pid require inspect-role")
+    if any(value is not None for value in (args.profile, args.execution_home, args.codex_pid, args.relay_pid)):
+        parser.error("--profile, --execution-home, --codex-pid, and --relay-pid require inspect-role")
     if (args.principal is None) != (args.repo is None):
         parser.error("--principal and --repo must be provided together")
     if args.action == "prepare" and (args.principal is None or args.resume_session is None):

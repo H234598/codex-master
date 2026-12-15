@@ -107,6 +107,12 @@ def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, mon
     inspect.assert_called_once_with(home, 72)
     assert server.main_cli([*args, "GPT2"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "queen_process_role_unconfirmed"}
+    relay_args = ["--relay-pid" if item == "--codex-pid" else item for item in args]
+    held = Mock(return_value=nullcontext((binding, Mock())))
+    monkeypatch.setattr(queen_role, "hold_queen_relay_role", held)
+    assert server.main_cli([*relay_args, "GPT1"]) == 0
+    assert json.loads(capsys.readouterr().out)["verified"] is True
+    held.assert_called_once_with(home, 72)
 
 
 def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:
