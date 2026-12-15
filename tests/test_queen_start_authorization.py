@@ -1,6 +1,8 @@
 from contextlib import ExitStack
 from dataclasses import replace
+import fcntl
 import os
+import socket
 from types import SimpleNamespace
 
 import pytest
@@ -66,3 +68,65 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
         )
         with pytest.raises(PermissionError):
             os.pwrite(descriptor, b"x", 0)
+
+
+@pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")
+@pytest.mark.parametrize("drift", (None, "worker", "request", "fd"))
+def test_gateway_reads_only_the_connected_workers_start_scope(monkeypatch, drift):
+    with ExitStack() as held:
+        pid = os.getpid()
+        pidfd = os.pidfd_open(pid)
+        held.callback(os.close, pidfd)
+        status = os.fstat(pidfd)
+        peer = GatewaySocketPeer(
+            pid, os.getuid(), os.getgid(), status.st_dev, status.st_ino,
+        )
+        deadline = grant.monotonic_ns() + 4_000_000_000
+        scope = grant.QueenStartAuthorization(
+            "b" * 32, "queen", "repository", peer, grant.monotonic_ns(),
+        )
+        stored = scope
+        if drift == "worker":
+            stored = replace(
+                scope, worker=replace(peer, pidfs_inode=peer.pidfs_inode + 1),
+            )
+        elif drift == "request":
+            stored = replace(scope, request_id="c" * 32)
+        sealed = os.memfd_create("start-scope", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
+        held.callback(os.close, sealed)
+        os.write(sealed, grant._encode(stored))
+        if drift != "fd":
+            fcntl.fcntl(sealed, fcntl.F_ADD_SEALS, grant._SEALS)
+
+        def fstat(descriptor):
+            info = os.fstat(descriptor)
+            assert os.path.samestat(info, os.fstat(sealed))
+            return SimpleNamespace(
+                st_uid=0, st_nlink=info.st_nlink,
+                st_mode=info.st_mode, st_size=info.st_size,
+            )
+
+        monkeypatch.setattr(grant, "os", SimpleNamespace(
+            fstat=fstat, get_inheritable=os.get_inheritable,
+            pread=os.pread, close=os.close,
+        ))
+        caller, gateway = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        for side in (caller, gateway):
+            held.enter_context(side)
+            side.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        grant.send_gateway_queen_start_authorization(
+            caller, scope, sealed, deadline_ns=deadline,
+        )
+        if drift is None:
+            with grant.lease_gateway_queen_start_authorization(
+                gateway, deadline_ns=deadline,
+            ) as observed:
+                assert observed == scope
+        else:
+            with pytest.raises(
+                NativeBindingError, match="queen_start_authorization_invalid",
+            ):
+                with grant.lease_gateway_queen_start_authorization(
+                    gateway, deadline_ns=deadline,
+                ):
+                    pytest.fail("unqualified Gateway start authorization")

@@ -1,16 +1,20 @@
 """Transfer a live Queen observation without opening her Home in the broker."""
 
+from collections.abc import Iterator
+from contextlib import contextmanager, ExitStack
 from dataclasses import dataclass
 import fcntl
 import json
 import os
 import re
+import socket
 import stat
 from time import monotonic_ns
 from uuid import uuid4
 
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
+    _socket_lease,
     require_gateway_socket_peer,
 )
 from the_hive.native_original import NativeBindingError
@@ -20,6 +24,7 @@ _IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
 _REQUEST_ID = re.compile(r"[a-f0-9]{32}", re.ASCII)
 _MAX_BYTES = 1024
 _LIFETIME_NS = 10_000_000_000
+_GATEWAY_REQUEST = b"qgt1"
 _SEALS = (
     fcntl.F_SEAL_WRITE | fcntl.F_SEAL_SHRINK | fcntl.F_SEAL_GROW | fcntl.F_SEAL_SEAL
 )
@@ -110,3 +115,53 @@ def read_queen_start_authorization(
         return authorization
     except (OSError, ValueError, TypeError, RecursionError):
         raise NativeBindingError("queen_start_authorization_invalid") from None
+
+
+def send_gateway_queen_start_authorization(
+    channel: socket.socket, authorization: QueenStartAuthorization,
+    descriptor: int, *, deadline_ns: int,
+) -> None:
+    """Send the observed role before requesting model admission."""
+    from the_hive.native_owner_witness import _write_control
+
+    with _socket_lease(channel, deadline_ns):
+        _write_control(
+            channel, _GATEWAY_REQUEST, bytes.fromhex(authorization.request_id),
+            deadline=deadline_ns / 1e9, descriptor=descriptor,
+        )
+
+
+@contextmanager
+def lease_gateway_queen_start_authorization(
+    channel: socket.socket, *, deadline_ns: int,
+) -> Iterator[QueenStartAuthorization]:
+    """Verify one sealed scope against the accepted Gateway socket's live peer."""
+    from the_hive.native_owner_witness import (
+        _live_identity, _read_control, _RECORD, pin_native_mcp_requester,
+    )
+
+    received: list[int] = []
+    with _socket_lease(channel, deadline_ns), ExitStack() as held:
+        _, uid, _ = _RECORD.unpack(channel.getsockopt(
+            socket.SOL_SOCKET, socket.SO_PEERCRED, _RECORD.size,
+        ))
+        requester = held.enter_context(pin_native_mcp_requester(channel, uid=uid))
+        process = requester.process
+        identity = _live_identity(process.pidfd, process.pid)
+        peer = GatewaySocketPeer(process.pid, process.uid, process.gid, *identity)
+        try:
+            phase, nonce = _read_control(
+                channel, process, deadline=deadline_ns / 1e9, fd_count=1,
+                received=received,
+            )
+            if phase != _GATEWAY_REQUEST:
+                raise NativeBindingError("queen_start_authorization_invalid")
+            authorization = read_queen_start_authorization(received[0], peer)
+            if nonce != bytes.fromhex(authorization.request_id):
+                raise NativeBindingError("queen_start_authorization_invalid")
+        finally:
+            for descriptor in received:
+                os.close(descriptor)
+        requester.revalidate(channel)
+        yield authorization
+        requester.revalidate(channel)
