@@ -3722,6 +3722,20 @@ def active_codex_home_path() -> Path:
     )
 
 
+def _is_codex_usage_profile_home(codex_home: Path) -> bool:
+    raw = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    declared = Path(os.path.abspath(raw))
+    roots = (CODEX_USAGE_PROFILES_ROOT, Path.home() / ".local/share/codex-usage/profiles")
+    return any(declared.is_relative_to(Path(os.path.abspath(root)))
+               or codex_home.is_relative_to(normalized_compare_path(root)) for root in roots)
+
+
+def _is_isolated_queen_home(codex_home: Path) -> bool:
+    from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT
+
+    return codex_home.is_relative_to(normalized_compare_path(DEFAULT_QUEEN_HOME_ROOT))
+
+
 def teamleader_principal_digest(codex_home: Path) -> str:
     normalized = normalized_compare_path(codex_home)
     material = b"codex-master-teamleader-v1\0" + os.fsencode(str(normalized))
@@ -3865,6 +3879,10 @@ def _migrate_legacy_principals(
 def enroll_current_teamleader() -> dict[str, Any]:
     assert_install_context_allows_master_registration()
     codex_home = active_codex_home_path()
+    if _is_codex_usage_profile_home(codex_home):
+        raise AgentError("queen_registration_requires_isolated_home")
+    if _is_isolated_queen_home(codex_home):
+        raise AgentError("queen_registration_requires_process_proof")
     ensure_private_dir(codex_home)
     try:
         home_stat = codex_home.lstat()
@@ -4061,6 +4079,25 @@ def _supervised_mcp_home(
     return None
 
 
+def _queen_process_role_for_mcp(
+    home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
+) -> bool:
+    from the_hive.native_original import NativeBindingError
+    from the_hive.queen_role import has_queen_process_role
+
+    if requester is None:
+        return has_queen_process_role(home)
+    proof, connection = requester
+    try:
+        proof.revalidate(connection)
+        parent = int(read_proc_status(Path("/proc") / str(proof.process.pid)).get("PPid", "0"))
+        allowed = parent > 0 and has_queen_process_role(home, pid=parent)
+        proof.revalidate(connection)
+        return allowed
+    except (NativeBindingError, OSError, ValueError):
+        return False
+
+
 def master_tool_access_status() -> dict[str, Any]:
     requester = _SUPERVISED_MCP_REQUESTER.get()
     inventory = effective_observation_inventory()[0] if requester else None
@@ -4079,8 +4116,11 @@ def master_tool_access_status() -> dict[str, Any]:
     active_home, ancestry_managed = (
         bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
     )
-    digest = teamleader_principal_digest(active_home)
-    record = read_hive_principals().get(digest)
+    is_isolated_queen = _is_isolated_queen_home(active_home)
+    if (is_isolated_queen and not _is_codex_usage_profile_home(active_home)
+            and _queen_process_role_for_mcp(active_home, requester)):
+        principal_class = "koenigin"
+    record = None if is_isolated_queen else read_hive_principals().get(teamleader_principal_digest(active_home))
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
             matched_agent = context.get("matched_agent")
@@ -4092,9 +4132,10 @@ def master_tool_access_status() -> dict[str, Any]:
             ):
                 principal_class = "teamleiterin"
         elif (
-            ancestry_managed is False
-            and record.get("class") == "koenigin"
+            record.get("class") == "koenigin"
             and record.get("agent_id") is None
+            and not _is_codex_usage_profile_home(active_home)
+            and ancestry_managed is False
         ):
             principal_class = "koenigin"
     authorized = principal_class is not None
@@ -44397,6 +44438,101 @@ def _goddess_report_cli(argv: list[str]) -> int:
         return 1
 
 
+def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
+    """Resolve an operator's explicit profile choice without reading auth data."""
+    root = CODEX_USAGE_PROFILES_ROOT
+    for origin in (cwd, codex_home):
+        if origin == root or not origin.is_relative_to(root):
+            continue
+        components = origin.relative_to(root).parts
+        if components[1:] not in ((), ("codex-home",)):
+            raise AgentError("queen_starter_profile_context_invalid")
+        account = components[0]
+        profile = root / account
+        profile_home = profile / "codex-home"
+        if account in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(account):
+            raise AgentError("queen_starter_profile_context_invalid")
+        if not directory_chain_is_real_no_symlink(profile_home):
+            raise AgentError("queen_starter_profile_context_invalid")
+        try:
+            for path in (root, profile, profile_home):
+                _fleet_private_directory_stat(
+                    path.lstat(), "queen_starter_profile_context_invalid"
+                )
+            result = subprocess.run(
+                ["codex-usage", "account", "overview", "--config-only", "--format", "json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            accounts = json.loads(result.stdout)["accounts"]
+            if not isinstance(accounts, list):
+                raise ValueError("unexpected account configuration")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            raise AgentError("queen_starter_profile_catalog_unavailable") from exc
+        matches = [
+            item for item in accounts
+            if isinstance(item, dict) and item.get("id") == account
+        ]
+        if len(matches) != 1 or matches[0].get("profile_dir") != str(profile):
+            raise AgentError("queen_starter_profile_unregistered")
+        return account
+    return None
+
+
+def _queen_starter_cli(argv: list[str]) -> int:
+    from the_hive.hive.status import queen_status
+    from the_hive.queen_runtime import QueenRuntimeError, find_queen_resume_source
+
+    parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
+    parser.add_argument("action", choices=("preflight",))
+    parser.add_argument("--resume-session")
+    parser.add_argument("--principal")
+    parser.add_argument("--repo")
+    args = parser.parse_args(argv)
+    if (args.principal is None) != (args.repo is None):
+        parser.error("--principal and --repo must be provided together")
+    try:
+        requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        account = _queen_starter_profile(Path.cwd(), requested)
+        resume = None
+        if args.resume_session is not None:
+            personal = Path.home() / ".codex"
+            source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
+            resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
+        principal = None
+        if args.principal is not None:
+            try:
+                with build_current_hive_runtime(
+                    repository_roots=None, materialize_principals=False, read_only=True,
+                ) as runtime:
+                    principal = queen_status(args.principal, registry=runtime.principals)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
+            if principal["repo_id"] != args.repo or principal["state"] != "active":
+                raise QueenRuntimeError("queen_starter_principal_scope_denied")
+    except QueenRuntimeError as exc:
+        print_json({"error": str(exc)})
+        return 1
+    except (AgentError, OSError, RuntimeError) as exc:
+        code = str(exc) if isinstance(exc, AgentError) else "queen_starter_profile_context_invalid"
+        print_json({"error": code})
+        return 1
+    return print_json(
+        {
+            "read_only": True,
+            "account_selection": "explicit_profile" if account is not None else "hive_default",
+            "requested_profile": account,
+            "execution_home": "isolated_queen_home",
+            **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
+            **({"principal_id": principal["principal_id"], "repo_id": principal["repo_id"]}
+               if principal else {}),
+        }
+    )
+
+
 def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
 
@@ -44415,6 +44551,8 @@ def main_cli(argv: list[str]) -> int:
         return 0
     if argv[:1] == ["worktree-maintenance"]:
         return _main_cli_impl(argv)
+    if argv[:1] == ["queen-starter"]:
+        return _queen_starter_cli(argv[1:])
     if argv[:2] == ["fleet", "overview"]:
         return _fleet_overview_cli(argv[2:])
     if argv[:2] == ["goddess", "report"]:

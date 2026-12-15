@@ -59,7 +59,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
         registrar = NativeLaunchRegistrar(
             NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
         )
-        home = server.active_codex_home_path()
+        home = Path.home() / ".codex"
         digest = server.teamleader_principal_digest(home)
         for home_context, record in (
             ({"home_kind": "main_home"}, {"class": "koenigin", "agent_id": None}),
@@ -85,6 +85,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
 
             with (
                 self.subTest(role=record["class"]),
+                patch.dict(os.environ, {"CODEX_HOME": str(home)}, clear=False),
                 patch.object(server, "codex_home_context", return_value=home_context),
                 patch.object(server, "managed_home_in_process_ancestry", return_value=False),
                 patch.object(server, "read_hive_principals", return_value={digest: record}),
@@ -107,7 +108,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             pin_native_mcp_requester,
         )
 
-        home = server.active_codex_home_path()
+        home = Path.home() / ".codex"
         digest = server.teamleader_principal_digest(home)
         registrar = NativeLaunchRegistrar(
             NativeWitnessProcess(101, 0, 0, -1), Mock(side_effect=AssertionError("not a launch"))
@@ -128,6 +129,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
 
                 with (
                     self.subTest(peer_env_matches=peer_env == {"CODEX_HOME": str(home)}, managed=managed),
+                    patch.dict(os.environ, {"CODEX_HOME": str(home)}, clear=False),
                     patch.object(server, "codex_home_context", return_value={"home_kind": "main_home"}),
                     patch.object(server, "effective_observation_inventory", return_value=(inventory, True)),
                     patch.object(server, "read_hive_principals", return_value={
@@ -146,6 +148,38 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                         admin.assert_called_once()
                     else:
                         admin.assert_not_called()
+
+    @unittest.skipIf(os.geteuid() == 0, "needs a real nonprivileged MCP requester")
+    def test_isolated_queen_role_checks_the_supervised_relay_parent(self) -> None:
+        import socket
+        from the_hive.native_owner_witness import pin_native_mcp_requester
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "Queens"
+            home = root / "Queen1" / "codex-home"
+            home.mkdir(parents=True)
+            inventory = SimpleNamespace(agent_ids=())
+            first, second = socket.socketpair()
+            with first, second, pin_native_mcp_requester(first, uid=os.geteuid()) as proof:
+                context = server._SUPERVISED_MCP_REQUESTER.set((proof, first))
+                try:
+                    with (
+                        patch.dict(os.environ, {"CODEX_HOME": str(home)}, clear=False),
+                        patch("the_hive.queen_runtime.DEFAULT_QUEEN_HOME_ROOT", root),
+                        patch.object(server, "effective_observation_inventory", return_value=(inventory, True)),
+                        patch.object(server, "read_proc_environ", return_value={"CODEX_HOME": str(home)}),
+                        patch.object(server, "managed_home_in_process_ancestry", return_value=False),
+                        patch.object(server, "read_proc_status", return_value={"PPid": "4321"}) as status,
+                        patch.object(server, "read_hive_principals", side_effect=AssertionError("unscoped registry")),
+                        patch("the_hive.queen_role.has_queen_process_role", return_value=True) as role,
+                    ):
+                        self.assertEqual(server.master_tool_access_status()["principal_class"], "koenigin")
+                        status.assert_called_once_with(Path("/proc") / str(proof.process.pid))
+                        role.assert_called_once_with(home, pid=4321)
+                        status.return_value = {}
+                        self.assertFalse(server.master_tool_access_status()["authorized"])
+                finally:
+                    server._SUPERVISED_MCP_REQUESTER.reset(context)
 
     @unittest.skipIf(os.geteuid() == 0, "needs a real nonprivileged MCP requester")
     def test_cold_supervised_fleet_teamlead_uses_read_only_inventory(self) -> None:
@@ -213,6 +247,45 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             payload["principals"],
             [{"agent_id": None, "class": "koenigin", "digest": current}],
         )
+
+    def test_usage_profile_home_only_selects_account_even_with_legacy_queen_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles = root / "profiles"
+            primary = profiles / "GPT1" / "codex-home"
+            primary.mkdir(parents=True)
+            isolated = root / "Queens" / "Queen1" / "codex-home"
+            isolated.mkdir(parents=True)
+            outside_alias = root / "outside-alias"
+            outside_alias.symlink_to(primary)
+            foreign = profiles / "Other" / "codex-home"
+            foreign.parent.mkdir()
+            foreign.symlink_to(isolated)
+            records = {
+                server.teamleader_principal_digest(home): {"class": "koenigin", "agent_id": None}
+                for home in (primary, isolated)
+            }
+            with (
+                patch.object(server, "CODEX_USAGE_PROFILES_ROOT", profiles),
+                patch("the_hive.queen_runtime.DEFAULT_QUEEN_HOME_ROOT", isolated.parent.parent),
+                patch.object(server, "managed_home_in_process_ancestry", return_value=False),
+                patch.object(server, "read_hive_principals", return_value=records),
+            ):
+                for candidate in (primary, outside_alias, foreign):
+                    with self.subTest(candidate=candidate.name), patch.dict(
+                        os.environ, {"CODEX_HOME": str(candidate)}, clear=False,
+                    ):
+                        self.assertFalse(server.master_tool_access_status()["authorized"])
+                        with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_isolated_home"):
+                            server.enroll_current_teamleader()
+                with patch.dict(os.environ, {"CODEX_HOME": str(isolated)}, clear=False):
+                    with patch("the_hive.queen_role.has_queen_process_role", return_value=False):
+                        self.assertFalse(server.master_tool_access_status()["authorized"])
+                        with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_process_proof"):
+                            server.enroll_current_teamleader()
+                    with patch("the_hive.queen_role.has_queen_process_role", return_value=True) as proof:
+                        self.assertTrue(server.master_tool_access_status()["authorized"])
+                        proof.assert_called_once_with(isolated)
 
     def test_managed_agent_home_is_denied_even_if_digest_is_registered(self) -> None:
         managed_home = server.AGENTS["a1"]["home"]

@@ -14,8 +14,17 @@ import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import tempfile
 from typing import Any, Iterator
+from uuid import UUID
+
+from the_hive.codex_usage_credential_authority import (
+    CodexUsageCredentialAuthority,
+    QueenAccessLease,
+    _OpenAIProfileQualificationInput,
+)
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 
 
 DEFAULT_QUEEN_HOME_ROOT = Path("/home/teladi/.codex-agents/Queens")
@@ -29,6 +38,60 @@ class QueenRuntimeError(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class QueenResumeSource:
+    session_id: str
+    path: Path
+    relative_path: Path
+    device: int
+    inode: int
+
+    def revalidate(self) -> None:
+        info = self.path.lstat()
+        if (
+            self.path.resolve(strict=True) != self.path
+            or not self.path.name.endswith(f"-{self.session_id}.jsonl")
+            or not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or info.st_mode & 0o022
+            or (info.st_dev, info.st_ino) != (self.device, self.inode)
+        ):
+            raise QueenRuntimeError("queen_resume_source_changed")
+
+
+def find_queen_resume_source(
+    profile_home: Path, shared_sessions: Path, session_id: str,
+) -> QueenResumeSource:
+    """Find one Codex transcript by its registered session ID without reading it."""
+    try:
+        if str(UUID(session_id)) != session_id:
+            raise ValueError("noncanonical session ID")
+    except (TypeError, ValueError, AttributeError) as exc:
+        raise QueenRuntimeError("queen_resume_session_invalid") from exc
+
+    original = profile_home / "sessions"
+    try:
+        catalog = original.resolve(strict=True)
+        if catalog not in {original, shared_sessions}:
+            raise QueenRuntimeError("queen_resume_catalog_untrusted")
+        info = catalog.stat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o022:
+            raise QueenRuntimeError("queen_resume_catalog_untrusted")
+        matches = []
+        for path in catalog.glob(f"[0-9][0-9][0-9][0-9]/[0-9][0-9]/[0-9][0-9]/rollout-*-{session_id}.jsonl"):
+            info = path.lstat()
+            candidate = QueenResumeSource(
+                session_id, path, path.relative_to(catalog), info.st_dev, info.st_ino,
+            )
+            candidate.revalidate()
+            matches.append(candidate)
+        if len(matches) != 1:
+            raise QueenRuntimeError("queen_resume_source_missing_or_ambiguous")
+        return matches[0]
+    except OSError as exc:
+        raise QueenRuntimeError("queen_resume_source_unavailable") from exc
+
+
+@dataclass(frozen=True, slots=True)
 class QueenRuntimeHome:
     ordinal: int
     principal_id: str
@@ -37,6 +100,12 @@ class QueenRuntimeHome:
     fence: str
     generation: int
     path: Path
+    resume_source: QueenResumeSource | None = None
+    profile_id: str | None = None
+
+    @property
+    def codex_home(self) -> Path:
+        return self.path / "codex-home"
 
 
 def _valid_identifier(value: object) -> bool:
@@ -45,12 +114,29 @@ def _valid_identifier(value: object) -> bool:
 
 def _private_directory(path: Path) -> None:
     try:
-        path.lstat()
-    except FileNotFoundError:
-        path.mkdir(mode=0o700, parents=True)
-    if not path.is_dir() or path.is_symlink():
+        path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    except FileExistsError:
+        pass
+    info = path.lstat()
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
         raise QueenRuntimeError("queen_runtime_root_invalid")
-    os.chmod(path, 0o700)
+
+
+def _validate_private_file(info: os.stat_result) -> None:
+    if (
+        not stat.S_ISREG(info.st_mode)
+        or info.st_uid != os.geteuid()
+        or info.st_nlink != 1
+        or stat.S_IMODE(info.st_mode) != 0o600
+    ):
+        raise QueenRuntimeError("queen_runtime_file_invalid")
+
+
+def _read_private_json(path: Path) -> Any:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    with os.fdopen(fd, encoding="utf-8") as handle:
+        _validate_private_file(os.fstat(handle.fileno()))
+        return json.load(handle)
 
 
 class QueenRuntimeHomeManager:
@@ -70,21 +156,27 @@ class QueenRuntimeHomeManager:
     @contextmanager
     def _locked(self) -> Iterator[None]:
         _private_directory(self.state_root)
-        handle = self._lock_path.open("a+", encoding="utf-8")
         try:
-            os.chmod(self._lock_path, 0o600)
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            fd = os.open(
+                self._lock_path,
+                os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+                0o600,
+            )
+        except OSError as exc:
+            raise QueenRuntimeError("queen_runtime_lock_invalid") from exc
+        try:
+            _validate_private_file(os.fstat(fd))
+            fcntl.flock(fd, fcntl.LOCK_EX)
             yield
         finally:
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-            handle.close()
+            os.close(fd)
 
     def _load_registry(self) -> dict[str, Any]:
         try:
-            raw = json.loads(self._registry_path.read_text(encoding="utf-8"))
+            raw = _read_private_json(self._registry_path)
         except FileNotFoundError:
             return {"schema_version": 1, "next_ordinal": 1, "homes": {}}
-        except (OSError, TypeError, ValueError) as exc:
+        except (OSError, QueenRuntimeError, TypeError, ValueError) as exc:
             raise QueenRuntimeError("queen_runtime_registry_invalid") from exc
         if (
             not isinstance(raw, dict)
@@ -97,26 +189,28 @@ class QueenRuntimeHomeManager:
         return raw
 
     def _save_registry(self, registry: dict[str, Any]) -> None:
-        temporary = self._registry_path.with_name(self._registry_path.name + ".tmp")
+        descriptor, name = tempfile.mkstemp(
+            prefix=f".{self._registry_path.name}.", dir=self.state_root
+        )
+        temporary = Path(name)
         try:
-            descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
             with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
                 json.dump(registry, handle, sort_keys=True, separators=(",", ":"))
                 handle.write("\n")
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self._registry_path)
-            os.chmod(self._registry_path, 0o600)
-        except Exception:
+            directory = os.open(self.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-            raise
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+        finally:
+            temporary.unlink(missing_ok=True)
 
     @staticmethod
     def _entry(runtime: QueenRuntimeHome, *, state: str) -> dict[str, Any]:
-        return {
+        entry: dict[str, Any] = {
             "state": state,
             "principal_id": runtime.principal_id,
             "repository_id": runtime.repository_id,
@@ -125,6 +219,78 @@ class QueenRuntimeHomeManager:
             "generation": runtime.generation,
             "home_name": runtime.path.name,
         }
+        if (source := runtime.resume_source) is not None:
+            entry["resume_source"] = {
+                "session_id": source.session_id, "path": str(source.path),
+                "relative_path": str(source.relative_path),
+                "device": source.device, "inode": source.inode,
+            }
+        if runtime.profile_id is not None:
+            entry["profile_id"] = runtime.profile_id
+        return entry
+
+    @staticmethod
+    def _resume_link(codex_home: Path, source: QueenResumeSource, *, create: bool) -> None:
+        source.revalidate()
+        relative = source.relative_path
+        if (relative.is_absolute() or len(relative.parts) != 4 or ".." in relative.parts
+                or source.path.name != relative.name):
+            raise QueenRuntimeError("queen_resume_source_changed")
+        destination = codex_home / "sessions" / relative
+        if create:
+            destination.parent.mkdir(mode=0o700, parents=True)
+            destination.symlink_to(source.path)
+        if (destination.parent.resolve(strict=True) != destination.parent
+                or destination.readlink() != source.path):
+            raise QueenRuntimeError("queen_resume_link_changed")
+        source.revalidate()
+
+    def _existing_home(
+        self,
+        registry: dict[str, Any],
+        *,
+        principal_id: str,
+        repository_id: str,
+        lease_id: str,
+        fence: str,
+        generation: int,
+        resume_source: QueenResumeSource | None,
+        profile_id: str | None,
+    ) -> QueenRuntimeHome | None:
+        existing = None
+        for key, entry in registry["homes"].items():
+            if not isinstance(entry, dict):
+                raise QueenRuntimeError("queen_runtime_registry_invalid")
+            if entry.get("lease_id") != lease_id:
+                continue
+            if entry.get("state") == "released" and entry.get("generation") != generation:
+                continue
+            match = _HOME_RE.fullmatch(f"Queen{key}")
+            if match is None or existing is not None:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            path = self.root / match.group()
+            runtime = QueenRuntimeHome(
+                int(match[1]), principal_id, repository_id, lease_id, fence,
+                generation, path, resume_source, profile_id,
+            )
+            if entry != self._entry(runtime, state="active"):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            metadata = path / ".queen-runtime.json"
+            try:
+                for directory in (path, runtime.codex_home):
+                    if directory.is_symlink() or not directory.is_dir():
+                        raise QueenRuntimeError("queen_runtime_home_invalid")
+                    info = directory.stat()
+                    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+                        raise QueenRuntimeError("queen_runtime_home_invalid")
+                if _read_private_json(metadata) != entry:
+                    raise QueenRuntimeError("queen_runtime_metadata_mismatch")
+                if resume_source is not None:
+                    self._resume_link(runtime.codex_home, resume_source, create=False)
+            except (OSError, ValueError) as exc:
+                raise QueenRuntimeError("queen_runtime_home_invalid") from exc
+            existing = runtime
+        return existing
 
     def materialize(
         self,
@@ -134,13 +300,17 @@ class QueenRuntimeHomeManager:
         lease_id: str,
         fence: str,
         generation: int,
+        resume_source: QueenResumeSource | None = None,
+        profile_id: str | None = None,
     ) -> QueenRuntimeHome:
-        """Create one new numbered home, atomically bound to its lease."""
+        """Return the lease's active home or atomically allocate its first one."""
         if not all(
             _valid_identifier(item)
             for item in (principal_id, repository_id, lease_id, fence)
         ):
             raise QueenRuntimeError("invalid_queen_runtime_binding")
+        if profile_id is not None and not _valid_identifier(profile_id):
+            raise QueenRuntimeError("invalid_queen_runtime_profile")
         if (
             isinstance(generation, bool)
             or not isinstance(generation, int)
@@ -150,6 +320,18 @@ class QueenRuntimeHomeManager:
         with self._locked():
             _private_directory(self.root)
             registry = self._load_registry()
+            existing = self._existing_home(
+                registry,
+                principal_id=principal_id,
+                repository_id=repository_id,
+                lease_id=lease_id,
+                fence=fence,
+                generation=generation,
+                resume_source=resume_source,
+                profile_id=profile_id,
+            )
+            if existing is not None:
+                return existing
             ordinal = registry["next_ordinal"]
             if ordinal > 999_999_999:
                 raise QueenRuntimeError("queen_runtime_ordinal_exhausted")
@@ -157,7 +339,8 @@ class QueenRuntimeHomeManager:
             if path.exists() or path.is_symlink():
                 raise QueenRuntimeError("queen_runtime_home_collision")
             runtime = QueenRuntimeHome(
-                ordinal, principal_id, repository_id, lease_id, fence, generation, path
+                ordinal, principal_id, repository_id, lease_id, fence,
+                generation, path, resume_source, profile_id,
             )
             registry["next_ordinal"] = ordinal + 1
             registry["homes"][str(ordinal)] = self._entry(runtime, state="allocating")
@@ -167,6 +350,8 @@ class QueenRuntimeHomeManager:
                 os.chmod(staging, 0o700)
                 codex_home = staging / "codex-home"
                 codex_home.mkdir(mode=0o700)
+                if resume_source is not None:
+                    self._resume_link(codex_home, resume_source, create=True)
                 metadata = staging / ".queen-runtime.json"
                 metadata.write_text(
                     json.dumps(self._entry(runtime, state="active"), sort_keys=True)
@@ -187,6 +372,32 @@ class QueenRuntimeHomeManager:
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
 
+    @contextmanager
+    def lease_access(
+        self, runtime: QueenRuntimeHome, authority: CodexUsageCredentialAuthority,
+        qualification: _OpenAIProfileQualificationInput, expected_binding: str,
+    ) -> Iterator[QueenAccessLease]:
+        """Lease the chosen profile's access to this registered Queen Home."""
+        if runtime.profile_id is None or runtime.profile_id != qualification.profile_id:
+            raise QueenRuntimeError("queen_runtime_profile_mismatch")
+        with self._locked():
+            registered = self._existing_home(
+                self._load_registry(), principal_id=runtime.principal_id,
+                repository_id=runtime.repository_id, lease_id=runtime.lease_id,
+                fence=runtime.fence, generation=runtime.generation,
+                resume_source=runtime.resume_source, profile_id=runtime.profile_id,
+            )
+            if registered != runtime:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            home_fd = os.open(runtime.codex_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        try:
+            info = os.fstat(home_fd)
+            home = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+            with authority.lease_queen_access(qualification, expected_binding, home_fd, home) as lease:
+                yield lease
+        finally:
+            os.close(home_fd)
+
     def release(self, runtime: QueenRuntimeHome) -> dict[str, Any]:
         """Remove only a matching active home; preserve any mismatch for review."""
         with self._locked():
@@ -200,11 +411,11 @@ class QueenRuntimeHomeManager:
                 runtime.path.name
             ):
                 raise QueenRuntimeError("queen_runtime_path_invalid")
+            if self.root.is_symlink() or runtime.path.is_symlink():
+                raise QueenRuntimeError("queen_runtime_path_invalid")
             try:
-                metadata = json.loads(
-                    (runtime.path / ".queen-runtime.json").read_text(encoding="utf-8")
-                )
-            except (OSError, TypeError, ValueError):
+                metadata = _read_private_json(runtime.path / ".queen-runtime.json")
+            except (OSError, QueenRuntimeError, TypeError, ValueError):
                 metadata = None
             if metadata != self._entry(runtime, state="active"):
                 registry["homes"][str(runtime.ordinal)] = self._entry(
@@ -217,8 +428,18 @@ class QueenRuntimeHomeManager:
                     "reason": "queen_runtime_metadata_mismatch",
                 }
             try:
-                shutil.rmtree(runtime.path)
-            except OSError:
+                releasable = self._home_has_no_outputs(runtime)
+            except (OSError, QueenRuntimeError):
+                releasable = False
+            if not releasable:
+                return {
+                    "released": False,
+                    "quarantined": False,
+                    "reason": "queen_runtime_outputs_require_preservation",
+                }
+            try:
+                self._remove_empty_home(runtime)
+            except (OSError, QueenRuntimeError):
                 registry["homes"][str(runtime.ordinal)] = self._entry(
                     runtime, state="quarantined"
                 )
@@ -234,10 +455,45 @@ class QueenRuntimeHomeManager:
             self._save_registry(registry)
             return {"released": True, "quarantined": False, "reason": None}
 
+    def _home_has_no_outputs(self, runtime: QueenRuntimeHome) -> bool:
+        codex_home = runtime.codex_home
+        if (
+            {item.name for item in runtime.path.iterdir()} != {"codex-home", ".queen-runtime.json"}
+            or codex_home.is_symlink()
+            or not codex_home.is_dir()
+        ):
+            return False
+        source = runtime.resume_source
+        if source is None:
+            return not any(codex_home.iterdir())
+        self._resume_link(codex_home, source, create=False)
+        item = codex_home / "sessions" / source.relative_path
+        while item != codex_home:
+            if list(item.parent.iterdir()) != [item]:
+                return False
+            item = item.parent
+        return True
+
+    def _remove_empty_home(self, runtime: QueenRuntimeHome) -> None:
+        codex_home = runtime.codex_home
+        if (source := runtime.resume_source) is not None:
+            self._resume_link(codex_home, source, create=False)
+            link = codex_home / "sessions" / source.relative_path
+            link.unlink()
+            parent = link.parent
+            while parent != codex_home:
+                parent.rmdir()
+                parent = parent.parent
+        codex_home.rmdir()
+        (runtime.path / ".queen-runtime.json").unlink()
+        runtime.path.rmdir()
+
 
 __all__ = [
     "DEFAULT_QUEEN_HOME_ROOT",
     "QueenRuntimeError",
     "QueenRuntimeHome",
     "QueenRuntimeHomeManager",
+    "QueenResumeSource",
+    "find_queen_resume_source",
 ]

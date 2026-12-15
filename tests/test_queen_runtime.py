@@ -1,11 +1,19 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
+import subprocess
+from types import SimpleNamespace
 
 import pytest
 
-from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager
+from the_hive import server
+from the_hive.queen_runtime import (
+    QueenRuntimeError,
+    QueenRuntimeHomeManager,
+    find_queen_resume_source,
+)
 
 
 def manager(tmp_path: Path) -> QueenRuntimeHomeManager:
@@ -14,13 +22,14 @@ def manager(tmp_path: Path) -> QueenRuntimeHomeManager:
     )
 
 
-def materialize(value: QueenRuntimeHomeManager, generation: int = 1):
+def materialize(value: QueenRuntimeHomeManager, generation: int = 1, **options):
     return value.materialize(
         principal_id="queen-codex-master",
         repository_id="codex-master",
         lease_id="lease-1",
         fence="fence-1",
         generation=generation,
+        **options,
     )
 
 
@@ -34,6 +43,97 @@ def test_materialized_home_is_private_bound_and_monotonic(tmp_path: Path) -> Non
     # The counter is durable; a restart cannot reuse a retired home name.
     second = materialize(manager(tmp_path), generation=2)
     assert second.path.name == "Queen2"
+
+
+def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:
+    runtime = materialize(manager(tmp_path))
+    session = runtime.codex_home / "session.jsonl"
+    session.write_text("session data", encoding="utf-8")
+
+    assert materialize(manager(tmp_path)) == runtime
+    assert session.read_text(encoding="utf-8") == "session data"
+    assert list(runtime.path.parent.iterdir()) == [runtime.path]
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+        materialize(manager(tmp_path), generation=2)
+
+
+def test_repeated_materialization_rejects_replaced_codex_home(tmp_path: Path) -> None:
+    runtime = materialize(manager(tmp_path))
+    runtime.codex_home.rmdir()
+    profile = tmp_path / "user-profile"
+    profile.mkdir()
+    runtime.codex_home.symlink_to(profile, target_is_directory=True)
+
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_home_invalid"):
+        materialize(manager(tmp_path))
+    assert list(profile.iterdir()) == []
+
+
+def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(tmp_path):
+    target_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    other_id = "019b2a1c-2236-7d70-8519-57851144d16d"
+    profile = tmp_path / "GPT1"
+    profile.mkdir()
+    shared = tmp_path / "shared-sessions"
+    date = shared / "2026/12/15"
+    date.mkdir(parents=True)
+    (profile / "sessions").symlink_to(shared)
+    transcript = date / f"rollout-fixture-{target_id}.jsonl"
+    transcript.write_text("requested session", encoding="utf-8")
+    (date / f"rollout-fixture-{other_id}.jsonl").write_text("unrelated", encoding="utf-8")
+
+    source = find_queen_resume_source(profile, shared, target_id)
+    value = manager(tmp_path)
+    runtime = materialize(value, resume_source=source)
+    runtime_link = runtime.codex_home / "sessions" / source.relative_path
+    assert runtime_link.readlink() == transcript
+    assert list(runtime_link.parent.iterdir()) == [runtime_link]
+    assert materialize(manager(tmp_path), resume_source=source) == runtime
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+        materialize(value)
+
+    output = runtime.codex_home / "session_index.jsonl"
+    output.write_text("recorded during resume", encoding="utf-8")
+    assert value.release(runtime)["reason"] == "queen_runtime_outputs_require_preservation"
+    assert output.exists()
+    output.unlink()
+    assert value.release(runtime)["released"]
+    assert transcript.read_text(encoding="utf-8") == "requested session"
+
+
+def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(tmp_path):
+    session_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    catalog = profile / "sessions"
+    date = catalog / "2026/12/15"
+    date.mkdir(parents=True)
+    path = date / f"rollout-fixture-{session_id}.jsonl"
+    path.touch()
+    shared = tmp_path / "shared"
+    source = find_queen_resume_source(profile, shared, session_id)
+    path.rename(path.with_suffix(".archive"))
+    path.touch()
+    with pytest.raises(QueenRuntimeError, match="queen_resume_source_changed"):
+        source.revalidate()
+    catalog.rename(tmp_path / "foreign")
+    catalog.symlink_to(tmp_path / "foreign")
+    with pytest.raises(QueenRuntimeError, match="queen_resume_catalog_untrusted"):
+        find_queen_resume_source(profile, shared, session_id)
+
+
+def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path: Path) -> None:
+    value = manager(tmp_path)
+    value.state_root.mkdir(mode=0o700)
+    profile_file = tmp_path / "profile-state"
+    profile_file.write_text("existing state", encoding="utf-8")
+    before = profile_file.stat()
+    (value.state_root / "queen-runtime-homes.lock").symlink_to(profile_file)
+
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_lock_invalid"):
+        materialize(value)
+    assert profile_file.read_text(encoding="utf-8") == "existing state"
+    assert profile_file.stat().st_mode == before.st_mode
+    assert not value.root.exists()
 
 
 def test_cleanup_never_removes_a_home_with_changed_binding(tmp_path: Path) -> None:
@@ -66,3 +166,80 @@ def test_invalid_binding_and_corrupt_registry_fail_closed(tmp_path: Path) -> Non
     (value.state_root / "queen-runtime-homes.json").write_text("[]", encoding="utf-8")
     with pytest.raises(QueenRuntimeError, match="queen_runtime_registry_invalid"):
         materialize(value)
+
+
+def test_starter_preflight_prefers_explicit_working_profile(
+    tmp_path, monkeypatch, capsys
+) -> None:
+    profiles = tmp_path / "profiles"
+    explicit = profiles / "GPT1"
+    inherited = profiles / "GPT2"
+    for path in (profiles, explicit, inherited, explicit / "codex-home", inherited / "codex-home"):
+        path.mkdir(mode=0o700)
+    monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", profiles)
+    monkeypatch.chdir(explicit)
+    monkeypatch.setenv("CODEX_HOME", str(inherited / "codex-home"))
+
+    def config_only(command, **kwargs):
+        assert command == ["codex-usage", "account", "overview", "--config-only", "--format", "json"]
+        assert kwargs["stdin"] == subprocess.DEVNULL
+        accounts = [{"id": p.name, "profile_dir": str(p)} for p in (explicit, inherited)]
+        return subprocess.CompletedProcess(command, 0, json.dumps({"accounts": accounts}).encode())
+
+    monkeypatch.setattr(subprocess, "run", config_only)
+    assert server.main_cli(["queen-starter", "preflight"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result == {
+        "read_only": True,
+        "account_selection": "explicit_profile",
+        "requested_profile": "GPT1",
+        "execution_home": "isolated_queen_home",
+    }
+
+    monkeypatch.chdir(tmp_path)
+    assert server.main_cli(["queen-starter", "preflight"]) == 0
+    assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT2"
+
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / ".codex"))
+    assert server.main_cli(["queen-starter", "preflight"]) == 0
+    assert json.loads(capsys.readouterr().out)["account_selection"] == "hive_default"
+
+
+def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, capsys) -> None:
+    profiles = tmp_path / "profiles"
+    profile = profiles / "GPT1"
+    profiles.mkdir(mode=0o700)
+    profile.mkdir(mode=0o700)
+    personal = tmp_path / ".codex"
+    personal.mkdir(mode=0o700)
+    (profile / "codex-home").symlink_to(personal, target_is_directory=True)
+    monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", profiles)
+    monkeypatch.chdir(profile)
+
+    assert server.main_cli(["queen-starter", "preflight"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
+
+
+def test_starter_preflight_reads_the_existing_queen_scope(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "personal"))
+    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active")
+    registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
+
+    def open_runtime(**options):
+        assert options == {
+            "repository_roots": None, "materialize_principals": False, "read_only": True,
+        }
+        return nullcontext(SimpleNamespace(principals=registry))
+
+    monkeypatch.setattr(server, "build_current_hive_runtime", open_runtime)
+    args = ["queen-starter", "preflight", "--principal", "queen-1", "--repo"]
+    assert server.main_cli([*args, "repo"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["principal_id"] == "queen-1"
+    assert result["repo_id"] == "repo"
+    assert server.main_cli([*args, "other-repo"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
+    queen.state = "disabled"
+    assert server.main_cli([*args, "repo"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
