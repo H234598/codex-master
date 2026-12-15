@@ -19,7 +19,7 @@ import sys
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
-from the_hive.native_codex_payload import hold_root_native_codex
+from the_hive.native_codex_payload import hold_root_native_codex, verify_root_code_mode_host
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
@@ -210,6 +210,7 @@ class NativeServiceGeneration:
     manifest_digest: str
     uid: int
     native_codex: tuple[Path, str]
+    code_mode_host_sha256: str | None = None
 
 
 def _service_config_invalid() -> NativeBindingError:
@@ -252,7 +253,7 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
         raise _service_config_invalid()
     _service_config_digest(manifest[len("sha256:"):])
     payload = config["native_codex"]
-    if type(payload) is not dict or set(payload) != {"path", "sha256"}:
+    if type(payload) is not dict or set(payload) - {"code_mode_host_sha256"} != {"path", "sha256"}:
         raise _service_config_invalid()
     uid = config["uid"]
     _managed_g5_slice(uid)
@@ -266,6 +267,10 @@ def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
         manifest_digest=manifest,
         uid=uid,
         native_codex=(_service_config_path(payload["path"]), _service_config_digest(payload["sha256"])),
+        code_mode_host_sha256=(
+            _service_config_digest(payload["code_mode_host_sha256"])
+            if "code_mode_host_sha256" in payload else None
+        ),
     )
 
 
@@ -305,6 +310,8 @@ def _current_release_guard(
     revision = generation.image.name
     if stage.name != revision or generation.image != stage / "view" / "generations" / revision:
         raise NativeBindingError("native_mcp_service_stage_pin")
+    if generation.native_codex[0] != stage / "payload" / "codex":
+        raise NativeBindingError("native_mcp_service_stage_pin")
     loader = stage / "loader"
     if not Path(__file__).resolve().is_relative_to(loader / "src"):
         raise NativeBindingError("native_mcp_service_stage_pin")
@@ -328,6 +335,8 @@ def main() -> int:
     generation = _parse_service_config(_read_service_credential(directory))
     if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
         raise NativeBindingError("native_mcp_service_config_owner_mismatch")
+    if generation.code_mode_host_sha256 is not None:
+        verify_root_code_mode_host(generation.native_codex[0], generation.code_mode_host_sha256)
     guard = _current_release_guard(generation) if arguments else None
     if arguments == ["--check-release"] and guard is not None:
         with guard():

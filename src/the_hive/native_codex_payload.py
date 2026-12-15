@@ -82,6 +82,24 @@ class NativeCodexPayload:
 
 @contextmanager
 def hold_root_native_codex(path: Path, sha256: str) -> Iterator[NativeCodexPayload]:
+    with _hold_root_native_payload(path, sha256, read_cache_proof=True) as payload:
+        yield payload
+
+
+def verify_root_code_mode_host(codex: Path, sha256: str) -> None:
+    """Validate the fixed companion path Codex uses when starting its host."""
+    host = codex.with_name("codex-code-mode-host")
+    try:
+        with _hold_root_native_payload(host, sha256, read_cache_proof=False):
+            pass
+    except NativeBindingError as exc:
+        raise NativeBindingError("native_codex_code_mode_host_binding") from exc
+
+
+@contextmanager
+def _hold_root_native_payload(
+    path: Path, sha256: str, *, read_cache_proof: bool,
+) -> Iterator[NativeCodexPayload]:
     if os.geteuid() != 0:
         raise NativeBindingError("native_codex_payload_root")
     identity = _payload_identity(_protected_path(path, sha256))
@@ -90,7 +108,8 @@ def hold_root_native_codex(path: Path, sha256: str) -> Iterator[NativeCodexPaylo
     except OSError as exc:
         raise NativeBindingError("native_codex_payload_binding") from exc
     try:
-        payload = NativeCodexPayload(path, fd, sha256, identity, _cache_proof(path, sha256))
+        proof = _cache_proof(path, sha256) if read_cache_proof else None
+        payload = NativeCodexPayload(path, fd, sha256, identity, proof)
         payload.checked_stat()
         try:
             digest = native_codex_payload_digest(fd)
