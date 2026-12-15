@@ -10979,6 +10979,7 @@ def _continuation_public_flow(tmp_path, monkeypatch, inspect=None, *, expired=Fa
 
 
 @pytest.mark.parametrize("expired", [False, True])
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_finishes_after_own_generator_reload(
     tmp_path, monkeypatch, expired
 ):
@@ -11002,6 +11003,7 @@ def test_public_continuation_finishes_after_own_generator_reload(
         "recovery_override",
     ],
 )
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_rejects_unbound_inputs(tmp_path, monkeypatch, case):
     def inspect(context):
         arguments = dict(context["call"])
@@ -11060,6 +11062,7 @@ def test_public_continuation_rejects_unbound_inputs(tmp_path, monkeypatch, case)
         "reload_without_enable",
     ],
 )
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_rejects_unrelated_manager_drift(
     tmp_path, monkeypatch, case
 ):
@@ -11110,6 +11113,7 @@ def test_public_continuation_rejects_unrelated_manager_drift(
 
 
 @pytest.mark.parametrize("point", ["lease", "probe", "commit"])
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_revalidates_owner_during_phase(
     tmp_path, monkeypatch, point
 ):
@@ -11174,6 +11178,7 @@ def test_public_continuation_revalidates_owner_during_phase(
 
 
 @pytest.mark.parametrize("owner", ["root", "plugin"])
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_requires_current_owner_receipts(
     tmp_path, monkeypatch, owner
 ):
@@ -11234,6 +11239,7 @@ def test_continuation_manager_comparison_requires_owned_safe_generators(unsafe):
 
 
 @pytest.mark.parametrize("receipt", ["valid", "root", "plugin"])
+@pytest.mark.usefixtures("private_pin_host")
 def test_public_continuation_rejects_incomplete_activation_with_fresh_contract(
     tmp_path, monkeypatch, receipt
 ):
