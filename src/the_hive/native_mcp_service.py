@@ -41,25 +41,45 @@ def _managed_g5_slice(uid: int) -> str:
 
 @contextmanager
 def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
-    base = directory.lstat()
-    if not stat.S_ISDIR(base.st_mode) or base.st_uid != 0 or base.st_mode & 0o022:
-        raise NativeBindingError("native_mcp_service_socket_directory")
-    descriptor = os.open(
-        directory / ".native-mcp-owner.lock",
-        os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK, 0o600,
-    )
+    created = False
     try:
-        info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
-                or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
-            raise NativeBindingError("native_mcp_service_socket_lock")
+        directory.mkdir(mode=0o700)
+        created = True
+    except FileExistsError:
+        pass
+    try:
+        directory_fd = os.open(
+            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError as exc:
+        raise NativeBindingError("native_mcp_service_socket_directory") from exc
+    try:
+        base = os.fstat(directory_fd)
+        if base.st_uid != 0 or base.st_mode & 0o022:
+            raise NativeBindingError("native_mcp_service_socket_directory")
+        if created:
+            # The service umask is private, but the client must reach the sockets.
+            os.fchmod(directory_fd, 0o755)
+        descriptor = os.open(
+            ".native-mcp-owner.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError as exc:
-            raise NativeBindingError("native_mcp_service_socket_busy") from exc
-        yield
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                raise NativeBindingError("native_mcp_service_socket_lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise NativeBindingError("native_mcp_service_socket_busy") from exc
+            yield
+        finally:
+            os.close(descriptor)
     finally:
-        os.close(descriptor)
+        os.close(directory_fd)
 
 
 def _reclaim_stale_native_listener(path: Path) -> None:

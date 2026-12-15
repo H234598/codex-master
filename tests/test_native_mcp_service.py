@@ -4,6 +4,37 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_listener_owner_creates_missing_runtime_directory(self):
+        import stat
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive.native_mcp_service import _hold_native_listener_owner
+        from the_hive.native_original import NativeBindingError
+
+        fstat = os.fstat
+
+        def as_root(descriptor):
+            node = fstat(descriptor)
+            return SimpleNamespace(st_uid=0, st_mode=node.st_mode, st_nlink=node.st_nlink)
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(os, "fstat", as_root):
+            directory = Path(temporary) / "the-hive"
+            lock = directory / ".native-mcp-owner.lock"
+            with _hold_native_listener_owner(directory):
+                self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                with self.assertRaisesRegex(NativeBindingError, "socket_busy"):
+                    with _hold_native_listener_owner(directory):
+                        self.fail("second owner acquired the lock")
+
+            alias = Path(temporary) / "alias"
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(NativeBindingError, "socket_directory"):
+                with _hold_native_listener_owner(alias):
+                    self.fail("owner opened a symlinked directory")
+
     def test_pins_release_until_both_listeners_are_ready(self):
         from contextlib import contextmanager, nullcontext
         from types import SimpleNamespace
