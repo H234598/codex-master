@@ -32,7 +32,7 @@ from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
             ["probe", "publish", "publish"],
         ),
         ("probe_model_evidence_required", [False], "old", []),
-        ("probe_red", [], "compatible", []),
+        ("probe_invalid", [], "compatible", []),
     ],
 )
 def test_prepare_uses_one_request_and_only_allows_a_published_proof(
@@ -122,11 +122,12 @@ def test_snapshot_rejects_an_explicit_negative_result_for_the_exact_runner(monke
         model._snapshot("gpt-6-sol")
 
 
+@pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
 @pytest.mark.parametrize("refreshed", ("probe_ready", "probe_red", "probe_stale"))
-def test_requested_start_refreshes_a_stale_health_record_before_using_model_evidence(
-    monkeypatch, refreshed,
+def test_requested_start_rechecks_health_before_using_model_evidence(
+    monkeypatch, previous, refreshed,
 ):
-    results = iter(("probe_stale", refreshed))
+    results = iter((previous, refreshed))
     operations = []
 
     def gate():
@@ -145,7 +146,7 @@ def test_requested_start_refreshes_a_stale_health_record_before_using_model_evid
     )
     deadline = monotonic_ns() + 240 * 10**9
     expected = [
-        ("gate", "probe_stale"),
+        ("gate", previous),
         ("unit", "the-hive-hive-hourly-probe.service"),
         ("gate", refreshed),
     ]
@@ -162,10 +163,11 @@ def test_requested_start_refreshes_a_stale_health_record_before_using_model_evid
     assert operations == expected
 
 
-def test_stale_health_refresh_can_publish_a_model_only_block_before_one_probe(
-    monkeypatch,
+@pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
+def test_health_refresh_can_publish_a_model_only_block_before_one_probe(
+    monkeypatch, previous,
 ):
-    results = iter(("probe_stale", "probe_model_evidence_required", "probe_ready"))
+    results = iter((previous, "probe_model_evidence_required", "probe_ready"))
     observations = iter((False, True))
     operations = []
     evidence = SimpleNamespace(

@@ -189,7 +189,9 @@ def prepare_start_model_evidence(
         raise GatewaySocketError("start_model_unavailable")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     gate = read_probe_gate()
-    if gate["reason_code"] == "probe_stale":
+    if gate["reason_code"] in {"probe_stale", "probe_red"}:
+        # A release transition can leave an older failed sample. Recheck once
+        # for this request before deciding whether it may use model evidence.
         # The unit can publish a fresh record while returning a blocked status.
         with suppress(subprocess.CalledProcessError):
             _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
