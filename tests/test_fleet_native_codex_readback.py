@@ -24,7 +24,10 @@ from the_hive.fleet_native_codex_readback import (
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 
-@pytest.mark.parametrize("drift", [None, "effort", "model", "provider", "ephemeral", "denied"])
+@pytest.mark.parametrize(
+    "drift", [None, "effort", "model", "provider", "ephemeral", "denied", "persist-denied",
+              "persist-error"],
+)
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
     channel, peer = socket.socketpair()
     peer.settimeout(3)
@@ -61,6 +64,12 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
+            if drift in (None, "persist-error"):
+                name = json.loads(native.readline())
+                assert name["method"] == "thread/name/set"
+                assert name["params"] == {"threadId": "persistent-thread", "name": "Hive v1"}
+                reply = {"result": {}} if drift is None else {"error": {"code": -32600}}
+                peer.sendall(json.dumps({"id": name["id"], **reply}).encode() + b"\n")
             assert native.readline() == b""
 
     authorized = []
@@ -68,7 +77,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
     @contextmanager
     def authorize():
         authorized.append(True)
-        if drift == "denied":
+        if drift == "denied" or (drift == "persist-denied" and len(authorized) == 2):
             raise NativeCodexReadbackError("scope revoked")
         yield
 
@@ -78,6 +87,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
             def managed():
                 return start_managed_thread(
                     channel, kernel_credentials, _SELECTION, "c1,c9",
+                    agent_id="v1",
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
@@ -92,7 +102,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
                     managed()
         future.result(3)
-    assert authorized == [True]
+    assert authorized == [True] * (2 if drift in (None, "persist-denied", "persist-error") else 1)
 
 
 @pytest.mark.parametrize(

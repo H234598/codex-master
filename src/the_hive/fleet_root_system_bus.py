@@ -4301,6 +4301,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                         if self._managed:
                             thread = start_managed_thread(
                                 stream, credentials, envelope.codex_selection, mcs_pair,
+                                agent_id=envelope.principal.agent_id,
                                 deadline_ns=self._deadline_ns,
                                 cancelled=self._stdio_cancelled,
                                 authorize=partial(self._authorize_native_request, stream, pidfd),

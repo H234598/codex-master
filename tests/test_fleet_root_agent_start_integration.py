@@ -4112,13 +4112,14 @@ def test_private_root_owner_runs_one_prepared_attempt(
         monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
 
         def verify_managed_thread(
-            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled,
+            stream, credentials, selection, mcs_pair, *, agent_id, deadline_ns, cancelled,
             authorize,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
             assert outcome == "pool-stdio-managed"
             assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
+            assert agent_id == principal.principal_id
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()
             with authorize():

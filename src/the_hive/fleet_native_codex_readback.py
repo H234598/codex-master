@@ -386,6 +386,7 @@ def start_managed_thread(
     selected: AgentStartCodexSelection,
     mcs_pair: str,
     *,
+    agent_id: str,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -415,6 +416,18 @@ def start_managed_thread(
             thread_id = _persistent_thread_id(
                 exchange.response(ticket, pending=notifications), selection,
             )
+            # Codex defers the rollout until a persistent operation on the thread.
+            # Naming it by its registered agent materializes it without a model turn.
+            name_ticket = token_hex(16)
+            exchange.send_authorized(
+                {
+                    "id": name_ticket,
+                    "method": "thread/name/set",
+                    "params": {"threadId": thread_id, "name": f"Hive {agent_id}"},
+                },
+                authorize,
+            )
+            exchange.response(name_ticket, pending=notifications)
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer),
             )
