@@ -1215,8 +1215,9 @@ def test_supervised_mcp_startup_carries_the_fixed_registrar_to_nested_launcher(m
     )
     monkeypatch.setattr(server, "_connect_masterjet_admin_socket", Mock(return_value=False))
     monkeypatch.setattr(server, "_disconnect_masterjet_admin_socket", Mock())
-    def observe(*, autonomous_runtime_surface):
+    def observe(*, autonomous_runtime_surface, begin_regular):
         assert not autonomous_runtime_surface
+        assert begin_regular is None
         assert current_native_owner().registrar is registrar
         with native_owner_scope() as nested:
             assert nested.registrar is registrar

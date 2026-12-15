@@ -68,8 +68,9 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                 {"class": "teamleiterin", "agent_id": "q1"},
             ),
         ):
-            def check_surface(*, autonomous_runtime_surface):
+            def check_surface(*, autonomous_runtime_surface, begin_regular):
                 self.assertFalse(autonomous_runtime_surface)
+                self.assertIsNone(begin_regular)
                 status = server.master_tool_access_status()
                 self.assertFalse(status["authorized"])
                 self.assertIsNone(status["principal_class"])
@@ -121,6 +122,10 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                 ({"CODEX_HOME": str(home / "different")}, False, False),
                 (None, False, False),
             ):
+                def check_regular_surface(*, begin_regular, **_):
+                    begin_regular()
+                    return server.master_tool_access_status()
+
                 with (
                     self.subTest(peer_env_matches=peer_env == {"CODEX_HOME": str(home)}, managed=managed),
                     patch.object(server, "codex_home_context", return_value={"home_kind": "main_home"}),
@@ -131,7 +136,7 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
                     patch.object(server, "read_proc_environ", return_value=peer_env) as read_env,
                     patch.object(server, "managed_home_in_process_ancestry", return_value=managed) as ancestry,
                     patch.object(server, "_connect_masterjet_admin_socket", return_value=False) as admin,
-                    patch.object(server, "_serve_mcp_impl", side_effect=lambda **_: server.master_tool_access_status()),
+                    patch.object(server, "_serve_mcp_impl", side_effect=check_regular_surface),
                 ):
                     status = server.serve_mcp(native_registrar=registrar, native_requester=(proof, first))
                     self.assertIs(status["authorized"], allowed)
