@@ -54,6 +54,7 @@ from the_hive.dynamic_teamlead import (
     DynamicTeamleadRequest,
     ProfileBinding,
     prepare_dynamic_teamlead,
+    rank_registered_teamleads,
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
@@ -69,6 +70,7 @@ from the_hive.queen_start_authorization import (
     _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
     decode_queen_start_authorization,
 )
+from the_hive.usage_snapshot import UsageEvidenceV2
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
     RootDynamicTeamleadRunnerBindingEvidence,
@@ -5120,6 +5122,90 @@ class HomeBrokerControlService(dbus.service.Object):
         if not self._active:
             _fail("service_stale")
         self._loop.run()
+
+    def run_regular_pool_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        registry: RootFleetV2RegistryStore,
+        read_usage: Callable[[], UsageEvidenceV2],
+        reserve: Callable[
+            [DynamicTeamleadPlan, str, int],
+            AbstractContextManager[_RootRegistryAgentStartSource | None],
+        ],
+        start: Callable[
+            [_RootRegistryAgentStartSource, QueenStartAuthorization, int, int,
+             Callable[[], None]], bool
+        ],
+        *,
+        prepare_model: Callable[
+            [DynamicTeamleadPlan, QueenStartAuthorization, int], None
+        ] | None = None,
+    ) -> None:
+        """Join regular Control2 to the Root Registry and prepared Home owner."""
+        if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+
+        probe_models = START_EVIDENCE_SOL_MODELS if prepare_model is not None else frozenset()
+
+        def rank(
+            candidate: DynamicTeamleadPlan | None = None,
+        ) -> tuple[tuple[DynamicTeamleadPlan, ...], bool]:
+            with registry._lease_current_snapshot() as snapshot:
+                evidence, now = read_usage(), datetime.now(UTC)
+                plans = rank_registered_teamleads(
+                    snapshot, evidence, now=now, probe_models=probe_models,
+                )
+                evidenced = candidate is not None and candidate in rank_registered_teamleads(
+                    snapshot, evidence, now=now, probe_models=frozenset(),
+                )
+                return plans, evidenced
+
+        def start_reserved(
+            proof: QueenStartAuthorization,
+            worker_fd: int,
+            deadline: int,
+            require_current: Callable[[], None],
+        ) -> bool:
+            initial, _ = rank()
+            for plan in initial:
+                require_current()
+                activity = self._host.begin_lease_or_reservation()
+                try:
+                    with reserve(plan, proof.repository_id, deadline) as source:
+                        if source is None:
+                            continue
+                        if (
+                            type(source) is not _RootRegistryAgentStartSource
+                            or source._registry is not registry
+                            or source._selection != plan.request
+                            or source._profile != plan.profile_binding
+                            or type(source._binding) is not PendingStartBinding
+                            or source._binding.release is not self._release
+                            or source._binding.snapshot_generation != plan.request.registry_generation
+                            or source._binding.logical_principal_id != plan.principal.principal_id
+                            or source._binding.identity.agent_id != plan.principal.principal_id
+                            or validate_agent_start_codex_selection(source._binding.codex_selection)
+                            != AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
+                        ):
+                            _fail("root_agent_start_selection_invalid")
+                        plans, evidenced = rank(plan)
+                        if plan not in plans:
+                            _fail("root_agent_start_selection_invalid")
+                        require_current()
+                        if not evidenced:
+                            if prepare_model is None:
+                                _fail("root_agent_start_selection_invalid")
+                            prepare_model(plan, proof, deadline)
+                            _, evidenced = rank(plan)
+                            if not evidenced:
+                                _fail("root_agent_start_selection_invalid")
+                            require_current()
+                        return start(source, proof, worker_fd, deadline, require_current)
+                finally:
+                    self._host.end_lease_or_reservation(activity)
+            return False
+
+        self.run_regular_starts(helper, start_reserved)
 
     def run_regular_starts(
         self,

@@ -1,16 +1,13 @@
-"""Fail-closed contract for one pool-only Teamleiterin runtime.
-
-This module owns no registry, resolver, credential bytes, filesystem home, or
-broker transport.  It validates the already-resolved selection and requires a
-committed CHPB/2 attestation before a caller may publish runtime inventory.
-"""
+"""Selection and binding checks for a pool-only Teamleiterin runtime."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 import re
 
+from .agent_resolver import REASONING_RANK
 from .fleet_home_broker_protocol import (
     BindingExpectation,
     BrokerCheckpoint,
@@ -30,6 +27,11 @@ from .fleet_registry import (
     RunnerKind,
     SecretState,
     is_dynamic_teamlead_sol_model,
+)
+from .usage_snapshot import (
+    UsageEvidenceV2,
+    current_account_quota,
+    find_model_invocability,
 )
 
 
@@ -208,6 +210,72 @@ def prepare_dynamic_teamlead(
         _fail(DynamicTeamleadCode.RUNTIME_PRINCIPAL_INVALID)
     _eligible_account(account)
     return DynamicTeamleadPlan(selected, binding, principal)
+
+
+def rank_registered_teamleads(
+    snapshot: FleetSnapshotV2,
+    evidence: UsageEvidenceV2,
+    *,
+    now: datetime,
+    probe_models: frozenset[str],
+) -> tuple[DynamicTeamleadPlan, ...]:
+    """Rank existing Sol principals by comparable, fresh weekly account quota."""
+    ranked: list[tuple[float, DynamicTeamleadPlan]] = []
+    for principal in snapshot.runtime_principals:
+        if type(principal) is not FleetRuntimePrincipalV2 or not principal.enabled:
+            continue
+        try:
+            plan = prepare_dynamic_teamlead(
+                snapshot,
+                DynamicTeamleadRequest(
+                    principal.principal_id, principal.account_id, snapshot.generation,
+                    principal.model, principal.reasoning,
+                ),
+                ProfileBinding(principal.profile_id, principal.credential_binding_id),
+            )
+        except DynamicTeamleadError:
+            continue
+        profile_id = plan.profile_binding.profile_id
+        quota = current_account_quota(evidence, account_id=profile_id, now=now)
+        authorities = tuple(
+            item for item in evidence.pool_authorities if item.account_id == profile_id
+        )
+        if quota is None or len(authorities) != 1:
+            continue
+        authority = authorities[0]
+        effort = REASONING_RANK[plan.request.reasoning]
+        if (
+            authority.provider != "openai"
+            or authority.hive_available is not True
+            or authority.persistent_leadership_eligible is not True
+            or authority.long_running_leadership_eligible is not True
+            or "persistent" not in authority.allowed_lifecycles
+            or "sol" not in authority.allowed_model_families
+            or not (
+                REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+                <= effort <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+            )
+        ):
+            continue
+        capability = find_model_invocability(
+            evidence, account_id=profile_id, model_id=plan.request.model,
+            runner_id="codex_cli", now=now,
+        )
+        if capability is None:
+            if (
+                profile_id != "GPT1"
+                or plan.request.model not in probe_models
+                or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
+            ):
+                continue
+        elif not (
+            capability.catalog_visible and capability.meter_visible
+            and capability.runner_invocable and capability.supported_in_api
+        ):
+            continue
+        ranked.append((quota.weekly_remaining, plan))
+    ranked.sort(key=lambda entry: (-entry[0], entry[1].principal.principal_id))
+    return tuple(plan for _, plan in ranked)
 
 
 def require_committed_home_attestation(

@@ -60,6 +60,14 @@ from the_hive.fleet_root_runtime_host import (
     RootHostParticipant,
     RootHostParticipantBinding,
 )
+from the_hive.usage_snapshot import (
+    AccountUsageEvidenceV2,
+    CurrentQuotaV2,
+    ModelInvocabilityProjectionV1,
+    ModelInvocabilityV1,
+    PoolAuthorityV2,
+    UsageEvidenceV2,
+)
 
 from test_dynamic_teamlead_a3_registry import (
     _fleet_bytes,
@@ -2606,6 +2614,173 @@ def test_regular_control2_routes_one_live_queen_proof_to_the_pool_owner(
         finally:
             GLib.idle_add(broker.close)
             future.result(5)
+
+
+@pytest.mark.parametrize("failure", [
+    None, "already_attested", "drift", "model_denied", "quota_expired",
+    "probe_unpublished", "start_failed",
+])
+def test_regular_pool_reserves_the_best_free_bound_principal(
+    tmp_path, monkeypatch, failure,
+):
+    host = reconciled_host()
+    broker = object.__new__(system_bus.HomeBrokerControlService)
+    broker._host = host
+    broker._release = SPEC
+    snapshot = registry_snapshot()
+    first = replace(snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low")
+    better = replace(
+        first, account_id="second-account", principal_id="tl-" + "a" * 32,
+        profile_id="GPT2", credential_binding_id="hmac-sha256:" + "b" * 64,
+    )
+    unavailable = replace(
+        first, account_id="unknown-account", principal_id="tl-" + "c" * 32,
+        profile_id="GPT3", credential_binding_id="hmac-sha256:" + "c" * 64,
+    )
+    snapshot = replace(
+        snapshot,
+        accounts=(
+            snapshot.accounts[0],
+            replace(
+                snapshot.accounts[0], account_id=better.account_id,
+                credential_binding_id=better.credential_binding_id,
+            ),
+            replace(
+                snapshot.accounts[0], account_id=unavailable.account_id,
+                credential_binding_id=unavailable.credential_binding_id,
+            ),
+        ),
+        runtime_principals=(first, better, unavailable),
+    )
+    root = tmp_path / "pool-state"
+    root.mkdir(mode=0o700)
+    _write_private_fixture(root / ".hive-state.lock")
+    registry_path = root / "registry.json"
+    _write_private_fixture(registry_path, _fleet_bytes(snapshot))
+    registry = _root_store(root)
+    now = datetime.now(UTC)
+    usage = UsageEvidenceV2(
+        tuple(
+            AccountUsageEvidenceV2(
+                name, (), (), (),
+                CurrentQuotaV2(
+                    now - timedelta(minutes=3),
+                    now + timedelta(minutes=-1 if expired else 2),
+                    weekly,
+                ),
+            )
+            for name, weekly, expired in (
+                ("GPT1", 40.0, False), ("GPT2", 80.0, False), ("GPT3", 99.0, True),
+            )
+        ),
+        "partial", now, now,
+        tuple(
+            PoolAuthorityV2(
+                name, name, "openai", ("persistent",), ("sol",),
+                True, True, True, "low", "xhigh",
+            )
+            for name in ("GPT1", "GPT2", "GPT3")
+        ),
+        ModelInvocabilityProjectionV1(
+            "complete", "fixture", (
+                ModelInvocabilityV1("GPT2", better.model, "codex_cli", True, True, True, True),
+            ),
+        ),
+    )
+    attempts = []
+    probes = []
+    started = []
+    ended = []
+    proof = QueenStartAuthorization("a" * 32, "queen", "repository", object(), monotonic_ns())
+
+    def publish_model():
+        nonlocal usage
+        usage = replace(usage, model_invocability=replace(
+            usage.model_invocability, capabilities=(
+                *usage.model_invocability.capabilities,
+                ModelInvocabilityV1("GPT1", first.model, "codex_cli", True, True, True, True),
+            ),
+        ))
+
+    if failure == "already_attested":
+        publish_model()
+
+    @contextmanager
+    def reserve(plan, repository, _deadline):
+        nonlocal usage
+        assert repository == proof.repository_id
+        assert host.snapshot().active_leases_or_reservations == 1
+        attempts.append(plan.principal.profile_id)
+        if plan.principal.profile_id == "GPT2":
+            yield None
+            return
+        identity = BrokerIdentity(
+            plan.principal.principal_id, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4,
+        )
+        home = DirectoryIdentity(1, 3, 0o40700)
+        pending = PendingStartBinding(
+            SPEC, snapshot.generation, plan.principal.principal_id, identity, home,
+            "e" * 64, 65534, 65534, _EXECUTABLE,
+            AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
+        )
+        if failure == "drift":
+            _write_private_fixture(registry_path, _fleet_bytes(replace(snapshot, generation=8)))
+        if failure == "model_denied":
+            usage = replace(usage, model_invocability=replace(
+                usage.model_invocability, capabilities=(
+                    *usage.model_invocability.capabilities,
+                    ModelInvocabilityV1("GPT1", first.model, "codex_cli", True, True, True, False),
+                ),
+            ))
+        if failure == "quota_expired":
+            expired = replace(
+                usage.accounts[0].current_quota, expires_at=now - timedelta(minutes=1)
+            )
+            usage = replace(
+                usage, accounts=(replace(usage.accounts[0], current_quota=expired), *usage.accounts[1:])
+            )
+        try:
+            yield system_bus._RootRegistryAgentStartSource(
+                registry, plan.request, plan.profile_binding, pending, -1, home,
+            )
+        finally:
+            ended.append(plan.principal.profile_id)
+
+    def start(source, accepted, _worker, _deadline, require_current):
+        require_current()
+        assert accepted is proof and host.snapshot().active_leases_or_reservations == 1
+        assert source._selection.agent_id == first.principal_id
+        started.append(source._profile.profile_id)
+        return failure != "start_failed"
+
+    def prepare_model(plan, accepted, deadline):
+        assert plan.principal.profile_id == "GPT1" and accepted is proof
+        assert host.snapshot().active_leases_or_reservations == 1
+        assert deadline > monotonic_ns() and not ended
+        probes.append(accepted.request_id)
+        if failure != "probe_unpublished":
+            publish_model()
+
+    def dispatch(self, _helper, operation):
+        assert self is broker
+        def call():
+            return operation(proof, -1, monotonic_ns() + 10**9, lambda: None)
+
+        if failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
+            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
+                call()
+        else:
+            assert call() is (failure in {None, "already_attested"})
+
+    monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
+    broker.run_regular_pool_starts(
+        object(), registry, lambda: usage, reserve, start, prepare_model=prepare_model,
+    )
+    assert attempts == ["GPT2", "GPT1"]
+    assert ended == ["GPT1"]
+    assert probes == ([proof.request_id] if failure in {None, "probe_unpublished", "start_failed"} else [])
+    assert started == (["GPT1"] if failure in {None, "already_attested", "start_failed"} else [])
+    assert host.snapshot().active_leases_or_reservations == 0
 
 
 def _start_control2(gateway, root_owner):
