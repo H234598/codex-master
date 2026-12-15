@@ -23989,7 +23989,7 @@ def _request_agent_report_unlocked(
         "submitted": enter,
         "assignment_id": resolved_assignment_id,
         "lease": reported_lease,
-        "result_tool": "agent_assignment_report",
+        "result_tool": "agent_assignment_report" if resolved_assignment_id else None,
         "prompt_output": "not_returned",
         "response_output": "not_returned",
         "send": sent,

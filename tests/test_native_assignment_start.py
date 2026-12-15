@@ -588,6 +588,7 @@ def test_native_started_dispatch_is_visible_to_wait_without_reusing_previous_id(
     monkeypatch.setattr(server, "send_agent", sent)
     report = server._request_agent_report_unlocked("a1", lease={"state": "held"})
     assert report["assignment_id"] is None
+    assert report["result_tool"] is None
     assert sent.call_args.kwargs["report_assignment_id"] is None
     later = previous | {"created_at_utc": "2026-12-06T18:56:00+00:00"}
     assert server._assignment_for_native_session(current, later) == later
