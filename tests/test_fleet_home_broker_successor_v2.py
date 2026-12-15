@@ -12,7 +12,10 @@ from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 
 
-@pytest.mark.parametrize("interrupt", [None, "policy", "receipts", "pointer", "registry_replaced", "context_drift"])
+@pytest.mark.parametrize(
+    "interrupt",
+    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced", "context_drift"],
+)
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
     previous, incoming = "a" * 64, "b" * 64
@@ -61,6 +64,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     }
     stopped = False
     interrupted = False
+    recovered_sync = False
     current_policy = old_policy_digest
     registry_inode, fence_inode, original_inode = registry_path.stat().st_ino, fence.stat().st_ino, asset_path.stat().st_ino
 
@@ -151,6 +155,26 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 interrupted = True
                 raise InterruptedError("after exchanging active pointer")
 
+        original_fsync = os.fsync
+
+        def sync(descriptor):
+            nonlocal interrupted, recovered_sync
+            info = os.fstat(descriptor)
+            after_host_replace = interrupt == "host_asset" and (
+                info.st_ino == root.stat().st_ino and asset_path.read_bytes() == new_asset.member.data
+            )
+            after_parked_unlink = interrupt == "parked_pointer" and (
+                info.st_ino == install.stat().st_ino
+                and stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
+                and not (install / successor._PENDING_POINTER).is_symlink()
+            )
+            if after_host_replace or after_parked_unlink:
+                if not interrupted:
+                    interrupted = True
+                    raise InterruptedError("before directory sync")
+                recovered_sync = True
+            original_fsync(descriptor)
+
         monkeypatch.setattr(host, "_lease_prepared_host_install", lease_install)
         monkeypatch.setattr(host, "_require_pid1_view", lambda fd: stage._identity(os.fstat(fd)))
         monkeypatch.setattr(host, "_lease_policy_state_owner", lambda *_: (check_mask, state_lock))
@@ -173,6 +197,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(successor, "require_admission_mount", verify_fence)
         monkeypatch.setattr(successor, "_registry_asset", lambda _: registry)
         monkeypatch.setattr(successor, "_write", write)
+        monkeypatch.setattr(os, "fsync", sync)
 
         def apply():
             return successor.apply_prepared_control_release_successor(
@@ -202,7 +227,11 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             with pytest.raises(InterruptedError):
                 apply()
             assert loaded(successor._RECEIPT)["committed"] is False
+            active_release, _ = stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)
+            assert active_release == (incoming if interrupt in {"pointer", "parked_pointer"} else previous)
         assert apply() == incoming
+        if interrupt in {"host_asset", "parked_pointer"}:
+            assert recovered_sync
         new_inode = asset_path.stat().st_ino
         assert apply() == incoming
         assert new_inode != original_inode and asset_path.stat().st_ino == new_inode

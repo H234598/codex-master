@@ -99,8 +99,16 @@ def _advance_asset(
         except stage._InstallStageError:
             pass
         else:
-            if list(current.identity) != pending["file"]:
-                raise stage._InstallStageError(_ERROR)
+            with host._lease_parent(root, new.target, _OWNER) as (parent, name):
+                if (
+                    list(stage._identity(os.fstat(parent))) != pending["parent"]
+                    or list(current.identity) != pending["file"]
+                    or stage._identity(os.stat(name, dir_fd=parent, follow_symlinks=False)) != current.identity
+                ):
+                    raise stage._InstallStageError(_ERROR)
+                if not record["committed"]:
+                    verify()
+                    os.fsync(parent)
             return pending
     if record["committed"]:
         raise stage._InstallStageError(_ERROR)
@@ -329,8 +337,8 @@ def apply_prepared_control_release_successor(
             if previous_pin is None or parked != (previous, previous_pin[1]):
                 raise stage._InstallStageError(_ERROR)
             os.unlink(_PENDING_POINTER, dir_fd=install)
-            os.fsync(install)
         if not record["committed"]:
+            os.fsync(install)
             record["committed"] = True
             _write(journal, _RECEIPT, record)
         verify()
