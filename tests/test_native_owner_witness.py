@@ -1,6 +1,7 @@
 import array
 from contextlib import ExitStack
 import os
+from pathlib import Path
 import socket
 import struct
 import subprocess
@@ -416,7 +417,7 @@ def test_private_control_can_query_only_the_requested_native_home(observed, expe
 
 def test_private_control_can_verify_the_bound_presentation_process():
     from the_hive.native_owner_witness import (
-        _PANE_OBSERVATION, _read_control, _write_control,
+        _PANE_OBSERVATION, _pane_observation_token, _read_control, _write_control,
         open_registration_control_pair, offer_registration_channel,
     )
 
@@ -426,15 +427,36 @@ def test_private_control_can_verify_the_bound_presentation_process():
         cleanup.enter_context(child_side)
         cleanup.enter_context(root_side)
         deadline = time.monotonic() + 4
-        for pane, expected in ((456, b"pane"), (999, b"none")):
-            observation = _PANE_OBSERVATION.pack(123, pane)
-            _write_control(child_side, b"pan2", observation, deadline=deadline)
+        home = Path("/home/approved")
+        token = _pane_observation_token(456, home)
+        for pane, path, expected in (
+            (456, home, b"pane"), (999, home, b"none"), (456, Path("/home/other"), b"none"),
+        ):
+            observation = _PANE_OBSERVATION.pack(123, _pane_observation_token(pane, path))
+            _write_control(child_side, b"pan3", observation, deadline=deadline)
             assert offer_registration_channel(
-                root_side, owner=owner, observe_pane=lambda original, candidate: (original, candidate) == (123, 456),
+                root_side, owner=owner, observe_pane=lambda original, candidate: (original, candidate) == (123, token),
             ) is None
             assert _read_control(child_side, owner, deadline=deadline, fd_count=0, received=[]) == (
                 expected, observation,
             )
+
+
+def test_presentation_rechecks_the_home_on_the_held_original(monkeypatch):
+    from the_hive import native_owner_witness as witness
+
+    with ExitStack() as cleanup:
+        original = _pin(cleanup, os.getpid())
+        scope = witness.HeldNativeG5Scope(original, "/test.scope", -1, presentation_pidfd=42)
+        home = Path("/home/approved")
+        observed = iter((home, home, home, Path("/home/changed")))
+        monkeypatch.setattr(witness, "_pidfd_process", lambda pidfd: 456 if pidfd == 42 else 0)
+        monkeypatch.setattr(witness.HeldNativeG5Scope, "verify_presentation_scope", lambda self, pid: None)
+        monkeypatch.setattr(witness.HeldNativeG5Scope, "_observed_codex_home", lambda self: next(observed))
+
+        token = witness._pane_observation_token(456, home)
+        assert scope.observes_presentation(token)
+        assert not scope.observes_presentation(token)
 
 
 def test_supervised_owner_rejects_a_stale_control_reply():

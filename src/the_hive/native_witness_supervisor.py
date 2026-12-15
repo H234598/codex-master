@@ -216,13 +216,13 @@ class NativeWitnessSupervisor:
         except (NativeBindingError, OSError, ValueError, RuntimeError):
             return None
 
-    def _observe_codex_pane(self, uid: int, original_pid: int, pane_pid: int) -> bool:
+    def _observe_codex_pane(self, uid: int, original_pid: int, expected: bytes) -> bool:
         item = self._registrations.get(original_pid)
         if item is None or item.scope.requester.uid != uid:
             return False
         try:
-            return item.scope.observes_presentation(pane_pid)
-        except (NativeBindingError, OSError, ValueError):
+            return item.scope.observes_presentation(expected)
+        except (NativeBindingError, OSError, ValueError, RuntimeError):
             return False
 
     def _offer(self, owner: _Owner, descriptor: int) -> None:
@@ -239,7 +239,9 @@ class NativeWitnessSupervisor:
             fresh = offer_registration_channel(
                 owner.control, owner=owner.process,
                 observe_home=lambda pid, home: self._observe_codex_home(owner.process.uid, pid, home),
-                observe_pane=lambda original, pane: self._observe_codex_pane(owner.process.uid, original, pane),
+                observe_pane=lambda original, expected: self._observe_codex_pane(
+                    owner.process.uid, original, expected,
+                ),
                 prepare=prepare, wait=False,
             )
             if fresh is not None:

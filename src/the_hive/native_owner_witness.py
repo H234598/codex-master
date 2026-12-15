@@ -383,14 +383,19 @@ class HeldNativeG5Scope:
                 or _live_identity(self.presentation_pidfd, pane_pid) != expected):
             raise NativeBindingError("native_witness_presentation_scope")
 
-    def observes_presentation(self, pane_pid: int) -> bool:
-        if self.executable is None:
+    def observes_presentation(self, expected: bytes) -> bool:
+        if self.presentation_pidfd is None:
             return False
-        self.verify_executable(self.executable)
+        pane_pid = _pidfd_process(self.presentation_pidfd)
+        if _pane_observation_token(pane_pid, self._observed_codex_home()) != expected:
+            return False
         self.verify_presentation_scope(pane_pid)
-        return True
+        return _pane_observation_token(pane_pid, self._observed_codex_home()) == expected
 
     def observes_codex_home(self, expected: bytes) -> bool:
+        return _home_observation_token(self._observed_codex_home()) == expected
+
+    def _observed_codex_home(self) -> Path:
         if self.executable is None:
             raise NativeBindingError("native_witness_original_executable")
         self.verify_executable(self.executable)
@@ -406,7 +411,7 @@ class HeldNativeG5Scope:
         if not home.is_absolute() or home.resolve(strict=True) != home:
             raise NativeBindingError("native_witness_home_binding")
         self.verify_executable(self.executable)
-        return _home_observation_token(home) == expected
+        return home
 
     def verify_executable(self, executable: int) -> None:
         """Bind the held launcher file to the supervised process's current image."""
@@ -758,12 +763,15 @@ class NativeLaunchRegistrar:
 
 _CONTROL_FRAME = struct.Struct("!4s16s")
 _HOME_OBSERVATION = struct.Struct("!I12s")
-_PANE_OBSERVATION = struct.Struct("!II8x")
+_PANE_OBSERVATION = struct.Struct("!I12s")
 
 
 def _home_observation_token(home: Path) -> bytes:
     return sha256(os.fsencode(home)).digest()[:12]
 
+
+def _pane_observation_token(pane_pid: int, home: Path) -> bytes:
+    return sha256(b"pane\0" + struct.pack("!I", pane_pid) + os.fsencode(home)).digest()[:12]
 
 
 def open_registration_control_pair() -> tuple[socket.socket, socket.socket]:
@@ -837,7 +845,7 @@ def _write_control(connection: socket.socket, phase: bytes, nonce: bytes, *, dea
 def offer_registration_channel(
     control: socket.socket, *, owner: NativeWitnessProcess,
     observe_home: Callable[[int, bytes], bool | None] | None = None,
-    observe_pane: Callable[[int, int], bool] | None = None,
+    observe_pane: Callable[[int, bytes], bool] | None = None,
     prepare: Callable[[socket.socket], Callable[[], None]] | None = None,
     wait: bool = True,
 ) -> socket.socket | None:
@@ -857,7 +865,7 @@ def offer_registration_channel(
             result = b"home" if matched is True else b"othr" if matched is False else b"none"
             _write_control(control, result, nonce, deadline=deadline, wait=wait)
             return None
-        if phase == b"pan2" and observe_pane is not None:
+        if phase == b"pan3" and observe_pane is not None:
             matched = observe_pane(*_PANE_OBSERVATION.unpack(nonce))
             _write_control(control, b"pane" if matched else b"none", nonce, deadline=deadline,
                            wait=wait)
@@ -953,17 +961,17 @@ class NativeRegistrationChannelFactory:
         return {b"home": True, b"othr": False}.get(phase)
 
     def observe_codex_pane(self, original_pid: int, pane_pid: int, home: Path) -> bool:
-        if not all(type(pid) is int and 0 < pid < 2**31 for pid in (original_pid, pane_pid)):
+        if not home.is_absolute() or not all(
+            type(pid) is int and 0 < pid < 2**31 for pid in (original_pid, pane_pid)
+        ):
             return False
         try:
             with ExitStack() as held:
                 original = os.pidfd_open(original_pid, 0)
                 held.callback(os.close, original)
                 identity = _live_identity(original, original_pid)
-                if self.observe_codex_home(original_pid, home) is not True:
-                    return False
-                request = _PANE_OBSERVATION.pack(original_pid, pane_pid)
-                return (self._observe_process(b"pan2", request, pane_pid) == b"pane"
+                request = _PANE_OBSERVATION.pack(original_pid, _pane_observation_token(pane_pid, home))
+                return (self._observe_process(b"pan3", request, pane_pid) == b"pane"
                         and _live_identity(original, original_pid) == identity)
         except (NativeBindingError, OSError, ValueError):
             return False
