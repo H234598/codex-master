@@ -2579,7 +2579,7 @@ class _VaultFiles:
             self.lock_node = _vault_node(os.fstat(self.lock_fd))
             self.lock_identity = _fd_identity(self.lock_fd)
             self.lock_mount = _mount_identity(self.lock_fd)
-            self.acquire(fcntl.LOCK_EX)
+            self.acquire(fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
             self.revalidate_paths()
             if initialize:
                 if not self.lock_created:
@@ -2845,14 +2845,6 @@ class _VaultFiles:
             raise VaultProtectionError("vault_protection_generation_changed")
         return before
 
-    def shared(self, expected):
-        # Deliberately non-atomic: a complete fresh comparison follows SH.
-        fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
-        self.locked = False
-        self.acquire(fcntl.LOCK_SH)
-        if self.validate() != expected:
-            raise VaultProtectionError("vault_protection_generation_changed")
-
     def close(self, *, inherited=False):
         lock, self.lock_fd = self.lock_fd, None
         journal, self.journal_fd = self.journal_fd, None
@@ -3101,8 +3093,8 @@ def _open_vault_checkpoint():
             return _VaultLease(_VAULT_ACTIVE, lifetime)
         files = _VaultFiles(read_only=True)
         try:
+            # Keep writers excluded for both durability checks and the lease.
             expected = files.confirm()
-            files.shared(expected)
             _VAULT_ACTIVE = _VaultShared(files, expected, os.getpid())
             return _VaultLease(_VAULT_ACTIVE, lifetime)
         except BaseException:

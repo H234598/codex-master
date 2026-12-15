@@ -169,6 +169,11 @@ def test_vault_read_lease_uses_read_only_lock_and_journal(
             assert fcntl.fcntl(files.lock_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
             assert fcntl.fcntl(files.journal_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
             os.fsync(files.journal_fd)
+            other = state._VaultFiles(read_only=True)
+            try:
+                assert other.journal({"journal_node": None}) == b"fixture\n"
+            finally:
+                other.close()
         finally:
             files.close()
 
@@ -176,6 +181,16 @@ def test_vault_read_lease_uses_read_only_lock_and_journal(
         assert writer.journal({"journal_node": None}) == b"fixture\n"
         assert fcntl.fcntl(writer.lock_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
         assert fcntl.fcntl(writer.journal_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
+        with pytest.raises(state.VaultProtectionError, match="vault_protection_owner_busy"):
+            state._VaultFiles(read_only=True)
+
+    reader = state._VaultFiles(read_only=True)
+    try:
+        with pytest.raises(state.VaultProtectionError, match="vault_protection_owner_busy"):
+            with state._exclusive_vault():
+                pytest.fail("writer acquired an active reader lock")
+    finally:
+        reader.close()
 
 
 def test_state_store_round_trips_private_json_and_jsonl(tmp_path: Path) -> None:
