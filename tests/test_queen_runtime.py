@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -277,6 +278,35 @@ def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(t
     catalog.symlink_to(tmp_path / "foreign")
     with pytest.raises(QueenRuntimeError, match="queen_resume_catalog_untrusted"):
         find_queen_resume_source(profile, shared, session_id)
+
+
+def test_prepared_queen_resume_accepts_a_new_device_only_on_the_registered_volume(tmp_path, monkeypatch):
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    date = profile / "sessions/2026/12/15"
+    date.mkdir(parents=True)
+    transcript = date / f"rollout-fixture-{session}.jsonl"
+    transcript.touch()
+    volume = ("a" * 32, 257, "b" * 32)
+    monkeypatch.setattr(queen_runtime, "_state_volume", lambda _: volume)
+    source = find_queen_resume_source(profile, tmp_path / "shared", session)
+    other_device = source.device + 1
+    before_boot = replace(source, device=other_device)
+    owner = manager(tmp_path)
+    scope = {"principal_id": "queen-1", "repository_id": "repo", "profile_id": "GPT1"}
+    runtime = owner.prepare_resume(**scope, fence="fence-1", generation=1, resume_source=before_boot)
+    assert runtime.resume_source == before_boot
+    assert owner.prepare_resume(**scope, fence="unused", generation=2, resume_source=source) == runtime
+
+    def reopen(candidate):
+        return owner.read_prepared_resume(
+            runtime.path.name, **scope, resume_source=candidate, owner_uid=os.geteuid(),
+        )
+
+    assert reopen(replace(source, volume=None)) == runtime
+    monkeypatch.setattr(queen_runtime, "_state_volume", lambda _: (volume[0], 258, volume[2]))
+    with pytest.raises(QueenRuntimeError, match="queen_resume_source_changed"):
+        reopen(replace(source, volume=None))
 
 
 def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path: Path) -> None:

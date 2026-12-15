@@ -7,7 +7,7 @@ the short-lived process home required by a real CLI runtime.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 import json
 import os
@@ -24,6 +24,7 @@ from the_hive.codex_usage_credential_authority import (
     QueenAccessLease,
     _OpenAIProfileQualificationInput,
 )
+from the_hive.fleet_home_broker_install_labels_v2 import _state_volume, _valid_state_volume
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 
 
@@ -37,6 +38,16 @@ class QueenRuntimeError(RuntimeError):
     """A Queen runtime home cannot be safely materialized or cleaned."""
 
 
+def _resume_source_volume(path: Path, device: int) -> tuple[str, int, str] | None:
+    fd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if os.fstat(fd).st_dev != device:
+            return None
+        return _state_volume(fd)
+    finally:
+        os.close(fd)
+
+
 @dataclass(frozen=True, slots=True)
 class QueenResumeSource:
     session_id: str
@@ -44,6 +55,7 @@ class QueenResumeSource:
     relative_path: Path
     device: int
     inode: int
+    volume: tuple[str, int, str] | None = None
 
     def revalidate(self, *, owner_uid: int | None = None) -> None:
         info = self.path.lstat()
@@ -54,8 +66,14 @@ class QueenResumeSource:
             or not stat.S_ISREG(info.st_mode)
             or info.st_uid != uid
             or info.st_mode & 0o022
-            or (info.st_dev, info.st_ino) != (self.device, self.inode)
+            or info.st_ino != self.inode
         ):
+            raise QueenRuntimeError("queen_resume_source_changed")
+        if self.volume is None:
+            valid_volume = info.st_dev == self.device
+        else:
+            valid_volume = _resume_source_volume(self.path, info.st_dev) == self.volume
+        if not valid_volume:
             raise QueenRuntimeError("queen_resume_source_changed")
 
 
@@ -84,7 +102,7 @@ def find_queen_resume_source(
                 session_id, path, path.relative_to(catalog), info.st_dev, info.st_ino,
             )
             candidate.revalidate()
-            matches.append(candidate)
+            matches.append(replace(candidate, volume=_resume_source_volume(path, info.st_dev)))
         if len(matches) != 1:
             raise QueenRuntimeError("queen_resume_source_missing_or_ambiguous")
         return matches[0]
@@ -230,6 +248,8 @@ class QueenRuntimeHomeManager:
                 "relative_path": str(source.relative_path),
                 "device": source.device, "inode": source.inode,
             }
+            if source.volume is not None:
+                entry["resume_source"]["volume"] = list(source.volume)
         if runtime.profile_id is not None:
             entry["profile_id"] = runtime.profile_id
         return entry
@@ -278,9 +298,20 @@ class QueenRuntimeHomeManager:
             if match is None or existing is not None:
                 raise QueenRuntimeError("queen_runtime_binding_mismatch")
             path = self.root / match.group()
+            source = resume_source
+            if source is not None and isinstance(saved := entry.get("resume_source"), dict):
+                volume = saved.get("volume")
+                if volume is None:
+                    source = replace(source, volume=None)
+                elif not _valid_state_volume(volume) or type(saved.get("device")) is not int:
+                    raise QueenRuntimeError("queen_runtime_binding_mismatch")
+                elif source.volume is None or list(source.volume) == volume:
+                    # Preserve the registration's original device for audit. The
+                    # live volume check still has to pass before using the Home.
+                    source = replace(source, device=saved["device"], volume=tuple(volume))
             runtime = QueenRuntimeHome(
                 int(match[1]), principal_id, repository_id, lease_id, fence,
-                generation, path, resume_source, profile_id,
+                generation, path, source, profile_id,
             )
             if entry != self._entry(runtime, state="active"):
                 raise QueenRuntimeError("queen_runtime_binding_mismatch")
@@ -294,8 +325,8 @@ class QueenRuntimeHomeManager:
                         raise QueenRuntimeError("queen_runtime_home_invalid")
                 if _read_private_json(metadata, owner_uid=uid) != entry:
                     raise QueenRuntimeError("queen_runtime_metadata_mismatch")
-                if resume_source is not None:
-                    self._resume_link(runtime.codex_home, resume_source, create=False, owner_uid=uid)
+                if source is not None:
+                    self._resume_link(runtime.codex_home, source, create=False, owner_uid=uid)
             except (OSError, ValueError) as exc:
                 raise QueenRuntimeError("queen_runtime_home_invalid") from exc
             existing = runtime
