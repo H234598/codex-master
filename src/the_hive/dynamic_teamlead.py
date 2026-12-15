@@ -217,7 +217,7 @@ def rank_registered_teamleads(
     evidence: UsageEvidenceV2,
     *,
     now: datetime,
-    probe_models: frozenset[str],
+    allow_gpt1_sol_probe: bool,
 ) -> tuple[DynamicTeamleadPlan, ...]:
     """Rank existing Sol principals by comparable, fresh weekly account quota."""
     ranked: list[tuple[float, DynamicTeamleadPlan]] = []
@@ -264,7 +264,7 @@ def rank_registered_teamleads(
         if capability is None:
             if (
                 profile_id != "GPT1"
-                or plan.request.model not in probe_models
+                or not allow_gpt1_sol_probe
                 or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
             ):
                 continue

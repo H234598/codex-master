@@ -3102,20 +3102,23 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     assert eligible is (drift is None)
 
 
+@pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
-    tmp_path, monkeypatch, failure,
+    tmp_path, monkeypatch, failure, model_id,
 ):
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
     broker._host = host
     broker._release = SPEC
     snapshot = registry_snapshot()
-    first = replace(snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low")
+    first = replace(
+        snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low", model=model_id,
+    )
     better = replace(
         first, account_id="second-account", principal_id="tl-" + "a" * 32,
         profile_id="GPT2", credential_binding_id="hmac-sha256:" + "b" * 64,

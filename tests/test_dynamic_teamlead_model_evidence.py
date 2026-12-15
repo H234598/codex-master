@@ -60,7 +60,7 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
     )
     monkeypatch.setattr(model, "read_probe_gate", lambda: next(gate))
     monkeypatch.setattr(
-        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
+        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
     )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: model._CODEX_CLI)
 
@@ -227,14 +227,17 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
         "read_probe_gate",
         lambda: {"allowed": False, "reason_code": "probe_model_evidence_required"},
     )
-    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(
+        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
+    )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex")
     monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
     with pytest.raises(GatewaySocketError, match="start_codex_cli_unavailable"):
         model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 240 * 10**9)
 
 
-def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch):
+@pytest.mark.parametrize("model_id", ["gpt-6.2-sol", "gpt-6.12-sol"])
+def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch, model_id):
     import subprocess
 
     account = "c" * 64
@@ -242,10 +245,13 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     monkeypatch.setattr(
         model, "read_probe_gate", lambda: {"allowed": True, "reason_code": "ready"}
     )
-    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(
+        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
+    )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe"))
 
     def reject(arguments, _home, _deadline, _maximum):
+        assert arguments[-5:-3] == ["--model", model_id]
         assert arguments[-3:] == ["--backend-account-sha256", account, "--verify-only"]
         raise subprocess.CalledProcessError(2, arguments)
 
@@ -253,5 +259,5 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     with pytest.raises(subprocess.CalledProcessError):
         model.prepare_start_model_evidence(
             "1" * 32, monotonic_ns() + 30 * 10**9,
-            model_id="gpt-6.2-sol", backend_account_sha256=account,
+            model_id=model_id, backend_account_sha256=account,
         )

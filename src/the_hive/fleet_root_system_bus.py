@@ -59,7 +59,7 @@ from the_hive.dynamic_teamlead import (
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding, RegularGatewayMCPBinding
-from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
+from the_hive.dynamic_teamlead_model_evidence import BOOT_START_EVIDENCE_SOL_MODELS
 from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding, GatewayRegularBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
@@ -3323,7 +3323,7 @@ def _prepare_selected_v1_plan(
          if type(item) is FleetRuntimePrincipalV2 and item.principal_id == principal_id),
         None,
     )
-    if principal is None or principal.model not in START_EVIDENCE_SOL_MODELS:
+    if principal is None or principal.model not in BOOT_START_EVIDENCE_SOL_MODELS:
         _fail("control2_activation_selection_mismatch")
     requested = DynamicTeamleadRequest(
         principal.principal_id, principal.account_id, snapshot.generation, principal.model, "low",
@@ -5432,10 +5432,10 @@ class HomeBrokerControlService(dbus.service.Object):
             with registry._lease_current_snapshot() as snapshot:
                 evidence, now = read_usage(), datetime.now(UTC)
                 plans = rank_registered_teamleads(
-                    snapshot, evidence, now=now, probe_models=START_EVIDENCE_SOL_MODELS,
+                    snapshot, evidence, now=now, allow_gpt1_sol_probe=True,
                 )
                 evidenced = candidate is not None and candidate in rank_registered_teamleads(
-                    snapshot, evidence, now=now, probe_models=frozenset(),
+                    snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
                 )
                 return plans, evidenced
 

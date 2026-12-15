@@ -22,7 +22,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
 )
 from the_hive.dynamic_teamlead_model_evidence import (
     LEGACY_START_SOL_MODEL,
-    START_EVIDENCE_SOL_MODELS,
+    BOOT_START_EVIDENCE_SOL_MODELS,
     prepare_start_model_evidence,
 )
 from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, SystemBusDynamicTeamleadStartControl
@@ -98,7 +98,7 @@ def encode_gateway_mcp_binding(binding: GatewayMCPBinding | RegularGatewayMCPBin
         if (
             binding.probe_request_id is None
             or type(binding.probe_model_id) is not str
-            or binding.probe_model_id not in START_EVIDENCE_SOL_MODELS
+            or binding.probe_model_id not in BOOT_START_EVIDENCE_SOL_MODELS
             or type(binding.probe_backend_account_sha256) is not str
             or _ACCOUNT_SHA256.fullmatch(binding.probe_backend_account_sha256) is None
         ):

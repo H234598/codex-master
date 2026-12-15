@@ -13,6 +13,7 @@ import subprocess
 from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+from the_hive.fleet_registry import is_dynamic_teamlead_sol_model
 from the_hive.hive.hourly_probe import read_probe_gate
 from the_hive.usage_snapshot import (
     ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
@@ -24,6 +25,9 @@ from the_hive.usage_snapshot import (
 
 _CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-1df7a66e"
 _CLI_PACKAGE_SHA256 = "a298ca5b06d2e006681cbb09385676281acf15bbb60775d4d20618feb54d795f"
+# Codex Usage 72eb6171 handles registry revisions with a bound GPT1 challenge.
+_REVISION_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-bb279f5e"
+_REVISION_CLI_PACKAGE_SHA256 = "bb279f5eec96e3eb6c04ba7a26e1650e2863416e2b5429dbccf3a30c5b8bcf42"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
@@ -31,7 +35,7 @@ _GATEWAY_PATH = "/usr/local/bin:/usr/bin:/bin"
 _VERIFY_SECONDS = 10
 _ACCOUNT = "GPT1"
 LEGACY_START_SOL_MODEL = "gpt-6-sol"
-START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
+BOOT_START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
 
 
 def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
@@ -62,8 +66,13 @@ def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
     return evidence, capability is not None
 
 
-def _usage_python(home: Path) -> Path:
-    release = home / _CLI_RELEASE
+def _usage_python(home: Path, model_id: str) -> Path:
+    if model_id in BOOT_START_EVIDENCE_SOL_MODELS:
+        release = home / _CLI_RELEASE
+        expected_digest = _CLI_PACKAGE_SHA256
+    else:
+        release = home / _REVISION_CLI_RELEASE
+        expected_digest = _REVISION_CLI_PACKAGE_SHA256
     info = release.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -82,7 +91,7 @@ def _usage_python(home: Path) -> Path:
             raise GatewaySocketError("start_usage_cli_unavailable")
         digest.update(str(path.relative_to(package)).encode() + b"\0")
         digest.update(sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != _CLI_PACKAGE_SHA256:
+    if digest.hexdigest() != expected_digest:
         raise GatewaySocketError("start_usage_cli_unavailable")
     python = release / "bin/python"
     if python.resolve(strict=True) != Path("/usr/bin/python3.15"):
@@ -135,7 +144,7 @@ def _check_usage_evidence(
     *,
     verify_only: bool = False,
 ) -> None:
-    python = _usage_python(home)
+    python = _usage_python(home, model_id)
     if not verify_only and shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
         raise GatewaySocketError("start_codex_cli_unavailable")
     arguments = [
@@ -185,7 +194,9 @@ def prepare_start_model_evidence(
     model_id: str = LEGACY_START_SOL_MODEL,
     backend_account_sha256: str | None = None,
 ) -> None:
-    if type(model_id) is not str or model_id not in START_EVIDENCE_SOL_MODELS:
+    if not is_dynamic_teamlead_sol_model(model_id) or (
+        backend_account_sha256 is None and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
+    ):
         raise GatewaySocketError("start_model_unavailable")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     gate = read_probe_gate()
