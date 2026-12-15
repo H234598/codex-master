@@ -435,7 +435,8 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
 
 @pytest.mark.parametrize("case", (
     "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
-    "existing_foreign_unit", "drop_in", "enable_failure_retry",
+    "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
+    "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
 ))
 def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
     fixture = _fixture(tmp_path)
@@ -473,16 +474,24 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     target = systemd / unit_name
     if case == "existing_foreign_unit":
         _write(target, b"foreign unit\n", 0o644)
+    fedora_cases = {"fedora_timeout", "changed_fedora_timeout", "extra_fedora_drop_in", "wrong_timeout_mode"}
+    vendor_directory = tmp_path / "vendor"
+    vendor_directory.mkdir()
+    vendor_timeout = vendor_directory / "10-timeout-abort.conf"
+    expected_timeout = b"[Service]\nTimeoutStopFailureMode=abort\n"
+    _write(vendor_timeout, expected_timeout + (b"ExecStart=/bin/false\n" if case == "changed_fedora_timeout" else b""), 0o644)
     for name, value in {
         "_TARGET_DIRECTORY": gate_dir, "_NATIVE_UNIT_DIRECTORY": systemd,
         "_NATIVE_STAGE_DIRECTORY": stage_base,
+        "_FEDORA_SERVICE_TIMEOUT": vendor_timeout,
+        "_FEDORA_SERVICE_TIMEOUT_SHA256": hashlib.sha256(expected_timeout).hexdigest(),
     }.items():
         monkeypatch.setitem(consumer, name, value)
     real_open_directory = consumer["_open_directory_chain"]
 
     def open_private_directory(path, *, root_protected=False):
         if root_protected:
-            assert path in {gate_dir, systemd, stage, credential.parent}
+            assert path in {gate_dir, systemd, stage, credential.parent, vendor_directory}
         return real_open_directory(path)
 
     monkeypatch.setitem(consumer, "_open_directory_chain", open_private_directory)
@@ -499,12 +508,24 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
             load = "loaded" if loaded else "not-found"
             path = str(target) if loaded else ""
             drop_in = "/etc/foo.conf" if case == "drop_in" else ""
-            return f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\nType=notify\nNotifyAccess=main\n"
+            timeout_mode = "terminate"
+            if loaded and case in fedora_cases:
+                drop_in = str(vendor_timeout)
+                timeout_mode = "terminate" if case == "wrong_timeout_mode" else "abort"
+                if case == "extra_fedora_drop_in":
+                    drop_in += " /etc/foo.conf"
+            return (
+                f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\n"
+                f"Type=notify\nNotifyAccess=main\nTimeoutStopFailureMode={timeout_mode}\n"
+            )
+        if arguments[0] == "daemon-reload":
+            assert target.read_bytes() == raw
+            loaded = True
         if arguments[0] == "enable":
             assert target.read_bytes() == raw
+            assert loaded
             if case == "enable_failure_retry" and calls.count(arguments) == 1:
                 raise consumer["GateInstallError"]("injected manager failure")
-            loaded = True
         if arguments[0] == "is-active":
             return "active\n"
         return ""
@@ -522,6 +543,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "wrong_gate": "native_unit_gate_mismatch",
         "existing_foreign_unit": "native_unit_installed_mismatch",
         "drop_in": "native_unit_systemd_untrusted",
+        "changed_fedora_timeout": "native_unit_systemd_untrusted",
+        "extra_fedora_drop_in": "native_unit_systemd_untrusted",
+        "wrong_timeout_mode": "native_unit_systemd_untrusted",
         "enable_failure_retry": "injected manager failure",
     }.get(case)
     if expected_error:
@@ -532,6 +556,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
             assert target.read_bytes() == b"foreign unit\n"
         elif case == "enable_failure_retry":
             assert enable() == "native_unit_enabled_and_active"
+        elif case in fedora_cases:
+            assert target.read_bytes() == raw
+            assert ("enable", "--no-reload", unit_name) not in calls
         else:
             assert not target.exists()
     else:

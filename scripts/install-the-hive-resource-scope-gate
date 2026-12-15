@@ -32,6 +32,8 @@ _RELEASE_ROOT_RELATIVE = (".local", "lib", "the-hive-runtime")
 _TARGET_DIRECTORY = Path("/usr/libexec")
 _NATIVE_STAGE_DIRECTORY = Path("/var/lib/the-hive-native-runtime")
 _NATIVE_UNIT_DIRECTORY = Path("/etc/systemd/system")
+_FEDORA_SERVICE_TIMEOUT = Path("/usr/lib/systemd/system/service.d/10-timeout-abort.conf")
+_FEDORA_SERVICE_TIMEOUT_SHA256 = "ae6b234f92bc22f1201a7572b59b454c9809f33c80d13f361b9674e1801acc37"
 _NATIVE_UNIT = "the-hive-native-mcp.service"
 _SYSTEMCTL = "/usr/bin/systemctl"
 _DIGEST = re.compile(r"^[0-9a-f]{64}$")
@@ -841,11 +843,26 @@ def _systemctl(*arguments: str) -> str:
 
 
 def _native_unit_manager_state() -> dict[str, str]:
-    properties = "LoadState,FragmentPath,DropInPaths,Type,NotifyAccess"
+    properties = "LoadState,FragmentPath,DropInPaths,Type,NotifyAccess,TimeoutStopFailureMode"
     output = _systemctl("show", _NATIVE_UNIT, "--property=" + properties)
     values = dict(line.split("=", 1) for line in output.splitlines() if "=" in line)
-    if set(values) != set(properties.split(",")) or values["DropInPaths"]:
+    if set(values) != set(properties.split(",")):
         raise _fail("native_unit_systemd_untrusted")
+    if values["DropInPaths"]:
+        if (values["DropInPaths"] != str(_FEDORA_SERVICE_TIMEOUT)
+                or values["TimeoutStopFailureMode"] != "abort"):
+            raise _fail("native_unit_systemd_untrusted")
+        # Fedora's global service policy sets only the stop-timeout action.
+        directory, _ = _open_directory_chain(_FEDORA_SERVICE_TIMEOUT.parent, root_protected=True)
+        try:
+            data, _ = _read_regular_at(
+                directory, _FEDORA_SERVICE_TIMEOUT.name, uid=0, mode=0o644,
+                maximum=4096, error="native_unit_systemd_untrusted",
+            )
+        finally:
+            os.close(directory)
+        if hashlib.sha256(data).hexdigest() != _FEDORA_SERVICE_TIMEOUT_SHA256:
+            raise _fail("native_unit_systemd_untrusted")
     return values
 
 
@@ -933,12 +950,13 @@ def _activate_native_unit(uid: int, raw: bytes, verify_source: Callable[[], byte
             raise _fail("native_unit_user_manager_inactive")
         verify_source()
         _publish_native_unit(unit_fd, raw)
-        _systemctl("enable", _NATIVE_UNIT)
+        _systemctl("daemon-reload")
         after = _native_unit_manager_state()
         if (after["LoadState"] != "loaded" or after["FragmentPath"] != target
                 or after["Type"] != "notify" or after["NotifyAccess"] != "main"):
             raise _fail("native_unit_systemd_untrusted")
         verify_source()
+        _systemctl("enable", "--no-reload", _NATIVE_UNIT)
         _systemctl("start", _NATIVE_UNIT)
         if _systemctl("is-active", _NATIVE_UNIT).strip() != "active":
             raise _fail("native_unit_start_unverified")
