@@ -438,7 +438,7 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
     "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
     "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
-    "native_unit_retention_retry", "native_unit_write_retry", "native_unit_same_launch",
+    "native_unit_retention_retry", "native_unit_write_retry", "native_unit_same_launch", "native_unit_quoted_launch",
 ))
 def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
     fixture = _fixture(tmp_path)
@@ -476,9 +476,12 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     target = systemd / unit_name
     if case == "existing_foreign_unit":
         _write(target, b"foreign unit\n", 0o644)
-    previous = b"ExecStart=/root/previous-generation/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start\n"
+    prior_stage = stage_base / ("1" * 40)
+    previous = f"ExecStart={prior_stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start\n".encode()
     if case == "native_unit_same_launch":
         previous = raw + b"Environment=OLD_ONLY=yes\n"
+    if case == "native_unit_quoted_launch":
+        previous = raw.replace(b" -I -B ", b' "-I" -B ')
     previous_pin = None
     if case.startswith("native_unit_"):
         _write(target, previous, 0o644)
@@ -595,6 +598,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "native_unit_retention_retry": "injected retention failure",
         "native_unit_write_retry": "injected partial write",
         "native_unit_same_launch": "native_unit_predecessor_launch_unchanged",
+        "native_unit_quoted_launch": "native_unit_start_unverified",
     }.get(case)
     if expected_error:
         with pytest.raises(consumer["GateInstallError"], match=expected_error):
@@ -602,7 +606,7 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         assert ("start", unit_name) not in calls
         if case == "existing_foreign_unit":
             assert target.read_bytes() == b"foreign unit\n"
-        elif case in ("native_unit_wrong_predecessor", "native_unit_same_launch"):
+        elif case in ("native_unit_wrong_predecessor", "native_unit_same_launch", "native_unit_quoted_launch"):
             assert target.read_bytes() == previous
             assert ("restart", unit_name) not in calls
         elif case in ("enable_failure_retry", "native_unit_restart_failure", "native_unit_retention_retry",

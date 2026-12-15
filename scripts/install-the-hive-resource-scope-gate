@@ -895,11 +895,14 @@ def _publish_native_unit(directory_fd: int, raw: bytes) -> None:
 
 
 def _native_unit_exec_start(raw: bytes) -> list[bytes]:
-    commands = [line.removeprefix(b"ExecStart=").split() for line in raw.splitlines()
-                if line.startswith(b"ExecStart=")]
-    if len(commands) != 1 or not commands[0]:
+    commands = [line.removeprefix(b"ExecStart=") for line in raw.splitlines() if line.startswith(b"ExecStart=")]
+    managed_stage = re.escape(os.fsencode(_NATIVE_STAGE_DIRECTORY))
+    pattern = managed_stage + rb"/[0-9a-f]{40}/venv/bin/python3 -I -B -m the_hive\.native_mcp_service --managed-start"
+    # Accept only the generated managed launcher, whose effective argv is its
+    # literal argument list. A quoted or escaped variant is outside this owner.
+    if len(commands) != 1 or re.fullmatch(pattern, commands[0]) is None:
         raise _fail("native_unit_start_unverified")
-    return commands[0]
+    return commands[0].split()
 
 
 def _upgrade_native_unit(directory_fd: int, raw: bytes, previous_sha256: str) -> None:
