@@ -3,7 +3,7 @@
 from array import array
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
-from dataclasses import replace
+from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import fcntl
@@ -640,6 +640,107 @@ def test_install_owner_does_not_prepare_boot_without_fresh_gpt1_quota(monkeypatc
         )
 
 
+def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatch):
+    owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
+    binding = activation_journal._V1ActivationBinding(
+        "b" * 32, "01234567-89ab-cdef-0123-456789abcdef", SPEC,
+        1, 7, "c" * 64, "tl-" + "a" * 32,
+    )
+    inputs = {field: None for field in system_bus._V1_REGULAR_FIELDS}
+    inputs.update(schema_version=1, participants={participant.value: 7 for participant in RootHostParticipant})
+
+    def qualify(**options):
+        assert options["queen_mcp_peer"] is None
+        assert options["owner"] is owner and options["activation_id"] == binding.activation_id
+        return binding, inputs
+
+    monkeypatch.setattr(boot_owner, "_qualify_installed_v1", qualify)
+    approved = boot_owner.prepare_installed_v1_regular(
+        host=reconciled_host(), owner=owner, expected_manifest_sha256="a" * 64,
+        preparation_id=binding.activation_id, pending=object(), home_parent=object(),
+        profile=profile_binding(profile_id="GPT1"), staged_auth=object(),
+        broker_group=17, vendor_drop_in=None, deadline_ns=monotonic_ns() + 10**9,
+    )
+    scope = boot_preparation.RegularV1Preparation.decode(approved)
+    assert scope.boot_id == binding.boot_id and scope.registry_sha256 == binding.registry_sha256
+    assert scope.inputs == inputs and set(scope.inputs).isdisjoint({"mcp_peer", "deadline_ns"})
+
+
+@pytest.mark.parametrize("drift", [None, "approval", "boot", "registry", "admission"])
+def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypatch, drift):
+    owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    snapshot = registry_snapshot()
+    selected_principal = replace(snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low")
+    raw_registry = _fleet_bytes(replace(snapshot, runtime_principals=(selected_principal,)))
+    principal = selected_principal.principal_id
+    identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
+    runtime = DirectoryIdentity(12, 14, 0o40750)
+    admission = (1, 23, 1000, 1000)
+    inputs = {field: None for field in system_bus._V1_REGULAR_FIELDS}
+    inputs.update(
+        schema_version=1, participants={item.value: 7 for item in RootHostParticipant},
+        state_root_identity=list(owner.root_identity), state_lock_identity=list(owner.lock_identity),
+        identity=asdict(identity), credential_binding_id=selected_principal.credential_binding_id,
+        home=asdict(DirectoryIdentity(12, 15, 0o40700)), staged_auth_sha256="d" * 64,
+        backend_account_sha256="e" * 64, broker_group=17, runtime_directory=asdict(runtime),
+        legacy_admission=list(admission),
+    )
+    scope = boot_preparation.RegularV1Preparation(
+        "b" * 32, boot, "a" * 64, principal, sha256(raw_registry).hexdigest(), inputs,
+    )
+    raw = scope.encode()
+    observed = []
+
+    @contextmanager
+    def selected(root_fd, release, actual_boot, registry_sha, stage, *, publish):
+        assert (root_fd, release, actual_boot, registry_sha, publish) == (3, scope.release_sha256, boot, scope.registry_sha256, True)
+        assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
+        legacy = SimpleNamespace(admission_lock_identity=(1, 24) if drift == "admission" else admission[:2], owner=admission[2:])
+        yield lambda: observed.append("legacy verified"), legacy, 5
+
+    def mount(runtime_fd, source, expected):
+        assert (runtime_fd, source, expected) == (4, 5, admission)
+        observed.append("mounted")
+
+    def require_state(pid1_state, actual_owner):
+        assert pid1_state == 3 and actual_owner is owner
+
+    def install(root_fd, assets, owner_ids, *, before_publication):
+        assert root_fd == 3 and owner_ids == (0, 0)
+        (asset,) = assets
+        assert asset.member.data == raw and asset.member.mode == 0o400
+        assert asset.target == f"/run/{boot_preparation.regular_v1_preparation_name(scope.release_sha256)}"
+        before_publication(asset, 4, "staged", (1, 2))
+        observed.append("published")
+        return (asset,)
+
+    monkeypatch.setattr(boot_owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(boot_owner.os, "getegid", lambda: 0)
+    monkeypatch.setattr(system_bus, "_NativePid1ProcessOperations", lambda: SimpleNamespace(_lease=lambda *_: nullcontext(3)))
+    monkeypatch.setattr(system_bus, "_lease_installed_v1_runtime", lambda *_: nullcontext((4, runtime)))
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: "wrong" if drift == "boot" else boot)
+    monkeypatch.setattr(boot_owner, "_require_installed_v1_selection", selected)
+    monkeypatch.setattr(boot_owner, "_require_pid1_state_owner", require_state)
+    monkeypatch.setattr(boot_owner, "publish_admission_mount", mount)
+    monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
+    state = SimpleNamespace(
+        _root_identity=owner.root_identity,
+        existing_pinned_locked=lambda *_a, **_kw: nullcontext(),
+        _verify_held_existing_locks=lambda: None,
+    )
+    registry = SimpleNamespace(_state=state, _read_bytes=lambda: b"drift" if drift == "registry" else raw_registry)
+    monkeypatch.setattr(system_bus, "RootFleetV2RegistryStore", lambda *_a, **_kw: registry)
+    monkeypatch.setattr(
+        activation_journal, "_V2InstallActivationJournal",
+        lambda *_a, **_kw: pytest.fail("regular publication used the Boot journal"),
+    )
+    digest = "f" * 64 if drift == "approval" else sha256(raw).hexdigest()
+    with pytest.raises(system_bus.RootSystemBusError) if drift else nullcontext():
+        boot_owner.publish_installed_v1_regular(owner=owner, preparation=raw, expected_preparation_sha256=digest)
+    assert observed == ([] if drift else ["legacy verified", "mounted", "legacy verified", "published"])
+
+
 @pytest.mark.parametrize("legacy_drift", [None, "occupied-admission", "changed-registry"])
 def test_install_owner_holds_the_real_package_and_legacy_locks(
     tmp_path, monkeypatch, legacy_drift
@@ -983,7 +1084,7 @@ def test_installed_broker_recognizes_only_the_bound_spent_witness(
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("case", ["activate", "disconnect", "spent", "regular"])
+@pytest.mark.parametrize("case", ["activate", "disconnect", "spent", "regular", "direct", "direct-no-publisher"])
 def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
     inputs.update(
@@ -999,6 +1100,13 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     published = []
     regular_started = []
     signal_callbacks = []
+    direct = case in {"direct", "direct-no-publisher"}
+    manifest = system_bus.encode_control_release_v2(SPEC)
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    scope = boot_preparation.RegularV1Preparation(
+        "b" * 32, boot, sha256(manifest).hexdigest(), "tl-" + "a" * 32, "c" * 64,
+        {name: inputs[name] for name in system_bus._V1_REGULAR_FIELDS},
+    )
 
     @contextmanager
     def listener_scope(admission):
@@ -1030,13 +1138,13 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
 
     class Broker:
         def __init__(self, host, generation, release, *, _control2_only):
-            assert generation == (1 if case == "spent" else 7)
+            assert generation == (1 if case in {"spent", "direct-no-publisher"} else 7)
             assert release == SPEC and _control2_only
             assert not host.snapshot().reconciled
             self.loop = GLib.MainLoop()
 
         def run(self):
-            if case == "spent":
+            if case in {"spent", "direct-no-publisher"}:
                 signal_callbacks[0]()
             elif case == "disconnect":
                 assert activation_started.wait(1)
@@ -1049,7 +1157,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     def activate(
         service, listener, approved_sha, inputs_sha, data, participants, cancelled
     ):
-        assert case not in {"spent", "regular"}
+        assert not direct and case not in {"spent", "regular"}
         assert isinstance(service, Broker) and listener is marker
         assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
         assert len(participants) == len(RootHostParticipant)
@@ -1065,6 +1173,20 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
         regular_started.append(True)
         signal_callbacks[0]()
 
+    def run_direct(service, listener, preparation, participants):
+        assert case == "direct" and isinstance(service, Broker) and listener is marker
+        assert preparation is scope and len(participants) == len(RootHostParticipant)
+        regular_started.append(True)
+        signal_callbacks[0]()
+
+    def read_boot(_):
+        assert not direct, "regular startup must not read the one-use Boot preparation"
+        return "a" * 64, "b" * 64, inputs
+
+    def read_direct(_, *, boot_id, release_sha256):
+        assert boot_id == boot and release_sha256 == scope.release_sha256
+        return scope if direct else None
+
     monkeypatch.setattr(system_bus.os, "geteuid", lambda: 0)
     monkeypatch.setattr(system_bus.os, "getegid", lambda: 0)
     monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
@@ -1072,7 +1194,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
     monkeypatch.setattr(system_bus, "lease_agent_start_listener", listener_scope)
     monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
-    if case in {"spent", "regular"}:
+    if direct or case in {"spent", "regular"}:
         monkeypatch.setattr(
             GLib, "unix_signal_source_new",
             lambda _: SimpleNamespace(
@@ -1084,21 +1206,21 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
         )
     if case == "disconnect":
         monkeypatch.setattr(GLib, "idle_add", lambda *_args: None)
-    monkeypatch.setattr(
-        system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
-    )
+    monkeypatch.setattr(system_bus, "_read_pid1_unit_boot_id", lambda _: boot)
+    monkeypatch.setattr(system_bus, "read_regular_v1_preparation", read_direct)
+    monkeypatch.setattr(system_bus, "read_v1_boot_preparation", read_boot)
     monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
     monkeypatch.setattr(system_bus, "_run_installed_regular_v1", run_regular)
+    monkeypatch.setattr(system_bus, "_serve_installed_regular_v1", run_direct)
     monkeypatch.setattr(
         system_bus, "_installed_v1_preparation_is_spent",
         lambda *_: case in {"spent", "regular"},
     )
-    monkeypatch.setattr(system_bus, "_installed_pool_usage_available", lambda _: case == "regular")
-    manifest = system_bus.encode_control_release_v2(SPEC)
-    if case in {"spent", "regular"}:
+    monkeypatch.setattr(system_bus, "_installed_pool_usage_available", lambda _: case in {"regular", "direct"})
+    if direct or case in {"spent", "regular"}:
         assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is None
         assert listener_closed.is_set() and not published
-        assert regular_started == ([True] if case == "regular" else [])
+        assert regular_started == ([True] if case in {"regular", "direct"} else [])
     elif case == "disconnect":
         with pytest.raises(system_bus.RootSystemBusError, match="service_disconnected"):
             system_bus.run_installed_control2(manifest, SPEC.payload_version)
@@ -1302,6 +1424,45 @@ def test_installed_boot_releases_host_lock_before_waiting_for_pid1_reply(
     with pytest.raises(boot_scope._BootStartNotSubmitted):
         manager.change_unit(unit, True, deadline)
     assert calls == ["queued", "reply"]
+
+
+@pytest.mark.parametrize("case", ["current", "wrong-boot", "wrong-release", "foreign-label"])
+def test_regular_preparation_reader_binds_the_exact_boot_and_release(tmp_path, monkeypatch, case):
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    prepared = boot_preparation.RegularV1Preparation(
+        "b" * 32, boot, "a" * 64, "tl-" + "a" * 32, "c" * 64, {},
+    )
+    runtime = tmp_path / "run"
+    runtime.mkdir()
+    member = runtime / boot_preparation.regular_v1_preparation_name(prepared.release_sha256)
+    if case == "wrong-release":
+        member = runtime / boot_preparation.regular_v1_preparation_name("d" * 64)
+    member.write_bytes(prepared.encode())
+    member.chmod(0o400)
+    def as_root(info):
+        return SimpleNamespace(st_uid=0, st_gid=0, **{
+            name: getattr(info, name) for name in (
+                "st_dev", "st_ino", "st_mode", "st_nlink", "st_size", "st_mtime_ns", "st_ctime_ns",
+            )
+        })
+
+    monkeypatch.setattr(boot_preparation, "os", SimpleNamespace(
+        getxattr=lambda *_: b"foreign" if case == "foreign-label" else boot_preparation._SELINUX_CONTEXT,
+        fstat=lambda fd: as_root(os.fstat(fd)),
+        stat=lambda *a, **k: as_root(os.stat(*a, **k)),
+        pread=os.pread,
+    ))
+    fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        read_boot = "11234567-89ab-cdef-0123-456789abcdef" if case == "wrong-boot" else boot
+        release = "d" * 64 if case == "wrong-release" else prepared.release_sha256
+        if case == "current":
+            assert boot_preparation.read_regular_v1_preparation(fd, boot_id=read_boot, release_sha256=release) == prepared
+        else:
+            with pytest.raises(boot_preparation.V1BootPreparationError):
+                boot_preparation.read_regular_v1_preparation(fd, boot_id=read_boot, release_sha256=release)
+    finally:
+        os.close(fd)
 
 
 def test_installed_boot_reader_closes_parent_leases_on_interrupted_leaf_open(

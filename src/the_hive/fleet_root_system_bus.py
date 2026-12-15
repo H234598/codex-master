@@ -212,7 +212,9 @@ from the_hive.fleet_root_runtime_host import (
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
 from the_hive.fleet_v1_boot_preparation import (
+    RegularV1Preparation,
     legacy_admission_identity,
+    read_regular_v1_preparation,
     read_v1_boot_preparation,
 )
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
@@ -3307,28 +3309,26 @@ def _read_approved_v1_pool_plan(
             or _decode_pool_snapshot(raw) != snapshot
         ):
             _fail("control2_activation_selection_mismatch")
-        principal = next(
-            (
-                item
-                for item in snapshot.runtime_principals
-                if type(item) is FleetRuntimePrincipalV2
-                and item.principal_id == activation.principal_id
-            ),
-            None,
-        )
-        if principal is None or principal.model not in START_EVIDENCE_SOL_MODELS:
-            _fail("control2_activation_selection_mismatch")
-        requested = DynamicTeamleadRequest(
-            principal.principal_id,
-            principal.account_id,
-            snapshot.generation,
-            principal.model,
-            "low",
-        )
-        plan = prepare_dynamic_teamlead(snapshot, requested, profile)
+        plan = _prepare_selected_v1_plan(snapshot, activation.principal_id, profile)
         registry._state._verify_held_existing_locks()
         _pid1_now(deadline_ns)
         return plan
+
+
+def _prepare_selected_v1_plan(
+    snapshot: FleetSnapshotV2, principal_id: str, profile: ProfileBinding,
+) -> DynamicTeamleadPlan:
+    principal = next(
+        (item for item in snapshot.runtime_principals
+         if type(item) is FleetRuntimePrincipalV2 and item.principal_id == principal_id),
+        None,
+    )
+    if principal is None or principal.model not in START_EVIDENCE_SOL_MODELS:
+        _fail("control2_activation_selection_mismatch")
+    requested = DynamicTeamleadRequest(
+        principal.principal_id, principal.account_id, snapshot.generation, principal.model, "low",
+    )
+    return prepare_dynamic_teamlead(snapshot, requested, profile)
 
 
 class _RootAgentStartSource(Protocol):
@@ -6658,6 +6658,7 @@ _V1_BOOT_FIELDS = frozenset(
         "files",
     )
 )
+_V1_REGULAR_FIELDS = _V1_BOOT_FIELDS - {"deadline_ns", "mcp_peer"}
 
 
 def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
@@ -6677,10 +6678,10 @@ def _installed_boot_participants(
 
 
 def _installed_preparation_participants(
-    inputs: dict,
+    inputs: dict, *, fields: frozenset[str] = _V1_BOOT_FIELDS,
 ) -> tuple[RootHostParticipantBinding, ...]:
     if (
-        set(inputs) != _V1_BOOT_FIELDS
+        set(inputs) != fields
         or type(inputs["schema_version"]) is not int
         or inputs["schema_version"] != 1
         or type(inputs["participants"]) is not dict
@@ -7179,8 +7180,7 @@ def _run_installed_regular_v1(
     inputs: dict,
     participants: tuple[RootHostParticipantBinding, ...],
 ) -> None:
-    """Run the regular route with the installed v1 asset preparation."""
-    deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+    """Continue an older install owner's already consumed Boot preparation."""
     release = service._release
     boot = _control2_boot_id()
     owner = _activation_journal._InstallJournalOwner(
@@ -7192,7 +7192,32 @@ def _run_installed_regular_v1(
     )
     if preparation.preparation_sha256 != inputs_sha256:
         _fail("control2_boot_activation_invalid")
-    registry = RootFleetV2RegistryStore(_V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity)
+    scope = RegularV1Preparation(
+        preparation.activation_id, boot, sha256(encode_control_release_v2(release)).hexdigest(),
+        preparation.principal_id, preparation.registry_sha256, inputs,
+    )
+    _serve_installed_regular_v1(service, listener, scope, participants)
+
+
+def _serve_installed_regular_v1(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    preparation: RegularV1Preparation,
+    participants: tuple[RootHostParticipantBinding, ...],
+) -> None:
+    """Serve current Queens using the root owner's qualified Home and asset pins."""
+    deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+    release = service._release
+    boot = _control2_boot_id()
+    manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
+    if (preparation.boot_id, preparation.release_sha256) != (boot, manifest_sha256):
+        _fail("control2_regular_preparation_invalid")
+    inputs = preparation.inputs
+    registry = RootFleetV2RegistryStore(
+        _V1_BOOT_STATE_ROOT, expected_lock_identity=tuple(inputs["state_lock_identity"]),
+    )
+    if registry._state._root_identity != tuple(inputs["state_root_identity"]):
+        _fail("control2_regular_preparation_invalid")
     profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
     identity = BrokerIdentity(**inputs["identity"])
     home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
@@ -7210,7 +7235,6 @@ def _run_installed_regular_v1(
     runner = next(item for item in participants if item.participant is RootHostParticipant.RUNNER_UNITS)
     broker_group = inputs["broker_group"]
     publisher_uid = legacy_admission_identity(inputs)[2]
-    manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
     process = _NativePid1ProcessOperations()
     with (
         process.lease_system_root() as root_fd,
@@ -7267,14 +7291,14 @@ def _run_installed_regular_v1(
 
         service._host.reconcile(participants)
         with lease_regular_gateway(
-            GatewayRegularBinding(boot, manifest_sha256), preparation.activation_id,
+            GatewayRegularBinding(boot, manifest_sha256), preparation.preparation_id,
             gateway, runtime, broker_group, deadline_ns=deadline, manager=manager,
         ) as sender:
             with ThreadPoolExecutor(max_workers=1) as startup:
                 peer = startup.submit(observe_gateway, sender).result()
             with lease_regular_gateway_client_binding(
                 RegularGatewayMCPBinding(boot, peer, MAX_CHPB_GENERATION),
-                preparation.activation_id, runtime, broker_group,
+                preparation.preparation_id, runtime, broker_group,
             ):
                 service.run_regular_v1_pool_starts(
                     helper, registry, read_usage, reserve,
@@ -7309,16 +7333,28 @@ def run_installed_control2(
     host = FleetRootRuntimeHost()
     regular_preparation = None
     with process.lease_system_root() as root_fd:
-        preparation = read_v1_boot_preparation(root_fd)
+        installed_scope = read_regular_v1_preparation(
+            root_fd, boot_id=_read_pid1_unit_boot_id(root_fd),
+            release_sha256=sha256(manifest).hexdigest(),
+        )
+        preparation = None
         admission = None
-        if preparation is not None:
-            approved, _, inputs = preparation
-            admission = legacy_admission_identity(inputs)
-            if _installed_v1_preparation_is_spent(root_fd, approved, inputs):
-                if _installed_pool_usage_available(root_fd):
-                    regular_preparation = preparation
-                preparation = None
+        if installed_scope is not None:
+            admission = legacy_admission_identity(installed_scope.inputs)
+            if not _installed_pool_usage_available(root_fd):
+                installed_scope = None
+        else:
+            preparation = read_v1_boot_preparation(root_fd)
+            if preparation is not None:
+                approved, _, inputs = preparation
+                admission = legacy_admission_identity(inputs)
+                if _installed_v1_preparation_is_spent(root_fd, approved, inputs):
+                    if _installed_pool_usage_available(root_fd):
+                        regular_preparation = preparation
+                    preparation = None
     participants = (
+        _installed_preparation_participants(installed_scope.inputs, fields=_V1_REGULAR_FIELDS)
+        if installed_scope is not None else
         _installed_boot_participants(preparation[2]) if preparation is not None else
         _installed_preparation_participants(regular_preparation[2]) if regular_preparation is not None else
         ()
@@ -7346,10 +7382,12 @@ def run_installed_control2(
             source.set_callback(stop)
             source.attach()
         if preparation is None:
-            if regular_preparation is None:
-                service.run()
-            else:
+            if installed_scope is not None:
+                _serve_installed_regular_v1(service, listener, installed_scope, participants)
+            elif regular_preparation is not None:
                 _run_installed_regular_v1(service, listener, *regular_preparation, participants)
+            else:
+                service.run()
             if not stopping:
                 _fail("service_disconnected")
             return None
