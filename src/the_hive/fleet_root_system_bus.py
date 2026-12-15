@@ -58,9 +58,9 @@ from the_hive.dynamic_teamlead import (
     rank_registered_teamleads,
     require_committed_home_attestation,
 )
-from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
+from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding, RegularGatewayMCPBinding
 from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
-from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
+from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding, GatewayRegularBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
     _REQUEST_BUDGET_NS,
@@ -71,7 +71,12 @@ from the_hive.queen_start_authorization import (
     _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
     decode_queen_start_authorization,
 )
-from the_hive.usage_snapshot import UsageEvidenceV2
+from the_hive.usage_snapshot import (
+    ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+    UsageEvidenceV2,
+    _check_pool_start_directory,
+    read_pool_start_usage,
+)
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
     RootDynamicTeamleadRunnerBindingEvidence,
@@ -179,6 +184,8 @@ from the_hive.fleet_openai_canary_boot import (
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
     _lease_openai_v1_relay,
+    lease_regular_gateway,
+    lease_regular_gateway_client_binding,
     lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
@@ -6556,6 +6563,7 @@ def _run_prepared_v1_boot_activation(
 
 
 _V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
+_POOL_USAGE_DIRECTORY = "run/the-hive-pool-usage"
 _V1_BOOT_WITNESS = "v1-activation-spent"
 _V1_BOOT_WITNESS_LABEL = b"system_u:object_r:the_hive_v1_activation_spent_t:s0"
 _TMPFS_MAGIC = 0x01021994
@@ -6594,6 +6602,15 @@ def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
 def _installed_boot_participants(
     inputs: dict,
 ) -> tuple[RootHostParticipantBinding, ...]:
+    participants = _installed_preparation_participants(inputs)
+    if inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000:
+        _fail("control2_boot_activation_invalid")
+    return participants
+
+
+def _installed_preparation_participants(
+    inputs: dict,
+) -> tuple[RootHostParticipantBinding, ...]:
     if (
         set(inputs) != _V1_BOOT_FIELDS
         or type(inputs["schema_version"]) is not int
@@ -6609,14 +6626,11 @@ def _installed_boot_participants(
         for participant in RootHostParticipant
     )
     generation = participants[0].generation
-    if (
-        any(
-            type(item.generation) is not int
-            or not 1 <= item.generation <= MAX_CHPB_GENERATION
-            or item.generation != generation
-            for item in participants
-        )
-        or inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000
+    if any(
+        type(item.generation) is not int
+        or not 1 <= item.generation <= MAX_CHPB_GENERATION
+        or item.generation != generation
+        for item in participants
     ):
         _fail("control2_boot_activation_invalid")
     return participants
@@ -6833,6 +6847,79 @@ def _installed_v1_start_effect(
         yield
 
 
+def _installed_v1_unit_views(
+    root_fd: int,
+    release: ControlReleaseSpecV2,
+    runner: RootHostParticipantBinding,
+    pins: dict[str, _ControlReleaseHostAssetPin],
+    unit_name: str,
+    boot_id: str,
+    manager: _Pid1BootManager,
+    deadline: int,
+) -> tuple[
+    _Pid1UnitViewAttestation, tuple[OpenAICanaryInstalledUnit, ...],
+    tuple[OpenAICanaryInstalledUnit, ...], _Pid1UnitFileSpec,
+]:
+    vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
+    relay = qualify_openai_canary_boot_units(
+        tuple(pins.values()),
+        service_drop_in=vendor,
+        deadline_ns=deadline,
+        manager=manager,
+    )
+    gateway = qualify_v1_gateway_boot_units(
+        tuple(pins.values()),
+        service_drop_in=vendor,
+        deadline_ns=deadline,
+        manager=manager,
+    )
+    fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+    canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
+    drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
+        canary_drop_in,
+    )
+    if set(pins) != {
+        fragment,
+        _CONTROL2_GATEWAY_HELPER,
+        *drop_ins,
+        *(unit.fragment for unit in (*relay, *gateway)),
+    }:
+        _fail("control2_boot_activation_invalid")
+
+    def verify_file(
+        path: str, origin: Literal["release", "host"]
+    ) -> _Pid1UnitFileSpec:
+        pin = pins[path]
+        spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
+        if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
+            _fail("control2_boot_activation_invalid")
+        return spec
+
+    agent_fragment = verify_file(fragment, "release")
+    agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
+    helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
+    for unit in (*relay, *gateway):
+        verify_file(unit.fragment, "release")
+    agent_profile = _Pid1UnitFileProfile(
+        unit_name,
+        next(
+            role.sha256 for role in release.payloads if role.role == "systemd_units"
+        ),
+        agent_fragment,
+        agent_drop_ins,
+    )
+    _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
+    agent_view = _Pid1UnitViewAttestation(
+        boot_id,
+        release,
+        runner,
+        agent_profile,
+        tuple(pins[path].identity for path in (fragment, *drop_ins)),
+    )
+    return agent_view, relay, gateway, helper
+
+
+
 def _run_installed_v1_activation(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -6940,62 +7027,11 @@ def _run_installed_v1_activation(
         manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
         observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
         manager = _Pid1BootManager(observer)
-        vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
-        relay = qualify_openai_canary_boot_units(
-            tuple(pins.values()),
-            service_drop_in=vendor,
-            deadline_ns=deadline,
-            manager=manager,
+        agent_view, relay, gateway, helper = _installed_v1_unit_views(
+            root_fd, release, runner, pins, unit_name, boot_id, manager, deadline,
         )
-        gateway = qualify_v1_gateway_boot_units(
-            tuple(pins.values()),
-            service_drop_in=vendor,
-            deadline_ns=deadline,
-            manager=manager,
-        )
-        fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
-        canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
-        drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
-            canary_drop_in,
-        )
-        if set(pins) != {
-            fragment,
-            _CONTROL2_GATEWAY_HELPER,
-            *drop_ins,
-            *(unit.fragment for unit in (*relay, *gateway)),
-        }:
-            _fail("control2_boot_activation_invalid")
-
-        def verify_file(
-            path: str, origin: Literal["release", "host"]
-        ) -> _Pid1UnitFileSpec:
-            pin = pins[path]
-            spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
-            if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
-                _fail("control2_boot_activation_invalid")
-            return spec
-
-        agent_fragment = verify_file(fragment, "release")
-        agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
-        helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
-        for unit in (*relay, *gateway):
-            verify_file(unit.fragment, "release")
-        agent_profile = _Pid1UnitFileProfile(
-            unit_name,
-            next(
-                role.sha256 for role in release.payloads if role.role == "systemd_units"
-            ),
-            agent_fragment,
-            agent_drop_ins,
-        )
-        _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
-        agent_view = _Pid1UnitViewAttestation(
-            boot_id,
-            release,
-            runner,
-            agent_profile,
-            tuple(pins[path].identity for path in (fragment, *drop_ins)),
-        )
+        fragment = agent_view.profile.fragment.path
+        drop_ins = tuple(item.path for item in agent_view.profile.drop_ins)
         agent_state = manager.unit_state(
             OpenAICanaryInstalledUnit(unit_name, fragment, drop_ins), deadline
         )
@@ -7045,6 +7081,127 @@ def _run_installed_v1_activation(
     )
 
 
+def _installed_pool_usage_available(root_fd: int) -> bool:
+    try:
+        info = os.stat(_POOL_USAGE_DIRECTORY, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        _fail("control2_pool_usage_unavailable")
+    return True
+
+
+def _run_installed_regular_v1(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    approved_sha256: str,
+    inputs_sha256: str,
+    inputs: dict,
+    participants: tuple[RootHostParticipantBinding, ...],
+) -> None:
+    """Run the regular route with the installed v1 asset preparation."""
+    deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+    release = service._release
+    boot = _control2_boot_id()
+    owner = _activation_journal._InstallJournalOwner(
+        0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"]),
+    )
+    journal = _activation_journal._V2InstallActivationJournal(_V1_BOOT_STATE_ROOT, owner=owner)
+    preparation = journal.read_consumed_preparation(
+        release, boot_id=boot, expected_approved_sha256=approved_sha256,
+    )
+    if preparation.preparation_sha256 != inputs_sha256:
+        _fail("control2_boot_activation_invalid")
+    registry = RootFleetV2RegistryStore(_V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity)
+    profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+    plan = _read_approved_v1_pool_plan(registry, preparation, profile, deadline_ns=deadline)
+    identity = BrokerIdentity(**inputs["identity"])
+    home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
+    parent = _validate_directory_identity(DirectoryIdentity(**inputs["home_parent"]))
+    staged = _StagedV1CanaryAuth(
+        ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
+        home, identity.mcs_pair, inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+    )
+    binding = PendingStartBinding(
+        release, plan.request.registry_generation, plan.principal.principal_id, identity,
+        home, inputs["preparation_ref"], 65534, 65534,
+        _validate_executable_pin(AgentStartExecutablePin(
+            inputs["executable_path"], identity.executable_fingerprint,
+        )),
+        AgentStartCodexSelection(plan.request.model, plan.request.reasoning),
+    )
+    pins = _installed_v1_file_pins(inputs)
+    runner = next(item for item in participants if item.participant is RootHostParticipant.RUNNER_UNITS)
+    broker_group = inputs["broker_group"]
+    publisher_uid = legacy_admission_identity(inputs)[2]
+    manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
+    process = _NativePid1ProcessOperations()
+    with (
+        process.lease_system_root() as root_fd,
+        process._lease(_openat2, root_fd, _POOL_USAGE_DIRECTORY, _DIRECTORY_FLAGS) as usage_fd,
+        _lease_installed_v1_runtime(root_fd, broker_group) as (_, runtime),
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+    ):
+        _check_pool_start_directory(usage_fd, publisher_uid, broker_group)
+        if DirectoryIdentity(**inputs["runtime_directory"]) != runtime:
+            _fail("control2_boot_witness_unavailable")
+        manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
+        observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
+        manager = _Pid1BootManager(observer)
+        view, relay, gateway, helper = _installed_v1_unit_views(
+            root_fd, release, runner, pins, agent_unit_name_for_mcs(identity.mcs_pair),
+            boot, manager, deadline,
+        )
+        relay_assets = tuple(pins[unit.fragment] for unit in relay)
+        if _FEDORA_SERVICE_DROP_IN in pins:
+            relay_assets = (*relay_assets, pins[_FEDORA_SERVICE_DROP_IN])
+
+        def read_usage() -> UsageEvidenceV2:
+            return read_pool_start_usage(
+                usage_fd, publisher_uid=publisher_uid, broker_gid=broker_group,
+                expected_release_id=ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+            )
+
+        @contextmanager
+        def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
+            _pid1_now(deadline_ns)
+            if selected != plan:
+                yield None
+                return
+            with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
+                yield _RootRegistryAgentStartSource(
+                    registry, plan.request, profile, binding, home_fd, parent,
+                    runner_view=view,
+                )
+
+        def observe_gateway(sender: str) -> GatewaySocketPeer:
+            with _lease_control2_gateway_process(
+                observer, sender, helper, deadline_ns=deadline,
+            ) as (_, process, _, credentials, pidfd):
+                return GatewaySocketPeer(
+                    credentials.pid, process.effective_uid, process.effective_gid,
+                    *pidfs_identity(pidfd),
+                )
+
+        service._host.reconcile(participants)
+        with lease_regular_gateway(
+            GatewayRegularBinding(boot, manifest_sha256), preparation.activation_id,
+            gateway, runtime, broker_group, deadline_ns=deadline, manager=manager,
+        ) as sender:
+            with ThreadPoolExecutor(max_workers=1) as startup:
+                peer = startup.submit(observe_gateway, sender).result()
+            with lease_regular_gateway_client_binding(
+                RegularGatewayMCPBinding(boot, peer, MAX_CHPB_GENERATION),
+                preparation.activation_id, runtime, broker_group,
+            ):
+                service.run_regular_v1_pool_starts(
+                    helper, registry, read_usage, reserve,
+                    listener=listener, staged=staged, relay_assets=relay_assets,
+                    runtime_directory=runtime, broker_group=broker_group,
+                    native_executable_mode=inputs["executable_mode"],
+                )
+
+
 def run_installed_control2(
     manifest: bytes, payload_version: str
 ) -> _RootNativeCanaryProof | None:
@@ -7068,6 +7225,7 @@ def run_installed_control2(
             _fail("service_invocation_invalid")
     release = decode_control_release_v2(manifest, payload_version)
     host = FleetRootRuntimeHost()
+    regular_preparation = None
     with process.lease_system_root() as root_fd:
         preparation = read_v1_boot_preparation(root_fd)
         admission = None
@@ -7075,9 +7233,13 @@ def run_installed_control2(
             approved, _, inputs = preparation
             admission = legacy_admission_identity(inputs)
             if _installed_v1_preparation_is_spent(root_fd, approved, inputs):
+                if _installed_pool_usage_available(root_fd):
+                    regular_preparation = preparation
                 preparation = None
     participants = (
-        _installed_boot_participants(preparation[2]) if preparation is not None else ()
+        _installed_boot_participants(preparation[2]) if preparation is not None else
+        _installed_preparation_participants(regular_preparation[2]) if regular_preparation is not None else
+        ()
     )
     generation = participants[0].generation if participants else 1
     with lease_agent_start_listener(admission) as listener, ExitStack() as cleanup:
@@ -7102,7 +7264,10 @@ def run_installed_control2(
             source.set_callback(stop)
             source.attach()
         if preparation is None:
-            service.run()
+            if regular_preparation is None:
+                service.run()
+            else:
+                _run_installed_regular_v1(service, listener, *regular_preparation, participants)
             if not stopping:
                 _fail("service_disconnected")
             return None

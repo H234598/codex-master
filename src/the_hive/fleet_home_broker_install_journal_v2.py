@@ -297,6 +297,24 @@ class _V2InstallActivationJournal:
         expected_approved_sha256: str,
     ) -> _V1ActivationBinding:
         """Recover the approved selection for Boot without consuming it."""
+        return self._read_activation_binding(
+            release, boot_id=boot_id, expected_approved_sha256=expected_approved_sha256,
+            consumed=False,
+        )
+
+    def read_consumed_preparation(
+        self, release: ControlReleaseSpecV2, *, boot_id: str, expected_approved_sha256: str,
+    ) -> _V1ActivationBinding:
+        """Recover the asset preparation without issuing activation authority."""
+        return self._read_activation_binding(
+            release, boot_id=boot_id, expected_approved_sha256=expected_approved_sha256,
+            consumed=True,
+        )
+
+    def _read_activation_binding(
+        self, release: ControlReleaseSpecV2, *, boot_id: str,
+        expected_approved_sha256: str, consumed: bool,
+    ) -> _V1ActivationBinding:
         try:
             if (
                 type(boot_id) is not str
@@ -307,8 +325,6 @@ class _V2InstallActivationJournal:
                 raise ValueError
             with self._state.existing_pinned_locked(self._owner.lock_identity):
                 raw = self._read_bytes()
-                if sha256(raw).hexdigest() != expected_approved_sha256:
-                    raise ValueError
                 activation = json.loads(raw)["activation"]
                 binding = _V1ActivationBinding(
                     activation["activation_id"],
@@ -320,10 +336,12 @@ class _V2InstallActivationJournal:
                     activation["principal_id"],
                     activation.get("preparation_sha256"),
                 )
-                if (
-                    _activation_journal_bytes(self._owner, binding, consumed=False)
-                    != raw
-                ):
+                approved = _activation_journal_bytes(self._owner, binding, consumed=False)
+                expected = (
+                    _activation_journal_bytes(self._owner, binding, consumed=True)
+                    if consumed else approved
+                )
+                if expected != raw or sha256(approved).hexdigest() != expected_approved_sha256:
                     raise ValueError
                 return binding
         except (OSError, KeyError, TypeError, ValueError, RecursionError):

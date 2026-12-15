@@ -970,13 +970,13 @@ def test_installed_broker_recognizes_only_the_bound_spent_witness(
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("case", ["activate", "disconnect", "spent"])
+@pytest.mark.parametrize("case", ["activate", "disconnect", "spent", "regular"])
 def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     inputs = {field: None for field in system_bus._V1_BOOT_FIELDS}
     inputs.update(
         schema_version=1,
         participants={participant.value: 7 for participant in RootHostParticipant},
-        deadline_ns=0 if case == "spent" else monotonic_ns() + 2_000_000_000,
+        deadline_ns=0 if case in {"spent", "regular"} else monotonic_ns() + 2_000_000_000,
         legacy_admission=[1, 23, 1000, 1000],
     )
     marker = object()
@@ -984,6 +984,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     listener_closed = Event()
     activation_started = Event()
     published = []
+    regular_started = []
     signal_callbacks = []
 
     @contextmanager
@@ -1035,7 +1036,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     def activate(
         service, listener, approved_sha, inputs_sha, data, participants, cancelled
     ):
-        assert case != "spent"
+        assert case not in {"spent", "regular"}
         assert isinstance(service, Broker) and listener is marker
         assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
         assert len(participants) == len(RootHostParticipant)
@@ -1044,6 +1045,13 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
         activation_started.set()
         return completion
 
+    def run_regular(service, listener, approved_sha, inputs_sha, data, participants):
+        assert case == "regular" and isinstance(service, Broker) and listener is marker
+        assert (approved_sha, inputs_sha, data) == ("a" * 64, "b" * 64, inputs)
+        assert len(participants) == len(RootHostParticipant)
+        regular_started.append(True)
+        signal_callbacks[0]()
+
     monkeypatch.setattr(system_bus.os, "geteuid", lambda: 0)
     monkeypatch.setattr(system_bus.os, "getegid", lambda: 0)
     monkeypatch.delenv("DBUS_SYSTEM_BUS_ADDRESS", raising=False)
@@ -1051,7 +1059,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
     monkeypatch.setattr(system_bus, "HomeBrokerControlService", Broker)
     monkeypatch.setattr(system_bus, "lease_agent_start_listener", listener_scope)
     monkeypatch.setattr(system_bus, "_publish_v1_native_completion", publish)
-    if case == "spent":
+    if case in {"spent", "regular"}:
         monkeypatch.setattr(
             GLib, "unix_signal_source_new",
             lambda _: SimpleNamespace(
@@ -1059,6 +1067,7 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
                 attach=lambda: None,
                 destroy=lambda: None,
             ),
+            raising=False,
         )
     if case == "disconnect":
         monkeypatch.setattr(GLib, "idle_add", lambda *_args: None)
@@ -1066,14 +1075,17 @@ def test_installed_broker_runs_the_approval_in_one_worker(monkeypatch, case):
         system_bus, "read_v1_boot_preparation", lambda _: ("a" * 64, "b" * 64, inputs)
     )
     monkeypatch.setattr(system_bus, "_run_installed_v1_activation", activate)
+    monkeypatch.setattr(system_bus, "_run_installed_regular_v1", run_regular)
     monkeypatch.setattr(
         system_bus, "_installed_v1_preparation_is_spent",
-        lambda *_: case == "spent",
+        lambda *_: case in {"spent", "regular"},
     )
+    monkeypatch.setattr(system_bus, "_installed_pool_usage_available", lambda _: case == "regular")
     manifest = system_bus.encode_control_release_v2(SPEC)
-    if case == "spent":
+    if case in {"spent", "regular"}:
         assert system_bus.run_installed_control2(manifest, SPEC.payload_version) is None
         assert listener_closed.is_set() and not published
+        assert regular_started == ([True] if case == "regular" else [])
     elif case == "disconnect":
         with pytest.raises(system_bus.RootSystemBusError, match="service_disconnected"):
             system_bus.run_installed_control2(manifest, SPEC.payload_version)

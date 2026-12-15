@@ -14,11 +14,14 @@ from typing import Protocol
 from the_hive import fleet_home_broker_install_journal_v2 as activation_journal
 from the_hive.dynamic_teamlead_gateway_mcp import (
     GatewayMCPBinding,
+    RegularGatewayMCPBinding,
     encode_gateway_mcp_binding,
 )
 from the_hive.dynamic_teamlead_gateway_service import (
     GatewayBootBinding,
+    GatewayRegularBinding,
     encode_gateway_boot_binding,
+    encode_gateway_regular_binding,
 )
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
@@ -398,6 +401,52 @@ def lease_v1_gateway_client_binding(
         group_id,
         mode=0o444,
     )
+
+
+def lease_regular_gateway_client_binding(
+    binding: RegularGatewayMCPBinding,
+    request_id: str,
+    directory: DirectoryIdentity,
+    group_id: int,
+) -> AbstractContextManager[None]:
+    return _lease_boot_credential(
+        _GATEWAY_CLIENT_SOURCE, encode_gateway_mcp_binding(binding), request_id,
+        binding.deadline_ns, directory, group_id, mode=0o444,
+    )
+
+
+@contextmanager
+def lease_regular_gateway(
+    binding: GatewayRegularBinding,
+    request_id: str,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    directory: DirectoryIdentity,
+    group_id: int,
+    *,
+    deadline_ns: int,
+    manager: _BootSystemdOperations,
+) -> Iterator[str]:
+    if (
+        os.geteuid() != 0
+        or type(binding) is not GatewayRegularBinding
+        or binding.boot_id + "\n" != _BOOT_ID_PATH.read_text(encoding="ascii")
+        or tuple(unit.name for unit in units) != (_GATEWAY_SOCKET_UNIT, _GATEWAY_UNIT)
+    ):
+        raise CanaryProxyError("gateway_regular_attempt_unverified")
+    credential = encode_gateway_regular_binding(binding)
+    socket_unit, service = units
+    with (
+        _lease_invocation(socket_unit, "listening", deadline_ns, manager=manager),
+        _lease_invocation(
+            service, "running", deadline_ns,
+            preparation=_lease_boot_credential(
+                _GATEWAY_CREDENTIAL_SOURCE, credential, request_id,
+                deadline_ns, directory, group_id,
+            ),
+            manager=manager,
+        ) as running,
+    ):
+        yield _gateway_owner(running)
 
 
 @contextmanager

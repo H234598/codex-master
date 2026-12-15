@@ -304,6 +304,8 @@ def test_boot_rereads_only_the_current_exact_approval_without_consuming(
     selection = read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=pin)
     assert selection == BINDING and selection.release is SPEC
     assert path.read_bytes() == approved and path.stat().st_ino == before.st_ino
+    with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+        store.read_consumed_preparation(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=pin)
     for release, boot_id, digest in (
         (replace(SPEC, payload_version="0.99"), BINDING.boot_id, pin),
         (SPEC, "22345678-4321-1234-4321-123456789abc", pin),
@@ -313,9 +315,18 @@ def test_boot_rereads_only_the_current_exact_approval_without_consuming(
             read(release, boot_id=boot_id, expected_approved_sha256=digest)
 
     receipt = store.consume(selection, expected_approved_sha256=pin)
+    consumed = path.read_bytes()
+    assert store.read_consumed_preparation(
+        SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=pin,
+    ) == BINDING
+    assert path.read_bytes() == consumed
     for digest in (pin, receipt.consumed_sha256):
         with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
             read(SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=digest)
+    with pytest.raises(journal._InstallActivationError, match="approval_mismatch"):
+        store.read_consumed_preparation(
+            SPEC, boot_id=BINDING.boot_id, expected_approved_sha256=receipt.consumed_sha256,
+        )
 
 
 def test_activation_binds_the_exact_boot_preparation_bytes(prepared_install):

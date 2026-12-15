@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 import os
 from time import monotonic_ns
 
@@ -7,6 +8,58 @@ from the_hive import fleet_openai_canary_boot as boot
 
 
 INVOCATION_ID = "b" * 32
+
+
+def test_regular_gateway_uses_current_boot_and_holds_qualified_units(tmp_path, monkeypatch):
+    boot_id = "220dd9f6-d3bb-430d-82ca-c4cde9e41239"
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text(boot_id + "\n", encoding="ascii")
+    monkeypatch.setattr(boot, "_BOOT_ID_PATH", boot_file)
+    monkeypatch.setattr(boot.os, "geteuid", lambda: 0)
+    units = tuple(
+        boot.OpenAICanaryInstalledUnit(name, "/usr/lib/systemd/system/" + name, ())
+        for name in (boot._GATEWAY_SOCKET_UNIT, boot._GATEWAY_UNIT)
+    )
+    binding = boot.GatewayRegularBinding(boot_id, "a" * 64)
+    directory = boot.DirectoryIdentity(13, 17, 0o750)
+    deadline = monotonic_ns() + 10**9
+    held = []
+
+    @contextmanager
+    def invocation(unit, substate, expires, *, manager, preparation=None):
+        assert expires == deadline and manager is marker
+        with nullcontext() if preparation is None else preparation:
+            held.append(unit.name)
+        try:
+            yield boot._BootUnitState(
+                "active", substate, INVOCATION_ID, False,
+                f"HIVE_CONTROL2_GATEWAY={INVOCATION_ID}::1.42",
+            )
+        finally:
+            assert held.pop() == unit.name
+
+    def credential(name, raw, request, expires, target, group):
+        assert name == boot._GATEWAY_CREDENTIAL_SOURCE
+        assert raw == boot.encode_gateway_regular_binding(binding)
+        assert (request, expires, target, group) == ("request", deadline, directory, 23)
+        return nullcontext()
+
+    marker = object()
+    monkeypatch.setattr(boot, "_lease_invocation", invocation)
+    monkeypatch.setattr(boot, "_lease_boot_credential", credential)
+    with boot.lease_regular_gateway(
+        binding, "request", units, directory, 23, deadline_ns=deadline, manager=marker,
+    ) as sender:
+        assert sender == ":1.42"
+        assert held == [unit.name for unit in units]
+    assert held == []
+
+    boot_file.write_text("5539719a-eee8-42a6-8198-b90df6cd928a\n", encoding="ascii")
+    with pytest.raises(boot.CanaryProxyError, match="gateway_regular_attempt_unverified"):
+        with boot.lease_regular_gateway(
+            binding, "request", units, directory, 23, deadline_ns=deadline, manager=marker,
+        ):
+            pytest.fail("a regular gateway must belong to this boot")
 
 
 @pytest.mark.parametrize(
