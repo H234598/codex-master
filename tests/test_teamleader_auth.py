@@ -85,6 +85,38 @@ class TeamleaderAuthorizationTest(unittest.TestCase):
             [{"agent_id": None, "class": "koenigin", "digest": current}],
         )
 
+    def test_usage_profile_home_only_selects_account_even_with_legacy_queen_registration(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            profiles = root / "profiles"
+            primary = profiles / "GPT1" / "codex-home"
+            primary.mkdir(parents=True)
+            isolated = root / "Queens" / "Queen1" / "codex-home"
+            isolated.mkdir(parents=True)
+            outside_alias = root / "outside-alias"
+            outside_alias.symlink_to(primary)
+            foreign = profiles / "Other" / "codex-home"
+            foreign.parent.mkdir()
+            foreign.symlink_to(isolated)
+            records = {
+                server.teamleader_principal_digest(home): {"class": "koenigin", "agent_id": None}
+                for home in (primary, isolated)
+            }
+            with (
+                patch.object(server, "CODEX_USAGE_PROFILES_ROOT", profiles),
+                patch.object(server, "managed_home_in_process_ancestry", return_value=False),
+                patch.object(server, "read_hive_principals", return_value=records),
+            ):
+                for candidate in (primary, outside_alias, foreign):
+                    with self.subTest(candidate=candidate.name), patch.dict(
+                        os.environ, {"CODEX_HOME": str(candidate)}, clear=False,
+                    ):
+                        self.assertFalse(server.master_tool_access_status()["authorized"])
+                        with self.assertRaisesRegex(server.AgentError, "queen_registration_requires_isolated_home"):
+                            server.enroll_current_teamleader()
+                with patch.dict(os.environ, {"CODEX_HOME": str(isolated)}, clear=False):
+                    self.assertTrue(server.master_tool_access_status()["authorized"])
+
     def test_managed_agent_home_is_denied_even_if_digest_is_registered(self) -> None:
         managed_home = server.AGENTS["a1"]["home"]
         with (

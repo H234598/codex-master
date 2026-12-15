@@ -3619,6 +3619,14 @@ def active_codex_home_path() -> Path:
     )
 
 
+def _is_codex_usage_profile_home(codex_home: Path) -> bool:
+    raw = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    declared = Path(os.path.abspath(raw))
+    roots = (CODEX_USAGE_PROFILES_ROOT, Path.home() / ".local/share/codex-usage/profiles")
+    return any(declared.is_relative_to(Path(os.path.abspath(root)))
+               or codex_home.is_relative_to(normalized_compare_path(root)) for root in roots)
+
+
 def teamleader_principal_digest(codex_home: Path) -> str:
     normalized = normalized_compare_path(codex_home)
     material = b"codex-master-teamleader-v1\0" + os.fsencode(str(normalized))
@@ -3762,6 +3770,8 @@ def _migrate_legacy_principals(
 def enroll_current_teamleader() -> dict[str, Any]:
     assert_install_context_allows_master_registration()
     codex_home = active_codex_home_path()
+    if _is_codex_usage_profile_home(codex_home):
+        raise AgentError("queen_registration_requires_isolated_home")
     ensure_private_dir(codex_home)
     try:
         home_stat = codex_home.lstat()
@@ -3911,7 +3921,8 @@ def master_tool_access_status() -> dict[str, Any]:
     context = codex_home_context()
     principal_class: str | None = None
     ancestry_managed = managed_home_in_process_ancestry()
-    digest = teamleader_principal_digest(active_codex_home_path())
+    codex_home = active_codex_home_path()
+    digest = teamleader_principal_digest(codex_home)
     record = read_hive_principals().get(digest)
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
@@ -3926,6 +3937,7 @@ def master_tool_access_status() -> dict[str, Any]:
             ancestry_managed is False
             and record.get("class") == "koenigin"
             and record.get("agent_id") is None
+            and not _is_codex_usage_profile_home(codex_home)
         ):
             principal_class = "koenigin"
     authorized = principal_class is not None
