@@ -152,6 +152,14 @@ class _PolicyStore:
         self.free.restype = None
 
     def contains(self, package_sha256: str) -> bool:
+        present = self._installed_checksum()
+        if present is None:
+            return False
+        if present != package_sha256:
+            raise _InstallStageError("host_policy_store_conflict")
+        return True
+
+    def _installed_checksum(self) -> str | None:
         api, handle = self.api, self.handle
         rows, count = _Pointer(), _Integer()
         _require_policy_status(api.semanage_module_list_all(handle, rows, count))
@@ -182,7 +190,7 @@ class _PolicyStore:
                 )
             self.free(rows)
         if not matches:
-            return False
+            return None
         if matches != [(_POLICY_PRIORITY, b"pp", 1)]:
             raise _InstallStageError("host_policy_store_conflict")
         key, digest, length = _Pointer(), _Pointer(), ctypes.c_size_t()
@@ -197,18 +205,40 @@ class _PolicyStore:
             _require_policy_status(
                 api.semanage_module_compute_checksum(handle, key, 0, digest, length)
             )
-            expected = b"sha256:" + package_sha256.encode("ascii") + b"\0"
-            if (
-                not digest
-                or length.value != len(expected)
-                or ctypes.string_at(digest, length.value) != expected
+            if not digest or length.value != len(b"sha256:") + 64 + 1:
+                raise _InstallStageError("host_policy_store_conflict")
+            raw = ctypes.string_at(digest, length.value)
+            before, separator, label = raw[:-1].partition(b":")
+            if before != b"sha256" or not separator or raw[-1:] != b"\0" or any(
+                character not in b"0123456789abcdef" for character in label
             ):
                 raise _InstallStageError("host_policy_store_conflict")
-            return True
+            return label.decode("ascii")
         finally:
             api.semanage_module_key_destroy(handle, key)
             self.free(key)
             self.free(digest)
+
+    def replace(self, journal: int, package: bytes, previous_sha256: str) -> None:
+        """Install the approved successor in one store transaction without removal."""
+        expected = sha256(package).hexdigest()
+        present = self._installed_checksum()
+        if present not in (previous_sha256, expected):
+            raise _InstallStageError("host_policy_store_conflict")
+        if present == expected and _policy_loaded():
+            return
+        api, handle = self.api, self.handle
+        if present != expected:
+            _require_policy_status(api.semanage_set_default_priority(handle, _POLICY_PRIORITY))
+            with _lease_policy_input(journal, _POLICY_PACKAGE, package) as source:
+                _require_policy_status(api.semanage_module_install_file(handle, os.fsencode(source)))
+        else:
+            api.semanage_set_rebuild(handle, 1)
+        api.semanage_set_reload(handle, 1)
+        _require_policy_status(api.semanage_commit(handle))
+        _require_policy_status(api.semanage_begin_transaction(handle))
+        if not self.contains(expected) or not _policy_loaded():
+            raise _InstallStageError("host_policy_effect_unconfirmed")
 
     def change(self, journal: int, package: bytes, *, install: bool) -> None:
         api, handle = self.api, self.handle

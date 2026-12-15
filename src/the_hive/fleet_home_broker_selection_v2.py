@@ -713,6 +713,13 @@ def _require_selected_v1_stage(
             != (release, marker[1])
         ):
             raise _InstallStageError(_V1_STAGE_ERROR)
+        return _legacy_source_from_selection(authority)
+    except (KeyError, OSError, TypeError, ValueError):
+        raise _InstallStageError(_V1_STAGE_ERROR) from None
+
+
+def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
+    try:
         source_objects = authority["legacy_source"]["objects"]
         admission_objects = authority["legacy_admission"]["objects"]
         directory, mutation, registry_lock, registry = source_objects

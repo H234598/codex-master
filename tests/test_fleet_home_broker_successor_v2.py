@@ -1,0 +1,213 @@
+"""Exercise the Root owner's successor transaction in a private filesystem."""
+
+from contextlib import contextmanager, nullcontext
+from hashlib import sha256
+import os
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from the_hive import fleet_home_broker_successor_v2 as successor
+from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+
+
+@pytest.mark.parametrize("interrupt", [None, "policy", "receipts", "pointer", "registry_replaced"])
+def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
+    host, stage, selection = successor.host, successor.stage, successor.selection
+    previous, incoming = "a" * 64, "b" * 64
+    mcs = "c1,c9"
+    owner = os.geteuid(), os.getegid()
+    monkeypatch.setattr(successor, "_OWNER", owner)
+    root = tmp_path / "pid1"
+    install = root / "packages"
+    journal = install / ".install-v2"
+    journal.mkdir(parents=True, mode=0o700)
+    (install / "generations").mkdir()
+    (install / stage._CURRENT_POINTER).symlink_to(f"generations/{previous}")
+    asset_path = root / "relay.socket"
+    asset_path.write_bytes(b"old unit")
+    asset_path.chmod(0o644)
+    registry_path = root / "registry.json"
+    registry_path.write_bytes(b"selected registry")
+    registry_path.chmod(0o600)
+    fence = root / "run/the-hive-home-broker/legacy-admission.lock"
+    fence.parent.mkdir(parents=True)
+    fence.touch()
+    spent = fence.with_name("v1-activation-spent")
+    spent.write_bytes(b"spent activation")
+
+    def asset(path, data, mode):
+        return stage._ControlReleaseHostAsset(path, ReleasePayloadSourceV2(Path(path).name, mode, data))
+
+    old_asset = asset("/relay.socket", b"old unit", 0o644)
+    new_asset = asset("/relay.socket", b"new unit", 0o644)
+    registry = asset("/registry.json", b"selected registry", 0o600)
+
+    def policy_tree(policy: bytes):
+        return {("systemd", "selinux"): {
+            successor._POLICY_PACKAGE: ReleasePayloadSourceV2(successor._POLICY_PACKAGE, 0o644, policy),
+            successor._POLICY_FILE_CONTEXTS: ReleasePayloadSourceV2(successor._POLICY_FILE_CONTEXTS, 0o644, b"contexts"),
+        }}
+
+    old_tree, new_tree = policy_tree(b"old policy"), policy_tree(b"new policy")
+    old_policy_digest = sha256(b"old policy").hexdigest()
+    new_policy_digest = sha256(b"new policy").hexdigest()
+    state_lock = {"boot_id": "same boot", "root": [1, 21], "lock": [1, 22], "volume": None}
+    stage_scope = {"mcs_pair": mcs}
+    authority = {
+        "boot": state_lock["boot_id"], "v1_stage": stage_scope,
+        "state_source": {"volume": None, "objects": [state_lock["root"], state_lock["lock"]]},
+    }
+    stopped = False
+    interrupted = False
+    current_policy = old_policy_digest
+    registry_inode, fence_inode, original_inode = registry_path.stat().st_ino, fence.stat().st_ino, asset_path.stat().st_ino
+
+    with ExitFds(root, install, journal) as (root_fd, install_fd, journal_fd):
+        def loaded(name):
+            return successor._read(journal_fd, name)
+
+        def put(name, value):
+            successor._write(journal_fd, name, value)
+
+        old_pointer = stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)
+        assert old_pointer is not None
+        put(stage._POOL_SELECTION_RECEIPT, {
+            "scope": host._host_asset_scope(root_fd, (registry,), owner, previous, authority),
+            "owned": {"/registry.json": {"file": list(stage._identity(registry_path.stat()))}},
+            "pointer": {"stage": "current-v2.pool-" + "c" * 32, "identity": list(old_pointer[1])},
+        })
+        put(host._RECEIPT, {
+            "scope": host._host_asset_scope(root_fd, (old_asset,), owner, previous, None),
+            "owned": {old_asset.target: {
+                "file": list(stage._identity(asset_path.stat())),
+                "parent": list(stage._identity(root.stat())),
+                "temporary": ".the-hive-v2-" + "c" * 32,
+            }},
+        })
+        put(host._POLICY_RECEIPT, {
+            "scope": {"root": list(stage._identity(root.stat())), "release": previous, "package": old_policy_digest},
+            "contexts": {old_asset.target: "fixture"},
+            "retained": {"boot_id": state_lock["boot_id"], "nodes": {}, "state_volume": None},
+            "state_lock": state_lock,
+        })
+
+        def check_mask():
+            assert stopped
+
+        @contextmanager
+        def lease_install(digest, pair, *, for_pool_selection):
+            nonlocal stopped
+            assert (digest, pair, for_pool_selection) == (incoming, mcs, True)
+            stopped = True
+            try:
+                yield root_fd, install_fd, journal_fd, (new_asset,), new_tree, check_mask
+            finally:
+                stopped = False
+
+        def verify_fence(*_args):
+            check_mask()
+            assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
+
+        def verify_selection(*_args):
+            assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
+
+        def verify_host(_root, _base, _journal, assets, _tree, release, *_rest):
+            assert assets == ((old_asset,) if release == previous else (new_asset,))
+            expected_policy = old_policy_digest if release == previous else new_policy_digest
+            assert current_policy == expected_policy
+            assert loaded(host._POLICY_RECEIPT)["scope"]["release"] == release
+
+        def replace_policy(_journal, package, expected_previous):
+            nonlocal current_policy, interrupted
+            check_mask()
+            assert (package, expected_previous) == (b"new policy", old_policy_digest)
+            assert current_policy in {old_policy_digest, new_policy_digest}
+            current_policy = new_policy_digest
+            if interrupt == "policy" and not interrupted:
+                interrupted = True
+                raise InterruptedError("after policy commit")
+
+        original_write = successor._write
+
+        def write(descriptor, name, value):
+            nonlocal interrupted
+            original_write(descriptor, name, value)
+            if name == stage._POOL_SELECTION_RECEIPT and interrupt == "receipts" and not interrupted:
+                interrupted = True
+                raise InterruptedError("after updating receipts")
+
+        original_confirm = selection._confirm_pointer
+
+        def confirm(*args):
+            nonlocal interrupted
+            original_confirm(*args)
+            if interrupt == "pointer" and not interrupted:
+                interrupted = True
+                raise InterruptedError("after exchanging active pointer")
+
+        monkeypatch.setattr(host, "_lease_prepared_host_install", lease_install)
+        monkeypatch.setattr(host, "_require_pid1_view", lambda fd: stage._identity(os.fstat(fd)))
+        monkeypatch.setattr(host, "_lease_policy_state_owner", lambda *_: (check_mask, state_lock))
+        monkeypatch.setattr(host, "_labeled_host_assets", lambda assets, _: assets)
+        monkeypatch.setattr(host, "_reload_host_configuration", lambda _: check_mask())
+        monkeypatch.setattr(selection, "_require_selected_v1_stage", verify_selection)
+        monkeypatch.setattr(selection, "_require_selected_host_assets", verify_host)
+        monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda _: SimpleNamespace(admission_lock_identity=(1, 2), owner=(3, 4)))
+        monkeypatch.setattr(selection, "_lease_legacy_source", lambda *_: nullcontext((check_mask, None)))
+        monkeypatch.setattr(selection, "_require_protected_v1_stage", lambda *_: check_mask())
+        monkeypatch.setattr(selection, "_confirm_pointer", confirm)
+        monkeypatch.setattr(stage, "_require_published_generation", lambda *_: (None, old_tree))
+        monkeypatch.setattr(stage, "_project_control_release_host_assets", lambda *_: (old_asset,))
+        monkeypatch.setattr(successor, "_read_retained_labels", lambda *_: {})
+        monkeypatch.setattr(successor, "_reconcile_retained_labels", lambda *_a, **_kw: check_mask())
+        monkeypatch.setattr(successor, "_lease_policy_store", lambda: nullcontext(SimpleNamespace(replace=replace_policy)))
+        monkeypatch.setattr(successor, "_lease_file_context_api", lambda _: nullcontext(object()))
+        monkeypatch.setattr(successor, "_policy_file_contexts", lambda *_a, **_kw: {})
+        monkeypatch.setattr(successor, "lease_legacy_admission_fence", lambda _: nullcontext())
+        monkeypatch.setattr(successor, "require_admission_mount", verify_fence)
+        monkeypatch.setattr(successor, "_registry_asset", lambda _: registry)
+        monkeypatch.setattr(successor, "_write", write)
+
+        def apply():
+            return successor.apply_prepared_control_release_successor(
+                previous_manifest_sha256=previous, expected_manifest_sha256=incoming, canary_mcs_pair=mcs,
+            )
+
+        if interrupt == "registry_replaced":
+            replacement = root / "replacement.json"
+            replacement.write_bytes(registry_path.read_bytes())
+            replacement.chmod(0o600)
+            replacement.replace(registry_path)
+            with pytest.raises(stage._InstallStageError, match=successor._ERROR):
+                apply()
+            assert current_policy == old_policy_digest
+            assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
+            assert loaded(successor._RECEIPT) is None
+            return
+
+        if interrupt:
+            with pytest.raises(InterruptedError):
+                apply()
+            assert loaded(successor._RECEIPT)["committed"] is False
+        assert apply() == incoming
+        new_inode = asset_path.stat().st_ino
+        assert apply() == incoming
+        assert new_inode != original_inode and asset_path.stat().st_ino == new_inode
+        assert asset_path.read_bytes() == b"new unit"
+        assert registry_path.stat().st_ino == registry_inode and registry_path.read_bytes() == b"selected registry"
+        assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
+        assert loaded(successor._RECEIPT)["committed"] is True
+        assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == authority
+        assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
+
+
+@contextmanager
+def ExitFds(*paths):
+    descriptors = [os.open(path, os.O_DIRECTORY | os.O_CLOEXEC) for path in paths]
+    try:
+        yield descriptors
+    finally:
+        for descriptor in descriptors:
+            os.close(descriptor)
