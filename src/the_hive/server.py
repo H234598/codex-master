@@ -43731,12 +43731,39 @@ def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
 
 
 def _queen_starter_cli(argv: list[str]) -> int:
+    from the_hive.hive.status import queen_status
+    from the_hive.queen_runtime import QueenRuntimeError, find_queen_resume_source
+
     parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
     parser.add_argument("action", choices=("preflight",))
-    parser.parse_args(argv)
+    parser.add_argument("--resume-session")
+    parser.add_argument("--principal")
+    parser.add_argument("--repo")
+    args = parser.parse_args(argv)
+    if (args.principal is None) != (args.repo is None):
+        parser.error("--principal and --repo must be provided together")
     try:
         requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
         account = _queen_starter_profile(Path.cwd(), requested)
+        resume = None
+        if args.resume_session is not None:
+            personal = Path.home() / ".codex"
+            source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
+            resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
+        principal = None
+        if args.principal is not None:
+            try:
+                with build_current_hive_runtime(
+                    repository_roots=None, materialize_principals=False, read_only=True,
+                ) as runtime:
+                    principal = queen_status(args.principal, registry=runtime.principals)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
+            if principal["repo_id"] != args.repo or principal["state"] != "active":
+                raise QueenRuntimeError("queen_starter_principal_scope_denied")
+    except QueenRuntimeError as exc:
+        print_json({"error": str(exc)})
+        return 1
     except (AgentError, OSError, RuntimeError) as exc:
         code = str(exc) if isinstance(exc, AgentError) else "queen_starter_profile_context_invalid"
         print_json({"error": code})
@@ -43747,6 +43774,9 @@ def _queen_starter_cli(argv: list[str]) -> int:
             "account_selection": "explicit_profile" if account is not None else "hive_default",
             "requested_profile": account,
             "execution_home": "isolated_queen_home",
+            **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
+            **({"principal_id": principal["principal_id"], "repo_id": principal["repo_id"]}
+               if principal else {}),
         }
     )
 

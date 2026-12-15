@@ -1,13 +1,19 @@
 from __future__ import annotations
 
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
 from the_hive import server
-from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager
+from the_hive.queen_runtime import (
+    QueenRuntimeError,
+    QueenRuntimeHomeManager,
+    find_queen_resume_source,
+)
 
 
 def manager(tmp_path: Path) -> QueenRuntimeHomeManager:
@@ -16,13 +22,14 @@ def manager(tmp_path: Path) -> QueenRuntimeHomeManager:
     )
 
 
-def materialize(value: QueenRuntimeHomeManager, generation: int = 1):
+def materialize(value: QueenRuntimeHomeManager, generation: int = 1, **options):
     return value.materialize(
         principal_id="queen-codex-master",
         repository_id="codex-master",
         lease_id="lease-1",
         fence="fence-1",
         generation=generation,
+        **options,
     )
 
 
@@ -60,6 +67,58 @@ def test_repeated_materialization_rejects_replaced_codex_home(tmp_path: Path) ->
     with pytest.raises(QueenRuntimeError, match="queen_runtime_home_invalid"):
         materialize(manager(tmp_path))
     assert list(profile.iterdir()) == []
+
+
+def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(tmp_path):
+    target_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    other_id = "019b2a1c-2236-7d70-8519-57851144d16d"
+    profile = tmp_path / "GPT1"
+    profile.mkdir()
+    shared = tmp_path / "shared-sessions"
+    date = shared / "2026/12/15"
+    date.mkdir(parents=True)
+    (profile / "sessions").symlink_to(shared)
+    transcript = date / f"rollout-fixture-{target_id}.jsonl"
+    transcript.write_text("requested session", encoding="utf-8")
+    (date / f"rollout-fixture-{other_id}.jsonl").write_text("unrelated", encoding="utf-8")
+
+    source = find_queen_resume_source(profile, shared, target_id)
+    value = manager(tmp_path)
+    runtime = materialize(value, resume_source=source)
+    runtime_link = runtime.codex_home / "sessions" / source.relative_path
+    assert runtime_link.readlink() == transcript
+    assert list(runtime_link.parent.iterdir()) == [runtime_link]
+    assert materialize(manager(tmp_path), resume_source=source) == runtime
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+        materialize(value)
+
+    output = runtime.codex_home / "session_index.jsonl"
+    output.write_text("recorded during resume", encoding="utf-8")
+    assert value.release(runtime)["reason"] == "queen_runtime_outputs_require_preservation"
+    assert output.exists()
+    output.unlink()
+    assert value.release(runtime)["released"]
+    assert transcript.read_text(encoding="utf-8") == "requested session"
+
+
+def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(tmp_path):
+    session_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    catalog = profile / "sessions"
+    date = catalog / "2026/12/15"
+    date.mkdir(parents=True)
+    path = date / f"rollout-fixture-{session_id}.jsonl"
+    path.touch()
+    shared = tmp_path / "shared"
+    source = find_queen_resume_source(profile, shared, session_id)
+    path.rename(path.with_suffix(".archive"))
+    path.touch()
+    with pytest.raises(QueenRuntimeError, match="queen_resume_source_changed"):
+        source.revalidate()
+    catalog.rename(tmp_path / "foreign")
+    catalog.symlink_to(tmp_path / "foreign")
+    with pytest.raises(QueenRuntimeError, match="queen_resume_catalog_untrusted"):
+        find_queen_resume_source(profile, shared, session_id)
 
 
 def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path: Path) -> None:
@@ -159,3 +218,28 @@ def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, c
 
     assert server.main_cli(["queen-starter", "preflight"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
+
+
+def test_starter_preflight_reads_the_existing_queen_scope(tmp_path, monkeypatch, capsys):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "personal"))
+    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active")
+    registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
+
+    def open_runtime(**options):
+        assert options == {
+            "repository_roots": None, "materialize_principals": False, "read_only": True,
+        }
+        return nullcontext(SimpleNamespace(principals=registry))
+
+    monkeypatch.setattr(server, "build_current_hive_runtime", open_runtime)
+    args = ["queen-starter", "preflight", "--principal", "queen-1", "--repo"]
+    assert server.main_cli([*args, "repo"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert result["principal_id"] == "queen-1"
+    assert result["repo_id"] == "repo"
+    assert server.main_cli([*args, "other-repo"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
+    queen.state = "disabled"
+    assert server.main_cli([*args, "repo"]) == 1
+    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
