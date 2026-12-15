@@ -165,9 +165,11 @@ from the_hive.fleet_home_broker_seqpacket import (
 from the_hive.fleet_home_broker_transport import BrokerPeer
 from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
+    NativeCodexManagedThread,
     NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
+    start_managed_thread,
     verify_canary_resume,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -3527,6 +3529,20 @@ class _RootNativeCanaryProof:
     turn_invocation_id: str | None = None
 
 
+@dataclass(slots=True, repr=False, eq=False)
+class _RootManagedAgentSession(_NonTransferable):
+    """The authenticated native transport and process pin after start cleanup."""
+
+    thread: NativeCodexManagedThread
+    process: Pid1PostStart
+    stream: socket.socket
+    pidfd: int
+    _resources: ExitStack
+
+    def close(self) -> None:
+        self._resources.close()
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _RootNativeCompletion:
     proof: _RootNativeCanaryProof
@@ -3620,6 +3636,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         listener: socket.socket,
         stdio: _RootV1StdioHandoff | None = None,
         resume_proof: _RootNativeCanaryProof | None = None,
+        managed: bool = False,
     ) -> None:
         if (
             (
@@ -3628,6 +3645,8 @@ class _RootAgentStartAttempt(_NonTransferable):
             )
             or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
+            or type(managed) is not bool
+            or (managed and (type(stdio) is not _RootV1StdioHandoff or resume_proof is not None))
             or (
                 linux_operations is None
                 and (
@@ -3671,12 +3690,15 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
+        self._managed = managed
+        self._managed_ready = False
+        self._managed_session: _RootManagedAgentSession | None = None
 
     def _bind_control2(
         self, ingress: _Control2Ingress, activity: RootRuntimeActivityOwnership
     ) -> None:
         with self._lock:
-            if self._closed or self._used or self._activity is not None:
+            if self._closed or self._used or self._activity is not None or self._managed:
                 _fail("root_agent_start_attempt_invalid")
             self._control2 = ingress
             self._activity = activity
@@ -3707,6 +3729,23 @@ class _RootAgentStartAttempt(_NonTransferable):
             resume = self._active_resume
         if resume is not None:
             resume.close()
+        self._discard_managed_session()
+
+    def _discard_managed_session(self) -> None:
+        with self._lock:
+            session = getattr(self, "_managed_session", None)
+            self._managed_session = None
+        if session is not None:
+            session.close()
+
+    def take_managed_session(self) -> _RootManagedAgentSession:
+        """Transfer ownership once after the whole attempt has committed."""
+        with self._lock:
+            session = self._managed_session
+            if self._closed or not self._managed_ready or session is None:
+                _fail("root_agent_managed_session_unavailable")
+            self._managed_session = None
+            return session
 
     def _require_active(self) -> None:
         with self._lock:
@@ -4039,7 +4078,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
             )
-        else:
+        elif not self._managed:
             proof_readback(
                 stream,
                 credentials,
@@ -4060,7 +4099,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
 
     @contextmanager
-    def _authorize_canary_turn(
+    def _authorize_native_request(
         self, stream: socket.socket, pidfd: int | None
     ) -> Iterator[None]:
         if not _pid1_fd_valid(pidfd):
@@ -4085,7 +4124,8 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
         )
         canary_proof = None
-        with ThreadPoolExecutor(max_workers=1) as jobs:
+        with ExitStack() as handoff, ThreadPoolExecutor(max_workers=1) as jobs:
+            managed = None
             try:
                 with self._lock:
                     self._job_adapter = adapter
@@ -4112,12 +4152,25 @@ class _RootAgentStartAttempt(_NonTransferable):
                     if stream is not None:
                         self._check_started_stdio(stream, pidfd)
                         stdio = self._stdio
-                        if stdio is not None and stdio.openai_relay is not None:
-                            credentials = (
-                                post.main_process.pid,
-                                post.agent_uid,
-                                post.agent_gid,
+                        credentials = (
+                            post.main_process.pid,
+                            post.agent_uid,
+                            post.agent_gid,
+                        )
+                        if self._managed:
+                            thread = start_managed_thread(
+                                stream, credentials, envelope.codex_selection, mcs_pair,
+                                deadline_ns=self._deadline_ns,
+                                cancelled=self._stdio_cancelled,
+                                authorize=partial(self._authorize_native_request, stream, pidfd),
                             )
+                            self._check_started_stdio(stream, pidfd)
+                            owned_stream = handoff.enter_context(stream.dup())
+                            owned_stream.setblocking(False)
+                            owned_pidfd = os.dup(pidfd)
+                            handoff.callback(os.close, owned_pidfd)
+                            managed = (thread, post, owned_stream, owned_pidfd)
+                        elif stdio is not None and stdio.openai_relay is not None:
                             resume = self._resume_proof
                             if resume is None:
                                 native = proof_canary_model_turn(
@@ -4128,7 +4181,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                     deadline_ns=self._deadline_ns,
                                     cancelled=self._stdio_cancelled,
                                     authorize_turn=partial(
-                                        self._authorize_canary_turn, stream, pidfd
+                                        self._authorize_native_request, stream, pidfd
                                     ),
                                 )
                             else:
@@ -4161,6 +4214,11 @@ class _RootAgentStartAttempt(_NonTransferable):
                     closed = False
             if not closed:
                 _fail("root_agent_start_job_cleanup_unconfirmed")
+            if managed is not None:
+                with self._lock:
+                    if self._closed:
+                        _fail("root_agent_start_attempt_closed")
+                    self._managed_session = _RootManagedAgentSession(*managed, handoff.pop_all())
         return canary_proof
 
     def _run(self) -> _RootNativeCanaryProof | None:
@@ -4237,6 +4295,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             ):
                 return _unavailable_dynamic_teamlead_control2_result()
             self._used = True
+        committed = False
         try:
             try:
                 canary_proof = self._run()
@@ -4252,12 +4311,19 @@ class _RootAgentStartAttempt(_NonTransferable):
                     return _unavailable_dynamic_teamlead_control2_result()
                 with self._effect_guard():
                     _pid1_now(self._deadline_ns)
+                    if self._managed and self._managed_session is None:
+                        _fail("root_agent_managed_session_unavailable")
                     self._canary_proof = canary_proof
+                    self._managed_ready = self._managed
+                    committed = True
                     return _started_dynamic_teamlead_control2_result()
         except Exception as error:
             if self._activation_binding is not None:
                 _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
+        finally:
+            if not committed:
+                self._discard_managed_session()
 
     def _resume_completed_canary(
         self, proof: _RootNativeCanaryProof
@@ -5379,6 +5445,7 @@ class HomeBrokerControlService(dbus.service.Object):
             not self._control2_only
             or GLib.MainContext.default().is_owner()
             or type(attempt) is not _RootAgentStartAttempt
+            or getattr(attempt, "_managed", False)
             or type(attempt._source) is not _RootRegistryAgentStartSource
             or not _pid1_fd_valid(mcp_pidfd)
             or os.get_inheritable(mcp_pidfd)

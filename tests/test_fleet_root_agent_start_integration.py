@@ -2200,6 +2200,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
 ):
     attempt_type = system_bus._RootAgentStartAttempt
     attempt = object.__new__(attempt_type)
+    attempt._managed = False
     attempt._stdio = SimpleNamespace(openai_relay=object())
     attempt._stdio_cancelled = Event()
     attempt._job_bus = object()
@@ -2277,7 +2278,7 @@ def test_root_sends_only_one_model_turn_after_job_and_agent_validation(
     )
     monkeypatch.setattr(attempt_type, "_verify_stdio", lambda *_args: stream)
     monkeypatch.setattr(attempt_type, "_check_started_stdio", validate)
-    monkeypatch.setattr(attempt_type, "_authorize_canary_turn", authorize)
+    monkeypatch.setattr(attempt_type, "_authorize_native_request", authorize)
     monkeypatch.setattr(system_bus, "proof_canary_model_turn", prove)
     monkeypatch.setattr(system_bus, "verify_canary_resume", resume)
     monkeypatch.setattr(
@@ -2980,6 +2981,7 @@ def _private_activation_receipt(tmp_path, permit, snapshot, registry_raw):
         "early-claim",
         "pool-selection",
         "pool-stdio-ready",
+        "pool-stdio-managed",
         "pool-stdio-negative",
         "pool-stdio-cancel",
         "pool-stdio-unavailable",
@@ -3056,6 +3058,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
         "pool-selection",
         "pool-stdio-cancel",
         "pool-stdio-failed-job",
+        "pool-stdio-managed",
         "pool-stdio-negative",
         "pool-stdio-peer-closed",
         "pool-stdio-ready",
@@ -3530,6 +3533,24 @@ def test_private_root_owner_runs_one_prepared_attempt(
 
         monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
 
+        def verify_managed_thread(
+            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled,
+            authorize,
+        ):
+            from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
+
+            assert outcome == "pool-stdio-managed"
+            assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
+            assert deadline_ns > monotonic_ns() and not cancelled.is_set()
+            assert manager.reference_held and not stdio_path.exists()
+            with authorize():
+                assert host._lock.locked()
+            stdio_connections.append(stream)
+            observed_stdio.append(selection)
+            return NativeCodexManagedThread("managed-fixture", selection, (), b"")
+
+        monkeypatch.setattr(system_bus, "start_managed_thread", verify_managed_thread)
+
         group = _GID + 1 if outcome == "pool-stdio-unavailable" else _GID
         stdio_port = system_bus._RootV1StdioHandoff(
             pin, group, selection.logical_principal_id
@@ -3655,6 +3676,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                     pending_operations,
                     deadline_ns=deadline_ns,
                     listener=listener,
+                    managed=outcome == "pool-stdio-managed",
                     **({"stdio": stdio_port} if stdio else {}),
                 )
                 if control2:
@@ -4167,7 +4189,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                         readable.register(agent_end, select.POLLIN)
                         assert readable.poll(3_000)
                         assert agent_end.recv(1, socket.MSG_DONTWAIT) == b""
-                        if stdio:
+                        if stdio and outcome != "pool-stdio-managed":
                             if outcome == "pool-stdio-cancel":
                                 attempt.close()
                             else:
@@ -4210,6 +4232,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
                                 "early-claim",
                                 "pool-selection",
                                 "pool-stdio-ready",
+                                "pool-stdio-managed",
                                 "pool-control2",
                                 "pool-control2-host-loss-after-reply-commit",
                             }
@@ -4230,6 +4253,24 @@ def test_private_root_owner_runs_one_prepared_attempt(
                             )
                             if outcome == "pool-stdio-ready":
                                 assert len(observed_stdio) == 1
+                                assert stdio_agent.recv(1) == b""
+                            if outcome == "pool-stdio-managed":
+                                assert len(observed_stdio) == 1
+                                session = attempt.take_managed_session()
+                                try:
+                                    assert not manager.reference_held
+                                    assert session.thread.thread_id == "managed-fixture"
+                                    assert session.thread.selection == observed_stdio[0]
+                                    assert system_bus.pidfs_identity(session.pidfd) == system_bus.pidfs_identity(live_mcp_pidfd)
+                                    assert not os.get_inheritable(session.pidfd)
+                                    assert not session.stream.get_inheritable()
+                                    with pytest.raises(system_bus.RootSystemBusError):
+                                        attempt.take_managed_session()
+                                    attempt.close()
+                                    stdio_agent.sendall(b"after-start")
+                                    assert session.stream.recv(32) == b"after-start"
+                                finally:
+                                    session.close()
                                 assert stdio_agent.recv(1) == b""
                         if control2:
                             assert completion.wait(3)

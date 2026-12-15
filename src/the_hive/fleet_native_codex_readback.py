@@ -1,4 +1,4 @@
-"""Bounded native Codex readiness probe on the authorized v1 Stdio stream."""
+"""Bounded native Codex initialization and readback on the attested stream."""
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -40,6 +40,14 @@ class NativeCodexReadback:
     model: str
     reasoning: str
     ephemeral: bool
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeCodexManagedThread:
+    thread_id: str
+    selection: AgentStartCodexSelection
+    notifications: tuple[dict[str, object], ...]
+    buffered: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -355,7 +363,7 @@ def _canary_thread_parameters(
     }
 
 
-def _canary_thread_id(
+def _persistent_thread_id(
     response: dict[str, object], selection: AgentStartCodexSelection
 ) -> str:
     thread = response.get("thread")
@@ -370,6 +378,48 @@ def _canary_thread_id(
     ):
         _readback_error()
     return thread_id
+
+
+def start_managed_thread(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    selected: AgentStartCodexSelection,
+    mcs_pair: str,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+    authorize: Callable[[], AbstractContextManager[None]],
+) -> NativeCodexManagedThread:
+    """Create the declared persistent thread and leave its transport live."""
+    try:
+        selection = validate_agent_start_codex_selection(selected)
+        workspace = agent_start_home_path_for_mcs(mcs_pair)
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            _initialize(exchange, experimental=True)
+            ticket = token_hex(16)
+            exchange.send_authorized(
+                {
+                    "id": ticket,
+                    "method": "thread/start",
+                    "params": {
+                        "cwd": workspace,
+                        "model": selection.model,
+                        "modelProvider": "openai",
+                        "ephemeral": False,
+                        "allowProviderModelFallback": False,
+                    },
+                },
+                authorize,
+            )
+            notifications: list[dict[str, object]] = []
+            thread_id = _persistent_thread_id(
+                exchange.response(ticket, pending=notifications), selection,
+            )
+            return NativeCodexManagedThread(
+                thread_id, selection, tuple(notifications), bytes(exchange._buffer),
+            )
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
 
 
 def _run_fixed_canary_turn(
@@ -511,7 +561,7 @@ def proof_canary_model_turn(
                     },
                 }
             )
-            thread_id = _canary_thread_id(exchange.response(ticket), selection)
+            thread_id = _persistent_thread_id(exchange.response(ticket), selection)
             stage = "canary_turn"
             _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
@@ -569,7 +619,7 @@ def verify_canary_resume(
                 }
             )
             response = exchange.response(ticket)
-            if _canary_thread_id(response, selection) != proof.thread_id:
+            if _persistent_thread_id(response, selection) != proof.thread_id:
                 _readback_error()
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError(

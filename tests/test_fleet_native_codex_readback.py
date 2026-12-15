@@ -16,11 +16,83 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
+    start_managed_thread,
     verify_canary_resume,
 )
 
 
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
+
+
+@pytest.mark.parametrize("drift", [None, "effort", "model", "provider", "ephemeral", "denied"])
+def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+
+    def app_server():
+        with peer, peer.makefile("rb") as native:
+            init = json.loads(native.readline())
+            assert init["method"] == "initialize"
+            peer.sendall(json.dumps({"id": init["id"], "result": {}}).encode() + b"\n")
+            assert json.loads(native.readline())["method"] == "initialized"
+            raw = native.readline()
+            if drift == "denied":
+                assert raw == b""
+                return
+            start = json.loads(raw)
+            assert start["method"] == "thread/start"
+            assert start["params"] == {
+                "cwd": "/var/lib/private/the-hive-agent-c1,c9",
+                "model": _SELECTION.model,
+                "modelProvider": "openai",
+                "ephemeral": False,
+                "allowProviderModelFallback": False,
+            }
+            response = {
+                "id": start["id"],
+                "result": {
+                    "model": "gpt-6.2-sol" if drift == "model" else _SELECTION.model,
+                    "modelProvider": "foreign" if drift == "provider" else "openai",
+                    "reasoningEffort": "high" if drift == "effort" else _SELECTION.reasoning,
+                    "thread": {"id": "persistent-thread", "ephemeral": drift == "ephemeral"},
+                },
+            }
+            peer.sendall(
+                b'{"method":"thread/started","params":{}}\n'
+                + json.dumps(response).encode() + b"\n"
+            )
+            assert native.readline() == b""
+
+    authorized = []
+
+    @contextmanager
+    def authorize():
+        authorized.append(True)
+        if drift == "denied":
+            raise NativeCodexReadbackError("scope revoked")
+        yield
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(app_server)
+        with channel:
+            def managed():
+                return start_managed_thread(
+                    channel, kernel_credentials, _SELECTION, "c1,c9",
+                    deadline_ns=monotonic_ns() + 2_000_000_000,
+                    cancelled=Event(), authorize=authorize,
+                )
+
+            if drift is None:
+                session = managed()
+                assert session.thread_id == "persistent-thread"
+                assert session.selection == _SELECTION
+                assert session.notifications == ({"method": "thread/started", "params": {}},)
+                assert channel.fileno() >= 0
+            else:
+                with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
+                    managed()
+        future.result(3)
+    assert authorized == [True]
 
 
 @pytest.mark.parametrize(
