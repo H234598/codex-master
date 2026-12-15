@@ -1,5 +1,6 @@
 """Prepare evidence only for the already-qualified GPT1/Sol Gateway request."""
 
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 import os
@@ -186,14 +187,19 @@ def prepare_start_model_evidence(
 ) -> None:
     if type(model_id) is not str or model_id not in START_EVIDENCE_SOL_MODELS:
         raise GatewaySocketError("start_model_unavailable")
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     gate = read_probe_gate()
+    if gate["reason_code"] == "probe_stale":
+        # The unit can publish a fresh record while returning a blocked status.
+        with suppress(subprocess.CalledProcessError):
+            _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
+        gate = read_probe_gate()
     if (
         gate["allowed"] is not True
         and gate["reason_code"] != "probe_model_evidence_required"
     ):
         raise GatewaySocketError("start_probe_unavailable")
     evidence, ready = _snapshot(model_id)
-    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     if not ready:
         if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
             raise GatewaySocketError("start_usage_producer_unavailable")

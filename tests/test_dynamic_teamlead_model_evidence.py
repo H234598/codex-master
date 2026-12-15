@@ -1,4 +1,5 @@
 from pathlib import Path
+import subprocess
 from time import monotonic_ns
 from types import SimpleNamespace
 
@@ -122,6 +123,68 @@ def test_snapshot_rejects_an_explicit_negative_result_for_the_exact_runner(monke
         model._snapshot("gpt-6-sol")
 
 
+@pytest.mark.parametrize("refreshed", ("probe_ready", "probe_red", "probe_stale"))
+def test_requested_start_refreshes_a_stale_health_record_before_using_model_evidence(
+    monkeypatch, refreshed,
+):
+    results = iter(("probe_stale", refreshed))
+    operations = []
+
+    def gate():
+        reason = next(results)
+        operations.append(("gate", reason))
+        return {"allowed": reason == "probe_ready", "reason_code": reason}
+
+    def snapshot(model_id):
+        operations.append(("snapshot", model_id))
+        return None, True
+
+    monkeypatch.setattr(model, "read_probe_gate", gate)
+    monkeypatch.setattr(model, "_snapshot", snapshot)
+    monkeypatch.setattr(model, "_run", lambda args, *_: operations.append(("unit", args[-1])))
+    deadline = monotonic_ns() + 240 * 10**9
+    expected = [
+        ("gate", "probe_stale"),
+        ("unit", "the-hive-hive-hourly-probe.service"),
+        ("gate", refreshed),
+    ]
+    if refreshed == "probe_ready":
+        model.prepare_start_model_evidence("1" * 32, deadline, model_id="gpt-6.2-sol")
+        expected.append(("snapshot", "gpt-6.2-sol"))
+    else:
+        with pytest.raises(GatewaySocketError, match="start_probe_unavailable"):
+            model.prepare_start_model_evidence("1" * 32, deadline, model_id="gpt-6.2-sol")
+    assert operations == expected
+
+
+def test_stale_health_refresh_can_publish_a_model_only_block_before_one_probe(monkeypatch):
+    results = iter(("probe_stale", "probe_model_evidence_required", "probe_ready"))
+    observations = iter((False, True))
+    operations = []
+    evidence = SimpleNamespace(producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER)
+
+    def gate():
+        reason = next(results)
+        return {"allowed": reason == "probe_ready", "reason_code": reason}
+
+    def refresh(unit, _home, _deadline):
+        assert unit == "the-hive-hive-hourly-probe.service"
+        operations.append("health")
+        if operations == ["health"]:
+            raise subprocess.CalledProcessError(1, ["systemctl", "start", unit])
+
+    def probe(_home, _deadline, request, model_id, _backend):
+        operations.append((request, model_id))
+
+    monkeypatch.setattr(model, "read_probe_gate", gate)
+    monkeypatch.setattr(model, "_snapshot", lambda _: (evidence, next(observations)))
+    monkeypatch.setattr(model, "_start_user_unit", refresh)
+    monkeypatch.setattr(model, "_probe_and_publish", probe)
+    request = "1" * 32
+    model.prepare_start_model_evidence(request, monotonic_ns() + 240 * 10**9, model_id="gpt-6.2-sol")
+    assert operations == ["health", (request, "gpt-6.2-sol"), "health"]
+
+
 def test_insufficient_deadline_does_not_invoke_the_paid_cli(monkeypatch):
     evidence = SimpleNamespace(
         producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER
@@ -157,8 +220,6 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
 
 
 def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch):
-    import subprocess
-
     account = "c" * 64
     monkeypatch.setattr(model, "_snapshot", lambda _model_id: (None, True))
     monkeypatch.setattr(
