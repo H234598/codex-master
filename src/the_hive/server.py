@@ -30276,6 +30276,8 @@ def call_tool(
     if name == "agent_spawn_offers":
         return agent_spawn_offers(int_arg(args, "required_slots", 1))
     if name == "dynamic_teamlead_start":
+        if "resume_thread_id" in args:
+            raise AgentError("regular Hive gateway required for resume")
         if type(runtime) is MasterjetRuntime:
             return runtime.start_dynamic_teamlead()
         return {
@@ -41629,10 +41631,10 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dynamic_teamlead_start",
-        "description": "Request an A3-backed dynamic Teamleiterin start. Returns only data-sparse status.",
+        "description": "Start a dynamic Teamleiterin or resume a Root-bound native thread by ID. Returns only status.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {"resume_thread_id": {"type": "string", "format": "uuid"}},
             "additionalProperties": False,
         },
     },
@@ -43133,15 +43135,21 @@ def handle_rpc(
                     raise AgentError("verified Queen role required")
                 if message_id is None:
                     return reply(rpc_error(message_id, -32600, "Invalid Request"))
+                resume = args.get("resume_thread_id")
+                if "resume_thread_id" in args and (
+                    type(resume) is not str or str(uuid.UUID(resume)) != resume
+                ):
+                    raise AgentError("invalid native thread ID")
                 if runtime is None:
                     from the_hive.dynamic_teamlead_gateway_mcp import (
                         lease_installed_gateway_start_control,
                     )
 
-                    with lease_installed_gateway_start_control() as gateway:
+                    options = {"resume_thread_id": resume} if resume is not None else {}
+                    with lease_installed_gateway_start_control(**options) as gateway:
                         payload = call_tool(
                             name,
-                            args,
+                            {},
                             principal_class=principal_class,
                             runtime=(
                                 MasterjetRuntime(gateway) if gateway is not None else None

@@ -87,7 +87,7 @@ def test_dynamic_teamlead_start_static_tool_contract_and_catalog_risk() -> None:
     assert isinstance(schema, ast.Dict)
     assert ast.literal_eval(schema) == {
         "type": "object",
-        "properties": {},
+        "properties": {"resume_thread_id": {"type": "string", "format": "uuid"}},
         "additionalProperties": False,
     }
 

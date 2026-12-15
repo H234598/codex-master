@@ -209,7 +209,9 @@ def _connect_gateway(runtime: int, endpoint: socket.socket, deadline_ns: int) ->
         raise GatewaySocketError("gateway_client_binding_invalid")
 
 
-def _send_regular_authorization(endpoint: socket.socket, deadline_ns: int) -> str:
+def _send_regular_authorization(
+    endpoint: socket.socket, deadline_ns: int, *, resume_thread_id: str | None = None,
+) -> str:
     registrar = current_native_owner().registrar
     if registrar is None:
         raise GatewaySocketError("gateway_client_authorization_unavailable")
@@ -219,6 +221,7 @@ def _send_regular_authorization(endpoint: socket.socket, deadline_ns: int) -> st
         authorization, descriptor = witness
         send_gateway_queen_start_authorization(
             endpoint, authorization, descriptor, deadline_ns=deadline_ns,
+            resume_thread_id=resume_thread_id,
         )
         return authorization.request_id
 
@@ -234,7 +237,7 @@ def _prepare_regular_model(challenge: RegularModelChallenge, deadline_ns: int) -
 
 
 @contextmanager
-def lease_installed_gateway_start_control() -> Iterator[
+def lease_installed_gateway_start_control(*, resume_thread_id: str | None = None) -> Iterator[
     SystemBusDynamicTeamleadStartControl | None
 ]:
     """Lease the live Gateway if this process has the owner's current binding."""
@@ -245,6 +248,8 @@ def lease_installed_gateway_start_control() -> Iterator[
             runtime = _open_root_dir(lease, _RUNTIME_PARENT, run)
             binding = _read_client_binding(runtime)
             _require_current_mcp(binding)
+            if resume_thread_id is not None and type(binding) is not RegularGatewayMCPBinding:
+                raise GatewaySocketError("gateway_client_binding_invalid")
             deadline_ns = binding.deadline_ns
             if type(binding) is RegularGatewayMCPBinding:
                 deadline_ns = min(deadline_ns, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
@@ -256,7 +261,9 @@ def lease_installed_gateway_start_control() -> Iterator[
             prepare_regular = None
             send_authorization = None
             if type(binding) is RegularGatewayMCPBinding:
-                send_authorization = partial(_send_regular_authorization, endpoint)
+                send_authorization = partial(
+                    _send_regular_authorization, endpoint, resume_thread_id=resume_thread_id,
+                )
                 prepare_regular = _prepare_regular_model
             elif binding.probe_request_id is not None:
                 prepare = partial(

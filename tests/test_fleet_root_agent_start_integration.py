@@ -3107,6 +3107,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     None, "already_attested", "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict",
+    "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3194,7 +3195,30 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     started = []
     ended = []
     runner_checks = []
-    proof = QueenStartAuthorization("a" * 32, "queen", "repository", object(), monotonic_ns())
+    resuming = failure in {
+        "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+    }
+    proof = QueenStartAuthorization(
+        "a" * 32, "queen", "repository", object(), monotonic_ns(),
+        resume_thread_id=thread_id if resuming else None,
+    )
+    existing_binding = None
+    if resuming and failure != "resume_missing_binding":
+        from the_hive.dynamic_teamlead import DynamicTeamleadRequest, prepare_dynamic_teamlead
+
+        plan = prepare_dynamic_teamlead(
+            snapshot,
+            DynamicTeamleadRequest(
+                first.principal_id, first.account_id, snapshot.generation, first.model, first.reasoning,
+            ),
+            system_bus.ProfileBinding(first.profile_id, first.credential_binding_id),
+        )
+        repository_id = "other-project" if failure == "resume_other_project" else proof.repository_id
+        registry.bind_managed_thread(
+            plan, thread_id=thread_id, repository_id=repository_id,
+            queen_id=proof.principal_id, home=home_pin, before_create=lambda: None,
+        )
+        existing_binding = thread_binding.read_bytes()
 
     def publish_model():
         nonlocal usage
@@ -3205,7 +3229,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             ),
         ))
 
-    if failure == "already_attested":
+    if failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}:
         publish_model()
 
     @contextmanager
@@ -3311,11 +3335,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         elif failure == "runner_busy_during_probe":
             with pytest.raises(system_bus.RootSystemBusError, match="pid1_pre_state_invalid"):
                 call()
-        elif failure == "record_conflict":
+        elif failure in {"record_conflict", "resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
         else:
-            assert call() is (failure in {None, "already_attested"})
+            assert call() is (failure in {None, "already_attested", "resume"})
             if failure == "already_attested":
                 assert host.snapshot().active_principals_or_agents == 1
                 assert call() is False
@@ -3336,7 +3360,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         else []
     )
     assert started == (
-        ["GPT1"] if failure in {None, "already_attested", "start_failed", "record_conflict"} else []
+        ["GPT1"] if failure in {
+            None, "already_attested", "start_failed", "record_conflict", "resume",
+        } else []
     )
     assert host.snapshot().active_leases_or_reservations == 0
     assert host.snapshot().active_principals_or_agents == 0
@@ -3344,6 +3370,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         [] if failure == "home_replaced"
         else [False, bool(probes)] if failure in {
             None, "already_attested", "start_failed", "runner_busy_during_probe", "record_conflict",
+            "resume",
         }
         else [False]
     )
@@ -3365,6 +3392,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         }
     elif failure == "record_conflict":
         assert thread_binding.read_bytes() == b'{"repository_id":"other-project"}\n'
+    elif existing_binding is not None:
+        assert thread_binding.read_bytes() == existing_binding
     else:
         assert not thread_binding.exists()
 
@@ -4143,14 +4172,15 @@ def test_private_root_owner_runs_one_prepared_attempt(
         monkeypatch.setattr(system_bus, "proof_readback", verify_v1_stdio)
 
         def verify_managed_thread(
-            stream, credentials, selection, mcs_pair, *, agent_id, deadline_ns, cancelled,
-            authorize,
+            stream, credentials, selection, mcs_pair, *, agent_id, resume_thread_id,
+            deadline_ns, cancelled, authorize,
         ):
             from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
             assert outcome == "pool-stdio-managed"
             assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
             assert agent_id == principal.principal_id
+            assert resume_thread_id is None
             assert deadline_ns > monotonic_ns() and not cancelled.is_set()
             assert manager.reference_held and not stdio_path.exists()
             with authorize():

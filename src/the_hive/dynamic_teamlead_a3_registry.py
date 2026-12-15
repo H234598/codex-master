@@ -92,6 +92,27 @@ def _decode_pool_snapshot(raw: bytes) -> FleetSnapshotV2:
     return snapshot
 
 
+def _managed_thread_key(
+    plan: DynamicTeamleadPlan, thread_id: str, repository_id: str, queen_id: str,
+    home: DirectoryIdentity,
+) -> tuple[PurePosixPath, dict[str, object]]:
+    if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+        raise ValueError
+    return PurePosixPath(f"managed-thread-{thread_id}.json"), {
+        "schema_version": 1,
+        "thread_id": thread_id,
+        "repository_id": repository_id,
+        "queen_id": queen_id,
+        "principal_id": plan.request.agent_id,
+        "account_id": plan.request.account_id,
+        "profile_id": plan.profile_binding.profile_id,
+        "credential_binding_id": plan.profile_binding.credential_binding_id,
+        "home": {"dev": home.dev, "ino": home.ino, "mode": home.mode},
+        "model": plan.request.model,
+        "reasoning": plan.request.reasoning,
+    }
+
+
 class RootFleetV2RegistryStore:
     """Open one existing Pool-V2 state root supplied by its trusted owner."""
 
@@ -119,29 +140,17 @@ class RootFleetV2RegistryStore:
     ) -> None:
         """Register a native thread under the confirmed Pool owner and Home."""
         try:
-            if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
-                raise ValueError
-            relative = PurePosixPath(f"managed-thread-{thread_id}.json")
+            relative, scope = _managed_thread_key(plan, thread_id, repository_id, queen_id, home)
             with self._state.existing_pinned_locked(
                 self._lock_identity, exclusive=True, nonblocking=True,
             ):
                 snapshot = _decode_pool_snapshot(self._read_bytes())
                 if prepare_dynamic_teamlead(snapshot, plan.request, plan.profile_binding) != plan:
                     raise ValueError
-                payload = json.dumps({
-                    "schema_version": 1,
-                    "thread_id": thread_id,
-                    "repository_id": repository_id,
-                    "queen_id": queen_id,
-                    "registry_generation": snapshot.generation,
-                    "principal_id": plan.request.agent_id,
-                    "account_id": plan.request.account_id,
-                    "profile_id": plan.profile_binding.profile_id,
-                    "credential_binding_id": plan.profile_binding.credential_binding_id,
-                    "home": {"dev": home.dev, "ino": home.ino, "mode": home.mode},
-                    "model": plan.request.model,
-                    "reasoning": plan.request.reasoning,
-                }, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("ascii") + b"\n"
+                payload = json.dumps(
+                    {**scope, "registry_generation": snapshot.generation},
+                    sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("ascii") + b"\n"
                 try:
                     previous = self._state._read_private_bytes_locked(
                         relative, max_bytes=4096, sync=True,
@@ -156,6 +165,30 @@ class RootFleetV2RegistryStore:
                     if previous != payload:
                         raise ValueError
                     before_create()
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
+
+    def require_managed_thread(
+        self, plan: DynamicTeamleadPlan, *, thread_id: str, repository_id: str,
+        queen_id: str, home: DirectoryIdentity,
+    ) -> None:
+        """Verify resume authority against the immutable Root start receipt."""
+        try:
+            relative, scope = _managed_thread_key(plan, thread_id, repository_id, queen_id, home)
+            with self._lease_current_snapshot() as snapshot:
+                if prepare_dynamic_teamlead(snapshot, plan.request, plan.profile_binding) != plan:
+                    raise ValueError
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=4096)
+                record = json.loads(raw, object_pairs_hook=_unique_registry_object)
+                if type(record) is not dict:
+                    raise ValueError
+                generation = record.get("registry_generation")
+                if (
+                    type(generation) is not int
+                    or not 1 <= generation <= snapshot.generation
+                    or record != {**scope, "registry_generation": generation}
+                ):
+                    raise ValueError
         except (OSError, ValueError):
             raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
 

@@ -387,6 +387,7 @@ def start_managed_thread(
     mcs_pair: str,
     *,
     agent_id: str,
+    resume_thread_id: str | None = None,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -398,36 +399,39 @@ def start_managed_thread(
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange, experimental=True)
             ticket = token_hex(16)
+            parameters: dict[str, object] = {
+                "cwd": workspace,
+                "model": selection.model,
+                "modelProvider": "openai",
+            }
+            if resume_thread_id is None:
+                method = "thread/start"
+                parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
+            else:
+                method = "thread/resume"
+                parameters.update({"threadId": resume_thread_id, "excludeTurns": True})
             exchange.send_authorized(
-                {
-                    "id": ticket,
-                    "method": "thread/start",
-                    "params": {
-                        "cwd": workspace,
-                        "model": selection.model,
-                        "modelProvider": "openai",
-                        "ephemeral": False,
-                        "allowProviderModelFallback": False,
-                    },
-                },
+                {"id": ticket, "method": method, "params": parameters},
                 authorize,
             )
             notifications: list[dict[str, object]] = []
             thread_id = _persistent_thread_id(
                 exchange.response(ticket, pending=notifications), selection,
             )
-            # Codex defers the rollout until a persistent operation on the thread.
-            # Naming it by its registered agent materializes it without a model turn.
-            name_ticket = token_hex(16)
-            exchange.send_authorized(
-                {
-                    "id": name_ticket,
-                    "method": "thread/name/set",
-                    "params": {"threadId": thread_id, "name": f"Hive {agent_id}"},
-                },
-                authorize,
-            )
-            exchange.response(name_ticket, pending=notifications)
+            if resume_thread_id is None:
+                # Naming materializes the deferred rollout without a model turn.
+                name_ticket = token_hex(16)
+                exchange.send_authorized(
+                    {
+                        "id": name_ticket,
+                        "method": "thread/name/set",
+                        "params": {"threadId": thread_id, "name": f"Hive {agent_id}"},
+                    },
+                    authorize,
+                )
+                exchange.response(name_ticket, pending=notifications)
+            elif thread_id != resume_thread_id:
+                _readback_error()
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer),
             )

@@ -26,11 +26,14 @@ _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 @pytest.mark.parametrize(
     "drift", [None, "effort", "model", "provider", "ephemeral", "denied", "persist-denied",
-              "persist-error"],
+              "persist-error", "resume", "resume-mismatch"],
 )
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
     channel, peer = socket.socketpair()
     peer.settimeout(3)
+    resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
+        "resume", "resume-mismatch",
+    } else None
 
     def app_server():
         with peer, peer.makefile("rb") as native:
@@ -43,21 +46,26 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 assert raw == b""
                 return
             start = json.loads(raw)
-            assert start["method"] == "thread/start"
-            assert start["params"] == {
+            assert start["method"] == ("thread/resume" if resumed_id else "thread/start")
+            model_params = {
                 "cwd": "/var/lib/private/the-hive-agent-c1,c9",
                 "model": _SELECTION.model,
                 "modelProvider": "openai",
-                "ephemeral": False,
-                "allowProviderModelFallback": False,
             }
+            assert start["params"] == model_params | (
+                {"threadId": resumed_id, "excludeTurns": True} if resumed_id
+                else {"ephemeral": False, "allowProviderModelFallback": False}
+            )
             response = {
                 "id": start["id"],
                 "result": {
                     "model": "gpt-6.2-sol" if drift == "model" else _SELECTION.model,
                     "modelProvider": "foreign" if drift == "provider" else "openai",
                     "reasoningEffort": "high" if drift == "effort" else _SELECTION.reasoning,
-                    "thread": {"id": "persistent-thread", "ephemeral": drift == "ephemeral"},
+                    "thread": {
+                        "id": resumed_id if drift == "resume" else "persistent-thread",
+                        "ephemeral": drift == "ephemeral",
+                    },
                 },
             }
             peer.sendall(
@@ -87,14 +95,14 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
             def managed():
                 return start_managed_thread(
                     channel, kernel_credentials, _SELECTION, "c1,c9",
-                    agent_id="v1",
+                    agent_id="v1", resume_thread_id=resumed_id,
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift is None:
+            if drift in (None, "resume"):
                 session = managed()
-                assert session.thread_id == "persistent-thread"
+                assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == _SELECTION
                 assert session.notifications == ({"method": "thread/started", "params": {}},)
                 assert channel.fileno() >= 0

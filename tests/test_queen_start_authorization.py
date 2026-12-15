@@ -91,7 +91,7 @@ def test_queen_start_authorization_is_sealed_root_owned_and_peer_bound(
 
 
 @pytest.mark.skipif(os.getuid() == 0, reason="The Gateway caller is non-root")
-@pytest.mark.parametrize("drift", (None, "worker", "request", "fd"))
+@pytest.mark.parametrize("drift", (None, "worker", "request", "fd", "resume", "sealed_resume"))
 def test_gateway_reads_only_the_connected_workers_start_scope(
     monkeypatch, tmp_path, drift,
 ):
@@ -108,6 +108,7 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
         scope = grant.QueenStartAuthorization(
             "b" * 32, "queen", "repository", peer, grant.monotonic_ns(),
         )
+        thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
         stored = scope
         if drift == "worker":
             stored = replace(
@@ -115,6 +116,8 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             )
         elif drift == "request":
             stored = replace(scope, request_id="c" * 32)
+        elif drift == "sealed_resume":
+            stored = replace(scope, resume_thread_id=thread_id)
         sealed = os.memfd_create("start-scope", os.MFD_CLOEXEC | os.MFD_ALLOW_SEALING)
         held.callback(os.close, sealed)
         os.write(sealed, grant.encode_queen_start_authorization(stored))
@@ -139,12 +142,18 @@ def test_gateway_reads_only_the_connected_workers_start_scope(
             side.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         grant.send_gateway_queen_start_authorization(
             caller, scope, sealed, deadline_ns=deadline,
+            resume_thread_id=thread_id if drift == "resume" else None,
         )
-        if drift is None:
+        if drift in (None, "resume"):
             with grant.lease_gateway_queen_start_authorization(
                 gateway, deadline_ns=deadline,
             ) as observed:
-                assert observed == scope
+                assert observed == (
+                    replace(scope, resume_thread_id=thread_id) if drift == "resume" else scope
+                )
+                assert grant.decode_queen_start_authorization(
+                    grant.encode_queen_start_authorization(observed)
+                ) == observed
         else:
             with pytest.raises(
                 NativeBindingError, match="queen_start_authorization_invalid",

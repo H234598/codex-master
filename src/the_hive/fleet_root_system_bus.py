@@ -3748,6 +3748,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         resume_proof: _RootNativeCanaryProof | None = None,
         managed: bool = False,
         managed_request: str | None = None,
+        managed_resume_thread_id: str | None = None,
         managed_check: Callable[[], None] | None = None,
     ) -> None:
         if (
@@ -3764,6 +3765,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 and (not managed or _CONTROL2_BUS_ID.fullmatch(managed_request) is None)
             )
             or (managed_check is not None and (not managed or not callable(managed_check)))
+            or (managed_resume_thread_id is not None and not managed)
             or (
                 linux_operations is None
                 and (
@@ -3809,6 +3811,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._control2: _Control2Ingress | None = None
         self._managed = managed
         self._managed_request = managed_request
+        self._managed_resume_thread_id = managed_resume_thread_id
         self._managed_check = managed_check
         self._managed_ready = False
         self._managed_session: _RootManagedAgentSession | None = None
@@ -4302,6 +4305,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                             thread = start_managed_thread(
                                 stream, credentials, envelope.codex_selection, mcs_pair,
                                 agent_id=envelope.principal.agent_id,
+                                resume_thread_id=self._managed_resume_thread_id,
                                 deadline_ns=self._deadline_ns,
                                 cancelled=self._stdio_cancelled,
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
@@ -5468,11 +5472,19 @@ class HomeBrokerControlService(dbus.service.Object):
                         source.require_prepared_home(deadline_ns=deadline)
                         if not source.idle_runner(self._host, deadline_ns=deadline):
                             continue
+                        resume = proof.resume_thread_id
+                        if resume is not None:
+                            registry.require_managed_thread(
+                                plan, thread_id=resume, repository_id=proof.repository_id,
+                                queen_id=proof.principal_id, home=source._binding.home,
+                            )
                         plans, evidenced = rank(plan)
                         if plan not in plans:
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         if not evidenced:
+                            if resume is not None:
+                                return False
                             if not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
                             )):
@@ -5510,11 +5522,16 @@ class HomeBrokerControlService(dbus.service.Object):
                                 _require_open_peer(session.stream)
                                 source.require_prepared_home(deadline_ns=deadline)
 
-                            registry.bind_managed_thread(
-                                plan, thread_id=session.thread.thread_id,
-                                repository_id=proof.repository_id, queen_id=proof.principal_id,
-                                home=source._binding.home, before_create=verify_thread_owner,
-                            )
+                            if resume is None:
+                                registry.bind_managed_thread(
+                                    plan, thread_id=session.thread.thread_id,
+                                    repository_id=proof.repository_id, queen_id=proof.principal_id,
+                                    home=source._binding.home, before_create=verify_thread_owner,
+                                )
+                            else:
+                                if session.thread.thread_id != resume:
+                                    _fail("root_agent_managed_session_unavailable")
+                                verify_thread_owner()
                             sessions.adopt(plan.request.account_id, session, principal)
                             adopted = True
                             return True
@@ -6501,7 +6518,8 @@ def _start_managed_v1_pool_attempt(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
                 native_executable_mode, staged.auth_sha256,
             ),
-            managed=True, managed_request=proof.request_id, managed_check=require_current,
+            managed=True, managed_request=proof.request_id,
+            managed_resume_thread_id=proof.resume_thread_id, managed_check=require_current,
         )
         with attempt._resources:
             try:

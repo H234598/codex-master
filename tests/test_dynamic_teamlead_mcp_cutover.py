@@ -195,9 +195,12 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
     assert "private control detail" not in str(result)
 
 
-@pytest.mark.parametrize("installed", (False, True))
+@pytest.mark.parametrize(
+    ("installed", "resume_thread_id"),
+    ((False, None), (True, None), (True, "019de489-f2de-7e78-9aef-9753d389f710")),
+)
 def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
-    monkeypatch, installed
+    monkeypatch, installed, resume_thread_id,
 ) -> None:
     events = []
     responses = []
@@ -222,7 +225,10 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
         yield request("dynamic_teamlead_start")
         yield request("dynamic_teamlead_start", 3, {"target": "v1"})
         yield request("agent_spawn_offers", 4)
-        yield request("dynamic_teamlead_start", 5)
+        yield request(
+            "dynamic_teamlead_start", 5,
+            {"resume_thread_id": resume_thread_id} if resume_thread_id is not None else None,
+        )
         yield None
 
     sequence = messages()
@@ -244,7 +250,10 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
             return {"schema_version": 2, "status": "started", "reason_code": "none"}
 
     @contextmanager
-    def lease():
+    def lease(**options):
+        assert options == (
+            {"resume_thread_id": resume_thread_id} if resume_thread_id is not None else {}
+        )
         events.append("open")
         try:
             yield Control()
