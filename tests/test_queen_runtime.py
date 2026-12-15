@@ -7,11 +7,13 @@ from pathlib import Path
 import subprocess
 import tomllib
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 from the_hive import server
 from the_hive import native_mcp_relay, queen_launch, queen_role, queen_runtime
+from the_hive.hive import principals
 from the_hive.queen_runtime import (
     QueenRuntimeError,
     QueenRuntimeHomeManager,
@@ -268,21 +270,22 @@ def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, c
 def test_starter_preflight_reads_the_existing_queen_scope(tmp_path, monkeypatch, capsys):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "personal"))
-    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active")
+    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active",
+                            config_digest="sha256:" + "a" * 64)
     registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
-
-    def open_runtime(**options):
-        assert options == {
-            "repository_roots": None, "materialize_principals": False, "read_only": True,
-        }
-        return nullcontext(SimpleNamespace(principals=registry))
-
-    monkeypatch.setattr(server, "build_current_hive_runtime", open_runtime)
+    checkpoint = Mock(record={"config_generation": queen.config_digest})
+    store = Mock()
+    store.open_vault_protection_checkpoint.return_value = nullcontext(checkpoint)
+    monkeypatch.setattr(server, "HiveStateStore", store)
+    monkeypatch.setattr(principals, "PrincipalRegistry", lambda _: registry)
+    monkeypatch.setattr(server, "build_current_hive_runtime", Mock(side_effect=AssertionError("unrelated project access")))
     args = ["queen-starter", "preflight", "--principal", "queen-1", "--repo"]
     assert server.main_cli([*args, "repo"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["principal_id"] == "queen-1"
     assert result["repo_id"] == "repo"
+    store.assert_called_once_with(server.STATE_ROOT / "hive", create=False, read_only=True)
+    checkpoint.revalidate.assert_called_once_with()
     assert server.main_cli([*args, "other-repo"]) == 1
     assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
     queen.state = "disabled"
@@ -299,10 +302,9 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     source.write_text("fixture session", encoding="utf-8")
     queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active",
                             config_digest="sha256:" + "a" * 64, version=7)
-    registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
     monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", tmp_path)
     monkeypatch.setattr(server, "_queen_starter_profile", lambda *_: "GPT1")
-    monkeypatch.setattr(server, "build_current_hive_runtime", lambda **_: nullcontext(SimpleNamespace(principals=registry)))
+    monkeypatch.setattr(server, "_queen_starter_principal", lambda principal_id: {"queen-1": queen}[principal_id])
     owner = manager(tmp_path)
     monkeypatch.setattr(queen_runtime, "QueenRuntimeHomeManager", lambda: owner)
     args = ["queen-starter", "prepare", "--principal", "queen-1", "--repo", "repo", "--resume-session", session]

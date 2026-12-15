@@ -413,6 +413,7 @@ if TYPE_CHECKING:
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
     from the_hive.dynamic_pool import DynamicPoolInventoryV1
+    from the_hive.hive.principals import Principal
     from the_hive.native_codex_payload import NativeCodexPayload
     from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
     from the_hive.usage_snapshot import PoolAuthorityV2
@@ -44482,8 +44483,22 @@ def _queen_starter_profile(cwd: Path, codex_home: Path) -> str | None:
     return None
 
 
+def _queen_starter_principal(principal_id: str) -> Principal:
+    from the_hive.hive.principals import PrincipalRegistry
+
+    # Preparing a private Home needs the committed principal, without opening
+    # the storage bindings for unrelated projects.
+    with HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+        checkpoint.require_accepted()
+        state = HiveStateStore(STATE_ROOT / "hive", create=False, read_only=True)
+        principal = PrincipalRegistry(state).get(principal_id)
+        if principal.config_digest != checkpoint.record["config_generation"]:
+            raise AgentError("queen_starter_principal_unavailable")
+        checkpoint.revalidate()
+        return principal
+
+
 def _queen_starter_cli(argv: list[str]) -> int:
-    from the_hive.hive.status import queen_status
     from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager, find_queen_resume_source
 
     parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
@@ -44506,28 +44521,20 @@ def _queen_starter_cli(argv: list[str]) -> int:
             personal = Path.home() / ".codex"
             source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
             resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
-        principal = None
         identity = None
         if args.principal is not None:
             try:
-                with build_current_hive_runtime(
-                    repository_roots=None, materialize_principals=False, read_only=True,
-                ) as runtime:
-                    principal = queen_status(args.principal, registry=runtime.principals)
-                    if args.action == "prepare":
-                        identity = runtime.principals.get(args.principal)
+                identity = _queen_starter_principal(args.principal)
             except (OSError, RuntimeError, ValueError) as exc:
                 raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
-            if principal["repo_id"] != args.repo or principal["state"] != "active":
-                raise QueenRuntimeError("queen_starter_principal_scope_denied")
-            if identity is not None and (
+            if (
                 identity.repo_id != args.repo or identity.state != "active"
                 or identity.class_id not in {"koenigin", "queen"}
             ):
                 raise QueenRuntimeError("queen_starter_principal_scope_denied")
         prepared = None
         if args.action == "prepare":
-            assert resume is not None and identity is not None and principal is not None and account is not None
+            assert resume is not None and identity is not None and account is not None
             fence = hashlib.sha256(json.dumps(
                 [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
                 separators=(",", ":"),
@@ -44551,8 +44558,7 @@ def _queen_starter_cli(argv: list[str]) -> int:
             "requested_profile": account,
             "execution_home": "isolated_queen_home",
             **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
-            **({"principal_id": principal["principal_id"], "repo_id": principal["repo_id"]}
-               if principal else {}),
+            **({"principal_id": identity.principal_id, "repo_id": identity.repo_id} if identity else {}),
             **({"home_name": prepared.path.name, "execution_lease": prepared.lease_id,
                 "fence": prepared.fence, "principal_version": prepared.generation}
                if prepared else {}),
