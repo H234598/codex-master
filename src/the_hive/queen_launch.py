@@ -62,6 +62,16 @@ def _queen_relay_overrides(release_root: Path, generation: str, manifest: str) -
     ]
 
 
+def _queen_working_root_arguments(cwd: Path, registered_root: Path, *, trust: bool) -> list[str]:
+    arguments = ["--cd", str(cwd)]
+    if trust:
+        if cwd != registered_root or cwd.resolve(strict=True) != cwd:
+            raise QueenRuntimeError("queen_resume_working_root_unconfirmed")
+        key = json.dumps(str(cwd), ensure_ascii=False)
+        arguments.extend(("-c", f'projects.{key}.trust_level="trusted"'))
+    return arguments
+
+
 def _ensure_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> None:
     try:
         _verify_configuration(home_fd, config, uid, gid)
@@ -159,6 +169,7 @@ def supervise_queen_resume(
     model: ModelDefinition,
     reasoning: str,
     home_manager: QueenRuntimeHomeManager | None = None,
+    trust_working_root: bool = False,
 ) -> int:
     """Keep the chosen credential and role alive until the exact Codex process exits."""
     if (os.geteuid() != 0 or runtime.resume_source is None or runtime.profile_id != qualification.profile_id
@@ -195,6 +206,10 @@ def supervise_queen_resume(
         )
         if observed != runtime:
             raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        working_root = _queen_working_root_arguments(
+            cwd, Path(account.pw_dir) / "Projekte" / runtime.repository_id / "repo",
+            trust=trust_working_root,
+        )
         exe_fd = os.open(executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
         owner.callback(os.close, exe_fd)
         exe = os.fstat(exe_fd)
@@ -211,7 +226,7 @@ def supervise_queen_resume(
             f"--groups={account.pw_gid},{broker_gid}", "--no-new-privs", "--",
             "/usr/bin/python3", "-ISB", "-c", _TERMINAL_WAITER, str(os.getpid()),
             str(exe_fd), str(executable),
-            "--no-daemon", "resume", "--model", model.model_id, "-c",
+            "--no-daemon", "resume", *working_root, "--model", model.model_id, "-c",
             f"model_reasoning_effort={json.dumps(reasoning)}", *relay_overrides,
             runtime.resume_source.session_id,
         ]

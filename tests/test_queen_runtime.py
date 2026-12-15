@@ -77,6 +77,21 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
     assert tomllib.loads((tmp_path / "config.toml").read_text()) == {"cli_auth_credentials_store": "file"}
 
 
+def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(tmp_path):
+    project = tmp_path / "Hive project" / "repo"
+    project.mkdir(parents=True)
+    args = queen_launch._queen_working_root_arguments(project, project, trust=True)
+    assert args[:3] == ["--cd", str(project), "-c"]
+    assert tomllib.loads(args[3]) == {"projects": {str(project): {"trust_level": "trusted"}}}
+    assert queen_launch._queen_working_root_arguments(tmp_path, project, trust=False) == ["--cd", str(tmp_path)]
+    with pytest.raises(QueenRuntimeError, match="queen_resume_working_root_unconfirmed"):
+        queen_launch._queen_working_root_arguments(tmp_path, project, trust=True)
+    alias = tmp_path / "alias"
+    alias.symlink_to(project, target_is_directory=True)
+    with pytest.raises(QueenRuntimeError, match="queen_resume_working_root_unconfirmed"):
+        queen_launch._queen_working_root_arguments(alias, alias, trust=True)
+
+
 def test_isolated_queen_relay_waits_for_its_root_role(tmp_path, monkeypatch):
     root = tmp_path / "Queens"
     home = root / "Queen1" / "codex-home"
