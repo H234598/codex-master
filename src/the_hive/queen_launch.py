@@ -41,7 +41,9 @@ owner = int(sys.argv[1])
 if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != owner:
     raise SystemExit(75)
 os.kill(os.getpid(), signal.SIGSTOP)
-os.execv(sys.argv[2], sys.argv[2:])
+executable = int(sys.argv[2])
+os.set_inheritable(executable, False)
+os.execve(executable, sys.argv[3:], os.environ)
 """
 
 
@@ -196,7 +198,8 @@ def supervise_queen_resume(
         command = [
             "/usr/bin/setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
             f"--groups={account.pw_gid},{broker_gid}", "--no-new-privs", "--",
-            "/usr/bin/python3", "-ISB", "-c", _TERMINAL_WAITER, str(os.getpid()), str(pinned),
+            "/usr/bin/python3", "-ISB", "-c", _TERMINAL_WAITER, str(os.getpid()),
+            str(exe_fd), str(executable),
             "--no-daemon", "resume", "--model", model.model_id, "-c",
             f"model_reasoning_effort={json.dumps(reasoning)}", runtime.resume_source.session_id,
         ]
