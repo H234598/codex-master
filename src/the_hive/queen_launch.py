@@ -14,6 +14,7 @@ import signal
 import stat
 import subprocess
 import time
+import tomllib
 
 from the_hive.codex_usage_credential_authority import (
     CodexUsageCredentialAuthority,
@@ -105,7 +106,20 @@ def _verify_configuration(home_fd: int, config: bytes, uid: int, gid: int) -> No
         info = os.fstat(descriptor)
         if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                 or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (uid, gid, 0o600)
-                or os.read(descriptor, len(config) + 1) != config):
+                or not 0 < info.st_size <= 4096):
+            raise QueenRuntimeError("queen_runtime_configuration_changed")
+        observed = os.read(descriptor, 4097)
+        if observed == config:
+            return
+        try:
+            parsed = tomllib.loads(observed.decode("utf-8"))
+            expected = tomllib.loads(config.decode("utf-8"))
+        except (UnicodeError, ValueError) as exc:
+            raise QueenRuntimeError("queen_runtime_configuration_changed") from exc
+        tui = parsed.pop("tui", None)
+        if (len(observed) != info.st_size or parsed != expected or not isinstance(tui, dict)
+                or tui.keys() != {"screen_reader_detection_done"}
+                or type(tui["screen_reader_detection_done"]) is not bool):
             raise QueenRuntimeError("queen_runtime_configuration_changed")
     finally:
         os.close(descriptor)

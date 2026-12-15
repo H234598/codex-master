@@ -72,9 +72,15 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
         assert (tmp_path / "config.toml").stat().st_ino == initial.st_ino
         with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
             queen_launch._ensure_configuration(descriptor, b"other config", os.geteuid(), os.getegid())
+        tui_config = config + b"\n[tui]\nscreen_reader_detection_done = true\n"
+        (tmp_path / "config.toml").write_bytes(tui_config)
+        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        assert (tmp_path / "config.toml").read_bytes() == tui_config
+        (tmp_path / "config.toml").write_bytes(tui_config + b'\n[mcp_servers.extra]\ncommand = "sh"\n')
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+            queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
     finally:
         os.close(descriptor)
-    assert tomllib.loads((tmp_path / "config.toml").read_text()) == {"cli_auth_credentials_store": "file"}
 
 
 def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(tmp_path):
