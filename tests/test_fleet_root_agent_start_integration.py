@@ -5,6 +5,7 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime, timedelta
+import errno
 from hashlib import sha256
 import fcntl
 import json
@@ -3533,6 +3534,105 @@ def test_root_review_view_refuses_an_unbound_mount_in_an_ordinary_start(tmp_path
         (tmp_path / f"review-view-{MCS}").mkdir()
         with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
             system_bus._verify_root_review_view(fd, MCS, None)
+
+
+def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path, monkeypatch):
+    registry_path = tmp_path / "registry"
+    registry_path.mkdir(mode=0o700)
+    lock = registry_path / ".hive-state.lock"
+    lock.touch(mode=0o600)
+    info = lock.stat()
+    registry = system_bus.RootFleetV2RegistryStore(
+        registry_path, expected_lock_identity=(info.st_dev, info.st_ino),
+    )
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    review_id = "019de489-f2de-7e78-9aef-9753d389f710"
+    boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
+    patch = b"+prepared fixture\n"
+    fields = {
+        "assignment_id": review_id, "boot_id": boot_id, "repository_id": "repo",
+        "queen_id": "queen", "agent_id": "agent", "task": "Review fixture",
+        "diff_sha256": sha256(patch).hexdigest(),
+    }
+    manifest = json.dumps(fields).encode()
+    target = runtime / f"review-view-{MCS}"
+    staged = runtime / f".review-view-{review_id}"
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode()
+    setxattr, getxattr = os.setxattr, os.getxattr
+
+    def install(_fd, assets, owner):
+        assert owner == (0, 0)
+        if staged.stat().st_mode & 0o200:
+            for asset in assets:
+                member = asset.member
+                path = staged / member.relative_path
+                path.write_bytes(member.data)
+                path.chmod(member.mode)
+        attest(_fd, assets)
+
+    def attest(fd, assets):
+        assert {asset.member.relative_path for asset in assets} == {"manifest.json", "review.diff"}
+        for asset in assets:
+            with os.fdopen(os.open(asset.member.relative_path, os.O_RDONLY, dir_fd=fd), "rb") as file:
+                assert file.read() == asset.member.data
+                assert os.fstat(file.fileno()).st_mode & 0o777 == 0o444
+            assert asset.selinux_context == label
+
+    def check_view(fd, mcs_pair, assignment):
+        info = os.stat(f"review-view-{mcs_pair}", dir_fd=fd, follow_symlinks=False)
+        assert assignment.view_directory == DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+    def get_test_label(fd, _name):
+        try:
+            return getxattr(fd, "user.hive_review_test")
+        except OSError as error:
+            if error.errno != errno.ENODATA:
+                raise
+            return b"fixture default context"
+
+    filesystem = boot_owner.LocalFleetHomeV2Filesystem
+    rename = filesystem.rename_noreplace_at
+    record = registry_path / f"prepared-review-{review_id}.json"
+    calls = []
+
+    def interrupt(self, fd, source, destination):
+        if destination != target.name:
+            return rename(self, fd, source, destination)
+        assert record.exists() and not target.exists()
+        calls.append(destination)
+        if len(calls) == 1:
+            raise OSError("lost publication before rename")
+        return rename(self, fd, source, destination)
+
+    monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
+    monkeypatch.setattr(boot_owner, "_attest_host_asset_projection", attest)
+    monkeypatch.setattr(system_bus, "_verify_root_review_view", check_view)
+    monkeypatch.setattr(filesystem, "rename_noreplace_at", interrupt)
+    monkeypatch.setattr(os, "setxattr", lambda fd, _, value: setxattr(fd, "user.hive_review_test", value))
+    monkeypatch.setattr(os, "getxattr", get_test_label)
+    with ExitStack() as held:
+        fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
+        held.callback(os.close, fd)
+
+        def publish():
+            return boot_owner._publish_review_projection(
+                fd, registry, MCS, fields, manifest, patch, lambda: None,
+            )
+
+        with pytest.raises(ValueError, match="review_assignment_unavailable"):
+            publish()
+        assert record.exists() and staged.exists() and not target.exists()
+        assignment = publish()
+        assert publish() == assignment
+        assert not staged.exists() and (target / "review.diff").read_bytes() == patch
+        registry.claim_review_submission(
+            assignment, thread_id="019de489-f2de-7e78-9aef-9753d389f712",
+            before_create=lambda: None,
+        )
+        with pytest.raises(ValueError, match="review_assignment_unavailable"):
+            publish()
+    assert calls == [target.name, target.name]
 
 
 @pytest.mark.parametrize("drift", [None, "manifest", "patch"])

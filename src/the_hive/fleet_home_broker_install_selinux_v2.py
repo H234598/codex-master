@@ -30,8 +30,8 @@ _POLICY_PRIORITY = 400
 
 
 @contextmanager
-def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
-    """Use Fedora's label bindings without executing site configuration."""
+def _lease_system_site_paths(root: int) -> Iterator[tuple[str, ...]]:
+    """Expose the operating system's package directories without running site hooks."""
     with ExitStack() as lease:
         paths = []
         for path in site.getsitepackages(prefixes=["/usr"]):
@@ -45,26 +45,31 @@ def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
             except FileNotFoundError:
                 continue
             paths.append(f"/proc/self/fd/{parent}")
-        if PathFinder.find_spec("selinux", paths) is None:
-            raise _InstallStageError("host_policy_platform_unavailable")
         original = sys.path[:]
-        sys.path[:0] = paths
+        sys.path.extend(paths)
         try:
-            try:
-                selinux = import_module("selinux")
-            except ImportError:
-                raise _InstallStageError("host_policy_platform_unavailable") from None
-            trusted = [os.path.realpath(path) + "/" for path in paths]
-            for name in ("selinux", "selinux._selinux"):
-                imported = sys.modules.get(name)
-                origin = getattr(imported, "__file__", "")
-                if not origin or not os.path.realpath(origin).startswith(
-                    tuple(trusted)
-                ):
-                    raise _InstallStageError("host_policy_platform_unavailable")
-            yield selinux
+            yield tuple(paths)
         finally:
             sys.path[:] = original
+
+
+@contextmanager
+def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
+    """Use Fedora's label bindings without executing site configuration."""
+    with _lease_system_site_paths(root) as paths:
+        if PathFinder.find_spec("selinux", paths) is None:
+            raise _InstallStageError("host_policy_platform_unavailable")
+        try:
+            selinux = import_module("selinux")
+        except ImportError:
+            raise _InstallStageError("host_policy_platform_unavailable") from None
+        trusted = tuple(os.path.realpath(path) + "/" for path in paths)
+        for name in ("selinux", "selinux._selinux"):
+            imported = sys.modules.get(name)
+            origin = getattr(imported, "__file__", "")
+            if not origin or not os.path.realpath(origin).startswith(trusted):
+                raise _InstallStageError("host_policy_platform_unavailable")
+        yield selinux
 
 
 def _policy_loaded() -> bool:

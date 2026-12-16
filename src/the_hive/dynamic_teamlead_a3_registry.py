@@ -187,8 +187,9 @@ class RootFleetV2RegistryStore:
 
     def prepare_review_assignment(
         self, assignment: PreparedRootReviewAssignment, *, before_create: Callable[[], None],
+        publish_view: Callable[[], None] | None = None,
     ) -> None:
-        """Publish the immutable preparation from the Root review owner."""
+        """Publish the immutable preparation before making its view startable."""
         try:
             if type(assignment) is not PreparedRootReviewAssignment:
                 raise ValueError
@@ -197,9 +198,30 @@ class RootFleetV2RegistryStore:
             with self._state.existing_pinned_locked(
                 self._lock_identity, exclusive=True, nonblocking=True,
             ):
-                self._state._replace_private_bytes_locked(
-                    relative, raw, create_only=True, before_create=before_create,
-                )
+                try:
+                    self._state._replace_private_bytes_locked(
+                        relative, raw, create_only=True, before_create=before_create,
+                    )
+                except HiveStateError as error:
+                    if publish_view is None or str(error) != "state_file_exists":
+                        raise
+                    # Resume publication only for the same unconsumed preparation.
+                    try:
+                        self._state._read_private_bytes_locked(
+                            _review_submission_record(assignment.assignment_id), max_bytes=1024,
+                        )
+                    except HiveStateError as missing:
+                        if str(missing) != "state_not_found":
+                            raise
+                    else:
+                        raise ValueError
+                    if self._state._read_private_bytes_locked(
+                        relative, max_bytes=_MAX_REVIEW_RECORD_BYTES, sync=True,
+                    ) != raw:
+                        raise ValueError
+                    before_create()
+                if publish_view is not None:
+                    publish_view()
         except (OSError, ValueError):
             raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
 

@@ -6,8 +6,10 @@ from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import fcntl
 from hashlib import sha256
+import json
 import os
 import stat
+from uuid import UUID
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
@@ -17,7 +19,11 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.dynamic_teamlead_a3_registry import _REGISTRY_PATH
+from the_hive.dynamic_teamlead_a3_registry import (
+    PreparedRootReviewAssignment,
+    _REGISTRY_PATH,
+    _unique_registry_object,
+)
 from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _StagedV1CanaryAuth,
@@ -34,10 +40,12 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
     _ControlReleaseHostAssetPin,
     _InstallStageError,
     _attest_active_control_release_with_systemd_archive,
+    _attest_host_asset_projection,
     _install_host_asset_projection,
     _open_at,
     _read_host_asset_pin,
 )
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_home_broker_selection_v2 import (
     _lease_legacy_source,
     _require_protected_v1_stage,
@@ -623,6 +631,162 @@ def _replace_regular_preparation(
         if published.identity != staged.identity:
             root._fail("control2_regular_preparation_changed")
         return published
+
+
+def publish_installed_v1_review(
+    *,
+    release_sha256: str,
+    manifest: bytes,
+    patch: bytes,
+    expected_manifest_sha256: str,
+) -> PreparedRootReviewAssignment:
+    """Bind the install owner's approved committed diff to the running v1 release."""
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or type(manifest) is not bytes
+        or type(patch) is not bytes
+        or not 1 <= len(manifest) <= 48_000
+        or not 1 <= len(patch) <= 48_000
+        or sha256(manifest).hexdigest() != expected_manifest_sha256
+    ):
+        root._fail("root_review_project_input_invalid")
+    try:
+        fields = json.loads(manifest, object_pairs_hook=_unique_registry_object)
+        if (
+            type(fields) is not dict
+            or fields["release_sha256"] != release_sha256
+            or fields["diff_sha256"] != sha256(patch).hexdigest()
+        ):
+            raise ValueError
+        patch.decode("utf-8")
+    except (ValueError, KeyError, RecursionError):
+        root._fail("root_review_project_input_invalid")
+
+    process = root._NativePid1ProcessOperations()
+    with ExitStack() as held:
+        pid1_root = held.enter_context(
+            process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS)
+        )
+        boot_id = root._read_pid1_unit_boot_id(pid1_root)
+        scope = read_regular_v1_preparation(pid1_root, boot_id=boot_id, release_sha256=release_sha256)
+        if scope is None or fields.get("boot_id") != boot_id or fields.get("agent_id") != scope.principal_id:
+            root._fail("root_review_assignment_unavailable")
+        inputs = scope.inputs
+        root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
+        owner = journal._InstallJournalOwner(
+            0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"]),
+        )
+        registry = root.RootFleetV2RegistryStore(
+            root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity,
+        )
+        identity = root.BrokerIdentity(**inputs["identity"])
+        profile = ProfileCredentialBinding("GPT1", inputs["credential_binding_id"])
+        staged = _StagedV1CanaryAuth(
+            profile, root.DirectoryIdentity(**inputs["home"]), identity.mcs_pair,
+            inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+        )
+        runtime_fd, runtime = held.enter_context(
+            root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"])
+        )
+        verify_legacy_source, legacy, _ = held.enter_context(
+            _require_installed_v1_selection(
+                pid1_root, release_sha256, boot_id, scope.registry_sha256,
+                _v1_stage_scope(staged, profile, identity.mcs_pair),
+            )
+        )
+        pid1_state = held.enter_context(process._lease(
+            root._openat2, pid1_root, str(root._V1_BOOT_STATE_ROOT).removeprefix("/"),
+            root._DIRECTORY_FLAGS,
+        ))
+
+        def verify_scope() -> None:
+            _require_pid1_state_owner(pid1_state, owner)
+            raw_registry = registry._read_bytes()
+            if (
+                scope.principal_id != identity.agent_id
+                or registry._state._root_identity != owner.root_identity
+                or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
+                or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
+                or root._read_pid1_unit_boot_id(pid1_root) != boot_id
+                or read_regular_v1_preparation(pid1_root, boot_id=boot_id, release_sha256=release_sha256) != scope
+                or sha256(raw_registry).hexdigest() != scope.registry_sha256
+            ):
+                root._fail("root_review_assignment_unavailable")
+            verify_legacy_source()
+
+        return _publish_review_projection(
+            runtime_fd, registry, identity.mcs_pair, fields, manifest, patch, verify_scope,
+        )
+
+
+def _publish_review_projection(
+    runtime_fd: int,
+    registry: root.RootFleetV2RegistryStore,
+    mcs_pair: str,
+    manifest_fields: dict,
+    manifest: bytes,
+    patch: bytes,
+    verify_scope: Callable[[], None],
+) -> PreparedRootReviewAssignment:
+    root.agent_unit_name_for_mcs(mcs_pair)
+    assignment_id = manifest_fields.get("assignment_id")
+    if type(assignment_id) is not str or str(UUID(assignment_id)) != assignment_id:
+        root._fail("root_review_assignment_unavailable")
+    final = f"review-view-{mcs_pair}"
+    staged = f".review-view-{assignment_id}"
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+    assets = tuple(
+        _ControlReleaseHostAsset("/" + name, ReleasePayloadSourceV2(name, 0o444, data), label)
+        for name, data in (("manifest.json", manifest), ("review.diff", patch))
+    )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as held:
+        try:
+            directory = held.enter_context(_open_at(runtime_fd, final, flags))
+            source = final
+        except FileNotFoundError:
+            try:
+                os.mkdir(staged, 0o700, dir_fd=runtime_fd)
+            except FileExistsError:
+                pass
+            directory = held.enter_context(_open_at(runtime_fd, staged, flags))
+            source = staged
+        if source == staged:
+            _install_host_asset_projection(directory, assets, (0, 0))
+            if os.getxattr(directory, "security.selinux").rstrip(b"\0") != label:
+                os.setxattr(directory, "security.selinux", label + b"\0")
+            os.fchmod(directory, 0o555)
+            os.fsync(directory)
+            os.fsync(runtime_fd)
+        info = os.fstat(directory)
+        assignment = PreparedRootReviewAssignment(
+            assignment_id, manifest_fields["repository_id"], manifest_fields["queen_id"],
+            manifest_fields["agent_id"], manifest_fields["boot_id"], sha256(manifest).hexdigest(),
+            manifest_fields["task"], root.DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
+        )
+
+        def verify_projection() -> None:
+            verify_scope()
+            named = os.stat(source, dir_fd=runtime_fd, follow_symlinks=False)
+            with _open_at(directory, ".", flags) as scan:
+                entries = set(os.listdir(scan))
+            if (
+                root.DirectoryIdentity(named.st_dev, named.st_ino, named.st_mode) != assignment.view_directory
+                or os.getxattr(directory, "security.selinux").rstrip(b"\0") != label
+                or entries != {"manifest.json", "review.diff"}
+            ):
+                root._fail("root_review_project_view_unbound")
+            _attest_host_asset_projection(directory, assets)
+
+        def publish() -> None:
+            verify_projection()
+            if source == staged:
+                LocalFleetHomeV2Filesystem().rename_noreplace_at(runtime_fd, staged, final)
+            os.fsync(runtime_fd)
+            root._verify_root_review_view(runtime_fd, mcs_pair, assignment)
+
+        registry.prepare_review_assignment(assignment, before_create=verify_projection, publish_view=publish)
+        return assignment
 
 
 def publish_installed_v1_boot(

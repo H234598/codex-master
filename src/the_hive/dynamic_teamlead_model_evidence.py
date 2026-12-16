@@ -14,7 +14,6 @@ from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
 from the_hive.fleet_registry import is_dynamic_teamlead_sol_model
-from the_hive.hive.hourly_probe import read_probe_gate
 from the_hive.usage_snapshot import (
     ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
     UsageEvidenceV2,
@@ -34,6 +33,13 @@ _VERIFY_SECONDS = 10
 _ACCOUNT = "GPT1"
 LEGACY_START_SOL_MODEL = "gpt-6-sol"
 BOOT_START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
+
+
+def read_probe_gate() -> dict:
+    # The sealed Root operator needs this module's evidence constants only.
+    from the_hive.hive.hourly_probe import read_probe_gate as read_gate
+
+    return read_gate()
 
 
 def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
