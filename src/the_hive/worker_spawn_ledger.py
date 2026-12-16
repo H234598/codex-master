@@ -931,7 +931,10 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         finally:
             if verification is not None:
                 try:
-                    self._allocator.close_lease_binding_verification(verification)
+                    self._allocator.close_lease_binding_verification(
+                        verification,
+                        require_live=phase is SpawnPhase.START_GRANTED and primary is None,
+                    )
                 except AllocationDenied as close_error:
                     if primary is None:
                         raise SpawnDenied(

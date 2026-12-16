@@ -590,7 +590,9 @@ class RuntimeAccountAllocator:
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
 
-    def close_lease_binding_verification(self, verification: object) -> None:
+    def close_lease_binding_verification(
+        self, verification: object, *, require_live: bool = False,
+    ) -> None:
         pending_release_id = None
         close_denied = False
         try:
@@ -618,12 +620,15 @@ class RuntimeAccountAllocator:
                         pending_release_id = self._transition_lease_release_locked(
                             record
                         )
+                        close_denied = require_live
+                    elif require_live and datetime.now(UTC) >= record.lease.expires_at_utc:
+                        close_denied = True
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
-        if close_denied:
-            raise AllocationDenied("runtime account allocation denied")
         if pending_release_id is not None:
             self._retry_pending_release(pending_release_id)
+        if close_denied:
+            raise AllocationDenied("runtime account allocation denied")
 
     def _has_active_lease_binding_verification(self, record: _LeaseRecord) -> bool:
         return any(

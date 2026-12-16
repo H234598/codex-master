@@ -464,7 +464,7 @@ def _ticket_authority(harness, ticket):
 @pytest.mark.parametrize(
     "grant_outcome", [
         "confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift",
-        "revoked_lease", "expired_lease", "prepare_denied",
+        "revoked_lease", "expired_lease", "revoked_during_grant", "prepare_denied",
     ],
 )
 def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
@@ -531,7 +531,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
             return replace_private_bytes(relative_path, raw)
 
         monkeypatch.setattr(harness.backend._state, "replace_private_bytes", fail_before_grant_write)
-    elif grant_outcome in {"lost_acknowledgement", "registry_drift"}:
+    elif grant_outcome in {"lost_acknowledgement", "registry_drift", "revoked_during_grant"}:
         compare_and_swap = harness.backend.compare_and_swap
 
         def intervene_at_grant(revision, replacement):
@@ -539,10 +539,13 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
             if committed and replacement.tickets[0].phase is SpawnPhase.START_GRANTED and not replacement.failure_journals:
                 if grant_outcome == "lost_acknowledgement":
                     raise OSError("the acknowledgement was lost after the durable write")
-                registry.commit_snapshot(
-                    replace(reserved, generation=reserved.generation + 1, runtime_principals=()),
-                    expected_generation=reserved.generation,
-                )
+                if grant_outcome == "revoked_during_grant":
+                    harness.allocator.revoke(receipt._attempt.lease_binding.lease, "revoked during grant")
+                else:
+                    registry.commit_snapshot(
+                        replace(reserved, generation=reserved.generation + 1, runtime_principals=()),
+                        expected_generation=reserved.generation,
+                    )
             return committed
 
         monkeypatch.setattr(harness.backend, "compare_and_swap", intervene_at_grant)
@@ -597,7 +600,8 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         if grant_outcome in {"registry_drift", "prepare_denied"} else reserved
     )
     assert registry.load() == expected_registry
-    assert harness.adapter.releases == (1 if grant_outcome in {"revoked_lease", "prepare_denied"} else 0)
+    released = grant_outcome in {"revoked_lease", "revoked_during_grant", "prepare_denied"}
+    assert harness.adapter.releases == int(released)
 
 
 def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):
