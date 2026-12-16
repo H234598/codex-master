@@ -3127,8 +3127,9 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "attested_newer_sol", "newer_sol_account_mismatch",
     "drift", "model_denied", "quota_expired",
-    "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced", "home_replaced_during_probe",
-    "runner_busy", "runner_busy_during_probe", "record_conflict",
+    "probe_unpublished", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
+    "home_replaced", "home_replaced_during_probe",
+    "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy",
     "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
@@ -3137,6 +3138,10 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
 ):
+    record_conflict = failure in {"record_conflict", "record_conflict_runner_busy"}
+    retains_reservation = failure in {
+        "start_outcome_unknown", "start_none_runner_busy", "record_conflict_runner_busy",
+    }
     host = reconciled_host()
     broker = object.__new__(system_bus.HomeBrokerControlService)
     broker._host = host
@@ -3175,7 +3180,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     _write_private_fixture(registry_path, _fleet_bytes(snapshot))
     thread_id = "019de489-f2de-7e78-9aef-9753d389f710"
     thread_binding = root / f"managed-thread-{thread_id}.json"
-    if failure == "record_conflict":
+    if record_conflict:
         _write_private_fixture(thread_binding, b'{"repository_id":"other-project"}\n')
     registry = _root_store(root)
     home_parent = tmp_path / "prepared"
@@ -3314,7 +3319,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     def reserve(plan, repository, _deadline):
         nonlocal usage
         assert repository == proof.repository_id
-        retained = int(failure == "start_outcome_unknown" and bool(started))
+        retained = int(retains_reservation and bool(started))
         assert host.snapshot().active_leases_or_reservations == 1 + retained
         attempts.append(plan.principal.profile_id)
         if plan.principal.profile_id == "GPT2":
@@ -3377,7 +3382,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                     selected_model, first.reasoning,
                 )
         started.append(source._profile.profile_id)
-        if failure == "start_failed":
+        if failure in {"start_failed", "start_none_runner_busy"}:
             return None
         if failure == "start_outcome_unknown":
             raise RuntimeError("native start outcome unknown")
@@ -3461,7 +3466,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert checked_host is host and source._selection.agent_id == first.principal_id
         assert deadline_ns > monotonic_ns()
         runner_checks.append(bool(probes))
-        if failure == "start_outcome_unknown" and started:
+        if retains_reservation and started:
             return False
         return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
 
@@ -3503,9 +3508,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             with pytest.raises(RuntimeError, match="native start outcome unknown"):
                 call()
             assert call() is False
-        elif failure in {"record_conflict", "resume_other_project", "resume_missing_binding"}:
+        elif record_conflict or failure in {"resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
+            if retains_reservation:
+                assert call() is False
         elif failure == "review_view_not_bound":
             with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
                 call()
@@ -3514,8 +3521,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 call()
         else:
             assert call() is (failure in {None, "already_attested", "attested_newer_sol", "resume", "resume_upgraded"})
-            if failure == "already_attested":
-                assert host.snapshot().active_principals_or_agents == 1
+            if failure in {"already_attested", "start_none_runner_busy"}:
+                assert host.snapshot().active_principals_or_agents == int(failure == "already_attested")
                 assert call() is False
 
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
@@ -3558,30 +3565,30 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     elif resuming:
         assert attempts == ended == ["GPT1"]
     else:
-        repeat = failure in {"already_attested", "start_outcome_unknown"}
+        repeat = failure == "already_attested" or retains_reservation
         assert attempts == (["GPT2", "GPT1", "GPT2"] if repeat else ["GPT2", "GPT1"])
         assert ended == ["GPT1"]
     assert probes == (
         [proof.request_id]
-        if upgraded or failure in {
+        if upgraded or record_conflict or failure in {
             None, "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced_during_probe",
-            "runner_busy_during_probe", "record_conflict",
+            "runner_busy_during_probe", "start_none_runner_busy",
         }
         else []
     )
     assert started == (
-        ["GPT1"] if failure in {
-            None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "record_conflict",
+        ["GPT1"] if record_conflict or failure in {
+            None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
             "resume", "resume_upgraded",
         } else []
     )
-    assert host.snapshot().active_leases_or_reservations == int(failure == "start_outcome_unknown")
+    assert host.snapshot().active_leases_or_reservations == int(retains_reservation)
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
         [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_missing_evidence"}
-        else [False, True, True] if failure == "start_outcome_unknown"
+        else [False, True, True] if retains_reservation or record_conflict or failure == "start_failed"
         else [False, bool(probes)] if failure in {
-            None, "already_attested", "attested_newer_sol", "start_failed", "runner_busy_during_probe", "record_conflict",
+            None, "already_attested", "attested_newer_sol", "runner_busy_during_probe",
             "resume", "resume_upgraded",
         }
         else [False]
@@ -3602,7 +3609,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             "model": selected_model,
             "reasoning": first.reasoning,
         }
-    elif failure == "record_conflict":
+    elif record_conflict:
         assert thread_binding.read_bytes() == b'{"repository_id":"other-project"}\n'
     elif existing_binding is not None:
         assert thread_binding.read_bytes() == existing_binding

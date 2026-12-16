@@ -5601,19 +5601,12 @@ class HomeBrokerControlService(dbus.service.Object):
                         principal = self._host.begin_principal_or_agent()
                         session = None
                         adopted = False
+                        account_releasable = False
                         try:
-                            try:
-                                session = start(
-                                    source, proof, worker_fd, deadline, require_current, principal,
-                                    **({"review_assignment": review} if review is not None else {}),
-                                )
-                            except BaseException:
-                                account_releasable = False
-                                try:
-                                    account_releasable = source.idle_runner(self._host, deadline_ns=deadline)
-                                except Exception:
-                                    pass
-                                raise
+                            session = start(
+                                source, proof, worker_fd, deadline, require_current, principal,
+                                **({"review_assignment": review} if review is not None else {}),
+                            )
                             if session is None:
                                 return False
                             if (
@@ -5706,16 +5699,17 @@ class HomeBrokerControlService(dbus.service.Object):
                                 session.collect_review = collect_review
                             sessions.adopt(account_id, account_reservation, session, principal)
                             adopted = True
+                            account_releasable = True
                             return True
                         finally:
                             if not adopted:
+                                if type(session) is _RootManagedAgentSession:
+                                    session.close()
+                                self._host.end_principal_or_agent(principal)
                                 try:
-                                    if type(session) is _RootManagedAgentSession:
-                                        session.close()
-                                    self._host.end_principal_or_agent(principal)
-                                except BaseException:
-                                    account_releasable = False
-                                    raise
+                                    account_releasable = source.idle_runner(self._host, deadline_ns=deadline)
+                                except Exception as error:
+                                    _report_control2_failure(error)
                 finally:
                     if account_releasable:
                         if activity is not None:
