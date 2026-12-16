@@ -9,8 +9,11 @@ from types import SimpleNamespace
 
 import pytest
 
+from test_dynamic_worker_coordinator import _build_harness
 from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.fleet_registry import FleetSnapshot
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
 from the_hive.worker_spawn_ledger_store import _encode_state
 
@@ -18,7 +21,7 @@ from the_hive.worker_spawn_ledger_store import _encode_state
 @pytest.mark.parametrize(
     "interrupt",
     [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced",
-     "context_drift", "ledger_intent", "ledger_published"],
+     "context_drift", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered"],
 )
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
@@ -27,6 +30,12 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     owner = os.geteuid(), os.getegid()
     monkeypatch.setattr(successor, "_OWNER", owner)
     monkeypatch.setattr(successor, "_STATE_PATH", "")
+    monkeypatch.setattr(selection, "_STATE_PATH", "")
+    worker_harness = _build_harness() if interrupt in {"worker_registry_advanced", "worker_registry_tampered"} else None
+    legacy_generation = 4 if worker_harness is None else worker_harness.registry.snapshot.generation - 1
+    original_registry = (
+        b"selected registry" if worker_harness is None else _canonical_bytes(worker_harness.registry.snapshot)
+    )
     root = tmp_path / "pid1"
     install = root / "packages"
     journal = install / ".install-v2"
@@ -37,7 +46,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     asset_path.write_bytes(b"old unit")
     asset_path.chmod(0o644)
     registry_path = root / "registry.json"
-    registry_path.write_bytes(b"selected registry")
+    registry_path.write_bytes(original_registry)
     registry_path.chmod(0o600)
     ledger_path = root / successor._LEDGER_PATH.name
     fence = root / "run/the-hive-home-broker/legacy-admission.lock"
@@ -51,7 +60,12 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
 
     old_asset = asset("/relay.socket", b"old unit", 0o644)
     new_asset = asset("/relay.socket", b"new unit", 0o644)
-    registry = asset("/registry.json", b"selected registry", 0o600)
+    registry = replace(
+        asset("/registry.json", original_registry, 0o600),
+        selinux_context=selection._STATE_CONTEXT.encode("ascii"),
+    )
+    live_registry = registry
+    enrolled_ledger = _encode_state(SpawnLedgerStateV2.empty())
 
     def policy_tree(policy: bytes):
         return {("systemd", "selinux"): {
@@ -88,6 +102,24 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             "owned": {"/registry.json": {"file": list(stage._identity(registry_path.stat()))}},
             "pointer": {"stage": "current-v2.pool-" + "c" * 32, "identity": list(old_pointer[1])},
         })
+        if worker_harness is not None:
+            worker_harness.port.coordinate(worker_harness.ticket, worker_harness.carrier)
+            snapshot = worker_harness.registry.snapshot
+            if interrupt == "worker_registry_tampered":
+                (worker,) = snapshot.runtime_principals
+                snapshot = replace(snapshot, runtime_principals=(replace(worker, enabled=False),))
+            live_registry = replace(registry, member=replace(registry.member, data=_canonical_bytes(snapshot)))
+            replacement = root / "worker-registry.json"
+            replacement.write_bytes(live_registry.member.data)
+            replacement.chmod(0o600)
+            replacement.replace(registry_path)
+            registry_inode = registry_path.stat().st_ino
+            enrolled_ledger = _encode_state(worker_harness.backend.read())
+            ledger_path.write_bytes(enrolled_ledger)
+            ledger_path.chmod(0o600)
+            put(successor._WORKER_LEDGER_RECEIPT, {
+                "schema": 1, "state_source": authority["state_source"], "complete": True,
+            })
         put(host._RECEIPT, {
             "scope": host._host_asset_scope(root_fd, (old_asset,), owner, previous, None),
             "owned": {old_asset.target: {
@@ -126,6 +158,11 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
 
         def verify_selection(*_args):
             assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
+            assert _args[5] == sha256(original_registry).hexdigest()
+
+        def verify_legacy():
+            check_mask()
+            return FleetSnapshot(1, legacy_generation, (), ())
 
         def verify_host(_root, _base, _journal, assets, _tree, release, *_rest):
             assert assets == ((old_asset,) if release == previous else (new_asset,))
@@ -192,16 +229,16 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         original_read_pin = stage._read_host_asset_pin
         original_projection = stage._install_host_asset_projection
 
-        def without_ledger_label(asset):
-            if asset.target == f"/{ledger_path.name}" and asset.selinux_context is not None:
+        def without_state_label(asset):
+            if asset.target in (registry.target, f"/{ledger_path.name}") and asset.selinux_context is not None:
                 assert asset.selinux_context == successor._STATE_CONTEXT.encode("ascii")
                 return replace(asset, selinux_context=None)
             return asset
 
         monkeypatch.setattr(stage, "_read_host_asset_pin", lambda fd, asset, who:
-                            original_read_pin(fd, without_ledger_label(asset), who))
+                            original_read_pin(fd, without_state_label(asset), who))
         monkeypatch.setattr(stage, "_install_host_asset_projection", lambda fd, assets, who, **options:
-                            original_projection(fd, tuple(map(without_ledger_label, assets)), who, **options))
+                            original_projection(fd, tuple(map(without_state_label, assets)), who, **options))
         monkeypatch.setattr(host, "_lease_prepared_host_install", lease_install)
         monkeypatch.setattr(host, "_require_pid1_view", lambda fd: stage._identity(os.fstat(fd)))
         monkeypatch.setattr(host, "_lease_policy_state_owner", lambda *_: (check_mask, state_lock))
@@ -210,7 +247,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(selection, "_require_selected_v1_stage", verify_selection)
         monkeypatch.setattr(selection, "_require_selected_host_assets", verify_host)
         monkeypatch.setattr(selection, "_legacy_source_from_selection", lambda _: SimpleNamespace(admission_lock_identity=(1, 2), owner=(3, 4)))
-        monkeypatch.setattr(selection, "_lease_legacy_source", lambda *_: nullcontext((check_mask, None)))
+        monkeypatch.setattr(selection, "_lease_legacy_source", lambda *_: nullcontext((verify_legacy, None)))
         monkeypatch.setattr(selection, "_require_protected_v1_stage", lambda *_: check_mask())
         monkeypatch.setattr(selection, "_confirm_pointer", confirm)
         monkeypatch.setattr(stage, "_require_published_generation", lambda *_: (None, old_tree))
@@ -222,7 +259,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         monkeypatch.setattr(successor, "_policy_file_contexts", resolve_file_contexts)
         monkeypatch.setattr(successor, "lease_legacy_admission_fence", lambda _: nullcontext())
         monkeypatch.setattr(successor, "require_admission_mount", verify_fence)
-        monkeypatch.setattr(successor, "_registry_asset", lambda _: registry)
+        monkeypatch.setattr(successor, "_registry_asset", lambda _: live_registry)
         monkeypatch.setattr(successor, "_write", write)
         monkeypatch.setattr(os, "fsync", sync)
 
@@ -231,11 +268,12 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 previous_manifest_sha256=previous, expected_manifest_sha256=incoming, canary_mcs_pair=mcs,
             )
 
-        if interrupt == "registry_replaced":
-            replacement = root / "replacement.json"
-            replacement.write_bytes(registry_path.read_bytes())
-            replacement.chmod(0o600)
-            replacement.replace(registry_path)
+        if interrupt in {"registry_replaced", "worker_registry_tampered"}:
+            if interrupt == "registry_replaced":
+                replacement = root / "replacement.json"
+                replacement.write_bytes(registry_path.read_bytes())
+                replacement.chmod(0o600)
+                replacement.replace(registry_path)
             with pytest.raises(stage._InstallStageError, match=successor._ERROR):
                 apply()
             assert current_policy == old_policy_digest
@@ -250,7 +288,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert loaded(successor._RECEIPT) is None
             return
 
-        if interrupt:
+        if interrupt and interrupt != "worker_registry_advanced":
             with pytest.raises(InterruptedError):
                 apply()
             assert loaded(successor._RECEIPT)["committed"] is False
@@ -263,14 +301,22 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         assert apply() == incoming
         assert new_inode != original_inode and asset_path.stat().st_ino == new_inode
         assert asset_path.read_bytes() == b"new unit"
-        assert registry_path.stat().st_ino == registry_inode and registry_path.read_bytes() == b"selected registry"
+        assert registry_path.stat().st_ino == registry_inode and registry_path.read_bytes() == live_registry.member.data
         assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
         assert loaded(successor._RECEIPT)["committed"] is True
         assert loaded(successor._RECEIPT)["worker_ledger_enrolled"] is True
         assert loaded(successor._WORKER_LEDGER_RECEIPT)["complete"] is True
-        assert ledger_path.read_bytes() == _encode_state(SpawnLedgerStateV2.empty())
+        assert ledger_path.read_bytes() == enrolled_ledger
         assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == authority
+        assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["targets"][0][2] == sha256(original_registry).hexdigest()
         assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
+        if interrupt == "worker_registry_advanced":
+            changed = live_registry.member.data + b"\n"
+            live_registry = replace(live_registry, member=replace(live_registry.member, data=changed))
+            registry_path.write_bytes(changed)
+            assert registry_path.stat().st_ino == registry_inode
+            with pytest.raises(stage._InstallStageError, match=successor._ERROR):
+                apply()
         if interrupt is None:
             progressed = _encode_state(replace(SpawnLedgerStateV2.empty(), state_revision=LedgerRevision(1)))
             ledger_path.write_bytes(progressed)

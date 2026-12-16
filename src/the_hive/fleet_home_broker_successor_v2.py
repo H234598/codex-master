@@ -272,7 +272,11 @@ def apply_prepared_control_release_successor(
         record = _read(journal, _RECEIPT)
         if record is not None and type(record.get("worker_ledger_enrolled", False)) is not bool:
             raise stage._InstallStageError(_ERROR)
-        binding = {"previous": previous, "incoming": incoming, "mcs_pair": canary_mcs_pair, "state_lock": state_lock, "registry": list(registry_pin.identity)}
+        binding = {
+            "previous": previous, "incoming": incoming, "mcs_pair": canary_mcs_pair,
+            "state_lock": state_lock, "registry": list(registry_pin.identity),
+            "registry_payload": registry_pin.sha256,
+        }
         state_owner = _InstallJournalOwner(0, tuple(state_lock["root"]), tuple(state_lock["lock"]))
         if record is None or (record.get("committed") is True and record.get("incoming") == previous):
             pool = _read(journal, stage._POOL_SELECTION_RECEIPT)
@@ -282,8 +286,8 @@ def apply_prepared_control_release_successor(
                 raise stage._InstallStageError(_ERROR)
             authority = pool["scope"]["authority"]
             selection._require_selected_v1_stage(
-                install, journal, _OWNER, previous, state_lock["boot_id"], registry_pin.sha256,
-                authority["v1_stage"],
+                install, journal, _OWNER, previous, state_lock["boot_id"],
+                selection._selected_registry_sha256(pool["scope"]), authority["v1_stage"],
             )
             selection._require_selected_host_assets(root, install, journal, old_assets, old_tree, previous, canary_mcs_pair, state_owner)
             record = {
@@ -292,10 +296,15 @@ def apply_prepared_control_release_successor(
                 "pointer": None, "replacements": {}, "committed": False,
                 "worker_ledger_enrolled": bool(record and record.get("worker_ledger_enrolled")),
             }
+        pool_scope = record["pool"]["scope"]
+        selected_sha256 = selection._selected_registry_sha256(pool_scope)
+        if "registry_payload" not in record and registry_pin.sha256 == selected_sha256:
+            # Older interrupted successors could only carry the original registry.
+            record["registry_payload"] = selected_sha256
         if any(record.get(field) != value for field, value in binding.items()):
             raise stage._InstallStageError(_ERROR)
 
-        authority = record["pool"]["scope"]["authority"]
+        authority = pool_scope["authority"]
         stage_scope = authority["v1_stage"]
         owned_registry = record["pool"]["owned"].get(registry.target)
         if (
@@ -303,12 +312,33 @@ def apply_prepared_control_release_successor(
             or authority["state_source"] != {
                 "volume": state_lock["volume"], "objects": [state_lock["root"], state_lock["lock"]],
             }
-            or (owned_registry is not None and owned_registry.get("file") != list(registry_pin.identity))
-            or record["pool"]["scope"] != host._host_asset_scope(root, (registry,), _OWNER, previous, authority)
+            or (
+                registry_pin.sha256 == selected_sha256 and owned_registry is not None
+                and owned_registry.get("file") != list(registry_pin.identity)
+            )
         ):
             raise stage._InstallStageError(_ERROR)
         legacy = selection._legacy_source_from_selection(authority)
         read_legacy, _ = held.enter_context(selection._lease_legacy_source(root, legacy))
+        worker_ledger: tuple[stage._ControlReleaseHostAsset, stage._ControlReleaseHostAssetPin] | None = None
+
+        def read_worker_ledger() -> bytes:
+            nonlocal worker_ledger
+            asset = _read_pool_state_asset(root, _LEDGER_PATH.name, max_bytes=MAX_HIVE_STATE_BYTES)
+            if asset is None:
+                raise stage._InstallStageError(_LEDGER_ERROR)
+            worker_ledger = asset, stage._read_host_asset_pin(root, asset, _OWNER)
+            return asset.member.data
+
+        try:
+            selected_bytes = selection._regular_pool_base_bytes(
+                registry.member.data, selected_sha256, read_legacy, read_worker_ledger,
+            )
+        except (OSError, ValueError, RecursionError) as exc:
+            raise stage._InstallStageError(_ERROR) from exc
+        selected_registry = replace(registry, member=replace(registry.member, data=selected_bytes))
+        if pool_scope != host._host_asset_scope(root, (selected_registry,), _OWNER, previous, authority):
+            raise stage._InstallStageError(_ERROR)
         with host._lease_parent(root, "/run/the-hive-home-broker", _OWNER) as (run, name):
             runtime = held.enter_context(stage._open_at(run, name, stage._DIRECTORY_FLAGS))
 
@@ -320,6 +350,10 @@ def apply_prepared_control_release_successor(
             selection._require_protected_v1_stage(root, _OWNER, stage_scope)
             if stage._read_host_asset_pin(root, registry, _OWNER) != registry_pin:
                 raise stage._InstallStageError(_ERROR)
+            if worker_ledger is not None:
+                asset, pin = worker_ledger
+                if stage._read_host_asset_pin(root, asset, _OWNER) != pin:
+                    raise stage._InstallStageError(_LEDGER_ERROR)
 
         verify()
         old_policy = old_tree[("systemd", "selinux")][_POLICY_PACKAGE]

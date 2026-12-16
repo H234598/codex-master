@@ -313,7 +313,10 @@ def test_boot_owner_requires_the_selected_canary_stage_and_pointer(tmp_path):
         )
         assert selection._require_selected_v1_stage(
             install, receipts, owner, release, boot, registry, stage_scope
-        ) == pin
+        ) == (pin, registry)
+        assert selection._require_selected_v1_stage(
+            install, receipts, owner, release, boot, None, stage_scope
+        ) == (pin, registry)
         rejected = "pool_selection_v1_stage_unverified"
         with pytest.raises(selection._InstallStageError, match=rejected):
             selection._v1_stage_scope(staged, replace(profile, profile_id="other"), "c17,c83")

@@ -702,7 +702,7 @@ def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypa
         assert (root_fd, release, actual_boot, registry_sha, publish) == (3, scope.release_sha256, boot, scope.registry_sha256, True)
         assert stage["mcs_pair"] == identity.mcs_pair and stage["home"][1] == 15
         legacy = SimpleNamespace(admission_lock_identity=(1, 24) if drift == "admission" else admission[:2], owner=admission[2:])
-        yield lambda: observed.append("legacy verified"), legacy, 5
+        yield lambda: observed.append("legacy verified"), legacy, 5, registry_sha
 
     def mount(runtime_fd, source, expected):
         assert (runtime_fd, source, expected) == (4, 5, admission)
@@ -847,7 +847,7 @@ def test_install_owner_holds_the_real_package_and_legacy_locks(
     competing = os.open(journal_path, os.O_RDONLY | os.O_DIRECTORY)
     admission = tmp_path / "locks" / "spawn-admission.lock"
     monkeypatch.setattr(boot_owner, "_lease_parent", lambda *_: nullcontext((install, journal_path.name)))
-    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: pin)
+    monkeypatch.setattr(boot_owner, "_require_selected_v1_stage", lambda *_: (pin, "registry"))
     monkeypatch.setattr(boot_owner, "_require_protected_v1_stage", lambda *_: None)
     if legacy_drift == "changed-registry":
         (legacy / "registry.json").write_bytes(raw + b" ")
@@ -1053,7 +1053,7 @@ def test_install_owner_publishes_only_the_bound_boot_preparation(
             admission_lock_identity=(1, 24 if state == "wrong-legacy-admission" else 23),
             owner=(1000, 1000),
         )
-        yield verify_legacy_source, legacy, 19
+        yield verify_legacy_source, legacy, 19, binding.registry_sha256
 
     def publish_mount(destination_fd, source_fd, identity):
         assert destination_fd == runtime_fd and source_fd == 19 and locked

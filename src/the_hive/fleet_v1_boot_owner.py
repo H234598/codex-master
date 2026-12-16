@@ -47,18 +47,12 @@ from the_hive.fleet_home_broker_install_stage_v2 import (
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_home_broker_selection_v2 import (
     _lease_legacy_source,
+    _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
     _v1_stage_scope,
 )
-from the_hive.fleet_registry import (
-    MAX_DOCUMENT_BYTES,
-    FleetDynamicWorkerPrincipalV2,
-    FleetSnapshot,
-    FleetSnapshotV2,
-    worker_registry_row_digest,
-)
-from the_hive.fleet_registry_v2_migration import _canonical_bytes
+from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetSnapshot, FleetSnapshotV2
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     qualify_openai_canary_boot_units,
@@ -82,8 +76,7 @@ from the_hive.fleet_v1_boot_preparation import (
 )
 from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
-from the_hive.worker_spawn_ledger import SpawnPhase
-from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
 
 
 @contextmanager
@@ -91,7 +84,7 @@ def _require_installed_v1_selection(
     pid1_root: int,
     release: str,
     boot: str,
-    registry_sha256: str,
+    registry_sha256: str | None,
     stage: dict,
     *,
     publish: bool = False,
@@ -110,7 +103,7 @@ def _require_installed_v1_selection(
                 _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
             fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            legacy = _require_selected_v1_stage(
+            legacy, selected_sha256 = _require_selected_v1_stage(
                 install, receipts, owner, release, boot, registry_sha256, stage
             )
             read_legacy_source, admission_fd = locked.enter_context(
@@ -126,7 +119,7 @@ def _require_installed_v1_selection(
             except _InstallStageError:
                 root._fail("control2_boot_activation_selection_mismatch")
 
-        yield verify_legacy_source, legacy, admission_fd
+        yield verify_legacy_source, legacy, admission_fd, selected_sha256
 
 
 def _regular_pool_snapshot(
@@ -139,46 +132,12 @@ def _regular_pool_snapshot(
 ) -> FleetSnapshotV2:
     """Keep the original pool authority and admit only journaled Worker rows."""
     try:
-        snapshot = root._decode_pool_snapshot(raw)
-        if sha256(raw).hexdigest() == selected_sha256:
-            return snapshot
-
-        selected_generation = read_legacy().generation + 1
-        workers = tuple(
-            principal for principal in snapshot.runtime_principals
-            if type(principal) is FleetDynamicWorkerPrincipalV2
+        _regular_pool_base_bytes(
+            raw, selected_sha256, read_legacy,
+            lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
         )
-        selected = replace(
-            snapshot, generation=selected_generation,
-            runtime_principals=tuple(
-                principal for principal in snapshot.runtime_principals
-                if type(principal) is not FleetDynamicWorkerPrincipalV2
-            ),
-        )
-        if (
-            snapshot.generation <= selected_generation
-            or sha256(_canonical_bytes(selected)).hexdigest() != selected_sha256
-            or len({worker.ticket_id for worker in workers}) != len(workers)
-        ):
-            raise ValueError
-
-        ledger = _decode_state(registry._state._read_private_bytes_locked(
-            _LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES,
-        ))
-        intents = {intent.ticket_id: intent for intent in ledger.registry_intents if intent.principal_digest}
-        tickets = {ticket.ticket_id: ticket for ticket in ledger.tickets}
-        if not intents or any(
-            worker.ticket_id not in intents
-            or intents[worker.ticket_id].principal_digest != worker_registry_row_digest(worker)
-            or tickets[worker.ticket_id].phase not in {
-                SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED, SpawnPhase.RUNNING,
-                SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED, SpawnPhase.QUARANTINED,
-            }
-            for worker in workers
-        ):
-            raise ValueError
-        return snapshot
-    except (OSError, ValueError, RecursionError):
+        return root._decode_pool_snapshot(raw)
+    except (OSError, ValueError, RecursionError, _InstallStageError):
         root._fail(error_code)
 
 
@@ -408,10 +367,18 @@ def _qualify_installed_v1(
             pid1_root,
             expected_manifest_sha256,
             boot,
-            sha256(raw_registry).hexdigest(),
+            sha256(raw_registry).hexdigest() if queen_mcp_peer is not None else None,
             selected_stage,
-        ) as (_, legacy, _):
+        ) as (read_legacy, legacy, _, selected_sha256):
             legacy_admission = legacy.admission_lock_identity + legacy.owner
+            if queen_mcp_peer is None:
+                with registry._lease_current_snapshot() as current:
+                    if registry._read_bytes() != raw_registry or current != snapshot:
+                        root._fail("control2_regular_preparation_invalid")
+                    _regular_pool_snapshot(
+                        registry, raw_registry, selected_sha256, read_legacy,
+                        error_code="control2_regular_preparation_invalid",
+                    )
         if queen_mcp_peer is not None:
             if root.pidfs_identity(peer) != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode):
                 root._fail("control2_boot_activation_invalid")
@@ -507,12 +474,18 @@ def _qualify_installed_v1(
             release,
             initial.host_generation,
             snapshot.generation,
-            sha256(raw_registry).hexdigest(),
+            selected_sha256,
             pending.logical_principal_id,
         )
-        plan = root._read_approved_v1_pool_plan(
-            registry, binding, profile, deadline_ns=deadline_ns
-        )
+        if queen_mcp_peer is None:
+            with registry._lease_current_snapshot() as current:
+                if current != snapshot or registry._read_bytes() != raw_registry:
+                    root._fail("control2_regular_preparation_invalid")
+                plan = root._prepare_selected_v1_plan(current, binding.principal_id, profile)
+        else:
+            plan = root._read_approved_v1_pool_plan(
+                registry, binding, profile, deadline_ns=deadline_ns
+            )
         if (
             pending.codex_selection
             != root.AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
@@ -609,7 +582,7 @@ def publish_installed_v1_regular(
         _require_installed_v1_selection(
             pid1_root, scope.release_sha256, scope.boot_id, scope.registry_sha256,
             selected_stage, publish=True,
-        ) as (verify_legacy_source, legacy, admission_fd),
+        ) as (verify_legacy_source, legacy, admission_fd, _),
         registry._state.existing_pinned_locked(owner.lock_identity, exclusive=True, nonblocking=True),
     ):
         _require_pid1_state_owner(pid1_state, owner)
@@ -753,7 +726,7 @@ def publish_installed_v1_review(
         runtime_fd, runtime = held.enter_context(
             root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"])
         )
-        verify_legacy_source, legacy, _ = held.enter_context(
+        verify_legacy_source, legacy, _, _ = held.enter_context(
             _require_installed_v1_selection(
                 pid1_root, release_sha256, boot_id, scope.registry_sha256,
                 _v1_stage_scope(staged, profile, identity.mcs_pair),
@@ -940,7 +913,7 @@ def publish_installed_v1_boot(
             binding.registry_sha256,
             selected_stage,
             publish=True,
-        ) as (verify_legacy_source, legacy, admission_fd),
+        ) as (verify_legacy_source, legacy, admission_fd, _),
         _lease_matching_activation_registry(store, owner, binding),
     ):
         _require_pid1_state_owner(pid1_state, owner)
