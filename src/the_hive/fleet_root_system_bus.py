@@ -7,6 +7,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 import ctypes
+from enum import Enum
 from functools import partial
 from hashlib import sha256
 import json
@@ -1934,7 +1935,9 @@ class _Pid1StartObserver:
             _fail("pid1_unit_invalid")
         return str(path)
 
-    def _pre_unit(self, unit: str, deadline_ns: int) -> tuple[str, str | None]:
+    def _pre_unit(
+        self, unit: str, deadline_ns: int, *, managed_start: bool = False,
+    ) -> tuple[str, str | None]:
         path = self._get_unit(unit, deadline_ns)
         load_state = self._property(path, _UNIT_INTERFACE, "LoadState", deadline_ns)
         state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
@@ -1942,7 +1945,7 @@ class _Pid1StartObserver:
             type(load_state) is not dbus.String
             or load_state != "loaded"
             or type(state) is not dbus.String
-            or state != "inactive"
+            or (state != "inactive" and not (managed_start and state == "failed"))
         ):
             _fail("pid1_pre_state_invalid")
         invocation = _pid1_invocation(
@@ -2224,7 +2227,7 @@ class _Pid1StartObserver:
             referenced_unit = unit
             first_path = None
             for _ in range(2):
-                path, invocation = self._pre_unit(unit, deadline_ns)
+                path, invocation = self._pre_unit(unit, deadline_ns, managed_start=managed_start)
                 if managed_start and first_path is None:
                     prior_invocation_id = invocation
                 if invocation != prior_invocation_id:
@@ -2383,7 +2386,7 @@ class _Pid1StartObserver:
     def _require_referenced_pre_start(self, reference: _Pid1UnitReference) -> None:
         with self._read_bound_reference(reference) as deadline_ns:
             path, invocation = self._pre_unit(
-                reference.pre_start.unit_name, deadline_ns
+                reference.pre_start.unit_name, deadline_ns, managed_start=reference._managed_start,
             )
             if (
                 path != reference._path
@@ -2407,7 +2410,7 @@ class _Pid1StartObserver:
         result = self._property(path, _SERVICE_INTERFACE, "Result", deadline_ns)
         if (
             type(substate) is not dbus.String
-            or substate != "dead"
+            or (substate != "dead" and not (not require_success and substate == "failed"))
             or type(main_pid) is not dbus.UInt32
             or main_pid != 0
             or type(job) is not dbus.Struct
@@ -3452,7 +3455,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
                 ),
                 deadline_ns,
             )
-            return (state.active, state.substate) == ("inactive", "dead") and not state.job_present
+            return (state.active, state.substate) in {("inactive", "dead"), ("failed", "failed")} and not state.job_present
 
     @contextmanager
     def _current_selection(self, deadline_ns: int) -> Iterator[None]:
@@ -3595,6 +3598,10 @@ class _RootManagedAgentSession(_NonTransferable):
                 self.review_claimed = False
         finally:
             self._launch_resources.close()
+
+
+class _RegularPoolStartOutcome(Enum):
+    ADOPTED = "adopted"
 
 
 class _RootManagedPoolSessions:
@@ -5520,7 +5527,7 @@ class HomeBrokerControlService(dbus.service.Object):
             deadline: int,
             require_current: Callable[[], None],
             request_model: Callable[[RegularModelChallenge], bool],
-        ) -> bool:
+        ) -> bool | _RegularPoolStartOutcome:
             review = None
             review_cancelled = None
             if proof.review_assignment_id is not None:
@@ -5698,10 +5705,11 @@ class HomeBrokerControlService(dbus.service.Object):
                                     )
 
                                 session.collect_review = collect_review
+                            require_current()
                             sessions.adopt(account_id, account_reservation, session, principal)
                             adopted = True
                             account_releasable = True
-                            return True
+                            return _RegularPoolStartOutcome.ADOPTED
                         finally:
                             if not adopted:
                                 if type(session) is _RootManagedAgentSession:
@@ -5726,7 +5734,7 @@ class HomeBrokerControlService(dbus.service.Object):
     def run_regular_starts(
         self,
         helper: _Pid1UnitFileSpec,
-        start: Callable[..., bool],
+        start: Callable[..., bool | _RegularPoolStartOutcome],
         *,
         model_challenges: bool = False,
     ) -> None:
@@ -5874,6 +5882,7 @@ class HomeBrokerControlService(dbus.service.Object):
                         started = start(*args, request_model) if model_challenges else start(*args)
                         if started is True:
                             require_current()
+                        if started is True or started is _RegularPoolStartOutcome.ADOPTED:
                             result = _started_dynamic_teamlead_control2_result()
             except Exception as error:
                 _report_control2_failure(error)
