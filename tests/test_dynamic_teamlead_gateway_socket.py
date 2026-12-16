@@ -290,7 +290,9 @@ def test_regular_mcp_binding_is_current_and_cannot_request_a_local_probe(kernel_
         mcp._require_current_mcp(replace(binding, deadline_ns=1))
 
 
-@pytest.mark.parametrize("authorized, challenge_mode", [(True, None), (False, None), (True, "ready"), (True, "failed")])
+@pytest.mark.parametrize("authorized, challenge_mode", [
+    (True, None), (False, None), (True, "ready"), (True, "failed"), (True, "verify"),
+])
 def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
     kernel_peer, monkeypatch, authorized, challenge_mode,
 ):
@@ -326,14 +328,15 @@ def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
         assert deadline_ns == binding.deadline_ns
         calls.append("request Root")
         if challenge_mode is not None and not on_challenge(mcp.RegularModelChallenge(
-            proof.request_id, "gpt-6.2-sol", "a" * 64,
+            proof.request_id, "gpt-6.2-sol", "a" * 64, verify_only=challenge_mode == "verify",
         )):
             return {"schema_version": 2, "status": "unavailable"}
         return {"schema_version": 2, "status": "started", "reason_code": "none"}
 
-    def prepare_model(request_id, deadline_ns, *, model_id, backend_account_sha256):
+    def prepare_model(request_id, deadline_ns, *, model_id, backend_account_sha256, verify_only):
         assert challenge_mode is not None
         assert (request_id, model_id, backend_account_sha256) == (authorization.request_id, "gpt-6.2-sol", "a" * 64)
+        assert verify_only is (challenge_mode == "verify")
         assert monotonic_ns() < deadline_ns < binding.deadline_ns
         calls.append("prepare model evidence")
         if challenge_mode == "failed":

@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 
 from the_hive.dynamic_teamlead_root_ipc import (
+    RegularModelChallenge,
     RootControlExchangeOperations,
     SystemBusDynamicTeamleadStartControl,
 )
@@ -31,6 +32,15 @@ INVALID = {
     "status": "unavailable",
     "reason_code": "dynamic_teamlead_root_control_invalid",
 }
+
+
+@pytest.mark.parametrize("verify_only", [False, True])
+def test_regular_model_challenge_round_trips_the_verification_mode(verify_only):
+    challenge = RegularModelChallenge("1" * 32, "gpt-6.20-sol", "a" * 64, verify_only=verify_only)
+    encoded = challenge.encode()
+    assert RegularModelChallenge.decode(encoded) == challenge
+    with pytest.raises(ValueError):
+        RegularModelChallenge.decode(encoded + b" unexpected")
 
 
 class RecordingExchange:

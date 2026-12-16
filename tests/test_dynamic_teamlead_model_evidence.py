@@ -237,11 +237,16 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6.2-sol", "gpt-6.12-sol"])
-def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch, model_id):
+@pytest.mark.parametrize("verify_only", [False, True])
+def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch, model_id, verify_only):
     import subprocess
 
     account = "c" * 64
-    monkeypatch.setattr(model, "_snapshot", lambda _model_id: (None, True))
+    def snapshot(_model_id):
+        assert not verify_only, "verification must never enter the probe preparation path"
+        return None, True
+
+    monkeypatch.setattr(model, "_snapshot", snapshot)
     monkeypatch.setattr(
         model, "read_probe_gate", lambda: {"allowed": True, "reason_code": "ready"}
     )
@@ -259,5 +264,5 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     with pytest.raises(subprocess.CalledProcessError):
         model.prepare_start_model_evidence(
             "1" * 32, monotonic_ns() + 30 * 10**9,
-            model_id=model_id, backend_account_sha256=account,
+            model_id=model_id, backend_account_sha256=account, verify_only=verify_only,
         )

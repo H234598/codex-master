@@ -28,7 +28,9 @@ from .fleet_registry import (
     SecretState,
     is_dynamic_teamlead_sol_model,
 )
+from .selection.model_policy import gpt_model_version
 from .usage_snapshot import (
+    ModelInvocabilityV1,
     UsageEvidenceV2,
     current_account_quota,
     find_model_invocability,
@@ -164,12 +166,14 @@ def prepare_dynamic_teamlead(
     snapshot: object,
     request: object,
     profile_binding: object,
+    *,
+    allow_sol_revision: bool = False,
 ) -> DynamicTeamleadPlan:
     """Validate already-resolved dynamic Teamleiterin inputs without I/O.
 
     Account choice belongs to existing resolver/routing. This function only
-    verifies its result; it cannot fall back to a series, another account, or
-    another model.
+    verifies its result. Only the regular owner may supply a revision resolved
+    from current capability evidence or an existing managed thread receipt.
     """
 
     if type(snapshot) is not FleetSnapshotV2 or snapshot.schema_version != 2:
@@ -200,8 +204,8 @@ def prepare_dynamic_teamlead(
         or principal.lifecycle != "persistent"
         or principal.provider is not Provider.OPENAI_CHATGPT
         or principal.runner is not RunnerKind.CODEX_CLI
-        or type(principal.model) is not str
-        or principal.model != selected.model
+        or not is_dynamic_teamlead_sol_model(principal.model)
+        or (principal.model != selected.model and allow_sol_revision is not True)
         or type(principal.reasoning) is not str
         or principal.reasoning != selected.reasoning
     ):
@@ -212,26 +216,64 @@ def prepare_dynamic_teamlead(
     return DynamicTeamleadPlan(selected, binding, principal)
 
 
+def _usable_model_capability(capability: ModelInvocabilityV1) -> bool:
+    return (
+        capability.catalog_visible and capability.meter_visible
+        and capability.runner_invocable and capability.supported_in_api
+    )
+
+
+def _latest_attested_sol(
+    principal: FleetRuntimePrincipalV2, evidence: UsageEvidenceV2, now: datetime,
+) -> str:
+    model = principal.model
+    for row in evidence.model_invocability.capabilities:
+        if (
+            row.account_id != principal.profile_id or row.runner_id != "codex_cli"
+            or not is_dynamic_teamlead_sol_model(row.model_id)
+            or gpt_model_version(row.model_id) <= gpt_model_version(model)
+        ):
+            continue
+        capability = find_model_invocability(
+            evidence, account_id=principal.profile_id, model_id=row.model_id,
+            runner_id="codex_cli", now=now,
+        )
+        if capability is not None and _usable_model_capability(capability):
+            model = row.model_id
+    return model
+
+
 def rank_registered_teamleads(
     snapshot: FleetSnapshotV2,
     evidence: UsageEvidenceV2,
     *,
     now: datetime,
     allow_gpt1_sol_probe: bool,
+    prefer_latest_sol: bool = False,
+    resume_model: tuple[str, str] | None = None,
 ) -> tuple[DynamicTeamleadPlan, ...]:
     """Rank existing Sol principals by comparable, fresh weekly account quota."""
     ranked: list[tuple[float, DynamicTeamleadPlan]] = []
     for principal in snapshot.runtime_principals:
         if type(principal) is not FleetRuntimePrincipalV2 or not principal.enabled:
             continue
+        if resume_model is not None:
+            principal_id, model = resume_model
+            if principal.principal_id != principal_id:
+                continue
+        elif prefer_latest_sol and (principal.profile_id, principal.reasoning) == ("GPT1", "low"):
+            model = _latest_attested_sol(principal, evidence, now)
+        else:
+            model = principal.model
         try:
             plan = prepare_dynamic_teamlead(
                 snapshot,
                 DynamicTeamleadRequest(
                     principal.principal_id, principal.account_id, snapshot.generation,
-                    principal.model, principal.reasoning,
+                    model, principal.reasoning,
                 ),
                 ProfileBinding(principal.profile_id, principal.credential_binding_id),
+                allow_sol_revision=prefer_latest_sol or resume_model is not None,
             )
         except DynamicTeamleadError:
             continue
@@ -268,10 +310,7 @@ def rank_registered_teamleads(
                 or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
             ):
                 continue
-        elif not (
-            capability.catalog_visible and capability.meter_visible
-            and capability.runner_invocable and capability.supported_in_api
-        ):
+        elif not _usable_model_capability(capability):
             continue
         ranked.append((quota.weekly_remaining, plan))
     ranked.sort(key=lambda entry: (-entry[0], entry[1].principal.principal_id))

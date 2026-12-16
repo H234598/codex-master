@@ -3125,10 +3125,11 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
 
 @pytest.mark.parametrize("model_id", ["gpt-6-sol", "gpt-6.12-sol"])
 @pytest.mark.parametrize("failure", [
-    None, "already_attested", "drift", "model_denied", "quota_expired",
+    None, "already_attested", "attested_newer_sol", "newer_sol_account_mismatch",
+    "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict",
-    "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+    "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
     "review_demand_proof", "review_invalid_input",
@@ -3231,8 +3232,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     }
     resuming = failure in {
-        "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+        "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     }
+    upgraded = failure in {"attested_newer_sol", "newer_sol_account_mismatch", "resume_upgraded"}
+    selected_model = "gpt-6.20-sol" if upgraded else first.model
     proof = QueenStartAuthorization(
         "a" * 32, "queen", "repository", object(), monotonic_ns(),
         resume_thread_id=thread_id if resuming else None,
@@ -3268,9 +3271,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         plan = prepare_dynamic_teamlead(
             snapshot,
             DynamicTeamleadRequest(
-                first.principal_id, first.account_id, snapshot.generation, first.model, first.reasoning,
+                first.principal_id, first.account_id, snapshot.generation, selected_model, first.reasoning,
             ),
             system_bus.ProfileBinding(first.profile_id, first.credential_binding_id),
+            allow_sol_revision=True,
         )
         repository_id = "other-project" if failure == "resume_other_project" else proof.repository_id
         registry.bind_managed_thread(
@@ -3284,15 +3288,27 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         usage = replace(usage, model_invocability=replace(
             usage.model_invocability, capabilities=(
                 *usage.model_invocability.capabilities,
-                ModelInvocabilityV1("GPT1", first.model, "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT1", selected_model, "codex_cli", True, True, True, True),
             ),
         ))
 
     if (
         (deliver_review and failure not in {"review_demand_proof", "review_invalid_input"})
+        or upgraded
         or failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}
     ):
         publish_model()
+    if upgraded or failure in {"resume", "review_submitted"}:
+        challenger = "gpt-6.30-sol" if resuming else "gpt-6.3-sol"
+        usage = replace(usage, model_invocability=replace(
+            usage.model_invocability, capabilities=(
+                *usage.model_invocability.capabilities,
+                ModelInvocabilityV1("GPT1", challenger, "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT1", "gpt-9-sol", "codex_cli", True, True, True, False),
+                ModelInvocabilityV1("GPT1", "gpt-9-terra", "codex_cli", True, True, True, True),
+                ModelInvocabilityV1("GPT1", "gpt-8-sol", "different_runner", True, True, True, True),
+            ),
+        ))
 
     @contextmanager
     def reserve(plan, repository, _deadline):
@@ -3333,6 +3349,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         try:
             yield system_bus._RootRegistryAgentStartSource(
                 registry, plan.request, plan.profile_binding, pending, parent_fd, parent_pin,
+                allow_sol_revision=True,
             )
         finally:
             os.close(parent_fd)
@@ -3348,6 +3365,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert activity.host_generation == host.snapshot().host_generation
         assert host.snapshot().active_principals_or_agents == 1
         assert source._selection.agent_id == first.principal_id
+        assert source._selection.model == selected_model
+        if upgraded:
+            def read_bound_selection():
+                with source.lease_current_selection(deadline_ns=_deadline):
+                    return source.read_current_binding(deadline_ns=_deadline).codex_selection
+
+            with ThreadPoolExecutor(max_workers=1) as pool:
+                assert pool.submit(read_bound_selection).result(2) == AgentStartCodexSelection(
+                    selected_model, first.reasoning,
+                )
         started.append(source._profile.profile_id)
         if failure == "start_failed":
             return None
@@ -3411,12 +3438,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             system_bus._fail("root_review_project_input_invalid")
 
     def request_model(challenge):
-        assert challenge == system_bus.RegularModelChallenge(proof.request_id, first.model, "a" * 64)
+        assert challenge == system_bus.RegularModelChallenge(
+            proof.request_id, selected_model, "a" * 64, verify_only=upgraded,
+        )
         assert host.snapshot().active_leases_or_reservations == 1
         assert not ended
         if deliver_review:
             assert failure == "review_demand_proof" and review_input_checks == [thread_id]
         probes.append(challenge.request_id)
+        if challenge.verify_only:
+            return failure != "newer_sol_account_mismatch"
         if failure == "home_replaced_during_probe":
             replace_home()
         if failure != "probe_unpublished":
@@ -3454,7 +3485,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
                 assert call() is True
             with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
                 call()
-        elif failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
+        elif failure in {"drift", "model_denied", "quota_expired", "probe_unpublished", "newer_sol_account_mismatch"}:
             with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
                 call()
         elif failure in {"home_replaced", "home_replaced_during_probe"}:
@@ -3473,7 +3504,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
                 call()
         else:
-            assert call() is (failure in {None, "already_attested", "resume"})
+            assert call() is (failure in {None, "already_attested", "attested_newer_sol", "resume", "resume_upgraded"})
             if failure == "already_attested":
                 assert host.snapshot().active_principals_or_agents == 1
                 assert call() is False
@@ -3513,11 +3544,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return
-    assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
-    assert ended == ["GPT1"]
+    if failure in {"resume_other_project", "resume_missing_binding", "resume_missing_evidence"}:
+        assert not attempts and not ended and not runner_checks
+    elif resuming:
+        assert attempts == ended == ["GPT1"]
+    else:
+        assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
+        assert ended == ["GPT1"]
     assert probes == (
         [proof.request_id]
-        if failure in {
+        if upgraded or failure in {
             None, "probe_unpublished", "start_failed", "home_replaced_during_probe",
             "runner_busy_during_probe", "record_conflict",
         }
@@ -3525,20 +3561,21 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     )
     assert started == (
         ["GPT1"] if failure in {
-            None, "already_attested", "start_failed", "record_conflict", "resume",
+            None, "already_attested", "attested_newer_sol", "start_failed", "record_conflict",
+            "resume", "resume_upgraded",
         } else []
     )
     assert host.snapshot().active_leases_or_reservations == 0
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
-        [] if failure == "home_replaced"
+        [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_missing_evidence"}
         else [False, bool(probes)] if failure in {
-            None, "already_attested", "start_failed", "runner_busy_during_probe", "record_conflict",
-            "resume",
+            None, "already_attested", "attested_newer_sol", "start_failed", "runner_busy_during_probe", "record_conflict",
+            "resume", "resume_upgraded",
         }
         else [False]
     )
-    if failure in {None, "already_attested"}:
+    if failure in {None, "already_attested", "attested_newer_sol"}:
         assert thread_binding.stat().st_mode & 0o777 == 0o600
         assert json.loads(thread_binding.read_bytes()) == {
             "schema_version": 1,
@@ -3551,7 +3588,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             "profile_id": first.profile_id,
             "credential_binding_id": first.credential_binding_id,
             "home": {"dev": home_pin.dev, "ino": home_pin.ino, "mode": home_pin.mode},
-            "model": first.model,
+            "model": selected_model,
             "reasoning": first.reasoning,
         }
     elif failure == "record_conflict":

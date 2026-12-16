@@ -19,6 +19,7 @@ from the_hive.fleet_registry import (
     MAX_GENERATION,
     FleetSnapshotV2,
     fleet_document,
+    is_dynamic_teamlead_sol_model,
     normalize_fleet_document,
 )
 from the_hive.fleet_registry_v2_migration import (
@@ -156,13 +157,17 @@ def _decode_pool_snapshot(raw: bytes) -> FleetSnapshotV2:
     return snapshot
 
 
+def _managed_thread_path(thread_id: str) -> PurePosixPath:
+    if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+        raise ValueError
+    return PurePosixPath(f"managed-thread-{thread_id}.json")
+
+
 def _managed_thread_key(
     plan: DynamicTeamleadPlan, thread_id: str, repository_id: str, queen_id: str,
     home: DirectoryIdentity,
 ) -> tuple[PurePosixPath, dict[str, object]]:
-    if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
-        raise ValueError
-    return PurePosixPath(f"managed-thread-{thread_id}.json"), {
+    return _managed_thread_path(thread_id), {
         "schema_version": 1,
         "thread_id": thread_id,
         "repository_id": repository_id,
@@ -361,7 +366,9 @@ class RootFleetV2RegistryStore:
                 self._lock_identity, exclusive=True, nonblocking=True,
             ):
                 snapshot = _decode_pool_snapshot(self._read_bytes())
-                if prepare_dynamic_teamlead(snapshot, plan.request, plan.profile_binding) != plan:
+                if prepare_dynamic_teamlead(
+                    snapshot, plan.request, plan.profile_binding, allow_sol_revision=True,
+                ) != plan:
                     raise ValueError
                 payload = json.dumps(
                     {**scope, "registry_generation": snapshot.generation},
@@ -384,6 +391,28 @@ class RootFleetV2RegistryStore:
         except (OSError, ValueError):
             raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
 
+    def managed_resume_model(
+        self, thread_id: str, *, repository_id: str, queen_id: str,
+    ) -> tuple[str, str]:
+        """Find the model to rank, before the full account and Home receipt check."""
+        try:
+            relative = _managed_thread_path(thread_id)
+            with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=4096)
+            record = json.loads(raw, object_pairs_hook=_unique_registry_object)
+            if (
+                type(record) is not dict
+                or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+                or record.get("thread_id") != thread_id
+                or record.get("repository_id") != repository_id or record.get("queen_id") != queen_id
+                or type(record.get("principal_id")) is not str
+                or not is_dynamic_teamlead_sol_model(record.get("model"))
+            ):
+                raise ValueError
+            return record["principal_id"], record["model"]
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
+
     def require_managed_thread(
         self, plan: DynamicTeamleadPlan, *, thread_id: str, repository_id: str,
         queen_id: str, home: DirectoryIdentity,
@@ -392,7 +421,9 @@ class RootFleetV2RegistryStore:
         try:
             relative, scope = _managed_thread_key(plan, thread_id, repository_id, queen_id, home)
             with self._lease_current_snapshot() as snapshot:
-                if prepare_dynamic_teamlead(snapshot, plan.request, plan.profile_binding) != plan:
+                if prepare_dynamic_teamlead(
+                    snapshot, plan.request, plan.profile_binding, allow_sol_revision=True,
+                ) != plan:
                     raise ValueError
                 raw = self._state._read_private_bytes_locked(relative, max_bytes=4096)
                 record = json.loads(raw, object_pairs_hook=_unique_registry_object)

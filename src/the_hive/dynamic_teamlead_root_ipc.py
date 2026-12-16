@@ -24,7 +24,7 @@ _BUS_ID = re.compile(r"[0-9a-f]{32}")
 _UNIQUE_NAME = re.compile(r":[0-9]+\.[0-9]+")
 _MODEL_CHALLENGE = "model_evidence_required"
 _MODEL_ACK_PREFIX = b"\x04"
-_MODEL_CHALLENGE_LIMIT = 32 + 64 + _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH + 2
+_MODEL_CHALLENGE_LIMIT = 32 + 64 + _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH + 2 + len(" verify")
 _REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}")
 _ACCOUNT_DIGEST = re.compile(r"[0-9a-f]{64}")
 
@@ -34,22 +34,27 @@ class RegularModelChallenge:
     request_id: str
     model_id: str
     account_sha256: str
+    verify_only: bool = False
 
     def encode(self) -> bytes:
         if (
             not _REQUEST_ID.fullmatch(self.request_id)
             or not is_dynamic_teamlead_sol_model(self.model_id)
             or not _ACCOUNT_DIGEST.fullmatch(self.account_sha256)
+            or type(self.verify_only) is not bool
         ):
             raise ValueError("regular model challenge invalid")
-        return f"{self.request_id} {self.model_id} {self.account_sha256}".encode("ascii")
+        suffix = " verify" if self.verify_only else ""
+        return f"{self.request_id} {self.model_id} {self.account_sha256}{suffix}".encode("ascii")
 
     @classmethod
     def decode(cls, raw: bytes) -> RegularModelChallenge:
         if not 0 < len(raw) <= _MODEL_CHALLENGE_LIMIT:
             raise ValueError("regular model challenge invalid")
-        request, model, account = raw.decode("ascii").split(" ")
-        result = cls(request, model, account)
+        request, model, account, *mode = raw.decode("ascii").split(" ")
+        if mode not in ([], ["verify"]):
+            raise ValueError("regular model challenge invalid")
+        result = cls(request, model, account, verify_only=bool(mode))
         result.encode()
         return result
 

@@ -192,12 +192,20 @@ def prepare_start_model_evidence(
     *,
     model_id: str = LEGACY_START_SOL_MODEL,
     backend_account_sha256: str | None = None,
+    verify_only: bool = False,
 ) -> None:
     if not is_dynamic_teamlead_sol_model(model_id) or (
         backend_account_sha256 is None and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
     ):
         raise GatewaySocketError("start_model_unavailable")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if verify_only:
+        if backend_account_sha256 is None:
+            raise GatewaySocketError("start_model_unavailable")
+        _check_usage_evidence(
+            home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True,
+        )
+        return
     gate = read_probe_gate()
     if gate["reason_code"] in {"probe_stale", "probe_red"}:
         # A release transition can leave an older failed sample. Recheck once

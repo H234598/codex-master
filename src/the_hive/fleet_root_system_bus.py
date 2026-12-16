@@ -3376,6 +3376,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         parent_identity: DirectoryIdentity,
         *,
         runner_view: _Pid1UnitViewAttestation | None = None,
+        allow_sol_revision: bool = False,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
@@ -3386,6 +3387,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._parent_fd = parent_fd
         self._parent_identity = parent_identity
         self._runner_view = runner_view
+        self._allow_sol_revision = allow_sol_revision
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -3463,7 +3465,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
                 _fail("root_agent_start_selection_already_used")
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
-            plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
+            plan = prepare_dynamic_teamlead(
+                snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
+            )
             codex_selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
@@ -5477,14 +5481,19 @@ class HomeBrokerControlService(dbus.service.Object):
 
         def rank(
             candidate: DynamicTeamleadPlan | None = None,
+            *,
+            prefer_latest_sol: bool,
+            resume_model: tuple[str, str] | None,
         ) -> tuple[tuple[DynamicTeamleadPlan, ...], bool]:
             with registry._lease_current_snapshot() as snapshot:
                 evidence, now = read_usage(), datetime.now(UTC)
                 plans = rank_registered_teamleads(
-                    snapshot, evidence, now=now, allow_gpt1_sol_probe=True,
+                    snapshot, evidence, now=now, allow_gpt1_sol_probe=resume_model is None,
+                    prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
                 )
                 evidenced = candidate is not None and candidate in rank_registered_teamleads(
                     snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
+                    prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
                 )
                 return plans, evidenced
 
@@ -5509,7 +5518,14 @@ class HomeBrokerControlService(dbus.service.Object):
                 review_cancelled = self._regular_cancelled
                 if review_cancelled is None:
                     _fail("control2_ingress_unavailable")
-            initial, _ = rank()
+            resume = proof.resume_thread_id
+            resume_model = registry.managed_resume_model(
+                resume, repository_id=proof.repository_id, queen_id=proof.principal_id,
+            ) if resume is not None else None
+            rank_request = partial(
+                rank, prefer_latest_sol=resume is None and review is None, resume_model=resume_model,
+            )
+            initial, _ = rank_request()
             for plan in initial:
                 if review is not None and review.agent_id != plan.request.agent_id:
                     continue
@@ -5532,28 +5548,29 @@ class HomeBrokerControlService(dbus.service.Object):
                         source.require_prepared_home(deadline_ns=deadline)
                         if not source.idle_runner(self._host, deadline_ns=deadline):
                             continue
-                        resume = proof.resume_thread_id
                         if resume is not None:
                             registry.require_managed_thread(
                                 plan, thread_id=resume, repository_id=proof.repository_id,
                                 queen_id=proof.principal_id, home=source._binding.home,
                             )
-                        plans, evidenced = rank(plan)
+                        plans, evidenced = rank_request(plan)
                         if plan not in plans:
                             _fail("root_agent_start_selection_invalid")
                         require_current()
-                        if not evidenced:
-                            if resume is not None:
-                                return False
+                        if resume is not None and not evidenced:
+                            return False
+                        verify_revision = plan.request.model != plan.principal.model
+                        if not evidenced or verify_revision:
                             if review is not None:
                                 assert verify_review_input is not None
                                 verify_review_input(review, source._binding.codex_selection)
                                 require_current()
                             if not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
+                                verify_only=verify_revision,
                             )):
                                 _fail("root_agent_start_selection_invalid")
-                            _, evidenced = rank(plan)
+                            _, evidenced = rank_request(plan)
                             if not evidenced:
                                 _fail("root_agent_start_selection_invalid")
                             require_current()
@@ -7603,7 +7620,7 @@ def _serve_installed_regular_v1(
             with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
                 yield _RootRegistryAgentStartSource(
                     registry, request, profile, binding, home_fd, parent,
-                    runner_view=view,
+                    runner_view=view, allow_sol_revision=True,
                 )
 
         def observe_gateway(sender: str) -> GatewaySocketPeer:

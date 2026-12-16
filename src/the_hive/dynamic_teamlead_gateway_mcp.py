@@ -233,6 +233,7 @@ def _prepare_regular_model(challenge: RegularModelChallenge, deadline_ns: int) -
         prepare_start_model_evidence(
             challenge.request_id, deadline_ns, model_id=challenge.model_id,
             backend_account_sha256=challenge.account_sha256,
+            verify_only=challenge.verify_only,
         )
     except SubprocessError:
         raise GatewaySocketError("start_model_evidence_unavailable") from None
