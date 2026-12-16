@@ -6,11 +6,21 @@ import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
+from the_hive import fleet_v1_boot_owner, worker_spawn_ledger
+from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from the_hive.dynamic_worker_start import start_reserved_worker
+from the_hive.fleet_registry import (
+    AuthKind, FleetAccountV2, FleetSnapshot, LimitState, Provider, SecretState,
+    fleet_document, worker_registry_row_digest,
+)
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.hive.state import HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
 from the_hive.worker_resume import CapsuleGeneration, WorkerResumeCapsuleV2
@@ -449,6 +459,200 @@ def _ticket_authority(harness, ticket):
         "expected_fence_epoch": ticket.fence_epoch,
         "teamlead": harness.teamlead,
     }
+
+
+def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_root):
+    first = _build_harness()
+    second = _build_harness(request_id="second-request", principal_id="dw-" + "8" * 32)
+    third = _build_harness(request_id="third-request", principal_id="dw-" + "9" * 32)
+    workers = (first, second, third)
+    tickets = tuple(worker.ticket for worker in workers)
+    initial = replace(
+        first.backend.read(),
+        state_revision=LedgerRevision(sum(ticket.ledger_revision.value for ticket in tickets)),
+        tickets=tickets,
+    )
+    _write_private(state_root / _LEDGER, _encode_state(initial))
+    _write_private(state_root / "registry.json", _canonical_bytes(first.registry.snapshot))
+    state = _store(state_root)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+
+    def coordinate(worker):
+        ticket = worker.ledger.read(worker.ticket.request_id)
+        return worker.port.coordinate(ticket, worker.carrier)
+
+    interleaving = iter((second, third))
+
+    def commit_then_lose_ack(snapshot, *, expected_generation):
+        registry.commit_snapshot(snapshot, expected_generation=expected_generation)
+        coordinate(next(interleaving))
+        raise TimeoutError("lost registry acknowledgement after durable update")
+
+    for worker in workers:
+        worker.backend = state
+        worker.ledger = _ledger_on(state, worker)
+        worker.registry_port = worker.module._DynamicWorkerRegistryPortV1(
+            read_snapshot=registry.load,
+            compare_and_swap=commit_then_lose_ack if worker is first else registry.commit_snapshot,
+        )
+        worker.port = worker.restart_port()
+
+    receipt = coordinate(first)
+    assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
+        first.port.principal_id, second.port.principal_id,
+    )
+    assert first.port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+    assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
+        second.port.principal_id, third.port.principal_id,
+    )
+    assert {ticket.request_id: ticket.phase for ticket in _store(state_root).read().tickets} == {
+        first.ticket.request_id: SpawnPhase.ROLLED_BACK,
+        second.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
+        third.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
+    }
+
+
+@pytest.mark.parametrize(
+    "grant_outcome", [
+        "confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift",
+        "revoked_lease", "expired_lease", "revoked_during_grant", "prepare_denied",
+    ],
+)
+def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
+    state_root, monkeypatch, grant_outcome,
+):
+    harness = _durable_harness(state_root)
+    original = harness.registry.snapshot
+    _write_private(
+        state_root / "registry.json", json.dumps(fleet_document(harness.registry.snapshot)).encode(),
+    )
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    harness.registry_port = harness.module._DynamicWorkerRegistryPortV1(
+        read_snapshot=registry.load,
+        compare_and_swap=registry.commit_snapshot,
+    )
+    port = harness.restart_port()
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    receipt = port.coordinate(ticket, harness.carrier)
+    observer = _ledger_on(_store(state_root), harness)
+    reserved = registry.load()
+    assert observer.read(ticket.request_id).phase is SpawnPhase.REGISTRY_RESERVED
+    assert len(reserved.runtime_principals) == 1
+    (intent,) = _store(state_root).read().registry_intents
+    (worker,) = reserved.runtime_principals
+    assert intent.principal_digest == worker_registry_row_digest(worker)
+    if grant_outcome == "confirmed":
+        selected_sha256 = sha256(_canonical_bytes(original)).hexdigest()
+
+        def verify_regular_pool(snapshot):
+            with registry._state.existing_pinned_locked(registry._lock_identity, nonblocking=True):
+                return fleet_v1_boot_owner._regular_pool_snapshot(
+                    registry, _canonical_bytes(snapshot), selected_sha256,
+                    lambda: FleetSnapshot(1, original.generation - 1, (), ()),
+                    error_code="root_review_assignment_unavailable",
+                )
+
+        assert verify_regular_pool(reserved) == reserved
+        unselected_account = FleetAccountV2(
+            "new-account", "New account", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+            SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+            credential_binding_id="hmac-sha256:" + "f" * 64,
+        )
+        for unauthorized in (
+            replace(reserved, runtime_principals=(replace(worker, enabled=False),)),
+            replace(reserved, accounts=(unselected_account,)),
+        ):
+            with pytest.raises(fleet_v1_boot_owner.root.RootSystemBusError, match="root_review_assignment_unavailable"):
+                verify_regular_pool(unauthorized)
+
+    calls = []
+
+    def execute(bound):
+        assert bound is receipt
+        assert observer.read(ticket.request_id).phase is SpawnPhase.START_GRANTED
+        calls.append("start")
+
+    if grant_outcome == "store_error_before_write":
+        replace_private_bytes = harness.backend._state.replace_private_bytes
+
+        def fail_before_grant_write(relative_path, raw):
+            candidate = json.loads(raw)
+            if candidate["tickets"][0]["phase"] == "START_GRANTED" and not candidate["failure_journals"]:
+                raise OSError("the store failed before publishing the durable grant")
+            return replace_private_bytes(relative_path, raw)
+
+        monkeypatch.setattr(harness.backend._state, "replace_private_bytes", fail_before_grant_write)
+    elif grant_outcome in {"lost_acknowledgement", "registry_drift", "revoked_during_grant"}:
+        compare_and_swap = harness.backend.compare_and_swap
+
+        def intervene_at_grant(revision, replacement):
+            committed = compare_and_swap(revision, replacement)
+            if committed and replacement.tickets[0].phase is SpawnPhase.START_GRANTED and not replacement.failure_journals:
+                if grant_outcome == "lost_acknowledgement":
+                    raise OSError("the acknowledgement was lost after the durable write")
+                if grant_outcome == "revoked_during_grant":
+                    harness.allocator.revoke(receipt._attempt.lease_binding.lease, "revoked during grant")
+                else:
+                    registry.commit_snapshot(
+                        replace(reserved, generation=reserved.generation + 1, runtime_principals=()),
+                        expected_generation=reserved.generation,
+                    )
+            return committed
+
+        monkeypatch.setattr(harness.backend, "compare_and_swap", intervene_at_grant)
+
+    def unexpected_prepare(_bound):
+        pytest.fail("the same receipt entered preparation twice")
+
+    def unexpected_start(_bound):
+        pytest.fail("the same receipt entered native execution twice")
+
+    def replay():
+        return start_reserved_worker(
+            port, receipt, prepare=unexpected_prepare, execute=unexpected_start,
+        )
+
+    def prepare(bound):
+        assert bound is receipt
+        assert replay()["reason"] == "dynamic_worker_start_replay_denied"
+        with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+            port.compensate_not_started(receipt)
+        lease = bound._attempt.lease_binding.lease
+        if grant_outcome == "revoked_lease":
+            harness.allocator.revoke(lease, "test revocation during preparation")
+        if grant_outcome == "expired_lease":
+            class ExpiredClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return lease.expires_at_utc
+
+            monkeypatch.setattr(worker_spawn_ledger, "datetime", ExpiredClock)
+        return grant_outcome != "prepare_denied"
+
+    outcome = start_reserved_worker(port, receipt, prepare=prepare, execute=execute)
+    if grant_outcome == "prepare_denied":
+        assert outcome["status"] == "not_started"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.ROLLED_BACK
+        assert calls == []
+    elif grant_outcome != "confirmed":
+        assert outcome["status"] == "quarantined"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.QUARANTINED
+        assert calls == []
+    else:
+        assert outcome["status"] == "started"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.RUNNING
+        assert calls == ["start"]
+
+    assert replay()["reason"] == "dynamic_worker_start_replay_denied"
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        port.compensate_not_started(receipt)
+    expected_registry = (
+        replace(reserved, generation=reserved.generation + 1, runtime_principals=())
+        if grant_outcome in {"registry_drift", "prepare_denied"} else reserved
+    )
+    assert registry.load() == expected_registry
+    released = grant_outcome in {"revoked_lease", "revoked_during_grant", "prepare_denied"}
+    assert harness.adapter.releases == int(released)
 
 
 def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):

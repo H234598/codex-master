@@ -195,9 +195,17 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
     assert "private control detail" not in str(result)
 
 
-@pytest.mark.parametrize("installed", (False, True))
+@pytest.mark.parametrize(
+    ("installed", "selector"),
+    (
+        (False, {}),
+        (True, {}),
+        (True, {"resume_thread_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
+        (True, {"review_assignment_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
+    ),
+)
 def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
-    monkeypatch, installed
+    monkeypatch, installed, selector,
 ) -> None:
     events = []
     responses = []
@@ -222,7 +230,10 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
         yield request("dynamic_teamlead_start")
         yield request("dynamic_teamlead_start", 3, {"target": "v1"})
         yield request("agent_spawn_offers", 4)
-        yield request("dynamic_teamlead_start", 5)
+        yield request(
+            "dynamic_teamlead_start", 5,
+            selector,
+        )
         yield None
 
     sequence = messages()
@@ -244,7 +255,8 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
             return {"schema_version": 2, "status": "started", "reason_code": "none"}
 
     @contextmanager
-    def lease():
+    def lease(**options):
+        assert options == selector
         events.append("open")
         try:
             yield Control()
@@ -283,6 +295,31 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
         "status": "started",
         "reason_code": "none",
     }
+
+
+def test_queen_status_reports_role_only_for_a_verified_mcp_caller(monkeypatch) -> None:
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "queen_status", "arguments": {}},
+    }
+
+    def payload(response):
+        return json.loads(response["result"]["content"][0]["text"])
+
+    role = server_module._master_role_status("koenigin")
+    monkeypatch.setattr(server_module, "master_tool_access_status", lambda: role)
+    assert payload(server_module.handle_rpc(request)) == {
+        "state": "requires_context",
+        "raw_output": "not_returned",
+    }
+    response = server_module.handle_rpc(request, enforce_master_role=True)
+    assert payload(response) == {"state": "authorized", **role}
+
+    role = server_module._master_role_status(None)
+    response = server_module.handle_rpc(request, enforce_master_role=True)
+    assert response["result"]["isError"]
 
 
 def test_serve_mcp_releases_prepared_control_after_io_failure(monkeypatch) -> None:

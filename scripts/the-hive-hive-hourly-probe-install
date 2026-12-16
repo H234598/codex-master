@@ -188,6 +188,11 @@ _RUNTIME_IMAGE_FILES = (
         0o755,
     ),
     (
+        "scripts/install-the-hive-resource-scope-gate",
+        "bin/install-the-hive-resource-scope-gate",
+        0o755,
+    ),
+    (
         "scripts/the-hive-hook-abi-v1-install",
         "bin/the-hive-hook-abi-v1-install",
         0o755,
@@ -200,6 +205,11 @@ _RUNTIME_IMAGE_FILES = (
     ("codex-agent-classes.json", "codex-agent-classes.json", 0o644),
     ("codex-agent-pool.json", "codex-agent-pool.json", 0o644),
     ("codex-model-policy.json", "codex-model-policy.json", 0o644),
+    (
+        "systemd/the-hive-native-mcp.service",
+        "systemd/the-hive-native-mcp.service",
+        0o644,
+    ),
     (
         "systemd/user/the-hive-resource-monitor.service",
         "systemd/user/the-hive-resource-monitor.service",

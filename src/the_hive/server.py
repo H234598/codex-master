@@ -13,7 +13,7 @@ import contextlib
 import contextvars
 import ctypes
 import datetime as _dt
-from dataclasses import dataclass, field as dataclass_field, replace as dataclass_replace
+from dataclasses import asdict, dataclass, field as dataclass_field, replace as dataclass_replace
 import errno
 import functools
 import fcntl
@@ -66,6 +66,12 @@ from the_hive.mcp_runtime_surface import (
 )
 
 from the_hive import __version__
+from the_hive.native_mcp_observation import (
+    NATIVE_OBSERVATION_METHOD,
+    current_local_native_observer,
+    local_native_observation,
+    serve_observation_stream,
+)
 from the_hive.fleet_home_v2_cutover import (
     FleetHomeV2AuthorityPort,
     FleetHomeV2CutoverError,
@@ -80,6 +86,7 @@ from the_hive.admin_contracts import (
     ADMIN_OPERATION_METADATA,
 )
 from the_hive.native_registry import (
+    NATIVE_AGENT_LOAD_TARGET_FIELDS,
     NATIVE_SPAWN_TOOL_NAMES,
     RegistryByteBudgetError,
     held_registry_encoding,
@@ -242,9 +249,12 @@ from the_hive.fleet_migration_apply import (
 from the_hive.fleet_migration_materialization import MemberIdAllocation
 from the_hive.fleet_codex_system_cache import (
     CodexSystemCacheError,
+    CodexSystemCacheProof,
     codex_system_cache_digest,
     codex_system_cache_state,
+    is_known_replacement_cache_tree,
     native_codex_payload_digest,
+    require_vendor_codex_payload,
 )
 from the_hive.fleet_inplace import (
     CodexCommonUpdate,
@@ -330,7 +340,7 @@ from the_hive.agent_resolver import (
     validate_canonical_agent_tuple,
 )
 from the_hive.hive.admission import create_assignment_admission
-from the_hive.hive.authority import AuthorityEngine, DelegationGrant
+from the_hive.hive.authority import SPECIALIST_EXECUTION_CAPABILITY, AuthorityEngine, DelegationGrant
 from the_hive.hive.cli import add_hive_cli_parsers, run_hive_cli
 from the_hive.hive.dispatch import (
     AssignmentIntent,
@@ -397,9 +407,17 @@ from the_hive.selection_service import SelectionRequest, SelectionService
 from the_hive.hive.types import TaskComplexity
 
 if TYPE_CHECKING:
+    from socket import socket as Socket
+
     from the_hive.admin_contracts import AdminPrincipalV1
     from the_hive.admin_service import MasterjetControlService
     from the_hive.admin_socket import AdminSocketClient
+    from the_hive.dynamic_pool import DynamicPoolInventoryV1
+    from the_hive.hive.principals import Principal
+    from the_hive.native_codex_payload import NativeCodexPayload
+    from the_hive.native_owner_witness import NativeLaunchRegistrar, NativeMcpRequester
+    from the_hive.queen_role import QueenProcessBinding
+    from the_hive.usage_snapshot import PoolAuthorityV2
 
 
 STATE_ROOT = Path(
@@ -580,6 +598,82 @@ def _service_tier_for_agent(agent: str) -> str:
     except (AgentError, tomllib.TOMLDecodeError):
         return "default"
     return "flex" if tier == "flex" else "default"
+
+
+def _native_assignment_write_roots(
+    cwd: Path, declared_paths: tuple[str, ...], *,
+    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+) -> tuple[tuple[str, int, int, str], ...]:
+    """Resolve exact write roots relative to one opened, verified worktree."""
+    import errno
+
+    if not declared_paths:
+        raise AgentError("native_assignment_filesystem_scope_missing")
+    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    roots: list[tuple[str, int, int, str]] = []
+    try:
+        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
+        try:
+            base = os.fstat(fd)
+            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
+                raise AgentError("native_assignment_worktree_changed")
+            for raw in declared_paths:
+                relative = PurePosixPath(raw)
+                path = cwd / relative
+                if (
+                    not raw or not raw.isprintable() or relative.is_absolute()
+                    or ".." in relative.parts or relative.as_posix() != raw
+                    or any(character in str(path) for character in "*?[]")
+                ):
+                    raise AgentError("native_assignment_filesystem_path_invalid")
+                current = os.dup(fd)
+                try:
+                    for index, part in enumerate(relative.parts):
+                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+                        child = os.open(part, component_flags, dir_fd=current)
+                        os.close(current)
+                        current = child
+                    opened = os.fstat(current)
+                    if stat_module.S_ISDIR(opened.st_mode):
+                        kind = "directory"
+                    elif stat_module.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
+                        kind = "file"
+                    else:
+                        raise AgentError("native_assignment_filesystem_target_type")
+                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
+                finally:
+                    os.close(current)
+        finally:
+            os.close(fd)
+    except OSError as exc:
+        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
+            raise AgentError("native_assignment_filesystem_directory_required") from exc
+        raise AgentError("native_assignment_filesystem_path_unavailable") from exc
+    return tuple(dict.fromkeys(roots))
+
+
+def _native_assignment_scope_args(
+    cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str], *,
+    roots: tuple[tuple[str, int, int, str], ...] | None = None,
+) -> list[str]:
+    """Translate the admitted write scope without widening a filesystem grant."""
+    observed = _native_assignment_write_roots(cwd, declared_paths)
+    if roots is not None and roots != observed:
+        raise AgentError("native_assignment_write_roots_changed")
+    grants = [f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed]
+    suffix = ["--yolo", "-s", "danger-full-access", "--search"]
+    if legacy_args[-len(suffix):] != suffix:
+        raise AgentError("native_assignment_filesystem_argv_unrecognized")
+    permissions = 'permissions={hive-assignment={extends=":read-only",filesystem={'
+    permissions += ",".join(dict.fromkeys(grants)) + "}}}"
+    return [
+        *legacy_args[:-len(suffix)], "--search",
+        "-c", 'approval_policy="never"',
+        "-c", 'cli_auth_credentials_store="file"',
+        "-c", 'default_permissions="hive-assignment"',
+        "-c", permissions,
+        "-c", "features.use_legacy_landlock=false",
+    ]
 
 
 def require_agent_service_tier_transport(agent: str, service_tier: str) -> None:
@@ -1394,12 +1488,14 @@ class ResourceEvidenceOperatorViewV2:
 
 
 def _adopt_original_native_source(original, native_owner, admission, *, lease, resources,
-                                 lifecycle, reference_id, producer=None):
+                                 lifecycle, reference_id, producer=None, auth_sha256=None, write_roots=None):
     """Return a rejected handoff on its caller; adopted inputs use the dispatcher."""
     try:
         native_owner.adopt_native_original(
             original, admission, lease=lease, resources=resources,
             lifecycle=lifecycle, reference_id=reference_id, producer=producer,
+            **({"auth_sha256": auth_sha256} if auth_sha256 is not None else {}),
+            **({"write_roots": write_roots} if write_roots is not None else {}),
         )
     except BaseException:
         with native_owner._lock:
@@ -1452,6 +1548,11 @@ _RESOURCE_GATE_RUNTIME_TYPED_G5: contextvars.ContextVar[
     tuple[CgroupProfileV1, SystemdUserCgroupAdapter] | bool | None
 ] = contextvars.ContextVar("codex_master_resource_gate_typed_g5", default=None)
 _NATIVE_LAUNCH_INPUTS = contextvars.ContextVar("native-launch-inputs", default=None)
+# None is direct stdio MCP. An empty tuple is a supervised server with no
+# original requester, which must remain on the sterile surface.
+_SUPERVISED_MCP_REQUESTER: contextvars.ContextVar[
+    tuple[NativeMcpRequester, Socket] | tuple[()] | None
+] = contextvars.ContextVar("supervised-mcp-requester", default=None)
 
 
 @contextlib.contextmanager
@@ -2927,9 +3028,10 @@ def normalized_compare_path(path: Path) -> Path:
         return expanded.absolute()
 
 
-def codex_home_context() -> dict[str, Any]:
+def codex_home_context(*, inventory: InventorySnapshot | None = None) -> dict[str, Any]:
     raw_codex_home = os.environ.get("CODEX_HOME")
-    classification = classify_codex_home(raw_codex_home)
+    classification = (classify_codex_home(raw_codex_home, inventory=inventory)
+                      if inventory is not None else classify_codex_home(raw_codex_home))
 
     return {
         "name": "codex_home_context",
@@ -2943,7 +3045,9 @@ def codex_home_context() -> dict[str, Any]:
     }
 
 
-def classify_codex_home(raw_codex_home: str | None) -> dict[str, Any]:
+def classify_codex_home(
+    raw_codex_home: str | None, *, inventory: InventorySnapshot | None = None,
+) -> dict[str, Any]:
     active_home = (
         Path(raw_codex_home).expanduser() if raw_codex_home else Path.home() / ".codex"
     )
@@ -2951,7 +3055,8 @@ def classify_codex_home(raw_codex_home: str | None) -> dict[str, Any]:
     default_home_cmp = normalized_compare_path(Path.home() / ".codex")
 
     matched_agent = None
-    inventory = current_agent_inventory()
+    if inventory is None:
+        inventory = current_agent_inventory()
     for agent in inventory.agent_ids:
         cfg = agent_config(agent, inventory)
         if active_home_cmp == normalized_compare_path(cfg["home"]):
@@ -3619,6 +3724,20 @@ def active_codex_home_path() -> Path:
     )
 
 
+def _is_codex_usage_profile_home(codex_home: Path) -> bool:
+    raw = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+    declared = Path(os.path.abspath(raw))
+    roots = (CODEX_USAGE_PROFILES_ROOT, Path.home() / ".local/share/codex-usage/profiles")
+    return any(declared.is_relative_to(Path(os.path.abspath(root)))
+               or codex_home.is_relative_to(normalized_compare_path(root)) for root in roots)
+
+
+def _is_isolated_queen_home(codex_home: Path) -> bool:
+    from the_hive.queen_runtime import DEFAULT_QUEEN_HOME_ROOT
+
+    return codex_home.is_relative_to(normalized_compare_path(DEFAULT_QUEEN_HOME_ROOT))
+
+
 def teamleader_principal_digest(codex_home: Path) -> str:
     normalized = normalized_compare_path(codex_home)
     material = b"codex-master-teamleader-v1\0" + os.fsencode(str(normalized))
@@ -3762,6 +3881,10 @@ def _migrate_legacy_principals(
 def enroll_current_teamleader() -> dict[str, Any]:
     assert_install_context_allows_master_registration()
     codex_home = active_codex_home_path()
+    if _is_codex_usage_profile_home(codex_home):
+        raise AgentError("queen_registration_requires_isolated_home")
+    if _is_isolated_queen_home(codex_home):
+        raise AgentError("queen_registration_requires_process_proof")
     ensure_private_dir(codex_home)
     try:
         home_stat = codex_home.lstat()
@@ -3867,6 +3990,7 @@ def managed_home_in_process_ancestry(
     *,
     start_pid: int | None = None,
     proc_root: Path = Path("/proc"),
+    inventory: InventorySnapshot | None = None,
 ) -> bool | None:
     pid = os.getppid() if start_pid is None else start_pid
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
@@ -3895,39 +4019,138 @@ def managed_home_in_process_ancestry(
         if env is None:
             return None
         configured_home = env.get("CODEX_HOME")
-        if (
-            configured_home
-            and classify_codex_home(configured_home)["home_kind"]
-            == "managed_agent_home"
-        ):
-            return True
+        if configured_home:
+            classification = (
+                classify_codex_home(configured_home, inventory=inventory)
+                if inventory is not None else classify_codex_home(configured_home)
+            )
+            if classification["home_kind"] == "managed_agent_home":
+                return True
         if parent <= 0:
             return False
         pid = parent
     return None
 
 
+def read_supervised_mcp_requester_home(
+    proof: NativeMcpRequester, connection: Socket,
+) -> Path | None:
+    """Resolve the live peer's effective Codex home, without granting a role."""
+    from the_hive.native_original import NativeBindingError
+    from the_hive.native_owner_witness import NativeMcpRequester
+
+    if type(proof) is not NativeMcpRequester or proof.process.uid != os.geteuid():
+        return None
+    try:
+        proof.revalidate(connection)
+        caller = read_proc_environ(Path("/proc") / str(proof.process.pid))
+        if caller is None:
+            return None
+        raw_home = caller.get("CODEX_HOME")
+        if raw_home:
+            candidate = Path(raw_home)
+        else:
+            peer_base = caller.get("HOME") or pwd.getpwuid(proof.process.uid).pw_dir
+            candidate = Path(peer_base) / ".codex"
+        proof.revalidate(connection)
+        if candidate.is_absolute():
+            return candidate
+    except (NativeBindingError, OSError, KeyError):
+        pass
+    return None
+
+
+def _supervised_mcp_home(
+    proof: NativeMcpRequester, connection: Socket, *, inventory: InventorySnapshot,
+) -> tuple[Path, bool] | None:
+    from the_hive.native_original import NativeBindingError
+
+    peer_home = read_supervised_mcp_requester_home(proof, connection)
+    if peer_home is None:
+        return None
+    try:
+        active_home = active_codex_home_path()
+        if normalized_compare_path(peer_home) != active_home:
+            return None
+        ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid, inventory=inventory)
+        proof.revalidate(connection)
+        if ancestry is not None and active_codex_home_path() == active_home:
+            return active_home, ancestry
+    except (NativeBindingError, OSError, KeyError):
+        pass
+    return None
+
+
+def _queen_process_role_for_mcp(
+    home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
+) -> QueenProcessBinding | None:
+    from the_hive.native_original import NativeBindingError
+    from the_hive.native_owner_dispatch import current_native_owner
+    from the_hive.queen_role import queen_binding_token, read_published_queen_binding, read_queen_process_role
+
+    if requester is None:
+        return read_queen_process_role(home)
+    proof, connection = requester
+    try:
+        proof.revalidate(connection)
+        relay = proof.process.pid
+        parent = int(read_proc_status(Path("/proc") / str(relay)).get("PPid", "0"))
+        registrar = current_native_owner().registrar
+        binding = read_published_queen_binding(home, pid=parent) if parent > 1 and registrar else None
+        if binding is None or not registrar.observe_queen_binding(relay, queen_binding_token(home, binding)):
+            return None
+        proof.revalidate(connection)
+        return binding
+    except (NativeBindingError, OSError, RuntimeError, ValueError):
+        return None
+
+
 def master_tool_access_status() -> dict[str, Any]:
-    context = codex_home_context()
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    home = active_codex_home_path()
+    if _is_isolated_queen_home(home):
+        peer_home = read_supervised_mcp_requester_home(*requester) if requester else home
+        role = (
+            "koenigin" if peer_home is not None and normalized_compare_path(peer_home) == home
+            and not _is_codex_usage_profile_home(home) and not _is_codex_usage_profile_home(peer_home)
+            and _queen_process_role_for_mcp(home, requester) else None
+        )
+        return _master_role_status(role)
+
+    inventory = effective_observation_inventory()[0] if requester else None
+    bound = _supervised_mcp_home(*requester, inventory=inventory) if requester and inventory is not None else None
+    if requester is not None and bound is None:
+        # The registrar attests new native processes, not the MCP caller.
+        return _master_role_status(None)
+    context = codex_home_context(inventory=inventory) if inventory is not None else codex_home_context()
     principal_class: str | None = None
-    ancestry_managed = managed_home_in_process_ancestry()
-    digest = teamleader_principal_digest(active_codex_home_path())
-    record = read_hive_principals().get(digest)
+    active_home, ancestry_managed = (
+        bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
+    )
+    if active_home != home:
+        return _master_role_status(None)
+    record = read_hive_principals().get(teamleader_principal_digest(active_home))
     if record is not None:
         if context["home_kind"] == "managed_agent_home":
             matched_agent = context.get("matched_agent")
             if (
                 record.get("class") == "teamleiterin"
+                and (bound is None or ancestry_managed is True)
                 and isinstance(matched_agent, str)
                 and record.get("agent_id") == matched_agent
             ):
                 principal_class = "teamleiterin"
         elif (
-            ancestry_managed is False
-            and record.get("class") == "koenigin"
+            record.get("class") == "koenigin"
             and record.get("agent_id") is None
+            and not _is_codex_usage_profile_home(active_home)
+            and ancestry_managed is False
         ):
             principal_class = "koenigin"
+    return _master_role_status(principal_class)
+
+
+def _master_role_status(principal_class: str | None) -> dict[str, Any]:
     authorized = principal_class is not None
     visible_tool_count = (
         len(
@@ -6869,21 +7092,13 @@ def _verify_original_native_project(original, effect: dict) -> None:
         raise AgentError("native_effect_project_changed") from exc
 
 
-def _reserve_original_native_effect(original, lease: UseLease, target: dict,
-                                    view: dict, instance: str,
-                                    revalidate_resume: Callable[[], None] | None = None) -> str:
-    """Capacity reservation by the existing owner after original-source checks.
+def _native_effect_target_binding(target: dict) -> str:
+    return hashlib.sha256(json.dumps(
+        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
+        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
-    This is not an alternate hook ABI. It is called only by the executing
-    admission runtime holding the original G5 handles; wire fields alone never
-    reach it. Legacy hook reservations and unknown references stay protected.
-    """
-    from the_hive.native_original import NativeOriginal
-    import hashlib
 
-    if type(original) is not NativeOriginal or type(lease) is not UseLease:
-        raise AgentError("native_original_unavailable")
-    original.verify_running()
+def _validate_original_native_effect_environment(original, target: dict, view: dict) -> None:
     effect = target["effective_environment"]
     if (type(effect) is not dict
             or set(effect) != {"model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url"}
@@ -6906,10 +7121,178 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                    or type(item.get("shell")) is not dict
                    for key, item in executors.items())):
         raise AgentError("native_effect_executor_view_unresolved")
-    target_binding = hashlib.sha256(json.dumps(
-        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
     _verify_original_native_project(original, effect)
+
+
+def _native_early_effect_is_load(tool: str) -> bool:
+    return tool in NATIVE_AGENT_LOAD_TARGET_FIELDS or _native_tool_name_matches(tool, "send_input")
+
+
+def _committed_original_effect_child(rows, thread_id: str, *, instance: str,
+                                     lease_session: str) -> dict | None:
+    matches = [row for row in rows if row.get("kind") == "native_original"
+               and row.get("thread_id") == thread_id]
+    if len(matches) != 1:
+        return None
+    row = matches[0]
+    if (row.get("instance") == instance and row.get("parent_session_id") == lease_session
+            and row.get("phase") == "committed"):
+        return row
+    return None
+
+
+def _native_early_effect_requests_checkpoint(tool: str, arguments: dict) -> bool:
+    if _native_tool_name_matches(tool, "spawn_agent"):
+        return arguments.get("fork_context") is True
+    turns = arguments.get("fork_turns")
+    mode = (turns.strip().lower() or "all") if isinstance(turns, str) else "all"
+    number = mode.removeprefix("+")
+    digits = number.lstrip("0")
+    legacy_nonzero = (number.isascii() and number.isdecimal() and 0 < len(digits) <= 20
+                      and int(digits) <= 2**64 - 1)
+    return (arguments.get("fork_context") is None and (turns is None or isinstance(turns, str))
+            and (mode == "all" or legacy_nonzero))
+
+
+def _validate_native_early_effect_checkpoint(target: dict, tool: str, arguments: dict, *,
+                                             root_thread: str, invoking_thread: str) -> bool:
+    thread = target["thread_id"]
+    if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
+        raise AgentError("native_early_effect_checkpoint_unbound")
+    if not _native_early_effect_requests_checkpoint(tool, arguments):
+        raise AgentError("native_early_effect_checkpoint_not_requested")
+    if thread != root_thread:
+        return False
+    if target["agent_path"] not in {None, "/root"}:
+        raise AgentError("native_early_effect_path_unbound")
+    return True
+
+
+def _native_early_effect_delivery_matches(reference: str, target: dict, invoking_thread: str,
+                                          caller: dict | None) -> bool:
+    try:
+        return str(uuid.UUID(reference)) == target["thread_id"]
+    except ValueError:
+        path = target["agent_path"]
+        if reference.startswith("/"):
+            return path == reference
+        if type(path) is not str or (prefix := path.removesuffix("/" + reference)) == path:
+            return False
+        # The child's bound path must resolve relative to the bound caller path.
+        if caller is None:
+            return prefix == "/root"
+        return caller.get("target_binding") == _native_effect_target_binding(
+            {"thread_id": invoking_thread, "agent_path": prefix}
+        )
+
+
+def _validate_native_early_effect_recipient(target: dict, tool: str, arguments: dict, *,
+                                            root_thread: str, invoking_thread: str,
+                                            caller: dict | None) -> bool:
+    reference = arguments.get("target")
+    if type(reference) is not str or not reference.strip() or not reference.isprintable():
+        raise AgentError("native_early_effect_recipient_unbound")
+    if _native_tool_name_matches(tool, "send_input"):
+        try:
+            matches = str(uuid.UUID(reference)) == target["thread_id"]
+        except ValueError:
+            matches = False
+        if not matches or (target["operation"] == "interrupt" and arguments.get("interrupt") is not True):
+            raise AgentError("native_early_effect_recipient_unbound")
+        return False
+    if (target["operation"] != "deliver" or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) != "target"
+            or not _native_early_effect_delivery_matches(reference, target, invoking_thread, caller)):
+        raise AgentError("native_early_effect_recipient_unbound")
+    return (target["thread_id"] == root_thread and target["agent_path"] == "/root"
+            and tool in {"send_message", "collaborationsend_message", "collaboration__send_message"})
+
+
+def _validate_original_early_effect_target(target: dict, view: dict, *, root_thread: str,
+                                          lease_session: str, invoking_thread: str,
+                                          instance: str, rows) -> None:
+    """Bind every preliminary mutation to the live original and its own thread."""
+    operation, thread = target["operation"], target["thread_id"]
+    tool, arguments = view.get("original_tool"), view.get("original_input")
+    if type(tool) is not str or type(arguments) is not dict:
+        raise AgentError("native_early_effect_tool_unbound")
+    caller = None
+    if invoking_thread != root_thread:
+        caller = _committed_original_effect_child(
+            rows, invoking_thread, instance=instance, lease_session=lease_session,
+        )
+        if caller is None:
+            raise AgentError("native_early_effect_caller_unbound")
+    if operation == "checkpoint":
+        if _validate_native_early_effect_checkpoint(
+            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+        ):
+            return
+    elif operation == "evict":
+        if thread in {root_thread, invoking_thread} or not (
+            tool in NATIVE_SPAWN_TOOL_NAMES or _native_early_effect_is_load(tool)
+        ):
+            raise AgentError("native_early_effect_eviction_unbound")
+    elif operation in {"deliver", "interrupt"}:
+        if _validate_native_early_effect_recipient(
+            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+            caller=caller,
+        ):
+            return
+    else:
+        raise AgentError("native_early_effect_operation")
+    row = _committed_original_effect_child(rows, thread, instance=instance, lease_session=lease_session)
+    if row is None or row.get("target_binding") != _native_effect_target_binding(target):
+        raise AgentError("native_early_effect_target_unbound")
+
+
+def _authorize_original_early_effect(original, lease: UseLease, target: dict, view: dict,
+                                     instance: str, root_thread: str, invoking_thread: str,
+                                     revalidate_resume: Callable[[], None] | None) -> None:
+    """Revalidate ancillary effects without minting agent-capacity reservations."""
+    from the_hive.native_original import NativeOriginal
+
+    if type(original) is not NativeOriginal or type(lease) is not UseLease:
+        raise AgentError("native_original_unavailable")
+    original.verify_running()
+    _validate_original_native_effect_environment(original, target, view)
+    with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
+        if lease not in lifecycle.snapshot().active_uses:
+            raise AgentError("native_original_lease_fenced")
+        with native_agent_registry_lock():
+            registry, state = _read_native_agent_registry()
+            if state != "ready":
+                raise AgentError("native_original_registry_unavailable")
+            _validate_original_early_effect_target(
+                target, view, root_thread=root_thread, lease_session=lease.session_id,
+                invoking_thread=invoking_thread,
+                instance=instance, rows=registry["reservations"],
+            )
+        if (_native_early_effect_is_load(view["original_tool"])
+                or (target["operation"] == "evict"
+                    and _native_tool_name_matches(view["original_tool"], "send_input"))):
+            if revalidate_resume is None:
+                raise AgentError("native_resume_temporary_producer_unavailable")
+            revalidate_resume()
+
+
+def _reserve_original_native_effect(original, lease: UseLease, target: dict,
+                                    view: dict, instance: str,
+                                    revalidate_resume: Callable[[], None] | None = None, *,
+                                    root_thread: str | None = None,
+                                    invoking_thread: str | None = None) -> str:
+    """Capacity reservation by the existing owner after original-source checks.
+
+    This is not an alternate hook ABI. It is called only by the executing
+    admission runtime holding the original G5 handles; wire fields alone never
+    reach it. Legacy hook reservations and unknown references stay protected.
+    """
+    from the_hive.native_original import NativeOriginal
+
+    if type(original) is not NativeOriginal or type(lease) is not UseLease:
+        raise AgentError("native_original_unavailable")
+    original.verify_running()
+    _validate_original_native_effect_environment(original, target, view)
+    target_binding = _native_effect_target_binding(target)
     require_resource_capacity_preflight(operation="native_spawn")
     with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
         if lease not in lifecycle.snapshot().active_uses:
@@ -6925,6 +7308,21 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
             registry, state = _read_native_agent_registry()
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
+            if target["operation"] == "reload":
+                original_tool = view.get("original_tool")
+                if (root_thread is None or invoking_thread is None
+                        or target["thread_id"] in {root_thread, invoking_thread}
+                        or type(original_tool) is not str
+                        or (NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"
+                            and not _native_tool_name_matches(original_tool, "send_input"))):
+                    raise AgentError("native_reload_original_unbound")
+                # Reload can only prepare the same registered recipient as the
+                # following delivery. Reuse its absolute/relative target proof.
+                _validate_original_early_effect_target(
+                    target | {"operation": "deliver"}, view, root_thread=root_thread,
+                    invoking_thread=invoking_thread, lease_session=lease.session_id,
+                    instance=instance, rows=registry["reservations"],
+                )
             for row in registry["reservations"]:
                 if (row.get("kind") == "native_original"
                         and row.get("thread_id") == target["thread_id"]):
@@ -10128,6 +10526,33 @@ def _managed_codex_native_path(
     return native, _managed_codex_native_snapshot(native)
 
 
+def _require_managed_codex_replacement_source(configured: Path, protected_path: Path) -> None:
+    """A Root-selected runner may replace only the known stock configuration."""
+    if configured == protected_path:
+        return  # The protected handle is checked separately before execution.
+    error = "managed_codex_replacement_unqualified"
+    try:
+        configured_snapshot = configured.lstat()
+        native = (
+            _managed_codex_native_from_launcher(configured)
+            if stat_module.S_ISLNK(configured_snapshot.st_mode) or configured.name == "codex.js"
+            else configured
+        )
+        expected = _managed_codex_native_snapshot(native)
+        fd = os.open(native, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
+        try:
+            if not source_identity_with_snapshot_matches(os.fstat(fd), expected):
+                raise AgentError(error)
+            require_vendor_codex_payload(fd)
+            if (not source_identity_with_snapshot_matches(native.lstat(), expected)
+                    or not source_identity_with_snapshot_matches(configured.lstat(), configured_snapshot)):
+                raise AgentError(error)
+        finally:
+            os.close(fd)
+    except (CodexSystemCacheError, OSError) as exc:
+        raise AgentError(error) from exc
+
+
 _RUNTIME_CLASS_MARKDOWN_RE = re.compile(r"AGENTS\.class-[a-z0-9][a-z0-9_-]{0,63}\.md\Z")
 _FLEET_AGENT_MARKER_BASE_FIELDS = frozenset(
     {
@@ -10998,6 +11423,7 @@ def _materialize_managed_codex_runtime_class(
     codegraph_section: str | None = None,
     existing_runtime_profile: str | None = None,
     model: str | None = None,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> bool:
     """Project resolver-selected class context into one stopped, pinned Fleet home."""
 
@@ -11615,6 +12041,7 @@ def _materialize_managed_codex_runtime_class(
                     AGENT_POOL_ROOT,
                     descriptor,
                     strict_contents=True,
+                    protected_payload=protected_payload,
                 )
                 return False
 
@@ -11701,6 +12128,7 @@ def _materialize_managed_codex_runtime_class(
                     AGENT_POOL_ROOT,
                     descriptor,
                     strict_contents=False,
+                    protected_payload=protected_payload,
                 )
             except BaseException as exc:
                 if not rollback(home_fd):
@@ -13246,15 +13674,29 @@ def raw_log_retention_status() -> dict[str, Any]:
 
 
 def raw_log_writer_command(raw_log: Path) -> str:
-    return shlex.join(
-        [
-            str(_runtime_mcp_entrypoint()),
-            "raw-log-writer",
-            str(raw_log),
-            "--max-bytes",
-            str(MAX_RAW_LOG_BYTES),
-        ]
-    )
+    arguments = ["raw-log-writer", str(raw_log), "--max-bytes", str(MAX_RAW_LOG_BYTES)]
+    if _SUPERVISED_MCP_REQUESTER.get() is None:
+        return shlex.join([str(_runtime_mcp_entrypoint()), *arguments])
+
+    from the_hive.runtime_layout import LayoutError, RuntimeLayout
+
+    # pipe-pane runs in the tmux server's mount namespace. The protected
+    # service's read-only image is visible only in its own mount namespace.
+    layout = _runtime_layout()
+    try:
+        home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+        if not home.is_absolute() or home.resolve(strict=True) != home:
+            raise AgentError("runtime_mcp_entrypoint_unavailable")
+        release_root = home / ".local/lib/the-hive-runtime"
+        paired = RuntimeLayout.from_current_release(
+            release_root, layout.root.name, layout.manifest_digest,
+        )
+    except (KeyError, LayoutError, OSError, RuntimeError) as exc:
+        raise AgentError("runtime_mcp_entrypoint_unavailable") from exc
+    return shlex.join([
+        str(paired.mcp_entrypoint), str(release_root), layout.root.name,
+        layout.manifest_digest, *arguments,
+    ])
 
 
 def read_proc_environ(pid_dir: Path) -> dict[str, str] | None:
@@ -13624,6 +14066,52 @@ def public_config_path_state(path: Any) -> str:
     return "configured" if public_path(path) is not None else "not_configured"
 
 
+def _protected_process_observer():
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    try:
+        registrar = current_native_owner().registrar
+        if registrar is not None:
+            return registrar
+    except RuntimeError:
+        pass
+    return current_local_native_observer()
+
+
+def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
+    observer = _protected_process_observer()
+    try:
+        if observer is not None:
+            return observer.observe_codex_home(pid, home.expanduser().resolve(strict=False))
+    except (OSError, RuntimeError):
+        pass
+    return None
+
+
+def _observe_protected_fleet_home(
+    pid_dir: Path, homes: tuple[str, ...],
+) -> tuple[bool, str | None]:
+    if pid_dir.parent != Path("/proc"):
+        return False, None
+    pid = int(pid_dir.name)
+    try:
+        pidfd = os.pidfd_open(pid)
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(pidfd, selectors.EVENT_READ)
+                for home in homes:
+                    matched = _observe_protected_codex_home(pid, Path(home))
+                    if matched is None:
+                        return False, None
+                    if matched:
+                        return not selector.select(0), home
+                return not selector.select(0), None
+        finally:
+            os.close(pidfd)
+    except OSError:
+        return False, None
+
+
 def agent_home_processes(
     agent: str, proc_root: Path = Path("/proc")
 ) -> list[dict[str, Any]] | None:
@@ -13657,15 +14145,21 @@ def agent_home_processes(
         if env is None:
             argv = read_proc_cmdline(pid_dir)
             if proc_is_codex_like(status, argv):
-                return None
-            current_dir, unavailable = resolve_proc_cwd(pid_dir)
-            if not unavailable and current_dir is not None:
-                try:
-                    matches_home = current_dir.resolve(
-                        strict=False
-                    ) == home.expanduser().resolve(strict=False)
-                except (OSError, RuntimeError):
-                    matches_home = False
+                if proc_root != Path("/proc"):
+                    return None
+                observed = _observe_protected_codex_home(pid, home)
+                if observed is None:
+                    return None
+                matches_home = managed = observed
+            else:
+                current_dir, unavailable = resolve_proc_cwd(pid_dir)
+                if not unavailable and current_dir is not None:
+                    try:
+                        matches_home = current_dir.resolve(
+                            strict=False
+                        ) == home.expanduser().resolve(strict=False)
+                    except (OSError, RuntimeError):
+                        matches_home = False
         else:
             configured_home = env.get("CODEX_HOME", "") or env.get(
                 "GEMINI_CLI_HOME", ""
@@ -13896,11 +14390,46 @@ def pool_home_processes(
     return sorted(processes, key=lambda item: item["pid"])
 
 
+def _observe_protected_codex_pane(original_pid: int, pane_pid: int, agent: str) -> bool:
+    observer = _protected_process_observer()
+    try:
+        if observer is not None:
+            home = agent_config(agent)["home"].expanduser().resolve(strict=False)
+            return observer.observe_codex_pane(original_pid, pane_pid, home)
+    except (AgentError, OSError, RuntimeError):
+        pass
+    return False
+
+
+def _match_managed_pane_process(
+    process_summary: dict[str, Any], process_count: int, managed_process_count: int,
+    pane_process_id: int | None, protected_agent: str | None,
+) -> bool:
+    managed_process_ids = process_summary.get("managed_process_ids")
+    if not (
+        isinstance(managed_process_ids, list)
+        and managed_process_count <= len(managed_process_ids) <= process_count
+        and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+                for pid in managed_process_ids)
+        and len(managed_process_ids) == len(set(managed_process_ids))
+        and type(pane_process_id) is int and pane_process_id > 0
+    ):
+        return False
+    if pane_process_id in managed_process_ids:
+        return True
+    roots = process_summary.get("managed_root_process_ids")
+    if (protected_agent is not None and managed_process_count == 1
+            and type(roots) is list and len(roots) == 1 and roots[0] in managed_process_ids):
+        return _observe_protected_codex_pane(roots[0], pane_process_id, protected_agent)
+    return False
+
+
 def agent_identity_guard(
     running: bool,
     process_summary: dict[str, Any],
     *,
     pane_process_id: int | None = None,
+    protected_agent: str | None = None,
 ) -> dict[str, Any]:
     process_count = process_summary.get("process_count")
     external_process_count = process_summary.get("external_process_count")
@@ -13914,26 +14443,12 @@ def agent_identity_guard(
             managed_process_count + external_process_count <= process_count
             and (managed_process_count > 0 or external_process_count == process_count)
         )
-    managed_process_ids = process_summary.get("managed_process_ids")
     pane_process_identity_checked = running
     pane_process_identity_match: bool | None = None
     if pane_process_identity_checked:
-        managed_process_ids_valid = (
-            counts_available
-            and isinstance(managed_process_ids, list)
-            and managed_process_count <= len(managed_process_ids) <= process_count
-            and all(
-                isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-                for pid in managed_process_ids
-            )
-            and len(managed_process_ids) == len(set(managed_process_ids))
-        )
-        pane_process_identity_match = (
-            managed_process_ids_valid
-            and isinstance(pane_process_id, int)
-            and not isinstance(pane_process_id, bool)
-            and pane_process_id > 0
-            and pane_process_id in managed_process_ids
+        pane_process_identity_match = counts_available and _match_managed_pane_process(
+            process_summary, process_count, managed_process_count,
+            pane_process_id, protected_agent,
         )
     if not counts_available:
         state = "blocked_process_scan_unavailable"
@@ -13992,7 +14507,7 @@ def require_managed_tmux_session(
         if "managed_process_ids" in summary
         else None
     )
-    guard = agent_identity_guard(True, summary, pane_process_id=pane_process_id)
+    guard = agent_identity_guard(True, summary, pane_process_id=pane_process_id, protected_agent=agent)
     if (
         not guard.get("ok")
         and summary.get("process_count") == 1
@@ -14202,6 +14717,18 @@ class _G5StartNotStarted(AgentCapacityError):
     """Internal preflight denial raised before any G5 scope side effect."""
 
 
+def _release_timed_native_scope(
+    adapter: Any, scope: PreparedAgentScope, *,
+    executable: int, project: int, argv: tuple[str, ...], environment: dict[str, str],
+) -> tuple[Any, str]:
+    # A short assignment can write before the launcher returns to record it.
+    started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
+    original = adapter.release_native_scope(
+        scope, executable=executable, project=project, argv=argv, environment=environment,
+    )
+    return original, started_at
+
+
 def _g5_start_scope(
     session: str, runner_target: RunnerExecutionTargetV1, *, held_native: bool = False
 ) -> tuple[ResourceGateRuntime, PreparedAgentScope]:
@@ -14237,7 +14764,7 @@ def _g5_start_scope(
             require_cgroup_preflight(cgroup_runtime[1], cgroup_runtime[0])
             scope = cgroup_runtime[1].start_held_scope(
                 profile=cgroup_runtime[0], socket_name=f"g5-{uuid.uuid4().hex[:20]}",
-                session_name=session, runner_target=runner_target)
+                session_name=session, runner_target=runner_target, held_native=True)
             cgroup_runtime[1].verify_scope(scope, cgroup_runtime[0])
         else:
             scope = start_released_scope(
@@ -14477,6 +15004,8 @@ def _start_agent_unlocked(
     name: str | None = None,
     replacement_reservation_id: str | None = None,
     confirm_home_refresh: bool = False,
+    native_target: _NativeCodexAssignmentTarget | None = None,
+    native_enter_effect: Callable[[], None] | None = None,
 ) -> dict[str, Any]:
     if is_disallowed_model(model):
         raise AgentError("retired_model_unavailable")
@@ -14509,6 +15038,8 @@ def _start_agent_unlocked(
         and descriptor.runner is RunnerKind.CODEX_CLI
         and _managed_codex_runner_candidate(runner)
     )
+    if native_target is not None and not managed_fleet_home:
+        raise AgentError("native_assignment_target_unavailable")
     if managed_codex:
         managed_home = _managed_codex_home(cfg["home"])
         _require_managed_codex_daemon_free(managed_home)
@@ -14537,6 +15068,11 @@ def _start_agent_unlocked(
                 managed_home_stat,
                 "agent_class_materialization_invalid",
             )
+            if native_target is not None and (
+                not native_target.matches_descriptor(descriptor)
+                or not native_target.matches_home(managed_home_stat)
+            ):
+                raise AgentError("native_assignment_home_changed")
     if (
         agent_class == "teamleiterin"
         and descriptor is not None
@@ -14594,6 +15130,8 @@ def _start_agent_unlocked(
         expected_worktree_binding = resources.native_start_binding(
             native_admission.repo_id, start_cwd
         )
+        if native_target is not None and expected_worktree_binding != native_target.worktree:
+            raise AgentError("native_assignment_worktree_changed")
         if (
             not isinstance(lease, Mapping)
             or native_admission.lease_context.expected_state != "claimed"
@@ -14603,6 +15141,19 @@ def _start_agent_unlocked(
         _require_agent_lease_binding(agent, lease)
 
     service_tier = _service_tier_for_agent(agent)
+    scoped_native_args = None
+    if native_target is not None:
+        if native_admission.scope.mode != "write":
+            raise AgentError("native_assignment_filesystem_scope_missing")
+        native_target.require_matching_write_roots(native_admission.scope.paths)
+        scoped_native_args = _native_assignment_scope_args(
+            start_cwd, native_admission.scope.paths,
+            agent_base_args(
+                model, model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+                agent_class=agent_class, service_tier=service_tier,
+            ),
+            roots=native_target.write_roots,
+        )
     if ollama_descriptor is None:
         require_agent_service_tier_transport(agent, service_tier)
 
@@ -14648,9 +15199,33 @@ def _start_agent_unlocked(
                 )
                 if codegraph_state != "configured":
                     raise AgentError("codegraph_config_invalid")
+        protected_payload: NativeCodexPayload | None = None
+        if managed_codex:
+            from the_hive.native_owner_dispatch import current_native_owner
+
+            try:
+                registrar = current_native_owner().registrar
+            except RuntimeError:
+                registrar = None
+            if registrar is not None:
+                protected_payload = registrar.codex_payload
+
+        if managed_fleet_home and descriptor is not None:
             _home_stat, existing_runtime_profile = _fleet_managed_home_details(
-                AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None
+                AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None,
+                protected_payload=protected_payload,
             )
+
+        if managed_codex and protected_payload is None:
+            raise AgentError("native_codex_payload_unavailable")
+        if protected_payload is not None:
+            qualified_configured_runner = _managed_codex_configured_binary(
+                agent, managed_home, runner, managed_wrapper_snapshot,
+                **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
+            )
+            _require_managed_codex_replacement_source(qualified_configured_runner, protected_payload.path)
+
+        if managed_fleet_home and descriptor is not None:
             refresh_reasoning_effort = (
                 model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
             )
@@ -14666,6 +15241,7 @@ def _start_agent_unlocked(
                 codegraph_section=codegraph_section,
                 existing_runtime_profile=existing_runtime_profile,
                 model=model,
+                protected_payload=protected_payload,
             )
             if refreshed:
                 managed_wrapper_snapshot = _managed_codex_wrapper_snapshot(runner)
@@ -14699,7 +15275,7 @@ def _start_agent_unlocked(
             if ollama_descriptor is not None
             else model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
         )
-        routed_args = (
+        routed_args = scoped_native_args if scoped_native_args is not None else (
             ["--no-daemon", "--yolo", "-s", "danger-full-access"]
             if ollama_descriptor is not None
             else agent_base_args(
@@ -14710,25 +15286,35 @@ def _start_agent_unlocked(
             )
         )
 
-        if managed_codex:
+        if protected_payload is not None:
             _require_managed_codex_daemon_free(managed_home)
-            execution_path, execution_stat = _managed_codex_native_path(
+            configured = _managed_codex_configured_binary(
                 agent,
                 managed_home,
                 runner,
                 managed_wrapper_snapshot,
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
-            runner_target = open_runner_execution_path(
-                agent,
-                execution_path,
-                execution_stat,
-                require_elf=True,
-                error_code="managed_codex_runner_changed",
+            if configured != qualified_configured_runner:
+                raise AgentError("managed_codex_runner_changed")
+            execution_path = protected_payload.path
+            from the_hive.native_original import NativeBindingError
+
+            try:
+                execution_fd, execution_stat = protected_payload.open_execution()
+            except NativeBindingError as exc:
+                raise AgentError("managed_codex_runner_changed") from exc
+            close_runner_execution_fd(agent)
+            RUNNER_EXECUTION_FDS[agent] = execution_fd
+            runner_target = RunnerExecutionTargetV1(
+                owner_pid=os.getpid(), fd=execution_fd,
+                device=execution_stat.st_dev, inode=execution_stat.st_ino,
             )
             if managed_fleet_home and descriptor is not None:
                 try:
-                    _fleet_revalidate_start_codex_cache(descriptor, managed_home_stat, runner_target.fd)
+                    _fleet_revalidate_start_codex_cache(
+                        descriptor, managed_home_stat, protected_payload.reader,
+                        proof=protected_payload.cache_proof)
                 except BaseException:
                     close_runner_execution_fd(agent)
                     raise
@@ -14740,6 +15326,7 @@ def _start_agent_unlocked(
             write_private_new_bytes(raw_log, b"")
             raw_log_created = True
             prune_raw_logs()
+            pipe_command = raw_log_writer_command(raw_log)
         except Exception:
             if raw_log_created:
                 with contextlib.suppress(Exception):
@@ -14816,6 +15403,7 @@ def _start_agent_unlocked(
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
+            native_started_at_utc = None
             if not managed_codex:
                 close_runner_execution_fd(agent)
             tmux_prefix = (_native_tmux_prefix(g5_scope.socket_name, str(producer_tmpdir))
@@ -14828,6 +15416,8 @@ def _start_agent_unlocked(
                 )
                 if managed_codex:
                     _require_agent_lease_binding(agent, lease)
+                if native_target is not None:
+                    native_target.require_matching_auth(managed_home)
             except Exception:
                 _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
                 _abort_tracked_worktree_use_before_spawn(
@@ -14836,12 +15426,10 @@ def _start_agent_unlocked(
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
+            effect_started = False
             try:
                 if producer_revalidate is not None:
                     producer_revalidate()
-                tracked_worktree_use = _bind_tracked_g5_start(
-                    tracked_worktree_use, g5_scope,
-                )
                 if managed_codex:
                     project_fd = os.open(start_cwd, os.O_RDONLY | os.O_DIRECTORY
                                          | os.O_CLOEXEC | os.O_NOFOLLOW)
@@ -14865,26 +15453,45 @@ def _start_agent_unlocked(
                         if producer_tmpdir is not None:
                             directory = str(producer_tmpdir)
                             environment.update(TMPDIR=directory, TMP=directory, TEMP=directory)
-                        original = g5_runtime.cgroup_adapter.release_native_scope(
-                            g5_scope, executable=runner_target.fd, project=project_fd,
-                            argv=(str(execution_path), *argv), environment=environment)
+                        if native_target is not None:
+                            native_target.require_matching_write_roots(
+                                native_admission.scope.paths, project_fd=project_fd,
+                            )
+                        tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                        if native_enter_effect is not None:
+                            native_enter_effect()
+                        effect_started = True
+                        original, native_started_at_utc = _release_timed_native_scope(
+                            g5_runtime.cgroup_adapter, g5_scope,
+                            executable=runner_target.fd, project=project_fd,
+                            argv=(str(execution_path), *argv), environment=environment,
+                        )
                         _adopt_original_native_source(
                             original, native_owner, native_admission,
                             lease=tracked_worktree_use[1], resources=g5_runtime,
                             lifecycle=tracked_worktree_use[0],
                             producer=(run_id, producer_tmpdir),
-                            reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}")
+                            reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}",
+                            **({
+                                "auth_sha256": native_target.auth_sha256,
+                                "write_roots": native_target.write_roots,
+                            } if native_target is not None else {}),
+                        )
                     finally:
                         os.close(project_fd)
                         close_runner_execution_fd(agent)
                     cp = subprocess.CompletedProcess(args=(), returncode=0)
                 else:
+                    tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                    effect_started = True
                     cp = run_tmux(
                         [*tmux_prefix, "send-keys", "-t", session,
                          f"cd {shlex.quote(str(start_cwd))} && exec {command}", "Enter"],
                         check=False)
             except Exception:
                 _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                if not effect_started:
+                    _abort_tracked_worktree_use_before_spawn(tracked_worktree_use, producer_tmpdir)
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
@@ -14903,7 +15510,6 @@ def _start_agent_unlocked(
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
         try:
-            pipe_command = raw_log_writer_command(raw_log)
             pipe = run_tmux(
                 [*tmux_prefix, "pipe-pane", "-o", "-t", session, pipe_command],
                 check=False,
@@ -14931,7 +15537,7 @@ def _start_agent_unlocked(
             "model": effective_model,
             "model_reasoning_effort": reasoning_effort,
             "agent_class": agent_class,
-            "started_at_utc": _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "started_at_utc": native_started_at_utc or _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "run_id": run_id,
             "raw_log": str(raw_log),
             "raw_log_policy": "local_only_bounded_not_returned_by_default",
@@ -14950,6 +15556,8 @@ def _start_agent_unlocked(
                 "inode": runner_target.inode,
                 "scope_unit": g5_scope.unit_name,
             }
+        if native_target is not None:
+            data["native_assignment_id"] = native_admission.dispatch_id
         try:
             write_meta(agent, data)
             _start_g5_warmup(g5_runtime)
@@ -14973,6 +15581,10 @@ def _start_agent_unlocked(
             "raw_log_max_bytes": MAX_RAW_LOG_BYTES,
             "raw_output": "not_returned",
         }
+        if native_target is not None and not _record_started_native_assignment(
+            agent, data, effective_model, reasoning_effort,
+        ):
+            result["assignment_audit"] = "unconfirmed"
         if managed_fleet_home:
             result["codegraph_status"] = codegraph_state
         return result
@@ -19786,6 +20398,21 @@ def wait_agent(
     }
 
 
+def _assignment_for_native_session(
+    meta: Mapping[str, object], latest: dict[str, Any] | None,
+) -> dict[str, Any] | None:
+    native_id = meta.get("native_assignment_id")
+    if not isinstance(native_id, str) or not native_id or latest is None:
+        return latest
+    if latest.get("assignment_id") == native_id:
+        return latest
+    started_at = parse_utc_timestamp(meta.get("started_at_utc"))
+    created_at = parse_utc_timestamp(latest.get("created_at_utc"))
+    if started_at is not None and created_at is not None and created_at > started_at:
+        return latest
+    return None
+
+
 def status_agent(
     agent: str,
     *,
@@ -19919,6 +20546,9 @@ def status_agent(
         else None
     )
     session = cfg["session"]
+    # Native start publishes metadata before the assignment journal entry.
+    # Sample the journal first so a new entry cannot pair with older metadata.
+    latest_assignment = latest_assignment_summary(agent, initialize_state=initialize_state)
     meta = read_meta(agent)
     raw_log = meta.get("raw_log")
     raw_log_identity = allowed_agent_raw_log_identity(agent, raw_log)
@@ -19951,7 +20581,7 @@ def status_agent(
         else None
     )
     identity_guard = agent_identity_guard(
-        running, process_summary, pane_process_id=session_pid
+        running, process_summary, pane_process_id=session_pid, protected_agent=agent,
     )
     if tmux_routing_unavailable:
         identity_guard = {
@@ -19982,9 +20612,7 @@ def status_agent(
         raw_log_identity[1] if raw_log_identity is not None else None
     )
     raw_log_info = raw_log_metadata(raw_log_path, expected_stat=raw_log_expected_stat)
-    latest_assignment = latest_assignment_summary(
-        agent, initialize_state=initialize_state
-    )
+    latest_assignment = _assignment_for_native_session(meta, latest_assignment)
     auth = agent_auth_status(agent)
     pane_is_managed = running and identity_guard["ok"]
     pane_text = (
@@ -20131,6 +20759,7 @@ def require_invocation_status(
         running,
         process_summary,
         pane_process_id=pane_process_identity,
+        protected_agent=agent,
     )
     # A few embedders expose only the historical process_count field.  The
     # real scanner always emits the complete managed/external fields; accept
@@ -20265,6 +20894,7 @@ def applet_status(
                 for agent_id in status_poll_ids
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
     except (AgentError, OSError, RuntimeError, ValueError):
         watchdog_snapshot_degraded = True
@@ -21349,6 +21979,7 @@ def _usage_watchdog_agent_unlocked(
             pane_process_id=(
                 pane_pid(session) if "managed_process_ids" in process_summary else None
             ),
+            protected_agent=agent,
         )
         if not identity_guard["ok"]:
             base["identity_guard"] = identity_guard
@@ -21515,6 +22146,7 @@ def fleet_watchdog(
                 item: str(config["session"]) for item, config in configs.items()
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
     except Exception:
         snapshot = None
@@ -22957,6 +23589,28 @@ def sanitize_assignment_record(record: dict[str, Any]) -> dict[str, Any]:
     return sanitized
 
 
+def _record_started_native_assignment(
+    agent: str, meta: Mapping[str, object], model: str, reasoning: str | None,
+) -> bool:
+    try:
+        record_assignment({
+            "assignment_id": meta["native_assignment_id"],
+            "created_at_utc": meta["started_at_utc"],
+            "agent": agent,
+            "role": "arbeitsbiene",
+            "model": model,
+            "model_reasoning_effort": reasoning,
+            "write_policy": "explicit_paths_only",
+            "submitted": True,
+            "prompt_output": "not_returned",
+            "response_output": "not_returned",
+        })
+    except (AgentError, OSError):
+        # The owner already released the process and published its run metadata.
+        return False
+    return True
+
+
 def record_assignment(record: dict[str, Any]) -> None:
     ensure_state()
     with assignment_log_lock():
@@ -23360,7 +24014,8 @@ def _request_agent_report_unlocked(
     else:
         latest = list_assignments(agent, 1).get("records", [])
         if latest and isinstance(latest[0], dict):
-            candidate = latest[0].get("assignment_id")
+            current = _assignment_for_native_session(read_meta(agent), latest[0])
+            candidate = current.get("assignment_id") if current is not None else None
             if isinstance(candidate, str) and candidate:
                 resolved_assignment_id = candidate
     if resolved_assignment_id:
@@ -23388,7 +24043,7 @@ def _request_agent_report_unlocked(
         "submitted": enter,
         "assignment_id": resolved_assignment_id,
         "lease": reported_lease,
-        "result_tool": "agent_assignment_report",
+        "result_tool": "agent_assignment_report" if resolved_assignment_id else None,
         "prompt_output": "not_returned",
         "response_output": "not_returned",
         "send": sent,
@@ -27630,6 +28285,7 @@ def doctor() -> dict[str, Any]:
             observed_running is True,
             process_summary,
             pane_process_id=pane_process_id,
+            protected_agent=agent,
         )
         if observed_running is None:
             identity_guard.update(ok=False, state="tmux_routing_unavailable")
@@ -29620,6 +30276,10 @@ def call_tool(
     if name == "agent_spawn_offers":
         return agent_spawn_offers(int_arg(args, "required_slots", 1))
     if name == "dynamic_teamlead_start":
+        if "resume_thread_id" in args:
+            raise AgentError("regular Hive gateway required for resume")
+        if "review_assignment_id" in args:
+            raise AgentError("regular Hive gateway required for a prepared review")
         if type(runtime) is MasterjetRuntime:
             return runtime.start_dynamic_teamlead()
         return {
@@ -29783,6 +30443,8 @@ def call_tool(
         "agent_assign_write",
     }:
         selected_agent = single_agent_id(str(args.get("agent", "")), name)
+        if name == "agent_assign_write" and "native_assignment" in args:
+            return _execute_native_write_assignment(selected_agent, args)
         if _headless_descriptor(selected_agent) is not None:
             require_fleet_recovery_ready("agent_assign")
             role = (
@@ -33216,14 +33878,25 @@ def _fleet_gemini_tree_matches(
 
 @contextlib.contextmanager
 def _fleet_attested_codex_cache(
-    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None
+    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> Iterator[frozenset[str]]:
+    from the_hive.native_original import NativeBindingError
+
     error = "fleet_home_content_invalid"
     native_fd = -1
     try:
         cache_digest = codex_system_cache_digest(home_fd)
         if cache_digest is None:
             yield frozenset()
+        elif protected_payload is not None:
+            protected_payload.checked_stat()
+            codex_system_cache_state(
+                agent.agent_id, cache_digest, protected_payload.sha256,
+                proof=protected_payload.cache_proof,
+            )
+            yield frozenset({"skills/.system"})
+            protected_payload.checked_stat()
         else:
             if verified_native is None:
                 wrapper = agent.home / "codex"
@@ -33237,13 +33910,18 @@ def _fleet_attested_codex_cache(
             native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
             if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
                 raise AgentError(error)
-            codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
+            if is_known_replacement_cache_tree(cache_digest):
+                # Classify the measured files for Home inspection. Execution
+                # paths still require the selected binary and its own proof.
+                require_vendor_codex_payload(native_fd)
+            else:
+                codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
             yield frozenset({"skills/.system"})
             if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
                 raise AgentError(error)
         if codex_system_cache_digest(home_fd) != cache_digest:
             raise AgentError(error)
-    except (CodexSystemCacheError, OSError) as exc:
+    except (CodexSystemCacheError, NativeBindingError, OSError) as exc:
         raise AgentError(error) from exc
     finally:
         if native_fd >= 0:
@@ -33314,7 +33992,8 @@ def _fleet_direct_codex_cache_guard(home: Path, configured: Path) -> None:
 
 
 def _fleet_revalidate_start_codex_cache(
-    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int
+    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int,
+    *, proof: CodexSystemCacheProof | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     home_fd = open_directory_no_follow_matching(
@@ -33323,7 +34002,7 @@ def _fleet_revalidate_start_codex_cache(
     try:
         digest = codex_system_cache_digest(home_fd)
         native_digest = native_codex_payload_digest(native_fd) if digest is not None else None
-        codex_system_cache_state(agent.agent_id, digest, native_digest)
+        codex_system_cache_state(agent.agent_id, digest, native_digest, proof=proof)
         if codex_system_cache_digest(home_fd) != digest or not source_identity_matches(
             agent.home.lstat(), expected_home
         ):
@@ -33338,6 +34017,7 @@ def _fleet_validate_codex_home_tree(
     home_fd: int, root: Path, agent: AgentDescriptor, expected_files: set[str], *,
     strict_contents: bool, verified_native: Path | None = None,
     retire_q_caches: bool = False,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     if retire_q_caches and (
@@ -33354,7 +34034,7 @@ def _fleet_validate_codex_home_tree(
         if agent.agent_id != f"{agent.series_prefix}1" else contextlib.nullcontext({})
     )
     with shared_runtime as symlinks, _fleet_attested_codex_cache(
-        home_fd, agent, verified_native=verified_native
+        home_fd, agent, verified_native=verified_native, protected_payload=protected_payload,
     ) as system_cache:
         runtime_roots = _FLEET_CODEX_RUNTIME_DIRECTORIES | system_cache
         actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
@@ -33392,6 +34072,7 @@ def _fleet_managed_home_details(
     *,
     entry_name: str | None = None,
     strict_contents: bool,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> tuple[os.stat_result, str | None]:
     home = root / (entry_name or agent.agent_id)
     try:
@@ -33501,7 +34182,10 @@ def _fleet_managed_home_details(
         ):
             raise AgentError("common_policy_generation_stale")
         if agent.runner is RunnerKind.CODEX_CLI:
-            _fleet_validate_codex_home_tree(home_fd, root, agent, expected_files, strict_contents=strict_contents)
+            _fleet_validate_codex_home_tree(
+                home_fd, root, agent, expected_files, strict_contents=strict_contents,
+                protected_payload=protected_payload,
+            )
         else:
             error = "fleet_home_content_invalid"
             actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
@@ -33527,12 +34211,14 @@ def _fleet_managed_home_state(
     *,
     entry_name: str | None = None,
     strict_contents: bool,
+    protected_payload: NativeCodexPayload | None = None,
 ) -> os.stat_result:
     return _fleet_managed_home_details(
         root,
         agent,
         entry_name=entry_name,
         strict_contents=strict_contents,
+        protected_payload=protected_payload,
     )[0]
 
 
@@ -39886,6 +40572,7 @@ def applet_agent_observation(
         running,
         process_summary,
         pane_process_id=pane_process_id,
+        protected_agent=agent,
     )
     identity_verified = identity_guard.get("ok") is True
     identity_state = (
@@ -40920,6 +41607,11 @@ _MASTERJET_ADMIN_TOOLS = [
 ]
 
 
+NATIVE_WRITE_ARGUMENTS = frozenset({
+    "agent", "task", "scope", "write_paths", "reasoning_effort", "native_assignment",
+})
+
+
 TOOLS: list[dict[str, Any]] = [
     *_MASTERJET_ADMIN_TOOLS,
     runtime_status_tool(),
@@ -40941,10 +41633,21 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dynamic_teamlead_start",
-        "description": "Request an A3-backed dynamic Teamleiterin start. Returns only data-sparse status.",
+        "description": "Start a dynamic Teamleiterin, resume a Root-bound native thread, or start a prepared review. Returns only status.",
         "inputSchema": {
             "type": "object",
-            "properties": {},
+            "properties": {
+                "resume_thread_id": {
+                    "type": "string",
+                    "description": "Canonical UUID of an existing native thread.",
+                    "maxLength": 36,
+                },
+                "review_assignment_id": {
+                    "type": "string",
+                    "description": "Canonical UUID of an existing Root-prepared review assignment.",
+                    "maxLength": 36,
+                },
+            },
             "additionalProperties": False,
         },
     },
@@ -41429,9 +42132,25 @@ TOOLS: list[dict[str, Any]] = [
         "inputSchema": {
             "type": "object",
             "required": ["agent", "task", "write_paths"],
+            "if": {"required": ["native_assignment"]},
+            "then": {
+                "required": ["scope"],
+                "properties": {"scope": {"minItems": 1}},
+                "propertyNames": {"enum": sorted(NATIVE_WRITE_ARGUMENTS)},
+            },
             "properties": {
                 "agent": agent_selector_schema(single=True),
                 "task": text_schema(MAX_TASK_TEXT),
+                "native_assignment": {
+                    "type": "object",
+                    "description": "Explicit protected native start on a registered worktree for an existing Codex agent.",
+                    "properties": {
+                        "repo_id": text_schema(128),
+                        "cwd": text_schema(MAX_PATH_TEXT),
+                    },
+                    "required": ["repo_id", "cwd"],
+                    "additionalProperties": False,
+                },
                 "skill": text_schema(MAX_SKILL_REF),
                 "required_skills": text_array_schema(
                     max_chars=MAX_SKILL_REF, default=[]
@@ -42176,6 +42895,9 @@ def validate_tool_call(name: Any, args: Any) -> tuple[str, dict[str, Any]]:
         )
     for field, value in args.items():
         validate_schema_value(field, value, properties[field])
+    if name == "agent_assign_write" and "native_assignment" in args:
+        if set(args) - NATIVE_WRITE_ARGUMENTS or not args.get("scope"):
+            raise AgentError("native_assignment_request_invalid")
     return name, args
 
 
@@ -42261,6 +42983,19 @@ def validate_schema_value(field: str, value: Any, schema: dict[str, Any]) -> Non
     if value_type == "boolean":
         if not isinstance(value, bool):
             raise AgentError(f"{field} must be a boolean")
+        return
+    if value_type == "object":
+        if not isinstance(value, dict):
+            raise AgentError(f"{field} must be an object")
+        properties = schema.get("properties", {})
+        for key in schema.get("required", ()):
+            if key not in value or value[key] is None:
+                raise AgentError(f"{field}.{key} is required")
+        for key, child in value.items():
+            if key in properties:
+                validate_schema_value(f"{field}.{key}", child, properties[key])
+            elif schema.get("additionalProperties") is False:
+                raise AgentError(f"{field} has an unknown field")
         return
     if value_type == "array":
         if not isinstance(value, list):
@@ -42369,6 +43104,7 @@ def handle_rpc(
     if method == "tools/call":
         try:
             principal_class = None
+            role_status = None
             params = msg.get("params", {})
             if params is None:
                 params = {}
@@ -42381,9 +43117,9 @@ def handle_rpc(
                 if requested_name != "runtime_status":
                     if autonomous_runtime_surface:
                         raise AgentError("teamleader authorization required")
-                    status = require_teamleader_tool_access()
+                    role_status = require_teamleader_tool_access()
                     principal_class = require_principal_tool_access(
-                        requested_name, status
+                        requested_name, role_status
                     )
             try:
                 name, args = validate_tool_call(
@@ -42406,6 +43142,9 @@ def handle_rpc(
                 ) from None
             if name == "runtime_status":
                 payload = runtime_status()
+            elif name == "queen_status" and role_status is not None:
+                # This transport has already verified the live caller's role.
+                payload = {"state": "authorized", **role_status}
             elif name == "dynamic_teamlead_start":
                 # The gateway lease is local to this process. A Live Control
                 # trigger still requires the regular, current Queen check.
@@ -42413,15 +43152,30 @@ def handle_rpc(
                     raise AgentError("verified Queen role required")
                 if message_id is None:
                     return reply(rpc_error(message_id, -32600, "Invalid Request"))
+                resume = args.get("resume_thread_id")
+                if "resume_thread_id" in args and (
+                    type(resume) is not str or str(uuid.UUID(resume)) != resume
+                ):
+                    raise AgentError("invalid native thread ID")
+                review = args.get("review_assignment_id")
+                if "review_assignment_id" in args and (
+                    type(review) is not str or str(uuid.UUID(review)) != review or resume is not None
+                ):
+                    raise AgentError("invalid prepared review ID")
                 if runtime is None:
                     from the_hive.dynamic_teamlead_gateway_mcp import (
                         lease_installed_gateway_start_control,
                     )
 
-                    with lease_installed_gateway_start_control() as gateway:
+                    options = {
+                        field: args[field]
+                        for field in ("resume_thread_id", "review_assignment_id")
+                        if field in args
+                    }
+                    with lease_installed_gateway_start_control(**options) as gateway:
                         payload = call_tool(
                             name,
-                            args,
+                            {},
                             principal_class=principal_class,
                             runtime=(
                                 MasterjetRuntime(gateway) if gateway is not None else None
@@ -42843,48 +43597,90 @@ def serve_mcp(
     dynamic_teamlead_control_lease: (
         contextlib.AbstractContextManager[DynamicTeamleadStartControl] | None
     ) = None,
+    native_registrar: NativeLaunchRegistrar | None = None,
+    native_requester: tuple[NativeMcpRequester, Socket] | None = None,
 ) -> int:
-    """Serve MCP and borrow any prepared gateway only for this server lifetime."""
+    """Serve MCP with the gateway lease and registrar for this server lifetime."""
 
+    if native_registrar is not None and autonomous_runtime_surface:
+        raise RuntimeError("native_witness_registration_requires_regular_mcp")
+    inherited_requester = _SUPERVISED_MCP_REQUESTER.get()
+    if native_requester is not None and (native_registrar is None or inherited_requester is not None):
+        raise RuntimeError("native_mcp_requester_context")
+    requester = inherited_requester
+    if native_registrar is not None and requester is None:
+        requester = native_requester if native_requester is not None else ()
     previous_inventory = swap_agent_inventory(None)
     admin_socket_created = False
-    try:
-        if not autonomous_runtime_surface:
+    requester_context = _SUPERVISED_MCP_REQUESTER.set(requester)
+
+    def connect_regular_admin() -> None:
+        nonlocal admin_socket_created
+        if requester is None or master_tool_access_status()["authorized"]:
             try:
                 admin_socket_created = _connect_masterjet_admin_socket()
             except AgentError:
                 pass
+
+    try:
+        if not autonomous_runtime_surface and requester is None:
+            connect_regular_admin()
+        begin_regular = connect_regular_admin if requester else None
         from the_hive.native_owner_dispatch import native_owner_scope
-        with native_owner_scope():
+        with native_owner_scope(registrar=native_registrar):
             if autonomous_runtime_surface or dynamic_teamlead_control_lease is None:
                 return _serve_mcp_impl(
-                    autonomous_runtime_surface=autonomous_runtime_surface
+                    autonomous_runtime_surface=autonomous_runtime_surface,
+                    begin_regular=begin_regular,
                 )
             with dynamic_teamlead_control_lease as control:
-                return _serve_mcp_impl(runtime=MasterjetRuntime(control))
+                return _serve_mcp_impl(runtime=MasterjetRuntime(control), begin_regular=begin_regular)
     finally:
+        _SUPERVISED_MCP_REQUESTER.reset(requester_context)
         _disconnect_masterjet_admin_socket(admin_socket_created)
         swap_agent_inventory(previous_inventory)
+
+
+def _serve_native_observation(first: dict[str, Any]) -> int:
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    if not requester:
+        return 1
+    registrar = current_native_owner().registrar
+    if registrar is None:
+        return 1
+    proof, connection = requester
+    return serve_observation_stream(
+        first, registrar=registrar, revalidate=lambda: proof.revalidate(connection),
+        read=read_message, write=write_message,
+    )
 
 
 def _serve_mcp_impl(
     *,
     autonomous_runtime_surface: bool = False,
     runtime: MasterjetRuntime | None = None,
+    begin_regular: Callable[[], None] | None = None,
 ) -> int:
     global _FLEET_STARTUP_ERROR
     initialized_regular_surface = False
+    first = True
     while True:
         try:
             msg = read_message()
             if msg is None:
                 return 0
-            if autonomous_runtime_surface:
+            if first:
+                first = False
+                if isinstance(msg, dict) and msg.get("method") == NATIVE_OBSERVATION_METHOD:
+                    return _serve_native_observation(msg)
+                if begin_regular is not None:
+                    begin_regular()
+            if autonomous_runtime_surface or _unauthenticated_mcp_request(msg):
                 response = _sterile_runtime_surface_response(
-                    msg, autonomous_runtime_surface=True
+                    msg, autonomous_runtime_surface=autonomous_runtime_surface
                 )
-            elif _unauthenticated_mcp_request(msg):
-                response = _sterile_runtime_surface_response(msg)
             else:
                 if not initialized_regular_surface:
                     ensure_state()
@@ -42980,6 +43776,30 @@ def _fleet_overview_local_admin(
         raise AgentError("fleet_overview_unavailable") from None
 
 
+def _hive_metrics_agent_context(
+    agent_id: str, observation: FleetWatchdogSnapshot,
+) -> FleetOverviewAgentContext:
+    status = status_agent(agent_id, initialize_state=False, snapshot=observation)
+    identity = status.get("identity_guard")
+    if not isinstance(identity, dict) or identity.get("ok") is not True:
+        raise AgentError("agent_identity_unverified")
+    active = status.get("running") is True
+    last_assignment = status.get("last_assignment")
+    if not isinstance(last_assignment, dict):
+        last_assignment = {}
+    principal_role = read_meta(agent_id).get("agent_class")
+    if not isinstance(principal_role, str) or not principal_role:
+        principal_role = last_assignment.get("role")
+    dispatch_id = last_assignment.get("assignment_id")
+    return FleetOverviewAgentContext(
+        active,
+        "running" if active else "stopped",
+        principal_role if isinstance(principal_role, str) and principal_role else None,
+        dispatch_id if isinstance(dispatch_id, str) else None,
+    )
+
+
+@local_native_observation()
 def _hive_metrics_local_admin(
     *, clock: Callable[[], _dt.datetime] | None = None
 ) -> str:
@@ -43001,34 +43821,13 @@ def _hive_metrics_local_admin(
                 for agent_id in inventory.agent_ids
             },
             tmux_runner=run_tmux,
+            observe_protected_home=_observe_protected_fleet_home,
         )
         contexts: dict[str, FleetOverviewAgentContext] = {}
         observation_errors = 0
         for agent_id in inventory.agent_ids:
             try:
-                status = status_agent(
-                    agent_id, initialize_state=False, snapshot=observation
-                )
-                active = status.get("running") is True
-                last_assignment = (
-                    status.get("last_assignment")
-                    if isinstance(status.get("last_assignment"), dict)
-                    else {}
-                )
-                meta = read_meta(agent_id)
-                principal_role = meta.get("agent_class")
-                if not isinstance(principal_role, str) or not principal_role:
-                    principal_role = last_assignment.get("role")
-                if not isinstance(principal_role, str) or not principal_role:
-                    principal_role = None
-                contexts[agent_id] = FleetOverviewAgentContext(
-                    active,
-                    "running" if active else "stopped",
-                    principal_role,
-                    last_assignment.get("assignment_id")
-                    if isinstance(last_assignment.get("assignment_id"), str)
-                    else None,
-                )
+                contexts[agent_id] = _hive_metrics_agent_context(agent_id, observation)
             except Exception:
                 observation_errors += 1
                 contexts[agent_id] = FleetOverviewAgentContext(False, "unknown")
@@ -43686,8 +44485,226 @@ def _goddess_report_cli(argv: list[str]) -> int:
         return 1
 
 
+def _queen_starter_profile(cwd: Path, codex_home: Path, selected_profile: str | None = None) -> str | None:
+    """Verify a Codex Usage profile, preferring the operator's profile context."""
+    root = CODEX_USAGE_PROFILES_ROOT
+    if selected_profile is not None and (
+        selected_profile in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(selected_profile)
+    ):
+        raise AgentError("queen_starter_profile_context_invalid")
+    origins = (cwd, codex_home)
+    if selected_profile is not None:
+        origins += (root / selected_profile,)
+    for origin in origins:
+        if origin == root or not origin.is_relative_to(root):
+            continue
+        components = origin.relative_to(root).parts
+        if components[1:] not in ((), ("codex-home",)):
+            raise AgentError("queen_starter_profile_context_invalid")
+        account = components[0]
+        profile = root / account
+        profile_home = profile / "codex-home"
+        if account in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(account):
+            raise AgentError("queen_starter_profile_context_invalid")
+        if not directory_chain_is_real_no_symlink(profile_home):
+            raise AgentError("queen_starter_profile_context_invalid")
+        try:
+            for path in (root, profile, profile_home):
+                _fleet_private_directory_stat(
+                    path.lstat(), "queen_starter_profile_context_invalid"
+                )
+            usage_cli = "codex-usage"
+            if shutil.which(usage_cli) is None:
+                usage_cli = str(Path.home() / ".local/bin/codex-usage")
+            result = subprocess.run(
+                [usage_cli, "account", "overview", "--config-only", "--format", "json"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                timeout=5,
+                check=True,
+            )
+            accounts = json.loads(result.stdout)["accounts"]
+            if not isinstance(accounts, list):
+                raise ValueError("unexpected account configuration")
+        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+            raise AgentError("queen_starter_profile_catalog_unavailable") from exc
+        matches = [
+            item for item in accounts
+            if isinstance(item, dict) and item.get("id") == account
+        ]
+        if len(matches) != 1 or matches[0].get("profile_dir") != str(profile):
+            raise AgentError("queen_starter_profile_unregistered")
+        return account
+    return None
+
+
+def _queen_starter_principal(principal_id: str) -> Principal:
+    from the_hive.hive.principals import PrincipalRegistry
+
+    # Preparing a private Home needs the committed principal, without opening
+    # the storage bindings for unrelated projects.
+    with HiveStateStore.open_vault_protection_checkpoint() as checkpoint:
+        checkpoint.require_accepted()
+        state = HiveStateStore(STATE_ROOT / "hive", create=False, read_only=True)
+        principal = PrincipalRegistry(state).get(principal_id)
+        if principal.config_digest != checkpoint.record["config_generation"]:
+            raise AgentError("queen_starter_principal_unavailable")
+        checkpoint.revalidate()
+        return principal
+
+
+def _queen_starter_cli(argv: list[str]) -> int:
+    from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager, find_queen_resume_source
+
+    parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
+    parser.add_argument("action", choices=("preflight", "prepare", "inspect-role"))
+    parser.add_argument("--resume-session")
+    parser.add_argument("--principal")
+    parser.add_argument("--repo")
+    parser.add_argument("--profile", help="Hive-selected profile or exact profile to inspect")
+    parser.add_argument("--execution-home", type=Path)
+    process = parser.add_mutually_exclusive_group()
+    process.add_argument("--codex-pid", type=int)
+    process.add_argument("--relay-pid", type=int)
+    parser.add_argument("--gateway-peer", action="store_true", help="inspect the Root-supervised Gateway client")
+    args = parser.parse_args(argv)
+    if args.action == "inspect-role":
+        from the_hive.queen_role import hold_queen_gateway_peer, hold_queen_relay_role, inspect_queen_process_role
+
+        pid = args.relay_pid if args.relay_pid is not None else args.codex_pid
+        if not (args.principal and args.repo and args.profile and args.resume_session
+                and args.execution_home and args.execution_home.is_absolute() and pid and pid > 0):
+            parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and a process PID")
+        if args.gateway_peer and args.relay_pid is None:
+            parser.error("--gateway-peer requires --relay-pid")
+        proof = None
+        gateway_peer = None
+        try:
+            if _is_isolated_queen_home(args.execution_home):
+                if args.relay_pid is None:
+                    proof = inspect_queen_process_role(args.execution_home, pid)
+                elif args.gateway_peer:
+                    with hold_queen_gateway_peer(args.execution_home, pid) as (proof, peer, _):
+                        gateway_peer = asdict(peer)
+                else:
+                    with hold_queen_relay_role(args.execution_home, pid) as (proof, _):
+                        pass
+        except (OSError, KeyError, ValueError, QueenRuntimeError):
+            proof = None
+        if proof is None or (proof.principal_id, proof.repository_id, proof.profile_id, proof.session_id) != (
+            args.principal, args.repo, args.profile, args.resume_session,
+        ):
+            print_json({"error": "queen_process_role_unconfirmed"})
+            return 1
+        scope = {"verified": True, "principal_id": proof.principal_id,
+                 "repo_id": proof.repository_id, "profile_id": proof.profile_id,
+                 "resume_session": proof.session_id}
+        if gateway_peer is not None:
+            scope["gateway_peer"] = gateway_peer
+        return print_json(scope)
+    if args.gateway_peer:
+        parser.error("--gateway-peer requires inspect-role")
+    if any(value is not None for value in (args.execution_home, args.codex_pid, args.relay_pid)):
+        parser.error("--execution-home, --codex-pid, and --relay-pid require inspect-role")
+    if (args.principal is None) != (args.repo is None):
+        parser.error("--principal and --repo must be provided together")
+    if args.action == "prepare" and (args.principal is None or args.resume_session is None):
+        parser.error("prepare requires --principal, --repo, and --resume-session")
+    try:
+        requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        account = _queen_starter_profile(Path.cwd(), requested)
+        account_selection = "explicit_profile" if account is not None else "hive_default"
+        manager = QueenRuntimeHomeManager() if args.principal and args.resume_session else None
+        if account is None and (args.profile is not None or manager is not None):
+            bound_profile = (
+                manager.prepared_resume_profile(
+                    principal_id=args.principal, repository_id=args.repo, session_id=args.resume_session,
+                )
+                if manager is not None else None
+            )
+            account = _queen_starter_profile(Path.cwd(), requested, bound_profile or args.profile)
+            if bound_profile is not None:
+                account_selection = "registered_resume"
+            elif account is not None:
+                account_selection = "hive_selected"
+        if args.action == "prepare" and account is None:
+            raise QueenRuntimeError("queen_starter_profile_selection_required")
+        resume = None
+        if args.resume_session is not None:
+            personal = Path.home() / ".codex"
+            source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
+            resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
+        identity = None
+        if args.principal is not None:
+            try:
+                identity = _queen_starter_principal(args.principal)
+            except (OSError, RuntimeError, ValueError) as exc:
+                raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
+            if (
+                identity.repo_id != args.repo or identity.state != "active"
+                or identity.class_id not in {"koenigin", "queen"}
+            ):
+                raise QueenRuntimeError("queen_starter_principal_scope_denied")
+        prepared = None
+        if args.action == "prepare":
+            assert resume is not None and identity is not None and account is not None and manager is not None
+            fence = hashlib.sha256(json.dumps(
+                [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
+                separators=(",", ":"),
+            ).encode()).hexdigest()
+            prepared = manager.prepare_resume(
+                principal_id=args.principal, repository_id=args.repo,
+                fence=fence, generation=identity.version,
+                resume_source=resume, profile_id=account,
+            )
+    except QueenRuntimeError as exc:
+        print_json({"error": str(exc)})
+        return 1
+    except (AgentError, OSError, RuntimeError) as exc:
+        code = str(exc) if isinstance(exc, AgentError) else "queen_starter_profile_context_invalid"
+        print_json({"error": code})
+        return 1
+    return print_json(
+        {
+            "read_only": args.action == "preflight",
+            "account_selection": account_selection,
+            "requested_profile": account,
+            "execution_home": "isolated_queen_home",
+            **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
+            **({"principal_id": identity.principal_id, "repo_id": identity.repo_id} if identity else {}),
+            **({"home_name": prepared.path.name, "execution_lease": prepared.lease_id,
+                "fence": prepared.fence, "home_generation": prepared.generation,
+                "principal_version": identity.version}
+               if prepared else {}),
+        }
+    )
+
+
 def main_cli(argv: list[str]) -> int:
     """Run one CLI request with a request-scoped fleet inventory projection."""
+
+    if argv[:1] == ["publish-pool-start-usage"]:
+        from the_hive.usage_snapshot import publish_pool_start_usage
+
+        parser = argparse.ArgumentParser(prog="the-hive-mcp publish-pool-start-usage")
+        parser.add_argument("--directory", required=True, type=Path)
+        parser.add_argument("--broker-gid", required=True, type=int)
+        args = parser.parse_args(argv[1:])
+        if not args.directory.is_absolute() or args.broker_gid <= 0:
+            parser.error("an absolute handoff directory and a positive broker group are required")
+        try:
+            fd = os.open(
+                args.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+            )
+            try:
+                publish_pool_start_usage(fd, broker_gid=args.broker_gid)
+            finally:
+                os.close(fd)
+        except Exception:
+            print("pool_start_usage_unavailable", file=sys.stderr)
+            return 1
+        return 0
 
     if argv[:1] == ["_guard-codex-daemon-free"]:
         if len(argv) != 3 or not all(Path(argument).is_absolute() for argument in argv[1:]):
@@ -43704,6 +44721,8 @@ def main_cli(argv: list[str]) -> int:
         return 0
     if argv[:1] == ["worktree-maintenance"]:
         return _main_cli_impl(argv)
+    if argv[:1] == ["queen-starter"]:
+        return _queen_starter_cli(argv[1:])
     if argv[:2] == ["fleet", "overview"]:
         return _fleet_overview_cli(argv[2:])
     if argv[:2] == ["goddess", "report"]:
@@ -45086,16 +46105,18 @@ def _main_cli_impl(argv: list[str]) -> int:
             launch_values = {"page": args.page} if args.page else {}
             return print_json(launch_control_center_detached(**launch_values))
         if args.command == "applet-status":
-            return print_json(
-                call_validated_tool(
-                    "master_applet_status",
-                    {"agents": args.agents, "schema_version": args.schema_version},
+            with local_native_observation(APPLET_STATUS_TIMEOUT_SECONDS):
+                return print_json(
+                    call_validated_tool(
+                        "master_applet_status",
+                        {"agents": args.agents, "schema_version": args.schema_version},
+                    )
                 )
-            )
         if args.command == "applet-action":
-            return print_json(
-                applet_action(args.action, args.agent, args.context_token)
-            )
+            with local_native_observation(APPLET_STATUS_TIMEOUT_SECONDS):
+                return print_json(
+                    applet_action(args.action, args.agent, args.context_token)
+                )
         if args.command == "pool":
             common = {
                 "spec": args.spec,
@@ -45527,6 +46548,122 @@ def _server_lease_binding_matches(
 _POOL_PRODUCER_START = contextvars.ContextVar("pool-producer-admitted-start", default=None)
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeCodexAssignmentTarget:
+    agent_id: str
+    account_key: str
+    model_id: str
+    home_identity: tuple[int, int]
+    worktree: WorktreeBinding
+    auth_sha256: str
+    write_roots: tuple[tuple[str, int, int, str], ...] = ()
+
+    def matches_descriptor(self, descriptor: AgentDescriptor) -> bool:
+        return (
+            descriptor.agent_id == self.agent_id
+            and descriptor.account_id == self.account_key
+            and descriptor.model == self.model_id
+        )
+
+    def matches_home(self, observed: os.stat_result) -> bool:
+        return (observed.st_dev, observed.st_ino) == self.home_identity
+
+    def require_matching_auth(self, home: Path) -> None:
+        if not hmac.compare_digest(
+            self.auth_sha256, _native_codex_auth_sha256(home, self.account_key)
+        ):
+            raise AgentError("native_assignment_auth_changed")
+
+    def require_matching_write_roots(
+        self, paths: tuple[str, ...], *, project_fd: int | None = None,
+    ) -> None:
+        observed = _native_assignment_write_roots(
+            self.worktree.canonical_source_path, paths,
+            project_fd=project_fd, project_identity=(self.worktree.device, self.worktree.inode),
+        )
+        if not self.write_roots or self.write_roots != observed:
+            raise AgentError("native_assignment_write_roots_changed")
+
+
+def _native_codex_auth_sha256(home: Path, account_key: str) -> str:
+    """Bind the on-disk credential to the registered Usage profile, without exposing it."""
+    try:
+        source = pool_codex_usage_auth_source(
+            {"codex_usage_profiles_root": CODEX_USAGE_PROFILES_ROOT}, account_key,
+        )
+        approved, active = (
+            pool_read_private_bytes(
+                path, MAX_CODEX_CONFIG_BYTES, "native_assignment_auth_unavailable",
+                expected_mode=0o600, expected_uid=os.geteuid(),
+            )
+            for path in (source, home / "auth.json")
+        )
+    except (AgentError, OSError) as exc:
+        raise AgentError("native_assignment_auth_unavailable") from exc
+    if not approved or not hmac.compare_digest(approved, active):
+        raise AgentError("native_assignment_auth_mismatch")
+    return hashlib.sha256(active).hexdigest()
+
+
+def _start_admitted_native_codex_assignment(
+    admission: AdmissionRecord,
+    fresh_lease: Mapping[str, object],
+    *,
+    target: _NativeCodexAssignmentTarget,
+    prompt: str,
+    reasoning_effort: str,
+    agent_class: str,
+    enter_effect: Callable[[], None] | None = None,
+) -> Mapping[str, object]:
+    """Execute a prepared assignment without resolving a different start target."""
+    from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+
+    try:
+        _, executing = current_native_execution()
+    except AdmissionRuntimeError as exc:
+        raise AgentError("native_assignment_not_admitted") from exc
+    if (
+        executing is not admission
+        or admission.state is not AdmissionState.EXECUTING
+        or admission.lease_context.expected_state != "claimed"
+        or admission.lease_context.lease_id is None
+        or not _server_lease_binding_matches(admission, fresh_lease)
+        or type(target) is not _NativeCodexAssignmentTarget
+        or (
+            target.agent_id, target.account_key, target.model_id
+        ) != (admission.resource.agent_id, admission.resource.account_key, admission.resource.model_id)
+    ):
+        raise AgentError("native_assignment_not_admitted")
+    agent = admission.resource.agent_id
+    descriptor = current_agent_inventory().agents.get(agent)
+    if (
+        descriptor is None
+        or not descriptor.enabled
+        or descriptor.runner is not RunnerKind.CODEX_CLI
+        or descriptor.provider not in {Provider.OPENAI_CHATGPT, Provider.OPENAI_API}
+        or descriptor.home != AGENT_POOL_ROOT / agent
+        or not target.matches_descriptor(descriptor)
+    ):
+        raise AgentError("native_assignment_target_unavailable")
+    pool = admission.resource.account_pool_binding
+    if (
+        pool is None or pool.account_id != target.account_key
+        or pool.authority_provider != "openai"
+        or pool.runtime_provider != descriptor.provider.value
+    ):
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    home = _managed_codex_home(descriptor.home)
+    if not target.matches_home(home.lstat()):
+        raise AgentError("native_assignment_home_changed")
+    target.require_matching_auth(home)
+    return _start_agent_unlocked(
+        agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
+        model=admission.resource.model_id,
+        model_reasoning_effort=reasoning_effort, agent_class=agent_class,
+        native_target=target, native_enter_effect=enter_effect,
+    )
+
+
 def _start_admitted_pool_project_run(
     admission: AdmissionRecord,
     fresh_lease: Mapping[str, object],
@@ -45691,7 +46828,8 @@ def _server_runtime_process_gate(admission: Any) -> RuntimeGateDecision:
         summary = agent_home_process_summary(descriptor.agent_id)
         running = tmux_alive(descriptor.session)
         pane_process_id = pane_pid(descriptor.session) if running else None
-        guard = agent_identity_guard(running, summary, pane_process_id=pane_process_id)
+        guard = agent_identity_guard(running, summary, pane_process_id=pane_process_id,
+                                     protected_agent=descriptor.agent_id)
     except (AgentError, OSError, RuntimeError, ValueError):
         return _runtime_decision(False, "process_gate_unavailable")
     return _runtime_decision(
@@ -46082,6 +47220,315 @@ def _build_server_hive_assignment_execution_bridge(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class _NativeCodexAssignmentStart:
+    target: _NativeCodexAssignmentTarget
+    prompt: str
+    reasoning_effort: str
+    agent_class: str | None = None
+    enter_effect: Callable[[], None] | None = None
+
+    def execute(
+        self, admission: AdmissionRecord, fresh_lease: Mapping[str, object]
+    ) -> Mapping[str, object]:
+        if self.agent_class is None:
+            raise AgentError("native_assignment_class_unbound")
+        return _start_admitted_native_codex_assignment(
+            admission, fresh_lease, target=self.target, prompt=self.prompt,
+            reasoning_effort=self.reasoning_effort, agent_class=self.agent_class,
+            enter_effect=self.enter_effect,
+        )
+
+
+def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:
+    from the_hive.hive.dispatch import _PILOT_QUEENS, _PILOT_REPOSITORIES
+    from the_hive.native_owner_dispatch import current_native_owner
+
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    role = master_tool_access_status() if requester else {}
+    if role.get("authorized") is not True or role.get("principal_class") != "koenigin":
+        raise AgentError("native_assignment_queen_required")
+    home = active_codex_home_path()
+    binding = None
+    if _is_isolated_queen_home(home):
+        binding = _queen_process_role_for_mcp(home, requester)
+        if binding is None or binding.repository_id != repo_id:
+            raise AgentError("native_assignment_queen_project_unbound")
+    try:
+        registrar = current_native_owner().registrar
+    except RuntimeError as exc:
+        raise AgentError("native_codex_payload_unavailable") from exc
+    if registrar is None or registrar.codex_payload is None:
+        raise AgentError("native_codex_payload_unavailable")
+    resources = _RESOURCE_GATE_RUNTIME.get()
+    if not isinstance(resources, ResourceGateRuntime) or resources.hive_runtime is None:
+        raise AgentError("native_start_project_owner_unavailable")
+    queens = tuple(
+        p.principal_id for p in resources.hive_runtime.principals.list()
+        if p.class_id == "koenigin" and p.state == "active" and p.repo_id == repo_id
+    )
+    if (repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS
+            or (binding is not None and binding.principal_id != queens[0])):
+        raise AgentError("native_assignment_queen_project_unbound")
+    return queens[0], resources
+
+
+def _native_assignment_pool_authority(
+    evidence: UsageEvidenceV2, account_id: str, model_family: str,
+    reasoning_effort: str, now: _dt.datetime,
+) -> PoolAuthorityV2:
+    if current_account_quota(evidence, account_id=account_id, now=now) is None:
+        raise AgentError("native_assignment_quota_unavailable")
+    authorities = tuple(
+        item for item in evidence.pool_authorities if item.account_id == account_id
+    )
+    if len(authorities) != 1:
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    authority = authorities[0]
+    if (
+        authority.provider != "openai" or not authority.hive_available
+        or model_family not in authority.allowed_model_families
+        or "binding" not in authority.allowed_lifecycles
+        or not (
+            REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+            <= REASONING_RANK.get(reasoning_effort, -1)
+            <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+        )
+    ):
+        raise AgentError("native_assignment_pool_binding_mismatch")
+    return authority
+
+
+def _prepare_native_codex_assignment_start(
+    *, repo_id: str, agent: str, cwd: Path, prompt: str, reasoning_effort: str,
+) -> tuple[str, _NativeCodexAssignmentStart, DynamicPoolInventoryV1]:
+    """Resolve the existing enforced-pilot target before any assignment write."""
+    from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+
+    queen, resources = _native_assignment_queen(repo_id)
+    if not isinstance(cwd, Path) or not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
+        raise AgentError("native_assignment_worktree_changed")
+    inventory = current_agent_inventory()
+    descriptor = inventory.agents.get(agent)
+    if (
+        descriptor is None or not descriptor.enabled or descriptor.agent_id != agent
+        or descriptor.runner is not RunnerKind.CODEX_CLI
+        or descriptor.provider is not Provider.OPENAI_CHATGPT
+        or not descriptor.account_id or descriptor.home != AGENT_POOL_ROOT / agent
+    ):
+        raise AgentError("native_assignment_target_unavailable")
+    model_family = gpt_model_family(descriptor.model)
+    if model_family not in {"luna", "sol"}:
+        raise AgentError("native_assignment_model_unavailable")
+    agent_base_args(descriptor.model, reasoning_effort, agent_class="spezialistin")
+    normalized_prompt = bounded_text(prompt, field="prompt", max_chars=MAX_SEND_TEXT, required=True)
+    if normalized_prompt is None:
+        raise AgentError("native_assignment_start_invalid")
+    home = _managed_codex_home(descriptor.home)
+    observed = home.lstat()
+    _fleet_private_directory_stat(observed, "native_assignment_home_changed")
+    _require_managed_codex_daemon_free(home)
+    if agent_auth_status(agent, snapshot=inventory).get("authenticated") is not True:
+        raise AgentError("native_assignment_auth_unavailable")
+    auth_sha256 = _native_codex_auth_sha256(home, descriptor.account_id)
+    now = _dt.datetime.now(_dt.timezone.utc)
+    evidence = read_usage_evidence_v2(clock=lambda: now)
+    authority = _native_assignment_pool_authority(
+        evidence, descriptor.account_id, model_family, reasoning_effort, now,
+    )
+    _require_model_runner_admission(agent, descriptor.model, descriptor=descriptor, evidence=evidence)
+    worktree = resources.native_start_binding(repo_id, cwd)
+    target = _NativeCodexAssignmentTarget(
+        agent, descriptor.account_id, descriptor.model,
+        (observed.st_dev, observed.st_ino), worktree, auth_sha256,
+    )
+    return queen, _NativeCodexAssignmentStart(
+        target=target, prompt=normalized_prompt, reasoning_effort=reasoning_effort,
+    ), DynamicPoolInventoryV1({
+        agent: DynamicPoolInventoryEntryV1(
+            descriptor.account_id, authority.pool_id, authority.provider, descriptor.provider.value,
+        )
+    })
+
+
+@contextlib.contextmanager
+def _native_assignment_claim(agent: str):
+    # Caller holds the agent lifecycle lock through the dispatch.
+    claim = _claim_agent_unlocked(agent)
+    lease_id = claim["lease"].get("lease_id")
+    if claim["status"] not in {"claimed", "claimed_expired"} or not lease_id:
+        raise AgentError("native_assignment_lease_unavailable")
+    binding = LeaseBinding("claimed", lease_id)
+    effect_entered = False
+
+    def enter_effect() -> None:
+        nonlocal effect_entered
+        effect_entered = True
+
+    try:
+        yield binding, enter_effect
+    finally:
+        if not effect_entered:
+            current = agent_lease_status(agent, initialize_state=False)
+            if (current.get("state") == "held"
+                    and current.get("held_by_this_server") is True
+                    and current.get("lease_id") == lease_id):
+                _release_agent_unlocked(agent)
+
+
+def _native_write_assignment_request(
+    args: Mapping[str, object],
+) -> tuple[str, Path, str, tuple[str, ...], tuple[str, ...], str]:
+    details = args.get("native_assignment")
+    if (
+        set(args) - NATIVE_WRITE_ARGUMENTS
+        or not isinstance(details, Mapping) or set(details) != {"repo_id", "cwd"}
+    ):
+        raise AgentError("native_assignment_request_invalid")
+    repo_id = bounded_text(details["repo_id"], field="repo_id", max_chars=128, required=True)
+    cwd_text = bounded_text(details["cwd"], field="cwd", max_chars=MAX_PATH_TEXT, required=True)
+    task = bounded_text(args.get("task"), field="task", max_chars=MAX_TASK_TEXT, required=True)
+    if repo_id is None or cwd_text is None or task is None:
+        raise AgentError("native_assignment_request_invalid")
+    cwd = Path(cwd_text)
+    scope = tuple(as_string_list(args.get("scope"), field="scope", max_chars=MAX_PATH_TEXT))
+    paths = tuple(as_string_list(args.get("write_paths"), field="write_paths", max_chars=MAX_PATH_TEXT))
+    reasoning = args.get("reasoning_effort", "low")
+    if not isinstance(reasoning, str) or not scope or not paths:
+        raise AgentError("native_assignment_request_invalid")
+    return repo_id, cwd, task, scope, paths, reasoning
+
+
+def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
+    """Join one supervised write request to the existing native admission owner."""
+    from the_hive.admission_journal import FileCompletionJournal
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.state import HiveStateError
+    from the_hive.hive.types import DispatchPriority
+    from the_hive.native_original import NativeBindingError, native_write_roots_payload
+    from the_hive.selection import SelectionBand, SelectionResult
+
+    repo_id, cwd, task, scope, paths, reasoning = _native_write_assignment_request(args)
+
+    with _resource_gate_composer_scope(), _optional_agent_owner_prefix() as owner_held:
+        if not owner_held:
+            raise AgentError("native_start_project_owner_unavailable")
+        with agent_lifecycle_lock(agent):
+            queen, start, inventory = _prepare_native_codex_assignment_start(
+                repo_id=repo_id, agent=agent, cwd=cwd, prompt=task, reasoning_effort=reasoning,
+            )
+            target = start.target
+            resources = _RESOURCE_GATE_RUNTIME.get()
+            hive = resources.hive_runtime
+            # Validate the approved paths before the first durable assignment or lease.
+            if not scope_check(list(scope), list(paths), cwd)["allowed"]:
+                raise AgentError("native_assignment_scope_denied")
+            roots = _native_assignment_write_roots(
+                cwd, paths, project_identity=(target.worktree.device, target.worktree.inode),
+            )
+            try:
+                native_write_roots_payload(roots)
+            except NativeBindingError as exc:
+                raise AgentError("native_assignment_write_roots_unrepresentable") from exc
+            target = dataclass_replace(target, write_roots=roots)
+            start = dataclass_replace(start, target=target)
+            _native_assignment_scope_args(
+                cwd, paths, agent_base_args(target.model_id, reasoning, agent_class="spezialistin"),
+                roots=roots,
+            )
+            hive.repositories.scope_digest(repo_id, "write", paths)
+            process_count = agent_home_process_summary(agent).get("process_count")
+            if (
+                agent_lease_status(agent, initialize_state=False).get("state")
+                not in {"unclaimed", "expired"}
+                or tmux_alive(agent_config(agent)["session"])
+                or type(process_count) is not int
+                or process_count != 0
+            ):
+                raise AgentError("native_assignment_target_in_use")
+
+            require_fleet_recovery_ready("agent_start")
+            require_fleet_recovery_ready("agent_claim")
+            require_resource_capacity_preflight(operation="agent_claim")
+            completion = FileCompletionJournal(hive.state._root, event_store=hive.events)
+
+            now = _dt.datetime.now(_dt.timezone.utc)
+            token = secrets.token_hex(16)
+            dispatch_id = f"dispatch-{token}"
+            workpackage_id, request_id = f"work-{token}", f"request-{token}"
+            control = HiveControlPlaneStore(hive.state)
+            with hive.state.locked():
+                try:
+                    control.load_task9()
+                except HiveStateError as exc:
+                    cause = exc.__cause__
+                    if not isinstance(cause, HiveStateError) or str(cause) != "state_not_found":
+                        raise
+                    control.initialize_task9(now=now)
+            lead, specialist = hive.principals.register_native_assignment_roles(
+                queen_id=queen, repo_id=repo_id, dispatch_id=dispatch_id, agent_id=agent,
+            )
+            context_digest = "sha256:" + hashlib.sha256(
+                json.dumps([request_id, repo_id, agent, scope, paths, task]).encode()
+            ).hexdigest()
+            grant = hive.authority.issue_grant(
+                grant_id=f"grant-{token}", issuer_principal_id=lead.principal_id,
+                subject_principal_id=specialist.principal_id, repo_id=repo_id,
+                dispatch_id=dispatch_id, capabilities=(SPECIALIST_EXECUTION_CAPABILITY,),
+                scope=scope, write_paths=paths, max_delegation_depth=0,
+                issued_at_utc=now, expires_at_utc=now + _dt.timedelta(seconds=DEFAULT_AGENT_LEASE_SECONDS),
+                nonce=secrets.token_hex(32), request_digest=context_digest,
+            )
+            priority = DispatchPriority.DP1
+            complexity = TaskComplexity.UNKNOWN
+            workpackage = WorkPackage(
+                workpackage_id, dispatch_id, lead.principal_id, task, scope, paths,
+                ("Complete the requested task within the declared scope.",),
+                (), "teamlead_commit", (), {}, "ready", now,
+            )
+            intent = AssignmentIntent(
+                f"intent-{token}", request_id, dispatch_id, workpackage_id, repo_id,
+                lead.principal_id, grant.grant_id, specialist.class_id, priority, complexity,
+                {"primary_only": True, "reasoning_effort": reasoning},
+                {"mode": "write", "path_count": len(paths)}, "standard", (request_id,), context_digest,
+            )
+            selection = SelectionResult(agent, target.model_id, SelectionBand.SP0, 0)
+            planner = {
+                "workpackage_id": workpackage_id, "repo_id": repo_id,
+                "teamlead_principal_id": lead.principal_id,
+                "specialist_principal_id": specialist.principal_id,
+                "writer_class_id": specialist.class_id,
+                "agent_id": agent, "account_key": target.account_key, "model_id": target.model_id,
+                "model_role": "primary", "task_complexity": complexity.value, "scope": scope,
+                "write_paths": paths, "mode": "enforced", "pilot_enabled": True, "account_confirmed": True,
+                "authority_verified": True, "repository_verified": True, "scope_verified": True,
+                "lease_available": True, "selection_band": "none",
+            }
+            with _native_assignment_claim(agent) as (binding, enter_effect):
+                result = dispatch_server_hive_assignment(
+                    control_plane=control, queen_id=queen, workpackage=workpackage,
+                    intent=intent, grant=grant, selection=selection, dynamic_inventory=inventory,
+                    planner_input=planner, authority_engine=hive.authority,
+                    repository_registry=hive.repositories, admission_id=f"admission-{token}",
+                    lease_context=binding, budget_key="standard",
+                    expected_usage_micro=0, priority=AdmissionPriority(priority.value, "explicit-native-assignment"),
+                    pool_authority_reader=read_usage_evidence_v2, now=now,
+                    completion_journal=completion,
+                    native_start=dataclass_replace(start, enter_effect=enter_effect),
+                )
+    effect = result.get("result")
+    response = {
+        "status": "not_started",
+        "agent": agent, "dispatch_id": dispatch_id, "model": target.model_id,
+        "reasoning_effort": reasoning, "raw_output": "not_returned",
+    }
+    if isinstance(effect, Mapping) and effect.get("status") == "started":
+        response["status"] = "started"
+        if effect.get("assignment_audit") == "unconfirmed":
+            response["assignment_audit"] = "unconfirmed"
+    return response
+
+
 def dispatch_server_hive_assignment(
     *,
     control_plane: Any,
@@ -46108,18 +47555,16 @@ def dispatch_server_hive_assignment(
     ttl_seconds: int = 30,
     admission_clock: Callable[[], _dt.datetime] | None = None,
     sleeper: Callable[[float], None] | None = None,
+    native_start: _NativeCodexAssignmentStart | None = None,
 ) -> Mapping[str, object]:
     """Compose the persisted Hive dispatcher with the server admission owner.
 
     This is the explicit server-owned composition entry for the dynamic-pool
     dispatcher: it binds the real repository scope digest and retry admission
     ID, then crosses the existing server admission bridge. No public tool
-    invokes it implicitly. The native provider
-    execution owner is not yet available to this composition, so the
-    dispatcher is deliberately constructed without an effect port.  An
-    admitted callback therefore remains closed with
-    ``pool_execution_unavailable`` and cannot borrow the Headless/Gemini
-    ProjectProducer route.
+    invokes it implicitly. Only an explicitly prepared native start supplies
+    an effect port. The default remains closed with ``pool_execution_unavailable``
+    and cannot borrow the Headless/Gemini ProjectProducer route.
 
     The control-plane store must be supplied by its existing owner; this
     function never initializes production state or chooses a provider/account.
@@ -46132,6 +47577,8 @@ def dispatch_server_hive_assignment(
         raise AgentError("invalid_hive_work_control_plane")
     if not callable(pool_authority_reader):
         raise AgentError("invalid_pool_authority_reader")
+    if native_start is not None:
+        authority_capability = SPECIALIST_EXECUTION_CAPABILITY
     bridge = _build_server_hive_assignment_execution_bridge(
         workpackage=workpackage,
         intent=intent,
@@ -46151,7 +47598,20 @@ def dispatch_server_hive_assignment(
         now=admission_clock,
         sleeper=sleeper,
     )
-    dispatcher = HiveWorkDispatcher(control_plane)
+    if native_start is not None:
+        if (
+            type(native_start) is not _NativeCodexAssignmentStart
+            or native_start.agent_class is not None
+            or type(native_start.target) is not _NativeCodexAssignmentTarget
+            or type(native_start.target.worktree) is not WorktreeBinding
+            or not isinstance(native_start.reasoning_effort, str)
+            or native_start.reasoning_effort not in REASONING_RANK
+            or not isinstance(native_start.prompt, str)
+            or len(native_start.prompt) > MAX_SEND_TEXT
+        ):
+            raise AgentError("native_assignment_start_invalid")
+        native_start = dataclass_replace(native_start, agent_class=intent.class_id)
+    dispatcher = HiveWorkDispatcher(control_plane, execution_port=native_start)
     return dispatcher.dispatch(
         queen_id=queen_id,
         workpackage=workpackage,

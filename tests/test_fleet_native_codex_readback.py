@@ -14,13 +14,260 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     NativeCodexReadback,
     NativeCodexReadbackError,
+    NativeCodexReviewTurn,
+    _lease_exchange,
     proof_canary_model_turn,
     proof_readback,
+    read_managed_review_result,
+    require_native_review_input_fits,
+    start_managed_thread,
+    submit_managed_review_turn,
     verify_canary_resume,
 )
 
 
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
+
+
+@pytest.mark.parametrize(("outcome", "task"), [
+    ("completed", "Review fixture"),
+    ("completed", "é" * 19_000),
+    ("rerouted", "Review fixture"),
+    ("missing_message", "Review fixture"),
+], ids=["completed", "unicode", "rerouted", "missing_message"])
+def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials, outcome, task):
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
+
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    thread = NativeCodexManagedThread("review-thread", _SELECTION, (), b"", review_workspace=True)
+    calls = []
+
+    @contextmanager
+    def authorize():
+        calls.append("authorized")
+        yield
+
+    def server():
+        with peer.makefile("rb") as native:
+            request = json.loads(native.readline())
+            assert calls == ["authorized"]
+            assert request["method"] == "turn/start"
+            assert request["params"] == {
+                "threadId": thread.thread_id,
+                "model": _SELECTION.model,
+                "effort": _SELECTION.reasoning,
+                "input": [{"type": "text", "text": task, "text_elements": []}],
+            }
+            def event(method, thread_id, **params):
+                return {"method": method, "params": {"threadId": thread_id, **params}}
+
+            def message(thread_id, text):
+                return event(
+                    "item/completed", thread_id, turnId="review-turn",
+                    item={"type": "agentMessage", "phase": "final_answer", "text": text},
+                )
+
+            frames = [
+                message("other-thread", "unrelated output"),
+                {"id": request["id"], "result": {"turn": {"id": "review-turn", "status": "inProgress"}}},
+            ]
+            if outcome == "rerouted":
+                frames.append(event("model/rerouted", thread.thread_id, turnId="review-turn"))
+            if outcome != "missing_message":
+                frames.append(message(thread.thread_id, "Fixture result"))
+            frames.append(event(
+                "turn/completed", thread.thread_id, turn={"id": "review-turn", "status": "completed"},
+            ))
+            peer.sendall(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(server)
+        accepted = submit_managed_review_turn(
+            channel, kernel_credentials, thread, task,
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+        )
+        assert accepted.turn_id == "review-turn"
+        if outcome == "completed":
+            assert read_managed_review_result(
+                channel, kernel_credentials, thread.thread_id, accepted,
+                deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(),
+            ) == "Fixture result"
+        else:
+            with pytest.raises(NativeCodexReadbackError, match="native_codex_review_result_unconfirmed"):
+                read_managed_review_result(
+                    channel, kernel_credentials, thread.thread_id, accepted,
+                    deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(),
+                )
+        future.result(2)
+
+
+def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
+    channel, peer = socket.socketpair()
+    with channel, peer, pytest.raises(NativeCodexReadbackError) as error:
+        read_managed_review_result(
+            channel, kernel_credentials, "thread", NativeCodexReviewTurn("turn", (), b""),
+            deadline_ns=monotonic_ns() + 10_000_000, cancelled=Event(),
+        )
+    assert error.value.stage == "native_codex_review_result_deadline_reached"
+
+
+def test_native_review_preflight_counts_json_escapes_in_the_wire_limit():
+    require_native_review_input_fits(_SELECTION, "é" * 19_000)
+    with pytest.raises(NativeCodexReadbackError):
+        require_native_review_input_fits(_SELECTION, "\0" * 12_000)
+    with pytest.raises(NativeCodexReadbackError):
+        require_native_review_input_fits(_SELECTION, "a" * 65_000)
+
+
+@pytest.mark.parametrize("text", ["  ", "☀" * 22_000])
+def test_native_turn_rejects_invalid_input_before_authorization(kernel_credentials, text):
+    channel, peer = socket.socketpair()
+
+    @contextmanager
+    def authorize():
+        pytest.fail("invalid frame reached authorization")
+        yield
+
+    with channel, peer, _lease_exchange(
+        channel, kernel_credentials, monotonic_ns() + 1_000_000_000, Event(),
+    ) as exchange:
+        with pytest.raises(NativeCodexReadbackError):
+            exchange.start_turn("persistent-thread", _SELECTION, text, authorize)
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_credentials):
+    channel, peer = socket.socketpair()
+    cancelled = Event()
+
+    @contextmanager
+    def authorize():
+        cancelled.set()
+        yield
+
+    with channel, peer, _lease_exchange(
+        channel, kernel_credentials, monotonic_ns() + 1_000_000_000, cancelled,
+    ) as exchange:
+        with pytest.raises(NativeCodexReadbackError) as error:
+            exchange.start_turn("persistent-thread", _SELECTION, "Review fixture", authorize)
+        assert error.value.stage == "native_codex_authorized_send_not_attempted"
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+@pytest.mark.parametrize(
+    "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
+              "ephemeral", "denied", "persist-denied", "persist-error",
+              "resume", "resume-mismatch", "resume-workspace", "worker-luna"],
+)
+def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
+    agent_id = "dw-" + "a" * 32 if drift == "worker-luna" else "v1"
+    selected = AgentStartCodexSelection("gpt-6-luna", "low") if drift == "worker-luna" else _SELECTION
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
+        "resume", "resume-mismatch", "resume-workspace",
+    } else None
+
+    def app_server():
+        with peer, peer.makefile("rb") as native:
+            init = json.loads(native.readline())
+            assert init["method"] == "initialize"
+            peer.sendall(json.dumps({"id": init["id"], "result": {}}).encode() + b"\n")
+            assert json.loads(native.readline())["method"] == "initialized"
+            raw = native.readline()
+            if drift == "denied":
+                assert raw == b""
+                return
+            start = json.loads(raw)
+            assert start["method"] == ("thread/resume" if resumed_id else "thread/start")
+            model_params = {
+                "cwd": "/run/the-hive-review-project" if drift == "review" else "/var/lib/private/the-hive-agent-c1,c9",
+                "model": selected.model,
+                "modelProvider": "openai",
+            }
+            if drift == "review":
+                model_params.update({
+                    "approvalPolicy": "never",
+                    "sandbox": "read-only",
+                    "config": {
+                        "features.apps": False,
+                        "features.hooks": False,
+                        "features.plugins": False,
+                        "features.shell_tool": False,
+                        "mcp_servers": {},
+                        "web_search": "disabled",
+                    },
+                })
+            assert start["params"] == model_params | (
+                {"threadId": resumed_id, "excludeTurns": True} if resumed_id
+                else {"ephemeral": False, "allowProviderModelFallback": False}
+            )
+            response = {
+                "id": start["id"],
+                "result": {
+                    "model": "gpt-6.2-sol" if drift == "model" else selected.model,
+                    "modelProvider": "foreign" if drift == "provider" else "openai",
+                    "reasoningEffort": "high" if drift == "effort" else selected.reasoning,
+                    "cwd": "/var/empty" if drift in {"workspace", "resume-workspace"} else model_params["cwd"],
+                    "thread": {
+                        "id": resumed_id if drift in {"resume", "resume-workspace"} else "persistent-thread",
+                        "ephemeral": drift == "ephemeral",
+                    },
+                },
+            }
+            if drift == "missing-workspace":
+                del response["result"]["cwd"]
+            peer.sendall(
+                b'{"method":"thread/started","params":{}}\n'
+                + json.dumps(response).encode() + b"\n"
+            )
+            if drift in (None, "review", "persist-error", "worker-luna"):
+                name = json.loads(native.readline())
+                assert name["method"] == "thread/name/set"
+                assert name["params"] == {"threadId": "persistent-thread", "name": f"Hive {agent_id}"}
+                reply = {"error": {"code": -32600}} if drift == "persist-error" else {"result": {}}
+                peer.sendall(json.dumps({"id": name["id"], **reply}).encode() + b"\n")
+            assert native.readline() == b""
+
+    authorized = []
+
+    @contextmanager
+    def authorize():
+        authorized.append(True)
+        if drift == "denied" or (drift == "persist-denied" and len(authorized) == 2):
+            raise NativeCodexReadbackError("scope revoked")
+        yield
+
+    with ThreadPoolExecutor(1) as pool:
+        future = pool.submit(app_server)
+        with channel:
+            def managed():
+                return start_managed_thread(
+                    channel, kernel_credentials, selected, "c1,c9",
+                    agent_id=agent_id, resume_thread_id=resumed_id,
+                    review_workspace=drift == "review",
+                    deadline_ns=monotonic_ns() + 2_000_000_000,
+                    cancelled=Event(), authorize=authorize,
+                )
+
+            if drift in (None, "resume", "review", "worker-luna"):
+                session = managed()
+                assert session.thread_id == (resumed_id or "persistent-thread")
+                assert session.selection == selected
+                assert session.notifications == ({"method": "thread/started", "params": {}},)
+                assert channel.fileno() >= 0
+            else:
+                with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
+                    managed()
+        future.result(3)
+    assert authorized == [True] * (
+        2 if drift in (None, "review", "persist-denied", "persist-error", "worker-luna") else 1
+    )
 
 
 @pytest.mark.parametrize(
@@ -69,6 +316,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                     "model": "gpt-6-sol",
                     "modelProvider": "openai",
                     "reasoningEffort": "low",
+                    "cwd": thread["params"]["cwd"],
                     "thread": {"ephemeral": False, "id": "one-thread"},
                 },
             )
@@ -174,6 +422,7 @@ def test_native_canary_resume_has_no_second_turn(kernel_credentials, reported_th
                 "model": proof.model,
                 "modelProvider": "openai",
                 "reasoningEffort": proof.reasoning,
+                "cwd": request["params"]["cwd"],
                 "thread": {"ephemeral": False, "id": reported_thread},
             }
             peer.sendall(
@@ -225,16 +474,18 @@ def _record_prepare(peer, thread_response):
 
 
 @pytest.mark.parametrize(
-    ("model", "effort", "ephemeral", "matches"),
+    ("model", "effort", "ephemeral", "matches", "principal_id", "selected"),
     (
-        ("gpt-6-sol", "low", True, True),
-        ("gpt-6-sol", "high", True, False),
-        ("gpt-6.2-sol", "low", True, False),
-        ("gpt-6-sol", "low", False, False),
+        ("gpt-6-sol", "low", True, True, None, _SELECTION),
+        ("gpt-6-sol", "high", True, False, None, _SELECTION),
+        ("gpt-6.2-sol", "low", True, False, None, _SELECTION),
+        ("gpt-6-sol", "low", False, False, None, _SELECTION),
+        ("gpt-6-luna", "low", True, True, "dw-" + "a" * 32,
+         AgentStartCodexSelection("gpt-6-luna", "low")),
     ),
 )
 def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
-    kernel_credentials, model, effort, ephemeral, matches
+    kernel_credentials, model, effort, ephemeral, matches, principal_id, selected
 ):
     def thread_response(request_id):
         return (
@@ -257,14 +508,14 @@ def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
         kwargs = {"deadline_ns": monotonic_ns() + 2_000_000_000, "cancelled": Event()}
         if matches:
             assert proof_readback(
-                channel, kernel_credentials, _SELECTION, "c1,c9", **kwargs
-            ) == (NativeCodexReadback("gpt-6-sol", "low", True))
+                channel, kernel_credentials, selected, "c1,c9", principal_id=principal_id, **kwargs
+            ) == NativeCodexReadback(selected.model, selected.reasoning, True)
         else:
             with pytest.raises(
                 NativeCodexReadbackError, match="native_codex_readback_unconfirmed"
             ):
                 proof_readback(
-                    channel, kernel_credentials, _SELECTION, "c1,c9", **kwargs
+                    channel, kernel_credentials, selected, "c1,c9", principal_id=principal_id, **kwargs
                 )
         calls = result.result(3)
         assert [call["method"] for call in calls] == [

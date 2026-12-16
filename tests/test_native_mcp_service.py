@@ -1,0 +1,363 @@
+import os
+import unittest
+from pathlib import Path
+
+
+class NativeMcpServiceTests(unittest.TestCase):
+    def test_listener_owner_creates_missing_runtime_directory(self):
+        import stat
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive.native_mcp_service import _hold_native_listener_owner
+        from the_hive.native_original import NativeBindingError
+
+        fstat = os.fstat
+
+        def as_root(descriptor):
+            node = fstat(descriptor)
+            return SimpleNamespace(st_uid=0, st_mode=node.st_mode, st_nlink=node.st_nlink)
+
+        with tempfile.TemporaryDirectory() as temporary, patch.object(os, "fstat", as_root):
+            directory = Path(temporary) / "the-hive"
+            lock = directory / ".native-mcp-owner.lock"
+            previous_umask = os.umask(0o077)
+            try:
+                with _hold_native_listener_owner(directory):
+                    self.assertEqual(stat.S_IMODE(directory.stat().st_mode), 0o755)
+                    self.assertEqual(stat.S_IMODE(lock.stat().st_mode), 0o600)
+                    self.assertEqual(os.umask(0o077), 0o077)
+                    with self.assertRaisesRegex(NativeBindingError, "socket_busy"):
+                        with _hold_native_listener_owner(directory):
+                            self.fail("second owner acquired the lock")
+            finally:
+                os.umask(previous_umask)
+
+            alias = Path(temporary) / "alias"
+            alias.symlink_to(directory, target_is_directory=True)
+            with self.assertRaisesRegex(NativeBindingError, "socket_directory"):
+                with _hold_native_listener_owner(alias):
+                    self.fail("owner opened a symlinked directory")
+            inaccessible = Path(temporary) / "inaccessible"
+            inaccessible.mkdir(mode=0o700)
+            with self.assertRaisesRegex(NativeBindingError, "socket_directory"):
+                with _hold_native_listener_owner(inaccessible):
+                    self.fail("owner accepted a directory that clients cannot traverse")
+            self.assertEqual(stat.S_IMODE(inaccessible.stat().st_mode), 0o700)
+
+    def test_pins_release_until_both_listeners_are_ready(self):
+        from contextlib import contextmanager, nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import native_mcp_service as service
+
+        calls = []
+
+        @contextmanager
+        def release():
+            calls.append("release_held")
+            yield
+            calls.append("release_closed")
+
+        supervisor = Mock()
+        supervisor.add_mcp_listener.side_effect = lambda *_, **__: calls.append("ingress_watched")
+        handlers = {}
+
+        def step(_timeout):
+            calls.append("serve")
+            handlers[service.signal.SIGTERM]()
+
+        supervisor.step.side_effect = step
+        with (
+            patch.object(service.os, "geteuid", return_value=0),
+            patch.object(service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
+            patch.object(service, "require_native_mcp_peer_pidfd"),
+            patch.object(service.pwd, "getpwuid", return_value=SimpleNamespace(
+                pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator",
+            )),
+            patch.object(service, "_open_witness_cgroup", return_value=nullcontext(13)),
+            patch.object(service, "_read_kernel_membership", return_value=b" ".join(service._G5_CONTROLLERS)),
+            patch.object(service, "prepare_protected_mcp_launcher", return_value=nullcontext(Mock())),
+            patch.object(service, "_hold_native_listener_owner", return_value=nullcontext()),
+            patch.object(service, "_root_service_listener", side_effect=lambda *_, witness, **__: (
+                calls.append("witness_bound" if witness else "ingress_bound") or nullcontext(Mock())
+            )),
+            patch.object(service, "NativeWitnessSupervisor", return_value=nullcontext(supervisor)),
+            patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({
+                signum: callback,
+            })),
+            patch.object(service, "_notify_ready", side_effect=lambda *, managed: (
+                calls.append("ready" if managed else "unmanaged_ready")
+            )),
+        ):
+            self.assertEqual(service.serve_native_mcp_supervisor(
+                image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
+                manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
+            ), 0)
+        self.assertEqual(calls, [
+            "release_held", "witness_bound", "ingress_bound", "ingress_watched",
+            "ready", "release_closed", "serve",
+        ])
+
+    @unittest.skipIf(os.geteuid() == 0, "needs a nonroot service candidate")
+    def test_service_rejects_an_unprivileged_start_before_binding_an_endpoint(self):
+        from the_hive.native_mcp_service import serve_native_mcp_supervisor
+        from the_hive.native_original import NativeBindingError
+
+        with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_root"):
+            serve_native_mcp_supervisor(
+                image=Path("/must-not-be-accessed"), private_origin=Path("/must-not-be-accessed"),
+                manifest_digest="sha256:" + "0" * 64, uid=os.geteuid(),
+            )
+
+    def test_missing_peer_pidfd_stops_service_before_opening_endpoints(self):
+        import errno
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        left, right = MagicMock(), MagicMock()
+        left.__enter__.return_value = left
+        right.__enter__.return_value = right
+        left.getsockopt.side_effect = OSError(errno.ENOPROTOOPT, "missing socket option")
+        with (
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
+            patch.object(native_mcp_service.socket, "socketpair", return_value=(left, right)),
+            patch.object(native_mcp_service.pwd, "getpwuid",
+                         return_value=SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator")),
+            patch.object(native_mcp_service, "_open_witness_cgroup",
+                         side_effect=AssertionError("service reached cgroup setup")) as cgroup,
+            patch.object(native_mcp_service, "_root_service_listener") as listener,
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_peer_pidfd_unavailable"):
+                native_mcp_service.serve_native_mcp_supervisor(
+                    image=Path("/not-used"), private_origin=Path("/not-used"),
+                    manifest_digest="sha256:" + "0" * 64, uid=1000,
+                )
+            cgroup.assert_not_called()
+            listener.assert_not_called()
+
+    def test_reclaim_unlinks_only_a_disconnected_root_socket(self):
+        import socket
+        import tempfile
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive.native_mcp_service import _reclaim_stale_native_listener
+        from the_hive.native_original import NativeBindingError
+
+        with tempfile.TemporaryDirectory() as directory:
+            directory_fd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+            self.addCleanup(os.close, directory_fd)
+            endpoint = Path(f"/proc/self/fd/{directory_fd}/native.sock")
+            lstat = Path.lstat
+
+            def root_socket(path):
+                node = lstat(path)
+                return SimpleNamespace(
+                    st_uid=0, st_mode=node.st_mode, st_ino=node.st_ino, st_dev=node.st_dev,
+                )
+
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+                listener.bind(str(endpoint))
+                listener.listen(1)
+                with patch.object(Path, "lstat", root_socket):
+                    with self.assertRaisesRegex(NativeBindingError, "socket_occupied"):
+                        _reclaim_stale_native_listener(endpoint)
+            with patch.object(Path, "lstat", root_socket):
+                _reclaim_stale_native_listener(endpoint)
+            self.assertFalse(endpoint.exists())
+
+            endpoint.write_text("foreign file")
+            with patch.object(Path, "lstat", root_socket):
+                with self.assertRaisesRegex(NativeBindingError, "socket_occupied"):
+                    _reclaim_stale_native_listener(endpoint)
+            self.assertEqual(endpoint.read_text(), "foreign file")
+
+    def test_g5_slice_is_derived_from_the_managed_systemd_identity(self):
+        from the_hive.native_mcp_service import _managed_g5_slice
+        from the_hive.native_original import NativeBindingError
+
+        self.assertEqual(_managed_g5_slice(1000),
+                         "/user.slice/user-1000.slice/user@1000.service/the.slice/the-hive.slice")
+        for invalid in (0, -1, True, "1000", 2**32):
+            with self.subTest(invalid=invalid), self.assertRaises(NativeBindingError):
+                _managed_g5_slice(invalid)
+
+
+class NativeServiceGenerationTest(unittest.TestCase):
+    def test_exact_native_generation_read_and_lexical_denials(self):
+        import json
+        from the_hive.native_mcp_service import _parse_service_config
+        from the_hive.native_original import NativeBindingError
+
+        full = {
+            "version": 1,
+            "uid": 1000,
+            "image": "/run/the-hive/fixture-image",
+            "private_origin": "/var/lib/the-hive/fixture-source",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "native_codex": {"path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64},
+        }
+        def encoded(value):
+            return json.dumps(value, separators=(",", ":")).encode()
+
+        accepted = _parse_service_config(encoded(full))
+        self.assertEqual(accepted.uid, 1000)
+        self.assertEqual(accepted.image, Path(full["image"]))
+        self.assertEqual(accepted.native_codex,
+                         (Path("/usr/local/libexec/fixture-codex"), "b" * 64))
+        with_host = full | {
+            "native_codex": full["native_codex"] | {"code_mode_host_sha256": "c" * 64},
+        }
+        self.assertEqual(
+            _parse_service_config(encoded(with_host)).code_mode_host_sha256, "c" * 64,
+        )
+
+        for changes in (
+            {"version": True}, {"uid": 0}, {"uid": True},
+            {"unknown_field": False}, {"image": "fixture/relative"},
+            {"image": "/run/the-hive/../fixture-image"},
+            {"private_origin": full["image"] + "/alias"},
+            {"manifest_digest": "sha256:" + "F" * 64},
+            {"native_codex": {"path": "/valid", "sha256": "b" * 63}},
+            {"native_codex": full["native_codex"] | {"code_mode_host_sha256": None}},
+            {
+                "native_codex": full["native_codex"] | {
+                    "code_mode_host_path": "/untrusted",
+                },
+            },
+        ):
+            with self.subTest(changes=changes), self.assertRaises(NativeBindingError):
+                _parse_service_config(encoded(full | changes))
+        with self.assertRaisesRegex(NativeBindingError, "duplicate"):
+            _parse_service_config(encoded(full)[:-1] + b',"uid":1000}')
+        with self.assertRaises(NativeBindingError):
+            _parse_service_config(b" " * (16 * 1024 + 1))
+
+
+    def test_service_credential_must_match_the_rendered_user_unit(self):
+        import json
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        raw = json.dumps({
+            "version": 1,
+            "uid": 1000,
+            "image": "/run/the-hive/fixture-image",
+            "private_origin": "/var/lib/the-hive/fixture-source",
+            "manifest_digest": "sha256:" + "a" * 64,
+            "native_codex": {
+                "path": "/usr/local/libexec/fixture-codex", "sha256": "b" * 64,
+                "code_mode_host_sha256": "c" * 64,
+            },
+        }).encode()
+        interpreter = SimpleNamespace(argv=["fixture"], flags=SimpleNamespace(isolated=True))
+        with (
+            patch.object(native_mcp_service, "sys", interpreter),
+            patch.object(native_mcp_service.os, "geteuid", return_value=0),
+            patch.object(native_mcp_service, "_read_service_credential", return_value=raw) as read,
+            patch.object(native_mcp_service, "serve_native_mcp_supervisor", return_value=0) as serve,
+            patch.object(
+                native_mcp_service, "verify_root_code_mode_host",
+            ) as verify_host,
+            patch.dict(native_mcp_service.os.environ, {
+                "CREDENTIALS_DIRECTORY": "/run/credentials/fixture",
+                "THE_HIVE_NATIVE_OWNER_UID": "1001",
+            }),
+        ):
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_config_owner_mismatch"):
+                native_mcp_service.main()
+            serve.assert_not_called()
+            native_mcp_service.os.environ["THE_HIVE_NATIVE_OWNER_UID"] = "1000"
+            companion_error = "native_codex_code_mode_host_binding"
+            verify_host.side_effect = NativeBindingError(companion_error)
+            with self.assertRaisesRegex(NativeBindingError, companion_error):
+                native_mcp_service.main()
+            serve.assert_not_called()
+            verify_host.side_effect = None
+            self.assertEqual(native_mcp_service.main(), 0)
+            verify_host.assert_called_with(
+                Path("/usr/local/libexec/fixture-codex"), "c" * 64,
+            )
+            read.assert_called_with(Path("/run/credentials/fixture"))
+            serve.assert_called_once_with(
+                image=Path("/run/the-hive/fixture-image"),
+                private_origin=Path("/var/lib/the-hive/fixture-source"),
+                manifest_digest="sha256:" + "a" * 64,
+                uid=1000,
+                native_codex=(Path("/usr/local/libexec/fixture-codex"), "b" * 64),
+            )
+            interpreter.argv.append("--check-release")
+            with patch.object(native_mcp_service, "_current_release_guard") as verify:
+                self.assertEqual(native_mcp_service.main(), 0)
+                verify.assert_called_once_with(native_mcp_service._parse_service_config(raw))
+                verify.return_value.return_value.__enter__.assert_called_once()
+            self.assertEqual(serve.call_count, 1)
+            interpreter.argv[1:] = ["--managed-start"]
+            with patch.object(native_mcp_service, "_current_release_guard") as verify:
+                self.assertEqual(native_mcp_service.main(), 0)
+                self.assertIs(serve.call_args.kwargs["hold_release"], verify.return_value)
+
+    def test_release_precheck_uses_the_attested_root_installer(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+
+        revision = "a" * 40
+        stage = Path("/var/lib/the-hive-native-runtime") / revision
+        pin = "b" * 64
+        generation = native_mcp_service.NativeServiceGeneration(
+            stage / "view" / "generations" / revision,
+            stage / "private" / "generations" / revision,
+            "sha256:" + pin,
+            1000,
+            (stage / "payload/codex", "c" * 64),
+        )
+        with (
+            patch.object(native_mcp_service, "sys", SimpleNamespace(prefix=str(stage / "venv"))),
+            patch.object(native_mcp_service, "__file__", str(stage / "loader/src/the_hive/native_mcp_service.py")),
+            patch.object(native_mcp_service, "attest_supervised_mcp_release") as attest,
+        ):
+            attest.return_value.read_attested_file.return_value = b"def _hold_current_native_gate(*pins): return pins"
+            guard = native_mcp_service._current_release_guard(generation)
+            attest.assert_called_once_with(stage / "loader", "sha256:" + pin)
+            attest.return_value.read_attested_file.assert_called_once_with(
+                "bin/install-the-hive-resource-scope-gate"
+            )
+            self.assertEqual(guard(), (1000, revision, pin))
+
+    def test_notifies_systemd_using_the_expected_datagram(self) -> None:
+        import socket
+        from unittest.mock import patch
+        from uuid import uuid4
+        from the_hive import native_mcp_service
+
+        name = f"the-hive-notify-test-{uuid4().hex}"
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as receiver:
+            receiver.bind("\0" + name)
+            receiver.settimeout(1)
+            with (
+                patch.dict(os.environ, {"NOTIFY_SOCKET": "@" + name}),
+                patch.object(native_mcp_service.ctypes, "CDLL") as library,
+            ):
+                library.return_value.sd_notify_barrier.return_value = 1
+                native_mcp_service._notify_ready()
+                library.return_value.sd_notify_barrier.assert_called_once_with(0, 5_000_000)
+            self.assertEqual(receiver.recv(32), b"READY=1")
+
+    def test_managed_notification_requires_a_systemd_address(self) -> None:
+        from unittest.mock import patch
+        from the_hive import native_mcp_service
+        from the_hive.native_original import NativeBindingError
+
+        with patch.dict(os.environ):
+            os.environ.pop("NOTIFY_SOCKET", None)
+            with self.assertRaisesRegex(NativeBindingError, "native_mcp_service_notify_address"):
+                native_mcp_service._notify_ready(managed=True)

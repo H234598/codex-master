@@ -10,6 +10,7 @@ import ast
 import array
 import contextlib
 import contextvars
+import hashlib
 import copy
 import dataclasses
 import datetime
@@ -29,6 +30,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from the_hive import native_registry
 from the_hive.admission import (AdmissionPriority, AdmissionRecord, AdmissionState,
     LeaseBinding, ResourceBinding, ScopeBinding, create_admission)
 
@@ -54,7 +56,7 @@ def definitions(file, names, namespace):
 @dataclasses.dataclass(frozen=True)
 class FixtureLease:
     lease_id: str = "owned-lease"
-    session_id: str = "owned-session"
+    session_id: str = "00000000-0000-4000-8000-000000000001"
 
 
 class FixtureCgroupAdapter:
@@ -103,7 +105,9 @@ class OwnerTransitions(unittest.TestCase):
             "ResourceGateRuntime": FixtureResourceRuntime,
             "SystemdUserCgroupAdapter": FixtureCgroupAdapter,
             "os": os, "time": __import__("time"), "uuid": uuid, "secrets": secrets,
-            "json": __import__("json"),
+            "json": __import__("json"), "hashlib": hashlib,
+            "NATIVE_SPAWN_TOOL_NAMES": native_registry.NATIVE_SPAWN_TOOL_NAMES,
+            "NATIVE_AGENT_LOAD_TARGET_FIELDS": native_registry.NATIVE_AGENT_LOAD_TARGET_FIELDS,
             "agent_base_args": self.policy, "gpt_model_family": gpt_model_family, "require_resource_capacity_preflight": Mock(),
             "_hold_server_lifecycle_inputs": lifecycle_inputs,
             "spawn_admission_lock": contextlib.nullcontext,
@@ -115,7 +119,13 @@ class OwnerTransitions(unittest.TestCase):
             "_RESOURCE_GATE_RUNTIME": contextvars.ContextVar("fixture-resources", default=None),
         })
         definitions("src/the_hive/server.py", ["_verify_original_native_project", "_reserve_original_native_effect",
-            "_commit_original_native_effect", "_end_original_native_family"], self.server.__dict__)
+            "_commit_original_native_effect", "_end_original_native_family", "_native_effect_target_binding",
+            "_native_tool_name_matches", "_validate_original_native_effect_environment",
+            "_native_early_effect_is_load", "_committed_original_effect_child",
+            "_native_early_effect_requests_checkpoint", "_validate_native_early_effect_checkpoint",
+            "_native_early_effect_delivery_matches", "_validate_native_early_effect_recipient",
+            "_validate_original_early_effect_target",
+            "_authorize_original_early_effect"], self.server.__dict__)
         lifecycle_module = types.ModuleType("the_hive.worktree_lifecycle")
         lifecycle_module.RuntimeEndEvidence = types.SimpleNamespace(observe=Mock(return_value=object()))
         self.addCleanup(patch.stopall)
@@ -123,6 +133,7 @@ class OwnerTransitions(unittest.TestCase):
         package.__path__ = []
         patch.dict(sys.modules, {"the_hive": package, "the_hive.server": self.server,
             "the_hive.native_original": native,
+            "the_hive.native_registry": native_registry,
             "the_hive.worktree_lifecycle": lifecycle_module}).start()
         self.namespace = {"dataclass": dataclasses.dataclass, "RLock": threading.RLock,
             "AdmissionRecord": AdmissionRecord, "AdmissionState": AdmissionState,
@@ -131,8 +142,8 @@ class OwnerTransitions(unittest.TestCase):
             "ADMISSION_RUNTIME_GATES": ("authority", "repository", "scope", "account",
                 "model", "usage", "lease", "process", "auth", "config"),
             "MAX_REASON_LENGTH": 96, "secrets": secrets}
-        definitions("src/the_hive/admission_runtime.py", ["AdmissionRuntimeError",
-            "RuntimeGateDecision", "ServerAdmissionRuntime"], self.namespace)
+        definitions("src/the_hive/admission_runtime.py", ["_has_exact_native_hook_trace",
+            "AdmissionRuntimeError", "RuntimeGateDecision", "ServerAdmissionRuntime"], self.namespace)
         cls = self.namespace["ServerAdmissionRuntime"]
         self.owner = cls.__new__(cls)
         self.owner._lock = threading.RLock()
@@ -171,8 +182,10 @@ class OwnerTransitions(unittest.TestCase):
                                            "shell": {"shell_path": "/bin/sh", "shell_type": "Sh"}}},
             "original_tool": "spawn_agent", "original_input": {"message": "original"},
             "reasoning_effort": "medium", "routes": {},
-            "hook_runs": ["handler:original-call"], "delegated_hook_runs": ["handler:original-call"],
-            "loaded_executors_sha256": "a" * 64, "session_environment_sha256": "b" * 64}
+            "hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:original-call"],
+            "delegated_hook_runs": ["pre-tool-use:1:/fixture/the-hive/hooks/hooks.json:original-call"]}
+        executors, environment = native.native_loaded_view_fingerprints(self.view)
+        self.view.update(loaded_executors_sha256=executors, session_environment_sha256=environment)
         self.target = {"operation": "spawn", "thread_id": str(uuid.uuid4()), "agent_path": None,
             "executor_view": {"local": {"cwd": self.directory.name,
                                            "shell": {"shell_path": "/bin/sh", "shell_type": "Sh"}}},
@@ -182,14 +195,39 @@ class OwnerTransitions(unittest.TestCase):
                 "routes": {"local": self.directory.name}}}
 
     def message(self, sequence, phase, *, call="original-call", target=None, reservation=None):
+        view = copy.deepcopy(self.view)
+        for key in ("hook_runs", "delegated_hook_runs"):
+            view[key] = [run.removesuffix(":original-call") + ":" + call for run in view[key]]
         return {"version": 2, "sequence": sequence, "instance": "c" * 64, "phase": phase,
             "generation": 7, "tool_use_id": call, "thread_id": "00000000-0000-4000-8000-000000000001", "turn_id": "turn",
-            "view": copy.deepcopy(self.view), "target": copy.deepcopy(target), "reservation": reservation}
+            "view": view, "target": copy.deepcopy(target), "reservation": reservation}
 
-    def run_owner(self, next_message, *, collect=True):
-        self.original.read = next_message
-        self.owner._serve_native_original(self.original, self.admission, self.lease,
-                                          self.resources, "c" * 64, self.resume_producer)
+    def root_bind(self):
+        return {"version": 2, "sequence": 1, "instance": "c" * 64, "phase": "bind_root",
+                "thread_id": self.message(1, "preflight")["thread_id"]}
+
+    def run_owner(self, next_message, *, collect=True, raw_wire=False):
+        def established_messages():
+            yield self.root_bind()
+            while True:
+                try:
+                    value = next_message()
+                except StopIteration:
+                    return
+                yield value | {"sequence": value["sequence"] + 1}
+
+        writer = self.original.write
+        if raw_wire:
+            self.original.read = next_message
+        else:
+            source = established_messages()
+            self.original.read = lambda: next(source)
+            self.original.write = lambda value: writer(value) if value["phase"] != "bind_root" else None
+        try:
+            self.owner._serve_native_original(self.original, self.admission, self.lease,
+                                              self.resources, "c" * 64, self.resume_producer)
+        finally:
+            self.original.write = writer
         self.resources.cgroup_adapter.retire_native_original.assert_not_called()
         if collect:
             context = self.server._RESOURCE_GATE_RUNTIME
@@ -221,6 +259,168 @@ class OwnerTransitions(unittest.TestCase):
         self.assertEqual(self.active, [])
         self.assertNotIn("process", self.gates)  # Replaced by the mocked original check, not pane PID.
         self.policy.assert_called_once_with("fixture-model", "medium")
+
+    def test_hook_trace_gaps_are_rejected_before_root_admission(self):
+        for mutation in ("absent", "unobserved", "duplicate", "other_call", "other_hook", "traversal"):
+            with self.subTest(mutation=mutation):
+                self.setUp()
+                value = self.message(1, "preflight")
+                view = value["view"]
+                run = view["hook_runs"][0]
+                if mutation == "absent":
+                    view["delegated_hook_runs"] = []
+                elif mutation == "unobserved":
+                    view["hook_runs"] = ["pre-tool-use:2:/fixture/other/hooks/hooks.json:original-call"]
+                elif mutation == "duplicate":
+                    view["hook_runs"].append(run)
+                else:
+                    wrong = {
+                        "other_call": run.replace("original-call", "foreign-call"),
+                        "other_hook": run.replace("hooks.json", "other.json"),
+                        "traversal": run.replace("/the-hive/", "/../the-hive/"),
+                    }[mutation]
+                    view["hook_runs"] = [wrong]
+                    view["delegated_hook_runs"] = [wrong]
+                self.run_owner(lambda: value, collect=False)
+                self.assertEqual(self.replies, [])
+                self.assertEqual(self.gates, [])
+                self.assertEqual(self.writes, [])
+
+    def test_altered_view_fingerprints_are_rejected_before_root_admission(self):
+        def message():
+            value = self.message(1, "preflight")
+            value["view"]["loaded_executors_sha256"] = "0" * 64
+            return value
+
+        self.run_owner(message, collect=False)
+        self.assertEqual(self.replies, [])
+        self.assertEqual(self.gates, [])
+        self.assertEqual(self.writes, [])
+
+    def test_primary_spawn_cannot_create_the_caller_or_use_an_unrelated_tool(self):
+        for tool, target in (
+            ("resume_agent", self.target),
+            ("spawn_agent", self.target | {"thread_id": self.lease.session_id}),
+        ):
+            with self.subTest(tool=tool, target=target):
+                self.view["original_tool"] = tool
+                self.replies.clear()
+                messages = iter([
+                    self.message(1, "preflight"),
+                    self.message(2, "reserve", target=target),
+                ])
+                self.run_owner(lambda: next(messages), collect=False)
+                self.assertEqual([reply["phase"] for reply in self.replies], ["preflight"])
+                self.assertEqual(self.registry["reservations"], [])
+                self.assertEqual(self.owner._native_targets, {})
+                self.assertEqual(self.writes, [])
+                self.capacity.assert_not_called()
+
+    def test_native_root_binding_leaves_the_named_lifecycle_session_intact(self):
+        root = self.lease.session_id
+        self.lease = dataclasses.replace(self.lease, session_id="existing-managed-tmux-name")
+        self.active[:] = [self.lease]
+        self.view["original_input"]["fork_context"] = True
+        checkpoint = self.target | {"operation": "checkpoint", "thread_id": root, "agent_path": "/root"}
+        bind = {"version": 2, "sequence": 1, "instance": "c" * 64, "phase": "bind_root",
+                "thread_id": root}
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return bind
+            if count == 1:
+                return self.message(2, "preflight")
+            if count == 2:
+                return self.message(3, "reserve", target=checkpoint)
+            if count == 3:
+                return self.message(4, "commit", target=checkpoint,
+                                    reservation=self.replies[-1]["reservation"])
+            return bind | {"sequence": 5, "thread_id": self.target["thread_id"]}
+
+        self.run_owner(messages, collect=False, raw_wire=True)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["bind_root", "preflight", "reserve", "commit"])
+        self.assertEqual(self.replies[0]["request"], bind)
+        self.assertEqual(self.active, [self.lease])
+        self.assertEqual(self.lease.session_id, "existing-managed-tmux-name")
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
+
+    def test_native_admission_does_not_infer_the_root_from_preflight_or_the_lease(self):
+        for request in (
+            self.message(1, "preflight"),
+            self.root_bind() | {"thread_id": "managed-tmux-name"},
+            self.root_bind() | {"thread_id": self.target["thread_id"].upper()},
+            self.root_bind() | {"reservation": None},
+        ):
+            with self.subTest(phase=request["phase"], thread=request["thread_id"]):
+                self.run_owner(lambda: request, collect=False, raw_wire=True)
+                self.assertEqual(self.replies, [])
+                self.assertEqual(self.writes, [])
+                self.assertEqual(self.gates, [])
+
+    def test_checkpoint_and_eviction_use_exact_v2_acks_without_spending_an_agent_slot(self):
+        self.view["original_input"]["fork_context"] = True
+        checkpoint = self.target | {"operation": "checkpoint", "thread_id": self.lease.session_id,
+                                    "agent_path": "/root"}
+        evicted = self.target | {"operation": "evict", "agent_path": "/root/worker"}
+        self.registry["reservations"].append({
+            "kind": "native_original", "thread_id": evicted["thread_id"], "instance": "c" * 64,
+            "parent_session_id": self.lease.session_id, "phase": "committed",
+            "target_binding": self.server._native_effect_target_binding(evicted),
+        })
+        initial_registry = copy.deepcopy(self.registry)
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return self.message(1, "preflight")
+            if count in (1, 3):
+                return self.message(count + 1, "reserve", target=checkpoint if count == 1 else evicted)
+            if count in (2, 4):
+                return self.message(count + 1, "commit", target=checkpoint if count == 2 else evicted,
+                                    reservation=self.replies[-1]["reservation"])
+            raise EOFError
+
+        self.run_owner(messages, collect=False)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["preflight", "reserve", "commit", "reserve", "commit"])
+        self.assertEqual(self.registry, initial_registry)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
+
+    def test_interrupt_and_delivery_are_distinct_effects_on_the_same_thread(self):
+        interrupt = self.target | {"operation": "interrupt", "agent_path": "/root/worker"}
+        deliver = interrupt | {"operation": "deliver"}
+        self.view.update(original_tool="multi_agent_v1__send_input",
+                         original_input={"target": deliver["thread_id"], "interrupt": True})
+        self.registry["reservations"].append({
+            "kind": "native_original", "thread_id": deliver["thread_id"], "instance": "c" * 64,
+            "parent_session_id": self.lease.session_id, "phase": "committed",
+            "target_binding": self.server._native_effect_target_binding(deliver),
+        })
+        initial_registry = copy.deepcopy(self.registry)
+
+        def messages():
+            count = len(self.replies)
+            if count == 0:
+                return self.message(1, "preflight")
+            if count in (1, 3, 5):
+                return self.message(count + 1, "reserve", target=interrupt if count == 1 else deliver)
+            return self.message(count + 1, "commit", target=interrupt if count == 2 else deliver,
+                                reservation=self.replies[-1]["reservation"])
+
+        self.run_owner(messages, collect=False)
+        self.assertEqual([reply["phase"] for reply in self.replies],
+                         ["preflight", "reserve", "commit", "reserve", "commit"])
+        self.assertEqual(self.resume_producer.call_count, 4)
+        self.assertEqual(self.registry, initial_registry)
+        self.assertEqual(self.writes, [])
+        self.assertEqual(self.owner._native_targets, {})
+        self.capacity.assert_not_called()
 
     @unittest.skipUnless(sys.platform == "linux" and hasattr(os, "pidfd_open")
                          and hasattr(socket, "SO_PASSCRED"),
@@ -298,32 +498,37 @@ class OwnerTransitions(unittest.TestCase):
             "instance": original._instance, "allowed": True, "phase": "hello"})
 
         replies = []
+        sent = []
         failures = []
+        resume_target = self.target | {"operation": "resume"}
+
+        def exchange(request):
+            sent.append(request)
+            producer_socket.sendall(json.dumps(request, separators=(",", ":")).encode() + b"\n")
+            frame = bytearray()
+            while not frame.endswith(b"\n"):
+                part = producer_socket.recv(1)
+                if not part:
+                    raise EOFError("owner closed before a bound v2 reply")
+                frame.extend(part)
+            reply = json.loads(frame)
+            replies.append(reply)
+            return reply
 
         def producer_exchange():
             try:
-                requests = [self.message(1, "preflight"),
-                            self.message(2, "reserve", target=self.target)]
-                for request in requests:
-                    raw = json.dumps(request, separators=(",", ":")).encode() + b"\n"
-                    producer_socket.sendall(raw)
-                    frame = bytearray()
-                    while not frame.endswith(b"\n"):
-                        part = producer_socket.recv(1)
-                        if not part:
-                            raise EOFError("owner closed before a v2 reply")
-                        frame.extend(part)
-                    replies.append(json.loads(frame))
-                commit = self.message(3, "commit", target=self.target,
-                                     reservation=replies[-1]["reservation"])
-                producer_socket.sendall(json.dumps(commit, separators=(",", ":")).encode() + b"\n")
-                frame = bytearray()
-                while not frame.endswith(b"\n"):
-                    part = producer_socket.recv(1)
-                    if not part:
-                        raise EOFError("owner closed before v2 commit reply")
-                    frame.extend(part)
-                replies.append(json.loads(frame))
+                exchange(self.root_bind())
+                exchange(self.message(2, "preflight"))
+                spawn = exchange(self.message(3, "reserve", target=self.target))["reservation"]
+                exchange(self.message(4, "commit", target=self.target, reservation=spawn))
+
+                preflight = self.message(5, "preflight", call="resume-call")
+                preflight["view"].update(original_tool="multi_agent_v1__resume_agent",
+                                         original_input={"id": resume_target["thread_id"]})
+                exchange(preflight)
+                reserve = preflight | {"sequence": 6, "phase": "reserve", "target": resume_target}
+                resumed = exchange(reserve)["reservation"]
+                exchange(reserve | {"sequence": 7, "phase": "commit", "reservation": resumed})
                 producer_socket.shutdown(socket.SHUT_WR)
             except BaseException as error:
                 failures.append(error)
@@ -341,21 +546,21 @@ class OwnerTransitions(unittest.TestCase):
                 read_failures.append(str(error))
                 raise
 
-        self.run_owner(observe_native_read)
+        self.run_owner(observe_native_read, raw_wire=True)
         producer.join(timeout=5)
         self.assertFalse(producer.is_alive(), "v2 producer fixture did not finish")
         self.assertEqual(failures, [], (read_failures, [reply["phase"] for reply in replies]))
         self.assertEqual([reply["phase"] for reply in replies],
-                         ["preflight", "reserve", "commit"])
+                         ["bind_root", "preflight", "reserve", "commit",
+                          "preflight", "reserve", "commit"])
         self.assertTrue(all(reply["allowed"] is True for reply in replies))
-        self.assertEqual([reply["request"] for reply in replies],
-                         [self.message(1, "preflight"),
-                          self.message(2, "reserve", target=self.target),
-                          self.message(3, "commit", target=self.target,
-                                       reservation=replies[-1]["reservation"])])
-        self.assertEqual(replies[1]["reservation"], replies[2]["reservation"])
-        self.assertEqual([write["reservations"][0]["phase"] for write in self.writes[:2]],
-                         ["reserved", "committed"])
+        self.assertEqual([reply["request"] for reply in replies], sent)
+        self.assertEqual(replies[2]["reservation"], replies[3]["reservation"])
+        self.assertEqual(replies[5]["reservation"], replies[6]["reservation"])
+        self.assertNotEqual(replies[2]["reservation"], replies[5]["reservation"])
+        self.resume_producer.assert_called_once_with()
+        self.assertEqual([write["reservations"][0]["phase"] for write in self.writes[:4]],
+                         ["reserved", "committed", "reserved", "committed"])
         self.assertEqual(self.registry["reservations"], [])
         self.assertEqual(self.active, [])
 
@@ -461,16 +666,55 @@ class OwnerTransitions(unittest.TestCase):
         commit(self.original, self.lease, self.target, "c" * 64, first)
         reloaded = copy.deepcopy(self.target)
         reloaded["operation"] = "reload"
-        second = reserve(self.original, self.lease, reloaded, self.view, "c" * 64,
-                         self.resume_producer)
+        root = self.root_bind()["thread_id"]
+        routing = {"root_thread": root, "invoking_thread": root}
+        view = self.view | {"original_tool": "collaboration__followup_task",
+                            "original_input": {"target": reloaded["thread_id"]}}
+        second = reserve(self.original, self.lease, reloaded, view, "c" * 64,
+                         self.resume_producer, **routing)
         self.assertNotEqual(first, second)
         with self.assertRaisesRegex(RuntimeError, "native_original_commit_replay"):
             commit(self.original, self.lease, reloaded, "c" * 64, first)
         commit(self.original, self.lease, reloaded, "c" * 64, second)
         reloaded["agent_path"] = "/root/redirected"
-        with self.assertRaisesRegex(RuntimeError, "native_original_target_reserved"):
+        with self.assertRaisesRegex(RuntimeError, "native_early_effect_target_unbound"):
+            reserve(self.original, self.lease, reloaded, view, "c" * 64,
+                    self.resume_producer, **routing)
+
+        reloaded["agent_path"] = self.target["agent_path"]
+        wrong_ref = view | {"original_input": {"target": str(uuid.uuid4())}}
+        count = len(self.writes)
+        with self.assertRaisesRegex(RuntimeError, "native_early_effect_recipient_unbound"):
+            reserve(self.original, self.lease, reloaded, wrong_ref, "c" * 64,
+                    self.resume_producer, **routing)
+        with self.assertRaisesRegex(RuntimeError, "native_reload_original_unbound"):
             reserve(self.original, self.lease, reloaded, self.view, "c" * 64,
-                    self.resume_producer)
+                    self.resume_producer, **routing)
+        self.assertEqual(len(self.writes), count)
+
+    def test_v1_sender_can_reload_only_its_exact_registered_recipient(self):
+        reserve = self.server._reserve_original_native_effect
+        commit = self.server._commit_original_native_effect
+        instance = "c" * 64
+        first = reserve(self.original, self.lease, self.target, self.view, instance)
+        commit(self.original, self.lease, self.target, instance, first)
+        target = self.target | {"operation": "reload"}
+        root = self.root_bind()["thread_id"]
+        routing = {"root_thread": root, "invoking_thread": root}
+        view = self.view | {"original_tool": "multi_agent_v1__send_input",
+                            "original_input": {"target": target["thread_id"], "message": "fixture"}}
+        ticket = reserve(self.original, self.lease, target, view, instance, self.resume_producer,
+                         **routing)
+        commit(self.original, self.lease, target, instance, ticket)
+        writes = len(self.writes)
+        for args in ({"target": str(uuid.uuid4())}, {"id": target["thread_id"]}):
+            with self.subTest(args=args), self.assertRaisesRegex(
+                RuntimeError, "native_early_effect_recipient_unbound"
+            ):
+                reserve(self.original, self.lease, target, view | {"original_input": args},
+                        instance, self.resume_producer, **routing)
+        self.assertEqual(len(self.writes), writes)
+        self.assertEqual(self.registry["reservations"][0]["phase"], "committed")
 
     def test_resume_commit_rejects_replaced_worktree(self):
         reserve = self.server._reserve_original_native_effect
@@ -479,8 +723,11 @@ class OwnerTransitions(unittest.TestCase):
         first = reserve(self.original, self.lease, self.target, self.view, instance)
         commit(self.original, self.lease, self.target, instance, first)
         resume = {**self.target, "operation": "reload"}
-        reservation = reserve(self.original, self.lease, resume, self.view, instance,
-                              self.resume_producer)
+        root = self.root_bind()["thread_id"]
+        view = self.view | {"original_tool": "collaboration__send_message",
+                            "original_input": {"target": resume["thread_id"]}}
+        reservation = reserve(self.original, self.lease, resume, view, instance,
+                              self.resume_producer, root_thread=root, invoking_thread=root)
 
         project = Path(self.directory.name)
         moved = project.with_name(f"{project.name}-original")
@@ -495,6 +742,35 @@ class OwnerTransitions(unittest.TestCase):
             project.rmdir()
             moved.rename(project)
 
+    def test_native_resume_cannot_use_another_committed_child_or_tool(self):
+        instance = "c" * 64
+        different = self.target | {"thread_id": str(uuid.uuid4())}
+        for child in (self.target, different):
+            ticket = self.server._reserve_original_native_effect(
+                self.original, self.lease, child, self.view, instance
+            )
+            self.server._commit_original_native_effect(
+                self.original, self.lease, child, instance, ticket
+            )
+        before = copy.deepcopy(self.registry)
+        for tool, target, args in (
+            ("resume_agent", different, {"id": self.target["thread_id"]}),
+            ("spawn_agent", self.target, {"id": self.target["thread_id"]}),
+            ("resume_agent", self.target, {"target": self.target["thread_id"]}),
+        ):
+            with self.subTest(tool=tool, args=args):
+                self.view.update(original_tool=tool, original_input=args)
+                self.replies.clear()
+                wires = iter([
+                    self.message(1, "preflight"),
+                    self.message(2, "reserve", target=target | {"operation": "resume"}),
+                ])
+                self.run_owner(lambda: next(wires), collect=False)
+                self.assertEqual([reply["phase"] for reply in self.replies], ["preflight"])
+                self.assertEqual(self.registry, before)
+                self.assertEqual(self.owner._native_targets, {})
+                self.resume_producer.assert_not_called()
+
     def test_native_resume_with_changed_producer_is_denied_before_reservation(self):
         first = self.server._reserve_original_native_effect(
             self.original, self.lease, self.target, self.view, "c" * 64
@@ -503,6 +779,8 @@ class OwnerTransitions(unittest.TestCase):
             self.original, self.lease, self.target, "c" * 64, first
         )
         target = {**self.target, "operation": "resume"}
+        self.view.update(original_tool="multi_agent_v1__resume_agent",
+                         original_input={"id": target["thread_id"]})
         self.resume_producer.side_effect = RuntimeError("fixture producer changed")
         messages = iter([
             self.message(1, "preflight"),

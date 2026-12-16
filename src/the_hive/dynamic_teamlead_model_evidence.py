@@ -1,5 +1,6 @@
 """Prepare evidence only for the already-qualified GPT1/Sol Gateway request."""
 
+from contextlib import suppress
 from datetime import UTC, datetime
 from hashlib import sha256
 import os
@@ -12,7 +13,7 @@ import subprocess
 from time import monotonic_ns
 
 from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
-from the_hive.hive.hourly_probe import read_probe_gate
+from the_hive.fleet_registry import is_dynamic_teamlead_sol_model
 from the_hive.usage_snapshot import (
     ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
     UsageEvidenceV2,
@@ -21,8 +22,9 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-1df7a66e"
-_CLI_PACKAGE_SHA256 = "a298ca5b06d2e006681cbb09385676281acf15bbb60775d4d20618feb54d795f"
+# Codex Usage a1f97f3b verifies proofs under the existing source-owner lock.
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-3d8863ea"
+_CLI_PACKAGE_SHA256 = "3d8863eabe95b99ad3f4048b69c2aa3938d5693a1626441e7686a9569941b3c7"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
@@ -30,7 +32,14 @@ _GATEWAY_PATH = "/usr/local/bin:/usr/bin:/bin"
 _VERIFY_SECONDS = 10
 _ACCOUNT = "GPT1"
 LEGACY_START_SOL_MODEL = "gpt-6-sol"
-START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
+BOOT_START_EVIDENCE_SOL_MODELS = frozenset({LEGACY_START_SOL_MODEL, "gpt-6.2-sol"})
+
+
+def read_probe_gate() -> dict:
+    # The sealed Root operator needs this module's evidence constants only.
+    from the_hive.hive.hourly_probe import read_probe_gate as read_gate
+
+    return read_gate()
 
 
 def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
@@ -183,17 +192,34 @@ def prepare_start_model_evidence(
     *,
     model_id: str = LEGACY_START_SOL_MODEL,
     backend_account_sha256: str | None = None,
+    verify_only: bool = False,
 ) -> None:
-    if type(model_id) is not str or model_id not in START_EVIDENCE_SOL_MODELS:
+    if not is_dynamic_teamlead_sol_model(model_id) or (
+        backend_account_sha256 is None and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
+    ):
         raise GatewaySocketError("start_model_unavailable")
+    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
+    if verify_only:
+        if backend_account_sha256 is None:
+            raise GatewaySocketError("start_model_unavailable")
+        _check_usage_evidence(
+            home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True,
+        )
+        return
     gate = read_probe_gate()
+    if gate["reason_code"] in {"probe_stale", "probe_red"}:
+        # A release transition can leave an older failed sample. Recheck once
+        # for this request before deciding whether it may use model evidence.
+        # The unit can publish a fresh record while returning a blocked status.
+        with suppress(subprocess.CalledProcessError):
+            _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
+        gate = read_probe_gate()
     if (
         gate["allowed"] is not True
         and gate["reason_code"] != "probe_model_evidence_required"
     ):
         raise GatewaySocketError("start_probe_unavailable")
     evidence, ready = _snapshot(model_id)
-    home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
     if not ready:
         if evidence.producer_release_id != ONE_HOUR_MODEL_EVIDENCE_PRODUCER:
             raise GatewaySocketError("start_usage_producer_unavailable")

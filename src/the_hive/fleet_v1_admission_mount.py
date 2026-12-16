@@ -143,6 +143,20 @@ def publish_admission_mount(
         raise LegacyAdmissionMountError("legacy_admission_mount_unverified") from None
 
 
+def require_admission_mount(runtime_fd: int, expected: tuple[int, int, int, int]) -> None:
+    """Verify the existing read-only lock mount without taking it down or replacing it."""
+    try:
+        _pid1_runtime(runtime_fd)
+        target = os.open(_LEGACY_ADMISSION_FILE, _PATH_FLAGS, dir_fd=runtime_fd)
+        try:
+            if not _verify_target(runtime_fd, target, expected):
+                raise LegacyAdmissionMountError("legacy_admission_mount_unverified")
+        finally:
+            os.close(target)
+    except (OSError, FleetHomeV2CutoverError):
+        raise LegacyAdmissionMountError("legacy_admission_mount_unverified") from None
+
+
 def remove_admission_mount(runtime_fd: int, expected: tuple[int, int, int, int]) -> None:
     """Remove only the mount and placeholder belonging to the masked rollback."""
     try:

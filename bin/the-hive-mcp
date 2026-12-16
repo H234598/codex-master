@@ -5,7 +5,15 @@ set -euo pipefail
 release_root="$1"
 generation="$2"
 manifest_digest="$3"
-for variable in "${!CODEX_@}"; do unset "${variable}"; done
+native_home_allowed=false
+if (( $# == 4 )) && [[ "${4-}" == --native-supervised-mcp ]]; then
+    [[ -z "${CODEX_HOME-}" || "${CODEX_HOME-}" == /* ]] || exit 64
+    native_home_allowed=true
+fi
+for variable in "${!CODEX_@}"; do
+    if "${native_home_allowed}" && [[ "${variable}" == CODEX_HOME ]]; then continue; fi
+    unset "${variable}"
+done
 unset PYTHONHOME PYTHONPATH
 export PATH=/usr/bin:/bin
 exec /usr/bin/python3 -I -B -c '
@@ -43,5 +51,8 @@ sys.argv = [str(layout.root / "bin" / "the-hive-mcp"), *sys.argv[4:]]
 if sys.argv[1:] == ["--runtime-status-mcp"]:
     from the_hive.mcp_runtime_surface import serve_runtime_status
     raise SystemExit(serve_runtime_status())
+if sys.argv[1:] == ["--native-supervised-mcp"]:
+    from the_hive.native_mcp_relay import serve_supervised_mcp_stdio
+    raise SystemExit(serve_supervised_mcp_stdio())
 runpy.run_module("the_hive.server", run_name="__main__", alter_sys=True)
 ' "$release_root" "$generation" "$manifest_digest" "${@:4}"

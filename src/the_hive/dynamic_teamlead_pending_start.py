@@ -46,7 +46,7 @@ from the_hive.fleet_home_broker_protocol import (
     validate_principal_binding,
 )
 
-from the_hive.fleet_registry import _RUNTIME_PRINCIPAL_ID_RE
+from the_hive.fleet_registry import _DYNAMIC_WORKER_PRINCIPAL_ID_RE, _RUNTIME_PRINCIPAL_ID_RE
 
 
 _MAX_POSIX_ID = 2**32 - 2
@@ -201,7 +201,10 @@ def _prepare_unit(binding: PendingStartBinding, pre: Pid1PreStart) -> str:
         or type(binding.release) is not ControlReleaseSpecV2
         or type(binding.identity) is not BrokerIdentity
         or type(binding.logical_principal_id) is not str
-        or _RUNTIME_PRINCIPAL_ID_RE.fullmatch(binding.logical_principal_id) is None
+        or not (
+            _RUNTIME_PRINCIPAL_ID_RE.fullmatch(binding.logical_principal_id)
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(binding.logical_principal_id)
+        )
         or binding.logical_principal_id != binding.identity.agent_id
         or not _is_bounded(binding.snapshot_generation, 1, MAX_CHPB_GENERATION)
         or not _is_bounded(binding.backing_uid, 0, _MAX_POSIX_ID)
@@ -213,7 +216,9 @@ def _prepare_unit(binding: PendingStartBinding, pre: Pid1PreStart) -> str:
         _validate_directory_identity(binding.home)
         _digest(binding.preparation_ref, 64)
         _validate_executable_pin(binding.executable)
-        validate_agent_start_codex_selection(binding.codex_selection)
+        validate_agent_start_codex_selection(
+            binding.codex_selection, principal_id=binding.logical_principal_id,
+        )
         if type(pre) is Pid1PreStart and pre.prior_invocation_id is not None:
             _digest(pre.prior_invocation_id, 32)
     except ValueError:

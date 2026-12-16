@@ -30955,6 +30955,24 @@ google_accounts:
     ) -> None:
         self.assertFalse(same_path_text("", Path.cwd()))
 
+    def test_agent_identity_guard_requires_the_root_bound_presentation(self):
+        summary = {
+            "process_count": 1,
+            "managed_process_count": 1,
+            "external_process_count": 0,
+            "managed_process_ids": [123],
+            "managed_root_process_ids": [123],
+        }
+        with patch.object(server_module, "_observe_protected_codex_pane") as observe:
+            observe.return_value = True
+            accepted = agent_identity_guard(True, summary, pane_process_id=456, protected_agent="a1")
+            self.assertTrue(accepted["ok"])
+            self.assertEqual(accepted["home_managed_process_count"], 1)
+            observe.assert_called_once_with(123, 456, "a1")
+            observe.return_value = False
+            rejected = agent_identity_guard(True, summary, pane_process_id=789, protected_agent="a1")
+            self.assertEqual(rejected["state"], "blocked_tmux_session_identity_mismatch")
+
     def test_agent_identity_guard_blocks_orphaned_managed_home_process(self) -> None:
         summary = {
             "process_count": 1,
@@ -33300,6 +33318,43 @@ google_accounts:
 
                 self.assertEqual(managed_home_tree_for_test(home), before)
 
+    def test_managed_class_projection_revalidates_the_protected_refreshed_cache(self) -> None:
+        native = "64551dbab93e744827a5d92c3ec5387d0df1fa0551b7350096c25e711bb4b4e6"
+        refreshed = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+        proof = server_module.CodexSystemCacheProof(native, refreshed, frozenset())
+        payload = SimpleNamespace(sha256=native, cache_proof=proof, checked_stat=Mock())
+        with tempfile.TemporaryDirectory() as tmp:
+            pool, descriptor, _ = write_managed_class_home_for_test(Path(tmp), agent="a1")
+            home = descriptor.home
+            cache = home / "skills" / ".system"
+            cache.mkdir(mode=0o700)
+            with (
+                patch.object(server_module, "AGENT_POOL_ROOT", pool),
+                patch.object(server_module, "portable_gemini_skill_artifacts", return_value={}),
+                patch.object(server_module, "codex_system_cache_digest", return_value=refreshed),
+                patch.object(server_module, "native_codex_payload_digest", return_value=native),
+            ):
+                def project() -> bool:
+                    return server_module._materialize_managed_codex_runtime_class(
+                        descriptor, "arbeitsbiene",
+                        expected_pool_parent_stat=pool.parent.lstat(),
+                        expected_pool_root_stat=pool.lstat(),
+                        expected_home_stat=home.lstat(),
+                        model_reasoning_effort="low",
+                        protected_payload=payload,
+                    )
+
+                self.assertTrue(project())
+                self.assertFalse(project())
+                self.assertEqual(payload.checked_stat.call_count, 4)
+                fd = os.open(home, os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    server_module._fleet_revalidate_start_codex_cache(
+                        descriptor, home.lstat(), fd, proof=proof,
+                    )
+                finally:
+                    os.close(fd)
+
     def test_attested_codex_cache_qualifies_only_its_required_parent(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             pool, descriptor = write_s2b1_policy_home_for_test(Path(tmp), server_module.RunnerKind.CODEX_CLI)
@@ -33399,13 +33454,16 @@ google_accounts:
                     side_effect=AgentError("runner_reached"),
                 ) as start_scope,
             ):
+                enter_effect = Mock()
                 with self.assertRaisesRegex(AgentError, "^fleet_home_content_invalid$"):
                     server_module._start_agent_unlocked(
-                        descriptor.agent_id, cwd=str(root), lease=lease
+                        descriptor.agent_id, cwd=str(root), lease=lease,
+                        native_enter_effect=enter_effect,
                     )
 
             lease_guard.assert_called_once_with(descriptor.agent_id, lease)
             start_scope.assert_not_called()
+            enter_effect.assert_not_called()
 
     def test_current_class_materialization_checks_active_roots_before_noop(
         self,
@@ -34687,6 +34745,36 @@ google_accounts:
             self.assertFalse(changed)
             replace_bytes.assert_not_called()
 
+    def test_protected_codex_process_uses_root_home_observation(self):
+        uid = os.getuid()
+        home = Path("/home/fixture/.codex-agents/a1")
+        proc = Path("/proc")
+        protected_pid = proc / "123"
+        with (
+            patch.object(server_module, "canonical_agent_id", return_value="a1"),
+            patch.object(server_module, "agent_config", return_value={"home": home}),
+            patch.object(server_module, "_managed_g5_native_pane_evidence", return_value=None),
+            patch.object(Path, "iterdir", return_value=iter([protected_pid])),
+            patch.object(server_module, "read_proc_status",
+                         return_value={"State": "S", "Name": "codex", "Uid": str(uid)}),
+            patch.object(server_module, "read_proc_environ", return_value=None),
+            patch.object(server_module, "read_proc_cmdline", return_value=["codex"]),
+            patch.object(server_module, "_observe_protected_codex_home") as observe,
+        ):
+            for observed in (None, False, True):
+                with self.subTest(observed=observed):
+                    with patch.object(Path, "iterdir", return_value=iter([protected_pid])):
+                        observe.return_value = observed
+                        processes = server_module.agent_home_processes("a1")
+                    observe.assert_called_with(123, home)
+                    if observed is None:
+                        self.assertIsNone(processes)
+                    elif not observed:
+                        self.assertEqual(processes, [])
+                    else:
+                        self.assertTrue(processes[0]["managed_by_masterjet"])
+                        self.assertEqual(processes[0]["pid"], 123)
+
     def test_runtime_worker_profile_validates_and_survives_registry_skill_sync(
         self,
     ) -> None:
@@ -34754,7 +34842,24 @@ google_accounts:
                         idle_agent,
                     ),
                 ):
-                    sync = server_module.fleet_sync_skill_projections()
+                    cache = home / "skills/.system"
+                    cache.mkdir(mode=0o700)
+                    skill = cache / "SKILL.md"
+                    skill.write_bytes(b"fixture of the measured replacement cache")
+                    skill.chmod(0o600)
+                    refreshed = "f441654060e0bf12765d35f4adfeea91be593317e008657224ac9c86f7cfda8d"
+                    with (
+                        patch.object(server_module, "codex_system_cache_digest", return_value=refreshed) as digest,
+                        patch.object(server_module, "require_vendor_codex_payload") as verify_stock,
+                    ):
+                        sync = server_module.fleet_sync_skill_projections()
+                        verify_stock.assert_called_once()
+                        self.assertEqual(skill.read_bytes(), b"fixture of the measured replacement cache")
+                        digest.return_value = "0" * 64
+                        rejected = server_module.fleet_sync_skill_projections()
+                        self.assertEqual(rejected["failed"][0]["reason"], "fleet_home_content_invalid")
+                    skill.unlink()
+                    cache.rmdir()
 
                 marker = json.loads(
                     (home / server_module.FLEET_AGENT_MARKER_FILE).read_text(
@@ -43279,10 +43384,18 @@ class CliLifecycleTest(unittest.TestCase):
         self, mock_call_tool, mock_print_json
     ) -> None:
         mock_print_json.return_value = 0
+        status = mock_call_tool.return_value
+
+        def observe_status(*_args):
+            self.assertIsNotNone(server_module.current_local_native_observer())
+            return status
+
+        mock_call_tool.side_effect = observe_status
 
         result = main_cli(["applet-status", "a1", "b1"])
 
         self.assertEqual(result, 0)
+        self.assertIsNone(server_module.current_local_native_observer())
         mock_call_tool.assert_called_once_with(
             "master_applet_status", {"agents": ["a1", "b1"], "schema_version": 1}
         )
@@ -44209,6 +44322,40 @@ class CliLifecycleTest(unittest.TestCase):
         self.assertEqual(result, 0)
         mock_call_tool.assert_called_once_with("master_timeout_policy", {})
         mock_print_json.assert_called_once()
+
+    def test_supervised_raw_log_writer_uses_the_paired_current_release(self):
+        import shlex
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            release_root = home / ".local/lib/the-hive-runtime"
+            generation = "a" * 40
+            digest = "sha256:" + "b" * 64
+            image = Path("/var/lib/the-hive-native-runtime/view/generations") / generation
+            entrypoint = release_root / "generations" / generation / "bin/the-hive-mcp"
+            raw = home / "path with space.log"
+            token = server_module._SUPERVISED_MCP_REQUESTER.set(())
+            try:
+                with (
+                    patch.object(server_module, "_runtime_layout",
+                                 return_value=SimpleNamespace(root=image, manifest_digest=digest)),
+                    patch.object(server_module.pwd, "getpwuid",
+                                 return_value=SimpleNamespace(pw_dir=str(home))),
+                    patch.object(RuntimeLayout, "from_current_release",
+                                 return_value=SimpleNamespace(mcp_entrypoint=entrypoint)) as attest,
+                ):
+                    command = shlex.split(server_module.raw_log_writer_command(raw))
+                    self.assertEqual(command, [
+                        str(entrypoint), str(release_root), generation, digest,
+                        "raw-log-writer", str(raw), "--max-bytes", str(server_module.MAX_RAW_LOG_BYTES),
+                    ])
+                    attest.assert_called_once_with(release_root, generation, digest)
+                    from the_hive.runtime_layout import LayoutError
+                    attest.side_effect = LayoutError("fixture pointer changed")
+                    with self.assertRaisesRegex(AgentError, "runtime_mcp_entrypoint_unavailable"):
+                        server_module.raw_log_writer_command(raw)
+            finally:
+                server_module._SUPERVISED_MCP_REQUESTER.reset(token)
 
     @patch("the_hive.server.ensure_state")
     @patch("builtins.print")
@@ -49868,7 +50015,8 @@ def test_native_agent_observation_fails_closed_for_missing_or_invalid_action_key
     assert "native_count" not in result
 
 
-def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_recount() -> (
+@pytest.mark.parametrize("identity_ok", (True, False))
+def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_recount(identity_ok) -> (
     None
 ):
     capture = _native_observation_capture()
@@ -49931,6 +50079,16 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         ],
     }
     paths = SimpleNamespace(lock=Path("/unused/fleet.lock"))
+
+    def capture_with_observer(**_kwargs):
+        assert server_module.current_local_native_observer() is not None
+        return capture
+
+    def overview_for_context(*_args, contexts, **_kwargs):
+        assert contexts["q1"].active is identity_ok
+        assert contexts["q1"].state == ("running" if identity_ok else "unknown")
+        return overview if identity_ok else dataclass_replace(overview, agents=())
+
     with (
         patch.object(server_module.FleetPaths, "from_state_root", return_value=paths),
         patch.object(
@@ -49943,15 +50101,15 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         ),
         patch.object(server_module, "build_inventory", return_value=inventory),
         patch.object(
-            server_module, "create_fleet_snapshot", return_value=capture
+            server_module, "create_fleet_snapshot", side_effect=capture_with_observer
         ) as create_capture,
         patch.object(
             server_module,
             "status_agent",
-            return_value={"running": True, "last_assignment": {}},
+            return_value={"running": True, "identity_guard": {"ok": identity_ok}, "last_assignment": {}},
         ) as status,
         patch.object(server_module, "read_meta", return_value={}),
-        patch.object(server_module, "build_fleet_overview", return_value=overview),
+        patch.object(server_module, "build_fleet_overview", side_effect=overview_for_context),
         patch.object(
             server_module, "native_agent_observation", return_value=native
         ) as observe,
@@ -49974,6 +50132,7 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
         )
 
     assert result == "rendered"
+    assert server_module.current_local_native_observer() is None
     create_capture.assert_called_once()
     status.assert_called_once_with("q1", initialize_state=False, snapshot=capture)
     observe.assert_called_once_with(capture)
@@ -49983,7 +50142,8 @@ def test_hive_metrics_uses_the_capture_bound_native_observation_without_legacy_r
     assert values.call_args.kwargs == {"observed_at": capture.created_at}
     rendered_metrics = render.call_args.args[0]
     assert rendered_metrics["the_hive_bees_native"] == 1
-    assert rendered_metrics["the_hive_bees_total"] == 2
+    assert rendered_metrics["the_hive_bees_total"] == 1 + int(identity_ok)
+    assert rendered_metrics["the_hive_agent_observation_errors"] == int(not identity_ok)
 
 
 def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted() -> (
@@ -50007,7 +50167,8 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
                 server_module, "read_applet_action_key", return_value=b"k" * 32
             ),
         ):
-            server_module._write_native_agent_registry(
+            # The reader fixture needs no productive lifecycle writer.
+            with server_module.held_registry_encoding(
                 {
                     "schema_version": 2,
                     "agents": [
@@ -50028,8 +50189,14 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
                         }
                     ],
                     "reservations": [],
-                }
-            )
+                },
+                now=1_001.0,
+                stopped_managed_sessions=frozenset(),
+                max_bytes=server_module.MAX_NATIVE_AGENT_REGISTRY_BYTES,
+            ) as encoded:
+                server_module.replace_private_text(
+                    server_module.NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8")
+                )
             native = server_module.native_agent_observation(capture)
 
     assert native["state"] == "ready"
@@ -50103,7 +50270,7 @@ def test_hive_metrics_keeps_fresh_unconfirmed_native_evidence_valid_and_counted(
         patch.object(
             server_module,
             "status_agent",
-            return_value={"running": True, "last_assignment": {}},
+            return_value={"running": True, "identity_guard": {"ok": True}, "last_assignment": {}},
         ),
         patch.object(server_module, "read_meta", return_value={}),
         patch.object(server_module, "build_fleet_overview", return_value=overview),

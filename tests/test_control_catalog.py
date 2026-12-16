@@ -166,6 +166,14 @@ class ControlCatalogTest(unittest.TestCase):
         self.assertEqual(len(catalog), len(TOOLS))
         self.assertTrue(all(tool.enabled for tool in catalog))
         self.assertTrue(all(isinstance(tool.fields, tuple) for tool in catalog))
+        start = next(tool for tool in catalog if tool.name == "dynamic_teamlead_start")
+        resume = {"resume_thread_id": "01a031a1-6cee-7071-8191-91fd587bafaa"}
+        self.assertEqual(serialize_arguments(start, {}), {})
+        self.assertEqual(serialize_arguments(start, resume), resume)
+        with self.assertRaises(CatalogError):
+            serialize_arguments(start, {"resume_thread_id": "a" * 37})
+        assignment = next(tool for tool in catalog if tool.name == "agent_assign_write")
+        self.assertNotIn("native_assignment", {field.name for field in assignment.fields})
         status = next(tool for tool in catalog if tool.name == "agent_status")
         with self.assertRaises(dataclasses.FrozenInstanceError):
             status.enabled = False

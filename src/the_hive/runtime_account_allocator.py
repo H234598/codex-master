@@ -433,6 +433,19 @@ class RuntimeAccountAllocator:
         if pending_release_id is not None:
             self._retry_pending_release(pending_release_id)
 
+    def revocation_confirmed(self, lease: object) -> bool:
+        """Report whether the provider released this exact credential lease."""
+        if type(lease) is not CredentialLease:
+            return False
+        with self._lock:
+            record = self._records.get(lease.lease_id)
+            return (
+                record is not None
+                and record.lease is lease
+                and record.state is LeaseState.REVOKED
+                and record.pending_release_id is None
+            )
+
     def recover(self, lease: object, transaction_evidence: object) -> LeaseState:
         if not (
             type(lease) is CredentialLease
@@ -590,7 +603,9 @@ class RuntimeAccountAllocator:
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
 
-    def close_lease_binding_verification(self, verification: object) -> None:
+    def close_lease_binding_verification(
+        self, verification: object, *, require_live: bool = False,
+    ) -> None:
         pending_release_id = None
         close_denied = False
         try:
@@ -618,12 +633,15 @@ class RuntimeAccountAllocator:
                         pending_release_id = self._transition_lease_release_locked(
                             record
                         )
+                        close_denied = require_live
+                    elif require_live and datetime.now(UTC) >= record.lease.expires_at_utc:
+                        close_denied = True
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
-        if close_denied:
-            raise AllocationDenied("runtime account allocation denied")
         if pending_release_id is not None:
             self._retry_pending_release(pending_release_id)
+        if close_denied:
+            raise AllocationDenied("runtime account allocation denied")
 
     def _has_active_lease_binding_verification(self, record: _LeaseRecord) -> bool:
         return any(

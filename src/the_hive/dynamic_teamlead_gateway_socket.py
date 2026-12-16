@@ -11,7 +11,11 @@ from threading import current_thread
 from time import monotonic_ns
 from typing import NoReturn
 
-from the_hive.dynamic_teamlead_root_ipc import SystemBusDynamicTeamleadStartControl
+from the_hive.dynamic_teamlead_root_ipc import (
+    RegularModelChallenge,
+    SystemBusDynamicTeamleadStartControl,
+    _MODEL_CHALLENGE_LIMIT,
+)
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 
 _CREDENTIALS = Struct("=iII")
@@ -19,6 +23,11 @@ _REQUEST = b"\x02\x00"
 _STARTED = b"\x02\x01"
 _UNAVAILABLE = b"\x02\x02"
 _ACKNOWLEDGED = b"\x02\x03"
+_MODEL_REQUEST = b"\x02\x04"
+_MODEL_READY = b"\x02\x05"
+_MODEL_UNAVAILABLE = b"\x02\x06"
+_REQUEST_BUDGET_NS = 120_000_000_000
+_REGULAR_REQUEST_BUDGET_NS = 180_000_000_000
 _ROOT_START_RESERVE_NS = 60_000_000_000
 
 
@@ -124,11 +133,12 @@ def _socket_lease(channel: socket.socket, deadline_ns: int) -> Iterator[None]:
 
 
 def _receive(
-    channel: socket.socket, peer: GatewaySocketPeer, pidfd: int, deadline_ns: int
+    channel: socket.socket, peer: GatewaySocketPeer, pidfd: int, deadline_ns: int,
+    *, limit: int = 2,
 ) -> bytes:
     _wait(channel, pidfd, select.POLLIN, deadline_ns)
     data, messages, flags, _ = channel.recvmsg(
-        2,
+        limit,
         socket.CMSG_SPACE(_CREDENTIALS.size),
         socket.MSG_CMSG_CLOEXEC | socket.MSG_DONTWAIT,
     )
@@ -137,7 +147,7 @@ def _receive(
             for (fd,) in iter_unpack("=i", value):
                 os.close(fd)
     if (
-        len(data) != 2
+        not 2 <= len(data) <= limit
         or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC)
         or messages
         != [
@@ -167,12 +177,16 @@ class _GatewayExchange:
         pidfd: int,
         deadline_ns: int,
         prepare: Callable[[int], None] | None,
+        send_authorization: Callable[[int], str | None] | None,
+        prepare_regular: Callable[[RegularModelChallenge, int], None] | None,
     ) -> None:
         self._channel = channel
         self._peer = peer
         self._pidfd = pidfd
         self._deadline_ns = deadline_ns
         self._prepare = prepare
+        self._send_authorization = send_authorization
+        self._prepare_regular = prepare_regular
         self._owner_thread = current_thread()
         self._used = False
 
@@ -186,8 +200,26 @@ class _GatewayExchange:
             self._prepare(prepare_deadline_ns)
             if monotonic_ns() >= prepare_deadline_ns:
                 _fail()
-        _send(self._channel, self._pidfd, _REQUEST, self._deadline_ns)
-        reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
+        request_id = None
+        if self._send_authorization is None:
+            _send(self._channel, self._pidfd, _REQUEST, self._deadline_ns)
+        else:
+            _wait(self._channel, self._pidfd, select.POLLOUT, self._deadline_ns)
+            request_id = self._send_authorization(self._deadline_ns)
+        limit = 2 if self._prepare_regular is None else 2 + _MODEL_CHALLENGE_LIMIT
+        reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns, limit=limit)
+        if self._prepare_regular is not None and reply.startswith(_MODEL_REQUEST):
+            challenge = RegularModelChallenge.decode(reply[2:])
+            if challenge.request_id != request_id:
+                _fail()
+            try:
+                self._prepare_regular(challenge, self._deadline_ns - _ROOT_START_RESERVE_NS)
+            except (OSError, ValueError):
+                response = _MODEL_UNAVAILABLE
+            else:
+                response = _MODEL_READY
+            _send(self._channel, self._pidfd, response, self._deadline_ns)
+            reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns)
         if reply not in (_STARTED, _UNAVAILABLE):
             _fail()
         _send(self._channel, self._pidfd, _ACKNOWLEDGED, self._deadline_ns)
@@ -203,10 +235,18 @@ def lease_gateway_socket_start_control(
     *,
     deadline_ns: int,
     prepare: Callable[[int], None] | None = None,
+    send_authorization: Callable[[int], str | None] | None = None,
+    prepare_regular: Callable[[RegularModelChallenge, int], None] | None = None,
 ) -> Iterator[SystemBusDynamicTeamleadStartControl]:
     """Borrow the exclusive Gateway connection from the MCP session owner."""
+    if (prepare is not None and send_authorization is not None) or (
+        prepare_regular is not None and send_authorization is None
+    ):
+        _fail()
     with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
-        exchange = _GatewayExchange(channel, peer, pidfd, deadline_ns, prepare)
+        exchange = _GatewayExchange(
+            channel, peer, pidfd, deadline_ns, prepare, send_authorization, prepare_regular,
+        )
         try:
             yield SystemBusDynamicTeamleadStartControl(exchange)
         finally:

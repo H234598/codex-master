@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 import ctypes
+from enum import Enum
 from functools import partial
 from hashlib import sha256
 import json
@@ -39,6 +40,7 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
+from the_hive.codex_usage_credential_authority import ProfileCredentialBinding, _StagedV1CanaryAuth
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
     pidfs_identity,
@@ -54,14 +56,30 @@ from the_hive.dynamic_teamlead import (
     DynamicTeamleadRequest,
     ProfileBinding,
     prepare_dynamic_teamlead,
+    rank_registered_teamleads,
     require_committed_home_attestation,
 )
-from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding
-from the_hive.dynamic_teamlead_model_evidence import START_EVIDENCE_SOL_MODELS
-from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding
+from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding, RegularGatewayMCPBinding
+from the_hive.dynamic_teamlead_model_evidence import BOOT_START_EVIDENCE_SOL_MODELS
+from the_hive.dynamic_teamlead_gateway_service import GatewayBootBinding, GatewayRegularBinding
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
+    _REGULAR_REQUEST_BUDGET_NS,
+    _REQUEST_BUDGET_NS,
+    _ROOT_START_RESERVE_NS,
     require_gateway_socket_peer,
+)
+from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
+from the_hive.queen_start_authorization import (
+    QueenStartAuthorization,
+    _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
+    decode_queen_start_authorization,
+)
+from the_hive.usage_snapshot import (
+    ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+    UsageEvidenceV2,
+    _check_pool_start_directory,
+    read_pool_start_usage,
 )
 from the_hive.dynamic_teamlead_a3_runner import (
     DynamicTeamleadRunnerOperations,
@@ -70,6 +88,7 @@ from the_hive.dynamic_teamlead_a3_runner import (
     RootDynamicTeamleadStartComposition,
 )
 from the_hive.dynamic_teamlead_a3_registry import (
+    PreparedRootReviewAssignment,
     FleetV2RegistryOperations,
     RootFleetV2RegistryStore,
     _decode_pool_snapshot,
@@ -155,11 +174,17 @@ from the_hive.fleet_home_broker_seqpacket import (
     serve_connected_agent_start_once,
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
+from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
 from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
+    NativeCodexManagedThread,
     NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
+    read_managed_review_result,
+    require_native_review_input_fits,
+    start_managed_thread,
+    submit_managed_review_turn,
     verify_canary_resume,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -167,6 +192,9 @@ from the_hive.fleet_openai_canary_boot import (
     _BootStartNotSubmitted,
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
+    _lease_openai_v1_relay,
+    lease_regular_gateway,
+    lease_regular_gateway_client_binding,
     lease_openai_canary_boot_attempt,
     lease_v1_agent_launcher_credential,
     lease_v1_gateway_boot_attempt,
@@ -178,6 +206,7 @@ from the_hive.fleet_registry import (
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
     _RUNTIME_PRINCIPAL_ID_RE,
+    is_dynamic_teamlead_sol_model,
 )
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
@@ -189,7 +218,9 @@ from the_hive.fleet_root_runtime_host import (
 )
 from the_hive.fleet_runners import DynamicTeamleadRunnerPlan
 from the_hive.fleet_v1_boot_preparation import (
+    RegularV1Preparation,
     legacy_admission_identity,
+    read_regular_v1_preparation,
     read_v1_boot_preparation,
 )
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
@@ -210,6 +241,7 @@ _SYSTEMD_MANAGER = "org.freedesktop.systemd1.Manager"
 _PROPERTIES = "org.freedesktop.DBus.Properties"
 _UNIT_INTERFACE = "org.freedesktop.systemd1.Unit"
 _SERVICE_INTERFACE = "org.freedesktop.systemd1.Service"
+_NATIVE_REVIEW_RUNTIME_LIMIT_NS = 60 * 60 * 1_000_000_000
 _UINT32_MAX = 2**32 - 1
 _RESOLVE = 0x08 | 0x04 | 0x02
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
@@ -1687,6 +1719,7 @@ class _Pid1UnitReference:
     _generation: tuple[int, int]
     _deadline_ns: int
     _observer: _Pid1StartObserver
+    _managed_start: bool = False
 
     @property
     def release(self) -> ControlReleaseSpecV2:
@@ -1902,7 +1935,9 @@ class _Pid1StartObserver:
             _fail("pid1_unit_invalid")
         return str(path)
 
-    def _pre_unit(self, unit: str, deadline_ns: int) -> tuple[str, str | None]:
+    def _pre_unit(
+        self, unit: str, deadline_ns: int, *, managed_start: bool = False,
+    ) -> tuple[str, str | None]:
         path = self._get_unit(unit, deadline_ns)
         load_state = self._property(path, _UNIT_INTERFACE, "LoadState", deadline_ns)
         state = self._property(path, _UNIT_INTERFACE, "ActiveState", deadline_ns)
@@ -1910,7 +1945,7 @@ class _Pid1StartObserver:
             type(load_state) is not dbus.String
             or load_state != "loaded"
             or type(state) is not dbus.String
-            or state != "inactive"
+            or (state != "inactive" and not (managed_start and state == "failed"))
         ):
             _fail("pid1_pre_state_invalid")
         invocation = _pid1_invocation(
@@ -2142,6 +2177,7 @@ class _Pid1StartObserver:
         *,
         deadline_ns: int,
         prior_invocation_id: str | None = None,
+        managed_start: bool = False,
     ) -> Iterator[_Pid1UnitReference]:
         """Own one private connection through preparation, observation and terminal close.
 
@@ -2161,7 +2197,9 @@ class _Pid1StartObserver:
             try:
                 unit = agent_unit_name_for_mcs(mcs_pair)
                 if (
-                    type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
+                    type(managed_start) is not bool
+                    or (managed_start and prior_invocation_id is not None)
+                    or type(pin) not in (_Pid1UnitReleasePin, _Pid1QualifiedUnitReleasePin)
                     or type(pin.unit_name) is not str
                     or pin.unit_name != unit
                     or not _pid1_unit_file_path(pin.fragment_path)
@@ -2189,11 +2227,15 @@ class _Pid1StartObserver:
             referenced_unit = unit
             first_path = None
             for _ in range(2):
-                path, invocation = self._pre_unit(unit, deadline_ns)
+                path, invocation = self._pre_unit(unit, deadline_ns, managed_start=managed_start)
+                if managed_start and first_path is None:
+                    prior_invocation_id = invocation
                 if invocation != prior_invocation_id:
                     _fail("pid1_pre_state_invalid")
-                if prior_invocation_id is not None:
-                    self._require_completed_invocation(path, deadline_ns)
+                if managed_start or prior_invocation_id is not None:
+                    self._require_completed_invocation(
+                        path, deadline_ns, require_success=not managed_start,
+                    )
                 if first_path is not None and path != first_path:
                     _fail("pid1_unit_drift")
                 self._check_released_unit_files(path, pin, deadline_ns)
@@ -2203,7 +2245,7 @@ class _Pid1StartObserver:
                 unit, "inactive", prior_invocation_id, _pid1_now(deadline_ns)
             )
             self._unit_reference = _Pid1UnitReference(
-                pre, pin, path, generation, deadline_ns, self
+                pre, pin, path, generation, deadline_ns, self, managed_start,
             )
             yield self._unit_reference
         except BaseException as exc:
@@ -2344,27 +2386,31 @@ class _Pid1StartObserver:
     def _require_referenced_pre_start(self, reference: _Pid1UnitReference) -> None:
         with self._read_bound_reference(reference) as deadline_ns:
             path, invocation = self._pre_unit(
-                reference.pre_start.unit_name, deadline_ns
+                reference.pre_start.unit_name, deadline_ns, managed_start=reference._managed_start,
             )
             if (
                 path != reference._path
                 or invocation != reference.pre_start.prior_invocation_id
             ):
                 _fail("pid1_unit_drift")
-            if invocation is not None:
-                self._require_completed_invocation(path, deadline_ns)
+            if reference._managed_start or invocation is not None:
+                self._require_completed_invocation(
+                    path, deadline_ns, require_success=not reference._managed_start,
+                )
             self._check_released_unit_files(path, reference._pin, deadline_ns)
             self._finish_read(reference._generation, deadline_ns)
             _pid1_now(deadline_ns)
 
-    def _require_completed_invocation(self, path: str, deadline_ns: int) -> None:
+    def _require_completed_invocation(
+        self, path: str, deadline_ns: int, *, require_success: bool = True,
+    ) -> None:
         substate = self._property(path, _UNIT_INTERFACE, "SubState", deadline_ns)
         main_pid = self._property(path, _SERVICE_INTERFACE, "MainPID", deadline_ns)
         job = self._property(path, _UNIT_INTERFACE, "Job", deadline_ns)
         result = self._property(path, _SERVICE_INTERFACE, "Result", deadline_ns)
         if (
             type(substate) is not dbus.String
-            or substate != "dead"
+            or (substate != "dead" and not (not require_success and substate == "failed"))
             or type(main_pid) is not dbus.UInt32
             or main_pid != 0
             or type(job) is not dbus.Struct
@@ -2374,7 +2420,7 @@ class _Pid1StartObserver:
             or type(job[1]) is not dbus.ObjectPath
             or job[1] != "/"
             or type(result) is not dbus.String
-            or result != "success"
+            or (require_success and result != "success")
         ):
             _fail("pid1_prior_invocation_incomplete")
 
@@ -2517,9 +2563,12 @@ class _Pid1BootManager:
         self,
         observer: _Pid1StartObserver,
         start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+        *,
+        gateway_recover_failed: bool = False,
     ) -> None:
         self._observer = observer
         self._start_guard = start_guard
+        self._recover_failed_gateway = gateway_recover_failed
 
     @contextmanager
     def lease_unit(
@@ -2614,10 +2663,12 @@ class _Pid1BootManager:
                 raise _BootStartNotSubmitted("control2_boot_unit_unverified") from error
             raise
         if start:
-            if (before.active, before.substate) != (
-                "inactive",
-                "dead",
-            ) or before.job_present:
+            quiescent = (before.active, before.substate) == ("inactive", "dead")
+            recoverable = (
+                self._recover_failed_gateway and unit.name == _CONTROL2_GATEWAY_UNIT
+                and (before.active, before.substate) == ("failed", "failed")
+            )
+            if before.job_present or not (quiescent or recoverable):
                 raise _BootStartNotSubmitted("control2_boot_unit_occupied")
             job = self._submit_start(unit.name, deadline_ns)
         else:
@@ -2850,18 +2901,33 @@ def _require_control2_bus(
     permit: _Control2GatewayInvocationPermit,
     deadline_ns: int,
 ) -> None:
+    _require_control2_bus_owners(
+        server, observer, deadline_ns, bus_id=permit.bus_id,
+        root_sender=permit.service_sender, gateway_sender=permit.gateway_sender,
+    )
+
+
+def _require_control2_bus_owners(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    deadline_ns: int,
+    *,
+    bus_id: str,
+    root_sender: str,
+    gateway_sender: str,
+) -> None:
     if (
         not server.get_is_connected()
-        or server.get_unique_name() != permit.service_sender
+        or server.get_unique_name() != root_sender
     ):
         _fail("control2_requester_bus_invalid")
     server_id = observer._read_daemon("GetId", "s", (), deadline_ns, connection=server)
-    if type(server_id) is not dbus.String or server_id != permit.bus_id:
+    if type(server_id) is not dbus.String or server_id != bus_id:
         _fail("control2_requester_bus_invalid")
     for method, argument, expected in (
-        ("GetId", (), permit.bus_id),
-        ("GetNameOwner", (BUS_NAME,), permit.service_sender),
-        ("GetNameOwner", (permit.gateway_sender,), permit.gateway_sender),
+        ("GetId", (), bus_id),
+        ("GetNameOwner", (BUS_NAME,), root_sender),
+        ("GetNameOwner", (gateway_sender,), gateway_sender),
     ):
         observed = observer._read_daemon(method, "s", argument, deadline_ns)
         if type(observed) is not dbus.String or observed != expected:
@@ -2881,22 +2947,24 @@ def _require_control2_pidfd(pidfd: int, expected_pid: int) -> None:
     native.require_alive(pidfd)
 
 
-def _qualify_control2_gateway_boot_permit(
-    server: dbus.bus.BusConnection,
+@contextmanager
+def _lease_control2_gateway_process(
     observer: _Pid1StartObserver,
-    activation: _activation_journal._V1ActivationBinding,
     gateway_sender: str,
     helper: _Pid1UnitFileSpec,
     *,
     deadline_ns: int,
-) -> _Control2GatewayInvocationPermit:
-    """Bind the install owner's approved helper to one running Gateway invocation."""
+) -> Iterator[
+    tuple[
+        _Pid1ServiceObservation, _Pid1StartProcObservation,
+        tuple[int, int], _Control2CallerIdentity, int,
+    ]
+]:
+    """Keep the live Gateway pinned while its caller checks request authority."""
     observer._require_observation_thread()
     _pid1_now(deadline_ns)
     if (
-        type(activation) is not _activation_journal._V1ActivationBinding
-        or activation.boot_id != _control2_boot_id()
-        or type(gateway_sender) is not str
+        type(gateway_sender) is not str
         or _PID1_UNIQUE_NAME.fullmatch(gateway_sender) is None
         or type(helper) is not _Pid1UnitFileSpec
         or helper.path != _CONTROL2_GATEWAY_HELPER
@@ -2906,13 +2974,6 @@ def _qualify_control2_gateway_boot_permit(
     ):
         _fail("control2_gateway_boot_invalid")
     _validate_pid1_unit_file_spec(helper)
-    state = observer._host.snapshot()
-    if (
-        state.host_generation != activation.host_generation
-        or state.reconciled is not True
-        or state.admission_stopped
-    ):
-        _fail("control2_gateway_boot_invalid")
 
     def binding() -> tuple[_Pid1ServiceObservation, int, int]:
         observer._check_owner(deadline_ns)
@@ -2973,13 +3034,49 @@ def _qualify_control2_gateway_boot_permit(
             borrow,
             check_proc=check_proc,
         )
-        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
         if (
-            type(bus_id) is not dbus.String
-            or groups is None
+            groups is None
+            or process.effective_uid != uid
+            or process.effective_gid not in groups
             or binding() != (service, pid, uid)
             or _read_pid1_unit_file(root_fd, helper) != file_pin
         ):
+            _fail("control2_gateway_boot_invalid")
+        _require_control2_pidfd(pidfd, pid)
+        yield service, process, cgroup_id, _Control2CallerIdentity(
+            pid, uid, groups, _CONTROL2_GATEWAY_LABEL,
+        ), pidfd
+
+
+def _qualify_control2_gateway_boot_permit(
+    server: dbus.bus.BusConnection,
+    observer: _Pid1StartObserver,
+    activation: _activation_journal._V1ActivationBinding,
+    gateway_sender: str,
+    helper: _Pid1UnitFileSpec,
+    *,
+    deadline_ns: int,
+) -> _Control2GatewayInvocationPermit:
+    """Bind the install owner's approval to one Gateway invocation."""
+    observer._require_observation_thread()
+    _pid1_now(deadline_ns)
+    if (
+        type(activation) is not _activation_journal._V1ActivationBinding
+        or activation.boot_id != _control2_boot_id()
+    ):
+        _fail("control2_gateway_boot_invalid")
+    state = observer._host.snapshot()
+    if (
+        state.host_generation != activation.host_generation
+        or state.reconciled is not True
+        or state.admission_stopped
+    ):
+        _fail("control2_gateway_boot_invalid")
+    with _lease_control2_gateway_process(
+        observer, gateway_sender, helper, deadline_ns=deadline_ns,
+    ) as (service, process, cgroup_id, credentials, pidfd):
+        bus_id = observer._read_daemon("GetId", "s", (), deadline_ns)
+        if type(bus_id) is not dbus.String:
             _fail("control2_gateway_boot_invalid")
         permit = _Control2GatewayInvocationPermit(
             release=activation.release,
@@ -3000,16 +3097,79 @@ def _qualify_control2_gateway_boot_permit(
             service=service,
             process=process,
             cgroup_id=cgroup_id,
-            credentials=_Control2CallerIdentity(
-                pid, uid, groups, _CONTROL2_GATEWAY_LABEL
-            ),
+            credentials=credentials,
             expires_at_ns=deadline_ns,
         )
         _control2_permit_deadline(permit, activation.release, deadline_ns)
         _require_control2_bus(server, observer, permit, deadline_ns)
-        _require_control2_pidfd(pidfd, pid)
+        _require_control2_pidfd(pidfd, credentials.pid)
         _require_control2_admission(observer._host, permit)
         return permit
+
+
+@contextmanager
+def _lease_regular_control2_request(
+    server: dbus.bus.BusConnection,
+    message: MethodCallMessage,
+    observer: _Pid1StartObserver,
+    release: ControlReleaseSpecV2,
+    helper: _Pid1UnitFileSpec,
+    gateway_sender: str,
+    *,
+    deadline_ns: int,
+) -> Iterator[tuple[QueenStartAuthorization, int, Callable[[], None]]]:
+    """Borrow the verified Queen MCP process for a regular Root request."""
+    root_sender = server.get_unique_name()
+    if (
+        GLib.MainContext.default().is_owner()
+        or type(message) is not MethodCallMessage
+        or message.get_type() != MESSAGE_TYPE_METHOD_CALL
+        or message.get_path() != BUS_PATH
+        or message.get_interface() != release.system_bus_interface
+        or message.get_member() != BUS_METHOD
+        or message.get_destination() != root_sender
+        or message.get_sender() != gateway_sender
+        or root_sender == gateway_sender
+        or message.get_signature() != "ay"
+        or message.get_no_reply()
+        or message.get_allow_interactive_authorization()
+        or message.get_serial() <= 0
+    ):
+        _fail("control2_requester_message_invalid")
+    owner_at_start = observer._read_daemon("GetId", "s", (), deadline_ns)
+    if (
+        type(owner_at_start) is not dbus.String
+        or _CONTROL2_BUS_ID.fullmatch(owner_at_start) is None
+    ):
+        _fail("control2_requester_bus_invalid")
+    require_bus = partial(
+        _require_control2_bus_owners, server, observer, deadline_ns,
+        bus_id=str(owner_at_start), root_sender=root_sender, gateway_sender=gateway_sender,
+    )
+    require_bus()
+    with _lease_control2_gateway_process(
+        observer, gateway_sender, helper, deadline_ns=deadline_ns,
+    ) as (_, _, _, gateway, gateway_fd):
+        body = message.get_args_list(byte_arrays=True)
+        if type(body) is not list or len(body) != 1 or type(body[0]) is not dbus.ByteArray:
+            _fail("control2_requester_message_invalid")
+        raw = bytes(body[0])
+        proof = decode_queen_start_authorization(raw)
+        peer = proof.worker
+        if peer.pid == gateway.pid:
+            _fail("control2_requester_process_invalid")
+        with _lease_control2_requester_pidfd(peer.pid) as worker_fd:
+            _require_control2_pidfd(worker_fd, peer.pid)
+            if pidfs_identity(worker_fd) != (peer.pidfs_device, peer.pidfs_inode):
+                _fail("control2_requester_process_invalid")
+            def revalidate() -> None:
+                require_bus()
+                _require_control2_pidfd(gateway_fd, gateway.pid)
+                _require_control2_pidfd(worker_fd, peer.pid)
+
+            revalidate()
+            decode_queen_start_authorization(raw)
+            yield proof, worker_fd, revalidate
 
 
 @contextmanager
@@ -3163,28 +3323,28 @@ def _read_approved_v1_pool_plan(
             or _decode_pool_snapshot(raw) != snapshot
         ):
             _fail("control2_activation_selection_mismatch")
-        principal = next(
-            (
-                item
-                for item in snapshot.runtime_principals
-                if type(item) is FleetRuntimePrincipalV2
-                and item.principal_id == activation.principal_id
-            ),
-            None,
-        )
-        if principal is None or principal.model not in START_EVIDENCE_SOL_MODELS:
+        plan = _prepare_selected_v1_plan(snapshot, activation.principal_id, profile)
+        if plan.request.model not in BOOT_START_EVIDENCE_SOL_MODELS:
             _fail("control2_activation_selection_mismatch")
-        requested = DynamicTeamleadRequest(
-            principal.principal_id,
-            principal.account_id,
-            snapshot.generation,
-            principal.model,
-            "low",
-        )
-        plan = prepare_dynamic_teamlead(snapshot, requested, profile)
         registry._state._verify_held_existing_locks()
         _pid1_now(deadline_ns)
         return plan
+
+
+def _prepare_selected_v1_plan(
+    snapshot: FleetSnapshotV2, principal_id: str, profile: ProfileBinding,
+) -> DynamicTeamleadPlan:
+    principal = next(
+        (item for item in snapshot.runtime_principals
+         if type(item) is FleetRuntimePrincipalV2 and item.principal_id == principal_id),
+        None,
+    )
+    if principal is None or not is_dynamic_teamlead_sol_model(principal.model):
+        _fail("control2_activation_selection_mismatch")
+    requested = DynamicTeamleadRequest(
+        principal.principal_id, principal.account_id, snapshot.generation, principal.model, "low",
+    )
+    return prepare_dynamic_teamlead(snapshot, requested, profile)
 
 
 class _RootAgentStartSource(Protocol):
@@ -3222,6 +3382,9 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         binding: PendingStartBinding,
         parent_fd: int,
         parent_identity: DirectoryIdentity,
+        *,
+        runner_view: _Pid1UnitViewAttestation | None = None,
+        allow_sol_revision: bool = False,
     ) -> None:
         if type(registry) is not RootFleetV2RegistryStore:
             _fail("root_agent_start_selection_invalid")
@@ -3231,6 +3394,8 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         self._binding = binding
         self._parent_fd = parent_fd
         self._parent_identity = parent_identity
+        self._runner_view = runner_view
+        self._allow_sol_revision = allow_sol_revision
         self._use_lock = Lock()
         self._used = False
         self._owner: tuple[int, Thread] | None = None
@@ -3238,6 +3403,64 @@ class _RootRegistryAgentStartSource(_NonTransferable):
 
     def lease_current_selection(self, *, deadline_ns: int) -> _ExistingReadContext:
         return _ExistingReadContext(self._current_selection(deadline_ns))
+
+    def require_plan_binding(self, plan: DynamicTeamleadPlan) -> AgentStartCodexSelection:
+        binding = self._binding
+        selection = AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
+        if (
+            self._selection != plan.request
+            or self._profile != plan.profile_binding
+            or type(binding) is not PendingStartBinding
+            or type(binding.identity) is not BrokerIdentity
+            or type(binding.snapshot_generation) is not int
+            or binding.snapshot_generation != plan.request.registry_generation
+            or type(binding.logical_principal_id) is not str
+            or binding.logical_principal_id != plan.principal.principal_id
+            or type(binding.identity.agent_id) is not str
+            or binding.identity.agent_id != plan.principal.principal_id
+            or validate_agent_start_codex_selection(binding.codex_selection) != selection
+        ):
+            _fail("root_agent_start_selection_invalid")
+        return selection
+
+    def require_prepared_home(self, *, deadline_ns: int) -> None:
+        """Check the held Home reservation with directory metadata alone."""
+        _pid1_now(deadline_ns)
+        _require_root_prepared_home(self._parent_fd, self._parent_identity, self._binding)
+        _pid1_now(deadline_ns)
+
+    def idle_runner(self, host: FleetRootRuntimeHost, *, deadline_ns: int) -> bool:
+        """Check the released Systemd unit before requesting model evidence."""
+        binding, view = self._binding, self._runner_view
+        unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+        if (
+            type(view) is not _Pid1UnitViewAttestation
+            or view.release is not binding.release
+            or view.profile.unit_name != unit
+        ):
+            _fail("pid1_unit_view_invalid")
+        with _RootAgentStartAttempt._lease_native_system_bus() as bus:
+            owner = bus.call_blocking(
+                _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner",
+                "s", (_SYSTEMD_NAME,),
+                timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+            )
+            observer = _Pid1StartObserver(
+                bus, str(owner), host, view.runner_units, pid1_unit_view=view,
+            )
+            observer._check_owner(deadline_ns)
+            observer.qualify_unit_release_pin(
+                None, binding.release, view.profile, binding.identity.mcs_pair,
+                deadline_ns=deadline_ns,
+            )
+            state = _Pid1BootManager(observer).unit_state(
+                OpenAICanaryInstalledUnit(
+                    unit, view.profile.fragment.path,
+                    tuple(item.path for item in view.profile.drop_ins),
+                ),
+                deadline_ns,
+            )
+            return (state.active, state.substate) in {("inactive", "dead"), ("failed", "failed")} and not state.job_present
 
     @contextmanager
     def _current_selection(self, deadline_ns: int) -> Iterator[None]:
@@ -3250,29 +3473,15 @@ class _RootRegistryAgentStartSource(_NonTransferable):
                 _fail("root_agent_start_selection_already_used")
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
-            plan = prepare_dynamic_teamlead(snapshot, self._selection, self._profile)
-            codex_selection = AgentStartCodexSelection(
-                plan.request.model, plan.request.reasoning
+            plan = prepare_dynamic_teamlead(
+                snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
             )
-            binding = self._binding
-            if (
-                type(binding) is not PendingStartBinding
-                or type(binding.identity) is not BrokerIdentity
-                or type(binding.snapshot_generation) is not int
-                or binding.snapshot_generation != snapshot.generation
-                or type(binding.logical_principal_id) is not str
-                or binding.logical_principal_id != plan.principal.principal_id
-                or type(binding.identity.agent_id) is not str
-                or binding.identity.agent_id != plan.principal.principal_id
-                or validate_agent_start_codex_selection(binding.codex_selection)
-                != codex_selection
-            ):
-                _fail("root_agent_start_selection_invalid")
+            codex_selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
             _pid1_now(deadline_ns)
-            self._binding = replace(binding, codex_selection=codex_selection)
+            self._binding = replace(self._binding, codex_selection=codex_selection)
             self._owner = (os.getpid(), thread)
             self._registry_bytes = raw
             try:
@@ -3356,6 +3565,7 @@ class _RootV1StdioHandoff:
     openai_relay: OpenAICanaryRelayBinding | None = None
     native_executable_mode: int | None = None
     staged_auth_sha256: str | None = None
+    review_assignment: PreparedRootReviewAssignment | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3363,6 +3573,141 @@ class _RootNativeCanaryProof:
     native: NativeCodexCanaryProof
     invocation_id: str
     turn_invocation_id: str | None = None
+
+
+@dataclass(slots=True, repr=False, eq=False)
+class _RootManagedAgentSession(_NonTransferable):
+    """The authenticated native transport and process pin after start cleanup."""
+
+    thread: NativeCodexManagedThread
+    process: Pid1PostStart
+    stream: socket.socket
+    pidfd: int
+    _resources: ExitStack
+    _launch_resources: ExitStack = dataclass_field(default_factory=ExitStack)
+    verify_review_view: Callable[[], None] | None = None
+    retire_review_view: Callable[[], None] | None = None
+    review_claimed: bool = False
+    review_input: str | None = dataclass_field(default=None, repr=False)
+    collect_review: Callable[[Event], None] | None = None
+
+    def retain_launch_resources(self, resources: ExitStack) -> None:
+        """Take the installed owner's running-unit and network leases."""
+        self._launch_resources.callback(resources.pop_all().close)
+
+    def close(self) -> None:
+        try:
+            self._resources.close()
+            if self.review_claimed and self.retire_review_view is not None:
+                self.retire_review_view()
+                self.review_claimed = False
+        finally:
+            self._launch_resources.close()
+
+
+class _RegularPoolStartOutcome(Enum):
+    ADOPTED = "adopted"
+
+
+class _RootManagedPoolSessions:
+    """Keep the Root reservation through process exit or broker shutdown."""
+
+    def __init__(self, host: FleetRootRuntimeHost) -> None:
+        self._host = host
+        self._lock = Lock()
+        self._reservations: dict[str, object] = {}
+        self._watchers: dict[str, Thread] = {}
+        self._closing = False
+        self._cancel_reviews = Event()
+        self._stop = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+
+    def claim(self, account_id: str) -> object | None:
+        """Reserve one account before any Home preparation or model request."""
+        with self._lock:
+            if self._closing or account_id in self._reservations or account_id in self._watchers:
+                return None
+            reservation = object()
+            self._reservations[account_id] = reservation
+            return reservation
+
+    def release(self, account_id: str, reservation: object) -> None:
+        with self._lock:
+            if account_id in self._reservations and self._reservations[account_id] is reservation:
+                del self._reservations[account_id]
+
+    def adopt(
+        self,
+        account_id: str,
+        reservation: object,
+        session: _RootManagedAgentSession,
+        activity: RootRuntimeActivityOwnership,
+    ) -> None:
+        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+        _require_open_peer(session.stream)
+        watcher = Thread(
+            target=self._watch, args=(account_id, session, activity),
+            name="hive-managed-agent-exit",
+        )
+        with self._lock:
+            if (
+                self._closing or account_id in self._watchers
+                or account_id not in self._reservations or self._reservations[account_id] is not reservation
+            ):
+                _fail("root_agent_managed_session_unavailable")
+            self._watchers[account_id] = watcher
+            try:
+                watcher.start()
+            except BaseException:
+                del self._watchers[account_id]
+                raise
+            del self._reservations[account_id]
+
+    def _watch(
+        self,
+        account_id: str,
+        session: _RootManagedAgentSession,
+        activity: RootRuntimeActivityOwnership,
+    ) -> None:
+        try:
+            try:
+                if session.collect_review is not None:
+                    try:
+                        session.collect_review(self._cancel_reviews)
+                    except Exception as error:
+                        _report_control2_failure(error)
+                else:
+                    poller = select.poll()
+                    poller.register(session.pidfd, select.POLLIN)
+                    poller.register(self._stop, select.POLLIN)
+                    ready = dict(poller.poll())
+                    if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
+                        _fail("root_agent_managed_cleanup_unconfirmed")
+            finally:
+                session.close()
+            self._host.end_principal_or_agent(activity)
+        except Exception as error:
+            # The account stays occupied while its cleanup is unconfirmed.
+            _report_control2_failure(error)
+        else:
+            with self._lock:
+                del self._watchers[account_id]
+
+    def close(self) -> None:
+        with self._lock:
+            if self._closing:
+                return
+            self._closing = True
+            self._cancel_reviews.set()
+            watchers = tuple(self._watchers.values())
+        try:
+            os.eventfd_write(self._stop, 1)
+            for watcher in watchers:
+                watcher.join()
+            with self._lock:
+                if self._watchers:
+                    _fail("root_agent_managed_cleanup_unconfirmed")
+        finally:
+            os.close(self._stop)
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3458,6 +3803,10 @@ class _RootAgentStartAttempt(_NonTransferable):
         listener: socket.socket,
         stdio: _RootV1StdioHandoff | None = None,
         resume_proof: _RootNativeCanaryProof | None = None,
+        managed: bool = False,
+        managed_request: str | None = None,
+        managed_resume_thread_id: str | None = None,
+        managed_check: Callable[[], None] | None = None,
     ) -> None:
         if (
             (
@@ -3466,6 +3815,14 @@ class _RootAgentStartAttempt(_NonTransferable):
             )
             or type(resources) is not _RootAgentStartResources
             or type(pin) is not _Pid1QualifiedUnitReleasePin
+            or type(managed) is not bool
+            or (managed and (type(stdio) is not _RootV1StdioHandoff or resume_proof is not None))
+            or (
+                managed_request is not None
+                and (not managed or _CONTROL2_BUS_ID.fullmatch(managed_request) is None)
+            )
+            or (managed_check is not None and (not managed or not callable(managed_check)))
+            or (managed_resume_thread_id is not None and not managed)
             or (
                 linux_operations is None
                 and (
@@ -3509,12 +3866,18 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._activation_binding = None
         self._job_adapter: _DBusSystemdJobConnection | None = None
         self._control2: _Control2Ingress | None = None
+        self._managed = managed
+        self._managed_request = managed_request
+        self._managed_resume_thread_id = managed_resume_thread_id
+        self._managed_check = managed_check
+        self._managed_ready = False
+        self._managed_session: _RootManagedAgentSession | None = None
 
     def _bind_control2(
         self, ingress: _Control2Ingress, activity: RootRuntimeActivityOwnership
     ) -> None:
         with self._lock:
-            if self._closed or self._used or self._activity is not None:
+            if self._closed or self._used or self._activity is not None or self._managed:
                 _fail("root_agent_start_attempt_invalid")
             self._control2 = ingress
             self._activity = activity
@@ -3545,8 +3908,28 @@ class _RootAgentStartAttempt(_NonTransferable):
             resume = self._active_resume
         if resume is not None:
             resume.close()
+        self._discard_managed_session()
+
+    def _discard_managed_session(self) -> None:
+        with self._lock:
+            session = getattr(self, "_managed_session", None)
+            self._managed_session = None
+        if session is not None:
+            session.close()
+
+    def take_managed_session(self) -> _RootManagedAgentSession:
+        """Transfer ownership once after the whole attempt has committed."""
+        with self._lock:
+            session = self._managed_session
+            if self._closed or not self._managed_ready or session is None:
+                _fail("root_agent_managed_session_unavailable")
+            self._managed_session = None
+            return session
 
     def _require_active(self) -> None:
+        check = getattr(self, "_managed_check", None)
+        if check is not None:
+            check()
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
@@ -3581,6 +3964,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self, adapter: _DBusSystemdJobConnection, mcs_pair: str, unit: str
     ) -> None:
         try:
+            self._require_active()
             timeout = (self._deadline_ns - _pid1_now(self._deadline_ns)) / 10**9
             job = _SystemdJobOperations(
                 adapter, mcs_pair, self._observer._owner, timeout=timeout
@@ -3754,22 +4138,37 @@ class _RootAgentStartAttempt(_NonTransferable):
             _fail("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
-            approval = self._activation_binding
             if (
-                type(approval) is not _activation_journal._V1ActivationBinding
-                or type(relay) is not OpenAICanaryRelayBinding
+                type(relay) is not OpenAICanaryRelayBinding
                 or type(self._source) is not _RootRegistryAgentStartSource
                 or self._source._profile.profile_id != "GPT1"
-                or approval.principal_id != binding.logical_principal_id
-                or relay.activation_id != approval.activation_id
-                or relay.boot_id != approval.boot_id
                 or relay.deadline_ns != self._deadline_ns
                 or type(stdio.native_executable_mode) is not int
                 or stdio.native_executable_mode not in (0o555, 0o755)
                 or type(stdio.staged_auth_sha256) is not str
                 or _UNIT_FILE_SHA256.fullmatch(stdio.staged_auth_sha256) is None
                 or relay.release_manifest_sha256
-                != sha256(encode_control_release_v2(approval.release)).hexdigest()
+                != sha256(encode_control_release_v2(binding.release)).hexdigest()
+            ):
+                _fail("root_agent_openai_scope_invalid")
+            approval = self._activation_binding
+            if relay.managed:
+                if (
+                    not getattr(self, "_managed", False)
+                    or approval is not None
+                    or relay.activation_id != self._managed_request
+                    or relay.boot_id != _control2_boot_id()
+                    or self._managed_check is None
+                ):
+                    _fail("root_agent_openai_scope_invalid")
+                self._managed_check()
+            elif (
+                getattr(self, "_managed", False)
+                or type(approval) is not _activation_journal._V1ActivationBinding
+                or approval.release is not binding.release
+                or approval.principal_id != binding.logical_principal_id
+                or relay.activation_id != approval.activation_id
+                or relay.boot_id != approval.boot_id
             ):
                 _fail("root_agent_openai_scope_invalid")
             encode_openai_canary_relay_binding(relay)
@@ -3835,6 +4234,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 stdio.native_executable_mode,
                 deadline,
                 stdio.staged_auth_sha256,
+                review_view=stdio.review_assignment.view_directory if stdio.review_assignment else None,
+                review_manifest_sha256=stdio.review_assignment.view_sha256 if stdio.review_assignment else None,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -3877,7 +4278,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
             )
-        else:
+        elif not self._managed:
             proof_readback(
                 stream,
                 credentials,
@@ -3885,6 +4286,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 envelope.principal.mcs_pair,
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
+                principal_id=envelope.principal.agent_id,
             )
         self._require_active()
         return stream
@@ -3898,13 +4300,16 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._require_active()
 
     @contextmanager
-    def _authorize_canary_turn(
+    def _authorize_native_request(
         self, stream: socket.socket, pidfd: int | None
     ) -> Iterator[None]:
         if not _pid1_fd_valid(pidfd):
             _fail("root_agent_stdio_binding_invalid")
         _require_open_peer(stream)
         self._source.verify_current_selection(deadline_ns=self._deadline_ns)
+        check = getattr(self, "_managed_check", None)
+        if check is not None:
+            check()
         with self._lock:
             if self._closed:
                 _fail("root_agent_start_attempt_closed")
@@ -3923,7 +4328,8 @@ class _RootAgentStartAttempt(_NonTransferable):
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
         )
         canary_proof = None
-        with ThreadPoolExecutor(max_workers=1) as jobs:
+        with ExitStack() as handoff, ThreadPoolExecutor(max_workers=1) as jobs:
+            managed = None
             try:
                 with self._lock:
                     self._job_adapter = adapter
@@ -3950,12 +4356,28 @@ class _RootAgentStartAttempt(_NonTransferable):
                     if stream is not None:
                         self._check_started_stdio(stream, pidfd)
                         stdio = self._stdio
-                        if stdio is not None and stdio.openai_relay is not None:
-                            credentials = (
-                                post.main_process.pid,
-                                post.agent_uid,
-                                post.agent_gid,
+                        credentials = (
+                            post.main_process.pid,
+                            post.agent_uid,
+                            post.agent_gid,
+                        )
+                        if self._managed:
+                            thread = start_managed_thread(
+                                stream, credentials, envelope.codex_selection, mcs_pair,
+                                agent_id=envelope.principal.agent_id,
+                                resume_thread_id=self._managed_resume_thread_id,
+                                deadline_ns=self._deadline_ns,
+                                cancelled=self._stdio_cancelled,
+                                authorize=partial(self._authorize_native_request, stream, pidfd),
+                                **({"review_workspace": True} if stdio.review_assignment is not None else {}),
                             )
+                            self._check_started_stdio(stream, pidfd)
+                            owned_stream = handoff.enter_context(stream.dup())
+                            owned_stream.setblocking(False)
+                            owned_pidfd = os.dup(pidfd)
+                            handoff.callback(os.close, owned_pidfd)
+                            managed = (thread, post, owned_stream, owned_pidfd)
+                        elif stdio is not None and stdio.openai_relay is not None:
                             resume = self._resume_proof
                             if resume is None:
                                 native = proof_canary_model_turn(
@@ -3966,7 +4388,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                     deadline_ns=self._deadline_ns,
                                     cancelled=self._stdio_cancelled,
                                     authorize_turn=partial(
-                                        self._authorize_canary_turn, stream, pidfd
+                                        self._authorize_native_request, stream, pidfd
                                     ),
                                 )
                             else:
@@ -3999,6 +4421,11 @@ class _RootAgentStartAttempt(_NonTransferable):
                     closed = False
             if not closed:
                 _fail("root_agent_start_job_cleanup_unconfirmed")
+            if managed is not None:
+                with self._lock:
+                    if self._closed:
+                        _fail("root_agent_start_attempt_closed")
+                    self._managed_session = _RootManagedAgentSession(*managed, handoff.pop_all())
         return canary_proof
 
     def _run(self) -> _RootNativeCanaryProof | None:
@@ -4034,6 +4461,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 prior_invocation_id=resume.invocation_id
                 if resume is not None
                 else None,
+                managed_start=self._managed,
             ) as reference:
                 with (
                     self._source.lease_home_parent(deadline_ns=deadline_ns) as (
@@ -4075,6 +4503,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             ):
                 return _unavailable_dynamic_teamlead_control2_result()
             self._used = True
+        committed = False
         try:
             try:
                 canary_proof = self._run()
@@ -4090,12 +4519,19 @@ class _RootAgentStartAttempt(_NonTransferable):
                     return _unavailable_dynamic_teamlead_control2_result()
                 with self._effect_guard():
                     _pid1_now(self._deadline_ns)
+                    if self._managed and self._managed_session is None:
+                        _fail("root_agent_managed_session_unavailable")
                     self._canary_proof = canary_proof
+                    self._managed_ready = self._managed
+                    committed = True
                     return _started_dynamic_teamlead_control2_result()
         except Exception as error:
             if self._activation_binding is not None:
                 _report_control2_failure(error)
             return _unavailable_dynamic_teamlead_control2_result()
+        finally:
+            if not committed:
+                self._discard_managed_session()
 
     def _resume_completed_canary(
         self, proof: _RootNativeCanaryProof
@@ -4864,6 +5300,7 @@ class HomeBrokerControlService(dbus.service.Object):
         "_loop",
         "_name",
         "_operations",
+        "_regular_cancelled",
         "_release",
         "_signal",
         "_system_bus",
@@ -4950,6 +5387,7 @@ class HomeBrokerControlService(dbus.service.Object):
         self._active = True
         self._closed = False
         self._control2: _Control2Ingress | None = None
+        self._regular_cancelled: Event | None = None
         self._control2_only = _control2_only
         self._credential_reader = _credential_reader
         self._operations = _operations
@@ -5004,6 +5442,473 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("service_stale")
         self._loop.run()
 
+    def run_regular_v1_pool_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        registry: RootFleetV2RegistryStore,
+        read_usage: Callable[[], UsageEvidenceV2],
+        reserve: Callable[
+            [DynamicTeamleadPlan, str, int],
+            AbstractContextManager[_RootRegistryAgentStartSource | None],
+        ],
+        *,
+        listener: socket.socket,
+        staged: _StagedV1CanaryAuth,
+        relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
+        runtime_directory: DirectoryIdentity,
+        broker_group: int,
+        native_executable_mode: int,
+        boot_id: str,
+    ) -> None:
+        def verify_review_input(review: PreparedRootReviewAssignment, selection: AgentStartCodexSelection) -> None:
+            process = _NativePid1ProcessOperations()
+            with (
+                process.lease_system_root() as root_fd,
+                _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, observed),
+            ):
+                if observed != runtime_directory or _read_pid1_unit_boot_id(root_fd) != boot_id:
+                    _fail("root_review_project_view_unbound")
+                _verify_root_review_view(runtime_fd, staged.mcs_pair, review)
+                require_native_review_input_fits(selection, _read_root_review_input(runtime_fd, staged.mcs_pair, review))
+
+        self.run_regular_pool_starts(
+            helper, registry, read_usage, reserve,
+            partial(
+                _start_managed_v1_pool_attempt, self, listener=listener, staged=staged,
+                relay_assets=relay_assets, runtime_directory=runtime_directory,
+                broker_group=broker_group, native_executable_mode=native_executable_mode,
+            ),
+            model_account_sha256=staged.account_sha256,
+            review_boot_id=boot_id,
+            verify_review_input=verify_review_input,
+        )
+
+    def run_regular_pool_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        registry: RootFleetV2RegistryStore,
+        read_usage: Callable[[], UsageEvidenceV2],
+        reserve: Callable[
+            [DynamicTeamleadPlan, str, int],
+            AbstractContextManager[_RootRegistryAgentStartSource | None],
+        ],
+        start: Callable[
+            [_RootRegistryAgentStartSource, QueenStartAuthorization, int, int,
+             Callable[[], None], RootRuntimeActivityOwnership],
+            _RootManagedAgentSession | None,
+        ],
+        *,
+        model_account_sha256: str,
+        review_boot_id: str | None = None,
+        verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
+    ) -> None:
+        """Join regular Control2 to the Root Registry and prepared Home owner."""
+        if type(registry) is not RootFleetV2RegistryStore:
+            _fail("root_agent_start_selection_invalid")
+
+        sessions = _RootManagedPoolSessions(self._host)
+
+        def rank(
+            candidate: DynamicTeamleadPlan | None = None,
+            *,
+            prefer_latest_sol: bool,
+            resume_model: tuple[str, str] | None,
+        ) -> tuple[tuple[DynamicTeamleadPlan, ...], bool]:
+            with registry._lease_current_snapshot() as snapshot:
+                evidence, now = read_usage(), datetime.now(UTC)
+                plans = rank_registered_teamleads(
+                    snapshot, evidence, now=now, allow_gpt1_sol_probe=resume_model is None,
+                    prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
+                )
+                evidenced = candidate is not None and candidate in rank_registered_teamleads(
+                    snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
+                    prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
+                )
+                return plans, evidenced
+
+        def start_reserved(
+            proof: QueenStartAuthorization,
+            worker_fd: int,
+            deadline: int,
+            require_current: Callable[[], None],
+            request_model: Callable[[RegularModelChallenge], bool],
+        ) -> bool | _RegularPoolStartOutcome:
+            review = None
+            review_cancelled = None
+            if proof.review_assignment_id is not None:
+                if review_boot_id is None:
+                    _fail("root_review_assignment_unavailable")
+                review = registry.require_prepared_review(
+                    proof.review_assignment_id, repository_id=proof.repository_id,
+                    queen_id=proof.principal_id, boot_id=review_boot_id,
+                )
+                if verify_review_input is None:
+                    _fail("root_review_project_view_unbound")
+                review_cancelled = self._regular_cancelled
+                if review_cancelled is None:
+                    _fail("control2_ingress_unavailable")
+            resume = proof.resume_thread_id
+            resume_model = registry.managed_resume_model(
+                resume, repository_id=proof.repository_id, queen_id=proof.principal_id,
+            ) if resume is not None else None
+            rank_request = partial(
+                rank, prefer_latest_sol=resume is None and review is None, resume_model=resume_model,
+            )
+            initial, _ = rank_request()
+            for plan in initial:
+                if review is not None and review.agent_id != plan.request.agent_id:
+                    continue
+                account_id = plan.request.account_id
+                account_reservation = sessions.claim(account_id)
+                if account_reservation is None:
+                    continue
+                activity = None
+                account_releasable = True
+                try:
+                    require_current()
+                    activity = self._host.begin_lease_or_reservation()
+                    with reserve(plan, proof.repository_id, deadline) as source:
+                        if source is None:
+                            continue
+                        if (
+                            type(source) is not _RootRegistryAgentStartSource
+                            or source._registry is not registry
+                            or type(source._binding) is not PendingStartBinding
+                            or source._binding.release is not self._release
+                        ):
+                            _fail("root_agent_start_selection_invalid")
+                        source.require_plan_binding(plan)
+                        source.require_prepared_home(deadline_ns=deadline)
+                        if not source.idle_runner(self._host, deadline_ns=deadline):
+                            continue
+                        if resume is not None:
+                            registry.require_managed_thread(
+                                plan, thread_id=resume, repository_id=proof.repository_id,
+                                queen_id=proof.principal_id, home=source._binding.home,
+                            )
+                        plans, evidenced = rank_request(plan)
+                        if plan not in plans:
+                            _fail("root_agent_start_selection_invalid")
+                        require_current()
+                        if resume is not None and not evidenced:
+                            return False
+                        verify_revision = plan.request.model != plan.principal.model
+                        if not evidenced or verify_revision:
+                            if review is not None:
+                                assert verify_review_input is not None
+                                verify_review_input(review, source._binding.codex_selection)
+                                require_current()
+                            if not request_model(RegularModelChallenge(
+                                proof.request_id, plan.request.model, model_account_sha256,
+                                verify_only=verify_revision,
+                            )):
+                                _fail("root_agent_start_selection_invalid")
+                            _, evidenced = rank_request(plan)
+                            if not evidenced:
+                                _fail("root_agent_start_selection_invalid")
+                            require_current()
+                        source.require_prepared_home(deadline_ns=deadline)
+                        if not source.idle_runner(self._host, deadline_ns=deadline):
+                            _fail("pid1_pre_state_invalid")
+                        require_current()
+                        principal = self._host.begin_principal_or_agent()
+                        session = None
+                        adopted = False
+                        account_releasable = False
+                        try:
+                            session = start(
+                                source, proof, worker_fd, deadline, require_current, principal,
+                                **({"review_assignment": review} if review is not None else {}),
+                            )
+                            if session is None:
+                                return False
+                            if (
+                                type(session) is not _RootManagedAgentSession
+                                or session.process.unit_name
+                                != agent_unit_name_for_mcs(source._binding.identity.mcs_pair)
+                                or session.thread.selection != source._binding.codex_selection
+                            ):
+                                _fail("root_agent_managed_session_unavailable")
+
+                            def verify_thread_owner() -> None:
+                                require_current()
+                                _require_control2_pidfd(
+                                    session.pidfd, session.process.main_process.pid,
+                                )
+                                _require_open_peer(session.stream)
+                                source.require_prepared_home(deadline_ns=deadline)
+
+                            if review is not None:
+                                verify_thread_owner()
+                            elif resume is None:
+                                registry.bind_managed_thread(
+                                    plan, thread_id=session.thread.thread_id,
+                                    repository_id=proof.repository_id, queen_id=proof.principal_id,
+                                    home=source._binding.home, before_create=verify_thread_owner,
+                                )
+                            else:
+                                if session.thread.thread_id != resume:
+                                    _fail("root_agent_managed_session_unavailable")
+                                verify_thread_owner()
+                            if review is not None:
+                                if (
+                                    not callable(session.verify_review_view)
+                                    or not callable(session.retire_review_view)
+                                    or session.review_input is None
+                                ):
+                                    _fail("root_review_project_view_unbound")
+
+                                def verify_review() -> None:
+                                    verify_thread_owner()
+                                    session.verify_review_view()
+
+                                @contextmanager
+                                def authorize_review_turn() -> Iterator[None]:
+                                    registry.claim_review_submission(
+                                        review, thread_id=session.thread.thread_id,
+                                        before_create=verify_review,
+                                    )
+                                    session.review_claimed = True
+                                    try:
+                                        verify_review()
+                                    except Exception:
+                                        registry.release_unsent_review_submission(
+                                            review, thread_id=session.thread.thread_id,
+                                        )
+                                        session.review_claimed = False
+                                        raise
+                                    try:
+                                        yield
+                                    except NativeCodexReadbackError as error:
+                                        if error.stage == "native_codex_authorized_send_not_attempted":
+                                            registry.release_unsent_review_submission(
+                                                review, thread_id=session.thread.thread_id,
+                                            )
+                                            session.review_claimed = False
+                                        raise
+
+                                credentials = (
+                                    session.process.main_process.pid, session.process.agent_uid,
+                                    session.process.agent_gid,
+                                )
+                                accepted = submit_managed_review_turn(
+                                    session.stream, credentials,
+                                    session.thread, session.review_input, deadline_ns=deadline,
+                                    cancelled=review_cancelled,
+                                    authorize=authorize_review_turn,
+                                )
+                                review_deadline = monotonic_ns() + _NATIVE_REVIEW_RUNTIME_LIMIT_NS
+
+                                def collect_review(cancelled: Event) -> None:
+                                    text = read_managed_review_result(
+                                        session.stream, credentials, session.thread.thread_id,
+                                        accepted, deadline_ns=review_deadline, cancelled=cancelled,
+                                    )
+                                    registry.publish_review_result(
+                                        review, thread_id=session.thread.thread_id,
+                                        turn_id=accepted.turn_id, text=text,
+                                    )
+
+                                session.collect_review = collect_review
+                            if review is None:
+                                require_current()
+                            sessions.adopt(account_id, account_reservation, session, principal)
+                            adopted = True
+                            account_releasable = True
+                            # An accepted review must reach its result collector even if the
+                            # requesting process exits before the regular ingress can reply.
+                            return True if review is not None else _RegularPoolStartOutcome.ADOPTED
+                        finally:
+                            if not adopted:
+                                if type(session) is _RootManagedAgentSession:
+                                    session.close()
+                                self._host.end_principal_or_agent(principal)
+                                try:
+                                    account_releasable = source.idle_runner(self._host, deadline_ns=deadline)
+                                except Exception as error:
+                                    _report_control2_failure(error)
+                finally:
+                    if account_releasable:
+                        if activity is not None:
+                            self._host.end_lease_or_reservation(activity)
+                        sessions.release(account_id, account_reservation)
+            return False
+
+        try:
+            self.run_regular_starts(helper, start_reserved, model_challenges=True)
+        finally:
+            sessions.close()
+
+    def run_regular_starts(
+        self,
+        helper: _Pid1UnitFileSpec,
+        start: Callable[..., bool | _RegularPoolStartOutcome],
+        *,
+        model_challenges: bool = False,
+    ) -> None:
+        """Serve the existing start call with the installed owner's Pool operation."""
+        with self._host._lock:
+            if (
+                not self._control2_only
+                or not self._active
+                or self._closed
+                or self._control2 is not None
+                or self._regular_cancelled is not None
+                or not self._host._reconciled
+                or self._host._participant_generation != self._generation
+                or self._host._admission_stopped
+            ):
+                _fail("control2_ingress_unavailable")
+            host_generation = self._host._host_generation
+            cancelled = self._regular_cancelled = Event()
+        recent: dict[str, int] = {}
+        pending: MethodCallMessage | None = None
+        challenge: RegularModelChallenge | None = None
+        answer_call: MethodCallMessage | None = None
+        challenge_sender: str | None = None
+        answer = False
+        answered = Event()
+
+        def finish(message: MethodCallMessage, result: tuple[int, str, str]) -> None:
+            nonlocal pending, challenge, answer_call, challenge_sender
+            if pending is not message:
+                return
+            target = message if challenge is None else answer_call
+            pending = None
+            challenge = answer_call = challenge_sender = None
+            if target is not None and not cancelled.is_set():
+                self._reply_control2(target, result)
+
+        def send_challenge(message: MethodCallMessage, model: RegularModelChallenge) -> None:
+            nonlocal challenge, challenge_sender
+            if pending is not message or cancelled.is_set() or challenge is not None:
+                return
+            challenge, challenge_sender = model, message.get_sender()
+            self._reply_control2(message, (2, _MODEL_CHALLENGE, model.encode().decode("ascii")))
+
+        def receive(connection, message) -> int:
+            nonlocal pending, answer_call, answer
+            if (
+                connection is not self._bus
+                or type(message) is not MethodCallMessage
+                or message.get_path() != BUS_PATH
+                or message.get_interface() != self._release.system_bus_interface
+                or message.get_member() != BUS_METHOD
+            ):
+                return HANDLER_RESULT_NOT_YET_HANDLED
+            if message.get_no_reply():
+                return HANDLER_RESULT_HANDLED
+            if (
+                pending is not None and challenge is not None and answer_call is None
+                and message.get_sender() == challenge_sender
+                and message.get_destination() == self._bus.get_unique_name()
+                and not message.get_allow_interactive_authorization()
+                and message.get_signature() == "ay"
+            ):
+                body = message.get_args_list(byte_arrays=True)
+                if len(body) == 1 and type(body[0]) is dbus.ByteArray:
+                    raw = bytes(body[0])
+                    ready = raw == challenge.answer(True)
+                    if ready or raw == challenge.answer(False):
+                        answer, answer_call = ready, message
+                        answered.set()
+                        return HANDLER_RESULT_HANDLED
+            if cancelled.is_set() or pending is not None or message.get_signature() != "ay":
+                self._reply_control2(message, _unavailable_dynamic_teamlead_control2_result())
+                return HANDLER_RESULT_HANDLED
+            pending = message
+            answered.clear()
+            try:
+                worker.submit(handle, message, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+            except RuntimeError:
+                finish(message, _unavailable_dynamic_teamlead_control2_result())
+            return HANDLER_RESULT_HANDLED
+
+        def handle(message: MethodCallMessage, deadline: int) -> None:
+            result = _unavailable_dynamic_teamlead_control2_result()
+            try:
+                with _RootAgentStartAttempt._lease_native_system_bus() as reader:
+                    manager = reader.call_blocking(
+                        _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner",
+                        "s", (_SYSTEMD_NAME,),
+                        timeout=(deadline - _pid1_now(deadline)) / 1e9,
+                    )
+                    observer = _Pid1StartObserver(
+                        reader, str(manager), self._host,
+                        RootHostParticipantBinding(
+                            RootHostParticipant.RUNNER_UNITS, self._generation,
+                        ),
+                    )
+                    with _lease_regular_control2_request(
+                        self._bus, message, observer, self._release, helper,
+                        message.get_sender(), deadline_ns=deadline,
+                    ) as (proof, worker_fd, revalidate):
+                        now = _pid1_now(deadline)
+                        for key, expiry in tuple(recent.items()):
+                            if expiry <= now:
+                                del recent[key]
+                        def require_current() -> None:
+                            state = self._host.snapshot()
+                            if (
+                                cancelled.is_set()
+                                or not state.reconciled
+                                or state.admission_stopped
+                                or state.host_generation != host_generation
+                                or state.participant_generation != self._generation
+                            ):
+                                _fail("control2_ingress_unavailable")
+                            revalidate()
+
+                        if (
+                            not 0 <= now - proof.issued_ns < _QUEEN_SCOPE_LIFETIME_NS
+                            or proof.request_id in recent
+                            or len(recent) >= 1024
+                        ):
+                            _fail("control2_ingress_unavailable")
+                        recent[proof.request_id] = proof.issued_ns + _QUEEN_SCOPE_LIFETIME_NS
+                        require_current()
+                        requested = False
+
+                        def request_model(model: RegularModelChallenge) -> bool:
+                            nonlocal requested
+                            require_current()
+                            cutoff = deadline - _ROOT_START_RESERVE_NS
+                            _pid1_now(cutoff)
+                            if requested or model.request_id != proof.request_id:
+                                _fail("control2_ingress_unavailable")
+                            requested = True
+                            model.encode()
+                            GLib.idle_add(send_challenge, message, model)
+                            while not answered.wait(0.25):
+                                _pid1_now(cutoff)
+                                require_current()
+                            _pid1_now(cutoff)
+                            require_current()
+                            return answer
+
+                        args = (proof, worker_fd, deadline, require_current)
+                        started = start(*args, request_model) if model_challenges else start(*args)
+                        if started is True:
+                            require_current()
+                        if started is True or started is _RegularPoolStartOutcome.ADOPTED:
+                            result = _started_dynamic_teamlead_control2_result()
+            except Exception as error:
+                _report_control2_failure(error)
+            finally:
+                GLib.idle_add(finish, message, result)
+
+        try:
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                self._bus.add_message_filter(receive)
+                try:
+                    self.run()
+                finally:
+                    cancelled.set()
+                    self._bus.remove_message_filter(receive)
+        finally:
+            with self._host._lock:
+                self._regular_cancelled = None
+
     def _arm_control2(
         self,
         permit: _Control2GatewayInvocationPermit,
@@ -5011,12 +5916,13 @@ class HomeBrokerControlService(dbus.service.Object):
         attempt: _RootAgentStartAttempt,
         *,
         mcp_pidfd: int,
-    ) -> Event:
-        """Arm one externally prepared attempt; retain borrowed inputs until done."""
+    ) -> _Control2Ingress:
+        """Arm one attempt and return its own completion and proof handle."""
         if (
             not self._control2_only
             or GLib.MainContext.default().is_owner()
             or type(attempt) is not _RootAgentStartAttempt
+            or getattr(attempt, "_managed", False)
             or type(attempt._source) is not _RootRegistryAgentStartSource
             or not _pid1_fd_valid(mcp_pidfd)
             or os.get_inheritable(mcp_pidfd)
@@ -5055,6 +5961,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 not self._active
                 or self._closed
                 or self._control2 is not None
+                or getattr(self, "_regular_cancelled", None) is not None
                 or self._host._counts[_ActivityKind.PRINCIPAL_OR_AGENT.value]
                 or not self._host._reconciled
                 or self._host._admission_stopped
@@ -5105,7 +6012,7 @@ class HomeBrokerControlService(dbus.service.Object):
                     _fail("control2_ingress_invalid")
                 ingress.require_live_locked(self._host, qualified=False)
                 ingress.arming = False
-            return ingress.done
+            return ingress
         except BaseException:
             with self._host._lock:
                 ingress.arming = False
@@ -5148,6 +6055,8 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _revoke_control2(self, ingress: _Control2Ingress) -> None:
         with self._host._lock:
+            if self._control2 is not ingress:
+                return
             ingress.revoked = True
             close_now = not ingress.arming and not ingress.claimed
         try:
@@ -5346,10 +6255,11 @@ class HomeBrokerControlService(dbus.service.Object):
 
     def _finish_control2(self, ingress: _Control2Ingress) -> None:
         with self._host._lock:
-            if ingress.finishing:
+            if self._control2 is not ingress or ingress.finishing:
                 return
             ingress.finishing = True
             timer, ingress.timer = ingress.timer, None
+        cleanup_confirmed = False
         try:
             with ExitStack() as cleanup:
                 cleanup.callback(ingress.resources.close)
@@ -5366,13 +6276,15 @@ class HomeBrokerControlService(dbus.service.Object):
                     )
                 if timer is not None:
                     cleanup.callback(timer.destroy)
+            cleanup_confirmed = True
         except Exception:
             pass
-        else:
-            with self._host._lock:
-                ingress.cleanup_confirmed = True
         finally:
-            ingress.done.set()
+            with self._host._lock:
+                if cleanup_confirmed:
+                    ingress.cleanup_confirmed = True
+                    self._control2 = None
+                ingress.done.set()
             if self._closed and not self._bus.get_is_connected():
                 self._loop.quit()
 
@@ -5386,11 +6298,13 @@ class HomeBrokerControlService(dbus.service.Object):
             self._lose_participant()
 
     def _lose_participant(self) -> None:
-        if not self._active:
-            return
-        self._active = False
-        if self._control2 is not None:
-            self._revoke_control2(self._control2)
+        with self._host._lock if self._control2_only else nullcontext():
+            if not self._active:
+                return
+            self._active = False
+            ingress = self._control2
+        if ingress is not None:
+            self._revoke_control2(ingress)
         self._clear_issuance()
         cleanup_failed = False
         try:
@@ -5415,6 +6329,9 @@ class HomeBrokerControlService(dbus.service.Object):
             if self._closed:
                 return
             self._closed = True
+            regular = getattr(self, "_regular_cancelled", None)
+            if regular is not None:
+                regular.set()
         participant_cleanup_failed = False
         if self._active:
             try:
@@ -5447,7 +6364,8 @@ class HomeBrokerControlService(dbus.service.Object):
             self._bus.close()
         except Exception:
             pass
-        if self._control2 is None or self._control2.done.is_set():
+        ingress = self._control2
+        if ingress is None or ingress.done.is_set():
             self._loop.quit()
         consumer_cleanup_failed = False
         try:
@@ -5659,20 +6577,16 @@ def _run_approved_v1_control2_gateway(
                 plan.request.model if probe_request_id is not None else None,
                 backend_account_sha256 if probe_request_id is not None else None,
             )
-            done = service._arm_control2(permit, receipt, attempt, mcp_pidfd=mcp_pidfd)
+            ingress = service._arm_control2(
+                permit, receipt, attempt, mcp_pidfd=mcp_pidfd
+            )
             with lease_v1_gateway_client_binding(
                 binding, activation, directory, group_id
             ):
-                if not done.wait((deadline - _pid1_now(deadline)) / 10**9):
+                if not ingress.done.wait((deadline - _pid1_now(deadline)) / 10**9):
                     _fail("control2_gateway_boot_unconfirmed")
                 with service._host._lock:
-                    ingress = service._control2
-                    if (
-                        ingress is None
-                        or ingress.attempt is not attempt
-                        or ingress.done is not done
-                        or not ingress.cleanup_confirmed
-                    ):
+                    if not ingress.cleanup_confirmed:
                         _fail("control2_gateway_boot_unconfirmed")
                     proof = ingress.queued_proof
                     if (
@@ -5692,6 +6606,154 @@ def _run_approved_v1_control2_gateway(
                     Event(),
                 )
                 return proof
+
+
+def _start_managed_v1_pool_attempt(
+    service: HomeBrokerControlService,
+    source: _RootRegistryAgentStartSource,
+    proof: QueenStartAuthorization,
+    worker_fd: int,
+    deadline_ns: int,
+    require_current: Callable[[], None],
+    activity: RootRuntimeActivityOwnership,
+    *,
+    listener: socket.socket,
+    staged: _StagedV1CanaryAuth,
+    relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    runtime_directory: DirectoryIdentity,
+    broker_group: int,
+    native_executable_mode: int,
+    review_assignment: PreparedRootReviewAssignment | None = None,
+) -> _RootManagedAgentSession | None:
+    """Start the installed v1/GPT1 scope and transfer its restricted network lease."""
+    if (
+        type(source) is not _RootRegistryAgentStartSource
+        or type(proof) is not QueenStartAuthorization
+        or type(activity) is not RootRuntimeActivityOwnership
+    ):
+        _fail("root_agent_openai_scope_invalid")
+    prepared = source._binding
+    view = source._runner_view
+    if review_assignment is not None and (
+        type(review_assignment) is not PreparedRootReviewAssignment
+        or review_assignment.assignment_id != proof.review_assignment_id
+        or review_assignment.agent_id != prepared.logical_principal_id
+    ):
+        _fail("root_review_assignment_unavailable")
+    if (proof.review_assignment_id is None) != (review_assignment is None):
+        _fail("root_review_assignment_unavailable")
+    if (
+        type(staged) is not _StagedV1CanaryAuth
+        or type(prepared) is not PendingStartBinding
+        or type(view) is not _Pid1UnitViewAttestation
+        or prepared.release is not service._release
+        or view.release is not prepared.release
+        or source._profile.profile_id != "GPT1"
+        or staged.profile != ProfileCredentialBinding(
+            source._profile.profile_id, source._profile.credential_binding_id,
+        )
+        or staged.home != prepared.home
+        or staged.mcs_pair != prepared.identity.mcs_pair
+        or not _valid_v1_auth_digests(staged.auth_sha256, staged.account_sha256)
+        or type(native_executable_mode) is not int
+        or native_executable_mode not in (0o555, 0o755)
+    ):
+        _fail("root_agent_openai_scope_invalid")
+    require_current()
+    _require_control2_pidfd(worker_fd, proof.worker.pid)
+    source.require_prepared_home(deadline_ns=deadline_ns)
+
+    @contextmanager
+    def authorize_submission() -> Iterator[None]:
+        require_current()
+        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        yield
+
+    process = _NativePid1ProcessOperations()
+    with (
+        ExitStack() as lifetime,
+        process.lease_system_root() as root_fd,
+        _RootAgentStartAttempt._lease_native_system_bus() as observe_bus,
+        _RootAgentStartAttempt._lease_native_system_bus(mainloop=DBusGMainLoop()) as job_bus,
+    ):
+        if view.boot_id != _read_pid1_unit_boot_id(root_fd):
+            _fail("pid1_unit_view_invalid")
+        runtime_fd, observed_runtime = lifetime.enter_context(
+            _lease_installed_v1_runtime(root_fd, broker_group)
+        )
+        if observed_runtime != runtime_directory:
+            _fail("root_review_project_view_unbound")
+        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        review_input = (
+            _read_root_review_input(runtime_fd, staged.mcs_pair, review_assignment)
+            if review_assignment is not None else None
+        )
+        for asset in relay_assets:
+            spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
+            if _read_pid1_unit_file(root_fd, spec)[:2] != asset.identity:
+                _fail("pid1_unit_file_drift")
+        relay_bus = lifetime.enter_context(_RootAgentStartAttempt._lease_native_system_bus())
+        manager_owner = str(relay_bus.call_blocking(
+            _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s", (_SYSTEMD_NAME,),
+            timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+        ))
+        manager = _Pid1BootManager(
+            _Pid1StartObserver(relay_bus, manager_owner, service._host, view.runner_units),
+            authorize_submission,
+        )
+        observer = _Pid1StartObserver(
+            observe_bus, manager_owner, service._host, view.runner_units, pid1_unit_view=view,
+        )
+        observer._check_owner(deadline_ns)
+        pin = observer.qualify_unit_release_pin(
+            None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
+        )
+        relay_units = qualify_openai_canary_boot_units(
+            relay_assets,
+            service_drop_in=next(
+                (asset for asset in relay_assets if asset.target == _FEDORA_SERVICE_DROP_IN), None,
+            ),
+            deadline_ns=deadline_ns, manager=manager,
+        )
+        relay = lifetime.enter_context(_lease_openai_v1_relay(
+            proof.request_id, view.boot_id,
+            sha256(encode_control_release_v2(prepared.release)).hexdigest(),
+            relay_units, runtime_directory, broker_group,
+            deadline_ns=deadline_ns, manager=manager, managed=True,
+        ))
+        attempt = _RootAgentStartAttempt(
+            source, activity, _RootAgentStartResources(observer, job_bus), pin,
+            observer._process, None, observer._process,
+            deadline_ns=deadline_ns, listener=listener,
+            stdio=_RootV1StdioHandoff(
+                runtime_directory, broker_group, prepared.logical_principal_id, relay,
+                native_executable_mode, staged.auth_sha256,
+                review_assignment=review_assignment,
+            ),
+            managed=True, managed_request=proof.request_id,
+            managed_resume_thread_id=proof.resume_thread_id, managed_check=require_current,
+        )
+        with attempt._resources:
+            try:
+                if attempt.run() != _started_dynamic_teamlead_control2_result():
+                    return None
+                session = attempt.take_managed_session()
+                try:
+                    if review_assignment is not None:
+                        session.verify_review_view = partial(
+                            _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                        )
+                        session.retire_review_view = partial(
+                            _retire_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                        )
+                        session.review_input = review_input
+                    session.retain_launch_resources(lifetime)
+                except BaseException:
+                    session.close()
+                    raise
+                return session
+            finally:
+                attempt.close()
 
 
 def _run_prepared_v1_boot_activation(
@@ -5821,6 +6883,7 @@ def _run_prepared_v1_boot_activation(
 
 
 _V1_BOOT_STATE_ROOT = Path("/var/lib/codex-master-home-broker")
+_POOL_USAGE_DIRECTORY = "run/the-hive-pool-usage"
 _V1_BOOT_WITNESS = "v1-activation-spent"
 _V1_BOOT_WITNESS_LABEL = b"system_u:object_r:the_hive_v1_activation_spent_t:s0"
 _TMPFS_MAGIC = 0x01021994
@@ -5847,6 +6910,7 @@ _V1_BOOT_FIELDS = frozenset(
         "files",
     )
 )
+_V1_REGULAR_FIELDS = _V1_BOOT_FIELDS - {"deadline_ns", "mcp_peer"}
 
 
 def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
@@ -5859,8 +6923,17 @@ def _valid_v1_auth_digests(auth_sha256: object, account_sha256: object) -> bool:
 def _installed_boot_participants(
     inputs: dict,
 ) -> tuple[RootHostParticipantBinding, ...]:
+    participants = _installed_preparation_participants(inputs)
+    if inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000:
+        _fail("control2_boot_activation_invalid")
+    return participants
+
+
+def _installed_preparation_participants(
+    inputs: dict, *, fields: frozenset[str] = _V1_BOOT_FIELDS,
+) -> tuple[RootHostParticipantBinding, ...]:
     if (
-        set(inputs) != _V1_BOOT_FIELDS
+        set(inputs) != fields
         or type(inputs["schema_version"]) is not int
         or inputs["schema_version"] != 1
         or type(inputs["participants"]) is not dict
@@ -5874,14 +6947,11 @@ def _installed_boot_participants(
         for participant in RootHostParticipant
     )
     generation = participants[0].generation
-    if (
-        any(
-            type(item.generation) is not int
-            or not 1 <= item.generation <= MAX_CHPB_GENERATION
-            or item.generation != generation
-            for item in participants
-        )
-        or inputs["deadline_ns"] - _pid1_now(inputs["deadline_ns"]) > 300_000_000_000
+    if any(
+        type(item.generation) is not int
+        or not 1 <= item.generation <= MAX_CHPB_GENERATION
+        or item.generation != generation
+        for item in participants
     ):
         _fail("control2_boot_activation_invalid")
     return participants
@@ -5912,6 +6982,30 @@ def _installed_v1_file_pins(inputs: dict) -> dict[str, _ControlReleaseHostAssetP
     return pins
 
 
+def _require_root_prepared_home(
+    parent: int, home_parent: DirectoryIdentity, binding: PendingStartBinding,
+) -> os.stat_result:
+    child_name = agent_start_home_path_for_mcs(binding.identity.mcs_pair).rsplit(
+        "/", 1
+    )[-1]
+    try:
+        parent_info = os.fstat(parent)
+        child_info = os.stat(child_name, dir_fd=parent, follow_symlinks=False)
+    except OSError:
+        _fail("root_agent_start_home_changed")
+    for observed, pin, owner in (
+        (parent_info, home_parent, (os.geteuid(), os.getegid())),
+        (child_info, binding.home, (binding.backing_uid, binding.backing_gid)),
+    ):
+        if (
+            observed.st_mode != (stat.S_IFDIR | 0o700)
+            or DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != pin
+            or (observed.st_uid, observed.st_gid) != owner
+        ):
+            _fail("root_agent_start_home_changed")
+    return child_info
+
+
 @contextmanager
 def _lease_installed_v1_home_parent(
     root_fd: int, binding: PendingStartBinding, home_parent: DirectoryIdentity
@@ -5924,20 +7018,13 @@ def _lease_installed_v1_home_parent(
         _openat2, root_fd, "var/lib/private", _DIRECTORY_FLAGS
     ) as parent:
         with process._lease(_openat2, parent, child_name, _DIRECTORY_FLAGS) as child:
-            parent_stat, child_stat = os.fstat(parent), os.fstat(child)
-            for observed, pin, owner in (
-                (parent_stat, home_parent, (0, 0)),
-                (child_stat, binding.home, (binding.backing_uid, binding.backing_gid)),
-            ):
-                if (
-                    DirectoryIdentity(
-                        observed.st_dev, observed.st_ino, observed.st_mode
-                    )
-                    != pin
-                    or (observed.st_uid, observed.st_gid) != owner
-                ):
-                    _fail("control2_boot_activation_invalid")
-        yield parent
+            try:
+                verified = _require_root_prepared_home(parent, home_parent, binding)
+                if not os.path.samestat(os.fstat(child), verified):
+                    _fail("root_agent_start_home_changed")
+            except RootSystemBusError:
+                _fail("control2_boot_activation_invalid")
+            yield parent
 
 
 @contextmanager
@@ -5971,6 +7058,144 @@ def _lease_installed_v1_runtime(
         ):
             _fail("control2_boot_witness_unavailable")
         yield runtime, DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+
+def _verify_root_review_view(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment | None,
+    *, retiring: bool = False,
+) -> None:
+    agent_unit_name_for_mcs(mcs_pair)
+    name = f"review-view-{mcs_pair}"
+    try:
+        # fgetxattr requires a readable descriptor on Linux.
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=runtime_fd,
+        )
+    except FileNotFoundError:
+        if assignment is not None:
+            _fail("root_review_project_view_unbound")
+        return
+    except OSError:
+        _fail("root_review_project_view_unbound")
+    try:
+        if assignment is None:
+            _fail("root_review_project_view_unbound")
+        info = os.fstat(descriptor)
+        expected = assignment.view_directory
+        if retiring and info.st_mode == (stat.S_IFDIR | 0o500):
+            expected = replace(expected, mode=info.st_mode)
+        expected_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+        if (
+            DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != expected
+            or (info.st_uid, info.st_gid) != (0, 0)
+            or os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != expected_label
+        ):
+            _fail("root_review_project_view_unbound")
+    except OSError:
+        _fail("root_review_project_view_unbound")
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def _lease_root_review_evidence(runtime_fd: int, *, create: bool = False) -> Iterator[int]:
+    """Keep staged views behind a Root-only directory on the same tmpfs."""
+    name = ".review-evidence"
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=runtime_fd)
+        except FileExistsError:
+            pass
+    with _NativePid1ProcessOperations()._lease(
+        _openat2, runtime_fd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+    ) as directory:
+        info = os.fstat(directory)
+        if (
+            (info.st_uid, info.st_gid, info.st_mode) != (0, 0, stat.S_IFDIR | 0o700)
+            or info.st_dev != os.fstat(runtime_fd).st_dev
+        ):
+            _fail("root_review_project_view_unbound")
+        yield directory
+
+
+def _retire_root_review_view(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment,
+) -> None:
+    """Revoke agent access and preserve the bound view under its evidence name."""
+    _verify_root_review_view(runtime_fd, mcs_pair, assignment, retiring=True)
+    source = f"review-view-{mcs_pair}"
+    retired = f".retired-review-view-{assignment.assignment_id}"
+    retired_identity = replace(assignment.view_directory, mode=stat.S_IFDIR | 0o500)
+    try:
+        try:
+            os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            _fail("root_review_project_retirement_unconfirmed")
+        with _NativePid1ProcessOperations()._lease(
+            _openat2, runtime_fd, source, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+        ) as directory:
+            observed = os.fstat(directory)
+            if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) not in (
+                assignment.view_directory, retired_identity,
+            ):
+                _fail("root_review_project_retirement_unconfirmed")
+            os.fchmod(directory, 0o500)
+            os.fsync(directory)
+            LocalFleetHomeV2Filesystem().rename_noreplace_at(runtime_fd, source, retired)
+            observed = os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
+            if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != retired_identity:
+                _fail("root_review_project_retirement_unconfirmed")
+            os.fsync(runtime_fd)
+    except (OSError, FleetHomeV2CutoverError):
+        _fail("root_review_project_retirement_unconfirmed")
+
+
+def _read_root_review_input(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment,
+) -> str:
+    """Supply the owner's attested patch to the tool-free review thread."""
+    process = _NativePid1ProcessOperations()
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+    try:
+        with process._lease(_openat2, runtime_fd, f"review-view-{mcs_pair}", _DIRECTORY_FLAGS) as view:
+            info = os.fstat(view)
+            if DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != assignment.view_directory:
+                _fail("root_review_project_view_unbound")
+
+            def read_file(name: str) -> bytes:
+                with process._lease(
+                    _openat2, view, name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                ) as file:
+                    before = os.fstat(file)
+                    if (
+                        before.st_mode != (stat.S_IFREG | 0o444)
+                        or (before.st_uid, before.st_gid, before.st_nlink) != (0, 0, 1)
+                        or not 1 <= before.st_size <= 48_000
+                        or os.getxattr(file, "security.selinux").rstrip(b"\0") != label
+                    ):
+                        _fail("root_review_project_input_invalid")
+                    raw = os.pread(file, before.st_size + 1, 0)
+                    after = os.fstat(file)
+                    if (
+                        len(raw) != before.st_size
+                        or after.st_mtime_ns != before.st_mtime_ns
+                        or after.st_ctime_ns != before.st_ctime_ns
+                    ):
+                        _fail("root_review_project_input_invalid")
+                    return raw
+
+            manifest = read_file("manifest.json")
+            if sha256(manifest).hexdigest() != assignment.view_sha256:
+                _fail("root_review_project_input_invalid")
+            fields = json.loads(manifest)
+            patch = read_file("review.diff")
+            if type(fields) is not dict or fields.get("diff_sha256") != sha256(patch).hexdigest():
+                _fail("root_review_project_input_invalid")
+            return f"{assignment.task}\n\nReview input from the prepared project view:\n{patch.decode('utf-8')}"
+    except (OSError, ValueError, RecursionError):
+        _fail("root_review_project_input_invalid")
 
 
 def _record_installed_v1_boot_witness(
@@ -6014,6 +7239,52 @@ def _record_installed_v1_boot_witness(
         os.close(descriptor)
 
 
+def _installed_v1_preparation_is_spent(
+    root_fd: int, approved_sha256: str, inputs: dict,
+) -> bool:
+    """Recognize the spent boot without deriving any fresh start authority."""
+    group = inputs.get("broker_group")
+    if type(group) is not int or not 0 < group < _UINT32_MAX:
+        _fail("control2_boot_activation_invalid")
+    with _lease_installed_v1_runtime(root_fd, group) as (runtime, identity):
+        if DirectoryIdentity(**inputs["runtime_directory"]) != identity:
+            _fail("control2_boot_witness_unavailable")
+        try:
+            descriptor = os.open(
+                _V1_BOOT_WITNESS,
+                os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC,
+                dir_fd=runtime,
+            )
+        except FileNotFoundError:
+            return False
+        except OSError:
+            _fail("control2_boot_witness_unavailable")
+        try:
+            boot = _read_pid1_unit_boot_id(root_fd)
+            expected = f"{boot} {approved_sha256}\n".encode("ascii")
+            observed = os.fstat(descriptor)
+            if (
+                observed.st_mode != (stat.S_IFREG | 0o400)
+                or (observed.st_uid, observed.st_gid) != (0, 0)
+                or observed.st_nlink != 1
+                or observed.st_size != len(expected)
+                or os.getxattr(descriptor, "security.selinux").rstrip(b"\0")
+                != _V1_BOOT_WITNESS_LABEL
+                or os.pread(descriptor, len(expected) + 1, 0) != expected
+            ):
+                _fail("control2_boot_witness_unavailable")
+            named = os.stat(_V1_BOOT_WITNESS, dir_fd=runtime, follow_symlinks=False)
+            if not os.path.samestat(named, observed) or (
+                named.st_ctime_ns != observed.st_ctime_ns
+            ):
+                _fail("control2_boot_witness_unavailable")
+        except OSError:
+            _fail("control2_boot_witness_unavailable")
+        finally:
+            os.close(descriptor)
+        return True
+
+
 @contextmanager
 def _installed_v1_start_effect(
     service: HomeBrokerControlService, cancelled: Event, mcp_pidfd: int
@@ -6033,6 +7304,82 @@ def _installed_v1_start_effect(
         except RootSystemBusError:
             raise _BootStartNotSubmitted("control2_requester_stale") from None
         yield
+
+
+def _installed_v1_unit_views(
+    root_fd: int,
+    release: ControlReleaseSpecV2,
+    runner: RootHostParticipantBinding,
+    pins: dict[str, _ControlReleaseHostAssetPin],
+    unit_name: str,
+    boot_id: str,
+    manager: _Pid1BootManager,
+    deadline: int,
+    *,
+    gateway_regular: bool = False,
+) -> tuple[
+    _Pid1UnitViewAttestation, tuple[OpenAICanaryInstalledUnit, ...],
+    tuple[OpenAICanaryInstalledUnit, ...], _Pid1UnitFileSpec,
+]:
+    vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
+    relay = qualify_openai_canary_boot_units(
+        tuple(pins.values()),
+        service_drop_in=vendor,
+        deadline_ns=deadline,
+        manager=manager,
+    )
+    gateway = qualify_v1_gateway_boot_units(
+        tuple(pins.values()),
+        service_drop_in=vendor,
+        deadline_ns=deadline,
+        manager=manager,
+        regular=gateway_regular,
+    )
+    fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
+    canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
+    drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
+        canary_drop_in,
+    )
+    if set(pins) != {
+        fragment,
+        _CONTROL2_GATEWAY_HELPER,
+        *drop_ins,
+        *(unit.fragment for unit in (*relay, *gateway)),
+    }:
+        _fail("control2_boot_activation_invalid")
+
+    def verify_file(
+        path: str, origin: Literal["release", "host"]
+    ) -> _Pid1UnitFileSpec:
+        pin = pins[path]
+        spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
+        if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
+            _fail("control2_boot_activation_invalid")
+        return spec
+
+    agent_fragment = verify_file(fragment, "release")
+    agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
+    helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
+    for unit in (*relay, *gateway):
+        verify_file(unit.fragment, "release")
+    agent_profile = _Pid1UnitFileProfile(
+        unit_name,
+        next(
+            role.sha256 for role in release.payloads if role.role == "systemd_units"
+        ),
+        agent_fragment,
+        agent_drop_ins,
+    )
+    _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
+    agent_view = _Pid1UnitViewAttestation(
+        boot_id,
+        release,
+        runner,
+        agent_profile,
+        tuple(pins[path].identity for path in (fragment, *drop_ins)),
+    )
+    return agent_view, relay, gateway, helper
+
 
 
 def _run_installed_v1_activation(
@@ -6142,62 +7489,11 @@ def _run_installed_v1_activation(
         manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
         observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
         manager = _Pid1BootManager(observer)
-        vendor = pins.get(_FEDORA_SERVICE_DROP_IN)
-        relay = qualify_openai_canary_boot_units(
-            tuple(pins.values()),
-            service_drop_in=vendor,
-            deadline_ns=deadline,
-            manager=manager,
+        agent_view, relay, gateway, helper = _installed_v1_unit_views(
+            root_fd, release, runner, pins, unit_name, boot_id, manager, deadline,
         )
-        gateway = qualify_v1_gateway_boot_units(
-            tuple(pins.values()),
-            service_drop_in=vendor,
-            deadline_ns=deadline,
-            manager=manager,
-        )
-        fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
-        canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
-        drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
-            canary_drop_in,
-        )
-        if set(pins) != {
-            fragment,
-            _CONTROL2_GATEWAY_HELPER,
-            *drop_ins,
-            *(unit.fragment for unit in (*relay, *gateway)),
-        }:
-            _fail("control2_boot_activation_invalid")
-
-        def verify_file(
-            path: str, origin: Literal["release", "host"]
-        ) -> _Pid1UnitFileSpec:
-            pin = pins[path]
-            spec = _Pid1UnitFileSpec(path, pin.mode, pin.sha256, origin)
-            if _read_pid1_unit_file(root_fd, spec)[:2] != pin.identity:
-                _fail("control2_boot_activation_invalid")
-            return spec
-
-        agent_fragment = verify_file(fragment, "release")
-        agent_drop_ins = tuple(verify_file(path, "host") for path in drop_ins)
-        helper = verify_file(_CONTROL2_GATEWAY_HELPER, "release")
-        for unit in (*relay, *gateway):
-            verify_file(unit.fragment, "release")
-        agent_profile = _Pid1UnitFileProfile(
-            unit_name,
-            next(
-                role.sha256 for role in release.payloads if role.role == "systemd_units"
-            ),
-            agent_fragment,
-            agent_drop_ins,
-        )
-        _validate_pid1_unit_file_profile(release, unit_name, agent_profile)
-        agent_view = _Pid1UnitViewAttestation(
-            boot_id,
-            release,
-            runner,
-            agent_profile,
-            tuple(pins[path].identity for path in (fragment, *drop_ins)),
-        )
+        fragment = agent_view.profile.fragment.path
+        drop_ins = tuple(item.path for item in agent_view.profile.drop_ins)
         agent_state = manager.unit_state(
             OpenAICanaryInstalledUnit(unit_name, fragment, drop_ins), deadline
         )
@@ -6247,6 +7543,299 @@ def _run_installed_v1_activation(
     )
 
 
+def _installed_pool_usage_available(root_fd: int) -> bool:
+    try:
+        info = os.stat(_POOL_USAGE_DIRECTORY, dir_fd=root_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    if not stat.S_ISDIR(info.st_mode):
+        _fail("control2_pool_usage_unavailable")
+    return True
+
+
+def _matches_prepared_v1_pool_scope(
+    plan: DynamicTeamleadPlan, principal_id: str, profile: ProfileBinding,
+) -> bool:
+    """Limit the prepared Home to its GPT1 principal and the approved Sol/low route."""
+    return (
+        plan.request.agent_id == plan.principal.principal_id == principal_id
+        and plan.profile_binding == profile
+        and is_dynamic_teamlead_sol_model(plan.request.model)
+        and plan.request.reasoning == "low"
+    )
+
+
+def _run_installed_regular_v1(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    approved_sha256: str,
+    inputs_sha256: str,
+    inputs: dict,
+    participants: tuple[RootHostParticipantBinding, ...],
+) -> None:
+    """Continue an older install owner's already consumed Boot preparation."""
+    release = service._release
+    boot = _control2_boot_id()
+    owner = _activation_journal._InstallJournalOwner(
+        0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"]),
+    )
+    journal = _activation_journal._V2InstallActivationJournal(_V1_BOOT_STATE_ROOT, owner=owner)
+    preparation = journal.read_consumed_preparation(
+        release, boot_id=boot, expected_approved_sha256=approved_sha256,
+    )
+    if preparation.preparation_sha256 != inputs_sha256:
+        _fail("control2_boot_activation_invalid")
+    scope = RegularV1Preparation(
+        preparation.activation_id, boot, sha256(encode_control_release_v2(release)).hexdigest(),
+        preparation.principal_id, preparation.registry_sha256, inputs,
+    )
+    _serve_installed_regular_v1(service, listener, scope, participants)
+
+
+@contextmanager
+def _lease_regular_gateway_system_bus(
+    deadline_ns: int,
+) -> Iterator[tuple[dbus.bus.BusConnection, str]]:
+    """Lease the bus and find PID1 before any Gateway start can be submitted."""
+    with ExitStack() as held:
+        try:
+            _pid1_now(deadline_ns)
+            bus = held.enter_context(_RootAgentStartAttempt._lease_native_system_bus())
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            owner = bus.call_blocking(
+                _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s",
+                (_SYSTEMD_NAME,), timeout=min(remaining / 10**9, 2_147_483),
+            )
+        except dbus.DBusException as error:
+            if error.get_dbus_name() not in {
+                "org.freedesktop.DBus.Error.Disconnected",
+                "org.freedesktop.DBus.Error.NoReply",
+                "org.freedesktop.DBus.Error.NoServer",
+                "org.freedesktop.DBus.Error.Timeout",
+            }:
+                raise
+            raise _BootStartNotSubmitted("control2_boot_start_not_submitted") from error
+        yield bus, str(owner)
+
+
+@contextmanager
+def _lease_regular_gateway_recovery(
+    launch: Callable[[int], AbstractContextManager[int]], *,
+    deadline_ns: int, on_failure: Callable[[Exception], None],
+) -> Iterator[None]:
+    """Keep the Root-owned client binding tied to one live Gateway at a time."""
+    stopped = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+    ready: Future[None] = Future()
+
+    def supervise() -> None:
+        deadline = deadline_ns
+        retries = 0
+        stop = select.poll()
+        stop.register(stopped, select.POLLIN)
+        try:
+            while not stop.poll(0):
+                try:
+                    with launch(deadline) as pidfd:
+                        retries = 0
+                        watching = select.poll()
+                        watching.register(stopped, select.POLLIN)
+                        watching.register(pidfd, select.POLLIN)
+                        if not ready.done():
+                            ready.set_result(None)
+                        events = dict(watching.poll())
+                        if events.get(stopped, 0) & select.POLLIN:
+                            return
+                        if not events.get(pidfd, 0) & select.POLLIN:
+                            _fail("control2_gateway_recovery_unconfirmed")
+                except _BootStartNotSubmitted:
+                    if not ready.done() or retries >= 2:
+                        raise
+                    retries += 1
+                # Space the attempts after a confirmed exit or a rejected submission.
+                if stop.poll(250):
+                    return
+                deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+        except Exception as error:
+            if not ready.done():
+                ready.set_exception(error)
+            elif not stop.poll(0):
+                on_failure(error)
+            else:
+                _report_control2_failure(error)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-gateway-owner") as worker:
+            supervised = worker.submit(supervise)
+            try:
+                ready.result(timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9)
+                yield
+            finally:
+                os.eventfd_write(stopped, 1)
+                supervised.result()
+    finally:
+        os.close(stopped)
+
+
+def _serve_installed_regular_v1(
+    service: HomeBrokerControlService,
+    listener: socket.socket,
+    preparation: RegularV1Preparation,
+    participants: tuple[RootHostParticipantBinding, ...],
+) -> None:
+    """Serve current Queens using the root owner's qualified Home and asset pins."""
+    deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+    release = service._release
+    boot = _control2_boot_id()
+    manifest_sha256 = sha256(encode_control_release_v2(release)).hexdigest()
+    if (preparation.boot_id, preparation.release_sha256) != (boot, manifest_sha256):
+        _fail("control2_regular_preparation_invalid")
+    inputs = preparation.inputs
+    registry = RootFleetV2RegistryStore(
+        _V1_BOOT_STATE_ROOT, expected_lock_identity=tuple(inputs["state_lock_identity"]),
+    )
+    if registry._state._root_identity != tuple(inputs["state_root_identity"]):
+        _fail("control2_regular_preparation_invalid")
+    profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+    identity = BrokerIdentity(**inputs["identity"])
+    home = _validate_directory_identity(DirectoryIdentity(**inputs["home"]))
+    parent = _validate_directory_identity(DirectoryIdentity(**inputs["home_parent"]))
+    staged = _StagedV1CanaryAuth(
+        ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
+        home, identity.mcs_pair, inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+    )
+    executable = _validate_executable_pin(AgentStartExecutablePin(
+        inputs["executable_path"], identity.executable_fingerprint,
+    ))
+    if identity.agent_id != preparation.principal_id:
+        _fail("control2_activation_selection_mismatch")
+    pins = _installed_v1_file_pins(inputs)
+    runner = next(item for item in participants if item.participant is RootHostParticipant.RUNNER_UNITS)
+    broker_group = inputs["broker_group"]
+    publisher_uid = legacy_admission_identity(inputs)[2]
+    process = _NativePid1ProcessOperations()
+    with (
+        process.lease_system_root() as root_fd,
+        process._lease(_openat2, root_fd, _POOL_USAGE_DIRECTORY, _DIRECTORY_FLAGS) as usage_fd,
+        _lease_installed_v1_runtime(root_fd, broker_group) as (_, runtime),
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+    ):
+        _check_pool_start_directory(usage_fd, publisher_uid, broker_group)
+        if DirectoryIdentity(**inputs["runtime_directory"]) != runtime:
+            _fail("control2_boot_witness_unavailable")
+        manager_owner = str(bus.get_name_owner(_SYSTEMD_NAME))
+        observer = _Pid1StartObserver(bus, manager_owner, service._host, runner)
+        manager = _Pid1BootManager(observer)
+        view, relay, gateway, helper = _installed_v1_unit_views(
+            root_fd, release, runner, pins, agent_unit_name_for_mcs(identity.mcs_pair),
+            boot, manager, deadline, gateway_regular=True,
+        )
+        relay_assets = tuple(pins[unit.fragment] for unit in relay)
+        if _FEDORA_SERVICE_DROP_IN in pins:
+            relay_assets = (*relay_assets, pins[_FEDORA_SERVICE_DROP_IN])
+
+        def read_usage() -> UsageEvidenceV2:
+            return read_pool_start_usage(
+                usage_fd, publisher_uid=publisher_uid, broker_gid=broker_group,
+                expected_release_id=ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+            )
+
+        @contextmanager
+        def reserve(selected: DynamicTeamleadPlan, _repository: str, deadline_ns: int):
+            _pid1_now(deadline_ns)
+            if not _matches_prepared_v1_pool_scope(selected, preparation.principal_id, profile):
+                yield None
+                return
+            request = selected.request
+            binding = PendingStartBinding(
+                release, request.registry_generation, request.agent_id, identity, home,
+                inputs["preparation_ref"], 65534, 65534, executable,
+                AgentStartCodexSelection(request.model, request.reasoning),
+            )
+            with _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd:
+                yield _RootRegistryAgentStartSource(
+                    registry, request, profile, binding, home_fd, parent,
+                    runner_view=view, allow_sol_revision=True,
+                )
+
+        host_generation = service._host.reconcile(participants)
+        gateway_fragments = {unit.fragment for unit in gateway}
+        gateway_files = {}
+        for path in sorted(gateway_fragments | {path for unit in gateway for path in unit.drop_ins}):
+            asset = pins[path]
+            origin = "release" if path in gateway_fragments else "host"
+            gateway_files[_Pid1UnitFileSpec(path, asset.mode, asset.sha256, origin)] = asset.identity
+
+        def require_gateway_owner() -> None:
+            generation, _ = _pid1_runner_binding(service._host, runner)
+            if generation != host_generation or service._host.snapshot().admission_stopped:
+                _fail("control2_ingress_unavailable")
+
+        @contextmanager
+        def guard_gateway_start() -> Iterator[None]:
+            with service._host._lock:
+                if (
+                    not service._host._reconciled
+                    or service._host._admission_stopped
+                    or service._host._host_generation != host_generation
+                    or service._host._participant_generation != runner.generation
+                ):
+                    _fail("control2_ingress_unavailable")
+                yield
+
+        @contextmanager
+        def launch_gateway(expires: int) -> Iterator[int]:
+            require_gateway_owner()
+            with _lease_regular_gateway_system_bus(expires) as (recovery_bus, pid1_owner):
+                recovery_observer = _Pid1StartObserver(
+                    recovery_bus, pid1_owner, service._host, runner,
+                )
+                recovery_manager = _Pid1BootManager(
+                    recovery_observer, start_guard=guard_gateway_start, gateway_recover_failed=True,
+                )
+                for unit_file, identity in gateway_files.items():
+                    if _read_pid1_unit_file(root_fd, unit_file)[:2] != identity:
+                        _fail("control2_boot_activation_invalid")
+                with (
+                    lease_regular_gateway(
+                        GatewayRegularBinding(boot, manifest_sha256), preparation.preparation_id,
+                        gateway, runtime, broker_group, deadline_ns=expires, manager=recovery_manager,
+                    ) as sender,
+                    _lease_control2_gateway_process(
+                        recovery_observer, sender, helper, deadline_ns=expires,
+                    ) as (_, gateway_process, _, credentials, pidfd),
+                ):
+                    require_gateway_owner()
+                    peer = GatewaySocketPeer(
+                        credentials.pid, gateway_process.effective_uid, gateway_process.effective_gid,
+                        *pidfs_identity(pidfd),
+                    )
+                    with lease_regular_gateway_client_binding(
+                        RegularGatewayMCPBinding(boot, peer, MAX_CHPB_GENERATION),
+                        preparation.preparation_id, runtime, broker_group,
+                    ):
+                        yield pidfd
+
+        def stop_gateway_admission(error: Exception) -> None:
+            _report_control2_failure(error)
+            try:
+                service._host.stop_admission()
+            except FleetRootRuntimeHostError:
+                state = service._host.snapshot()
+                if state.reconciled and not state.admission_stopped:
+                    raise
+
+        with _lease_regular_gateway_recovery(
+            launch_gateway, deadline_ns=deadline, on_failure=stop_gateway_admission,
+        ):
+            service.run_regular_v1_pool_starts(
+                helper, registry, read_usage, reserve,
+                listener=listener, staged=staged, relay_assets=relay_assets,
+                runtime_directory=runtime, broker_group=broker_group,
+                native_executable_mode=inputs["executable_mode"],
+                boot_id=boot,
+            )
+
+
 def run_installed_control2(
     manifest: bytes, payload_version: str
 ) -> _RootNativeCanaryProof | None:
@@ -6270,13 +7859,35 @@ def run_installed_control2(
             _fail("service_invocation_invalid")
     release = decode_control_release_v2(manifest, payload_version)
     host = FleetRootRuntimeHost()
+    regular_preparation = None
     with process.lease_system_root() as root_fd:
-        preparation = read_v1_boot_preparation(root_fd)
+        installed_scope = read_regular_v1_preparation(
+            root_fd, boot_id=_read_pid1_unit_boot_id(root_fd),
+            release_sha256=sha256(manifest).hexdigest(),
+        )
+        preparation = None
+        admission = None
+        if installed_scope is not None:
+            admission = legacy_admission_identity(installed_scope.inputs)
+            if not _installed_pool_usage_available(root_fd):
+                _fail("control2_pool_usage_unavailable")
+        else:
+            preparation = read_v1_boot_preparation(root_fd)
+            if preparation is not None:
+                approved, _, inputs = preparation
+                admission = legacy_admission_identity(inputs)
+                if _installed_v1_preparation_is_spent(root_fd, approved, inputs):
+                    if _installed_pool_usage_available(root_fd):
+                        regular_preparation = preparation
+                    preparation = None
     participants = (
-        _installed_boot_participants(preparation[2]) if preparation is not None else ()
+        _installed_preparation_participants(installed_scope.inputs, fields=_V1_REGULAR_FIELDS)
+        if installed_scope is not None else
+        _installed_boot_participants(preparation[2]) if preparation is not None else
+        _installed_preparation_participants(regular_preparation[2]) if regular_preparation is not None else
+        ()
     )
     generation = participants[0].generation if participants else 1
-    admission = legacy_admission_identity(preparation[2]) if preparation is not None else None
     with lease_agent_start_listener(admission) as listener, ExitStack() as cleanup:
         service = HomeBrokerControlService(
             host, generation, release, _control2_only=True
@@ -6299,7 +7910,12 @@ def run_installed_control2(
             source.set_callback(stop)
             source.attach()
         if preparation is None:
-            service.run()
+            if installed_scope is not None:
+                _serve_installed_regular_v1(service, listener, installed_scope, participants)
+            elif regular_preparation is not None:
+                _run_installed_regular_v1(service, listener, *regular_preparation, participants)
+            else:
+                service.run()
             if not stopping:
                 _fail("service_disconnected")
             return None

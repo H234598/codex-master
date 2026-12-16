@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Final
 
@@ -267,6 +268,7 @@ class WorkerRegistryIntentV1(_RedactedNonSerializable):
     ticket_id: str
     ledger_revision: LedgerRevision
     fence_epoch: FenceEpoch
+    principal_digest: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.ticket_id, "ticket_id")
@@ -274,6 +276,8 @@ class WorkerRegistryIntentV1(_RedactedNonSerializable):
             raise SpawnDenied("invalid ledger revision")
         if type(self.fence_epoch) is not FenceEpoch:
             raise SpawnDenied("invalid fence epoch")
+        if self.principal_digest is not None:
+            _require_digest(self.principal_digest, "registry principal digest")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -694,6 +698,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         expected_revision: object,
         expected_fence_epoch: object,
         teamlead: object,
+        principal_digest: str | None = None,
     ) -> WorkerSpawnTicketV2:
         ticket = self._require_ticket_value(ticket)
         if type(expected_revision) is not LedgerRevision:
@@ -708,6 +713,10 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._require_revision(current, expected_revision)
         self._require_fence(current, expected_fence_epoch)
         self._require_teamlead(current, teamlead)
+        if principal_digest is not None and (
+            current.phase is not SpawnPhase.HOME_COMMITTED or current.lease_binding_reference is None
+        ):
+            raise SpawnDenied("registry principal intent requires a committed Home")
         if self._find_registry_intent(state, current.ticket_id) is not None:
             raise SpawnDenied("intent replay")
 
@@ -716,6 +725,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             ticket_id=advanced.ticket_id,
             ledger_revision=advanced.ledger_revision,
             fence_epoch=advanced.fence_epoch,
+            principal_digest=principal_digest,
         )
         self._commit(
             state,
@@ -866,10 +876,13 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         verification = None
         primary: BaseException | None = None
         try:
-            if phase is SpawnPhase.LEASE_RESERVED:
+            if phase in (SpawnPhase.LEASE_RESERVED, SpawnPhase.START_GRANTED):
                 if type(lease_binding) is not LeaseBindingConsumerInputV1:
                     raise SpawnDenied("lease binding verification denied")
-                self._require_allocation_ticket(current, lease_binding)
+                if phase is SpawnPhase.LEASE_RESERVED:
+                    self._require_allocation_ticket(
+                        current, lease_binding.allocation_ticket, lease_binding.capacity_evidence,
+                    )
                 try:
                     verification = self._allocator.verify_lease_binding_receipt(
                         lease_binding.receipt,
@@ -884,15 +897,19 @@ class WorkerSpawnLedger(ResumeTransactionPort):
                     raise SpawnDenied("lease binding verification denied") from exc
                 if type(reference) is not LeaseBindingReferenceV1:
                     raise SpawnDenied("lease binding verification denied")
-                if reference in used_references:
-                    raise SpawnDenied("lease binding replay")
-                changes.update(
-                    lease_binding_reference=reference,
-                    account_binding_digest=str(
-                        lease_binding.lease.account_binding_digest
-                    ),
-                )
-                used_references += (reference,)
+                if phase is SpawnPhase.LEASE_RESERVED:
+                    if reference in used_references:
+                        raise SpawnDenied("lease binding replay")
+                    changes.update(
+                        lease_binding_reference=reference,
+                        account_binding_digest=str(lease_binding.lease.account_binding_digest),
+                    )
+                    used_references += (reference,)
+                elif (
+                    reference != current.lease_binding_reference
+                    or datetime.now(UTC) >= lease_binding.lease.expires_at_utc
+                ):
+                    raise SpawnDenied("start grant lease binding denied")
             elif lease_binding is not None:
                 raise SpawnDenied("unexpected lease binding")
 
@@ -916,7 +933,10 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         finally:
             if verification is not None:
                 try:
-                    self._allocator.close_lease_binding_verification(verification)
+                    self._allocator.close_lease_binding_verification(
+                        verification,
+                        require_live=phase is SpawnPhase.START_GRANTED and primary is None,
+                    )
                 except AllocationDenied as close_error:
                     if primary is None:
                         raise SpawnDenied(
@@ -1263,9 +1283,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
     @staticmethod
     def _require_allocation_ticket(
         current: WorkerSpawnTicketV2,
-        binding: LeaseBindingConsumerInputV1,
+        allocation_ticket: ValidatedAllocationTicket,
+        capacity_evidence: CapacityEvidence,
     ) -> None:
-        allocation_ticket = binding.allocation_ticket
         try:
             decision_digest = canonical_resolution_decision_digest(
                 allocation_ticket.resolution_decision
@@ -1282,14 +1302,12 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             or allocation_ticket.resolver_offer_generation
             != allocation_ticket.selection_offer.generation
             or allocation_ticket.resolution_decision.class_id != current.target_class_id
-            or allocation_ticket.resolver_offer_generation
-            != allocation_ticket.selection_offer.generation
             or allocation_ticket.policy_generation != current.policy_generation.value
             or allocation_ticket.policy_digest != current.policy_digest
-            or binding.capacity_evidence.ticket_id != allocation_ticket.ticket_id
-            or binding.capacity_evidence.ledger_revision
+            or capacity_evidence.ticket_id != allocation_ticket.ticket_id
+            or capacity_evidence.ledger_revision
             != allocation_ticket.ledger_revision
-            or binding.capacity_evidence.fence_epoch != allocation_ticket.fence_epoch
+            or capacity_evidence.fence_epoch != allocation_ticket.fence_epoch
         ):
             raise SpawnDenied("lease binding verification denied")
 

@@ -96,10 +96,13 @@ def binding(**changes: object) -> ProfileBinding:
     return replace(value, **changes)
 
 
+@pytest.mark.parametrize("model", ["gpt-6-sol", "gpt-12.14-sol"])
 @pytest.mark.parametrize("reasoning", ["low", "medium", "high", "xhigh"])
-def test_prepare_accepts_an_exactly_bound_sol_teamlead_effort(reasoning: str) -> None:
-    expected_principal = principal(profile_id="GPT1", reasoning=reasoning)
-    selected = request(reasoning=reasoning)
+def test_prepare_accepts_an_exactly_bound_sol_teamlead_effort(
+    model: str, reasoning: str,
+) -> None:
+    expected_principal = principal(profile_id="GPT1", model=model, reasoning=reasoning)
+    selected = request(model=model, reasoning=reasoning)
     profile_binding = binding(profile_id="GPT1")
     plan = prepare_dynamic_teamlead(
         snapshot(runtime_principals=(expected_principal,)), selected, profile_binding

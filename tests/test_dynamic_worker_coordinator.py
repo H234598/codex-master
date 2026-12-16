@@ -68,6 +68,21 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_coordinate_returns_only_bound_prestart_receipt"
     ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.claim_start": (
+        "tests/test_dynamic_worker_coordinator.py::test_only_the_reservation_owner_can_claim_start_once"
+    ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.advance_start": (
+        "tests/test_worker_spawn_ledger_store.py::"
+        "test_durable_worker_start_binds_the_grant_and_running_to_the_receipt"
+    ),
+    "the_hive.dynamic_worker_coordinator._worker_start_registry_matches": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_start_declines_a_changed_worker_registry_binding"
+    ),
+    "the_hive.dynamic_worker_coordinator._confirm_worker_registry_change": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_lost_reserve_ack_preserves_another_workers_commit"
+    ),
     "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.compensate_not_started": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_compensates_once_only_with_live_bound_receipt"
@@ -177,6 +192,7 @@ class _Adapter:
         self.events = events
         self.reservations = 0
         self.releases = 0
+        self.release_confirmed = True
 
     def reserve_capability_atomically(self, _capability, evidence):
         self.events.append("lease:reserve")
@@ -197,7 +213,7 @@ class _Adapter:
     def release_reservation(self, _reservation):
         self.events.append("lease:revoke")
         self.releases += 1
-        return True
+        return self.release_confirmed
 
 
 class _Registry:
@@ -207,6 +223,7 @@ class _Registry:
         self.cas_calls = 0
         self.read_calls = 0
         self.mode = "success"
+        self.after_timed_out_write = None
         self.crash_on_read = False
         self.read_error_after: int | None = None
 
@@ -232,6 +249,8 @@ class _Registry:
             raise TimeoutError("secret registry timeout")
         if self.mode == "timeout_after":
             self.snapshot = candidate
+            if self.after_timed_out_write is not None:
+                self.after_timed_out_write(candidate)
             raise TimeoutError("secret registry timeout")
         if self.mode == "crash_after":
             self.snapshot = candidate
@@ -278,7 +297,7 @@ class _Harness:
             home_port=self.home_port,
             registry_port=self.registry_port,
             teamlead=self.teamlead,
-            principal_id="dw-" + "7" * 32,
+            principal_id=self.port.principal_id,
         )
 
 
@@ -323,7 +342,10 @@ def _central_selection():
     return decision, offer
 
 
-def _build_harness() -> _Harness:
+def _build_harness(
+    *, registry: _Registry | None = None, request_id: str = "b5-3-request",
+    principal_id: str = "dw-" + "7" * 32,
+) -> _Harness:
     module = _coordinator()
     events: list[str] = []
     backend = _LedgerBackend(events)
@@ -346,7 +368,7 @@ def _build_harness() -> _Harness:
     )
     decision, offer = _central_selection()
     requested = ledger.publish_requested(
-        request_id="b5-3-request",
+        request_id=request_id,
         requester=requester,
         work_package_id="b5-3-package",
         topic_digest=_digest("c"),
@@ -376,7 +398,8 @@ def _build_harness() -> _Harness:
         ticket_fence_epoch=ticket.fence_epoch,
     )
     carrier = build_worker_resolution_carrier(ticket, evidence)
-    registry = _Registry(events)
+    if registry is None:
+        registry = _Registry(events)
     harness_box: list[_Harness] = []
 
     def issue_allocation(offered, bound_carrier):
@@ -458,7 +481,7 @@ def _build_harness() -> _Harness:
         home_port=home_port,
         registry_port=registry_port,
         teamlead=teamlead,
-        principal_id="dw-" + "7" * 32,
+        principal_id=principal_id,
     )
     harness = _Harness(
         module=module,
@@ -617,6 +640,48 @@ def test_b5_port_coordinate_returns_only_bound_prestart_receipt() -> None:
     forged = harness.module.PreStartReceiptV1(object(), object())
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
         harness.port.compensate_not_started(forged)
+
+
+def test_only_the_reservation_owner_can_claim_start_once() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    assert harness.restart_port().claim_start(receipt) == "replay_denied"
+    snapshot = harness.registry.snapshot
+    harness.registry.snapshot = dataclasses.replace(snapshot, runtime_principals=())
+    from the_hive.dynamic_worker_start import start_reserved_worker
+
+    def unexpected(_receipt):
+        pytest.fail("start reached preparation or execution after registry drift")
+
+    assert start_reserved_worker(harness.port, receipt, prepare=unexpected, execute=unexpected) == {
+        "status": "denied", "reason": "dynamic_worker_start_registry_changed",
+    }
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
+    assert harness.adapter.releases == 0
+    harness.registry.snapshot = snapshot
+    state = harness.backend.read()
+    (intent,) = state.registry_intents
+    harness.backend._state = dataclasses.replace(
+        state, registry_intents=(dataclasses.replace(intent, principal_digest=None),),
+    )
+    assert harness.port.claim_start(receipt) == "registry_changed"
+    harness.backend._state = state
+    assert harness.port.claim_start(receipt) is None
+    assert harness.port.claim_start(receipt) == "replay_denied"
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
+
+
+def test_start_declines_a_changed_worker_registry_binding() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    assert harness.port.claim_start(receipt) is None
+    snapshot = harness.registry.snapshot
+    harness.registry.snapshot = dataclasses.replace(
+        snapshot, generation=snapshot.generation + 1, runtime_principals=(),
+    )
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="registry changed"):
+        harness.port.advance_start(receipt, SpawnPhase.START_GRANTED)
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
 
 
 def test_b5_port_compensates_once_only_with_live_bound_receipt() -> None:
@@ -799,6 +864,65 @@ def test_reserve_cas_unreadable_classification_quarantines_without_retry() -> No
     assert harness.registry.read_calls == 2
     assert harness.home_cleanup_calls == 0
     assert harness.adapter.releases == 0
+
+
+def test_lost_reserve_ack_preserves_another_workers_commit() -> None:
+    first = _build_harness()
+    registry = first.registry
+    second = _build_harness(
+        registry=registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipts = []
+
+    def reserve_second(candidate):
+        registry.mode = "success"
+        second_receipts.append(_coordinate_success(second))
+        assert registry.snapshot.generation == candidate.generation + 1
+
+    registry.mode = "timeout_after"
+    registry.after_timed_out_write = reserve_second
+    first_receipt = _coordinate_success(first)
+
+    assert registry.cas_calls == 2
+    assert _current_ticket(first).phase is SpawnPhase.REGISTRY_RESERVED
+    assert first.port.claim_start(first_receipt) is None
+    assert second.port.claim_start(second_receipts[0]) is None
+
+
+@pytest.mark.parametrize("drift", ["none", "same_generation", "moved_ticket", "reused_lease"])
+def test_lost_release_ack_checks_the_selected_worker_in_a_later_generation(drift) -> None:
+    first = _build_harness()
+    receipt = _coordinate_success(first)
+    registry = first.registry
+    own, = registry.snapshot.runtime_principals
+    second = _build_harness(
+        registry=registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipts = []
+
+    def reserve_second(candidate):
+        registry.mode = "success"
+        second_receipts.append(_coordinate_success(second))
+        live = registry.snapshot
+        other, = live.runtime_principals
+        if drift == "same_generation":
+            registry.snapshot = dataclasses.replace(live, generation=candidate.generation)
+        if drift == "moved_ticket":
+            changed = dataclasses.replace(other, ticket_id=own.ticket_id)
+            registry.snapshot = dataclasses.replace(live, runtime_principals=(changed,))
+        if drift == "reused_lease":
+            changed = dataclasses.replace(other, lease_binding_reference=own.lease_binding_reference)
+            registry.snapshot = dataclasses.replace(live, runtime_principals=(changed,))
+
+    registry.mode = "timeout_after"
+    registry.after_timed_out_write = reserve_second
+    result = first.port.compensate_not_started(receipt)
+
+    assert registry.cas_calls == 3
+    assert first.adapter.releases == first.home_cleanup_calls == (1 if drift == "none" else 0)
+    assert result["status"] == ("ROLLED_BACK" if drift == "none" else "QUARANTINED")
+    if drift == "none":
+        assert second.port.claim_start(second_receipts[0]) is None
 
 
 def test_registry_initial_read_unreadable_quarantines_without_cleanup_or_revoke() -> (
@@ -1083,6 +1207,40 @@ def test_release_drift_quarantines_without_cleanup_or_revoke() -> None:
     assert harness.adapter.releases == 0
 
 
+def test_compensation_keeps_another_workers_reservation() -> None:
+    first = _build_harness()
+    receipt = _coordinate_success(first)
+    second = _build_harness(
+        registry=first.registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipt = _coordinate_success(second)
+    live = first.registry.snapshot
+    own, other = live.runtime_principals
+
+    assert first.port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+    assert first.registry.snapshot == dataclasses.replace(
+        live, generation=live.generation + 1, runtime_principals=(other,),
+    )
+    assert own.principal_id == first.port.principal_id
+    assert first.adapter.releases == first.home_cleanup_calls == 1
+    assert second.adapter.releases == second.home_cleanup_calls == 0
+    assert second.port.claim_start(second_receipt) is None
+
+
+def test_unconfirmed_provider_release_is_not_compensated() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    harness.adapter.release_confirmed = False
+
+    assert harness.port.compensate_not_started(receipt)["status"] == "QUARANTINED"
+    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+    assert not harness.registry.snapshot.runtime_principals
+    assert harness.home_cleanup_calls == harness.adapter.releases == 1
+    assert not harness.allocator.revocation_confirmed(receipt._attempt.lease_binding.lease)
+
+
 def test_foreign_registry_snapshot_before_release_quarantines_without_cas() -> None:
     harness = _build_harness()
     receipt = _coordinate_success(harness)
@@ -1152,6 +1310,77 @@ def test_forged_carrier_ticket_or_cross_allocator_binding_has_no_effect() -> Non
 
     assert harness.registry.cas_calls == foreign.registry.cas_calls == 0
     assert harness.adapter.reservations == foreign.adapter.reservations == 0
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("ticket_id", "ticket:different-worker"), ("capability_binding_digest", _digest("9"))],
+)
+def test_allocation_scope_is_verified_before_provider_reservation(field, value) -> None:
+    harness = _build_harness()
+
+    def issue(offered, carrier):
+        ticket, evidence = harness.allocation_port.issue(offered, carrier)
+        return (
+            dataclasses.replace(ticket, **{field: value}),
+            dataclasses.replace(evidence, **{field: value}),
+        )
+
+    port = dataclasses.replace(
+        harness.port, allocation_port=harness.module._DynamicWorkerAllocationPortV1(issue),
+    )
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        port.coordinate(harness.ticket, harness.carrier)
+
+    assert harness.adapter.reservations == 0
+    assert harness.registry.cas_calls == 0
+    assert _current_ticket(harness).phase is SpawnPhase.OFFER_VALIDATED
+
+
+@pytest.mark.parametrize(
+    ("failure_at", "expected_phase", "release_calls"),
+    [
+        ("receipt", SpawnPhase.DENIED, 1),
+        ("unconfirmed_release", SpawnPhase.OFFER_VALIDATED, 1),
+        ("before_cas", SpawnPhase.DENIED, 1),
+        ("after_cas", SpawnPhase.LEASE_RESERVED, 0),
+        ("registry_issuer", SpawnPhase.ROLLED_BACK, 1),
+    ],
+)
+def test_lease_setup_failure_releases_only_a_known_unstarted_reservation(
+    monkeypatch, failure_at, expected_phase, release_calls,
+) -> None:
+    harness = _build_harness()
+
+    def reject(*_args, **_kwargs):
+        raise ValueError("fixture lease setup failure")
+
+    if failure_at in {"receipt", "unconfirmed_release"}:
+        harness.adapter.release_confirmed = failure_at == "receipt"
+        monkeypatch.setattr(RuntimeAccountAllocator, "issue_lease_binding_receipt", reject)
+    if failure_at == "registry_issuer":
+        monkeypatch.setattr(harness.module.WorkerRegistryReservationIssuerV2, "issue", reject)
+    if failure_at in {"before_cas", "after_cas"}:
+        commit = harness.backend.compare_and_swap
+
+        def lose_confirmation(revision, state):
+            if state.tickets[0].phase is not SpawnPhase.LEASE_RESERVED:
+                return commit(revision, state)
+            if failure_at == "after_cas":
+                assert commit(revision, state)
+            raise OSError("fixture lease write not acknowledged")
+
+        monkeypatch.setattr(harness.backend, "compare_and_swap", lose_confirmation)
+
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is expected_phase
+    assert harness.adapter.reservations == 1
+    assert harness.adapter.releases == release_calls
+    assert "projection:project" not in harness.events
+    assert "home:commit" not in harness.events
+    assert harness.registry.cas_calls == 0
 
 
 def test_recovery_ticket_rejects_mismatched_ledger_allocator_and_state_port() -> None:
@@ -1239,6 +1468,7 @@ def test_function_matrix_ast_imports_public_surface_and_nodes_are_exact() -> Non
         "__future__",
         "collections.abc",
         "dataclasses",
+        "threading",
         "the_hive.fleet_registry",
         "the_hive.runtime_account_allocator",
         "the_hive.worker_resolution_carrier",

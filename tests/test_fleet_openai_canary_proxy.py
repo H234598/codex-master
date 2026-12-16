@@ -1,5 +1,5 @@
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 import ipaddress
 import json
 import os
@@ -473,6 +473,49 @@ def test_partial_client_hello_is_bounded_by_owner_deadline(monkeypatch):
         _assert_closed(client)
 
 
+@pytest.mark.parametrize("owner_deadline", [145, 900])
+def test_tunnel_idle_deadline_moves_only_after_forwarding_bytes(monkeypatch, owner_deadline):
+    client, caller = socket.socketpair()
+    outlet, remote = socket.socketpair()
+    clock = 10
+    expected_deadlines = []
+
+    def events(_poller, deadline, cancelled):
+        nonlocal clock
+        expected_deadlines.append(deadline)
+        if len(expected_deadlines) == 1:
+            clock = 30
+            caller.sendall(b"request")
+            return {client.fileno(): proxy.select.POLLIN}
+        if len(expected_deadlines) == 2:
+            clock = 80
+            return {outlet.fileno(): proxy.select.POLLOUT}
+        if len(expected_deadlines) == 3:
+            clock = 90
+            remote.sendall(b"response")
+            return {outlet.fileno(): proxy.select.POLLIN}
+        if len(expected_deadlines) == 4:
+            clock = 120
+            return {client.fileno(): proxy.select.POLLOUT}
+        clock = deadline
+        proxy._remaining_ms(deadline, cancelled)
+        pytest.fail("the tunnel must stop at its effective deadline")
+
+    monkeypatch.setattr(proxy, "monotonic_ns", lambda: clock)
+    monkeypatch.setattr(proxy, "_TUNNEL_IDLE_NS", 100)
+    monkeypatch.setattr(proxy, "_events", events)
+    with client, caller, outlet, remote:
+        client.setblocking(False)
+        outlet.setblocking(False)
+        caller.settimeout(1)
+        remote.settimeout(1)
+        with pytest.raises(proxy.CanaryProxyError, match="closed"):
+            proxy._forward(client, outlet, owner_deadline, Event())
+        assert remote.recv(32) == b"request"
+        assert caller.recv(32) == b"response"
+    assert expected_deadlines == [min(owner_deadline, limit) for limit in (110, 110, 180, 180, 220)]
+
+
 def test_fragmented_tls_records_relay_original_bytes_and_owner_closes(monkeypatch):
     client_hello = _hello("chatgpt.com")
     assert len(client_hello) == 5 + int.from_bytes(client_hello[3:5], "big")
@@ -690,8 +733,8 @@ def test_attempt_bridges_main_thread_stop_after_readiness():
 
 
 @contextmanager
-def _attempt(monkeypatch, *, seconds=2, already_cancelled=False):
-    monkeypatch.setattr(proxy, "_dial", _no_upstream)
+def _attempt(monkeypatch, *, seconds=2, already_cancelled=False, dial=_no_upstream):
+    monkeypatch.setattr(proxy, "_dial", dial)
     with _attempt_listener() as listener, ThreadPoolExecutor(1) as owner:
         cancelled = Event()
         if already_cancelled:
@@ -786,6 +829,50 @@ def test_canary_attempt_allows_two_fixed_hosts_and_keeps_third_outside_relay(
                     _assert_closed(second)
                     for client in (chat, auth, waiting):
                         _assert_closed(client)
+
+
+def test_silent_established_tunnels_free_both_relay_workers(monkeypatch):
+    monkeypatch.setattr(proxy, "_TUNNEL_IDLE_NS", 1_000_000_000)
+    monkeypatch.setattr(proxy, "resolve_openai_canary_ipv4", lambda *_: ("8.8.8.8",))
+    with ExitStack() as stack:
+        upstream = []
+        remote = []
+        for _ in range(2):
+            outlet, peer = socket.socketpair()
+            upstream.append(stack.enter_context(outlet))
+            remote.append(stack.enter_context(peer))
+            outlet.setblocking(False)
+            peer.settimeout(3)
+
+        sockets = iter(upstream)
+        _, cancelled, result = stack.enter_context(_attempt(monkeypatch, seconds=4, dial=lambda *_: next(sockets)))
+        address = ("127.0.0.1", 39777)
+        hello = _hello("chatgpt.com")
+        clients = [stack.enter_context(socket.create_connection(address, timeout=3)) for _ in remote]
+        for client in clients:
+            client.sendall(_request())
+            _status(client)
+            client.sendall(hello)
+        for peer in remote:
+            received = bytearray()
+            while len(received) < len(hello):
+                chunk = peer.recv(len(hello) - len(received))
+                assert chunk
+                received.extend(chunk)
+            assert received == hello
+
+        waiting = stack.enter_context(socket.create_connection(address, timeout=3))
+        waiting.sendall(_request())
+        waiting.settimeout(0.1)
+        with pytest.raises(TimeoutError):
+            waiting.recv(1)
+        waiting.settimeout(3)
+        _status(waiting)
+        assert not result.done() and not cancelled.is_set()
+        for peer in remote:
+            _assert_closed(peer)
+        cancelled.set()
+        assert result.result(1) is None
 
 
 @pytest.mark.parametrize(

@@ -16,7 +16,18 @@ import pwd
 import subprocess
 import sys
 from the_hive.hive.principals import ExecutionBinding
-from the_hive.hive.repositories import RepositoryError, StorageAccess, StorageLocation, _OpenedDirectory, _check_storage_chain, _metadata_digest, _open_data_child, _open_data_directory, _normalize_remote, _validate_storage_root
+from the_hive.hive.repositories import (
+    RepositoryError,
+    StorageAccess,
+    StorageLocation,
+    _OpenedDirectory,
+    _check_storage_chain,
+    _metadata_digest,
+    _open_data_child,
+    _open_data_directory,
+    _normalize_remote,
+    _validate_storage_root,
+)
 from the_hive.storage_policy import StorageClass
 from the_hive.hive.types import validate_identifier
 
@@ -418,14 +429,18 @@ def _global_pilot_readiness_for_reader_fields(
             for item in (evidence.accounts if type(evidence.accounts) is tuple else ())
             if type(item) is AccountUsageEvidenceV2
             and type(item.account_id) is str
-            and current_account_quota(evidence, account_id=item.account_id, now=observed_now)
+            and current_account_quota(
+                evidence, account_id=item.account_id, now=observed_now
+            )
         )
         if not current_accounts:
             return _global_pilot_readiness(
                 pilot="blocked",
                 generation_id=generation_id,
                 freshness="unknown",
-                reason_codes=("usage_partial" if status == "partial" else "usage_missing",),
+                reason_codes=(
+                    "usage_partial" if status == "partial" else "usage_missing",
+                ),
             )
 
     if not isinstance(config, HiveConfig) or config.mode != "enforced":
@@ -568,9 +583,9 @@ def _global_pilot_readiness_for_reader_fields(
     policy_mismatch = False
     candidates = 0
     for authority in authorities:
-        if (
-            authority.hive_available is not True
-            or (current_accounts is not None and authority.account_id not in current_accounts)
+        if authority.hive_available is not True or (
+            current_accounts is not None
+            and authority.account_id not in current_accounts
         ):
             unready_pool = True
             continue
@@ -908,7 +923,9 @@ def read_hive_runtime_evidence(
     use_runtime_image = (
         catalog_path is None and config_path is None and repository_roots is None
     )
-    deadline = monotonic() + _HOURLY_OWNER_WAIT_SECONDS if wait_for_vault_owner else None
+    deadline = (
+        monotonic() + _HOURLY_OWNER_WAIT_SECONDS if wait_for_vault_owner else None
+    )
     state_root = state_root or _default_hive_state_root()
     if not use_runtime_image:
         repository_root = _default_repository_root()
@@ -948,16 +965,28 @@ def read_hive_runtime_evidence(
         model_registry: ModelPolicyRegistry
         if use_runtime_image:
             layout = RuntimeLayout.from_module_path(Path(__file__))
+            inputs = layout.read_attested_files(
+                (
+                    "codex-agent-classes.json",
+                    "codex-hive.json",
+                    "codex-model-policy.json",
+                ),
+                optional=(MAINTENANCE_CONFIG_NAME,),
+            )
             snapshot = load_agent_class_catalog_snapshot_bytes(
-                layout.read_attested_file("codex-agent-classes.json")
+                inputs["codex-agent-classes.json"]
             )
             baseline = load_hive_config_bytes(
-                layout.read_attested_file("codex-hive.json"), snapshot.classes
+                inputs["codex-hive.json"], snapshot.classes
             )
-            maintenance = load_maintenance_declarations(
-                layout.root / MAINTENANCE_CONFIG_NAME,
-                snapshot.classes,
-                read=lambda path: layout.read_attested_file(path.name),
+            maintenance = (
+                load_maintenance_declarations(
+                    layout.root / MAINTENANCE_CONFIG_NAME,
+                    snapshot.classes,
+                    read=lambda path: inputs[path.name],
+                )
+                if MAINTENANCE_CONFIG_NAME in inputs
+                else None
             )
             busy_error = None
             while True:
@@ -969,9 +998,10 @@ def read_hive_runtime_evidence(
                         with _open_runtime_protection(config):
                             pass
                 except VaultProtectionError as error:
-                    if (
-                        str(error) != "vault_protection_owner_busy"
-                        or not _wait_for_hourly_owner(deadline)
+                    if str(
+                        error
+                    ) != "vault_protection_owner_busy" or not _wait_for_hourly_owner(
+                        deadline
                     ):
                         raise
                     busy_error = error
@@ -984,9 +1014,7 @@ def read_hive_runtime_evidence(
                         raise busy_error
                     break
             _validate_runtime_image_repository_evidence(layout, config)
-            model_registry = load_model_policy_bytes(
-                layout.read_attested_file("codex-model-policy.json")
-            )
+            model_registry = load_model_policy_bytes(inputs["codex-model-policy.json"])
         else:
             assert isinstance(catalog_path, Path) and isinstance(config_path, Path)
             snapshot = load_agent_class_catalog_snapshot(catalog_path)
@@ -995,7 +1023,10 @@ def read_hive_runtime_evidence(
                 _default_repository_root() / "codex-model-policy.json"
             )
     except (HiveConfigError, LayoutError, OSError, TypeError, ValueError) as error:
-        if isinstance(error, VaultProtectionError) and str(error) == "vault_protection_owner_busy":
+        if (
+            isinstance(error, VaultProtectionError)
+            and str(error) == "vault_protection_owner_busy"
+        ):
             return HiveRuntimeEvidence(
                 **{**empty, "reason_codes": ("vault_protection_owner_busy",)},
                 global_pilot_readiness=_unknown_global_pilot_readiness(
@@ -1227,17 +1258,23 @@ class HiveRuntime:
     def bind_lifecycle_source(self, source):
         """Bind an explicit held owner adapter; no product adapter is supplied."""
         from the_hive.hive.lifecycle_owner import (
-            HostLifecycleSource, LifecycleCoordinator, LifecycleSourceLifetime,
+            HostLifecycleSource,
+            LifecycleCoordinator,
+            LifecycleSourceLifetime,
         )
 
         if getattr(self.state, "_lifecycle_coordinator", None) is not None:
             raise HiveRuntimeError("lifecycle_source_already_bound")
-        if not isinstance(source, LifecycleSourceLifetime) or self.repositories._lifecycle_source_lifetime is not source:
+        if (
+            not isinstance(source, LifecycleSourceLifetime)
+            or self.repositories._lifecycle_source_lifetime is not source
+        ):
             raise HiveRuntimeError("lifecycle_source_requires_initialization")
         if type(source.source) is HostLifecycleSource and (
             source.source.config.digest != self.config.digest
             or source.source.state_root != self.state._root
-            or source.source.local_state.physical_identity != self.state.physical_identity
+            or source.source.local_state.physical_identity
+            != self.state.physical_identity
         ):
             raise HiveRuntimeError("lifecycle_source_binding_changed")
         source.revalidate()
@@ -1291,16 +1328,25 @@ def build_hive_runtime(
         # when another productive Runtime holds the shared Vault checkpoint.
         with lifecycle_source_scope(lifetime):
             runtime = _build_hive_runtime_unbound(
-                config, classes, repository_roots=repository_roots,
-                state_root=state_root, materialize_principals=materialize_principals,
-                read_only=read_only, now=now,
+                config,
+                classes,
+                repository_roots=repository_roots,
+                state_root=state_root,
+                materialize_principals=materialize_principals,
+                read_only=read_only,
+                now=now,
             )
         if lifetime is not None:
             runtime.repositories._lifecycle_source_lifetime = lifetime
             runtime.repositories._owns_lifecycle_source = True
             runtime.bind_lifecycle_source(lifetime)
-        elif not read_only and runtime.repositories._lifecycle_source_lifetime is not None:
-            runtime.bind_lifecycle_source(runtime.repositories._lifecycle_source_lifetime)
+        elif (
+            not read_only
+            and runtime.repositories._lifecycle_source_lifetime is not None
+        ):
+            runtime.bind_lifecycle_source(
+                runtime.repositories._lifecycle_source_lifetime
+            )
         return runtime
     except BaseException:
         if runtime is not None:
@@ -1590,6 +1636,7 @@ _CONFIRMED_USAGE_MAIN = Path("/home/teladi/Projekte/codex-usage/repo")
 
 _CONFIRMED_USAGE_CONTAINER = Path("/home/teladi/Projekte/codex-usage")
 
+
 def _source_git_path(source: Path, *arguments: str) -> Path:
     value = RepositoryRegistry._git(source, *arguments)
     if value is None:
@@ -1599,6 +1646,7 @@ def _source_git_path(source: Path, *arguments: str) -> Path:
     if str(path) != value:
         raise HiveRuntimeError("source_git_path_noncanonical")
     return path
+
 
 def _source_worktrees(common: Path) -> tuple[Path, ...]:
     # Git supplies the main worktree first. Never derive it from common.parent,
@@ -1623,8 +1671,10 @@ def _source_worktrees(common: Path) -> tuple[Path, ...]:
         raise HiveRuntimeError("source_worktree_binding_unavailable")
     return tuple(roots)
 
+
 class _SourceQualityExitStack(ExitStack):
     """Close every owned context without replacing the operation's failure."""
+
     def __exit__(self, exc_type, exc, traceback):
         try:
             result = super().__exit__(exc_type, exc, traceback)
@@ -1723,6 +1773,7 @@ class _SourceGuard:
         if self._read() != self.observed:
             raise HiveRuntimeError("source_guard_changed")
 
+
 def _validate_quality_project_mount(container: _OpenedDirectory, path: Path) -> None:
     """Reopen every existing target component on the original project mount."""
     try:
@@ -1751,6 +1802,7 @@ def _validate_quality_project_mount(container: _OpenedDirectory, path: Path) -> 
     finally:
         for directory in reversed(opened):
             directory.close()
+
 
 @dataclass(frozen=True, slots=True)
 class SourceQualityLocation:
@@ -1785,6 +1837,7 @@ class SourceQualityLocation:
     def dir_fd(self) -> int:
         self.revalidate()
         return self._location.dir_fd
+
 
 @dataclass(frozen=True, slots=True)
 class ConfirmedUsageQualityLocation:
@@ -1822,6 +1875,7 @@ class ConfirmedUsageQualityLocation:
         if self._directory.fd is None:
             raise HiveRuntimeError("source_context_closed")
         return self._directory.fd
+
 
 class ConfirmedUsageQualityContext:
     """Quality-only capability for the explicitly confirmed codex-usage root.
@@ -1961,6 +2015,7 @@ class ConfirmedUsageQualityContext:
             runtime_layout=runtime_layout,
         )
 
+
 @contextmanager
 def confirmed_usage_source_quality_context(
     source: Path, *, run_id: str, guard_owner: str, guard_id: str
@@ -2031,6 +2086,7 @@ def confirmed_usage_source_quality_context(
             yield context
         finally:
             context._closed = True
+
 
 class SourceQualityContext:
     """Source-quality scope only; no runtime, principals, producer or admission.
@@ -2222,6 +2278,7 @@ class SourceQualityContext:
         authority.revalidate()
         return authority
 
+
 class QualityProducerAuthority:
     """Opaque, live source/guard and persisted-principal owner handoff.
 
@@ -2285,6 +2342,7 @@ class QualityProducerAuthority:
     def source_context(self) -> SourceQualityContext:
         self.revalidate()
         return self._context
+
 
 @contextmanager
 def source_quality_context(
@@ -2497,6 +2555,7 @@ def source_quality_context(
         finally:
             context._closed = True
 
+
 __all__ = [
     "GlobalPilotReadinessV1",
     "HiveRuntime",
@@ -2509,4 +2568,9 @@ __all__ = [
     "read_hive_runtime_evidence",
 ]
 
-__all__ += ["SourceQualityContext", "ConfirmedUsageQualityContext", "source_quality_context", "confirmed_usage_source_quality_context"]
+__all__ += [
+    "SourceQualityContext",
+    "ConfirmedUsageQualityContext",
+    "source_quality_context",
+    "confirmed_usage_source_quality_context",
+]

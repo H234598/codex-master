@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 import re
@@ -9,10 +9,12 @@ from time import monotonic_ns
 from typing import TYPE_CHECKING, Protocol
 
 from the_hive.fleet_control_release_v2 import _SYSTEM_BUS_INTERFACE, _SYSTEM_BUS_METHOD
+from the_hive.fleet_registry import _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH, is_dynamic_teamlead_sol_model
 
 if TYPE_CHECKING:
     import dbus
     from dbus.lowlevel import MethodCallMessage
+    from the_hive.queen_start_authorization import QueenStartAuthorization
 
 _BUS_NAME = "org.the_hive.HomeBrokerControl"
 _BUS_PATH = "/org/the_hive/HomeBrokerControl"
@@ -20,6 +22,44 @@ _DBUS_NAME = "org.freedesktop.DBus"
 _DBUS_PATH = "/org/freedesktop/DBus"
 _BUS_ID = re.compile(r"[0-9a-f]{32}")
 _UNIQUE_NAME = re.compile(r":[0-9]+\.[0-9]+")
+_MODEL_CHALLENGE = "model_evidence_required"
+_MODEL_ACK_PREFIX = b"\x04"
+_MODEL_CHALLENGE_LIMIT = 32 + 64 + _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH + 2 + len(" verify")
+_REQUEST_ID = re.compile(r"(?!0{32})[0-9a-f]{32}")
+_ACCOUNT_DIGEST = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class RegularModelChallenge:
+    request_id: str
+    model_id: str
+    account_sha256: str
+    verify_only: bool = False
+
+    def encode(self) -> bytes:
+        if (
+            not _REQUEST_ID.fullmatch(self.request_id)
+            or not is_dynamic_teamlead_sol_model(self.model_id)
+            or not _ACCOUNT_DIGEST.fullmatch(self.account_sha256)
+            or type(self.verify_only) is not bool
+        ):
+            raise ValueError("regular model challenge invalid")
+        suffix = " verify" if self.verify_only else ""
+        return f"{self.request_id} {self.model_id} {self.account_sha256}{suffix}".encode("ascii")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> RegularModelChallenge:
+        if not 0 < len(raw) <= _MODEL_CHALLENGE_LIMIT:
+            raise ValueError("regular model challenge invalid")
+        request, model, account, *mode = raw.decode("ascii").split(" ")
+        if mode not in ([], ["verify"]):
+            raise ValueError("regular model challenge invalid")
+        result = cls(request, model, account, verify_only=bool(mode))
+        result.encode()
+        return result
+
+    def answer(self, ready: bool) -> bytes:
+        return _MODEL_ACK_PREFIX + self.request_id.encode("ascii") + bytes((ready is True,))
 
 
 class RootControlExchangeOperations(Protocol):
@@ -184,8 +224,14 @@ class _StartControlBusExchange:
                 raise ValueError
 
     def call_start_dynamic_teamlead(self) -> tuple[object, ...]:
+        return self._call_start(None)
+
+    def _call_start(
+        self, scope: bytes | None, *,
+        on_challenge: Callable[[RegularModelChallenge], bool] | None = None,
+        request_id: str | None = None,
+    ) -> tuple[object, ...]:
         import dbus
-        from dbus.lowlevel import MethodCallMessage
 
         if current_thread() is not self._thread or self._used:
             return ()
@@ -206,6 +252,19 @@ class _StartControlBusExchange:
             or self._gateway_owner == self._root_owner
         ):
             return ()
+        result = self._call_start_message(scope)
+        if on_challenge is not None and result[:2] == (2, _MODEL_CHALLENGE):
+            challenge = RegularModelChallenge.decode(result[2].encode("ascii"))
+            if challenge.request_id != request_id:
+                return ()
+            ready = on_challenge(challenge)
+            return self._call_start_message(challenge.answer(ready))
+        return result
+
+    def _call_start_message(self, scope: bytes | None) -> tuple[int, str, str] | tuple[()]:
+        import dbus
+        from dbus.lowlevel import MethodCallMessage
+
         self._verify_owners()
         request = MethodCallMessage(
             destination=self._root_owner,
@@ -214,6 +273,8 @@ class _StartControlBusExchange:
             method=_SYSTEM_BUS_METHOD,
         )
         request.set_auto_start(False)
+        if scope is not None:
+            request.append(dbus.ByteArray(scope), signature="ay")
         reply = self._reply(request, self._root_owner, "uss")
         if (
             len(reply) != 3
@@ -225,6 +286,39 @@ class _StartControlBusExchange:
         self._verify_owners()
         self._timeout()
         return int(reply[0]), str(reply[1]), str(reply[2])
+
+
+def request_regular_teamlead_start(
+    connection: dbus.bus.BusConnection,
+    authorization: QueenStartAuthorization,
+    *,
+    deadline_ns: int,
+    on_challenge: Callable[[RegularModelChallenge], bool] | None = None,
+) -> dict[str, int | str]:
+    """Forward a verified regular Gateway request, pinned to this bus owner."""
+    from the_hive.queen_start_authorization import encode_queen_start_authorization
+
+    remaining = (deadline_ns - monotonic_ns()) / 1e9
+    if remaining <= 0:
+        return _invalid_result()
+    gateway_owner = connection.get_unique_name()
+    bus_id = connection.call_blocking(
+        _DBUS_NAME, _DBUS_PATH, _DBUS_NAME, "GetId", "", (), timeout=remaining,
+    )
+    remaining = (deadline_ns - monotonic_ns()) / 1e9
+    if remaining <= 0:
+        return _invalid_result()
+    root_owner = connection.call_blocking(
+        _DBUS_NAME, _DBUS_PATH, _DBUS_NAME, "GetNameOwner", "s", (_BUS_NAME,),
+        timeout=remaining,
+    )
+    exchange = _StartControlBusExchange(
+        connection, str(bus_id), gateway_owner, str(root_owner), deadline_ns,
+    )
+    return _decode_reply(exchange._call_start(
+        encode_queen_start_authorization(authorization),
+        on_challenge=on_challenge, request_id=authorization.request_id,
+    ))
 
 
 @contextmanager
@@ -255,4 +349,5 @@ __all__ = (
     "RootControlExchangeOperations",
     "SystemBusDynamicTeamleadStartControl",
     "lease_system_bus_start_control",
+    "request_regular_teamlead_start",
 )

@@ -481,7 +481,10 @@ class HiveStateStore:
             self._verify_bound_root_path()
             lock = os.open(
                 ".lifecycle-witness.lock",
-                os.O_RDWR | (os.O_CREAT if create else 0) | os.O_NOFOLLOW | os.O_CLOEXEC,
+                os.O_RDWR
+                | (os.O_CREAT if create else 0)
+                | os.O_NOFOLLOW
+                | os.O_CLOEXEC,
                 self._file_mode,
                 dir_fd=root,
             )
@@ -521,7 +524,8 @@ class HiveStateStore:
         """Persist private evidence, never a Lifecycle payload or admission."""
         if (
             type(kind) is not str
-            or kind not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
+            or kind
+            not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
             or not isinstance(transaction_id, str)
             or len(transaction_id) != 64
             or any(char not in "0123456789abcdef" for char in transaction_id)
@@ -574,8 +578,10 @@ class HiveStateStore:
         """Publish only a complete file and never replace evidence at its final name."""
         temporary = ".lifecycle-boot-stage-" + secrets.token_hex(16)
         fd = os.open(
-            temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-            self._file_mode, dir_fd=root,
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+            self._file_mode,
+            dir_fd=root,
         )
         try:
             self._validate_private_file(os.fstat(fd), MAX_HIVE_STATE_BYTES)
@@ -591,13 +597,21 @@ class HiveStateStore:
             rename = getattr(libc, "renameat2", None)
             if rename is None:
                 raise HiveStateError("lifecycle_boot_plan_atomic_publish_unavailable")
-            rename.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint]
+            rename.argtypes = [
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_int,
+                ctypes.c_char_p,
+                ctypes.c_uint,
+            ]
             rename.restype = ctypes.c_int
             staged = os.fstat(fd)
             named = os.stat(temporary, dir_fd=root, follow_symlinks=False)
             if not self._same_file(staged, named):
                 raise HiveStateError("lifecycle_boot_plan_stage_changed")
-            if rename(root, os.fsencode(temporary), root, os.fsencode(name), 1):  # RENAME_NOREPLACE
+            if rename(
+                root, os.fsencode(temporary), root, os.fsencode(name), 1
+            ):  # RENAME_NOREPLACE
                 reason = ctypes.get_errno()
                 if reason == errno.EEXIST:
                     raise HiveStateError("lifecycle_witness_evidence_exists")
@@ -613,12 +627,18 @@ class HiveStateStore:
                 os.close(fd)
 
     def _lifecycle_witness_read_evidence(
-        self, *, kind: str, transaction_id: str, expected_digest: str, sync: bool = False
+        self,
+        *,
+        kind: str,
+        transaction_id: str,
+        expected_digest: str,
+        sync: bool = False,
     ) -> bytes:
         """Read bound evidence; this does not establish authority or admission."""
         if (
             type(kind) is not str
-            or kind not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
+            or kind
+            not in {"staging", "receipt", "transaction", "boot-plan", "vault-pending"}
             or not _lifecycle_freshness_digest(transaction_id)
             or not _lifecycle_freshness_digest(expected_digest)
         ):
@@ -629,7 +649,11 @@ class HiveStateStore:
         )
         # Borrow the current thread's real witness lock without upgrading a
         # read-only context. The mutation helpers still require a writer.
-        context = contextlib.nullcontext(held) if held is not None else self._lifecycle_witness_lock()
+        context = (
+            contextlib.nullcontext(held)
+            if held is not None
+            else self._lifecycle_witness_lock()
+        )
         with context as (root, lock):
             self._verify_lifecycle_witness_lock(root, lock)
             try:
@@ -950,13 +974,19 @@ class HiveStateStore:
         return _recover_vault_checkpoint(expected_pending_digest)
 
     @staticmethod
-    def withdraw_boot_stale_vault_protection_pending(expected_pending_digest, *, expected_filesystem_uuid):
+    def withdraw_boot_stale_vault_protection_pending(
+        expected_pending_digest, *, expected_filesystem_uuid
+    ):
         """Archive an exact unpublished candidate and reopen its accepted base."""
-        return _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, expected_filesystem_uuid)
+        return _withdraw_boot_stale_vault_checkpoint(
+            expected_pending_digest, expected_filesystem_uuid
+        )
 
     @staticmethod
     def rebind_committed_vault_checkpoint(
-        *, expected_anchor_digest: str, expected_record_digest: str,
+        *,
+        expected_anchor_digest: str,
+        expected_record_digest: str,
         expected_filesystem_uuid: str,
     ):
         """Explicitly reattach one reviewed committed checkpoint after a boot."""
@@ -1139,7 +1169,10 @@ class HiveStateStore:
 
     @classmethod
     def rebind_empty_host_ram_authority(
-        cls, *, expected_anchor_digest: str, expected_ledger_digest: str,
+        cls,
+        *,
+        expected_anchor_digest: str,
+        expected_ledger_digest: str,
         expected_filesystem_uuid: str,
     ) -> Mapping[str, object]:
         """Rebind the empty canonical RAM ledger to its proven volume after boot."""
@@ -1175,7 +1208,8 @@ class HiveStateStore:
                     or anchor["pending"] is not None
                     or "sha256:" + str(anchor["committed"]) != expected_ledger_digest
                     or any(
-                        type(node) is not list or len(node) != 2
+                        type(node) is not list
+                        or len(node) != 2
                         or any(type(field) is not int or field <= 0 for field in node)
                         for node in (anchor["root"], anchor["lock"])
                     )
@@ -1192,16 +1226,22 @@ class HiveStateStore:
                 ):
                     raise HiveStateError("host_authority_rebind_identity_changed")
 
-                value = host.read_private_json_locked(_HOST_RAM_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
+                value = host.read_private_json_locked(
+                    _HOST_RAM_PATH, max_bytes=MAX_HIVE_STATE_BYTES
+                )
                 if _vault_digest(host._encode(value)) != expected_ledger_digest:
                     raise HiveStateError("host_authority_content_replaced")
                 identity = value.get("host")
                 if (
-                    not isinstance(identity, dict) or identity.get("root") != old_root
-                    or value.get("reservations") != {} or value.get("lifecycle_sources", {}) != {}
+                    not isinstance(identity, dict)
+                    or identity.get("root") != old_root
+                    or value.get("reservations") != {}
+                    or value.get("lifecycle_sources", {}) != {}
                 ):
                     raise HiveStateError("host_authority_rebind_ledger_not_empty")
-                proposed = _ram_host_document({**value, "host": {**identity, "root": new_root}}, host)
+                proposed = _ram_host_document(
+                    {**value, "host": {**identity, "root": new_root}}, host
+                )
                 proposed["revision"] += 1
 
                 root_fd = host._held_root_descriptor()
@@ -1218,16 +1258,24 @@ class HiveStateStore:
                     raise HiveStateError("host_authority_rebind_volume_mismatch")
                 for name in (".hive-state.lock", str(_HOST_RAM_PATH)):
                     descriptor = os.open(
-                        name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                        name,
+                        os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
                         dir_fd=root_fd,
                     )
                     try:
-                        host._validate_private_file(os.fstat(descriptor), MAX_HIVE_STATE_BYTES)
+                        host._validate_private_file(
+                            os.fstat(descriptor), MAX_HIVE_STATE_BYTES
+                        )
                         if _mount_identity(descriptor) != mount:
-                            raise HiveStateError("host_authority_rebind_volume_mismatch")
+                            raise HiveStateError(
+                                "host_authority_rebind_volume_mismatch"
+                            )
                     finally:
                         os.close(descriptor)
-                if os.getxattr(parent, attribute) != raw or host._authority_lock_identity() != new_lock:
+                if (
+                    os.getxattr(parent, attribute) != raw
+                    or host._authority_lock_identity() != new_lock
+                ):
                     raise HiveStateError("host_authority_rebind_anchor_changed")
                 host._verify_bound_root_path()
                 if (
@@ -1235,14 +1283,23 @@ class HiveStateStore:
                     or _vault_filesystem_uuid(host._root) != expected_filesystem_uuid
                 ):
                     raise HiveStateError("host_authority_rebind_volume_mismatch")
-                if _vault_digest(host._encode(host.read_private_json_locked(
-                    _HOST_RAM_PATH, max_bytes=MAX_HIVE_STATE_BYTES
-                ))) != expected_ledger_digest:
+                if (
+                    _vault_digest(
+                        host._encode(
+                            host.read_private_json_locked(
+                                _HOST_RAM_PATH, max_bytes=MAX_HIVE_STATE_BYTES
+                            )
+                        )
+                    )
+                    != expected_ledger_digest
+                ):
                     raise HiveStateError("host_authority_content_replaced")
                 protection.revalidate()
                 encoded = host._encode(proposed)
                 rebound = {
-                    "root": new_root, "lock": new_lock, "committed": anchor["committed"],
+                    "root": new_root,
+                    "lock": new_lock,
+                    "committed": anchor["committed"],
                     "pending": hashlib.sha256(encoded).hexdigest(),
                 }
                 host._write_authority_anchor(parent, rebound, flags=os.XATTR_REPLACE)
@@ -1643,9 +1700,16 @@ class HiveStateStore:
         return descriptor
 
     def _verify_held_existing_locks(self) -> None:
-        for owner, pid, thread, root, lock, witness, identity, _exclusive in (
-            _EXISTING_STATE_LOCKS.get()
-        ):
+        for (
+            owner,
+            pid,
+            thread,
+            root,
+            lock,
+            witness,
+            identity,
+            _exclusive,
+        ) in _EXISTING_STATE_LOCKS.get():
             if owner._root_identity == self._root_identity:
                 if pid != os.getpid() or thread is not current_thread():
                     raise HiveStateError("state_read_owner_changed")
@@ -1879,7 +1943,9 @@ class HiveStateStore:
                 if existing is None:
                     if current is not None:
                         raise HiveStateError(
-                            "state_file_exists" if create_only else "state_file_untrusted"
+                            "state_file_exists"
+                            if create_only
+                            else "state_file_untrusted"
                         )
                 else:
                     if current is None or not self._same_file(existing, current):
@@ -2188,9 +2254,16 @@ class HiveStateStore:
 
     @contextlib.contextmanager
     def _borrow_existing_exclusive(self, expected_lock_identity: tuple[int, int]):
-        for owner, _pid, _thread, _root, _lock, witness, identity, exclusive in (
-            _EXISTING_STATE_LOCKS.get()
-        ):
+        for (
+            owner,
+            _pid,
+            _thread,
+            _root,
+            _lock,
+            witness,
+            identity,
+            exclusive,
+        ) in _EXISTING_STATE_LOCKS.get():
             if (
                 owner is self
                 and not witness
@@ -2579,7 +2652,7 @@ class _VaultFiles:
             self.lock_node = _vault_node(os.fstat(self.lock_fd))
             self.lock_identity = _fd_identity(self.lock_fd)
             self.lock_mount = _mount_identity(self.lock_fd)
-            self.acquire(fcntl.LOCK_EX)
+            self.acquire(fcntl.LOCK_SH if read_only else fcntl.LOCK_EX)
             self.revalidate_paths()
             if initialize:
                 if not self.lock_created:
@@ -2771,7 +2844,10 @@ class _VaultFiles:
                 try:
                     self.journal_fd = os.open(
                         _VAULT_JOURNAL,
-                        self._access_mode | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                        self._access_mode
+                        | os.O_NOFOLLOW
+                        | os.O_NONBLOCK
+                        | os.O_CLOEXEC,
                         dir_fd=self.root_fd,
                     )
                 except FileNotFoundError as error:
@@ -2825,13 +2901,23 @@ class _VaultFiles:
             )
             raise VaultProtectionError(reason, error_number=error.errno) from error
 
-    def validate(self):
+    def _read_committed(self):
         self.revalidate_paths()
         raw, anchor = self.anchor()
         if anchor["phase"] == "pending":
             raise VaultProtectionError("vault_protection_recovery_required")
-        data = self.journal(anchor)
+        return raw, anchor, self.journal(anchor)
+
+    def validate(self):
+        raw, anchor, data = self._read_committed()
         return raw, data, _validate_committed_vault_journal(anchor, data)
+
+    def require_current(self, expected):
+        """Recheck the live bindings and the exact bytes of a validated journal."""
+        raw, anchor, data = self._read_committed()
+        if raw != expected[0] or data != expected[1]:
+            _validate_committed_vault_journal(anchor, data)
+            raise VaultProtectionError("vault_protection_generation_changed")
 
     def confirm(self):
         before = self.validate()
@@ -2841,17 +2927,8 @@ class _VaultFiles:
             (self.parent_fd, "owner_parent"),
         ):
             _vault_sync(fd, "vault_protection_cold_sync_failed", stage)
-        if self.validate() != before:
-            raise VaultProtectionError("vault_protection_generation_changed")
+        self.require_current(before)
         return before
-
-    def shared(self, expected):
-        # Deliberately non-atomic: a complete fresh comparison follows SH.
-        fcntl.flock(self.lock_fd, fcntl.LOCK_UN)
-        self.locked = False
-        self.acquire(fcntl.LOCK_SH)
-        if self.validate() != expected:
-            raise VaultProtectionError("vault_protection_generation_changed")
 
     def close(self, *, inherited=False):
         lock, self.lock_fd = self.lock_fd, None
@@ -2881,7 +2958,9 @@ _VAULT_ACTIVE = None
 _VAULT_LIFECYCLE_SOURCE = None
 _VAULT_HOST_SOURCES = set()
 _SOURCE_CONTEXT_UNSET = object()
-_VAULT_SOURCE_CONTEXT = ContextVar("vault_source_context", default=_SOURCE_CONTEXT_UNSET)
+_VAULT_SOURCE_CONTEXT = ContextVar(
+    "vault_source_context", default=_SOURCE_CONTEXT_UNSET
+)
 
 
 @contextlib.contextmanager
@@ -2928,8 +3007,10 @@ def _open_lifecycle_source(lifetime):
 def _close_lifecycle_source(lifetime):
     global _VAULT_LIFECYCLE_SOURCE
     with _VAULT_GUARD:
-        if ((_VAULT_LIFECYCLE_SOURCE is not lifetime and lifetime not in _VAULT_HOST_SOURCES)
-                or lifetime.vaults):
+        if (
+            _VAULT_LIFECYCLE_SOURCE is not lifetime
+            and lifetime not in _VAULT_HOST_SOURCES
+        ) or lifetime.vaults:
             raise HiveStateError("lifecycle_source_still_borrowed")
     lifetime._close_source()
     with _VAULT_GUARD:
@@ -2990,8 +3071,7 @@ class _VaultLease:
         with _VAULT_GUARD:
             if self._closed or self._shared.pid != os.getpid():
                 raise VaultProtectionError("vault_protection_checkpoint_invalid")
-            if self._shared.files.validate() != self._shared.expected:
-                raise VaultProtectionError("vault_protection_generation_changed")
+            self._shared.files.require_current(self._shared.expected)
 
     @property
     def record(self):
@@ -3093,16 +3173,14 @@ def _open_vault_checkpoint():
             ):
                 raise HiveStateError("lifecycle_vault_lock_order_violation")
         if _VAULT_ACTIVE is not None:
-            if (
-                _VAULT_ACTIVE.pid != os.getpid()
-                or _VAULT_ACTIVE.files.validate() != _VAULT_ACTIVE.expected
-            ):
+            if _VAULT_ACTIVE.pid != os.getpid():
                 raise VaultProtectionError("vault_protection_generation_changed")
+            _VAULT_ACTIVE.files.require_current(_VAULT_ACTIVE.expected)
             return _VaultLease(_VAULT_ACTIVE, lifetime)
         files = _VaultFiles(read_only=True)
         try:
+            # Keep writers excluded for both durability checks and the lease.
             expected = files.confirm()
-            files.shared(expected)
             _VAULT_ACTIVE = _VaultShared(files, expected, os.getpid())
             return _VaultLease(_VAULT_ACTIVE, lifetime)
         except BaseException:
@@ -3164,7 +3242,9 @@ def _vault_current(records, check_current=None):
             check_current(raw)
 
 
-def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None, check_current=None):
+def _finish_vault_commit(
+    files, pending, data, *, revalidate_predecessor=None, check_current=None
+):
     records = _vault_records(data)
     _vault_current(records, check_current)
     files.revalidate_paths()
@@ -3194,7 +3274,9 @@ def _finish_vault_commit(files, pending, data, *, revalidate_predecessor=None, c
     )
 
 
-def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None, check_current=None):
+def _append_vault_frame(
+    files, before, frame, *, revalidate_predecessor=None, check_current=None
+):
     prefix = b"" if before is None else before[1]
     line = _vault_encode(frame) + b"\n"
     data = prefix + line
@@ -3243,7 +3325,11 @@ def _append_vault_frame(files, before, frame, *, revalidate_predecessor=None, ch
             "vault_protection_append_failed", stage="append", error_number=error.errno
         ) from error
     return _finish_vault_commit(
-        files, pending, data, revalidate_predecessor=revalidate_predecessor, check_current=check_current,
+        files,
+        pending,
+        data,
+        revalidate_predecessor=revalidate_predecessor,
+        check_current=check_current,
     )
 
 
@@ -3304,7 +3390,11 @@ def _append_vault_checkpoint(
         )
         with hold_vault_boot_admission(before[2], frame) as (revalidate, check_current):
             return _append_vault_frame(
-                files, before, frame, revalidate_predecessor=revalidate, check_current=check_current,
+                files,
+                before,
+                frame,
+                revalidate_predecessor=revalidate,
+                check_current=check_current,
             )
 
 
@@ -3325,12 +3415,25 @@ def _validate_committed_vault_journal(anchor, data):
 def _vault_filesystem_uuid(root: Path) -> str:
     try:
         result = subprocess.run(
-            ["/usr/bin/findmnt", "--noheadings", "--output", "UUID", "--target", str(root)],
-            check=True, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-            timeout=5, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            [
+                "/usr/bin/findmnt",
+                "--noheadings",
+                "--output",
+                "UUID",
+                "--target",
+                str(root),
+            ],
+            check=True,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         )
     except (OSError, subprocess.SubprocessError, UnicodeError) as error:
-        raise VaultProtectionError("vault_protection_rebind_filesystem_unavailable") from error
+        raise VaultProtectionError(
+            "vault_protection_rebind_filesystem_unavailable"
+        ) from error
     value = result.stdout.strip()
     if result.stderr or not value or len(value) > 64 or any(c.isspace() for c in value):
         raise VaultProtectionError("vault_protection_rebind_filesystem_unavailable")
@@ -3369,16 +3472,21 @@ def _read_vault_rebind_volume(files, anchor_digest):
     try:
         mount = MountIdentity.from_payload(volume["mount"])
         if (
-            mount.filesystem != "btrfs" or not files.root.is_relative_to(mount.mountpoint)
+            mount.filesystem != "btrfs"
+            or not files.root.is_relative_to(mount.mountpoint)
             or str(UUID(volume["filesystem_uuid"])) != volume["filesystem_uuid"]
         ):
             raise ValueError("invalid vault rebind volume")
     except (TypeError, ValueError, AttributeError, RepositoryError) as error:
-        raise VaultProtectionError("vault_protection_rebind_evidence_invalid") from error
+        raise VaultProtectionError(
+            "vault_protection_rebind_evidence_invalid"
+        ) from error
     return volume, mount
 
 
-def _persist_vault_rebind_volume(files, old_digest, old, target, mount, filesystem_uuid):
+def _persist_vault_rebind_volume(
+    files, old_digest, old, target, mount, filesystem_uuid
+):
     # Keep the older entry across interruption. The volume evidence is not a
     # publication receipt when anchor bytes can recur under legacy writers.
     evidence = {} if old is None else {old_digest: old[0]}
@@ -3399,10 +3507,15 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
     _vault_hash(anchor_digest)
     _vault_hash(record_digest)
     try:
-        if type(filesystem_uuid) is not str or str(UUID(filesystem_uuid)) != filesystem_uuid:
+        if (
+            type(filesystem_uuid) is not str
+            or str(UUID(filesystem_uuid)) != filesystem_uuid
+        ):
             raise ValueError("invalid filesystem UUID")
     except ValueError as error:
-        raise VaultProtectionError("vault_protection_rebind_filesystem_unavailable") from error
+        raise VaultProtectionError(
+            "vault_protection_rebind_filesystem_unavailable"
+        ) from error
     with _exclusive_vault() as files:
         files.revalidate_paths()
         raw, anchor = files._read_anchor()
@@ -3432,7 +3545,9 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
         data = files.journal(rebound)
         records = _validate_committed_vault_journal(anchor, data)
         head = records[-1]["record"]
-        config = _protection_config(base64.b64decode(head["config_bytes_base64"], validate=True))
+        config = _protection_config(
+            base64.b64decode(head["config_bytes_base64"], validate=True)
+        )
         current = _mount_identity(files.root_fd)
         last_volume = _read_vault_rebind_volume(files, anchor_digest)
         if last_volume is None:
@@ -3444,10 +3559,9 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
             )
         else:
             volume, last_mount = last_volume
-            prior_mount_matches = (
-                volume["filesystem_uuid"] == filesystem_uuid
-                and _same_rebind_volume(last_mount, current)
-            )
+            prior_mount_matches = volume[
+                "filesystem_uuid"
+            ] == filesystem_uuid and _same_rebind_volume(last_mount, current)
         if (
             head["kind"] != "accepted_config"
             or not prior_mount_matches
@@ -3462,7 +3576,9 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
             (files.parent_fd, "owner_parent"),
         ):
             _vault_sync(fd, "vault_protection_rebind_sync_failed", stage)
-        evidence_raw = _persist_vault_rebind_volume(files, anchor_digest, last_volume, rebound, current, filesystem_uuid)
+        evidence_raw = _persist_vault_rebind_volume(
+            files, anchor_digest, last_volume, rebound, current, filesystem_uuid
+        )
         files.revalidate_paths()
         if (
             files._read_anchor() != (raw, anchor)
@@ -3475,7 +3591,9 @@ def _rebind_committed_vault_checkpoint(anchor_digest, record_digest, filesystem_
         _vault_set_anchor(files, rebound, "vault_protection_rebind_sync_failed")
         if files.confirm() != (_vault_encode(rebound), data, records):
             raise VaultProtectionError("vault_protection_generation_changed")
-        return VaultProtectionCommit(anchor["lineage_id"], head["revision"], record_digest)
+        return VaultProtectionCommit(
+            anchor["lineage_id"], head["revision"], record_digest
+        )
 
 
 def _recover_vault_checkpoint(expected_pending_digest):
@@ -3510,9 +3628,16 @@ def _recover_vault_checkpoint(expected_pending_digest):
             or records[-1]["record"]["lineage_id"] != pending["lineage_id"]
         ):
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
-        with hold_vault_boot_admission(records[:-1], records[-1]) as (revalidate, check_current):
+        with hold_vault_boot_admission(records[:-1], records[-1]) as (
+            revalidate,
+            check_current,
+        ):
             return _finish_vault_commit(
-                files, pending, data, revalidate_predecessor=revalidate, check_current=check_current,
+                files,
+                pending,
+                data,
+                revalidate_predecessor=revalidate,
+                check_current=check_current,
             )
 
 
@@ -3522,20 +3647,31 @@ def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uu
 
     _vault_hash(expected_pending_digest)
     try:
-        if type(filesystem_uuid) is not str or str(UUID(filesystem_uuid)) != filesystem_uuid:
+        if (
+            type(filesystem_uuid) is not str
+            or str(UUID(filesystem_uuid)) != filesystem_uuid
+        ):
             raise ValueError("invalid filesystem UUID")
     except (TypeError, ValueError) as error:
-        raise VaultProtectionError("vault_protection_rebind_filesystem_unavailable") from error
+        raise VaultProtectionError(
+            "vault_protection_rebind_filesystem_unavailable"
+        ) from error
 
     with _exclusive_vault() as files:
         raw, pending = files._read_anchor()
         base = pending["base"]
-        if pending["phase"] != "pending" or base is None or _vault_digest(raw) != expected_pending_digest:
+        if (
+            pending["phase"] != "pending"
+            or base is None
+            or _vault_digest(raw) != expected_pending_digest
+        ):
             raise VaultProtectionError("vault_protection_cas_conflict")
         nodes = {
             "root_node": _vault_node(os.fstat(files.root_fd)),
             "lock_node": files.lock_node,
-            "journal_node": _vault_node(os.stat(_VAULT_JOURNAL, dir_fd=files.root_fd, follow_symlinks=False)),
+            "journal_node": _vault_node(
+                os.stat(_VAULT_JOURNAL, dir_fd=files.root_fd, follow_symlinks=False)
+            ),
         }
         old_device = pending["root_node"]["device"]
         new_device = nodes["root_node"]["device"]
@@ -3548,28 +3684,41 @@ def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uu
             raise VaultProtectionError("vault_protection_rebind_identity_changed")
         rebound = dict(pending, **nodes)
         data = files.journal(rebound)
-        prefix = data[:base["byte_length"]]
+        prefix = data[: base["byte_length"]]
         if len(prefix) != base["byte_length"]:
             raise VaultProtectionError("vault_protection_recovery_incomplete")
         records = _vault_records(prefix)
         if _vault_head(prefix, records) != base:
             raise VaultProtectionError("vault_protection_checkpoint_invalid")
         predecessor_size = len(_vault_encode(records[-1])) + 1
-        previous = _vault_head(prefix[:-predecessor_size], records[:-1]) if len(records) > 1 else None
+        previous = (
+            _vault_head(prefix[:-predecessor_size], records[:-1])
+            if len(records) > 1
+            else None
+        )
         base_anchor = dict(pending, phase="committed", base=previous, target=base)
         base_digest = _vault_digest(_vault_encode(base_anchor))
         last_volume = _read_vault_rebind_volume(files, base_digest)
-        if last_volume is not None and last_volume[0]["filesystem_uuid"] != filesystem_uuid:
+        if (
+            last_volume is not None
+            and last_volume[0]["filesystem_uuid"] != filesystem_uuid
+        ):
             raise VaultProtectionError("vault_protection_rebind_volume_mismatch")
 
         witness = HiveStateStore(files.root, create=False)
         evidence = {
-            "kind": "vault-pending", "transaction_id": expected_pending_digest.removeprefix("sha256:"),
+            "kind": "vault-pending",
+            "transaction_id": expected_pending_digest.removeprefix("sha256:"),
         }
         evidence_digest = pending["target"]["chain_digest"].removeprefix("sha256:")
-        with witness._lifecycle_witness_lock(create=False) as (witness_root, witness_lock):
+        with witness._lifecycle_witness_lock(create=False) as (
+            witness_root,
+            witness_lock,
+        ):
             if data == prefix:
-                original = witness._lifecycle_witness_read_evidence(**evidence, expected_digest=evidence_digest)
+                original = witness._lifecycle_witness_read_evidence(
+                    **evidence, expected_digest=evidence_digest
+                )
                 if not original.startswith(prefix):
                     raise VaultProtectionError("vault_protection_checkpoint_invalid")
             else:
@@ -3581,11 +3730,17 @@ def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uu
                 or target_records[-1]["record"]["lineage_id"] != pending["lineage_id"]
             ):
                 raise VaultProtectionError("vault_protection_checkpoint_invalid")
-            target = _protection_config(base64.b64decode(target_records[-1]["record"]["config_bytes_base64"], validate=True))
+            target = _protection_config(
+                base64.b64decode(
+                    target_records[-1]["record"]["config_bytes_base64"], validate=True
+                )
+            )
             mount = _mount_identity(files.root_fd)
             if not any(
-                item.identity.device == old_device and files.root.is_relative_to(item.mount.mountpoint)
-                and _same_rebind_volume(item.mount, mount) for item in target.vault_metadata.directories
+                item.identity.device == old_device
+                and files.root.is_relative_to(item.mount.mountpoint)
+                and _same_rebind_volume(item.mount, mount)
+                for item in target.vault_metadata.directories
             ):
                 raise VaultProtectionError("vault_protection_rebind_volume_mismatch")
 
@@ -3593,9 +3748,14 @@ def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uu
                 files.revalidate_paths()
                 witness._verify_lifecycle_witness_lock(witness_root, witness_lock)
                 if (
-                    files._read_anchor() != (raw, pending) or files.journal(rebound) != expected
-                    or any(_mount_identity(fd) != mount for fd in (files.root_fd, witness_root, witness_lock))
-                    or files.lock_mount != mount or files.journal_mount != mount
+                    files._read_anchor() != (raw, pending)
+                    or files.journal(rebound) != expected
+                    or any(
+                        _mount_identity(fd) != mount
+                        for fd in (files.root_fd, witness_root, witness_lock)
+                    )
+                    or files.lock_mount != mount
+                    or files.journal_mount != mount
                     or _vault_filesystem_uuid(files.root) != filesystem_uuid
                 ):
                     raise VaultProtectionError("vault_protection_generation_changed")
@@ -3607,23 +3767,35 @@ def _withdraw_boot_stale_vault_checkpoint(expected_pending_digest, filesystem_uu
                 except HiveStateError as error:
                     if str(error) != "lifecycle_witness_evidence_exists":
                         raise
-            if witness._lifecycle_witness_read_evidence(**evidence, expected_digest=evidence_digest, sync=True) != original:
+            if (
+                witness._lifecycle_witness_read_evidence(
+                    **evidence, expected_digest=evidence_digest, sync=True
+                )
+                != original
+            ):
                 raise VaultProtectionError("vault_protection_checkpoint_invalid")
             revalidate(data)
             if data != prefix:
                 os.ftruncate(files.journal_fd, len(prefix))
-            for fd, stage in ((files.journal_fd, "journal"), (files.root_fd, "owner_directory"),
-                              (files.parent_fd, "owner_parent")):
+            for fd, stage in (
+                (files.journal_fd, "journal"),
+                (files.root_fd, "owner_directory"),
+                (files.parent_fd, "owner_parent"),
+            ):
                 _vault_sync(fd, "vault_protection_withdraw_sync_failed", stage)
             committed = dict(base_anchor, **nodes)
-            volume_raw = _persist_vault_rebind_volume(files, base_digest, last_volume, committed, mount, filesystem_uuid)
+            volume_raw = _persist_vault_rebind_volume(
+                files, base_digest, last_volume, committed, mount, filesystem_uuid
+            )
             revalidate(prefix)
             if os.getxattr(files.root_fd, _VAULT_REBIND_ATTRIBUTE) != volume_raw:
                 raise VaultProtectionError("vault_protection_generation_changed")
             _vault_set_anchor(files, committed, "vault_protection_withdraw_sync_failed")
             if files.confirm() != (_vault_encode(committed), prefix, records):
                 raise VaultProtectionError("vault_protection_generation_changed")
-            return VaultProtectionCommit(committed["lineage_id"], base["revision"], base["record_digest"])
+            return VaultProtectionCommit(
+                committed["lineage_id"], base["revision"], base["record_digest"]
+            )
 
 
 __all__ = [

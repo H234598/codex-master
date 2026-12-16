@@ -489,7 +489,9 @@ def _compile_field(name: str, raw_schema: Any, required: bool) -> FieldDescripto
     return _with_default(field, schema)
 
 
-def compile_input_schema(raw_schema: Any) -> tuple[FieldDescriptor, ...]:
+def compile_input_schema(
+    raw_schema: Any, *, omit_optional: frozenset[str] = frozenset(),
+) -> tuple[FieldDescriptor, ...]:
     schema = _schema_mapping(raw_schema, "input schema")
     _reject_unknown_keywords(schema, _ROOT_KEYWORDS, "input schema")
     if schema.get("type") != "object":
@@ -514,8 +516,19 @@ def compile_input_schema(raw_schema: Any) -> tuple[FieldDescriptor, ...]:
     fields = tuple(
         _compile_field(name, field_schema, name in required)
         for name, field_schema in properties.items()
+        if name in required or name not in omit_optional
     )
     return fields
+
+
+def _compile_controller_fields(name: object, schema: Any) -> tuple[FieldDescriptor, ...]:
+    # The protected MCP requester alone may submit native_assignment. Omitting
+    # that input makes its exact conditional unreachable in the controller.
+    if (name == "agent_assign_write" and isinstance(schema, Mapping)
+            and schema.get("if") == {"required": ["native_assignment"]} and "then" in schema):
+        ordinary = {key: value for key, value in schema.items() if key not in {"if", "then"}}
+        return compile_input_schema(ordinary, omit_optional=frozenset({"native_assignment"}))
+    return compile_input_schema(schema)
 
 
 def compile_catalog(raw_tools: Iterable[Any]) -> tuple[ToolDescriptor, ...]:
@@ -563,7 +576,7 @@ def compile_catalog(raw_tools: Iterable[Any]) -> tuple[ToolDescriptor, ...]:
         fields: tuple[FieldDescriptor, ...] = ()
         schema_error: SchemaError | None = None
         try:
-            fields = compile_input_schema(raw_tool.get("inputSchema"))
+            fields = _compile_controller_fields(exact_name, raw_tool.get("inputSchema"))
         except SchemaError as exc:
             schema_error = exc
 

@@ -1,3 +1,4 @@
+from contextlib import contextmanager, nullcontext
 import os
 from time import monotonic_ns
 
@@ -7,6 +8,59 @@ from the_hive import fleet_openai_canary_boot as boot
 
 
 INVOCATION_ID = "b" * 32
+
+
+def test_regular_gateway_uses_current_boot_and_holds_qualified_units(tmp_path, monkeypatch):
+    boot_id = "220dd9f6-d3bb-430d-82ca-c4cde9e41239"
+    boot_file = tmp_path / "boot_id"
+    boot_file.write_text(boot_id + "\n", encoding="ascii")
+    monkeypatch.setattr(boot, "_BOOT_ID_PATH", boot_file)
+    monkeypatch.setattr(boot.os, "geteuid", lambda: 0)
+    units = tuple(
+        boot.OpenAICanaryInstalledUnit(name, "/usr/lib/systemd/system/" + name, ())
+        for name in (boot._GATEWAY_SOCKET_UNIT, boot._GATEWAY_UNIT)
+    )
+    binding = boot.GatewayRegularBinding(boot_id, "a" * 64)
+    directory = boot.DirectoryIdentity(13, 17, 0o750)
+    deadline = monotonic_ns() + 10**9
+    held = []
+
+    @contextmanager
+    def invocation(unit, substate, expires, *, manager, preparation=None, recover_failed=False):
+        assert expires == deadline and manager is marker
+        assert recover_failed is (unit.name == boot._GATEWAY_UNIT)
+        with nullcontext() if preparation is None else preparation:
+            held.append(unit.name)
+        try:
+            yield boot._BootUnitState(
+                "active", substate, INVOCATION_ID, False,
+                f"HIVE_CONTROL2_GATEWAY={INVOCATION_ID}::1.42",
+            )
+        finally:
+            assert held.pop() == unit.name
+
+    def credential(name, raw, request, expires, target, group):
+        assert name == boot._GATEWAY_CREDENTIAL_SOURCE
+        assert raw == boot.encode_gateway_regular_binding(binding)
+        assert (request, expires, target, group) == ("request", deadline, directory, 23)
+        return nullcontext()
+
+    marker = object()
+    monkeypatch.setattr(boot, "_lease_invocation", invocation)
+    monkeypatch.setattr(boot, "_lease_boot_credential", credential)
+    with boot.lease_regular_gateway(
+        binding, "request", units, directory, 23, deadline_ns=deadline, manager=marker,
+    ) as sender:
+        assert sender == ":1.42"
+        assert held == [unit.name for unit in units]
+    assert held == []
+
+    boot_file.write_text("5539719a-eee8-42a6-8198-b90df6cd928a\n", encoding="ascii")
+    with pytest.raises(boot.CanaryProxyError, match="gateway_regular_attempt_unverified"):
+        with boot.lease_regular_gateway(
+            binding, "request", units, directory, 23, deadline_ns=deadline, manager=marker,
+        ):
+            pytest.fail("a regular gateway must belong to this boot")
 
 
 @pytest.mark.parametrize(
@@ -172,3 +226,50 @@ def test_cleanup_does_not_stop_a_replacement_invocation(monkeypatch):
         with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9) as started:
             assert started is own
     assert observed == ["start"]
+
+
+def test_regular_gateway_replaces_a_failed_invocation_without_resetting_it(monkeypatch):
+    unit = boot.OpenAICanaryInstalledUnit(boot._GATEWAY_UNIT, "/unit", ())
+    original = boot._BootUnitState("failed", "failed", "a" * 32, False)
+    replacement = boot._BootUnitState("active", "running", "b" * 32, False)
+    exited = boot._BootUnitState("failed", "failed", replacement.invocation, False)
+    states = iter((original, original, replacement, exited))
+    actions = []
+    monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
+    monkeypatch.setattr(boot, "_systemctl", lambda _deadline, action, *_: actions.append(action))
+    with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_occupied"):
+        with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9):
+            pytest.fail("the one-shot Boot path accepted a failed predecessor")
+    with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9, recover_failed=True) as started:
+        assert started is replacement
+    assert actions == ["start"]
+
+
+@pytest.mark.parametrize(
+    ("recover_failed", "same_invocation", "job_present", "confirmed", "accepted"),
+    (
+        (True, True, False, True, True),
+        (False, True, False, True, False),
+        (True, False, False, True, False),
+        (True, True, True, True, False),
+        (True, True, False, False, False),
+    ),
+)
+def test_gateway_cleanup_when_failure_is_recorded_during_stop(
+    monkeypatch, recover_failed, same_invocation, job_present, confirmed, accepted,
+):
+    unit = boot.OpenAICanaryInstalledUnit(boot._GATEWAY_UNIT, "/unit", ())
+    started = boot._BootUnitState("active", "running", "a" * 32, False)
+    stopped = boot._BootUnitState(
+        "failed", "failed", ("a" if same_invocation else "b") * 32, job_present,
+    )
+    states = iter((started, stopped))
+    actions = []
+    monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
+    monkeypatch.setattr(boot, "_systemctl", lambda _deadline, action, *_: actions.append(action))
+    if accepted:
+        boot._stop_invocation(unit, started, not confirmed, recover_failed=recover_failed)
+    else:
+        with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_cleanup_unconfirmed"):
+            boot._stop_invocation(unit, started, not confirmed, recover_failed=recover_failed)
+    assert actions == ["stop"]

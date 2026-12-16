@@ -1,16 +1,13 @@
-"""Fail-closed contract for one pool-only Teamleiterin runtime.
-
-This module owns no registry, resolver, credential bytes, filesystem home, or
-broker transport.  It validates the already-resolved selection and requires a
-committed CHPB/2 attestation before a caller may publish runtime inventory.
-"""
+"""Selection and binding checks for a pool-only Teamleiterin runtime."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 from enum import Enum
 import re
 
+from .agent_resolver import REASONING_RANK
 from .fleet_home_broker_protocol import (
     BindingExpectation,
     BrokerCheckpoint,
@@ -22,7 +19,6 @@ from .fleet_home_broker_protocol import (
 from .fleet_registry import (
     AuthKind,
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
-    DYNAMIC_TEAMLEAD_SOL_MODELS,
     FleetAccountV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
@@ -30,6 +26,14 @@ from .fleet_registry import (
     Provider,
     RunnerKind,
     SecretState,
+    is_dynamic_teamlead_sol_model,
+)
+from .selection.model_policy import gpt_model_version
+from .usage_snapshot import (
+    ModelInvocabilityV1,
+    UsageEvidenceV2,
+    current_account_quota,
+    find_model_invocability,
 )
 
 
@@ -162,12 +166,14 @@ def prepare_dynamic_teamlead(
     snapshot: object,
     request: object,
     profile_binding: object,
+    *,
+    allow_sol_revision: bool = False,
 ) -> DynamicTeamleadPlan:
     """Validate already-resolved dynamic Teamleiterin inputs without I/O.
 
     Account choice belongs to existing resolver/routing. This function only
-    verifies its result; it cannot fall back to a series, another account, or
-    another model.
+    verifies its result. Only the regular owner may supply a revision resolved
+    from current capability evidence or an existing managed thread receipt.
     """
 
     if type(snapshot) is not FleetSnapshotV2 or snapshot.schema_version != 2:
@@ -191,16 +197,15 @@ def prepare_dynamic_teamlead(
     ):
         _fail(DynamicTeamleadCode.PROFILE_IDENTITY_MISMATCH)
     if (
-        type(selected.model) is not str
-        or selected.model not in DYNAMIC_TEAMLEAD_SOL_MODELS
+        not is_dynamic_teamlead_sol_model(selected.model)
         or type(selected.reasoning) is not str
         or selected.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
         or principal.class_id != "teamleiterin"
         or principal.lifecycle != "persistent"
         or principal.provider is not Provider.OPENAI_CHATGPT
         or principal.runner is not RunnerKind.CODEX_CLI
-        or type(principal.model) is not str
-        or principal.model != selected.model
+        or not is_dynamic_teamlead_sol_model(principal.model)
+        or (principal.model != selected.model and allow_sol_revision is not True)
         or type(principal.reasoning) is not str
         or principal.reasoning != selected.reasoning
     ):
@@ -209,6 +214,107 @@ def prepare_dynamic_teamlead(
         _fail(DynamicTeamleadCode.RUNTIME_PRINCIPAL_INVALID)
     _eligible_account(account)
     return DynamicTeamleadPlan(selected, binding, principal)
+
+
+def _usable_model_capability(capability: ModelInvocabilityV1) -> bool:
+    return (
+        capability.catalog_visible and capability.meter_visible
+        and capability.runner_invocable and capability.supported_in_api
+    )
+
+
+def _latest_attested_sol(
+    principal: FleetRuntimePrincipalV2, evidence: UsageEvidenceV2, now: datetime,
+) -> str:
+    model = principal.model
+    for row in evidence.model_invocability.capabilities:
+        if (
+            row.account_id != principal.profile_id or row.runner_id != "codex_cli"
+            or not is_dynamic_teamlead_sol_model(row.model_id)
+            or gpt_model_version(row.model_id) <= gpt_model_version(model)
+        ):
+            continue
+        capability = find_model_invocability(
+            evidence, account_id=principal.profile_id, model_id=row.model_id,
+            runner_id="codex_cli", now=now,
+        )
+        if capability is not None and _usable_model_capability(capability):
+            model = row.model_id
+    return model
+
+
+def rank_registered_teamleads(
+    snapshot: FleetSnapshotV2,
+    evidence: UsageEvidenceV2,
+    *,
+    now: datetime,
+    allow_gpt1_sol_probe: bool,
+    prefer_latest_sol: bool = False,
+    resume_model: tuple[str, str] | None = None,
+) -> tuple[DynamicTeamleadPlan, ...]:
+    """Rank existing Sol principals by comparable, fresh weekly account quota."""
+    ranked: list[tuple[float, DynamicTeamleadPlan]] = []
+    for principal in snapshot.runtime_principals:
+        if type(principal) is not FleetRuntimePrincipalV2 or not principal.enabled:
+            continue
+        if resume_model is not None:
+            principal_id, model = resume_model
+            if principal.principal_id != principal_id:
+                continue
+        elif prefer_latest_sol and (principal.profile_id, principal.reasoning) == ("GPT1", "low"):
+            model = _latest_attested_sol(principal, evidence, now)
+        else:
+            model = principal.model
+        try:
+            plan = prepare_dynamic_teamlead(
+                snapshot,
+                DynamicTeamleadRequest(
+                    principal.principal_id, principal.account_id, snapshot.generation,
+                    model, principal.reasoning,
+                ),
+                ProfileBinding(principal.profile_id, principal.credential_binding_id),
+                allow_sol_revision=prefer_latest_sol or resume_model is not None,
+            )
+        except DynamicTeamleadError:
+            continue
+        profile_id = plan.profile_binding.profile_id
+        quota = current_account_quota(evidence, account_id=profile_id, now=now)
+        authorities = tuple(
+            item for item in evidence.pool_authorities if item.account_id == profile_id
+        )
+        if quota is None or len(authorities) != 1:
+            continue
+        authority = authorities[0]
+        effort = REASONING_RANK[plan.request.reasoning]
+        if (
+            authority.provider != "openai"
+            or authority.hive_available is not True
+            or authority.persistent_leadership_eligible is not True
+            or authority.long_running_leadership_eligible is not True
+            or "persistent" not in authority.allowed_lifecycles
+            or "sol" not in authority.allowed_model_families
+            or not (
+                REASONING_RANK.get(authority.reasoning_minimum, float("inf"))
+                <= effort <= REASONING_RANK.get(authority.reasoning_maximum, -1)
+            )
+        ):
+            continue
+        capability = find_model_invocability(
+            evidence, account_id=profile_id, model_id=plan.request.model,
+            runner_id="codex_cli", now=now,
+        )
+        if capability is None:
+            if (
+                profile_id != "GPT1"
+                or not allow_gpt1_sol_probe
+                or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
+            ):
+                continue
+        elif not _usable_model_capability(capability):
+            continue
+        ranked.append((quota.weekly_remaining, plan))
+    ranked.sort(key=lambda entry: (-entry[0], entry[1].principal.principal_id))
+    return tuple(plan for _, plan in ranked)
 
 
 def require_committed_home_attestation(

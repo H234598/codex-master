@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import subprocess
 
 import pytest
@@ -16,6 +16,8 @@ from the_hive.hive.pilot_provisioner import (
     verify_pilot_provisioning,
 )
 from the_hive.hive.runtime import read_hive_runtime_evidence
+from the_hive.hive.principals import Principal, PrincipalRegistry
+from the_hive.hive.state import HiveStateStore
 import the_hive.hive.pilot_provisioner as pilot_provisioner
 
 
@@ -223,6 +225,31 @@ def test_kill_switch_is_an_atomic_safe_config_cutover_before_rollback(
         "raw_output": "not_returned",
     }
     assert not (state_root / "principals.json").exists()
+
+
+def test_legacy_pilot_rollback_preserves_native_assignment_history(tmp_path):
+    repository = make_repository(tmp_path)
+    state_root = tmp_path / "private-state"
+    state = HiveStateStore(state_root)
+    with pilot_provisioner._opened_inputs(repository) as inputs:
+        target_digest = inputs[-2].digest
+    state.replace_json(PurePosixPath("pilot-provisioner.json"), {
+        "schema_version": 1, "phase": "rolled_back", "target_config_digest": target_digest,
+    })
+    registry = PrincipalRegistry(state)
+    registry.create(Principal("godbee-main", "gottbiene", None, "godbee",
+                              "global", None, "active", target_digest, 1))
+    registry.create(Principal("queen-codex-master", "koenigin", "godbee-main", "queen",
+                              "repository", "codex-master", "active", target_digest, 1))
+    registry.register_native_assignment_roles(
+        queen_id="queen-codex-master", repo_id="codex-master",
+        dispatch_id="dispatch-one", agent_id="a1",
+    )
+    protected = (repository / "codex-hive.json", state_root / "principals.json")
+    before = [path.read_bytes() for path in protected]
+    with pytest.raises(PilotProvisionerError, match="pilot_native_assignment_history_present"):
+        rollback_pilot_provisioning(repository_root=repository, state_root=state_root)
+    assert [path.read_bytes() for path in protected] == before
 
 
 @pytest.mark.parametrize(

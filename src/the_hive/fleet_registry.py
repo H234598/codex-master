@@ -7,6 +7,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime
 from enum import Enum
+from hashlib import sha256
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -46,7 +47,8 @@ MAX_RUNTIME_PRINCIPALS = 64
 MAX_AGENTS = 1000
 MAX_SERIES_COUNT = 100
 MAX_GENERATION = 2**63 - 1
-DYNAMIC_TEAMLEAD_SOL_MODELS = frozenset({"gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol"})
+_DYNAMIC_TEAMLEAD_SOL_MODEL = re.compile(r"gpt-[0-9]+(?:\.[0-9]+)*-sol")
+_MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH = 128
 DYNAMIC_TEAMLEAD_REASONING_LEVELS = tuple(
     level
     for level, rank in REASONING_RANK.items()
@@ -1014,7 +1016,7 @@ def _runtime_principal(
     model = _runtime_principal_model(raw["model"], code=code)
     reasoning = raw["reasoning"]
     allowed_reasoning = (
-        DYNAMIC_TEAMLEAD_REASONING_LEVELS if model in DYNAMIC_TEAMLEAD_SOL_MODELS else ("xhigh",)
+        DYNAMIC_TEAMLEAD_REASONING_LEVELS if is_dynamic_teamlead_sol_model(model) else ("xhigh",)
     )
     if type(reasoning) is not str or reasoning not in allowed_reasoning:
         _fail(code)
@@ -1047,10 +1049,19 @@ def _exact_text(value: object, *, expected: str, code: str) -> str:
 def _runtime_principal_model(value: object, *, code: str) -> str:
     # Persisted V2 principals predate the GPT-6 pin. They must remain readable
     # until an explicit registry migration updates their binding.
-    model = _text(value, minimum=1, maximum=len("gpt-5.6-terra"), code=code)
-    if model != "gpt-5.6-terra" and model not in DYNAMIC_TEAMLEAD_SOL_MODELS:
+    model = _text(value, minimum=1, maximum=_MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH, code=code)
+    if model != "gpt-5.6-terra" and not is_dynamic_teamlead_sol_model(model):
         _fail(code)
     return model
+
+
+def is_dynamic_teamlead_sol_model(model: object) -> bool:
+    """Validate the exact model ID carried by the V2 Sol route."""
+    return (
+        type(model) is str
+        and len(model) <= _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH
+        and _DYNAMIC_TEAMLEAD_SOL_MODEL.fullmatch(model) is not None
+    )
 
 
 def _exact_enum(enum: type[Enum], value: object, *, expected: Enum, code: str) -> Any:
@@ -1238,6 +1249,41 @@ def _resolution_evidence_document(
     }
 
 
+def _worker_registry_row(item: FleetDynamicWorkerPrincipalV2) -> dict[str, object]:
+    return {
+        "principal_id": item.principal_id,
+        "ticket_id": item.ticket_id,
+        "ticket_ledger_revision": item.ticket_ledger_revision,
+        "ticket_fence_epoch": item.ticket_fence_epoch,
+        "ticket_resolution_generation": item.ticket_resolution_generation,
+        "ticket_policy_digest": item.ticket_policy_digest,
+        "ticket_policy_generation": item.ticket_policy_generation,
+        "capability_binding_digest": item.capability_binding_digest,
+        "resolution_decision_digest": item.resolution_decision_digest,
+        "resolver_offer_generation": item.resolver_offer_generation,
+        "lease_binding_digest": _lease_binding_reference_to_document(item.lease_binding_reference),
+        "class_id": item.class_id,
+        "lifecycle": item.lifecycle,
+        "model": item.model,
+        "reasoning": item.reasoning,
+        "enabled": item.enabled,
+        "resolution_evidence": _resolution_evidence_document(item.resolution_evidence),
+        "reservation_lease_binding_digest": (
+            None
+            if item.reservation_lease_binding_reference is None
+            else _lease_binding_reference_to_document(item.reservation_lease_binding_reference)
+        ),
+        "reservation_account_binding_digest": None,
+        "reservation_profile_binding_digest": None,
+    }
+
+
+def worker_registry_row_digest(item: FleetDynamicWorkerPrincipalV2) -> str:
+    """Hash the exact persisted Worker row using the Registry's own encoding."""
+    data = json.dumps(_worker_registry_row(item), allow_nan=False, sort_keys=True, separators=(",", ":"))
+    return "sha256:" + sha256(data.encode("ascii")).hexdigest()
+
+
 def fleet_document(
     snapshot: FleetSnapshot | FleetSnapshotV2 | FleetMigrationSnapshot,
 ) -> dict[str, object]:
@@ -1309,38 +1355,7 @@ def fleet_document(
                         "enabled": item.enabled,
                     }
                     if isinstance(item, FleetRuntimePrincipalV2)
-                    else {
-                        "principal_id": item.principal_id,
-                        "ticket_id": item.ticket_id,
-                        "ticket_ledger_revision": item.ticket_ledger_revision,
-                        "ticket_fence_epoch": item.ticket_fence_epoch,
-                        "ticket_resolution_generation": item.ticket_resolution_generation,
-                        "ticket_policy_digest": item.ticket_policy_digest,
-                        "ticket_policy_generation": item.ticket_policy_generation,
-                        "capability_binding_digest": item.capability_binding_digest,
-                        "resolution_decision_digest": item.resolution_decision_digest,
-                        "resolver_offer_generation": item.resolver_offer_generation,
-                        "lease_binding_digest": _lease_binding_reference_to_document(
-                            item.lease_binding_reference
-                        ),
-                        "class_id": item.class_id,
-                        "lifecycle": item.lifecycle,
-                        "model": item.model,
-                        "reasoning": item.reasoning,
-                        "enabled": item.enabled,
-                        "resolution_evidence": _resolution_evidence_document(
-                            item.resolution_evidence
-                        ),
-                        "reservation_lease_binding_digest": (
-                            None
-                            if item.reservation_lease_binding_reference is None
-                            else _lease_binding_reference_to_document(
-                                item.reservation_lease_binding_reference
-                            )
-                        ),
-                        "reservation_account_binding_digest": None,
-                        "reservation_profile_binding_digest": None,
-                    }
+                    else _worker_registry_row(item)
                 )
                 for item in snapshot.runtime_principals
             ],
@@ -1688,6 +1703,10 @@ def _dynamic_worker_from_reservation(
             "reservation_profile_binding_digest": None,
         }
     )
+
+
+def worker_registry_reservation_digest(reservation: WorkerRegistryReservationV2) -> str:
+    return worker_registry_row_digest(_dynamic_worker_from_reservation(reservation))
 
 
 class _DynamicWorkerRegistryOperationV2:

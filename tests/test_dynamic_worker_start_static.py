@@ -117,8 +117,8 @@ def _literal_function_matrix() -> dict[str, str]:
     return value
 
 
-def _test_function_names() -> list[str]:
-    tree = ast.parse(FUNCTION_TEST_PATH.read_text(encoding="utf-8"))
+def _test_function_names(path: Path) -> list[str]:
+    tree = ast.parse(path.read_text(encoding="utf-8"))
     return [
         node.name
         for node in tree.body
@@ -143,6 +143,8 @@ def test_positive_import_and_a3_call_gate_is_exact() -> None:
     assert [(alias.name, alias.asname) for alias in project_import.names] == [
         ("DynamicWorkerPreStartPortV1", None),
         ("PreStartReceiptV1", None),
+        ("SpawnPhase", None),
+        ("compensate_dynamic_worker_not_started", None),
     ]
     assert not [node for node in tree.body if isinstance(node, ast.Import)]
 
@@ -227,12 +229,14 @@ def test_function_matrix_matches_parent_ast_diff_and_callable_ports_exactly() ->
 
     assert inventory == set(matrix)
     assert len(matrix.values()) == len(set(matrix.values()))
-    test_names = _test_function_names()
     for node_id in matrix.values():
         path, separator, function_name = node_id.partition("::")
-        assert path == "tests/test_dynamic_worker_start.py"
+        assert path in {
+            "tests/test_dynamic_worker_start.py",
+            "tests/test_worker_spawn_ledger_store.py",
+        }
         assert separator == "::"
-        assert test_names.count(function_name) == 1
+        assert _test_function_names(FUNCTION_TEST_PATH.with_name(Path(path).name)).count(function_name) == 1
 
 
 def test_public_and_private_values_are_sparse_redacted_and_not_serializable() -> None:

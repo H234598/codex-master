@@ -1,5 +1,5 @@
 #!/usr/bin/python3 -ISB
-"""Root operator entry point for staging an inactive Home Broker V2 release."""
+"""Root operator entry point for Home Broker V2 releases."""
 
 import argparse
 from contextlib import contextmanager
@@ -125,6 +125,46 @@ def _configure_host(
         )
 
 
+def _select_successor(archives, previous_manifest_sha256, expected_manifest_sha256, canary_mcs_pair):
+    with _lease_approved_runtime(archives):
+        from the_hive.fleet_home_broker_successor_v2 import apply_prepared_control_release_successor
+
+        return apply_prepared_control_release_successor(
+            previous_manifest_sha256=previous_manifest_sha256,
+            expected_manifest_sha256=expected_manifest_sha256,
+            canary_mcs_pair=canary_mcs_pair,
+        )
+
+
+def _publish_review(archives, release_sha256, path, expected_review_sha256):
+    if not os.path.isabs(path) or not _SHA256.fullmatch(expected_review_sha256):
+        raise ValueError
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    directory = os.open(path, flags)
+    try:
+        manifest = _read_artifact(directory, "manifest.json", 48_000)
+        if sha256(manifest).hexdigest() != expected_review_sha256:
+            raise ValueError
+        patch = _read_artifact(directory, "review.diff", 48_000)
+    finally:
+        os.close(directory)
+    with _lease_approved_runtime(archives):
+        from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+        from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+
+        with _open_at(None, "/", flags) as root, _lease_system_site_paths(root):
+            from the_hive.fleet_root_system_bus import RootSystemBusError
+            from the_hive.fleet_v1_boot_owner import publish_installed_v1_review
+
+            try:
+                return publish_installed_v1_review(
+                    release_sha256=release_sha256, manifest=manifest, patch=patch,
+                    expected_manifest_sha256=expected_review_sha256,
+                ).assignment_id
+            except RootSystemBusError:
+                raise ValueError from None
+
+
 @contextmanager
 def _operator_receipt():
     """Reserve the original output for JSON and redirect diagnostics until exit."""
@@ -138,14 +178,23 @@ def main():
     parser = argparse.ArgumentParser(prog="the-hive-home-broker-release-v2")
     parser.add_argument(
         "phase",
-        choices=("prepare", "host-prerequisites", "host-install", "host-rollback"),
+        choices=("prepare", "host-prerequisites", "host-install", "host-rollback", "host-successor", "publish-review"),
     )
     parser.add_argument("--artifact-dir", required=True)
     parser.add_argument("--manifest-sha256", required=True)
+    parser.add_argument("--previous-manifest-sha256")
     parser.add_argument("--canary-mcs-pair")
+    parser.add_argument("--review-artifact-dir")
+    parser.add_argument("--review-manifest-sha256")
     args = parser.parse_args()
-    if args.phase != "prepare" and args.canary_mcs_pair is None:
+    if args.phase not in {"prepare", "publish-review"} and args.canary_mcs_pair is None:
         parser.error("--canary-mcs-pair is required for host operations")
+    if (args.phase == "host-successor") != (args.previous_manifest_sha256 is not None):
+        parser.error("--previous-manifest-sha256 is required only for host-successor")
+    if any((value is not None) != (args.phase == "publish-review") for value in (
+        args.review_artifact_dir, args.review_manifest_sha256,
+    )):
+        parser.error("--review-artifact-dir and --review-manifest-sha256 are required only for publish-review")
     if (os.geteuid(), os.getegid()) != (0, 0) or not sys.flags.isolated:
         print(json.dumps({"status": "broker_install_owner_required"}))
         return 1
@@ -166,18 +215,38 @@ def main():
             json.dumps({"status": "broker_install_prepared", "generation": generation})
         )
         return 0
+    if args.phase == "publish-review":
+        with _operator_receipt() as receipt:
+            try:
+                assignment_id = _publish_review(
+                    archives, args.manifest_sha256, args.review_artifact_dir, args.review_manifest_sha256,
+                )
+            except (OSError, ValueError, ImportError, RuntimeError):
+                print(json.dumps({"status": "broker_review_publication_unconfirmed"}), file=receipt)
+                return 1
+            print(json.dumps({
+                "status": "broker_review_published", "assignment_id": assignment_id,
+            }), file=receipt)
+            return 0
 
     rollback = args.phase == "host-rollback"
     prepare_layout = args.phase == "host-prerequisites"
     with _operator_receipt() as receipt:
         try:
-            pins = _configure_host(
-                archives,
-                args.manifest_sha256,
-                args.canary_mcs_pair,
-                rollback=rollback,
-                prepare_layout=prepare_layout,
-            )
+            if args.phase == "host-successor":
+                generation = _select_successor(
+                    archives, args.previous_manifest_sha256, args.manifest_sha256, args.canary_mcs_pair,
+                )
+                print(json.dumps({"status": "broker_install_successor_selected", "generation": generation}), file=receipt)
+                return 0
+            else:
+                pins = _configure_host(
+                    archives,
+                    args.manifest_sha256,
+                    args.canary_mcs_pair,
+                    rollback=rollback,
+                    prepare_layout=prepare_layout,
+                )
         except (OSError, ValueError, ImportError, RuntimeError) as err:
             result = {"status": "broker_install_host_configuration_unconfirmed"}
             reason = str(err)

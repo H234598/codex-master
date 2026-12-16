@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import fcntl
 from hashlib import sha256
 import json
@@ -17,7 +17,7 @@ from the_hive.codex_usage_credential_authority import (
     _StagedV1CanaryAuth,
     _STATE_DIRECTORY_BACKING_ID,
 )
-from the_hive.dynamic_teamlead_a3_registry import _unique_registry_object
+from the_hive.dynamic_teamlead_a3_registry import _decode_pool_snapshot, _unique_registry_object
 from the_hive.fleet_agent_launcher import _check_v2_staged_auth_file
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 from the_hive.fleet_home_broker_install_host_v2 import (
@@ -82,14 +82,19 @@ from the_hive.fleet_legacy_admission_fence import (
 from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, remove_admission_mount
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
+    FleetDynamicWorkerPrincipalV2,
     FleetSnapshot,
+    worker_registry_row_digest,
     build_inventory,
     normalize_fleet_document,
 )
 from the_hive.fleet_registry_v2_migration import (
+    _canonical_bytes,
     RegistryV2MigrationError,
     _validated_prepared,
 )
+from the_hive.worker_spawn_ledger import SpawnPhase
+from the_hive.worker_spawn_ledger_store import _decode_state
 from the_hive.fleet_root_runtime_host import (
     FleetRootRuntimeHost,
     FleetRootRuntimeHostError,
@@ -680,15 +685,71 @@ def _require_protected_v1_stage(root: int, owner: tuple[int, int], stage: dict) 
         raise _InstallStageError(_V1_STAGE_ERROR) from None
 
 
+def _selected_registry_sha256(scope: dict) -> str:
+    (target,) = scope["targets"]
+    path, mode, digest, label = target
+    if (
+        path != f"{_STATE_PATH}/registry.json" or mode != 0o600
+        or type(digest) is not str or re.fullmatch(r"[a-f0-9]{64}", digest) is None
+        or label != _STATE_CONTEXT.encode("ascii").hex()
+    ):
+        raise _InstallStageError(_V1_STAGE_ERROR)
+    return digest
+
+
+def _regular_pool_base_bytes(
+    raw: bytes, selected_sha256: str,
+    read_legacy: Callable[[], FleetSnapshot], read_worker_ledger: Callable[[], bytes],
+) -> bytes:
+    """Reconstruct the committed selection only across confirmed Worker activity."""
+    if sha256(raw).hexdigest() == selected_sha256:
+        return raw
+    snapshot = _decode_pool_snapshot(raw)
+    selected_generation = read_legacy().generation + 1
+    workers = tuple(
+        principal for principal in snapshot.runtime_principals
+        if type(principal) is FleetDynamicWorkerPrincipalV2
+    )
+    selected = replace(
+        snapshot, generation=selected_generation,
+        runtime_principals=tuple(
+            principal for principal in snapshot.runtime_principals
+            if type(principal) is not FleetDynamicWorkerPrincipalV2
+        ),
+    )
+    base = _canonical_bytes(selected)
+    if (
+        snapshot.generation <= selected_generation
+        or sha256(base).hexdigest() != selected_sha256
+        or len({worker.ticket_id for worker in workers}) != len(workers)
+    ):
+        raise _InstallStageError(_V1_STAGE_ERROR)
+
+    ledger = _decode_state(read_worker_ledger())
+    intents = {intent.ticket_id: intent for intent in ledger.registry_intents if intent.principal_digest}
+    tickets = {ticket.ticket_id: ticket for ticket in ledger.tickets}
+    if not intents or any(
+        worker.ticket_id not in intents
+        or intents[worker.ticket_id].principal_digest != worker_registry_row_digest(worker)
+        or tickets[worker.ticket_id].phase not in {
+            SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED, SpawnPhase.RUNNING,
+            SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED, SpawnPhase.QUARANTINED,
+        }
+        for worker in workers
+    ):
+        raise _InstallStageError(_V1_STAGE_ERROR)
+    return base
+
+
 def _require_selected_v1_stage(
     install: int,
     journal: int,
     owner: tuple[int, int],
     release: str,
     boot: str,
-    registry_sha256: str,
+    registry_sha256: str | None,
     stage: dict,
-) -> LegacyFleetSourcePin:
+) -> tuple[LegacyFleetSourcePin, str]:
     """Read the exact Legacy source selected with the protected canary stage."""
     try:
         _require_directory(journal, owner, _identity(os.fstat(journal)), 0o700)
@@ -698,21 +759,23 @@ def _require_selected_v1_stage(
             raise _InstallStageError(_V1_STAGE_ERROR)
         scope = receipt["scope"]
         authority = scope["authority"]
-        registry_target = [
-            f"{_STATE_PATH}/registry.json",
-            0o600,
-            registry_sha256,
-            _STATE_CONTEXT.encode("ascii").hex(),
-        ]
+        selected_sha256 = _selected_registry_sha256(scope)
         if (
             scope["release"] != release
             or authority["boot"] != boot
             or authority["v1_stage"] != stage
-            or scope["targets"] != [registry_target]
+            or (registry_sha256 is not None and registry_sha256 != selected_sha256)
             or _read_pointer_at(install, _CURRENT_POINTER, owner)
             != (release, marker[1])
         ):
             raise _InstallStageError(_V1_STAGE_ERROR)
+        return _legacy_source_from_selection(authority), selected_sha256
+    except (KeyError, OSError, TypeError, ValueError):
+        raise _InstallStageError(_V1_STAGE_ERROR) from None
+
+
+def _legacy_source_from_selection(authority: dict) -> LegacyFleetSourcePin:
+    try:
         source_objects = authority["legacy_source"]["objects"]
         admission_objects = authority["legacy_admission"]["objects"]
         directory, mutation, registry_lock, registry = source_objects

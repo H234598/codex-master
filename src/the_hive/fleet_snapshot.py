@@ -16,6 +16,7 @@ from typing import Any
 
 
 _PROC_VANISHED = object()
+ProtectedHomeObserver = Callable[[Path, tuple[str, ...]], tuple[bool, str | None]]
 
 
 @dataclass(frozen=True, slots=True)
@@ -177,40 +178,51 @@ def _resolved_home_map(agent_homes: Mapping[str, Path]) -> dict[str, str] | None
         return None
 
 
+def _environment_home(
+    pid_dir: Path, env: Mapping[str, str] | None, codex_like: bool,
+    home_by_path: Mapping[str, str],
+) -> tuple[Path | None, bool]:
+    cwd, unavailable = _resolve_proc_cwd(pid_dir)
+    if env is None:
+        # Unreadable Codex identity within a managed home is ambiguous.
+        if unavailable:
+            return None, not codex_like
+        if codex_like and cwd is not None and str(cwd) in home_by_path:
+            return None, False
+        return cwd, True
+    configured_home = env.get("CODEX_HOME", "")
+    if configured_home:
+        if not Path(configured_home).expanduser().is_absolute() and unavailable:
+            return None, not codex_like
+        return _resolve_configured_home(configured_home, cwd), True
+    if unavailable:
+        return None, not codex_like
+    return cwd, True
+
+
 def _process_snapshot(
     pid_dir: Path,
     status: Mapping[str, str],
     env: Mapping[str, str] | None,
     argv: list[str],
     home_by_path: Mapping[str, str],
+    observe_protected_home: ProtectedHomeObserver | None = None,
 ) -> tuple[ProcessSnapshot | None, bool]:
     codex_like = _proc_is_codex_like(status, argv)
-    cwd, unavailable = _resolve_proc_cwd(pid_dir)
+    attested = False
 
-    if env is None:
-        # An unreadable foreign process outside a managed home is normal on a
-        # multi-user host.  Only an unreadable process that could belong to a
-        # managed home makes the complete observation unsafe.
-        if unavailable:
-            return None, not codex_like
-        resolved_home = cwd
-        if (
-            codex_like
-            and resolved_home is not None
-            and str(resolved_home) in home_by_path
-        ):
+    if env is None and codex_like and observe_protected_home is not None:
+        available, observed_home = observe_protected_home(pid_dir, tuple(home_by_path))
+        if not available or (observed_home is not None and observed_home not in home_by_path):
             return None, False
+        if observed_home is None:
+            return None, True
+        resolved_home = Path(observed_home)
+        attested = True
     else:
-        configured_home = env.get("CODEX_HOME", "")
-        if configured_home:
-            configured_path = Path(configured_home).expanduser()
-            if not configured_path.is_absolute() and unavailable:
-                return None, not codex_like
-            resolved_home = _resolve_configured_home(configured_home, cwd)
-        else:
-            if unavailable:
-                return None, not codex_like
-            resolved_home = cwd
+        resolved_home, readable = _environment_home(pid_dir, env, codex_like, home_by_path)
+        if not readable:
+            return None, False
     if resolved_home is None:
         return None, True
     home_key = home_by_path.get(str(resolved_home))
@@ -223,7 +235,7 @@ def _process_snapshot(
         return None, True
     pid = int(pid_text)
     ppid = int(ppid_parts[0]) if ppid_parts and ppid_parts[0].isdigit() else None
-    managed = (
+    managed = attested or (
         bool(env)
         and (env.get("CODEX_AGENT_MCP") == "1" or env.get("THE_HIVE_MCP") == "1")
         and codex_like
@@ -244,6 +256,7 @@ def _process_snapshot(
 def _scan_processes(
     agent_homes: Mapping[str, Path],
     proc_root: Path,
+    observe_protected_home: ProtectedHomeObserver | None,
 ) -> tuple[tuple[ProcessSnapshot, ...], dict[str, tuple[ProcessSnapshot, ...]], bool]:
     try:
         if not proc_root.exists():
@@ -282,6 +295,7 @@ def _scan_processes(
             env,
             argv,
             home_by_path,
+            None if foreign_uid else observe_protected_home,
         )
         if not readable:
             if foreign_uid:
@@ -366,6 +380,7 @@ def create_fleet_snapshot(
     proc_root: Path = Path("/proc"),
     tmux_runner: Callable[..., Any] | None = None,
     created_at: datetime | None = None,
+    observe_protected_home: ProtectedHomeObserver | None = None,
 ) -> FleetSnapshot:
     """Observe all managed homes and tmux sessions exactly once."""
 
@@ -375,7 +390,7 @@ def create_fleet_snapshot(
         processes, processes_by_home, process_available = (), {}, False
     else:
         processes, processes_by_home, process_available = _scan_processes(
-            agent_homes, proc_root
+            agent_homes, proc_root, observe_protected_home
         )
     tmux_sessions, tmux_available = _scan_tmux(agent_sessions, tmux_runner)
     agent_process_map = {

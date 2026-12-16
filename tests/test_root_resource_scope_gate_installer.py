@@ -433,6 +433,231 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     assert _publish(consumer, target_dir, gate) == "already_installed"
 
 
+@pytest.mark.parametrize("case", (
+    "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
+    "code_mode_host", "invalid_code_mode_host", "null_code_mode_host", "unknown_payload_pin",
+    "existing_foreign_unit", "drop_in", "fedora_timeout", "changed_fedora_timeout",
+    "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
+    "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
+    "native_unit_retention_retry", "native_unit_write_retry", "native_unit_same_launch", "native_unit_quoted_launch",
+    "native_unit_unpinned_old_process",
+))
+def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
+    fixture = _fixture(tmp_path)
+    consumer = fixture["consumer"]
+    _prepare_private_root_install(consumer, fixture, monkeypatch)
+    generation, manifest, uid = (fixture[key] for key in ("generation", "manifest_digest", "uid"))
+    stage_base = tmp_path / "native"
+    stage = stage_base / generation
+    gate_dir = tmp_path / "installed-gate"
+    systemd = tmp_path / "systemd"
+    credential = stage / "credentials" / "native-mcp-generation"
+    for path in (gate_dir, systemd, credential.parent):
+        path.mkdir(parents=True)
+    gate = fixture["gate"] if case != "wrong_gate" else b"wrong gate\n"
+    _write(gate_dir / consumer["_GATE_NAME"], gate, 0o755)
+    unit_name = consumer["_NATIVE_UNIT"]
+    raw = (
+        "Type=notify\n"
+        "NotifyAccess=main\n"
+        f"LoadCredential={credential.name}:{credential}\n"
+        f"ExecCondition={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --check-release\n"
+        f"ExecStart={stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start\n"
+        f"Environment=THE_HIVE_NATIVE_OWNER_UID={uid}\n"
+    ).encode()
+    _write(stage / unit_name, raw, 0o644)
+    config = {
+        "version": 1, "uid": uid,
+        "manifest_digest": f"sha256:{'0' * 64 if case == 'wrong_credential' else manifest}",
+        "image": str(stage / "view" / "generations" / generation),
+        "private_origin": str(stage / "private" / "generations" / generation),
+    }
+    if case != "missing_payload":
+        config["native_codex"] = {"path": str(stage / "payload" / "codex"), "sha256": "b" * 64}
+        code_mode_host_pins = {
+            "code_mode_host": "c" * 64,
+            "native_unit_upgrade": "c" * 64,
+            "invalid_code_mode_host": "C" * 64,
+            "null_code_mode_host": None,
+        }
+        if case in code_mode_host_pins:
+            config["native_codex"]["code_mode_host_sha256"] = code_mode_host_pins[case]
+        if case == "unknown_payload_pin":
+            config["native_codex"]["unexpected_sha256"] = "c" * 64
+    _write(credential, json.dumps(config).encode(), 0o400)
+    target = systemd / unit_name
+    if case == "existing_foreign_unit":
+        _write(target, b"foreign unit\n", 0o644)
+    prior_stage = stage_base / ("1" * 40)
+    previous = f"ExecStart={prior_stage}/venv/bin/python3 -I -B -m the_hive.native_mcp_service --managed-start\n".encode()
+    if case == "native_unit_same_launch":
+        previous = raw + b"Environment=OLD_ONLY=yes\n"
+    if case == "native_unit_quoted_launch":
+        previous = raw.replace(b" -I -B ", b' "-I" -B ')
+    previous_pin = None
+    unpinned_old_process = case == "native_unit_unpinned_old_process"
+    if case.startswith("native_unit_") and not unpinned_old_process:
+        _write(target, previous, 0o644)
+        previous_pin = "0" * 64 if case == "native_unit_wrong_predecessor" else hashlib.sha256(previous).hexdigest()
+    fedora_cases = {"fedora_timeout", "changed_fedora_timeout", "extra_fedora_drop_in", "wrong_timeout_mode"}
+    vendor_directory = tmp_path / "vendor"
+    vendor_directory.mkdir()
+    vendor_timeout = vendor_directory / "10-timeout-abort.conf"
+    expected_timeout = b"[Service]\nTimeoutStopFailureMode=abort\n"
+    _write(vendor_timeout, expected_timeout + (b"ExecStart=/bin/false\n" if case == "changed_fedora_timeout" else b""), 0o644)
+    for name, value in {
+        "_TARGET_DIRECTORY": gate_dir, "_NATIVE_UNIT_DIRECTORY": systemd,
+        "_NATIVE_STAGE_DIRECTORY": stage_base,
+        "_FEDORA_SERVICE_TIMEOUT": vendor_timeout,
+        "_FEDORA_SERVICE_TIMEOUT_SHA256": hashlib.sha256(expected_timeout).hexdigest(),
+    }.items():
+        monkeypatch.setitem(consumer, name, value)
+    real_open_directory = consumer["_open_directory_chain"]
+
+    def open_private_directory(path, *, root_protected=False):
+        if root_protected:
+            assert path in {gate_dir, systemd, stage, credential.parent, vendor_directory}
+        return real_open_directory(path)
+
+    monkeypatch.setitem(consumer, "_open_directory_chain", open_private_directory)
+    real_read = consumer["_read_regular_at"]
+    monkeypatch.setitem(consumer, "_read_regular_at", lambda fd, name, **options:
+                        real_read(fd, name, **(options | {"uid": os.getuid()})))
+    if case == "native_unit_retention_retry":
+        original_rename = consumer["_rename_noreplace"]
+        stage_interruptions = []
+
+        def interrupt_retention(directory, source, destination):
+            if destination.startswith(".native-mcp-retained.") and not stage_interruptions:
+                stage_interruptions.append(destination)
+                raise consumer["GateInstallError"]("injected retention failure")
+            original_rename(directory, source, destination)
+
+        monkeypatch.setitem(consumer, "_rename_noreplace", interrupt_retention)
+    if case == "native_unit_write_retry":
+        original_write = consumer["_write_all"]
+        failures = []
+
+        def interrupt_write(fd, value):
+            if not failures:
+                os.write(fd, value[:4])
+                failures.append(True)
+                raise consumer["GateInstallError"]("injected partial write")
+            original_write(fd, value)
+
+        monkeypatch.setitem(consumer, "_write_all", interrupt_write)
+    calls = []
+    if unpinned_old_process:
+        _write(target, raw, 0o644)
+    loaded = previous_pin is not None or unpinned_old_process
+    running_candidate = False
+
+    def manager(*arguments):
+        nonlocal loaded, running_candidate
+        calls.append(arguments)
+        if arguments[0] == "show":
+            load = "loaded" if loaded else "not-found"
+            path = str(target) if loaded else ""
+            drop_in = "/etc/foo.conf" if case == "drop_in" else ""
+            timeout_mode = "terminate"
+            if loaded and case in fedora_cases:
+                drop_in = str(vendor_timeout)
+                timeout_mode = "terminate" if case == "wrong_timeout_mode" else "abort"
+                if case == "extra_fedora_drop_in":
+                    drop_in += " /etc/foo.conf"
+            return (
+                f"LoadState={load}\nFragmentPath={path}\nDropInPaths={drop_in}\n"
+                f"Type=notify\nNotifyAccess=main\nTimeoutStopFailureMode={timeout_mode}\n"
+            )
+        if arguments[0] == "daemon-reload":
+            assert target.read_bytes() == raw
+            loaded = True
+        if arguments[0] == "enable":
+            assert target.read_bytes() == raw
+            assert loaded
+            if case == "enable_failure_retry" and calls.count(arguments) == 1:
+                raise consumer["GateInstallError"]("injected manager failure")
+        if arguments[0] == "restart":
+            if case == "native_unit_restart_failure" and calls.count(arguments) == 1:
+                raise consumer["GateInstallError"]("injected restart failure")
+            running_candidate = True
+        if arguments[0] == "start" and not unpinned_old_process:
+            running_candidate = True
+        if arguments[0] == "is-active":
+            return "active\n"
+        return ""
+
+    monkeypatch.setitem(consumer, "_systemctl", manager)
+    monkeypatch.setitem(consumer, "_native_unit_running_candidate", lambda candidate: candidate == raw and running_candidate)
+    unit_pin = hashlib.sha256(raw).hexdigest() if case != "wrong_unit_pin" else "0" * 64
+
+    def enable():
+        return consumer["_enable_pinned_native_unit"](uid, generation, manifest, unit_pin, previous_sha256=previous_pin)
+
+    if case == "native_unit_upgrade":
+        args = ["--uid", str(uid), "--generation", generation, "--manifest-sha256", manifest,
+                "--enable-native-mcp-unit-sha256", unit_pin, "--expected-native-unit-sha256", previous_pin]
+        assert consumer["main"](args) == 0
+
+    expected_error = {
+        "wrong_unit_pin": "native_unit_stage_pin_mismatch",
+        "wrong_credential": "native_unit_credential_mismatch",
+        "missing_payload": "native_unit_credential_mismatch",
+        "invalid_code_mode_host": "native_unit_credential_mismatch",
+        "null_code_mode_host": "native_unit_credential_mismatch",
+        "unknown_payload_pin": "native_unit_credential_mismatch",
+        "wrong_gate": "native_unit_gate_mismatch",
+        "existing_foreign_unit": "native_unit_installed_mismatch",
+        "drop_in": "native_unit_systemd_untrusted",
+        "changed_fedora_timeout": "native_unit_systemd_untrusted",
+        "extra_fedora_drop_in": "native_unit_systemd_untrusted",
+        "wrong_timeout_mode": "native_unit_systemd_untrusted",
+        "enable_failure_retry": "injected manager failure",
+        "native_unit_wrong_predecessor": "native_unit_predecessor_unverified",
+        "native_unit_restart_failure": "injected restart failure",
+        "native_unit_retention_retry": "injected retention failure",
+        "native_unit_write_retry": "injected partial write",
+        "native_unit_same_launch": "native_unit_predecessor_launch_unchanged",
+        "native_unit_quoted_launch": "native_unit_start_unverified",
+        "native_unit_unpinned_old_process": "native_unit_start_unverified",
+    }.get(case)
+    if expected_error:
+        with pytest.raises(consumer["GateInstallError"], match=expected_error):
+            enable()
+        if not unpinned_old_process:
+            assert ("start", unit_name) not in calls
+        if unpinned_old_process:
+            assert ("start", unit_name) in calls
+            assert ("restart", unit_name) not in calls
+            assert target.read_bytes() == raw
+        elif case == "existing_foreign_unit":
+            assert target.read_bytes() == b"foreign unit\n"
+        elif case in ("native_unit_wrong_predecessor", "native_unit_same_launch", "native_unit_quoted_launch"):
+            assert target.read_bytes() == previous
+            assert ("restart", unit_name) not in calls
+        elif case in ("enable_failure_retry", "native_unit_restart_failure", "native_unit_retention_retry",
+                      "native_unit_write_retry"):
+            if case == "native_unit_write_retry":
+                assert not list(systemd.glob(".native-mcp-pending.*"))
+            assert enable() == "native_unit_enabled_and_active"
+        elif case in fedora_cases:
+            assert target.read_bytes() == raw
+            assert ("enable", "--no-reload", unit_name) not in calls
+        else:
+            assert not target.exists()
+    else:
+        assert enable() == "native_unit_enabled_and_active"
+        assert enable() == "native_unit_enabled_and_active"
+        assert target.read_bytes() == raw
+        assert not list(systemd.glob(".native-mcp-install-*"))
+        if case == "native_unit_upgrade":
+            assert calls.count(("restart", unit_name)) == 1
+    if case in ("native_unit_upgrade", "native_unit_restart_failure", "native_unit_retention_retry", "native_unit_write_retry"):
+        assert not list(systemd.glob(".native-mcp-pending.*"))
+        retained = systemd / f".native-mcp-retained.{previous_pin}"
+        assert retained.read_bytes() == previous
+
+
 def test_root_publisher_preserves_racing_foreign_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

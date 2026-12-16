@@ -255,7 +255,10 @@ def _checkpointed(*, backend=None):
         spawn.SpawnPhase.RUNNING,
         spawn.SpawnPhase.DRAINING,
     ):
-        ticket = _append(spawn, ledger, ticket, phase)
+        ticket = _append(
+            spawn, ledger, ticket, phase,
+            lease_binding=lease if phase is spawn.SpawnPhase.START_GRANTED else None,
+        )
     capsule = _capsule(resume, ticket)
     ticket = ledger.bind_resume_capsule(
         ticket,

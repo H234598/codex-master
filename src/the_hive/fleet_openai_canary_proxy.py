@@ -35,6 +35,8 @@ _HELLO_LIMIT = 65536
 _COPY_SIZE = 16384
 _POLL_MS = 50
 _SETUP_NS = 5_000_000_000
+# A silent tunnel must eventually return its worker to the shared listener.
+_TUNNEL_IDLE_NS = 15 * 60 * 1_000_000_000
 _MAX_DNS_ANSWERS = 16
 _RESOLVER_PATH = "/run/systemd/resolve/io.systemd.Resolve"
 # The manager created the listener in systemd-resolved-varlink.socket.
@@ -468,15 +470,16 @@ class _Direction:
             event = select.POLLIN
         interest[descriptor] = interest.get(descriptor, 0) | event
 
-    def advance(self, ready: dict[int, int]) -> None:
+    def advance(self, ready: dict[int, int]) -> bool:
         if self.eof:
-            return
+            return False
         try:
             if self.pending and self.destination.fileno() in ready:
                 sent = self.destination.send(self.pending)
                 if not sent:
                     raise CanaryProxyError("transport_unavailable")
                 self.pending = self.pending[sent:]
+                return True
             elif not self.pending and self.source.fileno() in ready:
                 self.pending = self.source.recv(_COPY_SIZE)
                 if not self.pending:
@@ -484,12 +487,14 @@ class _Direction:
                     self.destination.shutdown(socket.SHUT_WR)
         except BlockingIOError:
             pass
+        return False
 
 
 def _forward(
     client: socket.socket, outlet: socket.socket, deadline_ns: int, cancelled: Event
 ) -> None:
     directions = (_Direction(client, outlet), _Direction(outlet, client))
+    idle_deadline = monotonic_ns() + _TUNNEL_IDLE_NS
     while not all(direction.eof for direction in directions):
         interest: dict[int, int] = {}
         for direction in directions:
@@ -497,10 +502,11 @@ def _forward(
         poller = select.poll()
         for descriptor, events in interest.items():
             poller.register(descriptor, events)
-        ready = _events(poller, deadline_ns, cancelled)
+        ready = _events(poller, min(deadline_ns, idle_deadline), cancelled)
         for direction in directions:
-            _remaining_ms(deadline_ns, cancelled)
-            direction.advance(ready)
+            _remaining_ms(min(deadline_ns, idle_deadline), cancelled)
+            if direction.advance(ready):
+                idle_deadline = monotonic_ns() + _TUNNEL_IDLE_NS
 
 
 def relay_openai_canary_connection(
@@ -690,21 +696,24 @@ def _socket_network_namespace_cookie(connection: socket.socket) -> int:
 def serve_activated_openai_canary_attempt(
     *,
     expected_agent_namespace_cookie: int,
-    deadline_ns: int,
+    deadline_ns: int | None,
     cancelled: Event,
     ready: Callable[[], None] | None = None,
     stopping: Callable[[], bool] | None = None,
 ) -> None:
-    """Claim the live socket for the independent Boot owner's v1/GPT1 scope."""
+    """Claim the live socket for the qualified v1/GPT1 owner."""
     if (
         type(expected_agent_namespace_cookie) is not int
         or not 1 <= expected_agent_namespace_cookie < 2**64
-        or type(deadline_ns) is not int
+        or (deadline_ns is not None and type(deadline_ns) is not int)
         or type(cancelled) is not Event
     ):
         raise CanaryProxyError("activation_scope_invalid")
+    # A managed listener is stopped by its Root session owner and systemd.
+    # Network setup and cooperative per-connection polling remain bounded.
+    lifetime = (2**63 - 1) if deadline_ns is None else deadline_ns
     try:
-        _remaining_ms(deadline_ns, cancelled)
+        _remaining_ms(lifetime, cancelled)
         with _lease_systemd_activated_socket(OPENAI_CANARY_ACTIVATION_NAME) as listener:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as host:
                 # The relay keeps the host namespace for the bounded upstream.
@@ -718,7 +727,7 @@ def serve_activated_openai_canary_attempt(
                     raise CanaryProxyError("activation_scope_invalid")
             serve_openai_canary_attempt(
                 listener,
-                deadline_ns=deadline_ns,
+                deadline_ns=lifetime,
                 cancelled=cancelled,
                 ready=ready,
                 stopping=stopping,

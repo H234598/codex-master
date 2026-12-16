@@ -642,7 +642,7 @@ def _prepare_agent_start_launch(
                 )
                 _check_v2_home(attested.fd, home_fd, expected.home_directory, pins)
                 selection = validate_agent_start_codex_selection(
-                    envelope.codex_selection
+                    envelope.codex_selection, principal_id=envelope.principal.agent_id,
                 )
                 argv = (
                     expected.executable.path,
@@ -658,7 +658,10 @@ def _prepare_agent_start_launch(
                     "stdio://",
                 )
                 plan = _AgentStartLaunchPlan(
-                    executable_fd, home_fd, argv, envelope.environment.values
+                    executable_fd,
+                    home_fd,
+                    argv,
+                    (*envelope.environment.values, ("PATH", "/usr/bin:/bin")),
                 )
                 entered = True
                 yield plan

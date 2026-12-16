@@ -1,18 +1,25 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+import re
+import stat
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
+from uuid import UUID
 
+from the_hive.dynamic_teamlead import DynamicTeamleadPlan, prepare_dynamic_teamlead
 from the_hive.dynamic_teamlead_coordinator import DynamicTeamleadRegistryOperations
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.fleet_registry import (
     MAX_DOCUMENT_BYTES,
     MAX_GENERATION,
     FleetSnapshotV2,
     fleet_document,
+    is_dynamic_teamlead_sol_model,
     normalize_fleet_document,
 )
 from the_hive.fleet_registry_v2_migration import (
@@ -25,9 +32,70 @@ from the_hive.fleet_root_runtime_host import (
     RootQuiescenceWindow,
 )
 from the_hive.hive.state import HiveStateError, HiveStateStore, _ExistingReadContext
+from the_hive.hive.types import validate_identifier
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
+_MAX_REVIEW_RECORD_BYTES = 32_768
+_MAX_REVIEW_TASK_CHARS = 4_000
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedRootReviewAssignment:
+    assignment_id: str
+    repository_id: str
+    queen_id: str
+    agent_id: str
+    boot_id: str
+    view_sha256: str
+    task: str
+    view_directory: DirectoryIdentity
+
+    def __post_init__(self) -> None:
+        self.validate_scope(
+            assignment_id=self.assignment_id, repository_id=self.repository_id,
+            queen_id=self.queen_id, agent_id=self.agent_id, boot_id=self.boot_id, task=self.task,
+        )
+        if (
+            type(self.view_sha256) is not str
+            or re.fullmatch(r"[a-f0-9]{64}", self.view_sha256) is None
+            or type(self.view_directory) is not DirectoryIdentity
+            or type(self.view_directory.dev) is not int
+            or not 0 <= self.view_directory.dev < 2**64
+            or type(self.view_directory.ino) is not int
+            or not 1 <= self.view_directory.ino < 2**64
+            or self.view_directory.mode != (stat.S_IFDIR | 0o555)
+        ):
+            raise ValueError("review_assignment_content_invalid")
+
+    @staticmethod
+    def validate_scope(
+        *, assignment_id: str, repository_id: str, queen_id: str, agent_id: str, boot_id: str, task: str,
+    ) -> None:
+        for value in (assignment_id, boot_id):
+            if type(value) is not str or str(UUID(value)) != value:
+                raise ValueError("review_assignment_id_invalid")
+        for value in (repository_id, queen_id, agent_id):
+            validate_identifier(value)
+        if type(task) is not str or not task.strip() or "\0" in task or len(task) > _MAX_REVIEW_TASK_CHARS:
+            raise ValueError("review_assignment_content_invalid")
+
+
+def _review_assignment_record(assignment_id: str) -> PurePosixPath:
+    if type(assignment_id) is not str or str(UUID(assignment_id)) != assignment_id:
+        raise ValueError("review_assignment_id_invalid")
+    return PurePosixPath(f"prepared-review-{assignment_id}.json")
+
+
+def _review_submission_record(assignment_id: str) -> PurePosixPath:
+    _review_assignment_record(assignment_id)
+    return PurePosixPath(f"submitted-review-{assignment_id}.json")
+
+
+def _encode_prepared_review(assignment: PreparedRootReviewAssignment) -> bytes:
+    return json.dumps(
+        asdict(assignment), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()
 
 
 class FleetV2RegistryStore(Protocol):
@@ -89,6 +157,31 @@ def _decode_pool_snapshot(raw: bytes) -> FleetSnapshotV2:
     return snapshot
 
 
+def _managed_thread_path(thread_id: str) -> PurePosixPath:
+    if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+        raise ValueError
+    return PurePosixPath(f"managed-thread-{thread_id}.json")
+
+
+def _managed_thread_key(
+    plan: DynamicTeamleadPlan, thread_id: str, repository_id: str, queen_id: str,
+    home: DirectoryIdentity,
+) -> tuple[PurePosixPath, dict[str, object]]:
+    return _managed_thread_path(thread_id), {
+        "schema_version": 1,
+        "thread_id": thread_id,
+        "repository_id": repository_id,
+        "queen_id": queen_id,
+        "principal_id": plan.request.agent_id,
+        "account_id": plan.request.account_id,
+        "profile_id": plan.profile_binding.profile_id,
+        "credential_binding_id": plan.profile_binding.credential_binding_id,
+        "home": {"dev": home.dev, "ino": home.ino, "mode": home.mode},
+        "model": plan.request.model,
+        "reasoning": plan.request.reasoning,
+    }
+
+
 class RootFleetV2RegistryStore:
     """Open one existing Pool-V2 state root supplied by its trusted owner."""
 
@@ -103,6 +196,248 @@ class RootFleetV2RegistryStore:
         return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
+
+    def prepare_review_assignment(
+        self, assignment: PreparedRootReviewAssignment, *, before_create: Callable[[], None],
+        publish_view: Callable[[], None] | None = None,
+    ) -> None:
+        """Publish the immutable preparation before making its view startable."""
+        try:
+            if type(assignment) is not PreparedRootReviewAssignment:
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            raw = _encode_prepared_review(assignment)
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                try:
+                    self._state._replace_private_bytes_locked(
+                        relative, raw, create_only=True, before_create=before_create,
+                    )
+                except HiveStateError as error:
+                    if publish_view is None or str(error) != "state_file_exists":
+                        raise
+                    # Resume publication only for the same unconsumed preparation.
+                    try:
+                        self._state._read_private_bytes_locked(
+                            _review_submission_record(assignment.assignment_id), max_bytes=1024,
+                        )
+                    except HiveStateError as missing:
+                        if str(missing) != "state_not_found":
+                            raise
+                    else:
+                        raise ValueError
+                    if self._state._read_private_bytes_locked(
+                        relative, max_bytes=_MAX_REVIEW_RECORD_BYTES, sync=True,
+                    ) != raw:
+                        raise ValueError
+                    before_create()
+                if publish_view is not None:
+                    publish_view()
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
+
+    def require_prepared_review(
+        self, assignment_id: str, *, repository_id: str, queen_id: str, boot_id: str,
+    ) -> PreparedRootReviewAssignment:
+        """Resolve only a preparation belonging to the authenticated request scope."""
+        try:
+            relative = _review_assignment_record(assignment_id)
+            with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
+                consumed = _review_submission_record(assignment_id)
+                try:
+                    self._state._read_private_bytes_locked(consumed, max_bytes=1024)
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                else:
+                    raise ValueError
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=_MAX_REVIEW_RECORD_BYTES)
+                fields = json.loads(raw, object_pairs_hook=_unique_registry_object)
+                if type(fields) is not dict:
+                    raise ValueError
+                fields["view_directory"] = DirectoryIdentity(**fields["view_directory"])
+                assignment = PreparedRootReviewAssignment(**fields)
+                if (
+                    assignment.assignment_id != assignment_id
+                    or assignment.repository_id != repository_id
+                    or assignment.queen_id != queen_id
+                    or assignment.boot_id != boot_id
+                ):
+                    raise ValueError
+                return assignment
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
+
+    def claim_review_submission(
+        self, assignment: PreparedRootReviewAssignment, *, thread_id: str,
+        before_create: Callable[[], None],
+    ) -> None:
+        """Durably consume the exact preparation before the first turn write."""
+        try:
+            if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            consumed = _review_submission_record(assignment.assignment_id)
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                if self._state._read_private_bytes_locked(
+                    relative, max_bytes=_MAX_REVIEW_RECORD_BYTES,
+                ) != _encode_prepared_review(assignment):
+                    raise ValueError
+                self._state._replace_private_bytes_locked(
+                    consumed, (thread_id + "\n").encode("ascii"),
+                    create_only=True, before_create=before_create,
+                )
+        except (OSError, ValueError, AttributeError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
+
+    def release_unsent_review_submission(
+        self, assignment: PreparedRootReviewAssignment, *, thread_id: str,
+    ) -> None:
+        """Release only a claim the transport owner proved it never sent."""
+        try:
+            if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            consumed = _review_submission_record(assignment.assignment_id)
+            with self._state.existing_pinned_locked(self._lock_identity, exclusive=True):
+                if (
+                    self._state._read_private_bytes_locked(
+                        relative, max_bytes=_MAX_REVIEW_RECORD_BYTES,
+                    ) != _encode_prepared_review(assignment)
+                    or self._state._read_private_bytes_locked(consumed, max_bytes=1024)
+                    != (thread_id + "\n").encode("ascii")
+                ):
+                    raise ValueError
+                self._state._verify_held_existing_locks()
+                self._state._remove_private_bytes_locked(consumed)
+        except (OSError, ValueError, AttributeError):
+            raise RootFleetV2RegistryError("fleet_v2_review_claim_release_unconfirmed") from None
+
+    def publish_review_result(
+        self, assignment: PreparedRootReviewAssignment, *, thread_id: str, turn_id: str, text: str,
+    ) -> None:
+        """Store a terminal review under its exact consumed preparation."""
+        try:
+            if (
+                type(thread_id) is not str or str(UUID(thread_id)) != thread_id
+                or type(turn_id) is not str or not 1 <= len(turn_id) <= 128
+                or type(text) is not str or not text.strip() or len(text.encode()) > 65_536
+            ):
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            consumed = _review_submission_record(assignment.assignment_id)
+            result = PurePosixPath(f"completed-review-{assignment.assignment_id}.json")
+            raw = json.dumps({
+                "schema_version": 1, "assignment_id": assignment.assignment_id,
+                "repository_id": assignment.repository_id, "queen_id": assignment.queen_id,
+                "thread_id": thread_id, "turn_id": turn_id, "text": text,
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            # Keep completed text through concurrent registry operations.
+            with self._state.existing_pinned_locked(self._lock_identity, exclusive=True):
+                if (
+                    self._state._read_private_bytes_locked(
+                        relative, max_bytes=_MAX_REVIEW_RECORD_BYTES,
+                    ) != _encode_prepared_review(assignment)
+                    or self._state._read_private_bytes_locked(consumed, max_bytes=1024)
+                    != (thread_id + "\n").encode("ascii")
+                ):
+                    raise ValueError
+                self._state._replace_private_bytes_locked(result, raw, create_only=True)
+        except (OSError, ValueError, AttributeError):
+            raise RootFleetV2RegistryError("fleet_v2_review_result_unavailable") from None
+
+    def bind_managed_thread(
+        self,
+        plan: DynamicTeamleadPlan,
+        *,
+        thread_id: str,
+        repository_id: str,
+        queen_id: str,
+        home: DirectoryIdentity,
+        before_create: Callable[[], None],
+    ) -> None:
+        """Register a native thread under the confirmed Pool owner and Home."""
+        try:
+            relative, scope = _managed_thread_key(plan, thread_id, repository_id, queen_id, home)
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                snapshot = _decode_pool_snapshot(self._read_bytes())
+                if prepare_dynamic_teamlead(
+                    snapshot, plan.request, plan.profile_binding, allow_sol_revision=True,
+                ) != plan:
+                    raise ValueError
+                payload = json.dumps(
+                    {**scope, "registry_generation": snapshot.generation},
+                    sort_keys=True, separators=(",", ":"), allow_nan=False,
+                ).encode("ascii") + b"\n"
+                try:
+                    previous = self._state._read_private_bytes_locked(
+                        relative, max_bytes=4096, sync=True,
+                    )
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                    self._state._replace_private_bytes_locked(
+                        relative, payload, create_only=True, before_create=before_create,
+                    )
+                else:
+                    if previous != payload:
+                        raise ValueError
+                    before_create()
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
+
+    def managed_resume_model(
+        self, thread_id: str, *, repository_id: str, queen_id: str,
+    ) -> tuple[str, str]:
+        """Find the model to rank, before the full account and Home receipt check."""
+        try:
+            relative = _managed_thread_path(thread_id)
+            with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=4096)
+            record = json.loads(raw, object_pairs_hook=_unique_registry_object)
+            if (
+                type(record) is not dict
+                or type(record.get("schema_version")) is not int or record["schema_version"] != 1
+                or record.get("thread_id") != thread_id
+                or record.get("repository_id") != repository_id or record.get("queen_id") != queen_id
+                or type(record.get("principal_id")) is not str
+                or not is_dynamic_teamlead_sol_model(record.get("model"))
+            ):
+                raise ValueError
+            return record["principal_id"], record["model"]
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
+
+    def require_managed_thread(
+        self, plan: DynamicTeamleadPlan, *, thread_id: str, repository_id: str,
+        queen_id: str, home: DirectoryIdentity,
+    ) -> None:
+        """Verify resume authority against the immutable Root start receipt."""
+        try:
+            relative, scope = _managed_thread_key(plan, thread_id, repository_id, queen_id, home)
+            with self._lease_current_snapshot() as snapshot:
+                if prepare_dynamic_teamlead(
+                    snapshot, plan.request, plan.profile_binding, allow_sol_revision=True,
+                ) != plan:
+                    raise ValueError
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=4096)
+                record = json.loads(raw, object_pairs_hook=_unique_registry_object)
+                if type(record) is not dict:
+                    raise ValueError
+                generation = record.get("registry_generation")
+                if (
+                    type(generation) is not int
+                    or not 1 <= generation <= snapshot.generation
+                    or record != {**scope, "registry_generation": generation}
+                ):
+                    raise ValueError
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_managed_thread_binding_invalid") from None
 
     def initialize_migrated_snapshot(
         self,

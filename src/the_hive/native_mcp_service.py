@@ -1,0 +1,364 @@
+"""Root service boundary for the protected MCP and native witness listeners."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager, ExitStack
+import ctypes
+from dataclasses import dataclass
+import errno
+import fcntl
+import json
+import os
+from pathlib import Path
+import pwd
+import signal
+import socket
+import stat
+import sys
+
+from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
+from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
+from the_hive.native_codex_payload import (
+    hold_root_native_codex,
+    verify_root_code_mode_host,
+)
+from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
+from the_hive.native_original import NativeBindingError
+from the_hive.native_owner_witness import (
+    DelegatedNativeG5Slice, _G5_CONTROLLERS, _open_witness_cgroup, _read_kernel_membership,
+    require_native_mcp_peer_pidfd,
+)
+from the_hive.native_witness_supervisor import NativeWitnessSupervisor
+
+ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
+_SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
+_SERVICE_CONFIG_MAX_BYTES = 16 * 1024
+
+
+def _managed_g5_slice(uid: int) -> str:
+    if type(uid) is not int or not 0 < uid < 2**32 - 1:
+        raise NativeBindingError("native_mcp_service_uid")
+    return f"/user.slice/user-{uid}.slice/user@{uid}.service/the.slice/the-hive.slice"
+
+
+@contextmanager
+def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
+    # Startup is single-threaded here. Publish the traversable directory in one
+    # syscall, then restore the private service mask before opening the lock.
+    previous_umask = os.umask(0o022)
+    try:
+        directory.mkdir(mode=0o755, exist_ok=True)
+    except OSError as exc:
+        raise NativeBindingError("native_mcp_service_socket_directory") from exc
+    finally:
+        os.umask(previous_umask)
+    try:
+        directory_fd = os.open(
+            directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+        )
+    except OSError as exc:
+        raise NativeBindingError("native_mcp_service_socket_directory") from exc
+    try:
+        base = os.fstat(directory_fd)
+        if base.st_uid != 0 or base.st_mode & 0o022 or not base.st_mode & stat.S_IXOTH:
+            raise NativeBindingError("native_mcp_service_socket_directory")
+        descriptor = os.open(
+            ".native-mcp-owner.lock",
+            os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            0o600,
+            dir_fd=directory_fd,
+        )
+        try:
+            info = os.fstat(descriptor)
+            if (not stat.S_ISREG(info.st_mode) or info.st_uid != 0
+                    or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) != 0o600):
+                raise NativeBindingError("native_mcp_service_socket_lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError as exc:
+                raise NativeBindingError("native_mcp_service_socket_busy") from exc
+            yield
+        finally:
+            os.close(descriptor)
+    finally:
+        os.close(directory_fd)
+
+
+def _reclaim_stale_native_listener(path: Path) -> None:
+    try:
+        original = path.lstat()
+    except FileNotFoundError:
+        return
+    if not stat.S_ISSOCK(original.st_mode) or original.st_uid != 0:
+        raise NativeBindingError("native_mcp_service_socket_occupied")
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as probe:
+        if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
+            raise NativeBindingError("native_mcp_service_socket_occupied")
+    if not os.path.samestat(original, path.lstat()):
+        raise NativeBindingError("native_mcp_service_socket_changed")
+    path.unlink()
+
+
+@contextmanager
+def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[socket.socket]:
+    _reclaim_stale_native_listener(path)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        if witness:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        listener.bind(str(path))
+        original = path.lstat()
+        try:
+            os.chown(path, 0, gid, follow_symlinks=False)
+            path.chmod(0o660)
+            listener.listen(32)
+            yield listener
+        finally:
+            try:
+                observed = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if os.path.samestat(original, observed):
+                    path.unlink()
+
+
+def _notify_ready(*, managed: bool = False) -> None:
+    address = os.environ.get("NOTIFY_SOCKET")
+    if address is None:
+        if managed:
+            raise NativeBindingError("native_mcp_service_notify_address")
+        return
+    if address.startswith("@"):
+        address = "\0" + address[1:]
+    elif not address.startswith("/"):
+        raise NativeBindingError("native_mcp_service_notify_address")
+    barrier = ctypes.CDLL("libsystemd.so.0").sd_notify_barrier
+    barrier.argtypes = [ctypes.c_int, ctypes.c_uint64]
+    barrier.restype = ctypes.c_int
+    with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as channel:
+        channel.settimeout(1)
+        channel.sendto(b"READY=1", address)
+    if barrier(0, 5_000_000) <= 0:
+        raise NativeBindingError("native_mcp_service_notify_unacknowledged")
+
+
+def serve_native_mcp_supervisor(
+    *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
+    native_codex: tuple[Path, str] | None = None,
+    hold_release: Callable[[], AbstractContextManager[object]] | None = None,
+) -> int:
+    """Serve the fixed Linux endpoints for one root-approved existing owner."""
+    if os.geteuid() != 0 or not sys.flags.isolated:
+        raise NativeBindingError("native_mcp_service_root")
+    scope = _managed_g5_slice(uid)
+    require_native_mcp_peer_pidfd()
+    account = pwd.getpwuid(uid)
+    if account.pw_uid != uid or account.pw_gid <= 0 or not Path(account.pw_dir).is_absolute():
+        raise NativeBindingError("native_mcp_service_account")
+    with ExitStack() as held, ExitStack() as startup:
+        if hold_release is not None:
+            startup.enter_context(hold_release())
+        payload = (held.enter_context(hold_root_native_codex(*native_codex))
+                   if native_codex is not None else None)
+        descriptor = held.enter_context(_open_witness_cgroup(scope))
+        _controllers = set(_read_kernel_membership(descriptor, "cgroup.controllers", 4096).split())
+        if not _G5_CONTROLLERS <= _controllers:
+            raise NativeBindingError("native_mcp_service_g5_controllers")
+        launch = held.enter_context(prepare_protected_mcp_launcher(
+            image=image, private_origin=private_origin, manifest_digest=manifest_digest,
+            native_codex=payload,
+            uid=uid, gid=account.pw_gid, groups=(), environment={
+                "HOME": account.pw_dir, "USER": account.pw_name, "LOGNAME": account.pw_name,
+                "XDG_RUNTIME_DIR": f"/run/user/{uid}",
+            },
+        ))
+        held.enter_context(_hold_native_listener_owner(ROOT_MCP_SOCKET.parent))
+        witness = held.enter_context(_root_service_listener(ROOT_WITNESS_SOCKET, gid=account.pw_gid,
+                                                            witness=True))
+        ingress = held.enter_context(_root_service_listener(ROOT_MCP_SOCKET, gid=account.pw_gid,
+                                                            witness=False))
+        supervisor = held.enter_context(NativeWitnessSupervisor(witness))
+        supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
+                                    launch=launch)
+        stop = False
+
+        def request_stop(*_) -> None:
+            nonlocal stop
+            stop = True
+
+        for event in (signal.SIGTERM, signal.SIGINT):
+            previous = signal.signal(event, request_stop)
+            held.callback(signal.signal, event, previous)
+        _notify_ready(managed=hold_release is not None)
+        startup.close()
+        while not stop:
+            supervisor.step(1)
+    return 0
+
+
+def _unique_service_config_pairs(pairs):
+    values = {}
+    for key, value in pairs:
+        if key in values:
+            raise NativeBindingError("native_mcp_service_config_duplicate")
+        values[key] = value
+    return values
+
+
+@dataclass(frozen=True)
+class NativeServiceGeneration:
+    image: Path
+    private_origin: Path
+    manifest_digest: str
+    uid: int
+    native_codex: tuple[Path, str]
+    code_mode_host_sha256: str | None = None
+
+
+def _service_config_invalid() -> NativeBindingError:
+    return NativeBindingError("native_mcp_service_config_invalid")
+
+
+def _service_config_path(value: object) -> Path:
+    if type(value) is not str or len(value) > 4096 or not value.isprintable():
+        raise _service_config_invalid()
+    path = Path(value)
+    if not path.is_absolute() or path.as_posix() != value or ".." in path.parts or path == Path("/"):
+        raise _service_config_invalid()
+    return path
+
+
+def _service_config_digest(value: object) -> str:
+    if type(value) is not str or len(value) != 64 or any(bit not in "0123456789abcdef" for bit in value):
+        raise _service_config_invalid()
+    return value
+
+
+def _decode_service_config(raw: bytes) -> dict:
+    if not 0 < len(raw) <= _SERVICE_CONFIG_MAX_BYTES:
+        raise _service_config_invalid()
+    try:
+        config = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_service_config_pairs)
+    except (UnicodeError, ValueError, RecursionError) as error:
+        raise _service_config_invalid() from error
+    if type(config) is not dict or set(config) != {
+        "version", "uid", "image", "private_origin", "manifest_digest", "native_codex",
+    } or type(config["version"]) is not int or config["version"] != 1:
+        raise _service_config_invalid()
+    return config
+
+
+def _parse_service_config(raw: bytes) -> NativeServiceGeneration:
+    config = _decode_service_config(raw)
+    manifest = config["manifest_digest"]
+    if type(manifest) is not str or not manifest.startswith("sha256:"):
+        raise _service_config_invalid()
+    _service_config_digest(manifest[len("sha256:"):])
+    payload = config["native_codex"]
+    if (
+        type(payload) is not dict
+        or set(payload) - {"code_mode_host_sha256"} != {"path", "sha256"}
+    ):
+        raise _service_config_invalid()
+    uid = config["uid"]
+    _managed_g5_slice(uid)
+    image = _service_config_path(config["image"])
+    origin = _service_config_path(config["private_origin"])
+    if image == origin or image in origin.parents or origin in image.parents:
+        raise _service_config_invalid()
+    return NativeServiceGeneration(
+        image=image,
+        private_origin=origin,
+        manifest_digest=manifest,
+        uid=uid,
+        native_codex=(_service_config_path(payload["path"]), _service_config_digest(payload["sha256"])),
+        code_mode_host_sha256=(
+            _service_config_digest(payload["code_mode_host_sha256"])
+            if "code_mode_host_sha256" in payload else None
+        ),
+    )
+
+
+def _read_service_credential(directory: Path) -> bytes:
+    def private(info: os.stat_result) -> bool:
+        return info.st_uid == 0 and not info.st_mode & 0o022
+
+    dfd = os.open(directory, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW)
+    try:
+        if not private(os.fstat(dfd)):
+            raise NativeBindingError("native_mcp_service_config_directory")
+        fd = os.open(
+            _SERVICE_CONFIG_CREDENTIAL,
+            os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+            dir_fd=dfd,
+        )
+        with os.fdopen(fd, "rb") as credential:
+            before = os.fstat(credential.fileno())
+            if not (private(before) and stat.S_ISREG(before.st_mode) and before.st_nlink == 1
+                    and 0 < before.st_size <= _SERVICE_CONFIG_MAX_BYTES):
+                raise NativeBindingError("native_mcp_service_config_file")
+            raw = credential.read(_SERVICE_CONFIG_MAX_BYTES + 1)
+            after = os.fstat(credential.fileno())
+            if (len(raw) != before.st_size or before.st_size != after.st_size
+                    or before.st_mtime_ns != after.st_mtime_ns
+                    or before.st_ctime_ns != after.st_ctime_ns):
+                raise NativeBindingError("native_mcp_service_config_changed")
+            return raw
+    finally:
+        os.close(dfd)
+
+
+def _current_release_guard(
+    generation: NativeServiceGeneration,
+) -> Callable[[], AbstractContextManager[object]]:
+    stage = Path(sys.prefix).parent
+    revision = generation.image.name
+    if stage.name != revision or generation.image != stage / "view" / "generations" / revision:
+        raise NativeBindingError("native_mcp_service_stage_pin")
+    if generation.native_codex[0] != stage / "payload" / "codex":
+        raise NativeBindingError("native_mcp_service_stage_pin")
+    loader = stage / "loader"
+    if not Path(__file__).resolve().is_relative_to(loader / "src"):
+        raise NativeBindingError("native_mcp_service_stage_pin")
+    layout = attest_supervised_mcp_release(loader, generation.manifest_digest)
+    member = "bin/install-the-hive-resource-scope-gate"
+    installer: dict = {"__name__": "_hive_native_release_owner"}
+    exec(compile(layout.read_attested_file(member), str(loader / member), "exec"), installer)
+    hold_gate = installer["_hold_current_native_gate"]
+    return lambda: hold_gate(generation.uid, revision, generation.manifest_digest.removeprefix("sha256:"))
+
+
+def main() -> int:
+    # ExecStart must use the root-owned installed interpreter and its isolated
+    # module search, not a user-provided Python source or a CLI override.
+    arguments = sys.argv[1:]
+    if arguments not in ([], ["--check-release"], ["--managed-start"]) or os.geteuid() != 0 or not sys.flags.isolated:
+        raise NativeBindingError("native_mcp_service_root")
+    directory = Path(os.environ.get("CREDENTIALS_DIRECTORY", ""))
+    if not directory.is_absolute() or ".." in directory.parts:
+        raise NativeBindingError("native_mcp_service_config_directory")
+    generation = _parse_service_config(_read_service_credential(directory))
+    if os.environ.get("THE_HIVE_NATIVE_OWNER_UID") != str(generation.uid):
+        raise NativeBindingError("native_mcp_service_config_owner_mismatch")
+    if generation.code_mode_host_sha256 is not None:
+        verify_root_code_mode_host(
+            generation.native_codex[0], generation.code_mode_host_sha256,
+        )
+    guard = _current_release_guard(generation) if arguments else None
+    if arguments == ["--check-release"] and guard is not None:
+        with guard():
+            pass
+        return 0
+    return serve_native_mcp_supervisor(
+        image=generation.image,
+        private_origin=generation.private_origin,
+        manifest_digest=generation.manifest_digest,
+        uid=generation.uid,
+        native_codex=generation.native_codex,
+        **({"hold_release": guard} if guard is not None else {}),
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

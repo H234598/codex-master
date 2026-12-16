@@ -94,7 +94,7 @@ def _planner_input() -> dict[str, object]:
     }
 
 
-def _admission(*, dispatch_id: str = "dispatch-one") -> AdmissionRecord:
+def _admission(*, dispatch_id: str = "dispatch-one", admitted_at: datetime = NOW) -> AdmissionRecord:
     planned = create_admission(
         admission_id="admission-one", request_id="request-one",
         dispatch_id=dispatch_id, workpackage_id="workpackage-one",
@@ -110,19 +110,19 @@ def _admission(*, dispatch_id: str = "dispatch-one") -> AdmissionRecord:
             ),
         ),
         lease_context=LeaseBinding("claimed", "lease-one"),
-        priority=AdmissionPriority("DP1", "selection"), now=NOW,
+        priority=AdmissionPriority("DP1", "selection"), now=admitted_at,
     )
     store = AdmissionStore()
-    reserved = store.reserve(planned, now=NOW)
+    reserved = store.reserve(planned, now=admitted_at)
     checking = store.begin_revalidation(
-        reserved.admission_id, expected_revision=reserved.revision, now=NOW
+        reserved.admission_id, expected_revision=reserved.revision, now=admitted_at
     )
     admitted = store.complete_revalidation(
         checking.admission_id, expected_revision=checking.revision,
-        valid=True, now=NOW,
+        valid=True, now=admitted_at,
     )
     return store.begin_execution(
-        admitted.admission_id, expected_revision=admitted.revision, now=NOW
+        admitted.admission_id, expected_revision=admitted.revision, now=admitted_at
     )
 
 
@@ -146,7 +146,7 @@ class _AdmissionBridgeSimulation:
         )
 
 
-def _invoke(control: HiveControlPlaneStore, admission: AdmissionRecord):
+def _invoke(control: HiveControlPlaneStore, admission: AdmissionRecord, **kwargs):
     return server.dispatch_server_hive_assignment(
         control_plane=control, queen_id="queen-codex-master",
         workpackage=_workpackage(), intent=_intent(), grant=_grant(),
@@ -156,7 +156,7 @@ def _invoke(control: HiveControlPlaneStore, admission: AdmissionRecord):
         lease_context=LeaseBinding("claimed", "lease-one"),
         budget_key="standard", expected_usage_micro=1,
         priority=AdmissionPriority("DP1", "selection"),
-        pool_authority_reader=lambda: object(), now=NOW,
+        pool_authority_reader=lambda: object(), now=NOW, **kwargs,
     )
 
 
@@ -203,3 +203,50 @@ def test_server_composer_rejects_mismatched_admission_and_duplicate_resume(
 
     with pytest.raises(HiveWorkDispatcherError, match="duplicate_hive_work_dispatch"):
         _invoke(control, _admission())
+
+
+@pytest.mark.parametrize("case", ["match", "wrong_dispatch", "expired"])
+def test_server_composer_binds_the_native_effect_to_the_persisted_assignment(
+    tmp_path, monkeypatch, case,
+) -> None:
+    """Preparing a native launch must not bypass the stored assignment binding."""
+    now = datetime.now(timezone.utc)
+    admission = _admission(
+        dispatch_id="dispatch-other" if case == "wrong_dispatch" else "dispatch-one",
+        admitted_at=NOW if case == "expired" else now,
+    )
+    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "hive-state"))
+    control.initialize_task9(now=NOW)
+    def bridge(**kwargs):
+        assert kwargs["authority_capability"] == "hive.task.execute"
+        return _AdmissionBridgeSimulation(admission)
+
+    monkeypatch.setattr(server, "_build_server_hive_assignment_execution_bridge", bridge)
+    starts = []
+
+    def effect(admission, lease, **options):
+        starts.append((admission.dispatch_id, lease["lease_id"], options))
+        return {"status": "started"}
+
+    monkeypatch.setattr(server, "_start_admitted_native_codex_assignment", effect)
+    identity = tmp_path.stat()
+    target = server._NativeCodexAssignmentTarget(
+        "agent-one", "account-key", "gpt-primary", (identity.st_dev, identity.st_ino),
+        server.WorktreeBinding(
+            "repo:1:2", tmp_path, tmp_path / "common.git",
+            identity.st_dev, identity.st_ino, 1,
+        ),
+        "a" * 64,
+    )
+    result = _invoke(control, admission, native_start=server._NativeCodexAssignmentStart(
+        target=target, prompt="Bound canary", reasoning_effort="high",
+    ))
+    if case != "match":
+        assert result == {"allowed": False, "reason_code": "pool_execution_unavailable"}
+        assert not starts
+    else:
+        assert result == {"status": "started"}
+        assert starts == [("dispatch-one", "lease-one", {
+            "target": target, "prompt": "Bound canary", "reasoning_effort": "high",
+            "agent_class": "spezialistin", "enter_effect": None,
+        })]

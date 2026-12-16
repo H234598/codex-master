@@ -1,10 +1,12 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
-from contextlib import ExitStack, contextmanager
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 import fcntl
 from hashlib import sha256
+import json
 import os
 import stat
 
@@ -16,7 +18,11 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.dynamic_teamlead_a3_registry import _REGISTRY_PATH
+from the_hive.dynamic_teamlead_a3_registry import (
+    PreparedRootReviewAssignment,
+    _REGISTRY_PATH,
+    _unique_registry_object,
+)
 from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _StagedV1CanaryAuth,
@@ -26,24 +32,27 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadSourceV2,
     encode_control_release_v2,
 )
-from the_hive.fleet_home_broker_install_host_v2 import _lease_parent
+from the_hive.fleet_home_broker_install_host_v2 import _lease_masked_units, _lease_parent
 from the_hive.fleet_home_broker_install_stage_v2 import (
     _DIRECTORY_FLAGS as _INSTALL_DIRECTORY_FLAGS,
     _ControlReleaseHostAsset,
     _ControlReleaseHostAssetPin,
     _InstallStageError,
     _attest_active_control_release_with_systemd_archive,
+    _attest_host_asset_projection,
     _install_host_asset_projection,
     _open_at,
     _read_host_asset_pin,
 )
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_home_broker_selection_v2 import (
     _lease_legacy_source,
+    _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
     _v1_stage_scope,
 )
-from the_hive.fleet_registry import MAX_DOCUMENT_BYTES
+from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetSnapshot, FleetSnapshotV2
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     qualify_openai_canary_boot_units,
@@ -55,14 +64,19 @@ from the_hive.fleet_legacy_admission_fence import (
 )
 from the_hive.fleet_v1_admission_mount import LegacyAdmissionMountError, publish_admission_mount
 from the_hive.fleet_v1_boot_preparation import (
+    RegularV1Preparation,
     _SELINUX_CONTEXT,
     _decode,
     encode_v1_boot_preparation,
     legacy_admission_identity,
+    read_regular_v1_preparation,
     read_v1_boot_preparation,
+    regular_v1_preparation_name,
     v1_boot_inputs_sha256,
 )
-from the_hive.usage_snapshot import UsageEvidenceV2, current_account_quota
+from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
 
 
 @contextmanager
@@ -70,7 +84,7 @@ def _require_installed_v1_selection(
     pid1_root: int,
     release: str,
     boot: str,
-    registry_sha256: str,
+    registry_sha256: str | None,
     stage: dict,
     *,
     publish: bool = False,
@@ -89,7 +103,7 @@ def _require_installed_v1_selection(
                 _open_at(install, name, _INSTALL_DIRECTORY_FLAGS)
             )
             fcntl.flock(receipts, fcntl.LOCK_SH | fcntl.LOCK_NB)
-            legacy = _require_selected_v1_stage(
+            legacy, selected_sha256 = _require_selected_v1_stage(
                 install, receipts, owner, release, boot, registry_sha256, stage
             )
             read_legacy_source, admission_fd = locked.enter_context(
@@ -99,13 +113,32 @@ def _require_installed_v1_selection(
         except (OSError, _InstallStageError, LegacyAdmissionFenceError):
             root._fail("control2_boot_activation_selection_mismatch")
 
-        def verify_legacy_source() -> None:
+        def verify_legacy_source() -> FleetSnapshot:
             try:
-                read_legacy_source()
+                return read_legacy_source()
             except _InstallStageError:
                 root._fail("control2_boot_activation_selection_mismatch")
 
-        yield verify_legacy_source, legacy, admission_fd
+        yield verify_legacy_source, legacy, admission_fd, selected_sha256
+
+
+def _regular_pool_snapshot(
+    registry: root.RootFleetV2RegistryStore,
+    raw: bytes,
+    selected_sha256: str,
+    read_legacy: Callable[[], FleetSnapshot],
+    *,
+    error_code: str,
+) -> FleetSnapshotV2:
+    """Keep the original pool authority and admit only journaled Worker rows."""
+    try:
+        _regular_pool_base_bytes(
+            raw, selected_sha256, read_legacy,
+            lambda: registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+        )
+        return root._decode_pool_snapshot(raw)
+    except (OSError, ValueError, RecursionError, _InstallStageError):
+        root._fail(error_code)
 
 
 @contextmanager
@@ -134,6 +167,16 @@ def _lease_matching_activation_registry(
         yield
 
 
+def _require_pid1_state_owner(pid1_state: int, owner: journal._InstallJournalOwner) -> None:
+    state = os.fstat(pid1_state)
+    lock = os.stat(".hive-state.lock", dir_fd=pid1_state, follow_symlinks=False)
+    if (
+        (state.st_dev, state.st_ino) != owner.root_identity
+        or (lock.st_dev, lock.st_ino) != owner.lock_identity
+    ):
+        root._fail("control2_boot_activation_invalid")
+
+
 def prepare_installed_v1_boot(
     *,
     host: root.FleetRootRuntimeHost,
@@ -157,6 +200,74 @@ def prepare_installed_v1_boot(
     here. PID1 may load the installed unit definitions to expose their paths.
     Publication rechecks the selected stage under the shared install lock.
     """
+    started = root._pid1_now(deadline_ns)
+    wall_time = datetime.now(UTC)
+    quota = current_account_quota(usage, account_id="GPT1", now=wall_time)
+    if (
+        quota is None
+        or deadline_ns - started
+        >= (quota.expires_at - wall_time).total_seconds() * 10**9
+    ):
+        root._fail("control2_boot_activation_invalid")
+    require_gateway_socket_peer(queen_mcp_peer)
+    binding, inputs = _qualify_installed_v1(
+        host=host, owner=owner, expected_manifest_sha256=expected_manifest_sha256,
+        activation_id=activation_id, pending=pending, home_parent=home_parent,
+        profile=profile, staged_auth=staged_auth, queen_mcp_peer=queen_mcp_peer,
+        broker_group=broker_group, vendor_drop_in=vendor_drop_in, deadline_ns=deadline_ns,
+    )
+    inputs.update(deadline_ns=deadline_ns, mcp_peer=asdict(queen_mcp_peer))
+    root._installed_boot_participants(inputs)
+    completed = replace(binding, preparation_sha256=v1_boot_inputs_sha256(inputs))
+    approved = sha256(
+        journal._activation_journal_bytes(owner, completed, consumed=False)
+    ).hexdigest()
+    return completed, approved, encode_v1_boot_preparation(approved, inputs)
+
+
+def prepare_installed_v1_regular(
+    *,
+    host: root.FleetRootRuntimeHost,
+    owner: journal._InstallJournalOwner,
+    expected_manifest_sha256: str,
+    preparation_id: str,
+    pending: PendingStartBinding,
+    home_parent: root.DirectoryIdentity,
+    profile: ProfileBinding,
+    staged_auth: _StagedV1CanaryAuth,
+    broker_group: int,
+    vendor_drop_in: _ControlReleaseHostAsset | None,
+    deadline_ns: int,
+) -> bytes:
+    """Prepare the selected Home and installed release for later live Queen requests."""
+    binding, inputs = _qualify_installed_v1(
+        host=host, owner=owner, expected_manifest_sha256=expected_manifest_sha256,
+        activation_id=preparation_id, pending=pending, home_parent=home_parent,
+        profile=profile, staged_auth=staged_auth, queen_mcp_peer=None,
+        broker_group=broker_group, vendor_drop_in=vendor_drop_in, deadline_ns=deadline_ns,
+    )
+    root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
+    return RegularV1Preparation(
+        preparation_id, binding.boot_id, expected_manifest_sha256, binding.principal_id,
+        binding.registry_sha256, inputs,
+    ).encode()
+
+
+def _qualify_installed_v1(
+    *,
+    host: root.FleetRootRuntimeHost,
+    owner: journal._InstallJournalOwner,
+    expected_manifest_sha256: str,
+    activation_id: str,
+    pending: PendingStartBinding,
+    home_parent: root.DirectoryIdentity,
+    profile: ProfileBinding,
+    staged_auth: _StagedV1CanaryAuth,
+    queen_mcp_peer: GatewaySocketPeer | None,
+    broker_group: int,
+    vendor_drop_in: _ControlReleaseHostAsset | None,
+    deadline_ns: int,
+) -> tuple[journal._V1ActivationBinding, dict]:
     if (
         (os.geteuid(), os.getegid()) != (0, 0)
         or type(host) is not root.FleetRootRuntimeHost
@@ -167,15 +278,7 @@ def prepare_installed_v1_boot(
         or not 0 < broker_group < 2**32 - 1
     ):
         root._fail("control2_boot_activation_invalid")
-    started = root._pid1_now(deadline_ns)
-    wall_time = datetime.now(UTC)
-    quota = current_account_quota(usage, account_id="GPT1", now=wall_time)
-    if (
-        quota is None
-        or deadline_ns - started
-        >= (quota.expires_at - wall_time).total_seconds() * 10**9
-    ):
-        root._fail("control2_boot_activation_invalid")
+    root._pid1_now(deadline_ns)
     if type(staged_auth) is not _StagedV1CanaryAuth or staged_auth.home != pending.home:
         root._fail("control2_boot_activation_invalid")
     try:
@@ -205,10 +308,12 @@ def prepare_installed_v1_boot(
         if item.participant is root.RootHostParticipant.RUNNER_UNITS
     )
 
-    journal._V2InstallActivationJournal(root._V1_BOOT_STATE_ROOT, owner=owner)
+    journal._validate_owner(owner)
     registry = root.RootFleetV2RegistryStore(
         root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity
     )
+    if registry._state._root_identity != owner.root_identity:
+        root._fail("control2_boot_activation_invalid")
     with registry._lease_current_snapshot() as snapshot:
         raw_registry = registry._read_bytes()
         if (
@@ -217,7 +322,6 @@ def prepare_installed_v1_boot(
         ):
             root._fail("control2_activation_selection_mismatch")
         registry._state._verify_held_existing_locks()
-    require_gateway_socket_peer(queen_mcp_peer)
     executable = root._validate_executable_pin(pending.executable)
     if (
         pending.identity.agent_id != pending.logical_principal_id
@@ -237,7 +341,7 @@ def prepare_installed_v1_boot(
             "usr/lib/the-hive-home-broker",
             root._DIRECTORY_FLAGS,
         ) as installed,
-        process.lease_pidfd(queen_mcp_peer.pid) as peer,
+        (process.lease_pidfd(queen_mcp_peer.pid) if queen_mcp_peer is not None else nullcontext()) as peer,
         root._RootAgentStartAttempt._lease_native_system_bus() as bus,
         root._lease_installed_v1_home_parent(pid1_root, pending, home_parent),
         root._lease_installed_v1_runtime(pid1_root, broker_group) as (_, runtime),
@@ -257,29 +361,37 @@ def prepare_installed_v1_boot(
             release != pending.release
             or boot != root._control2_boot_id()
             or executable.path == release.launcher_path
-            or root.pidfs_identity(peer)
-            != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode)
         ):
             root._fail("control2_boot_activation_invalid")
         with _require_installed_v1_selection(
             pid1_root,
             expected_manifest_sha256,
             boot,
-            sha256(raw_registry).hexdigest(),
+            sha256(raw_registry).hexdigest() if queen_mcp_peer is not None else None,
             selected_stage,
-        ) as (_, legacy, _):
+        ) as (read_legacy, legacy, _, selected_sha256):
             legacy_admission = legacy.admission_lock_identity + legacy.owner
-        with (
-            process.lease_proc_root() as proc_root,
-            process.lease_proc_pid(proc_root, queen_mcp_peer.pid) as proc,
-        ):
-            credentials = process.read_pid1_start_proc(proc)
-            if (credentials.effective_uid, credentials.effective_gid) != (
-                queen_mcp_peer.uid,
-                queen_mcp_peer.gid,
-            ):
+            if queen_mcp_peer is None:
+                with registry._lease_current_snapshot() as current:
+                    if registry._read_bytes() != raw_registry or current != snapshot:
+                        root._fail("control2_regular_preparation_invalid")
+                    _regular_pool_snapshot(
+                        registry, raw_registry, selected_sha256, read_legacy,
+                        error_code="control2_regular_preparation_invalid",
+                    )
+        if queen_mcp_peer is not None:
+            if root.pidfs_identity(peer) != (queen_mcp_peer.pidfs_device, queen_mcp_peer.pidfs_inode):
                 root._fail("control2_boot_activation_invalid")
-        root._require_control2_pidfd(peer, queen_mcp_peer.pid)
+            with (
+                process.lease_proc_root() as proc_root,
+                process.lease_proc_pid(proc_root, queen_mcp_peer.pid) as proc,
+            ):
+                credentials = process.read_pid1_start_proc(proc)
+                if (credentials.effective_uid, credentials.effective_gid) != (
+                    queen_mcp_peer.uid, queen_mcp_peer.gid,
+                ):
+                    root._fail("control2_boot_activation_invalid")
+            root._require_control2_pidfd(peer, queen_mcp_peer.pid)
         with process._lease(
             root._openat2,
             pid1_root,
@@ -362,12 +474,18 @@ def prepare_installed_v1_boot(
             release,
             initial.host_generation,
             snapshot.generation,
-            sha256(raw_registry).hexdigest(),
+            selected_sha256,
             pending.logical_principal_id,
         )
-        plan = root._read_approved_v1_pool_plan(
-            registry, binding, profile, deadline_ns=deadline_ns
-        )
+        if queen_mcp_peer is None:
+            with registry._lease_current_snapshot() as current:
+                if current != snapshot or registry._read_bytes() != raw_registry:
+                    root._fail("control2_regular_preparation_invalid")
+                plan = root._prepare_selected_v1_plan(current, binding.principal_id, profile)
+        else:
+            plan = root._read_approved_v1_pool_plan(
+                registry, binding, profile, deadline_ns=deadline_ns
+            )
         if (
             pending.codex_selection
             != root.AgentStartCodexSelection(plan.request.model, plan.request.reasoning)
@@ -385,7 +503,6 @@ def prepare_installed_v1_boot(
             "participants": {
                 item.participant.value: item.generation for item in participants
             },
-            "deadline_ns": deadline_ns,
             "state_root_identity": owner.root_identity,
             "state_lock_identity": owner.lock_identity,
             "legacy_admission": legacy_admission,
@@ -394,7 +511,6 @@ def prepare_installed_v1_boot(
             "credential_binding_id": profile.credential_binding_id,
             "staged_auth_sha256": staged_auth.auth_sha256,
             "backend_account_sha256": staged_auth.account_sha256,
-            "mcp_peer": asdict(queen_mcp_peer),
             "home_parent": asdict(home_parent),
             "home": asdict(pending.home),
             "identity": asdict(pending.identity),
@@ -403,14 +519,323 @@ def prepare_installed_v1_boot(
             "executable_mode": mode,
             "files": [asdict(pins[path]) for path in sorted(paths)],
         }
-        root._installed_boot_participants(inputs)
-        completed = replace(binding, preparation_sha256=v1_boot_inputs_sha256(inputs))
-        approved = sha256(
-            journal._activation_journal_bytes(owner, completed, consumed=False)
-        ).hexdigest()
-        root._require_control2_pidfd(peer, queen_mcp_peer.pid)
+        if queen_mcp_peer is not None:
+            root._require_control2_pidfd(peer, queen_mcp_peer.pid)
         root._pid1_now(deadline_ns)
-        return completed, approved, encode_v1_boot_preparation(approved, inputs)
+        return binding, inputs
+
+
+def publish_installed_v1_regular(
+    *,
+    owner: journal._InstallJournalOwner,
+    preparation: bytes,
+    expected_preparation_sha256: str,
+    expected_previous_sha256: str | None = None,
+) -> _ControlReleaseHostAssetPin:
+    """Publish the approved regular scope while the selected pool and fence are held."""
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or type(owner) is not journal._InstallJournalOwner
+        or owner.uid != 0
+        or type(preparation) is not bytes
+        or sha256(preparation).hexdigest() != expected_preparation_sha256
+        or (expected_previous_sha256 is not None and (
+            type(expected_previous_sha256) is not str
+            or root._UNIT_FILE_SHA256.fullmatch(expected_previous_sha256) is None
+        ))
+    ):
+        root._fail("control2_regular_preparation_invalid")
+    scope = RegularV1Preparation.decode(preparation)
+    inputs = scope.inputs
+    root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
+    try:
+        identity = root.BrokerIdentity(**inputs["identity"])
+        profile = ProfileCredentialBinding("GPT1", inputs["credential_binding_id"])
+        staged = _StagedV1CanaryAuth(
+            profile, root.DirectoryIdentity(**inputs["home"]), identity.mcs_pair,
+            inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+        )
+        selected_stage = _v1_stage_scope(staged, profile, identity.mcs_pair)
+        if (
+            scope.principal_id != identity.agent_id
+            or inputs["state_root_identity"] != list(owner.root_identity)
+            or inputs["state_lock_identity"] != list(owner.lock_identity)
+        ):
+            raise ValueError
+    except (KeyError, TypeError, ValueError, _InstallStageError):
+        root._fail("control2_regular_preparation_invalid")
+
+    registry = root.RootFleetV2RegistryStore(
+        root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity,
+    )
+    if registry._state._root_identity != owner.root_identity:
+        root._fail("control2_regular_preparation_invalid")
+    process = root._NativePid1ProcessOperations()
+    with (
+        process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS) as pid1_root,
+        process._lease(
+            root._openat2, pid1_root, str(root._V1_BOOT_STATE_ROOT).removeprefix("/"),
+            root._DIRECTORY_FLAGS,
+        ) as pid1_state,
+        process._lease(root._openat2, pid1_root, root._POOL_USAGE_DIRECTORY, root._DIRECTORY_FLAGS) as usage_fd,
+        root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]) as (runtime_fd, runtime),
+        _require_installed_v1_selection(
+            pid1_root, scope.release_sha256, scope.boot_id, scope.registry_sha256,
+            selected_stage, publish=True,
+        ) as (verify_legacy_source, legacy, admission_fd, _),
+        registry._state.existing_pinned_locked(owner.lock_identity, exclusive=True, nonblocking=True),
+    ):
+        _require_pid1_state_owner(pid1_state, owner)
+        _check_pool_start_directory(usage_fd, legacy.owner[0], inputs["broker_group"])
+        raw_registry = registry._read_bytes()
+        if (
+            scope.boot_id != root._read_pid1_unit_boot_id(pid1_root)
+            or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
+            or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
+        ):
+            root._fail("control2_regular_preparation_invalid")
+        root._prepare_selected_v1_plan(
+            _regular_pool_snapshot(
+                registry, raw_registry, scope.registry_sha256, verify_legacy_source,
+                error_code="control2_regular_preparation_invalid",
+            ),
+            scope.principal_id,
+            ProfileBinding(profile.profile_id, profile.binding_id),
+        )
+        previous = read_regular_v1_preparation(pid1_root, boot_id=scope.boot_id, release_sha256=scope.release_sha256)
+        previous_bytes = None if previous is None else previous.encode()
+        if previous_bytes != preparation and (
+            None if previous_bytes is None else sha256(previous_bytes).hexdigest()
+        ) != expected_previous_sha256:
+            root._fail("control2_regular_preparation_changed")
+        # A regular authorization uses the existing legacy admission fence. It
+        # never reads, consumes, or changes the one-use Boot journal or witness.
+        verify_legacy_source()
+        try:
+            publish_admission_mount(runtime_fd, admission_fd, legacy_admission_identity(inputs))
+        except LegacyAdmissionMountError:
+            root._fail("control2_regular_preparation_invalid")
+        name = regular_v1_preparation_name(scope.release_sha256)
+        asset = _ControlReleaseHostAsset(
+            f"/run/{name}", ReleasePayloadSourceV2(name, 0o400, preparation), _SELINUX_CONTEXT,
+        )
+
+        def verify_publication(*_args: object) -> None:
+            registry._state._verify_held_existing_locks()
+            if registry._read_bytes() != raw_registry:
+                root._fail("control2_regular_preparation_invalid")
+            verify_legacy_source()
+
+        if previous_bytes is not None and previous_bytes != preparation:
+            return _replace_regular_preparation(
+                pid1_root, identity.mcs_pair, asset, previous_bytes,
+                expected_preparation_sha256, verify_publication,
+            )
+        (published,) = _install_host_asset_projection(
+            pid1_root, (asset,), (0, 0), before_publication=verify_publication,
+        )
+        return published
+
+
+def _replace_regular_preparation(
+    root_fd: int,
+    mcs_pair: str,
+    asset: _ControlReleaseHostAsset,
+    previous: bytes,
+    next_digest: str,
+    verify_publication: Callable[[], None],
+) -> _ControlReleaseHostAssetPin:
+    """Publish the new bytes atomically under the existing masked-unit window."""
+    owner = (0, 0)
+    previous_asset = replace(asset, member=replace(asset.member, data=previous))
+    staged_name = f".the-hive-regular-v1-{next_digest}.next"
+    staged_asset = replace(asset, target=f"/run/{staged_name}")
+    with (
+        _lease_masked_units(root_fd, owner, mcs_pair) as require_masks,
+        _lease_parent(root_fd, asset.target, owner) as (directory, final_name),
+    ):
+        prior = _read_host_asset_pin(root_fd, previous_asset, owner)
+        (staged,) = _install_host_asset_projection(root_fd, (staged_asset,), owner)
+        verify_publication()
+        require_masks()
+        if (
+            _read_host_asset_pin(root_fd, previous_asset, owner) != prior
+            or _read_host_asset_pin(root_fd, staged_asset, owner) != staged
+        ):
+            root._fail("control2_regular_preparation_changed")
+        os.replace(staged_name, final_name, src_dir_fd=directory, dst_dir_fd=directory)
+        os.fsync(directory)
+        published = _read_host_asset_pin(root_fd, asset, owner)
+        if published.identity != staged.identity:
+            root._fail("control2_regular_preparation_changed")
+        return published
+
+
+def publish_installed_v1_review(
+    *,
+    release_sha256: str,
+    manifest: bytes,
+    patch: bytes,
+    expected_manifest_sha256: str,
+) -> PreparedRootReviewAssignment:
+    """Bind the install owner's approved committed diff to the running v1 release."""
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0)
+        or type(manifest) is not bytes
+        or type(patch) is not bytes
+        or not 1 <= len(manifest) <= 48_000
+        or not 1 <= len(patch) <= 48_000
+        or sha256(manifest).hexdigest() != expected_manifest_sha256
+    ):
+        root._fail("root_review_project_input_invalid")
+    try:
+        fields = json.loads(manifest, object_pairs_hook=_unique_registry_object)
+        if (
+            type(fields) is not dict
+            or fields["release_sha256"] != release_sha256
+            or fields["diff_sha256"] != sha256(patch).hexdigest()
+        ):
+            raise ValueError
+        patch.decode("utf-8")
+    except (ValueError, KeyError, RecursionError):
+        root._fail("root_review_project_input_invalid")
+
+    process = root._NativePid1ProcessOperations()
+    with ExitStack() as held:
+        pid1_root = held.enter_context(
+            process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS)
+        )
+        boot_id = root._read_pid1_unit_boot_id(pid1_root)
+        scope = read_regular_v1_preparation(pid1_root, boot_id=boot_id, release_sha256=release_sha256)
+        if scope is None or fields.get("boot_id") != boot_id or fields.get("agent_id") != scope.principal_id:
+            root._fail("root_review_assignment_unavailable")
+        inputs = scope.inputs
+        root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
+        owner = journal._InstallJournalOwner(
+            0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"]),
+        )
+        registry = root.RootFleetV2RegistryStore(
+            root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity,
+        )
+        identity = root.BrokerIdentity(**inputs["identity"])
+        profile = ProfileCredentialBinding("GPT1", inputs["credential_binding_id"])
+        staged = _StagedV1CanaryAuth(
+            profile, root.DirectoryIdentity(**inputs["home"]), identity.mcs_pair,
+            inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+        )
+        runtime_fd, runtime = held.enter_context(
+            root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"])
+        )
+        verify_legacy_source, legacy, _, _ = held.enter_context(
+            _require_installed_v1_selection(
+                pid1_root, release_sha256, boot_id, scope.registry_sha256,
+                _v1_stage_scope(staged, profile, identity.mcs_pair),
+            )
+        )
+        pid1_state = held.enter_context(process._lease(
+            root._openat2, pid1_root, str(root._V1_BOOT_STATE_ROOT).removeprefix("/"),
+            root._DIRECTORY_FLAGS,
+        ))
+
+        def verify_scope() -> None:
+            _require_pid1_state_owner(pid1_state, owner)
+            raw_registry = registry._read_bytes()
+            if (
+                scope.principal_id != identity.agent_id
+                or registry._state._root_identity != owner.root_identity
+                or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
+                or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
+                or root._read_pid1_unit_boot_id(pid1_root) != boot_id
+                or read_regular_v1_preparation(pid1_root, boot_id=boot_id, release_sha256=release_sha256) != scope
+            ):
+                root._fail("root_review_assignment_unavailable")
+            _regular_pool_snapshot(
+                registry, raw_registry, scope.registry_sha256, verify_legacy_source,
+                error_code="root_review_assignment_unavailable",
+            )
+            verify_legacy_source()
+
+        return _publish_review_projection(
+            runtime_fd, registry, identity.mcs_pair, fields, manifest, patch, verify_scope,
+        )
+
+
+def _publish_review_projection(
+    runtime_fd: int,
+    registry: root.RootFleetV2RegistryStore,
+    mcs_pair: str,
+    manifest_fields: dict,
+    manifest: bytes,
+    patch: bytes,
+    verify_scope: Callable[[], None],
+) -> PreparedRootReviewAssignment:
+    root.agent_unit_name_for_mcs(mcs_pair)
+    try:
+        scope = {
+            key: manifest_fields[key]
+            for key in ("assignment_id", "repository_id", "queen_id", "agent_id", "boot_id", "task")
+        }
+        PreparedRootReviewAssignment.validate_scope(**scope)
+    except (KeyError, ValueError):
+        root._fail("root_review_assignment_unavailable")
+    final = f"review-view-{mcs_pair}"
+    staged = f".review-view-{scope['assignment_id']}"
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+    assets = tuple(
+        _ControlReleaseHostAsset("/" + name, ReleasePayloadSourceV2(name, 0o444, data), label)
+        for name, data in (("manifest.json", manifest), ("review.diff", patch))
+    )
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with ExitStack() as held:
+        private = held.enter_context(root._lease_root_review_evidence(runtime_fd, create=True))
+        try:
+            directory = held.enter_context(_open_at(runtime_fd, final, flags))
+            parent, source = runtime_fd, final
+        except FileNotFoundError:
+            try:
+                os.mkdir(staged, 0o700, dir_fd=private)
+            except FileExistsError:
+                pass
+            directory = held.enter_context(_open_at(private, staged, flags))
+            parent, source = private, staged
+        if source == staged:
+            _install_host_asset_projection(directory, assets, (0, 0))
+            if os.getxattr(directory, "security.selinux").rstrip(b"\0") != label:
+                os.setxattr(directory, "security.selinux", label + b"\0")
+            # Dynamic users read this Root-owned bind under the exact review MCS label.
+            os.fchmod(directory, 0o555)  # nosec B103
+            os.fsync(directory)
+            os.fsync(private)
+            os.fsync(runtime_fd)
+        info = os.fstat(directory)
+        assignment = PreparedRootReviewAssignment(
+            **scope, view_sha256=sha256(manifest).hexdigest(),
+            view_directory=root.DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
+        )
+
+        def verify_projection() -> None:
+            verify_scope()
+            named = os.stat(source, dir_fd=parent, follow_symlinks=False)
+            with _open_at(directory, ".", flags) as scan:
+                entries = set(os.listdir(scan))
+            if (
+                root.DirectoryIdentity(named.st_dev, named.st_ino, named.st_mode) != assignment.view_directory
+                or os.getxattr(directory, "security.selinux").rstrip(b"\0") != label
+                or entries != {"manifest.json", "review.diff"}
+            ):
+                root._fail("root_review_project_view_unbound")
+            _attest_host_asset_projection(directory, assets)
+
+        def publish() -> None:
+            verify_projection()
+            if source == staged:
+                LocalFleetHomeV2Filesystem().rename_noreplace_between_at(private, staged, runtime_fd, final)
+                os.fsync(private)
+            os.fsync(runtime_fd)
+            root._verify_root_review_view(runtime_fd, mcs_pair, assignment)
+
+        registry.prepare_review_assignment(assignment, before_create=verify_projection, publish_view=publish)
+        return assignment
 
 
 def publish_installed_v1_boot(
@@ -488,18 +913,15 @@ def publish_installed_v1_boot(
             binding.registry_sha256,
             selected_stage,
             publish=True,
-        ) as (verify_legacy_source, legacy, admission_fd),
+        ) as (verify_legacy_source, legacy, admission_fd, _),
         _lease_matching_activation_registry(store, owner, binding),
     ):
-        state_info = os.fstat(pid1_state)
-        lock_info = os.stat(".hive-state.lock", dir_fd=pid1_state, follow_symlinks=False)
+        _require_pid1_state_owner(pid1_state, owner)
         if (
             binding.boot_id != root._read_pid1_unit_boot_id(pid1_root)
             or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
             or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
             or root.pidfs_identity(peer_fd) != (peer.pidfs_device, peer.pidfs_inode)
-            or (state_info.st_dev, state_info.st_ino) != owner.root_identity
-            or (lock_info.st_dev, lock_info.st_ino) != owner.lock_identity
         ):
             root._fail("control2_boot_activation_invalid")
         try:

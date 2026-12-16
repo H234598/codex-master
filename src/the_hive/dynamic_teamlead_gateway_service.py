@@ -1,4 +1,6 @@
-"""Systemd Gateway for one approved MCP to Root Control2 exchange."""
+"""Systemd Gateway between the supervised Queen and the Root Control2 service."""
+
+from __future__ import annotations
 
 from contextlib import closing
 from dataclasses import dataclass
@@ -8,16 +10,32 @@ import re
 import select
 import socket
 from time import monotonic_ns
-from typing import NoReturn
+from typing import TYPE_CHECKING, NoReturn
+
+if TYPE_CHECKING:
+    import dbus
 
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
+    _ACKNOWLEDGED,
     _CREDENTIALS,
+    _MODEL_READY,
+    _MODEL_REQUEST,
+    _REGULAR_REQUEST_BUDGET_NS,
+    _STARTED,
+    _UNAVAILABLE,
+    _peer_lease,
+    _receive,
+    _send,
     require_gateway_socket_peer,
     serve_gateway_socket_start_once,
 )
-from the_hive.dynamic_teamlead_root_ipc import lease_system_bus_start_control
+from the_hive.dynamic_teamlead_root_ipc import (
+    RegularModelChallenge,
+    lease_system_bus_start_control,
+    request_regular_teamlead_start,
+)
 from the_hive.fleet_home_broker_seqpacket import _lease_systemd_activated_socket
 from the_hive.fleet_openai_canary_relay_service import (
     _BOOT_ID,
@@ -27,6 +45,8 @@ from the_hive.fleet_openai_canary_relay_service import (
     _read_systemd_binding,
     _SHA256,
 )
+from the_hive.native_original import NativeBindingError
+from the_hive.queen_start_authorization import lease_gateway_queen_start_authorization
 
 _UNIT = "the-hive-control-gateway.service"
 _SOCKET_UNIT = "the-hive-control-gateway.socket"
@@ -34,6 +54,7 @@ _CREDENTIAL = "v1-control-gateway"
 _SOCKET = "/run/the-hive-home-broker/control-gateway.sock"
 _BUS_ID = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _UNIQUE = re.compile(r":[0-9]{1,16}\.[0-9]{1,16}", re.ASCII)
+_AUTHORIZATION_FRAME_NS = 5_000_000_000
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -47,6 +68,12 @@ class GatewayBootBinding:
     root_owner: str
     mcp_peer: GatewaySocketPeer
     deadline_ns: int
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class GatewayRegularBinding:
+    boot_id: str
+    release_sha256: str
 
 
 def _fail() -> NoReturn:
@@ -112,6 +139,47 @@ def _decode_gateway_boot_binding(raw: bytes, release_sha256: str) -> GatewayBoot
     return binding
 
 
+def encode_gateway_regular_binding(binding: GatewayRegularBinding) -> bytes:
+    if type(binding) is not GatewayRegularBinding or any(
+        type(value) is not str or pattern.fullmatch(value) is None
+        for value, pattern in ((binding.boot_id, _BOOT_ID),
+                               (binding.release_sha256, _SHA256))
+    ):
+        _fail()
+    document = {
+        "schema_version": 2,
+        "boot_id": binding.boot_id,
+        "release_sha256": binding.release_sha256,
+    }
+    return (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
+        "ascii"
+    )
+
+
+def _decode_installed_gateway_binding(
+    raw: bytes, release_sha256: str,
+) -> GatewayBootBinding | GatewayRegularBinding:
+    try:
+        document = json.loads(raw.decode("ascii"))
+        schema = document["schema_version"]
+        if type(schema) is not int:
+            _fail()
+        if schema == 2:
+            binding = GatewayRegularBinding(
+                document["boot_id"], document["release_sha256"],
+            )
+            if (
+                raw == encode_gateway_regular_binding(binding)
+                and binding.release_sha256 == release_sha256
+                and binding.boot_id + "\n" == _BOOT_ID_PATH.read_text(encoding="ascii")
+            ):
+                return binding
+            _fail()
+    except (ValueError, KeyError, TypeError, RecursionError):
+        _fail()
+    return _decode_gateway_boot_binding(raw, release_sha256)
+
+
 def _validate_listener(listener: socket.socket) -> None:
     if (
         listener.family != socket.AF_UNIX
@@ -134,8 +202,53 @@ def _accept(listener: socket.socket, deadline_ns: int) -> socket.socket:
     return channel
 
 
+def _serve_regular_start(
+    channel: socket.socket, bus: dbus.bus.BusConnection, *, deadline_ns: int,
+) -> None:
+    import dbus
+
+    authorization_deadline = min(deadline_ns, monotonic_ns() + _AUTHORIZATION_FRAME_NS)
+    with lease_gateway_queen_start_authorization(
+        channel, deadline_ns=authorization_deadline,
+    ) as authorization, _peer_lease(authorization.worker) as pidfd:
+        def request_model(challenge: RegularModelChallenge) -> bool:
+            try:
+                _send(channel, pidfd, _MODEL_REQUEST + challenge.encode(), deadline_ns)
+                answer = _receive(channel, authorization.worker, pidfd, deadline_ns)
+            except (OSError, GatewaySocketError):
+                return False
+            return answer == _MODEL_READY
+
+        try:
+            reply = request_regular_teamlead_start(
+                bus, authorization, deadline_ns=deadline_ns, on_challenge=request_model,
+            )
+        except (dbus.DBusException, ValueError, OSError, NativeBindingError):
+            reply = None
+        started = reply == {
+            "schema_version": 2, "status": "started", "reason_code": "none",
+        }
+        _send(channel, pidfd, _STARTED if started else _UNAVAILABLE, deadline_ns)
+        if _receive(channel, authorization.worker, pidfd, deadline_ns) != _ACKNOWLEDGED:
+            _fail()
+
+
+def _serve_regular_listener(
+    listener: socket.socket, bus: dbus.bus.BusConnection,
+) -> None:
+    while select.select([listener], [], [])[0]:
+        try:
+            channel, _ = listener.accept()
+            with channel:
+                _serve_regular_start(
+                    channel, bus, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS,
+                )
+        except (NativeBindingError, ValueError, OSError):
+            continue
+
+
 def run_gateway(release_sha256: str) -> None:
-    """Forward only from the prequalified MCP process, once per Boot credential."""
+    """Run the entry point named by the existing root-owned Systemd credential."""
     import dbus
 
     if (
@@ -144,7 +257,7 @@ def run_gateway(release_sha256: str) -> None:
         or "DBUS_SYSTEM_BUS_ADDRESS" in os.environ
     ):
         _fail()
-    binding = _decode_gateway_boot_binding(
+    binding = _decode_installed_gateway_binding(
         _read_systemd_binding(unit=_UNIT, name=_CREDENTIAL), release_sha256
     )
     with (
@@ -155,6 +268,12 @@ def run_gateway(release_sha256: str) -> None:
         gateway_owner = bus.get_unique_name()
         if type(gateway_owner) is not str or _UNIQUE.fullmatch(gateway_owner) is None:
             _fail()
+        if type(binding) is GatewayRegularBinding:
+            _notify_manager(
+                b"READY=1\n" + _manager_status("HIVE_CONTROL2_GATEWAY", gateway_owner)
+            )
+            _serve_regular_listener(listener, bus)
+            return
         with lease_system_bus_start_control(
             bus,
             bus_id=binding.bus_id,

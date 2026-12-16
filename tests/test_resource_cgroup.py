@@ -1099,6 +1099,58 @@ def test_scope_gate_rejects_general_launcher_token_and_extra_argv_before_exec() 
         assert result.stderr == b""
 
 
+@pytest.mark.parametrize("wrong_file", [False, True])
+def test_native_gate_binds_the_transferred_executable_without_reopening_the_owner_fd(
+    wrong_file: bool, tmp_path: Path
+) -> None:
+    import array
+    import json
+    from contextlib import ExitStack
+
+    control = "the-hive-resource-" + os.urandom(16).hex()
+    runner = tmp_path / "verified-runner"
+    shutil.copyfile(sys.executable, runner)
+    runner.chmod(0o700)
+    expected = runner.stat()
+    wrapper = (
+        "import os,runpy,sys;"
+        "os.openpty=lambda: os._exit(42);"
+        "sys.argv=sys.argv[1:];runpy.run_path(sys.argv[0],run_name='__main__')"
+    )
+    with ExitStack() as stack:
+        executable = os.open("/bin/sh" if wrong_file else runner, os.O_RDONLY)
+        stack.callback(os.close, executable)
+        project = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        stack.callback(os.close, project)
+        listener = stack.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        listener.bind(b"\0" + control.encode())
+        listener.listen(1)
+        listener.settimeout(2)
+        proc = subprocess.Popen(
+            [sys.executable, "-c", wrapper, str(GATE), control, "scope-probe", "scope-probe",
+             str(os.getpid()), str(2**30), str(expected.st_dev), str(expected.st_ino),
+             "--native-original"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            connection, _ = listener.accept()
+            with connection:
+                with connection.makefile("rb") as reader:
+                    challenge = reader.readline(66)
+                assert len(challenge) == 65 and challenge.endswith(b"\n")
+                connection.sendall(challenge)
+                payload = b"N" + json.dumps(
+                    {"argv": [str(runner)], "environment": {"TMPDIR": str(tmp_path)}}).encode() + b"\n"
+                assert connection.sendmsg([payload], [
+                    (socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", [executable, project]))
+                ]) == len(payload)
+                assert proc.wait(timeout=3) == (64 if wrong_file else 42)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait(timeout=3)
+
+
 class _GateExecveCalled(Exception):
     pass
 

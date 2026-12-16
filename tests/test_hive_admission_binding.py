@@ -471,9 +471,8 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
 ) -> None:
     """A sandboxed process reaches the private port only through real gates.
 
-    The child has an isolated HOME, state root, and pool root before importing
-    ``server``.  Its temporary runner is validated but never executed; the
-    only effect double is the dispatcher-owned PoolExecutionPort.
+    The child has an isolated HOME, state root, pool root, and Legacy
+    installation view. Its temporary runner is validated but never executed.
     """
 
     sandbox = tmp_path / "composition-sandbox"
@@ -518,7 +517,7 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
         from pathlib import Path
         from unittest.mock import Mock, patch
 
-        from the_hive import server
+        from the_hive import fleet_legacy_admission_fence, server
         from the_hive.hive import hourly_probe as probe_module
         from the_hive.runtime_layout import RuntimeLayout
         from the_hive.admission import AdmissionPriority, LeaseBinding
@@ -783,7 +782,18 @@ def test_source_only_dispatcher_composition_uses_the_real_admission_and_lease_pa
                 tuple(port.admission_ids[callback_ids_before:]),
             )
 
-        with server.temporary_agent_inventory(inventory):
+        mounts = root / "mountinfo"
+        mounts.write_bytes(
+            b"29 1 0:26 / /run/the-hive-home-broker/legacy-admission.lock ro - tmpfs tmpfs ro"
+        )
+        with patch.object(server, "_PID1_MOUNTINFO", mounts):
+            assert server._legacy_v2_admission_reason() == "legacy_v2_admission_held"
+        mounts.write_bytes(b"29 1 0:26 / /run rw - tmpfs tmpfs rw")
+        with (
+            patch.object(server, "_PID1_MOUNTINFO", mounts),
+            patch.object(fleet_legacy_admission_fence, "_PACKAGE_ROOT", root / "uninstalled-broker"),
+            server.temporary_agent_inventory(inventory),
+        ):
             success_reads, success_calls, success_status, success_base_id, success_callback_ids = run_case("success", ("gemini", "gemini"))
             drift_reads, drift_calls, drift_status, drift_base_id, drift_callback_ids = run_case("drift", ("gemini", "other-provider"))
 

@@ -727,7 +727,7 @@ def test_agent_start_claim_and_envelope_roundtrip_with_snapshot_generation():
     )
 
 
-@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol"))
+@pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol", "gpt-12.14-sol"))
 @pytest.mark.parametrize("reasoning", ("low", "medium", "high", "xhigh"))
 def test_private_envelope_preserves_the_exact_codex_effort(model, reasoning):
     envelope = agent_start_envelope(
@@ -756,6 +756,8 @@ def test_private_envelope_preserves_the_exact_codex_effort(model, reasoning):
         {"model": "gpt-6.1-terra", "reasoning": "low"},
         {"model": "gpt-6-luna", "reasoning": "low"},
         {"model": "sol", "reasoning": "low"},
+        {"model": "gpt-6.2-sol-preview", "reasoning": "low"},
+        {"model": "gpt-6.2-sol\n", "reasoning": "low"},
     ),
 )
 def test_private_envelope_requires_a_closed_codex_selection(selection):
@@ -768,6 +770,36 @@ def test_private_envelope_requires_a_closed_codex_selection(selection):
 
     with pytest.raises(ChpbValidationError):
         decode_chpb_message(raw)
+
+
+@pytest.mark.parametrize(
+    ("model", "reasoning", "accepted"),
+    (
+        ("gpt-6-luna", "low", True),
+        ("gpt-6.2-sol", "max", True),
+        ("gpt-6.1-sol", "max", False),
+        ("gpt-6-luna", "ultra", False),
+        ("gpt-6-astra", "low", False),
+        ("gpt-6-terra", "low", False),
+    ),
+)
+def test_private_worker_envelope_preserves_bound_codex_selection(model, reasoning, accepted):
+    envelope = agent_start_envelope()
+    worker = "dw-" + "a" * 32
+    worker_envelope = dataclasses.replace(
+        envelope,
+        principal=dataclasses.replace(envelope.principal, agent_id=worker),
+        expected=dataclasses.replace(envelope.expected, agent_id=worker),
+        identity=dataclasses.replace(envelope.identity, agent_id=worker),
+        codex_selection=AgentStartCodexSelection(model, reasoning),
+    )
+    if accepted:
+        assert decode_chpb_message(encode_chpb_message(worker_envelope)) == worker_envelope
+        with pytest.raises(ChpbValidationError):
+            encode_chpb_message(dataclasses.replace(worker_envelope, expected=envelope.expected))
+    else:
+        with pytest.raises(ChpbValidationError):
+            encode_chpb_message(worker_envelope)
 
 
 @pytest.mark.parametrize(

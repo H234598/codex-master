@@ -7,6 +7,8 @@ from threading import Lock
 from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
+    SpawnPhase,
+    compensate_dynamic_worker_not_started,
 )
 
 
@@ -26,6 +28,12 @@ class _RedactedNonSerializable:
 class _DynamicWorkerStartB5Port(_RedactedNonSerializable):
     """Confirm quarantine only after the current ticket is persisted."""
 
+    _seal: _RedactedNonSerializable = field(
+        default_factory=_RedactedNonSerializable,
+        init=False,
+        repr=False,
+        compare=False,
+    )
     pre_start_port: DynamicWorkerPreStartPortV1
     receipt: PreStartReceiptV1
     prepare: Callable[[PreStartReceiptV1], object]
@@ -35,12 +43,6 @@ class _DynamicWorkerStartB5Port(_RedactedNonSerializable):
     quarantine_unknown_or_started: Callable[[PreStartReceiptV1, Exception], bool]
     _state: set[str] = field(
         default_factory=set,
-        init=False,
-        repr=False,
-        compare=False,
-    )
-    _seal: _RedactedNonSerializable = field(
-        default_factory=_RedactedNonSerializable,
         init=False,
         repr=False,
         compare=False,
@@ -216,4 +218,37 @@ def dynamic_worker_start(
     ).to_public()
 
 
-__all__ = ["dynamic_worker_start"]
+def start_reserved_worker(
+    pre_start: DynamicWorkerPreStartPortV1,
+    receipt: PreStartReceiptV1,
+    *,
+    prepare: Callable[[PreStartReceiptV1], object],
+    execute: Callable[[PreStartReceiptV1], None],
+) -> dict[str, str]:
+    """Run an injected launcher with journal transitions owned by the reservation."""
+    if type(pre_start) is not DynamicWorkerPreStartPortV1 or not (
+        callable(prepare) and callable(execute)
+    ):
+        return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
+    denial = pre_start.claim_start(receipt)
+    if denial is not None:
+        return _DynamicWorkerStartResult("denied", f"dynamic_worker_start_{denial}").to_public()
+    return dynamic_worker_start(
+        _DynamicWorkerStartB5Port(
+            pre_start_port=pre_start,
+            receipt=receipt,
+            prepare=prepare,
+            record_start_granted=lambda bound: pre_start.advance_start(bound, SpawnPhase.START_GRANTED),
+            record_running=lambda bound: pre_start.advance_start(bound, SpawnPhase.RUNNING),
+            compensate_not_started=lambda bound, _error: compensate_dynamic_worker_not_started(
+                pre_start, bound, claimed_start=True,
+            ),
+            quarantine_unknown_or_started=lambda bound, _error: (
+                pre_start.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED"
+            ),
+        ),
+        _DynamicWorkerStartA3Port(receipt=receipt, execute=execute),
+    )
+
+
+__all__ = ["dynamic_worker_start", "start_reserved_worker"]

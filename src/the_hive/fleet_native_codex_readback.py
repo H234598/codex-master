@@ -1,4 +1,4 @@
-"""Bounded native Codex readiness probe on the authorized v1 Stdio stream."""
+"""Bounded native Codex initialization and readback on the attested stream."""
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager
@@ -17,12 +17,14 @@ from typing import NoReturn
 
 from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
+    REVIEW_WORKSPACE_PATH,
     agent_start_home_path_for_mcs,
     validate_agent_start_codex_selection,
 )
 
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_FRAME_BYTES = 64 * 1024
+_MAX_THREAD_ID_CHARS = 128
 _MAX_NOTIFICATIONS = 32
 _MAX_CANARY_EVENTS = 512
 
@@ -42,6 +44,22 @@ class NativeCodexReadback:
     ephemeral: bool
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeCodexManagedThread:
+    thread_id: str
+    selection: AgentStartCodexSelection
+    notifications: tuple[dict[str, object], ...]
+    buffered: bytes
+    review_workspace: bool = False
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeCodexReviewTurn:
+    turn_id: str
+    notifications: tuple[dict[str, object], ...]
+    buffered: bytes
+
+
 @dataclass(frozen=True, slots=True)
 class NativeCodexCanaryProof:
     model: str
@@ -54,6 +72,35 @@ class NativeCodexCanaryProof:
 
 def _readback_error() -> NoReturn:
     raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
+
+
+def _authorized_frame(message: dict[str, object]) -> bytes:
+    data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    if len(data) > _MAX_FRAME_BYTES:
+        _readback_error()
+    return data
+
+
+def _turn_request(
+    request_id: str, thread_id: str, selection: AgentStartCodexSelection, text: str,
+) -> dict[str, object]:
+    if type(text) is not str or not text.strip():
+        _readback_error()
+    return {
+        "id": request_id,
+        "method": "turn/start",
+        "params": {
+            "threadId": thread_id,
+            "model": selection.model,
+            "effort": selection.reasoning,
+            "input": [{"type": "text", "text": text, "text_elements": []}],
+        },
+    }
+
+
+def require_native_review_input_fits(selection: AgentStartCodexSelection, text: str) -> None:
+    """Reserve room for the longest JSON-encoded thread ID the runner accepts."""
+    _authorized_frame(_turn_request("0" * 32, "\0" * _MAX_THREAD_ID_CHARS, selection, text))
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -109,10 +156,15 @@ class _NativeReadbackExchange:
         message: dict[str, object],
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
-        data = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        data = _authorized_frame(message)
         self._wait(select.POLLOUT)
         with authorize():
-            self._remaining()
+            try:
+                self._remaining()
+            except NativeCodexReadbackError:
+                raise NativeCodexReadbackError(
+                    "native_codex_readback_unconfirmed", stage="native_codex_authorized_send_not_attempted",
+                ) from None
             sent = self._channel.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
             if sent != len(data):
                 _readback_error()
@@ -206,6 +258,17 @@ class _NativeReadbackExchange:
             return message["result"]
         _readback_error()
 
+    def start_turn(
+        self,
+        thread_id: str,
+        selection: AgentStartCodexSelection,
+        text: str,
+        authorize: Callable[[], AbstractContextManager[None]],
+    ) -> str:
+        request_id = token_hex(16)
+        self.send_authorized(_turn_request(request_id, thread_id, selection, text), authorize)
+        return request_id
+
 
 @contextmanager
 def _lease_exchange(
@@ -269,6 +332,7 @@ def proof_readback(
     *,
     deadline_ns: int,
     cancelled: Event,
+    principal_id: str | None = None,
 ) -> NativeCodexReadback:
     """Check one ephemeral thread without issuing a model turn.
 
@@ -276,7 +340,7 @@ def proof_readback(
     lease throughout the exchange. This function never owns the stream.
     """
     try:
-        selection = validate_agent_start_codex_selection(selected)
+        selection = validate_agent_start_codex_selection(selected, principal_id=principal_id)
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange)
@@ -355,21 +419,191 @@ def _canary_thread_parameters(
     }
 
 
-def _canary_thread_id(
-    response: dict[str, object], selection: AgentStartCodexSelection
+def _persistent_thread_id(
+    response: dict[str, object], selection: AgentStartCodexSelection, workspace: str,
 ) -> str:
     thread = response.get("thread")
     thread_id = thread.get("id") if type(thread) is dict else None
     if (
         type(thread_id) is not str
-        or not 1 <= len(thread_id) <= 128
+        or not 1 <= len(thread_id) <= _MAX_THREAD_ID_CHARS
         or thread.get("ephemeral") is not False
         or response.get("model") != selection.model
         or response.get("modelProvider") != "openai"
         or response.get("reasoningEffort") != selection.reasoning
+        or response.get("cwd") != workspace
     ):
         _readback_error()
     return thread_id
+
+
+def start_managed_thread(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    selected: AgentStartCodexSelection,
+    mcs_pair: str,
+    *,
+    agent_id: str,
+    resume_thread_id: str | None = None,
+    review_workspace: bool = False,
+    deadline_ns: int,
+    cancelled: Event,
+    authorize: Callable[[], AbstractContextManager[None]],
+) -> NativeCodexManagedThread:
+    """Create the declared persistent thread and leave its transport live."""
+    try:
+        selection = validate_agent_start_codex_selection(
+            selected, principal_id=None if review_workspace else agent_id,
+        )
+        if review_workspace and resume_thread_id is not None:
+            _readback_error()
+        workspace = agent_start_home_path_for_mcs(mcs_pair)
+        if review_workspace:
+            workspace = REVIEW_WORKSPACE_PATH
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            _initialize(exchange, experimental=True)
+            ticket = token_hex(16)
+            parameters: dict[str, object] = {
+                "cwd": workspace,
+                "model": selection.model,
+                "modelProvider": "openai",
+            }
+            if review_workspace:
+                parameters.update(_canary_thread_parameters(selection, workspace))
+            if resume_thread_id is None:
+                method = "thread/start"
+                parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
+            else:
+                method = "thread/resume"
+                parameters.update({"threadId": resume_thread_id, "excludeTurns": True})
+            exchange.send_authorized(
+                {"id": ticket, "method": method, "params": parameters},
+                authorize,
+            )
+            notifications: list[dict[str, object]] = []
+            thread_id = _persistent_thread_id(
+                exchange.response(ticket, pending=notifications), selection, workspace,
+            )
+            if resume_thread_id is None:
+                # Naming materializes the deferred rollout without a model turn.
+                name_ticket = token_hex(16)
+                exchange.send_authorized(
+                    {
+                        "id": name_ticket,
+                        "method": "thread/name/set",
+                        "params": {"threadId": thread_id, "name": f"Hive {agent_id}"},
+                    },
+                    authorize,
+                )
+                exchange.response(name_ticket, pending=notifications)
+            elif thread_id != resume_thread_id:
+                _readback_error()
+            return NativeCodexManagedThread(
+                thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
+            )
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
+
+
+def submit_managed_review_turn(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    thread: NativeCodexManagedThread,
+    task: str,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+    authorize: Callable[[], AbstractContextManager[None]],
+) -> NativeCodexReviewTurn:
+    """Submit one turn to the confirmed review thread on its retained channel."""
+    try:
+        if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
+            _readback_error()
+        # Preserve peer credentials on bytes arriving between the submit and collect leases.
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            exchange._buffer.extend(thread.buffered)
+            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
+            notifications: list[dict[str, object]] = []
+            turn = exchange.response(ticket, pending=notifications).get("turn")
+            turn_id = turn.get("id") if type(turn) is dict else None
+            if (
+                type(turn_id) is not str
+                or not 1 <= len(turn_id) <= 128
+                or turn.get("status") not in {"inProgress", "completed"}
+            ):
+                _readback_error()
+            return NativeCodexReviewTurn(turn_id, tuple(notifications), bytes(exchange._buffer))
+    except (OSError, ValueError, RecursionError, struct.error) as error:
+        stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        raise NativeCodexReadbackError(
+            "native_codex_review_submission_unconfirmed", stage=stage,
+        ) from None
+
+
+def read_managed_review_result(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    thread_id: str,
+    accepted: NativeCodexReviewTurn,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+) -> str:
+    """Collect the correlated terminal text within the owner's runtime limit."""
+    try:
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            exchange._buffer.extend(accepted.buffered)
+            final = None
+            last_unclassified = None
+            pending = iter(accepted.notifications)
+            while True:
+                event = next(pending, None)
+                if event is None:
+                    event = exchange.message()
+                kind, params = event.get("method"), event.get("params")
+                if "id" in event or type(kind) is not str or type(params) is not dict:
+                    _readback_error()
+                if params.get("threadId") != thread_id:
+                    continue
+                if kind in {"error", "model/rerouted"}:
+                    _readback_error()
+                if kind == "turn/completed":
+                    turn = params.get("turn")
+                    text = final if final is not None else last_unclassified
+                    if (
+                        type(turn) is not dict
+                        or turn.get("id") != accepted.turn_id
+                        or turn.get("status") != "completed"
+                        or text is None
+                    ):
+                        _readback_error()
+                    return text
+                if kind != "item/completed" or params.get("turnId") != accepted.turn_id:
+                    continue
+                item = params.get("item")
+                if type(item) is not dict or item.get("type") not in {"userMessage", "agentMessage", "reasoning", "plan"}:
+                    _readback_error()
+                if item["type"] != "agentMessage":
+                    continue
+                phase, text = item.get("phase"), item.get("text")
+                if type(text) is not str or not text.strip():
+                    _readback_error()
+                if phase == "final_answer":
+                    if final is not None:
+                        _readback_error()
+                    final = text
+                elif phase is None:
+                    last_unclassified = text
+    except (OSError, ValueError, RecursionError, struct.error):
+        stage = (
+            "native_codex_review_result_deadline_reached"
+            if not cancelled.is_set() and monotonic_ns() >= deadline_ns
+            else None
+        )
+        raise NativeCodexReadbackError(
+            "native_codex_review_result_unconfirmed", stage=stage,
+        ) from None
 
 
 def _run_fixed_canary_turn(
@@ -378,26 +612,10 @@ def _run_fixed_canary_turn(
     selected: AgentStartCodexSelection,
     authorize_turn: Callable[[], AbstractContextManager[None]],
 ) -> None:
-    request_id = token_hex(16)
     challenge = "HIVE_READY_" + token_hex(8)
     try:
-        exchange.send_authorized(
-            {
-                "id": request_id,
-                "method": "turn/start",
-                "params": {
-                    "threadId": thread_id,
-                    "model": selected.model,
-                    "effort": selected.reasoning,
-                    "input": [
-                        {
-                            "type": "text",
-                            "text": f"Reply with exactly {challenge}. Do not use any tools.",
-                            "text_elements": [],
-                        }
-                    ],
-                },
-            },
+        request_id = exchange.start_turn(
+            thread_id, selected, f"Reply with exactly {challenge}. Do not use any tools.",
             authorize_turn,
         )
     except (OSError, ValueError, RecursionError, struct.error):
@@ -511,7 +729,7 @@ def proof_canary_model_turn(
                     },
                 }
             )
-            thread_id = _canary_thread_id(exchange.response(ticket), selection)
+            thread_id = _persistent_thread_id(exchange.response(ticket), selection, workspace)
             stage = "canary_turn"
             _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
@@ -569,7 +787,7 @@ def verify_canary_resume(
                 }
             )
             response = exchange.response(ticket)
-            if _canary_thread_id(response, selection) != proof.thread_id:
+            if _persistent_thread_id(response, selection, workspace) != proof.thread_id:
                 _readback_error()
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError(

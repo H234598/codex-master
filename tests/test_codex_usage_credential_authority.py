@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import hmac
 import json
@@ -19,6 +20,7 @@ from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     validate_openai_auth_json,
 )
+from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager
 
 
 PROFILE_ID = "profile.one"
@@ -708,6 +710,61 @@ def _batch_entry(fleet_ref, profile_id, backend_id, canary):
     return authority_module._OpenAIProfileQualificationInput(
         fleet_ref, profile_id, backend_id, canary
     )
+
+
+def test_queen_access_uses_only_the_bound_profile_and_cleans_up_on_process_failure(tmp_path, monkeypatch):
+    profiles_root, key_path, _ = _authority_layout(tmp_path)
+    source_document = json.loads(_openai_fixture("fixture-queen-gpt1"))
+    source_document["last_refresh"] = "2026-12-15T05:10:00Z"
+    source_document["tokens"]["id_token"] = "fixture-id-token"
+    raw = json.dumps(source_document).encode()
+    profile_auth = _add_batch_profile(profiles_root, "GPT1", raw)
+    owner = QueenRuntimeHomeManager(root=tmp_path / "Queens", state_root=tmp_path / "state")
+    home = owner.materialize(
+        principal_id="queen-1", repository_id="repo", lease_id="lease", fence="fence",
+        generation=1, profile_id="GPT1",
+    )
+    qualification = _batch_entry("fleet-first", "GPT1", "fixture-queen-gpt1", False)
+    auth_file = home.codex_home / "auth.json"
+    with closing(_open_authority(profiles_root, key_path)) as authority:
+        binding = authority.attest("GPT1")
+        wrong_profile = _batch_entry("fleet-first", "GPT2", "fixture-queen-gpt1", False)
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_profile_mismatch"):
+            with owner.lease_access(home, authority, wrong_profile, binding.binding_id):
+                pytest.fail("unexpected credential lease")
+        wrong_account = _batch_entry("fleet-first", "GPT1", "other-account", False)
+        with pytest.raises(CredentialAuthorityError, match="credential_identity_mismatch"):
+            with owner.lease_access(home, authority, wrong_account, binding.binding_id):
+                pytest.fail("unexpected credential lease")
+
+        with pytest.raises(RuntimeError, match="process ended"):
+            with owner.lease_access(home, authority, qualification, binding.binding_id) as lease:
+                assert lease.profile == binding
+                assert auth_file.stat().st_mode & 0o777 == 0o400
+                stage = json.loads(auth_file.read_bytes())
+                assert stage["tokens"]["account_id"] == "fixture-queen-gpt1"
+                assert stage["tokens"]["access_token"] == "fixture-access-token"
+                assert stage["tokens"]["refresh_token"] == ""
+                with pytest.raises(CredentialAuthorityError, match="credential_stage_unverified"):
+                    with owner.lease_access(home, authority, qualification, binding.binding_id):
+                        pytest.fail("overwrote a live credential lease")
+                assert owner.release(home)["reason"] == "queen_runtime_outputs_require_preservation"
+                raise RuntimeError("process ended")
+        assert not list(home.codex_home.iterdir())
+        link = os.link
+
+        def link_until_interrupt(*args, **kwargs):
+            link(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patched:
+            patched.setattr(os, "link", link_until_interrupt)
+            with pytest.raises(KeyboardInterrupt):
+                with owner.lease_access(home, authority, qualification, binding.binding_id):
+                    pytest.fail("delivered an interrupted credential lease")
+        assert not list(home.codex_home.iterdir())
+        assert profile_auth.read_bytes() == raw
+    assert owner.release(home)["released"]
 
 
 def test_operator_qualifies_distinct_openai_profiles_using_one_raw_read_per_file(

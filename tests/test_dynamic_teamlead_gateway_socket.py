@@ -1,13 +1,18 @@
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 import os
 import socket
 from time import monotonic_ns
+from types import SimpleNamespace
+from uuid import uuid4
 
 import pytest
 
 from the_hive import dynamic_teamlead_gateway_mcp as mcp
+from the_hive import dynamic_teamlead_gateway_service as gateway_service
 from the_hive import dynamic_teamlead_gateway_socket as gateway_socket
+from the_hive import queen_start_authorization as queen
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     GatewaySocketPeer,
@@ -267,3 +272,127 @@ def test_local_mcp_binding_round_trips_the_selected_sol_model(kernel_peer):
         mcp.encode_gateway_mcp_binding(replace(binding, probe_backend_account_sha256=None))
     with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
         mcp._decode_gateway_mcp_binding(raw.replace(b"gpt-6.2-sol", b"gpt-6-luna"))
+
+
+def test_regular_mcp_binding_is_current_and_cannot_request_a_local_probe(kernel_peer):
+    binding = mcp.RegularGatewayMCPBinding(
+        mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip(),
+        kernel_peer, monotonic_ns() + 2_000_000_000,
+    )
+    raw = mcp.encode_gateway_mcp_binding(binding)
+    mcp._require_current_mcp(mcp._decode_gateway_mcp_binding(raw))
+    assert mcp._decode_gateway_mcp_binding(raw) == binding
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._decode_gateway_mcp_binding(
+            raw.replace(b'"schema_version":4', b'"probe_request_id":"abc","schema_version":4')
+        )
+    with pytest.raises(GatewaySocketError, match="gateway_client_binding_invalid"):
+        mcp._require_current_mcp(replace(binding, deadline_ns=1))
+
+
+@pytest.mark.parametrize("authorized, challenge_mode", [
+    (True, None), (False, None), (True, "ready"), (True, "failed"), (True, "verify"),
+])
+def test_installed_regular_mcp_sends_only_a_current_supervisor_witness(
+    kernel_peer, monkeypatch, authorized, challenge_mode,
+):
+    calls = []
+    binding = mcp.RegularGatewayMCPBinding(
+        mcp._BOOT_ID_PATH.read_text(encoding="ascii").strip(),
+        kernel_peer, monotonic_ns() + 150_000_000_000,
+    )
+    authorization = queen.QueenStartAuthorization(
+        "a" * 32, "queen", "repository", kernel_peer, monotonic_ns(),
+    )
+
+    @contextmanager
+    def lease_witness():
+        calls.append("observe Queen")
+        if not authorized:
+            yield None
+            return
+        fd = os.memfd_create("test-queen-start")
+        try:
+            os.write(fd, b"supervisor witness")
+            yield authorization, fd
+        finally:
+            os.close(fd)
+
+    def check_witness(fd, peer):
+        assert peer == kernel_peer
+        assert os.pread(fd, 100, 0) == b"supervisor witness"
+        return authorization
+
+    def request_root(bus, proof, *, deadline_ns, on_challenge):
+        assert bus is bus_marker and proof == authorization
+        assert deadline_ns == binding.deadline_ns
+        calls.append("request Root")
+        if challenge_mode is not None and not on_challenge(mcp.RegularModelChallenge(
+            proof.request_id, "gpt-6.2-sol", "a" * 64, verify_only=challenge_mode == "verify",
+        )):
+            return {"schema_version": 2, "status": "unavailable"}
+        return {"schema_version": 2, "status": "started", "reason_code": "none"}
+
+    def prepare_model(request_id, deadline_ns, *, model_id, backend_account_sha256, verify_only):
+        assert challenge_mode is not None
+        assert (request_id, model_id, backend_account_sha256) == (authorization.request_id, "gpt-6.2-sol", "a" * 64)
+        assert verify_only is (challenge_mode == "verify")
+        assert monotonic_ns() < deadline_ns < binding.deadline_ns
+        calls.append("prepare model evidence")
+        if challenge_mode == "failed":
+            raise GatewaySocketError("fixture denied")
+
+    def connect(_runtime, endpoint, _deadline):
+        endpoint.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        endpoint.connect(path)
+
+    def serve():
+        accepted, _ = listener.accept()
+        with accepted:
+            if authorized:
+                gateway_service._serve_regular_start(
+                    accepted, bus_marker, deadline_ns=binding.deadline_ns,
+                )
+            else:
+                accepted.settimeout(2)
+                assert accepted.recv(32) == b""
+
+    bus_marker = object()
+    monkeypatch.setattr(mcp, "_open_root_dir", lambda *_: 1)
+    monkeypatch.setattr(mcp, "_read_client_binding", lambda _: binding)
+    monkeypatch.setattr(mcp, "_connect_gateway", connect)
+    monkeypatch.setattr(
+        mcp, "current_native_owner",
+        lambda: SimpleNamespace(
+            registrar=SimpleNamespace(lease_queen_start_authorization=lease_witness),
+        ),
+    )
+    monkeypatch.setattr(
+        mcp, "prepare_start_model_evidence",
+        prepare_model,
+    )
+    monkeypatch.setattr(queen, "read_queen_start_authorization", check_witness)
+    monkeypatch.setattr(gateway_service, "request_regular_teamlead_start", request_root)
+
+    with (
+        socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener,
+        ThreadPoolExecutor(1) as pool,
+    ):
+        path = f"\0hive-gateway-{uuid4().hex}"
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        listener.settimeout(2)
+        listener.bind(path)
+        listener.listen(1)
+        future = pool.submit(serve)
+        with mcp.lease_installed_gateway_start_control() as control:
+            assert calls == []
+            assert control.start_dynamic_teamlead()["status"] == (
+                "started" if authorized and challenge_mode != "failed" else "unavailable"
+            )
+            assert control.start_dynamic_teamlead()["status"] == "unavailable"
+        future.result(5)
+
+    expected = ["observe Queen", "request Root"] if authorized else ["observe Queen"]
+    if challenge_mode is not None:
+        expected.append("prepare model evidence")
+    assert calls == expected

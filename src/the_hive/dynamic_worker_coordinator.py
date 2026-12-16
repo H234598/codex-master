@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from threading import Lock
 
 from the_hive.fleet_registry import (
     DynamicWorkerRegistryPlannerV2,
+    FleetDynamicWorkerPrincipalV2,
     FleetSnapshotV2,
+    worker_registry_reservation_digest,
+    worker_registry_row_digest,
 )
 from the_hive.runtime_account_allocator import (
     CapacityEvidence,
@@ -22,7 +26,9 @@ from the_hive.worker_resolution_carrier import (
 from the_hive.worker_spawn_ledger import (
     CompensationStatusV1,
     LeaseBindingConsumerInputV1,
+    LedgerRevision,
     PrincipalRole,
+    SpawnDenied,
     SpawnLedgerStatePort,
     SpawnPhase,
     VerifiedPrincipalV2,
@@ -70,7 +76,7 @@ class _DynamicWorkerRegistryPortV1(_RedactedNonSerializable):
 class _PreStartAttemptV1(_RedactedNonSerializable):
     ticket: WorkerSpawnTicketV2
     lease_binding: LeaseBindingConsumerInputV1
-    reservation: WorkerRegistryReservationV2
+    reservation: WorkerRegistryReservationV2 | None = None
     projection_receipt: object | None = None
     home_receipt: object | None = None
     registry_before: FleetSnapshotV2 | None = None
@@ -102,6 +108,7 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     _receipt_states: dict[int, str] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _start_claim_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def coordinate(
         self,
@@ -110,11 +117,144 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     ) -> PreStartReceiptV1:
         return coordinate_dynamic_worker_pre_start(self, ticket, resolution)
 
+    def claim_start(self, receipt: PreStartReceiptV1) -> str | None:
+        """Claim this receipt once, returning a denial reason if it cannot be claimed."""
+        with self._start_claim_lock:
+            if (
+                type(receipt) is not PreStartReceiptV1
+                or receipt._port_token is not self._token
+                or self._receipt_states.get(id(receipt)) != "active"
+            ):
+                return "replay_denied"
+            attempt = receipt._attempt
+            ticket = attempt.ticket
+            reserved = attempt.registry_reserved
+            if (
+                ticket.phase is not SpawnPhase.REGISTRY_RESERVED
+                or reserved is None
+                or self.ledger.read(ticket.request_id) is not ticket
+            ):
+                return "replay_denied"
+            if not _worker_start_registry_matches(
+                reserved, self.registry_port.read_snapshot(), self.principal_id,
+            ):
+                return "registry_changed"
+            intent = next(
+                (record for record in self.state_port.read().registry_intents if record.ticket_id == ticket.ticket_id),
+                None,
+            )
+            worker = next(
+                principal for principal in reserved.runtime_principals
+                if type(principal) is FleetDynamicWorkerPrincipalV2 and principal.principal_id == self.principal_id
+            )
+            if intent is None or intent.principal_digest != worker_registry_row_digest(worker):
+                return "registry_changed"
+            self._receipt_states[id(receipt)] = "starting"
+            return None
+
+    def advance_start(self, receipt: object, phase: SpawnPhase) -> bool:
+        """Persist one start transition and keep the receipt bound to its ticket."""
+        if (
+            type(receipt) is not PreStartReceiptV1
+            or receipt._port_token is not self._token
+            or self._receipt_states.get(id(receipt)) != "starting"
+            or type(phase) is not SpawnPhase
+            or phase not in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING)
+        ):
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        attempt = receipt._attempt
+        ticket = attempt.ticket
+        expected_phase = (
+            SpawnPhase.REGISTRY_RESERVED if phase is SpawnPhase.START_GRANTED else SpawnPhase.START_GRANTED
+        )
+        if ticket.phase is not expected_phase or self.ledger.read(ticket.request_id) is not ticket:
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        live = self.registry_port.read_snapshot()
+        reserved = attempt.registry_reserved
+        if not _worker_start_registry_matches(reserved, live, self.principal_id):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+
+        try:
+            advanced = self.ledger.append_phase(
+                ticket, phase, expected_revision=ticket.ledger_revision,
+                expected_fence_epoch=ticket.fence_epoch, teamlead=self.teamlead,
+                lease_binding=attempt.lease_binding if phase is SpawnPhase.START_GRANTED else None,
+            )
+        except SpawnDenied:
+            # Retain exact readback solely so the caller can quarantine the uncertain start.
+            candidate = replace(
+                ticket, phase=phase, ledger_revision=LedgerRevision(ticket.ledger_revision.value + 1),
+            )
+            try:
+                observed = self.ledger.read(ticket.request_id)
+            except SpawnDenied:
+                pass
+            else:
+                if observed == ticket or observed == candidate:
+                    object.__setattr__(attempt, "ticket", observed)
+            raise
+        object.__setattr__(attempt, "ticket", advanced)
+        if not _worker_start_registry_matches(reserved, self.registry_port.read_snapshot(), self.principal_id):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+        return True
+
     def compensate_not_started(self, receipt: object) -> dict[str, str]:
         return compensate_dynamic_worker_not_started(self, receipt)
 
     def quarantine_unknown_or_started(self, receipt: object) -> dict[str, str]:
         return quarantine_dynamic_worker_unknown_or_started(self, receipt)
+
+
+def _worker_start_registry_matches(
+    reserved: FleetSnapshotV2 | None, live: FleetSnapshotV2, principal_id: str,
+    *, worker_present: bool = True,
+) -> bool:
+    if (
+        type(reserved) is not FleetSnapshotV2 or type(live) is not FleetSnapshotV2
+        or live.schema_version != reserved.schema_version
+        or live.generation < reserved.generation
+        or (live.generation == reserved.generation and live != reserved)
+        or live.accounts != reserved.accounts
+        or live.series != reserved.series
+    ):
+        return False
+    # Other Worker reservations can change while this one is preparing to start.
+    # Keep the selected Worker and all non-Worker authorities bound.
+    pinned = tuple(
+        p for p in reserved.runtime_principals
+        if type(p) is not FleetDynamicWorkerPrincipalV2 or p.principal_id == principal_id
+    )
+    observed = tuple(
+        p for p in live.runtime_principals
+        if type(p) is not FleetDynamicWorkerPrincipalV2 or p.principal_id == principal_id
+    )
+    has_worker = any(type(p) is FleetDynamicWorkerPrincipalV2 for p in pinned)
+    return has_worker is worker_present and observed == pinned
+
+
+def _confirm_worker_registry_change(
+    port: DynamicWorkerPreStartPortV1, candidate: FleetSnapshotV2 | None, *,
+    released_reservation: WorkerRegistryReservationV2 | None = None,
+) -> bool:
+    """Classify a lost registry acknowledgement with one fresh read."""
+    try:
+        live = port.registry_port.read_snapshot()
+    except Exception:
+        return False
+    if not _worker_start_registry_matches(
+        candidate, live, port.principal_id, worker_present=released_reservation is None,
+    ):
+        return False
+    if released_reservation is None:
+        return True
+    return not any(
+        type(principal) is FleetDynamicWorkerPrincipalV2
+        and (
+            principal.ticket_id == released_reservation.resolution.ticket_id
+            or principal.lease_binding_reference == released_reservation._binding_reference()
+        )
+        for principal in live.runtime_principals
+    )
 
 
 def coordinate_dynamic_worker_pre_start(
@@ -165,6 +305,7 @@ def coordinate_dynamic_worker_pre_start(
     ):
         raise DynamicWorkerCoordinatorDenied("dynamic worker coordination denied")
 
+    lease = None
     try:
         current = port.ledger.append_phase(
             current,
@@ -179,8 +320,12 @@ def coordinate_dynamic_worker_pre_start(
         if (
             type(allocation_ticket) is not ValidatedAllocationTicket
             or type(capacity_evidence) is not CapacityEvidence
+            or allocation_ticket.selection_offer != resolution.offer
+            or allocation_ticket.capability_binding_digest != resolution.capability_binding_digest
         ):
             raise DynamicWorkerCoordinatorDenied("allocation evidence denied")
+        # A valid provider ticket may still belong to a different Worker.
+        port.ledger._require_allocation_ticket(current, allocation_ticket, capacity_evidence)
         lease = port.allocator.allocate(allocation_ticket, capacity_evidence)
         lease_receipt = port.allocator.issue_lease_binding_receipt(
             lease, allocation_ticket, capacity_evidence
@@ -199,23 +344,40 @@ def coordinate_dynamic_worker_pre_start(
             teamlead=port.teamlead,
             lease_binding=lease_binding,
         )
+    except DynamicWorkerCoordinatorDenied:
+        raise
+    except Exception as exc:
+        if lease is not None:
+            try:
+                # The CAS may have persisted even when its caller did not
+                # receive confirmation. Release only after exact readback.
+                observed = port.ledger.read(current.request_id)
+                if observed == current and observed.phase is SpawnPhase.OFFER_VALIDATED:
+                    port.allocator.revoke(lease, "unpublished-worker-lease")
+                    if port.allocator.revocation_confirmed(lease):
+                        port.ledger.append_phase(
+                            observed, SpawnPhase.DENIED,
+                            expected_revision=observed.ledger_revision,
+                            expected_fence_epoch=observed.fence_epoch,
+                            teamlead=port.teamlead,
+                        )
+            except Exception:
+                exc.add_note("worker lease rollback could not be confirmed")
+        raise DynamicWorkerCoordinatorDenied(
+            "dynamic worker coordination denied"
+        ) from exc
+
+    attempt = _PreStartAttemptV1(current, lease_binding)
+    receipt = PreStartReceiptV1(port._token, attempt)
+    port._receipt_states[id(receipt)] = "active"
+    try:
         reservation = WorkerRegistryReservationIssuerV2(port.allocator).issue(
             resolution=resolution,
             current_ticket=current,
             principal_id=port.principal_id,
             lease_binding=lease_binding,
         )
-    except DynamicWorkerCoordinatorDenied:
-        raise
-    except Exception as exc:
-        raise DynamicWorkerCoordinatorDenied(
-            "dynamic worker coordination denied"
-        ) from exc
-
-    attempt = _PreStartAttemptV1(current, lease_binding, reservation)
-    receipt = PreStartReceiptV1(port._token, attempt)
-    port._receipt_states[id(receipt)] = "active"
-    try:
+        object.__setattr__(attempt, "reservation", reservation)
         object.__setattr__(
             attempt,
             "projection_receipt",
@@ -257,6 +419,7 @@ def coordinate_dynamic_worker_pre_start(
             expected_revision=current.ledger_revision,
             expected_fence_epoch=current.fence_epoch,
             teamlead=port.teamlead,
+            principal_digest=worker_registry_reservation_digest(reservation),
         )
         object.__setattr__(attempt, "ticket", current)
         try:
@@ -289,41 +452,14 @@ def coordinate_dynamic_worker_pre_start(
                 committed = port.registry_port.compare_and_swap(
                     candidate, expected_generation=before.generation
                 )
-        except Exception as exc:
-            try:
-                classified = port.registry_port.read_snapshot()
-            except Exception:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            committed = classified
-        if committed != candidate:
-            try:
-                classified = port.registry_port.read_snapshot()
-            except Exception as exc:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                )
+        except Exception:
+            committed = None
+        if (
+            (type(committed) is not FleetSnapshotV2 or committed != candidate)
+            and not _confirm_worker_registry_change(port, candidate)
+        ):
+            quarantine_dynamic_worker_unknown_or_started(port, receipt, recovery_unknown=True)
+            raise DynamicWorkerCoordinatorDenied("registry reservation outcome unknown")
         current = port.ledger.append_phase(
             current,
             SpawnPhase.REGISTRY_RESERVED,
@@ -348,6 +484,8 @@ def coordinate_dynamic_worker_pre_start(
 def compensate_dynamic_worker_not_started(
     port: object,
     receipt: object,
+    *,
+    claimed_start: bool = False,
 ) -> dict[str, str]:
     """Compensate one exact pre-A3 reservation without CAS retry."""
 
@@ -364,16 +502,22 @@ def compensate_dynamic_worker_not_started(
     if (
         token is not port._token
         or type(attempt) is not _PreStartAttemptV1
-        or port._receipt_states.get(id(receipt)) != "active"
         or type(attempt.ticket) is not WorkerSpawnTicketV2
         or type(attempt.lease_binding) is not LeaseBindingConsumerInputV1
-        or type(attempt.reservation) is not WorkerRegistryReservationV2
+        or (
+            (attempt.reservation is not None or attempt.registry_reserved is not None)
+            and type(attempt.reservation) is not WorkerRegistryReservationV2
+        )
     ):
         raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
-    current = port.ledger.read(attempt.ticket.request_id)
-    if current is not attempt.ticket:
-        raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
-    port._receipt_states[id(receipt)] = "used"
+    with port._start_claim_lock:
+        expected_state = "starting" if claimed_start else "active"
+        if port._receipt_states.get(id(receipt)) != expected_state:
+            raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
+        current = port.ledger.read(attempt.ticket.request_id)
+        if current is not attempt.ticket or current.phase in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING):
+            raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
+        port._receipt_states[id(receipt)] = "used"
 
     state = port.state_port.read()
     journals = tuple(
@@ -411,7 +555,7 @@ def compensate_dynamic_worker_not_started(
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
             )
-        if snapshot == attempt.registry_reserved:
+        if _worker_start_registry_matches(attempt.registry_reserved, snapshot, port.principal_id):
             operation = DynamicWorkerRegistryPlannerV2(
                 port.allocator
             ).plan_dynamic_worker_principal_release(
@@ -427,28 +571,16 @@ def compensate_dynamic_worker_not_started(
                         candidate, expected_generation=snapshot.generation
                     )
             except Exception:
-                try:
-                    classified = port.registry_port.read_snapshot()
-                except Exception:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                released = classified
-            if released != candidate:
-                try:
-                    classified = port.registry_port.read_snapshot()
-                except Exception:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
+                released = None
+            if (
+                (type(released) is not FleetSnapshotV2 or released != candidate)
+                and not _confirm_worker_registry_change(
+                    port, candidate, released_reservation=attempt.reservation,
+                )
+            ):
+                return quarantine_dynamic_worker_unknown_or_started(
+                    port, current, recovery_unknown=True
+                )
         elif attempt.registry_before is None or snapshot != attempt.registry_before:
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
@@ -477,9 +609,13 @@ def compensate_dynamic_worker_not_started(
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
             )
+    lease = attempt.lease_binding.lease
     try:
-        port.allocator.revoke(attempt.lease_binding.lease, "pre-a3-compensation")
+        port.allocator.revoke(lease, "pre-a3-compensation")
+        lease_revoked = port.allocator.revocation_confirmed(lease)
     except Exception:
+        lease_revoked = False
+    if not lease_revoked:
         current = port.ledger.advance_compensation_status(
             current,
             compensation_status=CompensationStatusV1.LEASE_RELEASE_FAILED,
@@ -542,7 +678,7 @@ def quarantine_dynamic_worker_unknown_or_started(
         if (
             token is not port._token
             or type(attempt) is not _PreStartAttemptV1
-            or port._receipt_states.get(id(receipt)) != "active"
+            or port._receipt_states.get(id(receipt)) not in {"active", "starting"}
         ):
             raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
         current = port.ledger.read(attempt.ticket.request_id)

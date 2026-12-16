@@ -12,6 +12,7 @@ import math
 import os
 import pwd
 import re
+import secrets
 import stat
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ _MAX_POINTER_BYTES = 4096
 _MAX_BINDING_BYTES = 32768
 _MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 _MAX_POOL_AUTHORITY_BYTES = 256 * 1024
+_MAX_POOL_START_USAGE_BYTES = _MAX_POOL_AUTHORITY_BYTES + 32 * 1024
+_POOL_START_USAGE_FILE = "pool-start-usage.json"
 _MAX_SOURCE_INPUT_BYTES = 512 * 1024
 _MAX_HISTORY_SOURCE_BYTES = 128 * 1024 * 1024
 _MAX_MANIFEST_BYTES = 128 * 1024
@@ -330,6 +333,7 @@ class _ValidatedGenerationV2:
     authorities: tuple[PoolAuthorityV2, ...]
     model_invocability: ModelInvocabilityProjectionV1
     binding: _EvidenceBindingV2
+    authority_bytes: bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -2613,6 +2617,9 @@ def _payload_v2(
             for (pool, window), (used, remaining, reset_at) in sorted(limits.items())
             if (pool, window) in trackers and reset_at is not None
         )
+        # A request can begin before the backend sets its first reset boundary.
+        # The attested publication bounds collection, without extending quota freshness.
+        latest_window_start = min(generated_at, fresh_until, now)
         display_usage = None
         if (
             status in {"ok", "partial"}
@@ -2627,7 +2634,7 @@ def _payload_v2(
                 if reset_at is None
                 or (
                     now < reset_at
-                    and reset_at - captured_at <= timedelta(seconds=window)
+                    and reset_at <= latest_window_start + timedelta(seconds=window)
                 )
             )
             if display_limits:
@@ -2649,7 +2656,7 @@ def _payload_v2(
                 if (
                     remaining <= 0
                     or reset_at is None
-                    or not now < reset_at <= captured_at + timedelta(seconds=window)
+                    or not now < reset_at <= latest_window_start + timedelta(seconds=window)
                 ):
                     break
                 expiry = min(expiry, reset_at)
@@ -2822,21 +2829,13 @@ def _validate_generation_v2(
         authority.authorities,
         model_invocability,
         binding,
+        authority_bytes,
     )
 
 
 def _read_chain_v2(
     state_home: Path, now: datetime
-) -> tuple[
-    tuple[AccountUsageEvidenceV2, ...],
-    ReaderStatus,
-    datetime | None,
-    datetime,
-    tuple[PoolAuthorityV2, ...],
-    ModelInvocabilityProjectionV1,
-    str,
-    str,
-]:
+) -> _ValidatedGenerationV2:
     if type(state_home) is not type(Path()) or not state_home.is_absolute():
         raise _Invalid()
     guard = _FdGuard()
@@ -2938,16 +2937,7 @@ def _read_chain_v2(
         ):
             raise _Invalid()
         guard.revalidate()
-        return (
-            current.accounts,
-            current.status,
-            current.captured_at,
-            current.generated_at,
-            current.authorities,
-            current.model_invocability,
-            current.binding.generation_id,
-            active.release_id,
-        )
+        return current
     finally:
         for descriptor in reversed(locked):
             try:
@@ -3030,31 +3020,171 @@ def read_usage_evidence_v2(
     """Read one V2 generation; no retry, fallback, cache, process, or mutation."""
     try:
         now = _clock(clock or (lambda: datetime.now(UTC)))
-        (
-            accounts,
-            status,
-            captured_at,
-            generated_at,
-            authorities,
-            model_invocability,
-            generation_id,
-            producer_release_id,
-        ) = _read_chain_v2(state_home or _default_state_home(), now)
+        current = _read_chain_v2(state_home or _default_state_home(), now)
         return UsageEvidenceV2(
-            accounts,
-            status,
-            captured_at,
-            generated_at,
-            authorities,
-            model_invocability,
-            generation_id,
-            producer_release_id,
+            current.accounts,
+            current.status,
+            current.captured_at,
+            current.generated_at,
+            current.authorities,
+            current.model_invocability,
+            current.binding.generation_id,
+            current.binding.release_id,
         )
     except _Busy:
         return UsageEvidenceV2((), "busy", None, None)
     except _Unavailable:
         return UsageEvidenceV2((), "unavailable", None, None)
     except Exception:
+        return UsageEvidenceV2((), "invalid", None, None)
+
+
+def _check_pool_start_directory(descriptor: int, owner_uid: int, broker_gid: int) -> None:
+    directory = os.fstat(descriptor)
+    if (
+        type(owner_uid) is not int
+        or type(broker_gid) is not int
+        or owner_uid <= 0
+        or broker_gid <= 0
+        or (directory.st_uid, directory.st_gid) != (owner_uid, broker_gid)
+        or directory.st_mode != (stat.S_IFDIR | 0o2750)
+    ):
+        raise _Invalid()
+
+
+def publish_pool_start_usage(
+    directory_fd: int,
+    *,
+    broker_gid: int,
+    state_home: Path | None = None,
+    clock: Callable[[], datetime] | None = None,
+) -> None:
+    """Publish quota and capability evidence from the verified Usage generation."""
+    owner_uid = os.geteuid()
+    _check_pool_start_directory(directory_fd, owner_uid, broker_gid)
+    now = _clock(clock or (lambda: datetime.now(UTC)))
+    current = _read_chain_v2(state_home or _default_state_home(), now)
+    if current.status not in {"complete", "partial"} or current.model_invocability.status == "invalid":
+        raise _Unavailable()
+    weekly = [
+        [
+            item.account_id,
+            item.current_quota.captured_at.isoformat().replace("+00:00", "Z"),
+            item.current_quota.expires_at.isoformat().replace("+00:00", "Z"),
+            item.current_quota.weekly_remaining,
+        ]
+        for item in current.accounts
+        if not item.is_api_key
+        and item.current_quota is not None
+        and item.current_quota.captured_at <= now < item.current_quota.expires_at
+        and item.current_quota.weekly_remaining > 0
+    ]
+    payload = _canonical_bytes({
+        "schema_version": 1,
+        "authority": _canonical_json(current.authority_bytes, _MAX_POOL_AUTHORITY_BYTES),
+        "weekly": sorted(weekly),
+    })
+    if len(payload) > _MAX_POOL_START_USAGE_BYTES:
+        raise _Invalid()
+    name = ".pool-start-usage-" + secrets.token_hex(16)
+    descriptor = os.open(
+        name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+        0o640, dir_fd=directory_fd,
+    )
+    try:
+        with os.fdopen(descriptor, "wb") as target:
+            os.fchmod(target.fileno(), 0o640)
+            info = os.fstat(target.fileno())
+            if (info.st_uid, info.st_gid) != (owner_uid, broker_gid):
+                raise _Invalid()
+            target.write(payload)
+            target.flush()
+            os.fsync(target.fileno())
+            _check_pool_start_directory(directory_fd, owner_uid, broker_gid)
+            os.replace(name, _POOL_START_USAGE_FILE, src_dir_fd=directory_fd, dst_dir_fd=directory_fd)
+            os.fsync(directory_fd)
+    finally:
+        try:
+            os.unlink(name, dir_fd=directory_fd)
+        except FileNotFoundError:
+            pass
+
+
+def read_pool_start_usage(
+    directory_fd: int,
+    *,
+    publisher_uid: int,
+    broker_gid: int,
+    expected_release_id: str,
+    clock: Callable[[], datetime] | None = None,
+) -> UsageEvidenceV2:
+    """Read the pinned publisher's handoff without opening its private state."""
+    try:
+        now = _clock(clock or (lambda: datetime.now(UTC)))
+        _check_pool_start_directory(directory_fd, publisher_uid, broker_gid)
+        descriptor = os.open(
+            _POOL_START_USAGE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK,
+            dir_fd=directory_fd,
+        )
+        try:
+            before = os.fstat(descriptor)
+            if (
+                before.st_mode != (stat.S_IFREG | 0o640)
+                or (before.st_uid, before.st_gid) != (publisher_uid, broker_gid)
+                or before.st_nlink != 1
+                or not 0 < before.st_size <= _MAX_POOL_START_USAGE_BYTES
+            ):
+                raise _Invalid()
+            payload = os.pread(descriptor, before.st_size + 1, 0)
+            named = os.stat(_POOL_START_USAGE_FILE, dir_fd=directory_fd, follow_symlinks=False)
+            if len(payload) != before.st_size or not _same(named, _metadata(before)):
+                raise _Invalid()
+        finally:
+            os.close(descriptor)
+        _check_pool_start_directory(directory_fd, publisher_uid, broker_gid)
+        value = _canonical_json(payload, _MAX_POOL_START_USAGE_BYTES)
+        _exact(value, {"schema_version", "authority", "weekly"})
+        if type(value["schema_version"]) is not int or value["schema_version"] != 1:
+            raise _Invalid()
+        authority = _pool_authority_v2(_canonical_bytes(value["authority"]), now=now)
+        if authority.release_id != expected_release_id or authority.issued_at > now:
+            raise _Invalid()
+        if now >= authority.expires_at:
+            return UsageEvidenceV2((), "stale", None, authority.issued_at)
+        weekly = value["weekly"]
+        if type(weekly) is not list or len(weekly) > _MAX_ACCOUNTS:
+            raise _Invalid()
+        account_ids = {item.account_id for item in authority.authorities}
+        seen: set[str] = set()
+        accounts: list[AccountUsageEvidenceV2] = []
+        for row in weekly:
+            if type(row) is not list or len(row) != 4 or type(row[0]) is not str:
+                raise _Invalid()
+            account, captured_text, expiry_text, remaining = row
+            capture = _canonical_timestamp(captured_text)
+            expiry = _canonical_timestamp(expiry_text)
+            remaining = _payload_percent(remaining)
+            if (
+                account in seen
+                or account not in account_ids
+                or not capture <= authority.issued_at
+                or not capture < expiry <= capture + timedelta(minutes=15)
+                or remaining <= 0
+            ):
+                raise _Invalid()
+            seen.add(account)
+            if now < expiry:
+                accounts.append(AccountUsageEvidenceV2(
+                    account, (), (), (), CurrentQuotaV2(capture, expiry, remaining),
+                ))
+        return UsageEvidenceV2(
+            tuple(accounts), "partial", None, authority.issued_at,
+            authority.authorities, authority.model_invocability,
+            authority.generation_id, authority.release_id,
+        )
+    except FileNotFoundError:
+        return UsageEvidenceV2((), "unavailable", None, None)
+    except (OSError, ValueError, TypeError, _Invalid):
         return UsageEvidenceV2((), "invalid", None, None)
 
 

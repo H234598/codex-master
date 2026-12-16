@@ -32,7 +32,7 @@ from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
             ["probe", "publish", "publish"],
         ),
         ("probe_model_evidence_required", [False], "old", []),
-        ("probe_red", [], "compatible", []),
+        ("probe_invalid", [], "compatible", []),
     ],
 )
 def test_prepare_uses_one_request_and_only_allows_a_published_proof(
@@ -122,6 +122,84 @@ def test_snapshot_rejects_an_explicit_negative_result_for_the_exact_runner(monke
         model._snapshot("gpt-6-sol")
 
 
+@pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
+@pytest.mark.parametrize("refreshed", ("probe_ready", "probe_red", "probe_stale"))
+def test_requested_start_rechecks_health_before_using_model_evidence(
+    monkeypatch, previous, refreshed,
+):
+    results = iter((previous, refreshed))
+    operations = []
+
+    def gate():
+        reason = next(results)
+        operations.append(("gate", reason))
+        return {"allowed": reason == "probe_ready", "reason_code": reason}
+
+    def snapshot(model_id):
+        operations.append(("snapshot", model_id))
+        return None, True
+
+    monkeypatch.setattr(model, "read_probe_gate", gate)
+    monkeypatch.setattr(model, "_snapshot", snapshot)
+    monkeypatch.setattr(
+        model, "_run", lambda args, *_: operations.append(("unit", args[-1])),
+    )
+    deadline = monotonic_ns() + 240 * 10**9
+    expected = [
+        ("gate", previous),
+        ("unit", "the-hive-hive-hourly-probe.service"),
+        ("gate", refreshed),
+    ]
+    if refreshed == "probe_ready":
+        model.prepare_start_model_evidence(
+            "1" * 32, deadline, model_id="gpt-6.2-sol",
+        )
+        expected.append(("snapshot", "gpt-6.2-sol"))
+    else:
+        with pytest.raises(GatewaySocketError, match="start_probe_unavailable"):
+            model.prepare_start_model_evidence(
+                "1" * 32, deadline, model_id="gpt-6.2-sol",
+            )
+    assert operations == expected
+
+
+@pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
+def test_health_refresh_can_publish_a_model_only_block_before_one_probe(
+    monkeypatch, previous,
+):
+    results = iter((previous, "probe_model_evidence_required", "probe_ready"))
+    observations = iter((False, True))
+    operations = []
+    evidence = SimpleNamespace(
+        producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
+    )
+
+    def gate():
+        reason = next(results)
+        return {"allowed": reason == "probe_ready", "reason_code": reason}
+
+    def refresh(unit, _home, _deadline):
+        assert unit == "the-hive-hive-hourly-probe.service"
+        operations.append("health")
+        if operations == ["health"]:
+            raise model.subprocess.CalledProcessError(1, ["systemctl", "start", unit])
+
+    def probe(_home, _deadline, request, model_id, _backend):
+        operations.append((request, model_id))
+
+    monkeypatch.setattr(model, "read_probe_gate", gate)
+    monkeypatch.setattr(
+        model, "_snapshot", lambda _: (evidence, next(observations)),
+    )
+    monkeypatch.setattr(model, "_start_user_unit", refresh)
+    monkeypatch.setattr(model, "_probe_and_publish", probe)
+    request = "1" * 32
+    model.prepare_start_model_evidence(
+        request, monotonic_ns() + 240 * 10**9, model_id="gpt-6.2-sol",
+    )
+    assert operations == ["health", (request, "gpt-6.2-sol"), "health"]
+
+
 def test_insufficient_deadline_does_not_invoke_the_paid_cli(monkeypatch):
     evidence = SimpleNamespace(
         producer_release_id=model.ONE_HOUR_MODEL_EVIDENCE_PRODUCER
@@ -149,25 +227,36 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
         "read_probe_gate",
         lambda: {"allowed": False, "reason_code": "probe_model_evidence_required"},
     )
-    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(
+        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
+    )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex")
     monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
     with pytest.raises(GatewaySocketError, match="start_codex_cli_unavailable"):
         model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 240 * 10**9)
 
 
-def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch):
+@pytest.mark.parametrize("model_id", ["gpt-6.2-sol", "gpt-6.12-sol"])
+@pytest.mark.parametrize("verify_only", [False, True])
+def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch, model_id, verify_only):
     import subprocess
 
     account = "c" * 64
-    monkeypatch.setattr(model, "_snapshot", lambda _model_id: (None, True))
+    def snapshot(_model_id):
+        assert not verify_only, "verification must never enter the probe preparation path"
+        return None, True
+
+    monkeypatch.setattr(model, "_snapshot", snapshot)
     monkeypatch.setattr(
         model, "read_probe_gate", lambda: {"allowed": True, "reason_code": "ready"}
     )
-    monkeypatch.setattr(model, "_usage_python", lambda _home: Path("/private/cli/bin/python"))
+    monkeypatch.setattr(
+        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
+    )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe"))
 
     def reject(arguments, _home, _deadline, _maximum):
+        assert arguments[-5:-3] == ["--model", model_id]
         assert arguments[-3:] == ["--backend-account-sha256", account, "--verify-only"]
         raise subprocess.CalledProcessError(2, arguments)
 
@@ -175,5 +264,5 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     with pytest.raises(subprocess.CalledProcessError):
         model.prepare_start_model_evidence(
             "1" * 32, monotonic_ns() + 30 * 10**9,
-            model_id="gpt-6.2-sol", backend_account_sha256=account,
+            model_id=model_id, backend_account_sha256=account, verify_only=verify_only,
         )

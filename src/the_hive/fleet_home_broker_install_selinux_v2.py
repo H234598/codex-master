@@ -30,8 +30,8 @@ _POLICY_PRIORITY = 400
 
 
 @contextmanager
-def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
-    """Use Fedora's label bindings without executing site configuration."""
+def _lease_system_site_paths(root: int) -> Iterator[tuple[str, ...]]:
+    """Expose the operating system's package directories without running site hooks."""
     with ExitStack() as lease:
         paths = []
         for path in site.getsitepackages(prefixes=["/usr"]):
@@ -45,26 +45,31 @@ def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
             except FileNotFoundError:
                 continue
             paths.append(f"/proc/self/fd/{parent}")
-        if PathFinder.find_spec("selinux", paths) is None:
-            raise _InstallStageError("host_policy_platform_unavailable")
         original = sys.path[:]
-        sys.path[:0] = paths
+        sys.path.extend(paths)
         try:
-            try:
-                selinux = import_module("selinux")
-            except ImportError:
-                raise _InstallStageError("host_policy_platform_unavailable") from None
-            trusted = [os.path.realpath(path) + "/" for path in paths]
-            for name in ("selinux", "selinux._selinux"):
-                imported = sys.modules.get(name)
-                origin = getattr(imported, "__file__", "")
-                if not origin or not os.path.realpath(origin).startswith(
-                    tuple(trusted)
-                ):
-                    raise _InstallStageError("host_policy_platform_unavailable")
-            yield selinux
+            yield tuple(paths)
         finally:
             sys.path[:] = original
+
+
+@contextmanager
+def _lease_file_context_api(root: int) -> Iterator[ModuleType]:
+    """Use Fedora's label bindings without executing site configuration."""
+    with _lease_system_site_paths(root) as paths:
+        if PathFinder.find_spec("selinux", paths) is None:
+            raise _InstallStageError("host_policy_platform_unavailable")
+        try:
+            selinux = import_module("selinux")
+        except ImportError:
+            raise _InstallStageError("host_policy_platform_unavailable") from None
+        trusted = tuple(os.path.realpath(path) + "/" for path in paths)
+        for name in ("selinux", "selinux._selinux"):
+            imported = sys.modules.get(name)
+            origin = getattr(imported, "__file__", "")
+            if not origin or not os.path.realpath(origin).startswith(trusted):
+                raise _InstallStageError("host_policy_platform_unavailable")
+        yield selinux
 
 
 def _policy_loaded() -> bool:
@@ -152,6 +157,14 @@ class _PolicyStore:
         self.free.restype = None
 
     def contains(self, package_sha256: str) -> bool:
+        present = self._installed_checksum()
+        if present is None:
+            return False
+        if present != package_sha256:
+            raise _InstallStageError("host_policy_store_conflict")
+        return True
+
+    def _installed_checksum(self) -> str | None:
         api, handle = self.api, self.handle
         rows, count = _Pointer(), _Integer()
         _require_policy_status(api.semanage_module_list_all(handle, rows, count))
@@ -182,7 +195,7 @@ class _PolicyStore:
                 )
             self.free(rows)
         if not matches:
-            return False
+            return None
         if matches != [(_POLICY_PRIORITY, b"pp", 1)]:
             raise _InstallStageError("host_policy_store_conflict")
         key, digest, length = _Pointer(), _Pointer(), ctypes.c_size_t()
@@ -197,18 +210,40 @@ class _PolicyStore:
             _require_policy_status(
                 api.semanage_module_compute_checksum(handle, key, 0, digest, length)
             )
-            expected = b"sha256:" + package_sha256.encode("ascii") + b"\0"
-            if (
-                not digest
-                or length.value != len(expected)
-                or ctypes.string_at(digest, length.value) != expected
+            if not digest or length.value != len(b"sha256:") + 64 + 1:
+                raise _InstallStageError("host_policy_store_conflict")
+            raw = ctypes.string_at(digest, length.value)
+            before, separator, label = raw[:-1].partition(b":")
+            if before != b"sha256" or not separator or raw[-1:] != b"\0" or any(
+                character not in b"0123456789abcdef" for character in label
             ):
                 raise _InstallStageError("host_policy_store_conflict")
-            return True
+            return label.decode("ascii")
         finally:
             api.semanage_module_key_destroy(handle, key)
             self.free(key)
             self.free(digest)
+
+    def replace(self, journal: int, package: bytes, previous_sha256: str) -> None:
+        """Install the approved successor in one store transaction without removal."""
+        expected = sha256(package).hexdigest()
+        present = self._installed_checksum()
+        if present not in (previous_sha256, expected):
+            raise _InstallStageError("host_policy_store_conflict")
+        api, handle = self.api, self.handle
+        if present != expected:
+            _require_policy_status(api.semanage_set_default_priority(handle, _POLICY_PRIORITY))
+            with _lease_policy_input(journal, _POLICY_PACKAGE, package) as source:
+                _require_policy_status(api.semanage_module_install_file(handle, os.fsencode(source)))
+        else:
+            # A previous commit may have updated the store before loading the kernel policy.
+            # A valid context name cannot identify the loaded version of this module.
+            api.semanage_set_rebuild(handle, 1)
+        api.semanage_set_reload(handle, 1)
+        _require_policy_status(api.semanage_commit(handle))
+        _require_policy_status(api.semanage_begin_transaction(handle))
+        if not self.contains(expected) or not _policy_loaded():
+            raise _InstallStageError("host_policy_effect_unconfirmed")
 
     def change(self, journal: int, package: bytes, *, install: bool) -> None:
         api, handle = self.api, self.handle

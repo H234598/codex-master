@@ -12,6 +12,10 @@ MODULE_PATH = (
 )
 
 FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
+    "dynamic_worker_start.start_reserved_worker": (
+        "tests/test_worker_spawn_ledger_store.py::"
+        "test_durable_worker_start_binds_the_grant_and_running_to_the_receipt"
+    ),
     "dynamic_worker_start._record_quarantine": (
         "tests/test_dynamic_worker_start.py::"
         "test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat"

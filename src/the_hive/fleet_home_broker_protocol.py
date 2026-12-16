@@ -5,6 +5,7 @@ from enum import Enum
 import json
 import re
 
+from the_hive.agent_resolver import REASONING_RANK
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     decode_control_release_v2,
@@ -13,7 +14,9 @@ from the_hive.fleet_control_release_v2 import (
 from the_hive.fleet_home_broker_identity import BrokerIdentity
 from the_hive.fleet_registry import (
     DYNAMIC_TEAMLEAD_REASONING_LEVELS,
-    DYNAMIC_TEAMLEAD_SOL_MODELS,
+    _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
+    _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH,
+    is_dynamic_teamlead_sol_model,
 )
 
 
@@ -32,6 +35,7 @@ MAX_CHPB_DEVICE = 2**63 - 1
 MAX_CHPB_INODE = 2**63 - 1
 MAX_CHPB_MCS_CATEGORY = 1023
 CANONICAL_AGENT_HOME = "/run/the-hive-agent/home"
+REVIEW_WORKSPACE_PATH = "/run/the-hive-review-project"
 
 
 class ChpbValidationCode(str, Enum):
@@ -699,17 +703,30 @@ def _validate_agent_start_home_preparation(value: object) -> None:
     _digest(value.preparation_ref, 64)
 
 
-def validate_agent_start_codex_selection(value: object) -> AgentStartCodexSelection:
+def validate_agent_start_codex_selection(
+    value: object, *, principal_id: str | None = None,
+) -> AgentStartCodexSelection:
     if (
         type(value) is not AgentStartCodexSelection
         or type(value.model) is not str
         or type(value.reasoning) is not str
+        or (principal_id is not None and type(principal_id) is not str)
     ):
         _fail(ChpbValidationCode.INVALID_TYPE)
-    if (
-        value.model not in DYNAMIC_TEAMLEAD_SOL_MODELS
-        or value.reasoning not in DYNAMIC_TEAMLEAD_REASONING_LEVELS
-    ):
+    # Callers bind the principal independently before granting a start.
+    if principal_id is not None and _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(principal_id):
+        valid = (
+            len(value.model) <= _MAX_RUNTIME_PRINCIPAL_MODEL_LENGTH
+            and re.fullmatch(r"gpt-[0-9]+(?:\.[0-9]+)*-(?:luna|sol)", value.model) is not None
+            and value.reasoning in REASONING_RANK
+            and (value.model != "gpt-6.1-sol" or value.reasoning in DYNAMIC_TEAMLEAD_REASONING_LEVELS)
+        )
+    else:
+        valid = (
+            is_dynamic_teamlead_sol_model(value.model)
+            and value.reasoning in DYNAMIC_TEAMLEAD_REASONING_LEVELS
+        )
+    if not valid:
         _fail(ChpbValidationCode.INVALID_FIELD)
     return value
 
@@ -763,7 +780,9 @@ def _validate_agent_start_envelope(value: object) -> AgentStartEnvelope:
         _fail(ChpbValidationCode.INVALID_BINDING)
     _validate_environment_projection(value.environment, value.principal.mcs_pair)
     _validate_agent_start_home_preparation(value.home_preparation)
-    validate_agent_start_codex_selection(value.codex_selection)
+    validate_agent_start_codex_selection(
+        value.codex_selection, principal_id=value.principal.agent_id,
+    )
     return value
 
 

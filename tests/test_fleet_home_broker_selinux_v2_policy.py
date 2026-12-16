@@ -86,6 +86,18 @@ def test_v2_broker_only_observes_cgroup_directory_identity() -> None:
     }
 
 
+def test_v2_review_projection_is_a_read_only_agent_type() -> None:
+    project = "the_hive_review_project_t"
+    rules = {rule for rule in _rules() if rule[1] == project}
+    assert rules == {
+        *((AGENT, project, "dir", permission) for permission in ("getattr", "open", "read", "search")),
+        *((AGENT, project, "file", permission) for permission in ("getattr", "map", "open", "read")),
+        *((BROKER, project, "dir", permission) for permission in ("getattr", "open", "read", "rename", "search", "setattr")),
+        *((BROKER, project, "file", permission) for permission in ("getattr", "open", "read")),
+    }
+    assert project not in POLICY.with_suffix(".fc").read_text()
+
+
 def test_v2_broker_rechecks_installed_unit_files_and_gateway_without_execution() -> (
     None
 ):
@@ -168,6 +180,12 @@ def test_v2_exact_file_contexts() -> None:
     assert r"/run/the-hive-home-broker/broker\.sock -s " in contexts
     assert r"/run/the-hive-home-broker/v1-stdio\.sock -s " in contexts
     assert "/run/the-hive-home-broker -d " in contexts
+    assert r"/run/the-hive-v1-regular-[0-9a-f]{64}\.json -- system_u:object_r:the_hive_home_broker_config_t:s0" in contexts
+    assert [line for line in contexts.splitlines() if "the-hive-pool-usage" in line] == [
+        "/run/the-hive-pool-usage -d system_u:object_r:the_hive_home_broker_config_t:s0",
+        r"/run/the-hive-pool-usage/pool-start-usage\.json -- "
+        "system_u:object_r:the_hive_home_broker_config_t:s0",
+    ]
     assert "/usr/libexec/the-hive-v1-openai-relay -- " in contexts
     assert (
         r"/run/credentials/the-hive-v1-openai-relay\.service/v1-openai-binding -- "

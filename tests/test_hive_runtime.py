@@ -490,13 +490,29 @@ def test_runtime_evidence_does_not_treat_unlocked_state_directory_as_ready(
 
 
 def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    layout = SimpleNamespace(root=ROOT, read_attested_file=lambda name: (ROOT / name).read_bytes())
-    monkeypatch.setattr(runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout)
+    def read_inputs(required, *, optional):
+        assert required == (
+            "codex-agent-classes.json",
+            "codex-hive.json",
+            "codex-model-policy.json",
+        )
+        assert optional == ("codex-maintenance.json",)
+        return {name: (ROOT / name).read_bytes() for name in (*required, *optional)}
+
+    layout = SimpleNamespace(root=ROOT, read_attested_files=read_inputs)
     monkeypatch.setattr(
-        runtime_module, "select_protected_runtime_config",
-        lambda config, _classes, **_options: (config, ("/confirmed/config", config.digest)),
+        runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout
+    )
+    monkeypatch.setattr(
+        runtime_module,
+        "select_protected_runtime_config",
+        lambda config, _classes, **_options: (
+            config,
+            ("/confirmed/config", config.digest),
+        ),
     )
 
     def reject_stale(_config):
@@ -516,9 +532,27 @@ def test_runtime_image_evidence_rejects_stale_checkpoint_storage(
     (
         ("vault_protection_owner_busy", True, 2, None, "immediate_retry"),
         ("vault_protection_owner_busy", True, 2, None, "shared_deadline"),
-        ("vault_protection_owner_busy", True, 2, "vault_protection_owner_busy", "late_retry"),
-        ("vault_protection_owner_busy", False, 1, "vault_protection_owner_busy", "normal"),
-        ("vault_protection_cold_sync_failed", True, 1, "hive_config_unavailable", "normal"),
+        (
+            "vault_protection_owner_busy",
+            True,
+            2,
+            "vault_protection_owner_busy",
+            "late_retry",
+        ),
+        (
+            "vault_protection_owner_busy",
+            False,
+            1,
+            "vault_protection_owner_busy",
+            "normal",
+        ),
+        (
+            "vault_protection_cold_sync_failed",
+            True,
+            1,
+            "hive_config_unavailable",
+            "normal",
+        ),
     ),
 )
 def test_hourly_runtime_retries_only_vault_owner_contention(
@@ -527,8 +561,15 @@ def test_hourly_runtime_retries_only_vault_owner_contention(
     from the_hive.hive.hourly_probe import _bounded_global_pilot_readiness
     from the_hive.hive.state import VaultProtectionError
 
-    layout = SimpleNamespace(root=ROOT, read_attested_file=lambda name: (ROOT / name).read_bytes())
-    monkeypatch.setattr(runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout)
+    layout = SimpleNamespace(
+        root=ROOT,
+        read_attested_files=lambda required, *, optional: {
+            name: (ROOT / name).read_bytes() for name in (*required, *optional)
+        },
+    )
+    monkeypatch.setattr(
+        runtime_module.RuntimeLayout, "from_module_path", lambda _path: layout
+    )
     checks = []
     sleeps = []
     usage_reads = []
@@ -552,15 +593,19 @@ def test_hourly_runtime_retries_only_vault_owner_contention(
         return _pilot_readiness_evidence()
 
     monkeypatch.setattr(runtime_module, "select_protected_runtime_config", select)
-    monkeypatch.setattr(runtime_module, "_validate_runtime_image_repository_evidence", lambda *_: None)
+    monkeypatch.setattr(
+        runtime_module, "_validate_runtime_image_repository_evidence", lambda *_: None
+    )
     monkeypatch.setattr(runtime_module, "read_usage_evidence_v2", read_usage)
     monkeypatch.setattr(runtime_module, "monotonic", lambda: elapsed + sum(sleeps))
     monkeypatch.setattr(runtime_module, "sleep", sleeps.append)
     state_root = tmp_path / "unused-state"
 
     evidence = read_hive_runtime_evidence(
-        state_root=state_root, now=lambda: NOW,
-        wait_for_vault_owner=wait, wait_for_usage_publisher=wait,
+        state_root=state_root,
+        now=lambda: NOW,
+        wait_for_vault_owner=wait,
+        wait_for_usage_publisher=wait,
     )
 
     assert len(checks) == attempts
@@ -571,7 +616,9 @@ def test_hourly_runtime_retries_only_vault_owner_contention(
         assert evidence.repository == "ready"
         if timing == "shared_deadline":
             assert sleeps == [0.25, 0.25]
-            assert evidence.global_pilot_readiness.reason_codes == ("usage_generation_missing",)
+            assert evidence.global_pilot_readiness.reason_codes == (
+                "usage_generation_missing",
+            )
         else:
             assert sleeps == [0.25]
             assert evidence.global_pilot_readiness.freshness == "fresh"
@@ -791,7 +838,9 @@ def test_pilot_readiness_waits_only_for_hourly_publisher_contention(
         wait_for_usage_publisher=wait,
     )
 
-    assert reads == [NOW + timedelta(seconds=offset) for offset in range(expected_reads)]
+    assert reads == [
+        NOW + timedelta(seconds=offset) for offset in range(expected_reads)
+    ]
     assert sleeps == pytest.approx(expected_sleep)
     if ready:
         assert readiness.pilot == "ready"
@@ -923,7 +972,9 @@ def test_global_pilot_can_use_bound_current_quota_without_forecast(
     assert ready.pilot == "ready"
     assert ready.candidate_count == 1
 
-    evidence = replace(evidence, accounts=(replace(healthy, current_quota=None), unrelated))
+    evidence = replace(
+        evidence, accounts=(replace(healthy, current_quota=None), unrelated)
+    )
     blocked = _read_global_pilot_readiness_for_config(
         config=config, classes=classes, model_registry=models, now=lambda: NOW
     )
@@ -1071,8 +1122,10 @@ def test_external_ready_object_cannot_open_enforced_gate_or_bypass_exact_request
     legacy_classes = {
         **classes,
         "koenigin": replace(
-            classes["koenigin"], allowed_model_families=("terra", "sol"),
-            min_reasoning="medium", max_reasoning="xhigh",
+            classes["koenigin"],
+            allowed_model_families=("terra", "sol"),
+            min_reasoning="medium",
+            max_reasoning="xhigh",
         ),
     }
     assert enforced_pilot_gate(config, legacy_classes, external, now=lambda: NOW) == {

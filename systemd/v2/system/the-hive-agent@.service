@@ -17,6 +17,7 @@ PrivateTmp=yes
 PrivateDevices=yes
 PrivateUsers=yes
 PrivateMounts=yes
+BindReadOnlyPaths=-/run/the-hive-home-broker/review-view-%I:/run/the-hive-review-project:norbind
 RestrictAddressFamilies=AF_UNIX
 CapabilityBoundingSet=
 AmbientCapabilities=

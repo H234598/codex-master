@@ -4,7 +4,15 @@ set -euo pipefail
 stable_path="${BASH_SOURCE[0]}"
 release_root="${stable_path%/the-hive-mcp}"
 [[ "${release_root}" != "${stable_path}" && "${release_root}" == /* && "${release_root}/the-hive-mcp" == "${stable_path}" ]] || exit 64
-for variable in "${!CODEX_@}"; do unset "${variable}"; done
+native_home_allowed=false
+if (( $# == 1 )) && [[ "${1-}" == --native-supervised-mcp ]]; then
+    [[ -z "${CODEX_HOME-}" || "${CODEX_HOME-}" == /* ]] || exit 64
+    native_home_allowed=true
+fi
+for variable in "${!CODEX_@}"; do
+    if "${native_home_allowed}" && [[ "${variable}" == CODEX_HOME ]]; then continue; fi
+    unset "${variable}"
+done
 unset PYTHONHOME PYTHONPATH
 export PATH=/usr/bin:/bin
 exec /usr/bin/python3 -I -B -c '
