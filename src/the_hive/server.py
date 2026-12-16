@@ -43104,6 +43104,7 @@ def handle_rpc(
     if method == "tools/call":
         try:
             principal_class = None
+            role_status = None
             params = msg.get("params", {})
             if params is None:
                 params = {}
@@ -43116,9 +43117,9 @@ def handle_rpc(
                 if requested_name != "runtime_status":
                     if autonomous_runtime_surface:
                         raise AgentError("teamleader authorization required")
-                    status = require_teamleader_tool_access()
+                    role_status = require_teamleader_tool_access()
                     principal_class = require_principal_tool_access(
-                        requested_name, status
+                        requested_name, role_status
                     )
             try:
                 name, args = validate_tool_call(
@@ -43141,6 +43142,9 @@ def handle_rpc(
                 ) from None
             if name == "runtime_status":
                 payload = runtime_status()
+            elif name == "queen_status" and role_status is not None:
+                # This transport has already verified the live caller's role.
+                payload = {"state": "authorized", **role_status}
             elif name == "dynamic_teamlead_start":
                 # The gateway lease is local to this process. A Live Control
                 # trigger still requires the regular, current Queen check.

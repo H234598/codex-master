@@ -297,6 +297,31 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
     }
 
 
+def test_queen_status_reports_role_only_for_a_verified_mcp_caller(monkeypatch) -> None:
+    request = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "queen_status", "arguments": {}},
+    }
+
+    def payload(response):
+        return json.loads(response["result"]["content"][0]["text"])
+
+    role = server_module._master_role_status("koenigin")
+    monkeypatch.setattr(server_module, "master_tool_access_status", lambda: role)
+    assert payload(server_module.handle_rpc(request)) == {
+        "state": "requires_context",
+        "raw_output": "not_returned",
+    }
+    response = server_module.handle_rpc(request, enforce_master_role=True)
+    assert payload(response) == {"state": "authorized", **role}
+
+    role = server_module._master_role_status(None)
+    response = server_module.handle_rpc(request, enforce_master_role=True)
+    assert response["result"]["isError"]
+
+
 def test_serve_mcp_releases_prepared_control_after_io_failure(monkeypatch) -> None:
     closed = []
 
