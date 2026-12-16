@@ -68,6 +68,14 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_coordinate_returns_only_bound_prestart_receipt"
     ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.advance_start": (
+        "tests/test_worker_spawn_ledger_store.py::"
+        "test_durable_worker_start_binds_the_grant_and_running_to_the_receipt"
+    ),
+    "the_hive.dynamic_worker_coordinator._worker_start_registry_matches": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_start_declines_a_changed_worker_registry_binding"
+    ),
     "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.compensate_not_started": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_compensates_once_only_with_live_bound_receipt"
@@ -617,6 +625,18 @@ def test_b5_port_coordinate_returns_only_bound_prestart_receipt() -> None:
     forged = harness.module.PreStartReceiptV1(object(), object())
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
         harness.port.compensate_not_started(forged)
+
+
+def test_start_declines_a_changed_worker_registry_binding() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    snapshot = harness.registry.snapshot
+    harness.registry.snapshot = dataclasses.replace(
+        snapshot, generation=snapshot.generation + 1, runtime_principals=(),
+    )
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied, match="registry changed"):
+        harness.port.advance_start(receipt, SpawnPhase.START_GRANTED)
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
 
 
 def test_b5_port_compensates_once_only_with_live_bound_receipt() -> None:

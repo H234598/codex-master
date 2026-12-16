@@ -11,6 +11,13 @@ from pathlib import Path
 import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
+from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
+from the_hive.dynamic_worker_start import (
+    _DynamicWorkerStartA3Port,
+    _DynamicWorkerStartB5Port,
+    dynamic_worker_start,
+)
+from the_hive.fleet_registry import fleet_document
 from the_hive.hive.state import HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
 from the_hive.worker_resume import CapsuleGeneration, WorkerResumeCapsuleV2
@@ -449,6 +456,82 @@ def _ticket_authority(harness, ticket):
         "expected_fence_epoch": ticket.fence_epoch,
         "teamlead": harness.teamlead,
     }
+
+
+@pytest.mark.parametrize("grant_outcome", ["confirmed", "lost_acknowledgement", "registry_drift"])
+def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
+    state_root, monkeypatch, grant_outcome,
+):
+    harness = _durable_harness(state_root)
+    _write_private(
+        state_root / "registry.json", json.dumps(fleet_document(harness.registry.snapshot)).encode(),
+    )
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    harness.registry_port = harness.module._DynamicWorkerRegistryPortV1(
+        read_snapshot=registry.load,
+        compare_and_swap=registry.commit_snapshot,
+    )
+    port = harness.restart_port()
+    ticket = harness.ledger.read(harness.ticket.request_id)
+    receipt = port.coordinate(ticket, harness.carrier)
+    observer = _ledger_on(_store(state_root), harness)
+    reserved = registry.load()
+    assert observer.read(ticket.request_id).phase is SpawnPhase.REGISTRY_RESERVED
+    assert len(reserved.runtime_principals) == 1
+
+    calls = []
+
+    def execute(bound):
+        assert bound is receipt
+        assert observer.read(ticket.request_id).phase is SpawnPhase.START_GRANTED
+        calls.append("start")
+
+    if grant_outcome != "confirmed":
+        compare_and_swap = harness.backend.compare_and_swap
+
+        def intervene_at_grant(revision, replacement):
+            committed = compare_and_swap(revision, replacement)
+            if committed and replacement.tickets[0].phase is SpawnPhase.START_GRANTED and not replacement.failure_journals:
+                if grant_outcome == "lost_acknowledgement":
+                    raise OSError("the acknowledgement was lost after the durable write")
+                registry.commit_snapshot(
+                    replace(reserved, generation=reserved.generation + 1, runtime_principals=()),
+                    expected_generation=reserved.generation,
+                )
+            return committed
+
+        monkeypatch.setattr(harness.backend, "compare_and_swap", intervene_at_grant)
+
+    b5 = _DynamicWorkerStartB5Port(
+        pre_start_port=port,
+        receipt=receipt,
+        prepare=lambda _receipt: True,
+        record_start_granted=lambda bound: port.advance_start(bound, SpawnPhase.START_GRANTED),
+        record_running=lambda bound: port.advance_start(bound, SpawnPhase.RUNNING),
+        compensate_not_started=lambda bound, _error: port.compensate_not_started(bound),
+        quarantine_unknown_or_started=lambda bound, _error:
+            port.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED",
+    )
+    a3 = _DynamicWorkerStartA3Port(receipt=receipt, execute=execute)
+    outcome = dynamic_worker_start(b5, a3)
+    if grant_outcome != "confirmed":
+        assert outcome["status"] == "quarantined"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.QUARANTINED
+        assert calls == []
+    else:
+        assert outcome["status"] == "started"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.RUNNING
+        assert calls == ["start"]
+
+    assert dynamic_worker_start(b5, a3)["reason"] == "dynamic_worker_start_replay_denied"
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        port.compensate_not_started(receipt)
+    expected_registry = (
+        replace(reserved, generation=reserved.generation + 1, runtime_principals=())
+        if grant_outcome == "registry_drift" else reserved
+    )
+    assert registry.load() == expected_registry
+    assert harness.adapter.releases == 0
 
 
 def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):

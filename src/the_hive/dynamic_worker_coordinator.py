@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from the_hive.fleet_registry import (
     DynamicWorkerRegistryPlannerV2,
+    FleetDynamicWorkerPrincipalV2,
     FleetSnapshotV2,
 )
 from the_hive.runtime_account_allocator import (
@@ -22,7 +23,9 @@ from the_hive.worker_resolution_carrier import (
 from the_hive.worker_spawn_ledger import (
     CompensationStatusV1,
     LeaseBindingConsumerInputV1,
+    LedgerRevision,
     PrincipalRole,
+    SpawnDenied,
     SpawnLedgerStatePort,
     SpawnPhase,
     VerifiedPrincipalV2,
@@ -110,11 +113,78 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     ) -> PreStartReceiptV1:
         return coordinate_dynamic_worker_pre_start(self, ticket, resolution)
 
+    def advance_start(self, receipt: object, phase: SpawnPhase) -> bool:
+        """Persist one start transition and keep the receipt bound to its ticket."""
+        if (
+            type(receipt) is not PreStartReceiptV1
+            or receipt._port_token is not self._token
+            or self._receipt_states.get(id(receipt)) != "active"
+            or type(phase) is not SpawnPhase
+            or phase not in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING)
+        ):
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        attempt = receipt._attempt
+        ticket = attempt.ticket
+        expected_phase = (
+            SpawnPhase.REGISTRY_RESERVED if phase is SpawnPhase.START_GRANTED else SpawnPhase.START_GRANTED
+        )
+        if ticket.phase is not expected_phase or self.ledger.read(ticket.request_id) is not ticket:
+            raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
+        live = self.registry_port.read_snapshot()
+        reserved = attempt.registry_reserved
+        if not _worker_start_registry_matches(reserved, live, self.principal_id):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+
+        try:
+            advanced = self.ledger.append_phase(
+                ticket, phase, expected_revision=ticket.ledger_revision,
+                expected_fence_epoch=ticket.fence_epoch, teamlead=self.teamlead,
+            )
+        except SpawnDenied:
+            # Retain exact readback solely so the caller can quarantine the uncertain start.
+            candidate = replace(
+                ticket, phase=phase, ledger_revision=LedgerRevision(ticket.ledger_revision.value + 1),
+            )
+            try:
+                observed = self.ledger.read(ticket.request_id)
+            except SpawnDenied:
+                pass
+            else:
+                if observed == candidate:
+                    object.__setattr__(attempt, "ticket", observed)
+            raise
+        object.__setattr__(attempt, "ticket", advanced)
+        if not _worker_start_registry_matches(reserved, self.registry_port.read_snapshot(), self.principal_id):
+            raise DynamicWorkerCoordinatorDenied("worker start registry changed")
+        return True
+
     def compensate_not_started(self, receipt: object) -> dict[str, str]:
         return compensate_dynamic_worker_not_started(self, receipt)
 
     def quarantine_unknown_or_started(self, receipt: object) -> dict[str, str]:
         return quarantine_dynamic_worker_unknown_or_started(self, receipt)
+
+
+def _worker_start_registry_matches(
+    reserved: FleetSnapshotV2 | None, live: FleetSnapshotV2, principal_id: str,
+) -> bool:
+    if (
+        type(reserved) is not FleetSnapshotV2 or type(live) is not FleetSnapshotV2
+        or live.generation < reserved.generation or live.accounts != reserved.accounts
+        or live.series != reserved.series
+    ):
+        return False
+    # Other Worker reservations can change while this one is preparing to start.
+    # Keep the selected Worker and all non-Worker authorities bound.
+    pinned = tuple(
+        p for p in reserved.runtime_principals
+        if type(p) is not FleetDynamicWorkerPrincipalV2 or p.principal_id == principal_id
+    )
+    observed = tuple(
+        p for p in live.runtime_principals
+        if type(p) is not FleetDynamicWorkerPrincipalV2 or p.principal_id == principal_id
+    )
+    return any(type(p) is FleetDynamicWorkerPrincipalV2 for p in pinned) and observed == pinned
 
 
 def coordinate_dynamic_worker_pre_start(
@@ -371,7 +441,7 @@ def compensate_dynamic_worker_not_started(
     ):
         raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
     current = port.ledger.read(attempt.ticket.request_id)
-    if current is not attempt.ticket:
+    if current is not attempt.ticket or current.phase in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING):
         raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
     port._receipt_states[id(receipt)] = "used"
 
