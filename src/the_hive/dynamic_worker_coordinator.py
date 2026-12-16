@@ -289,8 +289,12 @@ def coordinate_dynamic_worker_pre_start(
         if (
             type(allocation_ticket) is not ValidatedAllocationTicket
             or type(capacity_evidence) is not CapacityEvidence
+            or allocation_ticket.selection_offer != resolution.offer
+            or allocation_ticket.capability_binding_digest != resolution.capability_binding_digest
         ):
             raise DynamicWorkerCoordinatorDenied("allocation evidence denied")
+        # A valid provider ticket may still belong to a different Worker.
+        port.ledger._require_allocation_ticket(current, allocation_ticket, capacity_evidence)
         lease = port.allocator.allocate(allocation_ticket, capacity_evidence)
         lease_receipt = port.allocator.issue_lease_binding_receipt(
             lease, allocation_ticket, capacity_evidence

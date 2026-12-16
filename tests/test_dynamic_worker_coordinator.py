@@ -1246,6 +1246,31 @@ def test_forged_carrier_ticket_or_cross_allocator_binding_has_no_effect() -> Non
     assert harness.adapter.reservations == foreign.adapter.reservations == 0
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [("ticket_id", "ticket:different-worker"), ("capability_binding_digest", _digest("9"))],
+)
+def test_allocation_scope_is_verified_before_provider_reservation(field, value) -> None:
+    harness = _build_harness()
+
+    def issue(offered, carrier):
+        ticket, evidence = harness.allocation_port.issue(offered, carrier)
+        return (
+            dataclasses.replace(ticket, **{field: value}),
+            dataclasses.replace(evidence, **{field: value}),
+        )
+
+    port = dataclasses.replace(
+        harness.port, allocation_port=harness.module._DynamicWorkerAllocationPortV1(issue),
+    )
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        port.coordinate(harness.ticket, harness.carrier)
+
+    assert harness.adapter.reservations == 0
+    assert harness.registry.cas_calls == 0
+    assert _current_ticket(harness).phase is SpawnPhase.OFFER_VALIDATED
+
+
 def test_recovery_ticket_rejects_mismatched_ledger_allocator_and_state_port() -> None:
     harness = _build_harness()
     _coordinate_success(harness)

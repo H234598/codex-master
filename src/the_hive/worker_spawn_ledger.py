@@ -880,7 +880,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
                 if type(lease_binding) is not LeaseBindingConsumerInputV1:
                     raise SpawnDenied("lease binding verification denied")
                 if phase is SpawnPhase.LEASE_RESERVED:
-                    self._require_allocation_ticket(current, lease_binding)
+                    self._require_allocation_ticket(
+                        current, lease_binding.allocation_ticket, lease_binding.capacity_evidence,
+                    )
                 try:
                     verification = self._allocator.verify_lease_binding_receipt(
                         lease_binding.receipt,
@@ -1281,9 +1283,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
     @staticmethod
     def _require_allocation_ticket(
         current: WorkerSpawnTicketV2,
-        binding: LeaseBindingConsumerInputV1,
+        allocation_ticket: ValidatedAllocationTicket,
+        capacity_evidence: CapacityEvidence,
     ) -> None:
-        allocation_ticket = binding.allocation_ticket
         try:
             decision_digest = canonical_resolution_decision_digest(
                 allocation_ticket.resolution_decision
@@ -1300,14 +1302,12 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             or allocation_ticket.resolver_offer_generation
             != allocation_ticket.selection_offer.generation
             or allocation_ticket.resolution_decision.class_id != current.target_class_id
-            or allocation_ticket.resolver_offer_generation
-            != allocation_ticket.selection_offer.generation
             or allocation_ticket.policy_generation != current.policy_generation.value
             or allocation_ticket.policy_digest != current.policy_digest
-            or binding.capacity_evidence.ticket_id != allocation_ticket.ticket_id
-            or binding.capacity_evidence.ledger_revision
+            or capacity_evidence.ticket_id != allocation_ticket.ticket_id
+            or capacity_evidence.ledger_revision
             != allocation_ticket.ledger_revision
-            or binding.capacity_evidence.fence_epoch != allocation_ticket.fence_epoch
+            or capacity_evidence.fence_epoch != allocation_ticket.fence_epoch
         ):
             raise SpawnDenied("lease binding verification denied")
 
