@@ -364,7 +364,7 @@ def _canary_thread_parameters(
 
 
 def _persistent_thread_id(
-    response: dict[str, object], selection: AgentStartCodexSelection
+    response: dict[str, object], selection: AgentStartCodexSelection, workspace: str,
 ) -> str:
     thread = response.get("thread")
     thread_id = thread.get("id") if type(thread) is dict else None
@@ -375,6 +375,7 @@ def _persistent_thread_id(
         or response.get("model") != selection.model
         or response.get("modelProvider") != "openai"
         or response.get("reasoningEffort") != selection.reasoning
+        or response.get("cwd") != workspace
     ):
         _readback_error()
     return thread_id
@@ -416,7 +417,7 @@ def start_managed_thread(
             )
             notifications: list[dict[str, object]] = []
             thread_id = _persistent_thread_id(
-                exchange.response(ticket, pending=notifications), selection,
+                exchange.response(ticket, pending=notifications), selection, workspace,
             )
             if resume_thread_id is None:
                 # Naming materializes the deferred rollout without a model turn.
@@ -578,7 +579,7 @@ def proof_canary_model_turn(
                     },
                 }
             )
-            thread_id = _persistent_thread_id(exchange.response(ticket), selection)
+            thread_id = _persistent_thread_id(exchange.response(ticket), selection, workspace)
             stage = "canary_turn"
             _run_fixed_canary_turn(exchange, thread_id, selection, authorize_turn)
             return NativeCodexCanaryProof(
@@ -636,7 +637,7 @@ def verify_canary_resume(
                 }
             )
             response = exchange.response(ticket)
-            if _persistent_thread_id(response, selection) != proof.thread_id:
+            if _persistent_thread_id(response, selection, workspace) != proof.thread_id:
                 _readback_error()
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError(

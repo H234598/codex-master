@@ -25,14 +25,15 @@ _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "effort", "model", "provider", "ephemeral", "denied", "persist-denied",
-              "persist-error", "resume", "resume-mismatch"],
+    "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace",
+              "ephemeral", "denied", "persist-denied", "persist-error",
+              "resume", "resume-mismatch", "resume-workspace"],
 )
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
-        "resume", "resume-mismatch",
+        "resume", "resume-mismatch", "resume-workspace",
     } else None
 
     def app_server():
@@ -62,12 +63,15 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     "model": "gpt-6.2-sol" if drift == "model" else _SELECTION.model,
                     "modelProvider": "foreign" if drift == "provider" else "openai",
                     "reasoningEffort": "high" if drift == "effort" else _SELECTION.reasoning,
+                    "cwd": "/var/empty" if drift in {"workspace", "resume-workspace"} else model_params["cwd"],
                     "thread": {
-                        "id": resumed_id if drift == "resume" else "persistent-thread",
+                        "id": resumed_id if drift in {"resume", "resume-workspace"} else "persistent-thread",
                         "ephemeral": drift == "ephemeral",
                     },
                 },
             }
+            if drift == "missing-workspace":
+                del response["result"]["cwd"]
             peer.sendall(
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
@@ -159,6 +163,7 @@ def test_native_canary_requires_one_correlated_metered_model_turn(
                     "model": "gpt-6-sol",
                     "modelProvider": "openai",
                     "reasoningEffort": "low",
+                    "cwd": thread["params"]["cwd"],
                     "thread": {"ephemeral": False, "id": "one-thread"},
                 },
             )
@@ -264,6 +269,7 @@ def test_native_canary_resume_has_no_second_turn(kernel_credentials, reported_th
                 "model": proof.model,
                 "modelProvider": "openai",
                 "reasoningEffort": proof.reasoning,
+                "cwd": request["params"]["cwd"],
                 "thread": {"ephemeral": False, "id": reported_thread},
             }
             peer.sendall(
