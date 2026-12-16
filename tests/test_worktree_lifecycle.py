@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import multiprocessing
+from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import asdict, replace
 import json
@@ -31,7 +32,7 @@ from the_hive.worktree_lifecycle import (
 )
 from the_hive import worktree_lifecycle as lifecycle_module
 from the_hive.native_original import NativeOriginal
-from lifecycle_owner_fixture import create_owner_fixture
+from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
 
 
 def _binding(root: Path) -> WorktreeBinding:
@@ -665,10 +666,27 @@ def test_missing_lifecycle_owner_fails_closed(tmp_path: Path) -> None:
 def test_unknown_worktree_is_not_claimed_as_attested_unused(tmp_path: Path) -> None:
     fixture = create_owner_fixture(tmp_path)
     try:
-        with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unknown"):
+        with (
+            fixture.bindings(),
+            pytest.raises(WorktreeLifecycleError, match="worktree_binding_unknown"),
+        ):
             fixture.store.claim_maintenance(fixture.binding, now=1)
     finally:
         fixture.close()
+
+
+@pytest.fixture
+def enrolled_worktree(tmp_path: Path) -> Iterator[tuple[OwnerFixture, WorktreeBinding]]:
+    owner = create_owner_fixture(tmp_path)
+    try:
+        assert owner.binding is not None
+        assert owner.attestation is not None
+        with owner.bindings():
+            store = owner.store
+            store._record_created_worktree(owner.binding, owner.attestation)
+            yield owner, owner.binding
+    finally:
+        owner.close()
 
 
 def test_empty_scope_cannot_retire_while_the_original_runner_is_live(tmp_path: Path) -> None:
@@ -689,16 +707,30 @@ def test_empty_scope_cannot_retire_while_the_original_runner_is_live(tmp_path: P
                 runner.kill()
 
 
-def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
-    temp_base = tmp_path / "private-temp-base"
-    temp_base.mkdir(mode=0o700)
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(temp_base))
+def _create_registered_temporary_producer(
+    owner: OwnerFixture, lease: UseLease, *, run_id: str, now: int,
+) -> Path:
+    store = owner.store
+    registry = owner.runtime.repositories
+    project = registry.get("repo-one")
+    assert project.common_git_identity is not None
+    with (
+        store.hold_owner_inputs(),
+        registry.storage_access(
+            project.repo_id, common_git_identity=project.common_git_identity.key,
+            expected_generation=registry.storage_generation,
+        ) as access,
+    ):
+        return store.create_temporary_producer(
+            lease, registry, access=access, project_id=project.repo_id, run_id=run_id, now=now,
+        )
 
+
+def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
+    store = owner.store
     paths = []
     for index in range(2):
         lease = store.begin_use(
@@ -708,7 +740,9 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
             assignment_id=f"assignment.pre-spawn-{index}",
             now=10 + index,
         )
-        producer_path = store.create_temporary_producer(lease, now=10 + index)
+        producer_path = _create_registered_temporary_producer(
+            owner, lease, run_id=f"run-pre-spawn-{index}", now=10 + index,
+        )
         paths.append(producer_path)
         store.abort_temporary_producer_before_spawn(
             lease, producer_path, now=20 + index
@@ -723,13 +757,10 @@ def test_pre_spawn_abort_removes_only_bound_temp_origin_and_active_lease(
 
 
 def test_project_temporary_producer_keeps_run_identity_and_private_disk(
-    tmp_path: Path,
+    tmp_path: Path, enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
-    base = tmp_path / ".hive" / "tmp"
-    base.mkdir(mode=0o700, parents=True)
+    owner, binding = enrolled_worktree
+    store = owner.store
     lease = store.begin_use(
         binding,
         principal_id="principal.project",
@@ -738,26 +769,23 @@ def test_project_temporary_producer_keeps_run_identity_and_private_disk(
         now=10,
     )
 
-    producer = store.create_temporary_producer(lease, now=11, project_tmp_root=base)
+    producer = _create_registered_temporary_producer(owner, lease, run_id="run-project", now=11)
 
-    assert producer.parent == base
-    disk = producer / "disk"
-    assert disk.is_dir()
+    disk = tmp_path / "primary" / ".hive" / "tmp" / "run-project" / "disk"
+    assert producer.parent == disk
+    assert producer.is_dir()
     assert disk.stat().st_mode & 0o777 == 0o700
+    assert producer.stat().st_mode & 0o777 == 0o700
     store.abort_temporary_producer_before_spawn(lease, producer, now=12)
     assert not producer.exists()
     assert store.active_use_for_assignment(lease.assignment_id) is None
 
 
 def test_pre_spawn_abort_keeps_changed_or_runtime_bound_temp_protected(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
-    temp_base = tmp_path / "private-temp-base"
-    temp_base.mkdir(mode=0o700)
-    monkeypatch.setattr("tempfile.gettempdir", lambda: str(temp_base))
+    owner, binding = enrolled_worktree
+    store = owner.store
     lease = store.begin_use(
         binding,
         principal_id="principal.uncertain",
@@ -765,7 +793,7 @@ def test_pre_spawn_abort_keeps_changed_or_runtime_bound_temp_protected(
         assignment_id="assignment.uncertain",
         now=10,
     )
-    producer_path = store.create_temporary_producer(lease, now=10)
+    producer_path = _create_registered_temporary_producer(owner, lease, run_id="run-uncertain", now=10)
     wrong_path = producer_path.with_name("different-temp-root")
     with pytest.raises(
         WorktreeLifecycleError, match="temporary_producer_identity_invalid"
@@ -813,30 +841,26 @@ def test_pre_spawn_abort_keeps_changed_or_runtime_bound_temp_protected(
 
 
 def test_binding_for_subdirectory_resolves_registered_worktree_root(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
+    owner, binding = enrolled_worktree
     nested = Path(binding.canonical_source_path) / "nested"
     nested.mkdir()
 
-    assert store.binding_for_source(nested) == binding
+    assert owner.store.binding_for_source(nested) == binding
 
 
 def test_binding_does_not_map_nested_git_repository_to_parent_worktree(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
+    owner, binding = enrolled_worktree
     nested = Path(binding.canonical_source_path) / "nested"
     nested.mkdir()
     subprocess.run(("git", "init", "--quiet"), cwd=nested, check=True)
 
-    assert store.binding_for_source(nested) is None
+    assert owner.store.binding_for_source(nested) is None
 
-    assert store.snapshot().maintenance_claims == ()
+    assert owner.store.snapshot().maintenance_claims == ()
 
 
 def test_old_worktree_stays_unclaimable_after_one_observed_use(
