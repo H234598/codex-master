@@ -3521,6 +3521,9 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
 
     view = tmp_path / f"review-view-{MCS}"
     view.mkdir()
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode()
+    label_name = "user.hive_review_test_label"
+    os.setxattr(view, label_name, label)
     patch = b"+prepared fixture\n"
     manifest = json.dumps({"diff_sha256": sha256(patch).hexdigest()}).encode()
     for path, data in (
@@ -3528,6 +3531,7 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
         (view / "review.diff", patch + (b"+unapproved\n" if drift == "patch" else b"")),
     ):
         path.write_bytes(data)
+        os.setxattr(path, label_name, label)
         path.chmod(0o444)
     view.chmod(0o555)
     info = view.stat()
@@ -3547,10 +3551,17 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
         )
 
     monkeypatch.setattr(system_bus.os, "fstat", root_file)
-    monkeypatch.setattr(system_bus.os, "getxattr", lambda *_: f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode())
+    getxattr = os.getxattr
+
+    def get_test_label(fd, name):
+        assert name == "security.selinux"
+        return getxattr(fd, label_name)
+
+    monkeypatch.setattr(system_bus.os, "getxattr", get_test_label)
     with ExitStack() as held:
         fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
         held.callback(os.close, fd)
+        system_bus._verify_root_review_view(fd, MCS, review)
         if drift is None:
             assert system_bus._read_root_review_input(fd, MCS, review).endswith(patch.decode())
         else:

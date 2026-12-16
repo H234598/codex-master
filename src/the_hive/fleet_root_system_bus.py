@@ -6953,7 +6953,10 @@ def _verify_root_review_view(
     agent_unit_name_for_mcs(mcs_pair)
     name = f"review-view-{mcs_pair}"
     try:
-        descriptor = os.open(name, _DIRECTORY_FLAGS | os.O_NOFOLLOW, dir_fd=runtime_fd)
+        # fgetxattr requires a readable descriptor on Linux.
+        descriptor = os.open(
+            name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW, dir_fd=runtime_fd,
+        )
     except FileNotFoundError:
         if assignment is not None:
             _fail("root_review_project_view_unbound")

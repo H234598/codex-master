@@ -27,11 +27,17 @@ from the_hive.fleet_native_codex_readback import (
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 
-@pytest.mark.parametrize("outcome", ["completed", "rerouted", "missing_message"])
-def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials, outcome):
+@pytest.mark.parametrize(("outcome", "task"), [
+    ("completed", "Review fixture"),
+    ("completed", "é" * 19_000),
+    ("rerouted", "Review fixture"),
+    ("missing_message", "Review fixture"),
+], ids=["completed", "unicode", "rerouted", "missing_message"])
+def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials, outcome, task):
     from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
     channel, peer = socket.socketpair()
+    peer.settimeout(3)
     thread = NativeCodexManagedThread("review-thread", _SELECTION, (), b"", review_workspace=True)
     calls = []
 
@@ -49,7 +55,7 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
                 "threadId": thread.thread_id,
                 "model": _SELECTION.model,
                 "effort": _SELECTION.reasoning,
-                "input": [{"type": "text", "text": "Review fixture", "text_elements": []}],
+                "input": [{"type": "text", "text": task, "text_elements": []}],
             }
             def event(method, thread_id, **params):
                 return {"method": method, "params": {"threadId": thread_id, **params}}
@@ -76,7 +82,7 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(server)
         accepted = submit_managed_review_turn(
-            channel, kernel_credentials, thread, "Review fixture",
+            channel, kernel_credentials, thread, task,
             deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
         )
         assert accepted.turn_id == "review-turn"
@@ -92,7 +98,7 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
-@pytest.mark.parametrize("text", ["  ", "☀" * 12_000])
+@pytest.mark.parametrize("text", ["  ", "☀" * 22_000])
 def test_native_turn_rejects_invalid_input_before_authorization(kernel_credentials, text):
     channel, peer = socket.socketpair()
 

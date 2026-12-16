@@ -126,7 +126,7 @@ class _NativeReadbackExchange:
         message: dict[str, object],
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
-        data = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
         if len(data) > _MAX_FRAME_BYTES:
             _readback_error()
         self._wait(select.POLLOUT)
