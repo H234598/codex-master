@@ -26,12 +26,14 @@ from the_hive.codex_usage_credential_authority import (
 )
 from the_hive.fleet_home_broker_install_labels_v2 import _state_volume, _valid_state_volume
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 
 
 DEFAULT_QUEEN_HOME_ROOT = Path("/home/teladi/.codex-agents/Queens")
 DEFAULT_STATE_ROOT = Path.home() / ".local/state/codex-master-mcp"
 _IDENTIFIER_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 _HOME_RE = re.compile(r"^Queen([1-9][0-9]{0,8})$")
+_PRIVATE_JSON_LIMIT_BYTES = 4 * 1024 * 1024
 
 
 class QueenRuntimeError(RuntimeError):
@@ -157,9 +159,27 @@ def _read_private_json(path: Path, *, owner_uid: int | None = None) -> Any:
     with os.fdopen(fd, encoding="utf-8") as handle:
         info = os.fstat(handle.fileno())
         _validate_private_file(info, owner_uid=owner_uid)
-        if info.st_size > 4 * 1024 * 1024:
+        if info.st_size > _PRIVATE_JSON_LIMIT_BYTES:
             raise QueenRuntimeError("queen_runtime_file_invalid")
-        return json.loads(handle.read(4 * 1024 * 1024 + 1))
+        return json.loads(handle.read(_PRIVATE_JSON_LIMIT_BYTES + 1))
+
+
+def _path_missing(path: Path) -> bool:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _fsync_directory(path: Path) -> None:
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 class QueenRuntimeHomeManager:
@@ -211,23 +231,26 @@ class QueenRuntimeHomeManager:
             raise QueenRuntimeError("queen_runtime_registry_invalid")
         return raw
 
+    @staticmethod
+    def _registry_bytes(registry: dict[str, Any]) -> bytes:
+        payload = (json.dumps(registry, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+        if len(payload) > _PRIVATE_JSON_LIMIT_BYTES:
+            raise QueenRuntimeError("queen_runtime_registry_too_large")
+        return payload
+
     def _save_registry(self, registry: dict[str, Any]) -> None:
+        payload = self._registry_bytes(registry)
         descriptor, name = tempfile.mkstemp(
             prefix=f".{self._registry_path.name}.", dir=self.state_root
         )
         temporary = Path(name)
         try:
-            with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
-                json.dump(registry, handle, sort_keys=True, separators=(",", ":"))
-                handle.write("\n")
+            with os.fdopen(descriptor, "wb") as handle:
+                handle.write(payload)
                 handle.flush()
                 os.fsync(handle.fileno())
             os.replace(temporary, self._registry_path)
-            directory = os.open(self.state_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                os.fsync(directory)
-            finally:
-                os.close(directory)
+            _fsync_directory(self.state_root)
         finally:
             temporary.unlink(missing_ok=True)
 
@@ -271,6 +294,11 @@ class QueenRuntimeHomeManager:
                 or destination.readlink() != source.path):
             raise QueenRuntimeError("queen_resume_link_changed")
         source.revalidate(owner_uid=owner_uid)
+        if create:
+            for directory in destination.parents:
+                _fsync_directory(directory)
+                if directory == codex_home:
+                    break
 
     def _existing_home(
         self,
@@ -284,9 +312,11 @@ class QueenRuntimeHomeManager:
         resume_source: QueenResumeSource | None,
         profile_id: str | None,
         owner_uid: int | None = None,
+        recover_allocation: bool = False,
     ) -> QueenRuntimeHome | None:
         uid = os.geteuid() if owner_uid is None else owner_uid
         existing = None
+        recovered = None
         for key, entry in registry["homes"].items():
             if not isinstance(entry, dict):
                 raise QueenRuntimeError("queen_runtime_registry_invalid")
@@ -295,9 +325,18 @@ class QueenRuntimeHomeManager:
             if entry.get("state") == "released" and entry.get("generation") != generation:
                 continue
             match = _HOME_RE.fullmatch(f"Queen{key}")
-            if match is None or existing is not None:
+            if match is None:
                 raise QueenRuntimeError("queen_runtime_binding_mismatch")
             path = self.root / match.group()
+            allocating = recover_allocation and entry.get("state") == "allocating"
+            if (allocating or entry.get("state") == "unpublished") and _path_missing(path):
+                if (entry.get("principal_id"), entry.get("repository_id")) != (principal_id, repository_id):
+                    raise QueenRuntimeError("queen_runtime_binding_mismatch")
+                if allocating:
+                    registry["homes"][key] = {**entry, "state": "unpublished"}
+                continue
+            if existing is not None:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
             source = resume_source
             if source is not None and isinstance(saved := entry.get("resume_source"), dict):
                 volume = saved.get("volume")
@@ -313,7 +352,8 @@ class QueenRuntimeHomeManager:
                 int(match[1]), principal_id, repository_id, lease_id, fence,
                 generation, path, source, profile_id,
             )
-            if entry != self._entry(runtime, state="active"):
+            expected = self._entry(runtime, state="active")
+            if entry != ({**expected, "state": "allocating"} if allocating else expected):
                 raise QueenRuntimeError("queen_runtime_binding_mismatch")
             metadata = path / ".queen-runtime.json"
             try:
@@ -323,13 +363,20 @@ class QueenRuntimeHomeManager:
                     info = directory.stat()
                     if info.st_uid != uid or info.st_mode & 0o077:
                         raise QueenRuntimeError("queen_runtime_home_invalid")
-                if _read_private_json(metadata, owner_uid=uid) != entry:
+                if _read_private_json(metadata, owner_uid=uid) != expected:
                     raise QueenRuntimeError("queen_runtime_metadata_mismatch")
                 if source is not None:
                     self._resume_link(runtime.codex_home, source, create=False, owner_uid=uid)
             except (OSError, ValueError) as exc:
                 raise QueenRuntimeError("queen_runtime_home_invalid") from exc
             existing = runtime
+            if allocating:
+                recovered = key, expected
+        if recovered is not None:
+            key, expected = recovered
+            _fsync_directory(self.root)
+            registry["homes"][key] = expected
+            self._save_registry(registry)
         return existing
 
     def materialize(
@@ -369,6 +416,7 @@ class QueenRuntimeHomeManager:
                 generation=generation,
                 resume_source=resume_source,
                 profile_id=profile_id,
+                recover_allocation=True,
             )
             if existing is not None:
                 return existing
@@ -385,30 +433,38 @@ class QueenRuntimeHomeManager:
             registry["next_ordinal"] = ordinal + 1
             registry["homes"][str(ordinal)] = self._entry(runtime, state="allocating")
             self._save_registry(registry)
-            staging = Path(tempfile.mkdtemp(prefix=".Queen-staging-", dir=self.root))
+            staging = None
+            published = False
             try:
+                staging = Path(tempfile.mkdtemp(prefix=".Queen-staging-", dir=self.root))
                 os.chmod(staging, 0o700)
                 codex_home = staging / "codex-home"
                 codex_home.mkdir(mode=0o700)
                 if resume_source is not None:
                     self._resume_link(codex_home, resume_source, create=True)
                 metadata = staging / ".queen-runtime.json"
-                metadata.write_text(
-                    json.dumps(self._entry(runtime, state="active"), sort_keys=True)
-                    + "\n",
-                    encoding="utf-8",
-                )
-                os.chmod(metadata, 0o600)
-                os.replace(staging, path)
+                with metadata.open("x", encoding="utf-8") as handle:
+                    os.fchmod(handle.fileno(), 0o600)
+                    json.dump(self._entry(runtime, state="active"), handle, sort_keys=True)
+                    handle.write("\n")
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                _fsync_directory(staging)
+                root_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    LocalFleetHomeV2Filesystem().rename_noreplace_at(root_fd, staging.name, path.name)
+                    published = True
+                    os.fsync(root_fd)
+                finally:
+                    os.close(root_fd)
                 registry["homes"][str(ordinal)] = self._entry(runtime, state="active")
                 self._save_registry(registry)
             except Exception as exc:
-                registry["homes"][str(ordinal)] = self._entry(
-                    runtime, state="quarantined"
-                )
-                self._save_registry(registry)
-                if staging.exists():
+                if staging is not None and not published:
                     shutil.rmtree(staging, ignore_errors=True)
+                if not published and _path_missing(path):
+                    registry["homes"][str(ordinal)] = self._entry(runtime, state="unpublished")
+                    self._save_registry(registry)
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
 
@@ -551,12 +607,12 @@ class QueenRuntimeHomeManager:
                     "quarantined": False,
                     "reason": "queen_runtime_outputs_require_preservation",
                 }
+            # Ensure there is room for the longest outcome before deleting files.
+            registry["homes"][str(runtime.ordinal)] = self._entry(runtime, state="quarantined")
+            self._registry_bytes(registry)
             try:
                 self._remove_empty_home(runtime)
             except (OSError, QueenRuntimeError):
-                registry["homes"][str(runtime.ordinal)] = self._entry(
-                    runtime, state="quarantined"
-                )
                 self._save_registry(registry)
                 return {
                     "released": False,

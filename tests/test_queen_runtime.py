@@ -364,6 +364,105 @@ def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path:
     assert not value.root.exists()
 
 
+def test_queen_resume_can_retry_after_the_unpublished_transcript_disappears(tmp_path, monkeypatch):
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    profile = tmp_path / "GPT1"
+    date = profile / "sessions/2026/12/15"
+    date.mkdir(parents=True)
+    transcript = date / f"rollout-fixture-{session}.jsonl"
+    transcript.write_text("original transcript\n", encoding="utf-8")
+    saved = tmp_path / "temporarily unavailable"
+    source = find_queen_resume_source(profile, tmp_path / "shared", session)
+    owner = manager(tmp_path)
+    scope = {
+        "principal_id": "queen-1", "repository_id": "repo", "profile_id": "GPT1",
+        "fence": "fence-1", "generation": 1, "resume_source": source,
+    }
+
+    original_link = owner._resume_link
+
+    def disappear_once(home, selected, **options):
+        if options["create"] and transcript.exists():
+            transcript.rename(saved)
+        return original_link(home, selected, **options)
+
+    monkeypatch.setattr(owner, "_resume_link", disappear_once)
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_materialization_failed"):
+        owner.prepare_resume(**scope)
+    assert owner._load_registry()["homes"]["1"]["state"] == "unpublished"
+    assert not (owner.root / "Queen1").exists()
+    assert not list(owner.root.glob(".Queen-staging-*"))
+
+    saved.rename(transcript)
+    monkeypatch.setattr(owner, "_resume_link", original_link)
+    prepared = owner.prepare_resume(**scope)
+    assert prepared.ordinal == 2
+    assert owner.prepare_resume(**scope) == prepared
+    assert (prepared.codex_home / "sessions" / source.relative_path).readlink() == transcript
+    assert transcript.read_text(encoding="utf-8") == "original transcript\n"
+
+
+@pytest.mark.parametrize("published", [False, True])
+def test_retry_reconciles_allocations_interrupted_before_registry_commit(tmp_path, monkeypatch, published):
+    owner = manager(tmp_path)
+
+    class ProcessInterrupted(BaseException):
+        pass
+
+    with monkeypatch.context() as patch:
+        if published:
+            original_save = owner._save_registry
+
+            def terminate_before_active(registry):
+                if registry["homes"]["1"]["state"] == "active":
+                    raise ProcessInterrupted
+                original_save(registry)
+
+            patch.setattr(owner, "_save_registry", terminate_before_active)
+        else:
+            # Interrupt immediately after the allocating receipt is durable.
+            original = queen_runtime.tempfile.mkdtemp
+
+            def terminate_in_staging(*args, **kwargs):
+                original(*args, **kwargs)
+                raise ProcessInterrupted
+
+            patch.setattr(queen_runtime.tempfile, "mkdtemp", terminate_in_staging)
+        with pytest.raises(ProcessInterrupted):
+            materialize(owner)
+
+    pending = owner._load_registry()
+    assert pending["homes"]["1"]["state"] == "allocating"
+    final = owner.root / "Queen1"
+    original_identity = final.stat().st_ino if published else None
+    orphaned = tuple(owner.root.glob(".Queen-staging-*"))
+    assert bool(orphaned) is not published
+    retried = materialize(owner)
+    assert retried.ordinal == (1 if published else 2)
+    assert materialize(owner) == retried
+    if published:
+        assert retried.path.stat().st_ino == original_identity
+    else:
+        assert tuple(owner.root.glob(".Queen-staging-*")) == orphaned
+        assert owner._load_registry()["homes"]["1"]["state"] == "unpublished"
+
+
+def test_registry_size_limit_preserves_the_last_readable_registration(tmp_path, monkeypatch):
+    owner = manager(tmp_path)
+    runtime = materialize(owner)
+    original = owner._registry_path.read_bytes()
+    oversized = owner._load_registry()
+    oversized["homes"]["2"] = oversized["homes"]["1"]
+    monkeypatch.setattr(queen_runtime, "_PRIVATE_JSON_LIMIT_BYTES", len(original))
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_registry_too_large"):
+        owner._save_registry(oversized)
+    with pytest.raises(QueenRuntimeError, match="queen_runtime_registry_too_large"):
+        owner.release(runtime)
+    assert owner._registry_path.read_bytes() == original
+    assert runtime.codex_home.is_dir()
+    assert materialize(owner) == runtime
+
+
 def test_cleanup_never_removes_a_home_with_changed_binding(tmp_path: Path) -> None:
     value = manager(tmp_path)
     runtime = materialize(value)
