@@ -259,6 +259,40 @@ class RootFleetV2RegistryStore:
         except (OSError, ValueError, AttributeError):
             raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
 
+    def publish_review_result(
+        self, assignment: PreparedRootReviewAssignment, *, thread_id: str, turn_id: str, text: str,
+    ) -> None:
+        """Store a terminal review under its exact consumed preparation."""
+        try:
+            if (
+                type(thread_id) is not str or str(UUID(thread_id)) != thread_id
+                or type(turn_id) is not str or not 1 <= len(turn_id) <= 128
+                or type(text) is not str or not text.strip() or len(text.encode()) > 65_536
+            ):
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            consumed = _review_submission_record(assignment.assignment_id)
+            result = PurePosixPath(f"completed-review-{assignment.assignment_id}.json")
+            raw = json.dumps({
+                "schema_version": 1, "assignment_id": assignment.assignment_id,
+                "repository_id": assignment.repository_id, "queen_id": assignment.queen_id,
+                "thread_id": thread_id, "turn_id": turn_id, "text": text,
+            }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                if (
+                    self._state._read_private_bytes_locked(
+                        relative, max_bytes=_MAX_REVIEW_RECORD_BYTES,
+                    ) != _encode_prepared_review(assignment)
+                    or self._state._read_private_bytes_locked(consumed, max_bytes=1024)
+                    != (thread_id + "\n").encode("ascii")
+                ):
+                    raise ValueError
+                self._state._replace_private_bytes_locked(result, raw, create_only=True)
+        except (OSError, ValueError, AttributeError):
+            raise RootFleetV2RegistryError("fleet_v2_review_result_unavailable") from None
+
     def bind_managed_thread(
         self,
         plan: DynamicTeamleadPlan,

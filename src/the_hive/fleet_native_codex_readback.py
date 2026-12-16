@@ -52,6 +52,13 @@ class NativeCodexManagedThread:
     review_workspace: bool = False
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class NativeCodexReviewTurn:
+    turn_id: str
+    notifications: tuple[dict[str, object], ...]
+    buffered: bytes
+
+
 @dataclass(frozen=True, slots=True)
 class NativeCodexCanaryProof:
     model: str
@@ -485,15 +492,18 @@ def submit_managed_review_turn(
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
-) -> str:
+) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     try:
         if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
             _readback_error()
+        # Preserve peer credentials on bytes arriving between the submit and collect leases.
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             exchange._buffer.extend(thread.buffered)
             ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
-            turn = exchange.response(ticket).get("turn")
+            notifications: list[dict[str, object]] = []
+            turn = exchange.response(ticket, pending=notifications).get("turn")
             turn_id = turn.get("id") if type(turn) is dict else None
             if (
                 type(turn_id) is not str
@@ -501,9 +511,66 @@ def submit_managed_review_turn(
                 or turn.get("status") not in {"inProgress", "completed"}
             ):
                 _readback_error()
-            return turn_id
+            return NativeCodexReviewTurn(turn_id, tuple(notifications), bytes(exchange._buffer))
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed") from None
+
+
+def read_managed_review_result(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    thread_id: str,
+    accepted: NativeCodexReviewTurn,
+    *,
+    cancelled: Event,
+) -> str:
+    """Collect the correlated terminal text until the session owner cancels."""
+    try:
+        with _lease_exchange(channel, credentials, 2**63 - 1, cancelled) as exchange:
+            exchange._buffer.extend(accepted.buffered)
+            final = None
+            last_unclassified = None
+            pending = iter(accepted.notifications)
+            while True:
+                event = next(pending, None)
+                if event is None:
+                    event = exchange.message()
+                kind, params = event.get("method"), event.get("params")
+                if "id" in event or type(kind) is not str or type(params) is not dict:
+                    _readback_error()
+                if params.get("threadId") != thread_id:
+                    continue
+                if kind in {"error", "model/rerouted"}:
+                    _readback_error()
+                if kind == "turn/completed":
+                    turn = params.get("turn")
+                    text = final if final is not None else last_unclassified
+                    if (
+                        type(turn) is not dict
+                        or turn.get("id") != accepted.turn_id
+                        or turn.get("status") != "completed"
+                        or text is None
+                    ):
+                        _readback_error()
+                    return text
+                if kind != "item/completed" or params.get("turnId") != accepted.turn_id:
+                    continue
+                item = params.get("item")
+                if type(item) is not dict or item.get("type") not in {"userMessage", "agentMessage", "reasoning", "plan"}:
+                    _readback_error()
+                if item["type"] != "agentMessage":
+                    continue
+                phase, text = item.get("phase"), item.get("text")
+                if type(text) is not str or not text.strip():
+                    _readback_error()
+                if phase == "final_answer":
+                    if final is not None:
+                        _readback_error()
+                    final = text
+                elif phase is None:
+                    last_unclassified = text
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError("native_codex_review_result_unconfirmed") from None
 
 
 def _run_fixed_canary_turn(

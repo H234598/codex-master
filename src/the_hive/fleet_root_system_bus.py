@@ -179,6 +179,7 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexReadbackError,
     proof_canary_model_turn,
     proof_readback,
+    read_managed_review_result,
     start_managed_thread,
     submit_managed_review_turn,
     verify_canary_resume,
@@ -3569,6 +3570,7 @@ class _RootManagedAgentSession(_NonTransferable):
     _launch_resources: ExitStack = dataclass_field(default_factory=ExitStack)
     verify_review_view: Callable[[], None] | None = None
     review_input: str | None = dataclass_field(default=None, repr=False)
+    collect_review: Callable[[Event], None] | None = None
 
     def retain_launch_resources(self, resources: ExitStack) -> None:
         """Take the installed owner's running-unit and network leases."""
@@ -3589,6 +3591,7 @@ class _RootManagedPoolSessions:
         self._lock = Lock()
         self._watchers: dict[str, Thread] = {}
         self._closing = False
+        self._cancel_reviews = Event()
         self._stop = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
 
     def occupied(self, account_id: str) -> bool:
@@ -3625,12 +3628,18 @@ class _RootManagedPoolSessions:
     ) -> None:
         try:
             try:
-                poller = select.poll()
-                poller.register(session.pidfd, select.POLLIN)
-                poller.register(self._stop, select.POLLIN)
-                ready = dict(poller.poll())
-                if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
-                    _fail("root_agent_managed_cleanup_unconfirmed")
+                if session.collect_review is not None:
+                    try:
+                        session.collect_review(self._cancel_reviews)
+                    except Exception as error:
+                        _report_control2_failure(error)
+                else:
+                    poller = select.poll()
+                    poller.register(session.pidfd, select.POLLIN)
+                    poller.register(self._stop, select.POLLIN)
+                    ready = dict(poller.poll())
+                    if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
+                        _fail("root_agent_managed_cleanup_unconfirmed")
             finally:
                 session.close()
             self._host.end_principal_or_agent(activity)
@@ -3646,6 +3655,7 @@ class _RootManagedPoolSessions:
             if self._closing:
                 return
             self._closing = True
+            self._cancel_reviews.set()
             watchers = tuple(self._watchers.values())
         try:
             os.eventfd_write(self._stop, 1)
@@ -5581,14 +5591,28 @@ class HomeBrokerControlService(dbus.service.Object):
                                     verify_review()
                                     yield
 
-                                submit_managed_review_turn(
-                                    session.stream,
-                                    (session.process.main_process.pid, session.process.agent_uid,
-                                     session.process.agent_gid),
+                                credentials = (
+                                    session.process.main_process.pid, session.process.agent_uid,
+                                    session.process.agent_gid,
+                                )
+                                accepted = submit_managed_review_turn(
+                                    session.stream, credentials,
                                     session.thread, session.review_input, deadline_ns=deadline,
                                     cancelled=review_cancelled,
                                     authorize=authorize_review_turn,
                                 )
+
+                                def collect_review(cancelled: Event) -> None:
+                                    text = read_managed_review_result(
+                                        session.stream, credentials, session.thread.thread_id,
+                                        accepted, cancelled=cancelled,
+                                    )
+                                    registry.publish_review_result(
+                                        review, thread_id=session.thread.thread_id,
+                                        turn_id=accepted.turn_id, text=text,
+                                    )
+
+                                session.collect_review = collect_review
                             sessions.adopt(plan.request.account_id, session, principal)
                             adopted = True
                             return True

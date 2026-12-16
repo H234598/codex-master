@@ -3369,7 +3369,12 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             review_submissions.append(thread.thread_id)
             if failure == "review_submission_uncertain":
                 raise system_bus.NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
-        return "review-turn"
+        return SimpleNamespace(turn_id="review-turn")
+
+    def collect_review(_stream, _credentials, checked_thread_id, accepted, *, cancelled):
+        assert deliver_review and failure == "review_submitted"
+        assert checked_thread_id == thread_id and accepted.turn_id == "review-turn"
+        return "Fixture review result"
 
     def request_model(challenge):
         assert challenge == system_bus.RegularModelChallenge(proof.request_id, first.model, "a" * 64)
@@ -3428,6 +3433,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
     monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
     monkeypatch.setattr(system_bus, "submit_managed_review_turn", submit_review)
+    monkeypatch.setattr(system_bus, "read_managed_review_result", collect_review)
     broker._regular_cancelled = Event()
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
@@ -3436,6 +3442,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     if deliver_review:
         assert attempts == started == ended == ["GPT1"]
         assert not probes and review_submissions == [thread_id] and not thread_binding.exists()
+        completed = root / f"completed-review-{thread_id}.json"
+        if failure == "review_submitted":
+            assert json.loads(completed.read_bytes())["text"] == "Fixture review result"
+        else:
+            assert not completed.exists()
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return

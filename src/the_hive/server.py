@@ -30278,6 +30278,8 @@ def call_tool(
     if name == "dynamic_teamlead_start":
         if "resume_thread_id" in args:
             raise AgentError("regular Hive gateway required for resume")
+        if "review_assignment_id" in args:
+            raise AgentError("regular Hive gateway required for a prepared review")
         if type(runtime) is MasterjetRuntime:
             return runtime.start_dynamic_teamlead()
         return {
@@ -41631,13 +41633,18 @@ TOOLS: list[dict[str, Any]] = [
     },
     {
         "name": "dynamic_teamlead_start",
-        "description": "Start a dynamic Teamleiterin or resume a Root-bound native thread by ID. Returns only status.",
+        "description": "Start a dynamic Teamleiterin, resume a Root-bound native thread, or start a prepared review. Returns only status.",
         "inputSchema": {
             "type": "object",
             "properties": {
                 "resume_thread_id": {
                     "type": "string",
                     "description": "Canonical UUID of an existing native thread.",
+                    "maxLength": 36,
+                },
+                "review_assignment_id": {
+                    "type": "string",
+                    "description": "Canonical UUID of an existing Root-prepared review assignment.",
                     "maxLength": 36,
                 },
             },
@@ -43146,12 +43153,21 @@ def handle_rpc(
                     type(resume) is not str or str(uuid.UUID(resume)) != resume
                 ):
                     raise AgentError("invalid native thread ID")
+                review = args.get("review_assignment_id")
+                if "review_assignment_id" in args and (
+                    type(review) is not str or str(uuid.UUID(review)) != review or resume is not None
+                ):
+                    raise AgentError("invalid prepared review ID")
                 if runtime is None:
                     from the_hive.dynamic_teamlead_gateway_mcp import (
                         lease_installed_gateway_start_control,
                     )
 
-                    options = {"resume_thread_id": resume} if resume is not None else {}
+                    options = {
+                        field: args[field]
+                        for field in ("resume_thread_id", "review_assignment_id")
+                        if field in args
+                    }
                     with lease_installed_gateway_start_control(**options) as gateway:
                         payload = call_tool(
                             name,

@@ -17,6 +17,7 @@ from the_hive.fleet_native_codex_readback import (
     _lease_exchange,
     proof_canary_model_turn,
     proof_readback,
+    read_managed_review_result,
     start_managed_thread,
     submit_managed_review_turn,
     verify_canary_resume,
@@ -26,7 +27,8 @@ from the_hive.fleet_native_codex_readback import (
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
 
 
-def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials):
+@pytest.mark.parametrize("outcome", ["completed", "rerouted", "missing_message"])
+def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials, outcome):
     from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
 
     channel, peer = socket.socketpair()
@@ -49,16 +51,44 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
                 "effort": _SELECTION.reasoning,
                 "input": [{"type": "text", "text": "Review fixture", "text_elements": []}],
             }
-            peer.sendall(json.dumps({
-                "id": request["id"], "result": {"turn": {"id": "review-turn", "status": "inProgress"}},
-            }).encode() + b"\n")
+            def event(method, thread_id, **params):
+                return {"method": method, "params": {"threadId": thread_id, **params}}
+
+            def message(thread_id, text):
+                return event(
+                    "item/completed", thread_id, turnId="review-turn",
+                    item={"type": "agentMessage", "phase": "final_answer", "text": text},
+                )
+
+            frames = [
+                message("other-thread", "unrelated output"),
+                {"id": request["id"], "result": {"turn": {"id": "review-turn", "status": "inProgress"}}},
+            ]
+            if outcome == "rerouted":
+                frames.append(event("model/rerouted", thread.thread_id, turnId="review-turn"))
+            if outcome != "missing_message":
+                frames.append(message(thread.thread_id, "Fixture result"))
+            frames.append(event(
+                "turn/completed", thread.thread_id, turn={"id": "review-turn", "status": "completed"},
+            ))
+            peer.sendall(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
 
     with channel, peer, ThreadPoolExecutor(1) as pool:
         future = pool.submit(server)
-        assert submit_managed_review_turn(
+        accepted = submit_managed_review_turn(
             channel, kernel_credentials, thread, "Review fixture",
             deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
-        ) == "review-turn"
+        )
+        assert accepted.turn_id == "review-turn"
+        if outcome == "completed":
+            assert read_managed_review_result(
+                channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event(),
+            ) == "Fixture result"
+        else:
+            with pytest.raises(NativeCodexReadbackError, match="native_codex_review_result_unconfirmed"):
+                read_managed_review_result(
+                    channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event(),
+                )
         future.result(2)
 
 

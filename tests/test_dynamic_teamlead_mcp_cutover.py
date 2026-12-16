@@ -196,11 +196,16 @@ def test_call_tool_dynamic_teamlead_runtime_exception_stays_sparse() -> None:
 
 
 @pytest.mark.parametrize(
-    ("installed", "resume_thread_id"),
-    ((False, None), (True, None), (True, "019de489-f2de-7e78-9aef-9753d389f710")),
+    ("installed", "selector"),
+    (
+        (False, {}),
+        (True, {}),
+        (True, {"resume_thread_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
+        (True, {"review_assignment_id": "019de489-f2de-7e78-9aef-9753d389f710"}),
+    ),
 )
 def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
-    monkeypatch, installed, resume_thread_id,
+    monkeypatch, installed, selector,
 ) -> None:
     events = []
     responses = []
@@ -227,7 +232,7 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
         yield request("agent_spawn_offers", 4)
         yield request(
             "dynamic_teamlead_start", 5,
-            {"resume_thread_id": resume_thread_id} if resume_thread_id is not None else None,
+            selector,
         )
         yield None
 
@@ -251,9 +256,7 @@ def test_serve_mcp_borrows_v2_control_for_queen_requests_only(
 
     @contextmanager
     def lease(**options):
-        assert options == (
-            {"resume_thread_id": resume_thread_id} if resume_thread_id is not None else {}
-        )
+        assert options == selector
         events.append("open")
         try:
             yield Control()
