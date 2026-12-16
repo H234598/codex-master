@@ -206,6 +206,19 @@ def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
     ]
     root_read = Mock()
     monkeypatch.setattr(queen_role.subprocess, "run", root_read)
+    running = {32: (1, 302), 33: (1, 303), 35: (1, 999), 36: (1, 306)}
+    descriptors = {}
+
+    def open_worker(pid):
+        if pid not in running:
+            raise ProcessLookupError
+        fd = os.open(os.devnull, os.O_RDONLY)
+        descriptors[fd] = pid
+        return fd
+
+    monkeypatch.setattr(queen_role.os, "pidfd_open", open_worker)
+    monkeypatch.setattr(queen_role, "_alive", lambda fd: descriptors[fd] != 36)
+    monkeypatch.setattr(queen_role, "pidfs_identity", lambda fd: running[descriptors[fd]])
 
     def journal():
         root_read.return_value = SimpleNamespace(stdout="\n".join(
@@ -215,6 +228,15 @@ def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
     assert queen_role._read_gateway_worker(10, 24, (1, 201)) == (32, (1, 302))
     assert {"--boot", "_UID=0", "_PID=10", "_SYSTEMD_UNIT=the-hive-native-mcp.service"} <= set(
         root_read.call_args.args[0])
+
+    for pid, identity in ((34, 304), (35, 305), (36, 306)):
+        entries.append({**entries[-1], "worker_pid": pid, "worker_pidfs": [1, identity]})
+    journal()
+    assert queen_role._read_gateway_worker(10, 24, (1, 201)) == (32, (1, 302))
+    for fd in descriptors:
+        with pytest.raises(OSError):
+            os.fstat(fd)
+
     entries.append({**entries[-1], "worker_pid": 33, "worker_pidfs": [1, 303]})
     journal()
     for identity in ((1, 201), (1, 999)):

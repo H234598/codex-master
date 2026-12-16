@@ -386,9 +386,20 @@ def _read_gateway_worker(supervisor: int, relay: int, relay_identity: tuple[int,
             record = json.loads(line.removeprefix(_NATIVE_MCP_PEER_PREFIX))
             if record["relay_pid"] == relay and record["relay_pidfs"] == list(relay_identity):
                 workers.add((record["worker_pid"], tuple(record["worker_pidfs"])))
-    if len(workers) != 1:
+    live = []
+    for pid, identity in workers:
+        try:
+            pidfd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            continue
+        try:
+            if _alive(pidfd) and pidfs_identity(pidfd) == identity:
+                live.append((pid, identity))
+        finally:
+            os.close(pidfd)
+    if len(live) != 1:
         _deny()
-    return workers.pop()
+    return live[0]
 
 
 @contextmanager
