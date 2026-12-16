@@ -23,9 +23,9 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-# Codex Usage 1aa2282c supports read-only verification and bound Sol revisions.
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-109b8755"
-_CLI_PACKAGE_SHA256 = "109b875583dc9ad83869155657adf37b98107029ced559c3c085d5cba33b725a"
+# Codex Usage a1f97f3b verifies proofs under the existing source-owner lock.
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-3d8863ea"
+_CLI_PACKAGE_SHA256 = "3d8863eabe95b99ad3f4048b69c2aa3938d5693a1626441e7686a9569941b3c7"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
