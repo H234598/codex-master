@@ -76,7 +76,7 @@ class _DynamicWorkerRegistryPortV1(_RedactedNonSerializable):
 class _PreStartAttemptV1(_RedactedNonSerializable):
     ticket: WorkerSpawnTicketV2
     lease_binding: LeaseBindingConsumerInputV1
-    reservation: WorkerRegistryReservationV2
+    reservation: WorkerRegistryReservationV2 | None = None
     projection_receipt: object | None = None
     home_receipt: object | None = None
     registry_before: FleetSnapshotV2 | None = None
@@ -275,6 +275,7 @@ def coordinate_dynamic_worker_pre_start(
     ):
         raise DynamicWorkerCoordinatorDenied("dynamic worker coordination denied")
 
+    lease = None
     try:
         current = port.ledger.append_phase(
             current,
@@ -313,23 +314,40 @@ def coordinate_dynamic_worker_pre_start(
             teamlead=port.teamlead,
             lease_binding=lease_binding,
         )
+    except DynamicWorkerCoordinatorDenied:
+        raise
+    except Exception as exc:
+        if lease is not None:
+            try:
+                # The CAS may have persisted even when its caller did not
+                # receive confirmation. Release only after exact readback.
+                observed = port.ledger.read(current.request_id)
+                if observed == current and observed.phase is SpawnPhase.OFFER_VALIDATED:
+                    port.allocator.revoke(lease, "unpublished-worker-lease")
+                    if port.allocator.revocation_confirmed(lease):
+                        port.ledger.append_phase(
+                            observed, SpawnPhase.DENIED,
+                            expected_revision=observed.ledger_revision,
+                            expected_fence_epoch=observed.fence_epoch,
+                            teamlead=port.teamlead,
+                        )
+            except Exception:
+                exc.add_note("worker lease rollback could not be confirmed")
+        raise DynamicWorkerCoordinatorDenied(
+            "dynamic worker coordination denied"
+        ) from exc
+
+    attempt = _PreStartAttemptV1(current, lease_binding)
+    receipt = PreStartReceiptV1(port._token, attempt)
+    port._receipt_states[id(receipt)] = "active"
+    try:
         reservation = WorkerRegistryReservationIssuerV2(port.allocator).issue(
             resolution=resolution,
             current_ticket=current,
             principal_id=port.principal_id,
             lease_binding=lease_binding,
         )
-    except DynamicWorkerCoordinatorDenied:
-        raise
-    except Exception as exc:
-        raise DynamicWorkerCoordinatorDenied(
-            "dynamic worker coordination denied"
-        ) from exc
-
-    attempt = _PreStartAttemptV1(current, lease_binding, reservation)
-    receipt = PreStartReceiptV1(port._token, attempt)
-    port._receipt_states[id(receipt)] = "active"
-    try:
+        object.__setattr__(attempt, "reservation", reservation)
         object.__setattr__(
             attempt,
             "projection_receipt",
@@ -483,7 +501,10 @@ def compensate_dynamic_worker_not_started(
         or type(attempt) is not _PreStartAttemptV1
         or type(attempt.ticket) is not WorkerSpawnTicketV2
         or type(attempt.lease_binding) is not LeaseBindingConsumerInputV1
-        or type(attempt.reservation) is not WorkerRegistryReservationV2
+        or (
+            (attempt.reservation is not None or attempt.registry_reserved is not None)
+            and type(attempt.reservation) is not WorkerRegistryReservationV2
+        )
     ):
         raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
     with port._start_claim_lock:

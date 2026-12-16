@@ -1271,6 +1271,52 @@ def test_allocation_scope_is_verified_before_provider_reservation(field, value) 
     assert _current_ticket(harness).phase is SpawnPhase.OFFER_VALIDATED
 
 
+@pytest.mark.parametrize(
+    ("failure_at", "expected_phase", "release_calls"),
+    [
+        ("receipt", SpawnPhase.DENIED, 1),
+        ("unconfirmed_release", SpawnPhase.OFFER_VALIDATED, 1),
+        ("before_cas", SpawnPhase.DENIED, 1),
+        ("after_cas", SpawnPhase.LEASE_RESERVED, 0),
+        ("registry_issuer", SpawnPhase.ROLLED_BACK, 1),
+    ],
+)
+def test_lease_setup_failure_releases_only_a_known_unstarted_reservation(
+    monkeypatch, failure_at, expected_phase, release_calls,
+) -> None:
+    harness = _build_harness()
+
+    def reject(*_args, **_kwargs):
+        raise ValueError("fixture lease setup failure")
+
+    if failure_at in {"receipt", "unconfirmed_release"}:
+        harness.adapter.release_confirmed = failure_at == "receipt"
+        monkeypatch.setattr(RuntimeAccountAllocator, "issue_lease_binding_receipt", reject)
+    if failure_at == "registry_issuer":
+        monkeypatch.setattr(harness.module.WorkerRegistryReservationIssuerV2, "issue", reject)
+    if failure_at in {"before_cas", "after_cas"}:
+        commit = harness.backend.compare_and_swap
+
+        def lose_confirmation(revision, state):
+            if state.tickets[0].phase is not SpawnPhase.LEASE_RESERVED:
+                return commit(revision, state)
+            if failure_at == "after_cas":
+                assert commit(revision, state)
+            raise OSError("fixture lease write not acknowledged")
+
+        monkeypatch.setattr(harness.backend, "compare_and_swap", lose_confirmation)
+
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is expected_phase
+    assert harness.adapter.reservations == 1
+    assert harness.adapter.releases == release_calls
+    assert "projection:project" not in harness.events
+    assert "home:commit" not in harness.events
+    assert harness.registry.cas_calls == 0
+
+
 def test_recovery_ticket_rejects_mismatched_ledger_allocator_and_state_port() -> None:
     harness = _build_harness()
     _coordinate_success(harness)
