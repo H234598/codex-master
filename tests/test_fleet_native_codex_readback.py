@@ -14,6 +14,7 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     NativeCodexReadback,
     NativeCodexReadbackError,
+    _lease_exchange,
     proof_canary_model_turn,
     proof_readback,
     start_managed_thread,
@@ -22,6 +23,25 @@ from the_hive.fleet_native_codex_readback import (
 
 
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
+
+
+@pytest.mark.parametrize("text", ["  ", "☀" * 12_000])
+def test_native_turn_rejects_invalid_input_before_authorization(kernel_credentials, text):
+    channel, peer = socket.socketpair()
+
+    @contextmanager
+    def authorize():
+        pytest.fail("invalid frame reached authorization")
+        yield
+
+    with channel, peer, _lease_exchange(
+        channel, kernel_credentials, monotonic_ns() + 1_000_000_000, Event(),
+    ) as exchange:
+        with pytest.raises(NativeCodexReadbackError):
+            exchange.start_turn("persistent-thread", _SELECTION, text, authorize)
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
 
 
 @pytest.mark.parametrize(

@@ -118,6 +118,8 @@ class _NativeReadbackExchange:
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
         data = json.dumps(message, separators=(",", ":")).encode() + b"\n"
+        if len(data) > _MAX_FRAME_BYTES:
+            _readback_error()
         self._wait(select.POLLOUT)
         with authorize():
             self._remaining()
@@ -213,6 +215,31 @@ class _NativeReadbackExchange:
             self._remaining()
             return message["result"]
         _readback_error()
+
+    def start_turn(
+        self,
+        thread_id: str,
+        selection: AgentStartCodexSelection,
+        text: str,
+        authorize: Callable[[], AbstractContextManager[None]],
+    ) -> str:
+        if type(text) is not str or not text.strip():
+            _readback_error()
+        request_id = token_hex(16)
+        self.send_authorized(
+            {
+                "id": request_id,
+                "method": "turn/start",
+                "params": {
+                    "threadId": thread_id,
+                    "model": selection.model,
+                    "effort": selection.reasoning,
+                    "input": [{"type": "text", "text": text, "text_elements": []}],
+                },
+            },
+            authorize,
+        )
+        return request_id
 
 
 @contextmanager
@@ -446,26 +473,10 @@ def _run_fixed_canary_turn(
     selected: AgentStartCodexSelection,
     authorize_turn: Callable[[], AbstractContextManager[None]],
 ) -> None:
-    request_id = token_hex(16)
     challenge = "HIVE_READY_" + token_hex(8)
     try:
-        exchange.send_authorized(
-            {
-                "id": request_id,
-                "method": "turn/start",
-                "params": {
-                    "threadId": thread_id,
-                    "model": selected.model,
-                    "effort": selected.reasoning,
-                    "input": [
-                        {
-                            "type": "text",
-                            "text": f"Reply with exactly {challenge}. Do not use any tools.",
-                            "text_elements": [],
-                        }
-                    ],
-                },
-            },
+        request_id = exchange.start_turn(
+            thread_id, selected, f"Reply with exactly {challenge}. Do not use any tools.",
             authorize_turn,
         )
     except (OSError, ValueError, RecursionError, struct.error):
