@@ -116,6 +116,8 @@ def test_native_review_preflight_counts_json_escapes_in_the_wire_limit():
     require_native_review_input_fits(_SELECTION, "é" * 19_000)
     with pytest.raises(NativeCodexReadbackError):
         require_native_review_input_fits(_SELECTION, "\0" * 12_000)
+    with pytest.raises(NativeCodexReadbackError):
+        require_native_review_input_fits(_SELECTION, "a" * 65_000)
 
 
 @pytest.mark.parametrize("text", ["  ", "☀" * 22_000])

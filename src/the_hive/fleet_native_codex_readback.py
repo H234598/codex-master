@@ -24,6 +24,7 @@ from the_hive.fleet_home_broker_protocol import (
 
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_FRAME_BYTES = 64 * 1024
+_MAX_THREAD_ID_CHARS = 128
 _MAX_NOTIFICATIONS = 32
 _MAX_CANARY_EVENTS = 512
 
@@ -98,8 +99,8 @@ def _turn_request(
 
 
 def require_native_review_input_fits(selection: AgentStartCodexSelection, text: str) -> None:
-    """Check the wire size using the request and UUID widths of a Root review."""
-    _authorized_frame(_turn_request("0" * 32, "0" * 36, selection, text))
+    """Reserve room for the longest JSON-encoded thread ID the runner accepts."""
+    _authorized_frame(_turn_request("0" * 32, "\0" * _MAX_THREAD_ID_CHARS, selection, text))
 
 
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -424,7 +425,7 @@ def _persistent_thread_id(
     thread_id = thread.get("id") if type(thread) is dict else None
     if (
         type(thread_id) is not str
-        or not 1 <= len(thread_id) <= 128
+        or not 1 <= len(thread_id) <= _MAX_THREAD_ID_CHARS
         or thread.get("ephemeral") is not False
         or response.get("model") != selection.model
         or response.get("modelProvider") != "openai"
