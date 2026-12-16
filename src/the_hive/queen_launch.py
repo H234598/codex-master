@@ -126,6 +126,8 @@ def _verify_configuration(
             raise QueenRuntimeError("queen_runtime_configuration_changed") from exc
         tui = parsed.pop("tui", None)
         projects = parsed.pop("projects", None)
+        if parsed.get("service_tier") == "default":
+            del parsed["service_tier"]
         valid_tui = tui is None or (
             isinstance(tui, dict) and tui.keys() == {"screen_reader_detection_done"}
             and type(tui["screen_reader_detection_done"]) is bool

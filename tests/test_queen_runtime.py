@@ -87,6 +87,20 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
         queen_launch._ensure_configuration(
             descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
         )
+        default_tier_config = config + b'\nservice_tier = "default"\n' + project_config[len(config):]
+        (tmp_path / "config.toml").write_bytes(default_tier_config)
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+        )
+        assert (tmp_path / "config.toml").read_bytes() == default_tier_config
+        (tmp_path / "config.toml").write_bytes(
+            default_tier_config.replace(b'"default"', b'"fast"')
+        )
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+            queen_launch._ensure_configuration(
+                descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+            )
+        (tmp_path / "config.toml").write_bytes(project_config)
         with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
             queen_launch._ensure_configuration(
                 descriptor, config, os.geteuid(), os.getegid(), trusted_project=tmp_path,

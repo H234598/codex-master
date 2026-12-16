@@ -658,7 +658,10 @@ def _prepare_agent_start_launch(
                     "stdio://",
                 )
                 plan = _AgentStartLaunchPlan(
-                    executable_fd, home_fd, argv, envelope.environment.values
+                    executable_fd,
+                    home_fd,
+                    argv,
+                    (*envelope.environment.values, ("PATH", "/usr/bin:/bin")),
                 )
                 entered = True
                 yield plan

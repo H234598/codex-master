@@ -754,11 +754,12 @@ def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
             "--listen",
             "stdio://",
         )
-        assert plan.environment == fixture.attested.envelope.environment.values
-        assert dict(plan.environment) == {
-            key: "/var/lib/private/the-hive-agent-c1,c2"
-            for key in ("CODEX_HOME", "GEMINI_CLI_HOME", "HOME")
-        }
+        assert plan.environment == (
+            ("CODEX_HOME", "/var/lib/private/the-hive-agent-c1,c2"),
+            ("GEMINI_CLI_HOME", "/var/lib/private/the-hive-agent-c1,c2"),
+            ("HOME", "/var/lib/private/the-hive-agent-c1,c2"),
+            ("PATH", "/usr/bin:/bin"),
+        )
         assert len({plan.home_fd, plan.executable_fd, fixture.attested.fd}) == 3
         assert not os.get_inheritable(plan.executable_fd)
         assert not os.get_inheritable(plan.home_fd)
