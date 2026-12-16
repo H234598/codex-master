@@ -387,12 +387,19 @@ def apply_prepared_control_release_successor(
             raise stage._InstallStageError("host_successor_asset_not_owned")
         if not record["committed"]:
             _write(journal, _RECEIPT, record)
-        _enroll_worker_ledger(
-            root, journal, state_lock,
-            allow_initialize=not record["committed"] and not record.get("worker_ledger_enrolled"),
-            verify=verify,
+        legacy_replay_without_ledger = (
+            record["committed"]
+            and "worker_ledger_enrolled" not in record
+            and _read(journal, _WORKER_LEDGER_RECEIPT) is None
+            and _read_pool_state_asset(root, _LEDGER_PATH.name, max_bytes=MAX_HIVE_STATE_BYTES) is None
         )
-        if not record.get("worker_ledger_enrolled"):
+        if not legacy_replay_without_ledger:
+            _enroll_worker_ledger(
+                root, journal, state_lock,
+                allow_initialize=not record["committed"] and not record.get("worker_ledger_enrolled"),
+                verify=verify,
+            )
+        if not record["committed"] and not record.get("worker_ledger_enrolled"):
             record["worker_ledger_enrolled"] = True
             _write(journal, _RECEIPT, record)
         pointer = _bind_successor_pointer(install, journal, record)

@@ -330,6 +330,25 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 apply()
             assert not ledger_path.exists()
 
+            # A committed record from before enrollment can be replayed as-is.
+            legacy = loaded(successor._RECEIPT)
+            del legacy["worker_ledger_enrolled"]
+            write(journal_fd, successor._RECEIPT, legacy)
+            receipt_path = journal / successor._RECEIPT
+            receipt_inode = receipt_path.stat().st_ino
+            assert apply() == incoming
+            assert not ledger_path.exists()
+            assert not (journal / successor._WORKER_LEDGER_RECEIPT).exists()
+            assert loaded(successor._RECEIPT) == legacy
+            assert receipt_path.stat().st_ino == receipt_inode
+
+            # A ledger without its receipt is ambiguous even for a legacy replay.
+            ledger_path.write_bytes(progressed)
+            ledger_path.chmod(0o600)
+            with pytest.raises(stage._InstallStageError, match=successor._LEDGER_ERROR):
+                apply()
+            assert ledger_path.read_bytes() == progressed
+
 
 @contextmanager
 def ExitFds(*paths):
