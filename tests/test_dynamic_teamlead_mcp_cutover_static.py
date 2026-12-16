@@ -93,6 +93,11 @@ def test_dynamic_teamlead_start_static_tool_contract_and_catalog_risk() -> None:
                 "description": "Canonical UUID of an existing native thread.",
                 "maxLength": 36,
             },
+            "review_assignment_id": {
+                "type": "string",
+                "description": "Canonical UUID of an existing Root-prepared review assignment.",
+                "maxLength": 36,
+            },
         },
         "additionalProperties": False,
     }
