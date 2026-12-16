@@ -3108,6 +3108,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict",
     "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+    "unknown_review_assignment",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3201,6 +3202,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     proof = QueenStartAuthorization(
         "a" * 32, "queen", "repository", object(), monotonic_ns(),
         resume_thread_id=thread_id if resuming else None,
+        review_assignment_id=thread_id if failure == "unknown_review_assignment" else None,
     )
     existing_binding = None
     if resuming and failure != "resume_missing_binding":
@@ -3338,6 +3340,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         elif failure in {"record_conflict", "resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
+        elif failure == "unknown_review_assignment":
+            with pytest.raises(system_bus.RootSystemBusError, match="root_review_assignment_unavailable"):
+                call()
         else:
             assert call() is (failure in {None, "already_attested", "resume"})
             if failure == "already_attested":
@@ -3349,6 +3354,12 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
     )
+    if failure == "unknown_review_assignment":
+        assert not attempts and not probes and not started and not ended and not runner_checks
+        assert not thread_binding.exists()
+        assert host.snapshot().active_leases_or_reservations == 0
+        assert host.snapshot().active_principals_or_agents == 0
+        return
     assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
     assert ended == ["GPT1"]
     assert probes == (

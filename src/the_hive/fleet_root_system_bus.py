@@ -5451,6 +5451,8 @@ class HomeBrokerControlService(dbus.service.Object):
             require_current: Callable[[], None],
             request_model: Callable[[RegularModelChallenge], bool],
         ) -> bool:
+            if proof.review_assignment_id is not None:
+                _fail("root_review_assignment_unavailable")
             initial, _ = rank()
             for plan in initial:
                 if sessions.occupied(plan.request.account_id):
