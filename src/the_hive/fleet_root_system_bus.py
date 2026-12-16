@@ -173,6 +173,7 @@ from the_hive.fleet_home_broker_seqpacket import (
     serve_connected_agent_start_once,
 )
 from the_hive.fleet_home_broker_transport import BrokerPeer
+from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
 from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     NativeCodexManagedThread,
@@ -3570,6 +3571,8 @@ class _RootManagedAgentSession(_NonTransferable):
     _resources: ExitStack
     _launch_resources: ExitStack = dataclass_field(default_factory=ExitStack)
     verify_review_view: Callable[[], None] | None = None
+    retire_review_view: Callable[[], None] | None = None
+    review_claimed: bool = False
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
 
@@ -3580,6 +3583,9 @@ class _RootManagedAgentSession(_NonTransferable):
     def close(self) -> None:
         try:
             self._resources.close()
+            if self.review_claimed and self.retire_review_view is not None:
+                self.retire_review_view()
+                self.review_claimed = False
         finally:
             self._launch_resources.close()
 
@@ -5576,7 +5582,11 @@ class HomeBrokerControlService(dbus.service.Object):
                                     _fail("root_agent_managed_session_unavailable")
                                 verify_thread_owner()
                             if review is not None:
-                                if not callable(session.verify_review_view) or session.review_input is None:
+                                if (
+                                    not callable(session.verify_review_view)
+                                    or not callable(session.retire_review_view)
+                                    or session.review_input is None
+                                ):
                                     _fail("root_review_project_view_unbound")
 
                                 def verify_review() -> None:
@@ -5589,12 +5599,14 @@ class HomeBrokerControlService(dbus.service.Object):
                                         review, thread_id=session.thread.thread_id,
                                         before_create=verify_review,
                                     )
+                                    session.review_claimed = True
                                     try:
                                         verify_review()
                                     except Exception:
                                         registry.release_unsent_review_submission(
                                             review, thread_id=session.thread.thread_id,
                                         )
+                                        session.review_claimed = False
                                         raise
                                     try:
                                         yield
@@ -5603,6 +5615,7 @@ class HomeBrokerControlService(dbus.service.Object):
                                             registry.release_unsent_review_submission(
                                                 review, thread_id=session.thread.thread_id,
                                             )
+                                            session.review_claimed = False
                                         raise
 
                                 credentials = (
@@ -6648,6 +6661,9 @@ def _start_managed_v1_pool_attempt(
                         session.verify_review_view = partial(
                             _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
                         )
+                        session.retire_review_view = partial(
+                            _retire_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                        )
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
                 except BaseException:
@@ -6993,6 +7009,24 @@ def _verify_root_review_view(
         _fail("root_review_project_view_unbound")
     finally:
         os.close(descriptor)
+
+
+def _retire_root_review_view(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment,
+) -> None:
+    """Make the view unavailable to new units while retaining its bound inode."""
+    _verify_root_review_view(runtime_fd, mcs_pair, assignment)
+    retired = f".retired-review-view-{assignment.assignment_id}"
+    try:
+        LocalFleetHomeV2Filesystem().rename_noreplace_at(
+            runtime_fd, f"review-view-{mcs_pair}", retired,
+        )
+        observed = os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
+        if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != assignment.view_directory:
+            _fail("root_review_project_retirement_unconfirmed")
+        os.fsync(runtime_fd)
+    except (OSError, FleetHomeV2CutoverError):
+        _fail("root_review_project_retirement_unconfirmed")
 
 
 def _read_root_review_input(

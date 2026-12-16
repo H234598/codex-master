@@ -3216,6 +3216,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     ended = []
     runner_checks = []
     review_submissions = []
+    retired_views = []
     deliver_review = failure in {
         "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
     }
@@ -3360,6 +3361,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             assert review_assignment == prepared_review
             session.review_input = "attested fixture and review task"
             session.verify_review_view = lambda: None
+            session.retire_review_view = lambda: retired_views.append(
+                (review_assignment.assignment_id, stream.fileno()),
+            )
         return session
 
     def submit_review(_stream, _credentials, thread, task, *, deadline_ns, cancelled, authorize):
@@ -3463,6 +3467,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     if deliver_review:
         assert attempts == started == ended == ["GPT1"]
         assert not probes and review_submissions == [thread_id] and not thread_binding.exists()
+        assert retired_views == ([] if failure == "review_submission_unsent" else [(thread_id, -1)])
         completed = root / f"completed-review-{thread_id}.json"
         if failure == "review_submitted":
             assert json.loads(completed.read_bytes())["text"] == "Fixture review result"
@@ -3684,6 +3689,16 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
         system_bus._verify_root_review_view(fd, MCS, review)
         if drift is None:
             assert system_bus._read_root_review_input(fd, MCS, review).endswith(patch.decode())
+            retired = tmp_path / f".retired-review-view-{review.assignment_id}"
+            retired.mkdir()
+            with pytest.raises(system_bus.RootSystemBusError, match="project_retirement_unconfirmed"):
+                system_bus._retire_root_review_view(fd, MCS, review)
+            assert view.stat().st_ino == info.st_ino
+            retired.rmdir()
+            system_bus._retire_root_review_view(fd, MCS, review)
+            system_bus._verify_root_review_view(fd, MCS, None)
+            assert retired.stat().st_ino == info.st_ino
+            assert (retired / "review.diff").read_bytes() == patch
         else:
             with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):
                 system_bus._read_root_review_input(fd, MCS, review)
