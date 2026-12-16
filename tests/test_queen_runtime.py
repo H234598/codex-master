@@ -623,12 +623,29 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     assert continued["home_name"] == prepared["home_name"]
     assert continued["fence"] == prepared["fence"]
     monkeypatch.setattr(server, "_queen_starter_profile", lambda cwd, home, selected_profile=None: selected_profile)
+    class ProcessInterrupted(BaseException):
+        pass
+
+    registry = owner._load_registry()
+    registry["homes"]["1"]["state"] = "allocating"
+    owner._save_registry(registry)
+    home_inode = (owner.root / "Queen1").stat().st_ino
+    with monkeypatch.context() as patch:
+        def terminate_before_active(_):
+            raise ProcessInterrupted
+
+        patch.setattr(owner, "_save_registry", terminate_before_active)
+        with pytest.raises(ProcessInterrupted):
+            server.main_cli([*args, "--profile", "GPT2"])
+    assert owner._load_registry()["homes"]["1"]["state"] == "allocating"
     assert server.main_cli([*args, "--profile", "GPT2"]) == 0
     hive_retry = json.loads(capsys.readouterr().out)
     assert hive_retry["account_selection"] == "registered_resume"
     assert hive_retry["requested_profile"] == "GPT1"
     assert hive_retry["home_name"] == prepared["home_name"]
     assert hive_retry["execution_lease"] == prepared["execution_lease"]
+    assert (owner.root / "Queen1").stat().st_ino == home_inode
+    assert owner._load_registry()["homes"]["1"]["state"] == "active"
     with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
         owner.prepared_resume_profile(principal_id="queen-1", repository_id="another-repo", session_id=session)
     resume = find_queen_resume_source(profile / "codex-home", tmp_path / "shared", session)

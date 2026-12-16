@@ -468,22 +468,36 @@ class QueenRuntimeHomeManager:
                 raise QueenRuntimeError("queen_runtime_materialization_failed") from exc
             return runtime
 
+    def _prepared_resume_entry(
+        self, registry: dict[str, Any], lease_id: str,
+    ) -> dict[str, Any] | None:
+        selected = None
+        for key, entry in registry["homes"].items():
+            if not isinstance(entry, dict) or entry.get("lease_id") != lease_id:
+                continue
+            state = entry.get("state")
+            if state not in {"active", "allocating"}:
+                continue
+            name = f"Queen{key}"
+            if not _HOME_RE.fullmatch(name):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            if state == "allocating" and _path_missing(self.root / name):
+                continue
+            if selected is not None:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            selected = entry
+        return selected
+
     def prepared_resume_profile(
         self, *, principal_id: str, repository_id: str, session_id: str,
     ) -> str | None:
         """Recover the registered account for a Hive-initiated retry."""
-        registry = self._load_registry()
-        entries = [
-            entry for entry in registry["homes"].values()
-            if isinstance(entry, dict) and entry.get("state") == "active"
-            and entry.get("lease_id") == f"resume-{session_id}"
-        ]
-        if not entries:
+        entry = self._prepared_resume_entry(self._load_registry(), f"resume-{session_id}")
+        if entry is None:
             return None
-        entry = entries[0]
         profile = entry.get("profile_id")
         if (
-            len(entries) != 1 or entry.get("principal_id") != principal_id
+            entry.get("principal_id") != principal_id
             or entry.get("repository_id") != repository_id or not _valid_identifier(profile)
         ):
             raise QueenRuntimeError("queen_runtime_binding_mismatch")
@@ -497,18 +511,18 @@ class QueenRuntimeHomeManager:
         lease_id = f"resume-{resume_source.session_id}"
         with self._locked():
             registry = self._load_registry()
-            for entry in registry["homes"].values():
-                if isinstance(entry, dict) and entry.get("lease_id") == lease_id and entry.get("state") == "active":
-                    if not _valid_identifier(entry.get("fence")) or type(entry.get("generation")) is not int:
-                        raise QueenRuntimeError("queen_runtime_registry_invalid")
-                    existing = self._existing_home(
-                        registry, principal_id=principal_id, repository_id=repository_id,
-                        lease_id=lease_id, fence=entry["fence"], generation=entry["generation"],
-                        resume_source=resume_source, profile_id=profile_id,
-                    )
-                    if existing is None:
-                        raise QueenRuntimeError("queen_runtime_binding_mismatch")
-                    return existing
+            entry = self._prepared_resume_entry(registry, lease_id)
+            if entry is not None:
+                if not _valid_identifier(entry.get("fence")) or type(entry.get("generation")) is not int:
+                    raise QueenRuntimeError("queen_runtime_registry_invalid")
+                existing = self._existing_home(
+                    registry, principal_id=principal_id, repository_id=repository_id,
+                    lease_id=lease_id, fence=entry["fence"], generation=entry["generation"],
+                    resume_source=resume_source, profile_id=profile_id, recover_allocation=True,
+                )
+                if existing is None:
+                    raise QueenRuntimeError("queen_runtime_binding_mismatch")
+                return existing
         return self.materialize(
             principal_id=principal_id, repository_id=repository_id, lease_id=lease_id,
             fence=fence, generation=generation, resume_source=resume_source, profile_id=profile_id,
