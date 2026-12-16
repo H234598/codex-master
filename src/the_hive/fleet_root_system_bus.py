@@ -5704,11 +5704,14 @@ class HomeBrokerControlService(dbus.service.Object):
                                     )
 
                                 session.collect_review = collect_review
-                            require_current()
+                            if review is None:
+                                require_current()
                             sessions.adopt(account_id, account_reservation, session, principal)
                             adopted = True
                             account_releasable = True
-                            return _RegularPoolStartOutcome.ADOPTED
+                            # An accepted review must reach its result collector even if the
+                            # requesting process exits before the regular ingress can reply.
+                            return True if review is not None else _RegularPoolStartOutcome.ADOPTED
                         finally:
                             if not adopted:
                                 if type(session) is _RootManagedAgentSession:
