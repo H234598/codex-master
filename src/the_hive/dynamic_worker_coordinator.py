@@ -150,7 +150,7 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
             except SpawnDenied:
                 pass
             else:
-                if observed == candidate:
+                if observed == ticket or observed == candidate:
                     object.__setattr__(attempt, "ticket", observed)
             raise
         object.__setattr__(attempt, "ticket", advanced)

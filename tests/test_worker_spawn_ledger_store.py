@@ -458,7 +458,9 @@ def _ticket_authority(harness, ticket):
     }
 
 
-@pytest.mark.parametrize("grant_outcome", ["confirmed", "lost_acknowledgement", "registry_drift"])
+@pytest.mark.parametrize(
+    "grant_outcome", ["confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift"],
+)
 def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     state_root, monkeypatch, grant_outcome,
 ):
@@ -486,7 +488,17 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         assert observer.read(ticket.request_id).phase is SpawnPhase.START_GRANTED
         calls.append("start")
 
-    if grant_outcome != "confirmed":
+    if grant_outcome == "store_error_before_write":
+        replace_private_bytes = harness.backend._state.replace_private_bytes
+
+        def fail_before_grant_write(relative_path, raw):
+            candidate = json.loads(raw)
+            if candidate["tickets"][0]["phase"] == "START_GRANTED" and not candidate["failure_journals"]:
+                raise OSError("the store failed before publishing the durable grant")
+            return replace_private_bytes(relative_path, raw)
+
+        monkeypatch.setattr(harness.backend._state, "replace_private_bytes", fail_before_grant_write)
+    elif grant_outcome != "confirmed":
         compare_and_swap = harness.backend.compare_and_swap
 
         def intervene_at_grant(revision, replacement):
