@@ -3126,7 +3126,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "runner_busy", "runner_busy_during_probe", "record_conflict",
     "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
-    "review_submitted", "review_submission_uncertain",
+    "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3215,7 +3215,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     ended = []
     runner_checks = []
     review_submissions = []
-    deliver_review = failure in {"review_submitted", "review_submission_uncertain"}
+    deliver_review = failure in {
+        "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
+    }
     review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
     review = deliver_review or failure in {
         "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
@@ -3369,11 +3371,21 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             review_submissions.append(thread.thread_id)
             if failure == "review_submission_uncertain":
                 raise system_bus.NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
+            if failure == "review_submission_unsent":
+                raise system_bus.NativeCodexReadbackError(
+                    "native_codex_review_submission_unconfirmed",
+                    stage="native_codex_authorized_send_not_attempted",
+                )
         return SimpleNamespace(turn_id="review-turn")
 
-    def collect_review(_stream, _credentials, checked_thread_id, accepted, *, cancelled):
-        assert deliver_review and failure == "review_submitted"
+    def collect_review(_stream, _credentials, checked_thread_id, accepted, *, deadline_ns, cancelled):
+        assert deliver_review and failure in {"review_submitted", "review_result_timeout"}
         assert checked_thread_id == thread_id and accepted.turn_id == "review-turn"
+        assert deadline_ns > monotonic_ns()
+        if failure == "review_result_timeout":
+            raise system_bus.NativeCodexReadbackError(
+                "native_codex_review_result_unconfirmed", stage="native_codex_review_result_deadline_reached",
+            )
         return "Fixture review result"
 
     def request_model(challenge):
@@ -3399,6 +3411,14 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             return operation(proof, -1, monotonic_ns() + 10**9, lambda: None, request_model)
 
         if deliver_review:
+            if failure == "review_submission_unsent":
+                with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
+                    call()
+                assert registry.require_prepared_review(
+                    thread_id, repository_id=proof.repository_id,
+                    queen_id=proof.principal_id, boot_id=review_boot_id,
+                ) == prepared_review
+                return
             if failure == "review_submission_uncertain":
                 with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
                     call()

@@ -238,6 +238,7 @@ _SYSTEMD_MANAGER = "org.freedesktop.systemd1.Manager"
 _PROPERTIES = "org.freedesktop.DBus.Properties"
 _UNIT_INTERFACE = "org.freedesktop.systemd1.Unit"
 _SERVICE_INTERFACE = "org.freedesktop.systemd1.Service"
+_NATIVE_REVIEW_RUNTIME_LIMIT_NS = 60 * 60 * 1_000_000_000
 _UINT32_MAX = 2**32 - 1
 _RESOLVE = 0x08 | 0x04 | 0x02
 _DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC
@@ -5588,8 +5589,21 @@ class HomeBrokerControlService(dbus.service.Object):
                                         review, thread_id=session.thread.thread_id,
                                         before_create=verify_review,
                                     )
-                                    verify_review()
-                                    yield
+                                    try:
+                                        verify_review()
+                                    except Exception:
+                                        registry.release_unsent_review_submission(
+                                            review, thread_id=session.thread.thread_id,
+                                        )
+                                        raise
+                                    try:
+                                        yield
+                                    except NativeCodexReadbackError as error:
+                                        if error.stage == "native_codex_authorized_send_not_attempted":
+                                            registry.release_unsent_review_submission(
+                                                review, thread_id=session.thread.thread_id,
+                                            )
+                                        raise
 
                                 credentials = (
                                     session.process.main_process.pid, session.process.agent_uid,
@@ -5601,11 +5615,12 @@ class HomeBrokerControlService(dbus.service.Object):
                                     cancelled=review_cancelled,
                                     authorize=authorize_review_turn,
                                 )
+                                review_deadline = monotonic_ns() + _NATIVE_REVIEW_RUNTIME_LIMIT_NS
 
                                 def collect_review(cancelled: Event) -> None:
                                     text = read_managed_review_result(
                                         session.stream, credentials, session.thread.thread_id,
-                                        accepted, cancelled=cancelled,
+                                        accepted, deadline_ns=review_deadline, cancelled=cancelled,
                                     )
                                     registry.publish_review_result(
                                         review, thread_id=session.thread.thread_id,

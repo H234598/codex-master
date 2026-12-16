@@ -131,7 +131,12 @@ class _NativeReadbackExchange:
             _readback_error()
         self._wait(select.POLLOUT)
         with authorize():
-            self._remaining()
+            try:
+                self._remaining()
+            except NativeCodexReadbackError:
+                raise NativeCodexReadbackError(
+                    "native_codex_readback_unconfirmed", stage="native_codex_authorized_send_not_attempted",
+                ) from None
             sent = self._channel.send(data, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL)
             if sent != len(data):
                 _readback_error()
@@ -512,8 +517,11 @@ def submit_managed_review_turn(
             ):
                 _readback_error()
             return NativeCodexReviewTurn(turn_id, tuple(notifications), bytes(exchange._buffer))
-    except (OSError, ValueError, RecursionError, struct.error):
-        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed") from None
+    except (OSError, ValueError, RecursionError, struct.error) as error:
+        stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
+        raise NativeCodexReadbackError(
+            "native_codex_review_submission_unconfirmed", stage=stage,
+        ) from None
 
 
 def read_managed_review_result(
@@ -522,11 +530,12 @@ def read_managed_review_result(
     thread_id: str,
     accepted: NativeCodexReviewTurn,
     *,
+    deadline_ns: int,
     cancelled: Event,
 ) -> str:
-    """Collect the correlated terminal text until the session owner cancels."""
+    """Collect the correlated terminal text within the owner's runtime limit."""
     try:
-        with _lease_exchange(channel, credentials, 2**63 - 1, cancelled) as exchange:
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             exchange._buffer.extend(accepted.buffered)
             final = None
             last_unclassified = None
@@ -570,7 +579,14 @@ def read_managed_review_result(
                 elif phase is None:
                     last_unclassified = text
     except (OSError, ValueError, RecursionError, struct.error):
-        raise NativeCodexReadbackError("native_codex_review_result_unconfirmed") from None
+        stage = (
+            "native_codex_review_result_deadline_reached"
+            if not cancelled.is_set() and monotonic_ns() >= deadline_ns
+            else None
+        )
+        raise NativeCodexReadbackError(
+            "native_codex_review_result_unconfirmed", stage=stage,
+        ) from None
 
 
 def _run_fixed_canary_turn(

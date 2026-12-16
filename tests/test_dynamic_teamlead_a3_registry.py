@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, TimeoutError
 from dataclasses import replace
 import fcntl
 import json
@@ -319,6 +319,38 @@ def _root_store(root):
     return registry.RootFleetV2RegistryStore(
         root, expected_lock_identity=_lock_identity(root)
     )
+
+
+def test_review_publication_waits_for_the_pinned_registry_lock(pool_state):
+    store = _root_store(pool_state)
+    thread_id = "019de489-f2de-7e78-9aef-9753d389f712"
+    assignment = registry.PreparedRootReviewAssignment(
+        "019de489-f2de-7e78-9aef-9753d389f710", "repo", "queen", "agent",
+        "019de489-f2de-7e78-9aef-9753d389f711", "a" * 64, "Review fixture",
+        registry.DirectoryIdentity(1, 2, stat.S_IFDIR | 0o555),
+    )
+    store.prepare_review_assignment(assignment, before_create=lambda: None)
+    store.claim_review_submission(assignment, thread_id=thread_id, before_create=lambda: None)
+    result = pool_state / f"completed-review-{assignment.assignment_id}.json"
+    with ThreadPoolExecutor(1) as pool, (pool_state / ".hive-state.lock").open("rb") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            pending = pool.submit(
+                store.publish_review_result, assignment,
+                thread_id=thread_id, turn_id="turn", text="Review fixture result",
+            )
+            with pytest.raises(TimeoutError):
+                pending.result(timeout=0.15)
+            assert not result.exists()
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        pending.result(timeout=3)
+    assert json.loads(result.read_bytes())["text"] == "Review fixture result"
+    with pytest.raises(registry.RootFleetV2RegistryError, match="review_result_unavailable"):
+        store.publish_review_result(
+            assignment, thread_id=thread_id, turn_id="turn", text="Different result",
+        )
+    assert json.loads(result.read_bytes())["text"] == "Review fixture result"
 
 
 @pytest.fixture

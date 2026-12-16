@@ -14,6 +14,7 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     NativeCodexReadback,
     NativeCodexReadbackError,
+    NativeCodexReviewTurn,
     _lease_exchange,
     proof_canary_model_turn,
     proof_readback,
@@ -88,14 +89,26 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         assert accepted.turn_id == "review-turn"
         if outcome == "completed":
             assert read_managed_review_result(
-                channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event(),
+                channel, kernel_credentials, thread.thread_id, accepted,
+                deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(),
             ) == "Fixture result"
         else:
             with pytest.raises(NativeCodexReadbackError, match="native_codex_review_result_unconfirmed"):
                 read_managed_review_result(
-                    channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event(),
+                    channel, kernel_credentials, thread.thread_id, accepted,
+                    deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(),
                 )
         future.result(2)
+
+
+def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
+    channel, peer = socket.socketpair()
+    with channel, peer, pytest.raises(NativeCodexReadbackError) as error:
+        read_managed_review_result(
+            channel, kernel_credentials, "thread", NativeCodexReviewTurn("turn", (), b""),
+            deadline_ns=monotonic_ns() + 10_000_000, cancelled=Event(),
+        )
+    assert error.value.stage == "native_codex_review_result_deadline_reached"
 
 
 @pytest.mark.parametrize("text", ["  ", "☀" * 22_000])
@@ -112,6 +125,26 @@ def test_native_turn_rejects_invalid_input_before_authorization(kernel_credentia
     ) as exchange:
         with pytest.raises(NativeCodexReadbackError):
             exchange.start_turn("persistent-thread", _SELECTION, text, authorize)
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_credentials):
+    channel, peer = socket.socketpair()
+    cancelled = Event()
+
+    @contextmanager
+    def authorize():
+        cancelled.set()
+        yield
+
+    with channel, peer, _lease_exchange(
+        channel, kernel_credentials, monotonic_ns() + 1_000_000_000, cancelled,
+    ) as exchange:
+        with pytest.raises(NativeCodexReadbackError) as error:
+            exchange.start_turn("persistent-thread", _SELECTION, "Review fixture", authorize)
+        assert error.value.stage == "native_codex_authorized_send_not_attempted"
         peer.setblocking(False)
         with pytest.raises(BlockingIOError):
             peer.recv(1)
