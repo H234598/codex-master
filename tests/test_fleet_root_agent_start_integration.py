@@ -668,11 +668,14 @@ def test_install_owner_prepares_regular_scope_without_a_queen_session(monkeypatc
 
 
 @pytest.mark.parametrize("drift", [None, "approval", "boot", "registry", "admission", "previous", "replace", "replay"])
-def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypatch, drift):
+@pytest.mark.parametrize("model_id", ("gpt-6.2-sol", "gpt-6.12-sol"))
+def test_install_owner_publishes_regular_scope_only_with_live_selection(monkeypatch, drift, model_id):
     owner = activation_journal._InstallJournalOwner(0, (1, 2), (1, 3))
     boot = "01234567-89ab-cdef-0123-456789abcdef"
     snapshot = registry_snapshot()
-    selected_principal = replace(snapshot.runtime_principals[0], profile_id="GPT1", reasoning="low")
+    selected_principal = replace(
+        snapshot.runtime_principals[0], profile_id="GPT1", model=model_id, reasoning="low",
+    )
     raw_registry = _fleet_bytes(replace(snapshot, runtime_principals=(selected_principal,)))
     principal = selected_principal.principal_id
     identity = BrokerIdentity(principal, 3, MCS, "slot", 7, "a" * 64, "b" * 64, 4)
@@ -1878,7 +1881,7 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     assert events[-2:] == ["relay stopped", "relay closed"]
 
 
-@pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol"))
+@pytest.mark.parametrize("model_id", ("gpt-6-sol", "gpt-6.2-sol", "gpt-6.12-sol"))
 @pytest.mark.parametrize("drift", (None, "bytes", "generation", "principal", "profile"))
 def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, drift, model_id):
     snapshot = registry_snapshot()
@@ -1902,7 +1905,7 @@ def test_root_reads_v1_only_from_the_approved_pool_and_gpt1_profile(tmp_path, dr
     )
     profile = profile_binding(profile_id="GPT1_API" if drift == "profile" else "GPT1")
     deadline = monotonic_ns() + 10**9
-    if drift is None:
+    if drift is None and model_id != "gpt-6.12-sol":
         plan = system_bus._read_approved_v1_pool_plan(
             store, activation, profile, deadline_ns=deadline
         )

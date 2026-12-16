@@ -3316,6 +3316,8 @@ def _read_approved_v1_pool_plan(
         ):
             _fail("control2_activation_selection_mismatch")
         plan = _prepare_selected_v1_plan(snapshot, activation.principal_id, profile)
+        if plan.request.model not in BOOT_START_EVIDENCE_SOL_MODELS:
+            _fail("control2_activation_selection_mismatch")
         registry._state._verify_held_existing_locks()
         _pid1_now(deadline_ns)
         return plan
@@ -3329,7 +3331,7 @@ def _prepare_selected_v1_plan(
          if type(item) is FleetRuntimePrincipalV2 and item.principal_id == principal_id),
         None,
     )
-    if principal is None or principal.model not in BOOT_START_EVIDENCE_SOL_MODELS:
+    if principal is None or not is_dynamic_teamlead_sol_model(principal.model):
         _fail("control2_activation_selection_mismatch")
     requested = DynamicTeamleadRequest(
         principal.principal_id, principal.account_id, snapshot.generation, principal.model, "low",
