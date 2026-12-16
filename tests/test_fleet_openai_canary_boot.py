@@ -243,3 +243,33 @@ def test_regular_gateway_replaces_a_failed_invocation_without_resetting_it(monke
     with boot._lease_invocation(unit, "running", monotonic_ns() + 10**9, recover_failed=True) as started:
         assert started is replacement
     assert actions == ["start"]
+
+
+@pytest.mark.parametrize(
+    ("recover_failed", "same_invocation", "job_present", "confirmed", "accepted"),
+    (
+        (True, True, False, True, True),
+        (False, True, False, True, False),
+        (True, False, False, True, False),
+        (True, True, True, True, False),
+        (True, True, False, False, False),
+    ),
+)
+def test_gateway_cleanup_when_failure_is_recorded_during_stop(
+    monkeypatch, recover_failed, same_invocation, job_present, confirmed, accepted,
+):
+    unit = boot.OpenAICanaryInstalledUnit(boot._GATEWAY_UNIT, "/unit", ())
+    started = boot._BootUnitState("active", "running", "a" * 32, False)
+    stopped = boot._BootUnitState(
+        "failed", "failed", ("a" if same_invocation else "b") * 32, job_present,
+    )
+    states = iter((started, stopped))
+    actions = []
+    monkeypatch.setattr(boot, "_unit_state", lambda *_: next(states))
+    monkeypatch.setattr(boot, "_systemctl", lambda _deadline, action, *_: actions.append(action))
+    if accepted:
+        boot._stop_invocation(unit, started, not confirmed, recover_failed=recover_failed)
+    else:
+        with pytest.raises(boot.CanaryProxyError, match="relay_boot_unit_cleanup_unconfirmed"):
+            boot._stop_invocation(unit, started, not confirmed, recover_failed=recover_failed)
+    assert actions == ["stop"]
