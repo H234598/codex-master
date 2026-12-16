@@ -5397,6 +5397,7 @@ class HomeBrokerControlService(dbus.service.Object):
         runtime_directory: DirectoryIdentity,
         broker_group: int,
         native_executable_mode: int,
+        boot_id: str,
     ) -> None:
         self.run_regular_pool_starts(
             helper, registry, read_usage, reserve,
@@ -5406,6 +5407,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 broker_group=broker_group, native_executable_mode=native_executable_mode,
             ),
             model_account_sha256=staged.account_sha256,
+            review_boot_id=boot_id,
         )
 
     def run_regular_pool_starts(
@@ -5424,6 +5426,7 @@ class HomeBrokerControlService(dbus.service.Object):
         ],
         *,
         model_account_sha256: str,
+        review_boot_id: str | None = None,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if type(registry) is not RootFleetV2RegistryStore:
@@ -5452,7 +5455,13 @@ class HomeBrokerControlService(dbus.service.Object):
             request_model: Callable[[RegularModelChallenge], bool],
         ) -> bool:
             if proof.review_assignment_id is not None:
-                _fail("root_review_assignment_unavailable")
+                if review_boot_id is None:
+                    _fail("root_review_assignment_unavailable")
+                registry.require_prepared_review(
+                    proof.review_assignment_id, repository_id=proof.repository_id,
+                    queen_id=proof.principal_id, boot_id=review_boot_id,
+                )
+                _fail("root_review_project_view_unbound")
             initial, _ = rank()
             for plan in initial:
                 if sessions.occupied(plan.request.account_id):
@@ -7339,6 +7348,7 @@ def _serve_installed_regular_v1(
                     listener=listener, staged=staged, relay_assets=relay_assets,
                     runtime_directory=runtime, broker_group=broker_group,
                     native_executable_mode=inputs["executable_mode"],
+                    boot_id=boot,
                 )
 
 

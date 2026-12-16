@@ -1,8 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
+from dataclasses import asdict, dataclass
 from pathlib import Path, PurePosixPath
 from threading import Lock
 from typing import Protocol, TypeGuard
@@ -28,9 +30,45 @@ from the_hive.fleet_root_runtime_host import (
     RootQuiescenceWindow,
 )
 from the_hive.hive.state import HiveStateError, HiveStateStore, _ExistingReadContext
+from the_hive.hive.types import validate_identifier
 
 
 _REGISTRY_PATH = PurePosixPath("registry.json")
+_MAX_REVIEW_RECORD_BYTES = 32_768
+_MAX_REVIEW_TASK_CHARS = 4_000
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class PreparedRootReviewAssignment:
+    assignment_id: str
+    repository_id: str
+    queen_id: str
+    agent_id: str
+    boot_id: str
+    view_sha256: str
+    task: str
+
+    def __post_init__(self) -> None:
+        for value in (self.assignment_id, self.boot_id):
+            if type(value) is not str or str(UUID(value)) != value:
+                raise ValueError("review_assignment_id_invalid")
+        for value in (self.repository_id, self.queen_id, self.agent_id):
+            validate_identifier(value)
+        if (
+            type(self.view_sha256) is not str
+            or re.fullmatch(r"[a-f0-9]{64}", self.view_sha256) is None
+            or type(self.task) is not str
+            or not self.task.strip()
+            or "\0" in self.task
+            or len(self.task) > _MAX_REVIEW_TASK_CHARS
+        ):
+            raise ValueError("review_assignment_content_invalid")
+
+
+def _review_assignment_record(assignment_id: str) -> PurePosixPath:
+    if type(assignment_id) is not str or str(UUID(assignment_id)) != assignment_id:
+        raise ValueError("review_assignment_id_invalid")
+    return PurePosixPath(f"prepared-review-{assignment_id}.json")
 
 
 class FleetV2RegistryStore(Protocol):
@@ -127,6 +165,44 @@ class RootFleetV2RegistryStore:
         return self._state._read_private_bytes_locked(
             _REGISTRY_PATH, max_bytes=MAX_DOCUMENT_BYTES
         )
+
+    def prepare_review_assignment(
+        self, assignment: PreparedRootReviewAssignment, *, before_create: Callable[[], None],
+    ) -> None:
+        """Publish the immutable preparation from the Root review owner."""
+        try:
+            if type(assignment) is not PreparedRootReviewAssignment:
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            raw = json.dumps(asdict(assignment), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                self._state._replace_private_bytes_locked(
+                    relative, raw, create_only=True, before_create=before_create,
+                )
+        except (OSError, ValueError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
+
+    def require_prepared_review(
+        self, assignment_id: str, *, repository_id: str, queen_id: str, boot_id: str,
+    ) -> PreparedRootReviewAssignment:
+        """Resolve only a preparation belonging to the authenticated request scope."""
+        try:
+            relative = _review_assignment_record(assignment_id)
+            with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
+                raw = self._state._read_private_bytes_locked(relative, max_bytes=_MAX_REVIEW_RECORD_BYTES)
+                assignment = PreparedRootReviewAssignment(**json.loads(raw, object_pairs_hook=_unique_registry_object))
+                if (
+                    assignment.assignment_id != assignment_id
+                    or assignment.repository_id != repository_id
+                    or assignment.queen_id != queen_id
+                    or assignment.boot_id != boot_id
+                ):
+                    raise ValueError
+                return assignment
+        except (OSError, ValueError, TypeError, RecursionError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
 
     def bind_managed_thread(
         self,

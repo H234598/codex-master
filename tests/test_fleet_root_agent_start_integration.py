@@ -3108,7 +3108,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict",
     "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
-    "unknown_review_assignment",
+    "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3196,14 +3196,40 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     started = []
     ended = []
     runner_checks = []
+    review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
+    review = failure in {
+        "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
+    }
     resuming = failure in {
         "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     }
     proof = QueenStartAuthorization(
         "a" * 32, "queen", "repository", object(), monotonic_ns(),
         resume_thread_id=thread_id if resuming else None,
-        review_assignment_id=thread_id if failure == "unknown_review_assignment" else None,
+        review_assignment_id=thread_id if review else None,
     )
+    if review and failure != "unknown_review_assignment":
+        from the_hive.dynamic_teamlead_a3_registry import (
+            PreparedRootReviewAssignment,
+            RootFleetV2RegistryError,
+        )
+
+        prepared_review = PreparedRootReviewAssignment(
+            thread_id, "other-project" if failure == "review_wrong_repository" else proof.repository_id,
+            proof.principal_id, first.principal_id,
+            thread_id if failure == "review_wrong_boot" else review_boot_id,
+            "d" * 64, "Review the prepared source.",
+        )
+        registry.prepare_review_assignment(prepared_review, before_create=lambda: None)
+        with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_review_assignment_unavailable"):
+            registry.prepare_review_assignment(
+                replace(prepared_review, task="Replacement task"),
+                before_create=lambda: pytest.fail("replacement reached the publication boundary"),
+            )
+        assert registry.require_prepared_review(
+            thread_id, repository_id=prepared_review.repository_id,
+            queen_id=prepared_review.queen_id, boot_id=prepared_review.boot_id,
+        ) == prepared_review
     existing_binding = None
     if resuming and failure != "resume_missing_binding":
         from the_hive.dynamic_teamlead import DynamicTeamleadRequest, prepare_dynamic_teamlead
@@ -3340,8 +3366,11 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         elif failure in {"record_conflict", "resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
-        elif failure == "unknown_review_assignment":
-            with pytest.raises(system_bus.RootSystemBusError, match="root_review_assignment_unavailable"):
+        elif failure == "review_view_not_bound":
+            with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
+                call()
+        elif review:
+            with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
                 call()
         else:
             assert call() is (failure in {None, "already_attested", "resume"})
@@ -3353,8 +3382,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
+        review_boot_id=review_boot_id,
     )
-    if failure == "unknown_review_assignment":
+    if review:
         assert not attempts and not probes and not started and not ended and not runner_checks
         assert not thread_binding.exists()
         assert host.snapshot().active_leases_or_reservations == 0
