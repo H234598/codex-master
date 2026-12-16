@@ -51,7 +51,14 @@ from the_hive.fleet_home_broker_selection_v2 import (
     _require_selected_v1_stage,
     _v1_stage_scope,
 )
-from the_hive.fleet_registry import MAX_DOCUMENT_BYTES
+from the_hive.fleet_registry import (
+    MAX_DOCUMENT_BYTES,
+    FleetDynamicWorkerPrincipalV2,
+    FleetSnapshot,
+    FleetSnapshotV2,
+    worker_registry_row_digest,
+)
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     qualify_openai_canary_boot_units,
@@ -74,6 +81,9 @@ from the_hive.fleet_v1_boot_preparation import (
     v1_boot_inputs_sha256,
 )
 from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.worker_spawn_ledger import SpawnPhase
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state
 
 
 @contextmanager
@@ -110,13 +120,66 @@ def _require_installed_v1_selection(
         except (OSError, _InstallStageError, LegacyAdmissionFenceError):
             root._fail("control2_boot_activation_selection_mismatch")
 
-        def verify_legacy_source() -> None:
+        def verify_legacy_source() -> FleetSnapshot:
             try:
-                read_legacy_source()
+                return read_legacy_source()
             except _InstallStageError:
                 root._fail("control2_boot_activation_selection_mismatch")
 
         yield verify_legacy_source, legacy, admission_fd
+
+
+def _regular_pool_snapshot(
+    registry: root.RootFleetV2RegistryStore,
+    raw: bytes,
+    selected_sha256: str,
+    read_legacy: Callable[[], FleetSnapshot],
+    *,
+    error_code: str,
+) -> FleetSnapshotV2:
+    """Keep the original pool authority and admit only journaled Worker rows."""
+    try:
+        snapshot = root._decode_pool_snapshot(raw)
+        if sha256(raw).hexdigest() == selected_sha256:
+            return snapshot
+
+        selected_generation = read_legacy().generation + 1
+        workers = tuple(
+            principal for principal in snapshot.runtime_principals
+            if type(principal) is FleetDynamicWorkerPrincipalV2
+        )
+        selected = replace(
+            snapshot, generation=selected_generation,
+            runtime_principals=tuple(
+                principal for principal in snapshot.runtime_principals
+                if type(principal) is not FleetDynamicWorkerPrincipalV2
+            ),
+        )
+        if (
+            snapshot.generation <= selected_generation
+            or sha256(_canonical_bytes(selected)).hexdigest() != selected_sha256
+            or len({worker.ticket_id for worker in workers}) != len(workers)
+        ):
+            raise ValueError
+
+        ledger = _decode_state(registry._state._read_private_bytes_locked(
+            _LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES,
+        ))
+        intents = {intent.ticket_id: intent for intent in ledger.registry_intents if intent.principal_digest}
+        tickets = {ticket.ticket_id: ticket for ticket in ledger.tickets}
+        if not intents or any(
+            worker.ticket_id not in intents
+            or intents[worker.ticket_id].principal_digest != worker_registry_row_digest(worker)
+            or tickets[worker.ticket_id].phase not in {
+                SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED, SpawnPhase.RUNNING,
+                SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED, SpawnPhase.QUARANTINED,
+            }
+            for worker in workers
+        ):
+            raise ValueError
+        return snapshot
+    except (OSError, ValueError, RecursionError):
+        root._fail(error_code)
 
 
 @contextmanager
@@ -556,11 +619,14 @@ def publish_installed_v1_regular(
             scope.boot_id != root._read_pid1_unit_boot_id(pid1_root)
             or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
             or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
-            or sha256(raw_registry).hexdigest() != scope.registry_sha256
         ):
             root._fail("control2_regular_preparation_invalid")
         root._prepare_selected_v1_plan(
-            root._decode_pool_snapshot(raw_registry), scope.principal_id,
+            _regular_pool_snapshot(
+                registry, raw_registry, scope.registry_sha256, verify_legacy_source,
+                error_code="control2_regular_preparation_invalid",
+            ),
+            scope.principal_id,
             ProfileBinding(profile.profile_id, profile.binding_id),
         )
         previous = read_regular_v1_preparation(pid1_root, boot_id=scope.boot_id, release_sha256=scope.release_sha256)
@@ -708,9 +774,12 @@ def publish_installed_v1_review(
                 or legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner
                 or root._read_pid1_unit_boot_id(pid1_root) != boot_id
                 or read_regular_v1_preparation(pid1_root, boot_id=boot_id, release_sha256=release_sha256) != scope
-                or sha256(raw_registry).hexdigest() != scope.registry_sha256
             ):
                 root._fail("root_review_assignment_unavailable")
+            _regular_pool_snapshot(
+                registry, raw_registry, scope.registry_sha256, verify_legacy_source,
+                error_code="root_review_assignment_unavailable",
+            )
             verify_legacy_source()
 
         return _publish_review_projection(

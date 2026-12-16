@@ -638,6 +638,13 @@ def test_only_the_reservation_owner_can_claim_start_once() -> None:
     harness.registry.snapshot = dataclasses.replace(snapshot, runtime_principals=())
     assert not harness.port.claim_start(receipt)
     harness.registry.snapshot = snapshot
+    state = harness.backend.read()
+    (intent,) = state.registry_intents
+    harness.backend._state = dataclasses.replace(
+        state, registry_intents=(dataclasses.replace(intent, principal_digest=None),),
+    )
+    assert not harness.port.claim_start(receipt)
+    harness.backend._state = state
     assert harness.port.claim_start(receipt)
     assert not harness.port.claim_start(receipt)
     assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED

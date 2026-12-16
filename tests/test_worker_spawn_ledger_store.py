@@ -6,14 +6,20 @@ import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
+from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
+from the_hive import fleet_v1_boot_owner
 from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
 from the_hive.dynamic_worker_start import start_reserved_worker
-from the_hive.fleet_registry import fleet_document
+from the_hive.fleet_registry import (
+    AuthKind, FleetAccountV2, FleetSnapshot, LimitState, Provider, SecretState,
+    fleet_document, worker_registry_row_digest,
+)
+from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.hive.state import HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
 from the_hive.worker_resume import CapsuleGeneration, WorkerResumeCapsuleV2
@@ -461,6 +467,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     state_root, monkeypatch, grant_outcome,
 ):
     harness = _durable_harness(state_root)
+    original = harness.registry.snapshot
     _write_private(
         state_root / "registry.json", json.dumps(fleet_document(harness.registry.snapshot)).encode(),
     )
@@ -476,6 +483,32 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     reserved = registry.load()
     assert observer.read(ticket.request_id).phase is SpawnPhase.REGISTRY_RESERVED
     assert len(reserved.runtime_principals) == 1
+    (intent,) = _store(state_root).read().registry_intents
+    (worker,) = reserved.runtime_principals
+    assert intent.principal_digest == worker_registry_row_digest(worker)
+    if grant_outcome == "confirmed":
+        selected_sha256 = sha256(_canonical_bytes(original)).hexdigest()
+
+        def verify_regular_pool(snapshot):
+            with registry._state.existing_pinned_locked(registry._lock_identity, nonblocking=True):
+                return fleet_v1_boot_owner._regular_pool_snapshot(
+                    registry, _canonical_bytes(snapshot), selected_sha256,
+                    lambda: FleetSnapshot(1, original.generation - 1, (), ()),
+                    error_code="root_review_assignment_unavailable",
+                )
+
+        assert verify_regular_pool(reserved) == reserved
+        unselected_account = FleetAccountV2(
+            "new-account", "New account", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+            SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+            credential_binding_id="hmac-sha256:" + "f" * 64,
+        )
+        for unauthorized in (
+            replace(reserved, runtime_principals=(replace(worker, enabled=False),)),
+            replace(reserved, accounts=(unselected_account,)),
+        ):
+            with pytest.raises(fleet_v1_boot_owner.root.RootSystemBusError, match="root_review_assignment_unavailable"):
+                verify_regular_pool(unauthorized)
 
     calls = []
 

@@ -10,6 +10,8 @@ from the_hive.fleet_registry import (
     DynamicWorkerRegistryPlannerV2,
     FleetDynamicWorkerPrincipalV2,
     FleetSnapshotV2,
+    worker_registry_reservation_digest,
+    worker_registry_row_digest,
 )
 from the_hive.runtime_account_allocator import (
     CapacityEvidence,
@@ -126,13 +128,25 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
                 return False
             attempt = receipt._attempt
             ticket = attempt.ticket
+            reserved = attempt.registry_reserved
             if (
                 ticket.phase is not SpawnPhase.REGISTRY_RESERVED
+                or reserved is None
                 or self.ledger.read(ticket.request_id) is not ticket
                 or not _worker_start_registry_matches(
-                    attempt.registry_reserved, self.registry_port.read_snapshot(), self.principal_id,
+                    reserved, self.registry_port.read_snapshot(), self.principal_id,
                 )
             ):
+                return False
+            intent = next(
+                (record for record in self.state_port.read().registry_intents if record.ticket_id == ticket.ticket_id),
+                None,
+            )
+            worker = next(
+                principal for principal in reserved.runtime_principals
+                if type(principal) is FleetDynamicWorkerPrincipalV2 and principal.principal_id == self.principal_id
+            )
+            if intent is None or intent.principal_digest != worker_registry_row_digest(worker):
                 return False
             self._receipt_states[id(receipt)] = "starting"
             return True
@@ -351,6 +365,7 @@ def coordinate_dynamic_worker_pre_start(
             expected_revision=current.ledger_revision,
             expected_fence_epoch=current.fence_epoch,
             teamlead=port.teamlead,
+            principal_digest=worker_registry_reservation_digest(reservation),
         )
         object.__setattr__(attempt, "ticket", current)
         try:

@@ -246,6 +246,15 @@ def _record_binding(fields: dict[str, object]) -> dict[str, object]:
     }
 
 
+def _intent_from_document(value: object) -> WorkerRegistryIntentV1:
+    if type(value) is dict and "principal_digest" in value:
+        fields = _fields(value, (*_RECORD_FIELDS, "principal_digest"))
+        return WorkerRegistryIntentV1(
+            **_record_binding(fields), principal_digest=_digest(fields["principal_digest"]),
+        )
+    return WorkerRegistryIntentV1(**_record_binding(_fields(value, _RECORD_FIELDS)))
+
+
 def _failure_from_document(value: object) -> WorkerFailureJournalV1:
     fields = _fields(value, _FAILURE_FIELDS)
     return WorkerFailureJournalV1(
@@ -284,7 +293,12 @@ def _encode_state(state: SpawnLedgerStateV2) -> bytes:
             for reference in state.used_lease_binding_references
         ],
         "registry_intents": [
-            _record_to_document(record) for record in state.registry_intents
+            (
+                _record_to_document(record)
+                if record.principal_digest is None
+                else {**_record_to_document(record), "principal_digest": record.principal_digest}
+            )
+            for record in state.registry_intents
         ],
         "failure_journals": [
             {
@@ -333,7 +347,7 @@ def _decode_state(raw: bytes) -> SpawnLedgerStateV2:
             for item in _array(fields["used_lease_binding_references"])
         ),
         registry_intents=tuple(
-            WorkerRegistryIntentV1(**_record_binding(_fields(item, _RECORD_FIELDS)))
+            _intent_from_document(item)
             for item in _array(fields["registry_intents"])
         ),
         failure_journals=tuple(
@@ -389,6 +403,11 @@ def _require_state_bindings(state: SpawnLedgerStateV2) -> None:
             or not 1 <= record.ledger_revision.value <= ticket.ledger_revision.value
         ):
             raise ValueError("invalid spawn ledger record binding")
+    if any(
+        intent.principal_digest is not None and tickets[intent.ticket_id].lease_binding_reference is None
+        for intent in state.registry_intents
+    ):
+        raise ValueError("registry principal intent has no lease")
 
 
 # Every phase or compensation edge is acyclic. Intent, journal creation, and

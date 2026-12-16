@@ -267,6 +267,7 @@ class WorkerRegistryIntentV1(_RedactedNonSerializable):
     ticket_id: str
     ledger_revision: LedgerRevision
     fence_epoch: FenceEpoch
+    principal_digest: str | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.ticket_id, "ticket_id")
@@ -274,6 +275,8 @@ class WorkerRegistryIntentV1(_RedactedNonSerializable):
             raise SpawnDenied("invalid ledger revision")
         if type(self.fence_epoch) is not FenceEpoch:
             raise SpawnDenied("invalid fence epoch")
+        if self.principal_digest is not None:
+            _require_digest(self.principal_digest, "registry principal digest")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -694,6 +697,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         expected_revision: object,
         expected_fence_epoch: object,
         teamlead: object,
+        principal_digest: str | None = None,
     ) -> WorkerSpawnTicketV2:
         ticket = self._require_ticket_value(ticket)
         if type(expected_revision) is not LedgerRevision:
@@ -708,6 +712,10 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._require_revision(current, expected_revision)
         self._require_fence(current, expected_fence_epoch)
         self._require_teamlead(current, teamlead)
+        if principal_digest is not None and (
+            current.phase is not SpawnPhase.HOME_COMMITTED or current.lease_binding_reference is None
+        ):
+            raise SpawnDenied("registry principal intent requires a committed Home")
         if self._find_registry_intent(state, current.ticket_id) is not None:
             raise SpawnDenied("intent replay")
 
@@ -716,6 +724,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             ticket_id=advanced.ticket_id,
             ledger_revision=advanced.ledger_revision,
             fence_epoch=advanced.fence_epoch,
+            principal_digest=principal_digest,
         )
         self._commit(
             state,
