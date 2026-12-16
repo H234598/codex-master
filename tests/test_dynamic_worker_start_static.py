@@ -144,6 +144,7 @@ def test_positive_import_and_a3_call_gate_is_exact() -> None:
         ("DynamicWorkerPreStartPortV1", None),
         ("PreStartReceiptV1", None),
         ("SpawnPhase", None),
+        ("compensate_dynamic_worker_not_started", None),
     ]
     assert not [node for node in tree.body if isinstance(node, ast.Import)]
 
