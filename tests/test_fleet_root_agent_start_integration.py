@@ -3902,15 +3902,27 @@ def test_regular_pool_runner_requires_verified_unit_without_pending_job(
     assert calls == ["check manager", "qualify files", "check unit state and jobs"]
 
 
-def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runner():
+@pytest.mark.parametrize(("rejected_starts", "unconfirmed"), [
+    (0, False), (1, False), (2, False), (3, False), (0, True),
+])
+def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runner(
+    rejected_starts, unconfirmed,
+):
     host = reconciled_host()
     runner = host.begin_principal_or_agent()
     root_generation = host.snapshot().host_generation
     events = Queue()
     current_peer = set()
+    attempts = 0
 
     @contextmanager
     def launch(deadline):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 2 and unconfirmed:
+            raise OSError("injected unknown outcome after submission")
+        if 2 <= attempts <= rejected_starts + 1:
+            raise system_bus._BootStartNotSubmitted("injected manager failure before submission")
         assert deadline > monotonic_ns()
         assert host.snapshot().active_principals_or_agents == 1
         assert not current_peer
@@ -3929,18 +3941,33 @@ def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runn
                 process.stdin.close()
                 os.close(pidfd)
 
+    def on_failure(error):
+        host.stop_admission()
+        events.put(("unavailable", error))
+
+    unavailable = rejected_starts == 3 or unconfirmed
     try:
-        with system_bus._lease_regular_gateway_recovery(launch, deadline_ns=monotonic_ns() + 3_000_000_000):
+        with system_bus._lease_regular_gateway_recovery(
+            launch, deadline_ns=monotonic_ns() + 3_000_000_000, on_failure=on_failure,
+        ):
             event, first = events.get(timeout=3)
             assert event == "published" and current_peer == {first.pid}
             first.stdin.close()
             assert events.get(timeout=3) == ("retired", first)
             event, second = events.get(timeout=3)
-            assert event == "published" and second.pid != first.pid
-            assert current_peer == {second.pid}
+            if unavailable:
+                assert event == "unavailable"
+                assert isinstance(second, OSError if unconfirmed else system_bus._BootStartNotSubmitted)
+                assert not current_peer and attempts == (2 if unconfirmed else 4)
+            else:
+                assert event == "published" and second.pid != first.pid
+                assert current_peer == {second.pid}
+                assert attempts == rejected_starts + 2
             assert host.snapshot().host_generation == root_generation
+            assert host.snapshot().admission_stopped is unavailable
             assert host.snapshot().active_principals_or_agents == 1
-        assert events.get(timeout=3) == ("retired", second)
+        if not unavailable:
+            assert events.get(timeout=3) == ("retired", second)
         assert not current_peer and events.empty()
     finally:
         host.end_principal_or_agent(runner)
@@ -3953,7 +3980,10 @@ def test_regular_gateway_reports_initial_authority_failure():
         yield 0
 
     with pytest.raises(system_bus.RootSystemBusError, match="control2_gateway_boot_invalid"):
-        with system_bus._lease_regular_gateway_recovery(launch, deadline_ns=monotonic_ns() + 1_000_000_000):
+        with system_bus._lease_regular_gateway_recovery(
+            launch, deadline_ns=monotonic_ns() + 1_000_000_000,
+            on_failure=lambda _: pytest.fail("initial failures must propagate to the caller"),
+        ):
             pytest.fail("the server must not publish readiness without the initial Gateway")
 
 

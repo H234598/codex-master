@@ -7593,7 +7593,8 @@ def _run_installed_regular_v1(
 
 @contextmanager
 def _lease_regular_gateway_recovery(
-    launch: Callable[[int], AbstractContextManager[int]], *, deadline_ns: int,
+    launch: Callable[[int], AbstractContextManager[int]], *,
+    deadline_ns: int, on_failure: Callable[[Exception], None],
 ) -> Iterator[None]:
     """Keep the Root-owned client binding tied to one live Gateway at a time."""
     stopped = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
@@ -7601,28 +7602,37 @@ def _lease_regular_gateway_recovery(
 
     def supervise() -> None:
         deadline = deadline_ns
+        retries = 0
         stop = select.poll()
         stop.register(stopped, select.POLLIN)
         try:
             while not stop.poll(0):
-                with launch(deadline) as pidfd:
-                    watching = select.poll()
-                    watching.register(stopped, select.POLLIN)
-                    watching.register(pidfd, select.POLLIN)
-                    if not ready.done():
-                        ready.set_result(None)
-                    events = dict(watching.poll())
-                    if events.get(stopped, 0) & select.POLLIN:
-                        return
-                    if not events.get(pidfd, 0) & select.POLLIN:
-                        _fail("control2_gateway_recovery_unconfirmed")
-                # Delay only after a confirmed exit so a crash loop cannot flood PID1.
+                try:
+                    with launch(deadline) as pidfd:
+                        retries = 0
+                        watching = select.poll()
+                        watching.register(stopped, select.POLLIN)
+                        watching.register(pidfd, select.POLLIN)
+                        if not ready.done():
+                            ready.set_result(None)
+                        events = dict(watching.poll())
+                        if events.get(stopped, 0) & select.POLLIN:
+                            return
+                        if not events.get(pidfd, 0) & select.POLLIN:
+                            _fail("control2_gateway_recovery_unconfirmed")
+                except _BootStartNotSubmitted:
+                    if not ready.done() or retries >= 2:
+                        raise
+                    retries += 1
+                # Space the attempts after a confirmed exit or a rejected submission.
                 if stop.poll(250):
                     return
                 deadline = monotonic_ns() + _REQUEST_BUDGET_NS
         except Exception as error:
             if not ready.done():
                 ready.set_exception(error)
+            elif not stop.poll(0):
+                on_failure(error)
             else:
                 _report_control2_failure(error)
 
@@ -7735,8 +7745,15 @@ def _serve_installed_regular_v1(
 
         @contextmanager
         def guard_gateway_start() -> Iterator[None]:
-            require_gateway_owner()
-            yield
+            with service._host._lock:
+                if (
+                    not service._host._reconciled
+                    or service._host._admission_stopped
+                    or service._host._host_generation != host_generation
+                    or service._host._participant_generation != runner.generation
+                ):
+                    _fail("control2_ingress_unavailable")
+                yield
 
         @contextmanager
         def launch_gateway(expires: int) -> Iterator[int]:
@@ -7771,7 +7788,18 @@ def _serve_installed_regular_v1(
                     ):
                         yield pidfd
 
-        with _lease_regular_gateway_recovery(launch_gateway, deadline_ns=deadline):
+        def stop_gateway_admission(error: Exception) -> None:
+            _report_control2_failure(error)
+            try:
+                service._host.stop_admission()
+            except FleetRootRuntimeHostError:
+                state = service._host.snapshot()
+                if state.reconciled and not state.admission_stopped:
+                    raise
+
+        with _lease_regular_gateway_recovery(
+            launch_gateway, deadline_ns=deadline, on_failure=stop_gateway_admission,
+        ):
             service.run_regular_v1_pool_starts(
                 helper, registry, read_usage, reserve,
                 listener=listener, staged=staged, relay_assets=relay_assets,
