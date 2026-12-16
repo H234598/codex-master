@@ -35,6 +35,12 @@ import the_hive.server as server_module
 import the_hive.resource_cgroup as resource_cgroup
 from the_hive import __version__
 from the_hive.hive.types import TaskComplexity
+from the_hive.hive.authority import AuthorityContext, AuthorityEngine
+from the_hive.hive.config import load_agent_class_catalog, load_hive_config
+from the_hive.hive.events import HiveEventStore
+from the_hive.hive.principals import PrincipalRegistry
+from the_hive.hive.repositories import RepositoryRegistry
+from the_hive.hive.runtime import HiveRuntime
 from the_hive.hive.state import HiveStateError, HiveStateStore
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.worktree_lifecycle import WorktreeLifecycleError, WorktreeLifecycleStore
@@ -247,7 +253,13 @@ def _green_hive_probe_for_server_unit_contracts(
 ) -> None:
     """Keep unrelated server unit tests behind a valid capacity precondition."""
 
+    from the_hive import fleet_legacy_admission_fence
     from the_hive.hive import hourly_probe
+
+    fixture_mountinfo = tmp_path / "pid1-mountinfo"
+    fixture_mountinfo.write_text("6 1 0:42 / /run rw - tmpfs tmpfs rw\n", encoding="ascii")
+    monkeypatch.setattr(server_module, "_PID1_MOUNTINFO", fixture_mountinfo)
+    monkeypatch.setattr(fleet_legacy_admission_fence, "_PACKAGE_ROOT", tmp_path / "broker-package")
 
     probe_root = tmp_path / "capacity-probe"
     probe_root.mkdir(mode=0o700)
@@ -427,6 +439,18 @@ def resource_evidence_v2_for_test(
         completed_sample_count=completed_sample_count,
         reason_codes=reason_codes,
         measurements=measurements,
+    )
+
+
+def hive_runtime_for_resource_facts(state: HiveStateStore) -> HiveRuntime:
+    fixtures = Path(__file__).parent / "fixtures" / "hive"
+    classes = load_agent_class_catalog(fixtures / "classes-valid.json")
+    config = load_hive_config(fixtures / "hive-shadow-valid.json", classes)
+    principals = PrincipalRegistry(state)
+    repositories = RepositoryRegistry(())
+    authority = AuthorityEngine(AuthorityContext(principals, repositories, {}))
+    return HiveRuntime(
+        config, classes, state, principals, repositories, authority, HiveEventStore(state),
     )
 
 
@@ -3205,7 +3229,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3267,7 +3291,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3339,7 +3363,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3386,7 +3410,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3466,7 +3490,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3513,7 +3537,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3684,7 +3708,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ),
                 patch.object(
                     server_module,
@@ -3990,7 +4014,7 @@ class ServerHelpersTest(unittest.TestCase):
         facts = resource_evidence_v2_for_test(ResourceEvidenceStateV2.READY)
         with tempfile.TemporaryDirectory() as directory:
             state = HiveStateStore(Path(directory))
-            hive_runtime = SimpleNamespace(state=state)
+            hive_runtime = hive_runtime_for_resource_facts(state)
             with (
                 patch.object(
                     server_module,
@@ -4016,10 +4040,11 @@ class ServerHelpersTest(unittest.TestCase):
         self.assertFalse(result["ok"])
         self.assertEqual(result["reason_codes"], ["cgroup_preflight_failed"])
         build_runtime.assert_called_once_with(
-            repository_roots={}, materialize_principals=False
+            repository_roots=None, materialize_principals=False
         )
         read_facts.assert_called_once()
         self.assertIs(read_facts.call_args.args[0], state)
+        self.assertTrue(hive_runtime.repositories._closed)
 
     def test_g5_direct_pressure_decision_composes_one_authorized_hive_state_facts_snapshot(
         self,
@@ -4031,7 +4056,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ) as build_runtime,
                 patch(
                     "the_hive.server.read_current_resource_boot_id",
@@ -4052,7 +4077,7 @@ class ServerHelpersTest(unittest.TestCase):
         self.assertFalse(result["allowed"])
         self.assertEqual(result["reason_codes"], ["cgroup_preflight_failed"])
         build_runtime.assert_called_once_with(
-            repository_roots={}, materialize_principals=False
+            repository_roots=None, materialize_principals=False
         )
         read_facts.assert_called_once()
         self.assertIs(read_facts.call_args.args[0], state)
@@ -4083,7 +4108,7 @@ class ServerHelpersTest(unittest.TestCase):
                 patch.object(
                     server_module,
                     "build_current_hive_runtime",
-                    return_value=SimpleNamespace(state=state),
+                    return_value=hive_runtime_for_resource_facts(state),
                 ) as build_runtime,
                 patch(
                     "the_hive.server.read_current_resource_boot_id",
@@ -4114,7 +4139,7 @@ class ServerHelpersTest(unittest.TestCase):
         self.assertFalse(result["allowed"])
         self.assertEqual(result["reason_codes"], ["cgroup_preflight_failed"])
         build_runtime.assert_called_once_with(
-            repository_roots={}, materialize_principals=False
+            repository_roots=None, materialize_principals=False
         )
         read_facts.assert_called_once()
         self.assertIs(read_facts.call_args.args[0], state)
