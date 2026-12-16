@@ -5550,6 +5550,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 if account_reservation is None:
                     continue
                 activity = None
+                account_releasable = True
                 try:
                     require_current()
                     activity = self._host.begin_lease_or_reservation()
@@ -5601,10 +5602,18 @@ class HomeBrokerControlService(dbus.service.Object):
                         session = None
                         adopted = False
                         try:
-                            session = start(
-                                source, proof, worker_fd, deadline, require_current, principal,
-                                **({"review_assignment": review} if review is not None else {}),
-                            )
+                            try:
+                                session = start(
+                                    source, proof, worker_fd, deadline, require_current, principal,
+                                    **({"review_assignment": review} if review is not None else {}),
+                                )
+                            except BaseException:
+                                account_releasable = False
+                                try:
+                                    account_releasable = source.idle_runner(self._host, deadline_ns=deadline)
+                                except Exception:
+                                    pass
+                                raise
                             if session is None:
                                 return False
                             if (
@@ -5700,13 +5709,18 @@ class HomeBrokerControlService(dbus.service.Object):
                             return True
                         finally:
                             if not adopted:
-                                if type(session) is _RootManagedAgentSession:
-                                    session.close()
-                                self._host.end_principal_or_agent(principal)
+                                try:
+                                    if type(session) is _RootManagedAgentSession:
+                                        session.close()
+                                    self._host.end_principal_or_agent(principal)
+                                except BaseException:
+                                    account_releasable = False
+                                    raise
                 finally:
-                    if activity is not None:
-                        self._host.end_lease_or_reservation(activity)
-                    sessions.release(account_id, account_reservation)
+                    if account_releasable:
+                        if activity is not None:
+                            self._host.end_lease_or_reservation(activity)
+                        sessions.release(account_id, account_reservation)
             return False
 
         try:

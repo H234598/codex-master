@@ -3127,7 +3127,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
 @pytest.mark.parametrize("failure", [
     None, "already_attested", "attested_newer_sol", "newer_sol_account_mismatch",
     "drift", "model_denied", "quota_expired",
-    "probe_unpublished", "start_failed", "home_replaced", "home_replaced_during_probe",
+    "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict",
     "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
@@ -3314,7 +3314,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     def reserve(plan, repository, _deadline):
         nonlocal usage
         assert repository == proof.repository_id
-        assert host.snapshot().active_leases_or_reservations == 1
+        retained = int(failure == "start_outcome_unknown" and bool(started))
+        assert host.snapshot().active_leases_or_reservations == 1 + retained
         attempts.append(plan.principal.profile_id)
         if plan.principal.profile_id == "GPT2":
             yield None
@@ -3378,6 +3379,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         started.append(source._profile.profile_id)
         if failure == "start_failed":
             return None
+        if failure == "start_outcome_unknown":
+            raise RuntimeError("native start outcome unknown")
         stream, peer = socket.socketpair()
         resources = ExitStack()
         resources.enter_context(stream)
@@ -3458,6 +3461,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert checked_host is host and source._selection.agent_id == first.principal_id
         assert deadline_ns > monotonic_ns()
         runner_checks.append(bool(probes))
+        if failure == "start_outcome_unknown" and started:
+            return False
         return failure != "runner_busy" and not (failure == "runner_busy_during_probe" and probes)
 
     def dispatch(self, _helper, operation, *, model_challenges):
@@ -3494,6 +3499,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         elif failure == "runner_busy_during_probe":
             with pytest.raises(system_bus.RootSystemBusError, match="pid1_pre_state_invalid"):
                 call()
+        elif failure == "start_outcome_unknown":
+            with pytest.raises(RuntimeError, match="native start outcome unknown"):
+                call()
+            assert call() is False
         elif failure in {"record_conflict", "resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
@@ -3549,26 +3558,28 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     elif resuming:
         assert attempts == ended == ["GPT1"]
     else:
-        assert attempts == (["GPT2", "GPT1", "GPT2"] if failure == "already_attested" else ["GPT2", "GPT1"])
+        repeat = failure in {"already_attested", "start_outcome_unknown"}
+        assert attempts == (["GPT2", "GPT1", "GPT2"] if repeat else ["GPT2", "GPT1"])
         assert ended == ["GPT1"]
     assert probes == (
         [proof.request_id]
         if upgraded or failure in {
-            None, "probe_unpublished", "start_failed", "home_replaced_during_probe",
+            None, "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced_during_probe",
             "runner_busy_during_probe", "record_conflict",
         }
         else []
     )
     assert started == (
         ["GPT1"] if failure in {
-            None, "already_attested", "attested_newer_sol", "start_failed", "record_conflict",
+            None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "record_conflict",
             "resume", "resume_upgraded",
         } else []
     )
-    assert host.snapshot().active_leases_or_reservations == 0
+    assert host.snapshot().active_leases_or_reservations == int(failure == "start_outcome_unknown")
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
         [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_missing_evidence"}
+        else [False, True, True] if failure == "start_outcome_unknown"
         else [False, bool(probes)] if failure in {
             None, "already_attested", "attested_newer_sol", "start_failed", "runner_busy_during_probe", "record_conflict",
             "resume", "resume_upgraded",
