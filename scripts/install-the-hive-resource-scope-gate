@@ -1046,7 +1046,7 @@ def _activate_native_unit(
         elif not _native_unit_running_candidate(raw):
             _systemctl("restart", _NATIVE_UNIT)
         if (_systemctl("is-active", _NATIVE_UNIT).strip() != "active"
-                or previous_sha256 is not None and not _native_unit_running_candidate(raw)):
+                or not _native_unit_running_candidate(raw)):
             raise _fail("native_unit_start_unverified")
     finally:
         os.close(unit_fd)

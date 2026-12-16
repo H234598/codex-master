@@ -3131,7 +3131,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "drift", "model_denied", "quota_expired",
     "probe_unpublished", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
     "home_replaced", "home_replaced_during_probe",
-    "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy",
+    "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy", "revoked_before_adoption",
     "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
@@ -3474,8 +3474,14 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
 
     def dispatch(self, _helper, operation, *, model_challenges):
         assert self is broker and model_challenges is True
+
+        def require_current():
+            if failure == "revoked_before_adoption" and thread_binding.exists():
+                system_bus._fail("control2_ingress_unavailable")
+
         def call():
-            return operation(proof, -1, monotonic_ns() + 10**9, lambda: None, request_model)
+            result = operation(proof, -1, monotonic_ns() + 10**9, require_current, request_model)
+            return True if result is system_bus._RegularPoolStartOutcome.ADOPTED else result
 
         if deliver_review:
             if failure == "review_invalid_input":
@@ -3510,6 +3516,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             with pytest.raises(RuntimeError, match="native start outcome unknown"):
                 call()
             assert call() is False
+        elif failure == "revoked_before_adoption":
+            with pytest.raises(system_bus.RootSystemBusError, match="control2_ingress_unavailable"):
+                call()
+            assert host.snapshot().active_principals_or_agents == 0
         elif record_conflict or failure in {"resume_other_project", "resume_missing_binding"}:
             with pytest.raises(ValueError, match="fleet_v2_managed_thread_binding_invalid"):
                 call()
@@ -3574,28 +3584,28 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         [proof.request_id]
         if upgraded or record_conflict or failure in {
             None, "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced_during_probe",
-            "runner_busy_during_probe", "start_none_runner_busy",
+            "runner_busy_during_probe", "start_none_runner_busy", "revoked_before_adoption",
         }
         else []
     )
     assert started == (
         ["GPT1"] if record_conflict or failure in {
             None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
-            "resume", "resume_upgraded",
+            "resume", "resume_upgraded", "revoked_before_adoption",
         } else []
     )
     assert host.snapshot().active_leases_or_reservations == int(retains_reservation)
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
         [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_missing_evidence"}
-        else [False, True, True] if retains_reservation or record_conflict or failure == "start_failed"
+        else [False, True, True] if retains_reservation or record_conflict or failure in {"start_failed", "revoked_before_adoption"}
         else [False, bool(probes)] if failure in {
             None, "already_attested", "attested_newer_sol", "runner_busy_during_probe",
             "resume", "resume_upgraded",
         }
         else [False]
     )
-    if failure in {None, "already_attested", "attested_newer_sol"}:
+    if failure in {None, "already_attested", "attested_newer_sol", "revoked_before_adoption"}:
         assert thread_binding.stat().st_mode & 0o777 == 0o600
         assert json.loads(thread_binding.read_bytes()) == {
             "schema_version": 1,
@@ -3818,6 +3828,8 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
 @pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [
     ("inactive", "dead", False, True),
     ("inactive", "dead", True, False),
+    ("failed", "failed", False, True),
+    ("failed", "failed", True, False),
     ("active", "running", False, False),
 ])
 def test_regular_pool_runner_requires_verified_unit_without_pending_job(

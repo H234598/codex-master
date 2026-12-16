@@ -230,14 +230,14 @@ class _PolicyStore:
         present = self._installed_checksum()
         if present not in (previous_sha256, expected):
             raise _InstallStageError("host_policy_store_conflict")
-        if present == expected and _policy_loaded():
-            return
         api, handle = self.api, self.handle
         if present != expected:
             _require_policy_status(api.semanage_set_default_priority(handle, _POLICY_PRIORITY))
             with _lease_policy_input(journal, _POLICY_PACKAGE, package) as source:
                 _require_policy_status(api.semanage_module_install_file(handle, os.fsencode(source)))
         else:
+            # A previous commit may have updated the store before loading the kernel policy.
+            # A valid context name cannot identify the loaded version of this module.
             api.semanage_set_rebuild(handle, 1)
         api.semanage_set_reload(handle, 1)
         _require_policy_status(api.semanage_commit(handle))

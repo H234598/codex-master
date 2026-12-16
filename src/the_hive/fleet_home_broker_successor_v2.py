@@ -18,6 +18,7 @@ from the_hive.fleet_home_broker_install_labels_v2 import (
     _read_retained_labels,
     _reconcile_retained_labels,
 )
+from the_hive.fleet_home_broker_install_layout_v2 import _require_layout_rules
 from the_hive.fleet_home_broker_install_selinux_v2 import (
     _POLICY_FILE_CONTEXTS,
     _POLICY_PACKAGE,
@@ -261,6 +262,7 @@ def apply_prepared_control_release_successor(
         _lease_file_context_api(root) as selinux,
         ExitStack() as held,
     ):
+        _require_layout_rules(incoming_tree)
         root_identity = host._require_pid1_view(root)
         state_verify, state_lock = host._lease_policy_state_owner(root, held, _OWNER)
         registry = _registry_asset(root)

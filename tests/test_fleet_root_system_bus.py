@@ -3847,15 +3847,17 @@ def test_pid1_resume_reference_requires_the_previous_successful_inactive_invocat
     assert connection.close_calls == 1
 
 
+@pytest.mark.parametrize(("active", "substate"), [("inactive", "dead"), ("failed", "failed")])
 def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success(
-    pid1_reference_inputs,
+    pid1_reference_inputs, active, substate,
 ):
     observer, connection, release = pid1_reference_inputs
     unit, service = system_bus._UNIT_INTERFACE, system_bus._SERVICE_INTERFACE
     connection.fields.update(
         {
             (unit, "InvocationID"): dbus.ByteArray(INVOCATION),
-            (unit, "SubState"): dbus.String("dead"),
+            (unit, "ActiveState"): dbus.String(active),
+            (unit, "SubState"): dbus.String(substate),
             (unit, "Job"): dbus.Struct((dbus.UInt32(0), dbus.ObjectPath("/"))),
             (service, "MainPID"): dbus.UInt32(0),
             (service, "Result"): dbus.String("exit-code"),
