@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
@@ -2563,9 +2563,12 @@ class _Pid1BootManager:
         self,
         observer: _Pid1StartObserver,
         start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
+        *,
+        recover_failed_gateway: bool = False,
     ) -> None:
         self._observer = observer
         self._start_guard = start_guard
+        self._recover_failed_gateway = recover_failed_gateway
 
     @contextmanager
     def lease_unit(
@@ -2660,10 +2663,12 @@ class _Pid1BootManager:
                 raise _BootStartNotSubmitted("control2_boot_unit_unverified") from error
             raise
         if start:
-            if (before.active, before.substate) != (
-                "inactive",
-                "dead",
-            ) or before.job_present:
+            quiescent = (before.active, before.substate) == ("inactive", "dead")
+            recoverable = (
+                self._recover_failed_gateway and unit.name == _CONTROL2_GATEWAY_UNIT
+                and (before.active, before.substate) == ("failed", "failed")
+            )
+            if before.job_present or not (quiescent or recoverable):
                 raise _BootStartNotSubmitted("control2_boot_unit_occupied")
             job = self._submit_start(unit.name, deadline_ns)
         else:
@@ -7309,6 +7314,8 @@ def _installed_v1_unit_views(
     boot_id: str,
     manager: _Pid1BootManager,
     deadline: int,
+    *,
+    regular_gateway: bool = False,
 ) -> tuple[
     _Pid1UnitViewAttestation, tuple[OpenAICanaryInstalledUnit, ...],
     tuple[OpenAICanaryInstalledUnit, ...], _Pid1UnitFileSpec,
@@ -7325,6 +7332,7 @@ def _installed_v1_unit_views(
         service_drop_in=vendor,
         deadline_ns=deadline,
         manager=manager,
+        regular=regular_gateway,
     )
     fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
     canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
@@ -7583,6 +7591,54 @@ def _run_installed_regular_v1(
     _serve_installed_regular_v1(service, listener, scope, participants)
 
 
+@contextmanager
+def _lease_regular_gateway_recovery(
+    launch: Callable[[int], AbstractContextManager[int]], *, deadline_ns: int,
+) -> Iterator[None]:
+    """Keep the Root-owned client binding tied to one live Gateway at a time."""
+    stopped = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+    ready: Future[None] = Future()
+
+    def supervise() -> None:
+        deadline = deadline_ns
+        stop = select.poll()
+        stop.register(stopped, select.POLLIN)
+        try:
+            while not stop.poll(0):
+                with launch(deadline) as pidfd:
+                    watching = select.poll()
+                    watching.register(stopped, select.POLLIN)
+                    watching.register(pidfd, select.POLLIN)
+                    if not ready.done():
+                        ready.set_result(None)
+                    events = dict(watching.poll())
+                    if events.get(stopped, 0) & select.POLLIN:
+                        return
+                    if not events.get(pidfd, 0) & select.POLLIN:
+                        _fail("control2_gateway_recovery_unconfirmed")
+                # Delay only after a confirmed exit so a crash loop cannot flood PID1.
+                if stop.poll(250):
+                    return
+                deadline = monotonic_ns() + _REQUEST_BUDGET_NS
+        except Exception as error:
+            if not ready.done():
+                ready.set_exception(error)
+            else:
+                _report_control2_failure(error)
+
+    try:
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-gateway-owner") as worker:
+            supervised = worker.submit(supervise)
+            try:
+                ready.result(timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9)
+                yield
+            finally:
+                os.eventfd_write(stopped, 1)
+                supervised.result()
+    finally:
+        os.close(stopped)
+
+
 def _serve_installed_regular_v1(
     service: HomeBrokerControlService,
     listener: socket.socket,
@@ -7634,7 +7690,7 @@ def _serve_installed_regular_v1(
         manager = _Pid1BootManager(observer)
         view, relay, gateway, helper = _installed_v1_unit_views(
             root_fd, release, runner, pins, agent_unit_name_for_mcs(identity.mcs_pair),
-            boot, manager, deadline,
+            boot, manager, deadline, regular_gateway=True,
         )
         relay_assets = tuple(pins[unit.fragment] for unit in relay)
         if _FEDORA_SERVICE_DROP_IN in pins:
@@ -7664,33 +7720,65 @@ def _serve_installed_regular_v1(
                     runner_view=view, allow_sol_revision=True,
                 )
 
-        def observe_gateway(sender: str) -> GatewaySocketPeer:
-            with _lease_control2_gateway_process(
-                observer, sender, helper, deadline_ns=deadline,
-            ) as (_, process, _, credentials, pidfd):
-                return GatewaySocketPeer(
-                    credentials.pid, process.effective_uid, process.effective_gid,
-                    *pidfs_identity(pidfd),
-                )
+        host_generation = service._host.reconcile(participants)
+        gateway_fragments = {unit.fragment for unit in gateway}
+        gateway_files = {}
+        for path in sorted(gateway_fragments | {path for unit in gateway for path in unit.drop_ins}):
+            asset = pins[path]
+            origin = "release" if path in gateway_fragments else "host"
+            gateway_files[_Pid1UnitFileSpec(path, asset.mode, asset.sha256, origin)] = asset.identity
 
-        service._host.reconcile(participants)
-        with lease_regular_gateway(
-            GatewayRegularBinding(boot, manifest_sha256), preparation.preparation_id,
-            gateway, runtime, broker_group, deadline_ns=deadline, manager=manager,
-        ) as sender:
-            with ThreadPoolExecutor(max_workers=1) as startup:
-                peer = startup.submit(observe_gateway, sender).result()
-            with lease_regular_gateway_client_binding(
-                RegularGatewayMCPBinding(boot, peer, MAX_CHPB_GENERATION),
-                preparation.preparation_id, runtime, broker_group,
-            ):
-                service.run_regular_v1_pool_starts(
-                    helper, registry, read_usage, reserve,
-                    listener=listener, staged=staged, relay_assets=relay_assets,
-                    runtime_directory=runtime, broker_group=broker_group,
-                    native_executable_mode=inputs["executable_mode"],
-                    boot_id=boot,
+        def require_gateway_owner() -> None:
+            generation, _ = _pid1_runner_binding(service._host, runner)
+            if generation != host_generation or service._host.snapshot().admission_stopped:
+                _fail("control2_ingress_unavailable")
+
+        @contextmanager
+        def guard_gateway_start() -> Iterator[None]:
+            require_gateway_owner()
+            yield
+
+        @contextmanager
+        def launch_gateway(expires: int) -> Iterator[int]:
+            require_gateway_owner()
+            with _RootAgentStartAttempt._lease_native_system_bus() as recovery_bus:
+                recovery_observer = _Pid1StartObserver(
+                    recovery_bus, str(recovery_bus.get_name_owner(_SYSTEMD_NAME)), service._host, runner,
                 )
+                recovery_manager = _Pid1BootManager(
+                    recovery_observer, start_guard=guard_gateway_start, recover_failed_gateway=True,
+                )
+                for unit_file, identity in gateway_files.items():
+                    if _read_pid1_unit_file(root_fd, unit_file)[:2] != identity:
+                        _fail("control2_boot_activation_invalid")
+                with (
+                    lease_regular_gateway(
+                        GatewayRegularBinding(boot, manifest_sha256), preparation.preparation_id,
+                        gateway, runtime, broker_group, deadline_ns=expires, manager=recovery_manager,
+                    ) as sender,
+                    _lease_control2_gateway_process(
+                        recovery_observer, sender, helper, deadline_ns=expires,
+                    ) as (_, gateway_process, _, credentials, pidfd),
+                ):
+                    require_gateway_owner()
+                    peer = GatewaySocketPeer(
+                        credentials.pid, gateway_process.effective_uid, gateway_process.effective_gid,
+                        *pidfs_identity(pidfd),
+                    )
+                    with lease_regular_gateway_client_binding(
+                        RegularGatewayMCPBinding(boot, peer, MAX_CHPB_GENERATION),
+                        preparation.preparation_id, runtime, broker_group,
+                    ):
+                        yield pidfd
+
+        with _lease_regular_gateway_recovery(launch_gateway, deadline_ns=deadline):
+            service.run_regular_v1_pool_starts(
+                helper, registry, read_usage, reserve,
+                listener=listener, staged=staged, relay_assets=relay_assets,
+                runtime_directory=runtime, broker_group=broker_group,
+                native_executable_mode=inputs["executable_mode"],
+                boot_id=boot,
+            )
 
 
 def run_installed_control2(
