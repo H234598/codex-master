@@ -8,6 +8,7 @@ from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
     SpawnPhase,
+    compensate_dynamic_worker_not_started,
 )
 
 
@@ -229,8 +230,9 @@ def start_reserved_worker(
         callable(prepare) and callable(execute)
     ):
         return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
-    if not pre_start.claim_start(receipt):
-        return _DynamicWorkerStartResult("denied", "dynamic_worker_start_replay_denied").to_public()
+    denial = pre_start.claim_start(receipt)
+    if denial is not None:
+        return _DynamicWorkerStartResult("denied", f"dynamic_worker_start_{denial}").to_public()
     return dynamic_worker_start(
         _DynamicWorkerStartB5Port(
             pre_start_port=pre_start,
@@ -238,7 +240,9 @@ def start_reserved_worker(
             prepare=prepare,
             record_start_granted=lambda bound: pre_start.advance_start(bound, SpawnPhase.START_GRANTED),
             record_running=lambda bound: pre_start.advance_start(bound, SpawnPhase.RUNNING),
-            compensate_not_started=lambda bound, _error: pre_start.compensate_not_started(bound),
+            compensate_not_started=lambda bound, _error: compensate_dynamic_worker_not_started(
+                pre_start, bound, claimed_start=True,
+            ),
             quarantine_unknown_or_started=lambda bound, _error: (
                 pre_start.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED"
             ),

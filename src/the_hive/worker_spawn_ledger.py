@@ -5,6 +5,7 @@ from __future__ import annotations
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from enum import Enum
 from typing import Final
 
@@ -875,10 +876,11 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         verification = None
         primary: BaseException | None = None
         try:
-            if phase is SpawnPhase.LEASE_RESERVED:
+            if phase in (SpawnPhase.LEASE_RESERVED, SpawnPhase.START_GRANTED):
                 if type(lease_binding) is not LeaseBindingConsumerInputV1:
                     raise SpawnDenied("lease binding verification denied")
-                self._require_allocation_ticket(current, lease_binding)
+                if phase is SpawnPhase.LEASE_RESERVED:
+                    self._require_allocation_ticket(current, lease_binding)
                 try:
                     verification = self._allocator.verify_lease_binding_receipt(
                         lease_binding.receipt,
@@ -893,15 +895,19 @@ class WorkerSpawnLedger(ResumeTransactionPort):
                     raise SpawnDenied("lease binding verification denied") from exc
                 if type(reference) is not LeaseBindingReferenceV1:
                     raise SpawnDenied("lease binding verification denied")
-                if reference in used_references:
-                    raise SpawnDenied("lease binding replay")
-                changes.update(
-                    lease_binding_reference=reference,
-                    account_binding_digest=str(
-                        lease_binding.lease.account_binding_digest
-                    ),
-                )
-                used_references += (reference,)
+                if phase is SpawnPhase.LEASE_RESERVED:
+                    if reference in used_references:
+                        raise SpawnDenied("lease binding replay")
+                    changes.update(
+                        lease_binding_reference=reference,
+                        account_binding_digest=str(lease_binding.lease.account_binding_digest),
+                    )
+                    used_references += (reference,)
+                elif (
+                    reference != current.lease_binding_reference
+                    or datetime.now(UTC) >= lease_binding.lease.expires_at_utc
+                ):
+                    raise SpawnDenied("start grant lease binding denied")
             elif lease_binding is not None:
                 raise SpawnDenied("unexpected lease binding")
 

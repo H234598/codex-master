@@ -633,27 +633,36 @@ def test_b5_port_coordinate_returns_only_bound_prestart_receipt() -> None:
 def test_only_the_reservation_owner_can_claim_start_once() -> None:
     harness = _build_harness()
     receipt = _coordinate_success(harness)
-    assert not harness.restart_port().claim_start(receipt)
+    assert harness.restart_port().claim_start(receipt) == "replay_denied"
     snapshot = harness.registry.snapshot
     harness.registry.snapshot = dataclasses.replace(snapshot, runtime_principals=())
-    assert not harness.port.claim_start(receipt)
+    from the_hive.dynamic_worker_start import start_reserved_worker
+
+    def unexpected(_receipt):
+        pytest.fail("start reached preparation or execution after registry drift")
+
+    assert start_reserved_worker(harness.port, receipt, prepare=unexpected, execute=unexpected) == {
+        "status": "denied", "reason": "dynamic_worker_start_registry_changed",
+    }
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
+    assert harness.adapter.releases == 0
     harness.registry.snapshot = snapshot
     state = harness.backend.read()
     (intent,) = state.registry_intents
     harness.backend._state = dataclasses.replace(
         state, registry_intents=(dataclasses.replace(intent, principal_digest=None),),
     )
-    assert not harness.port.claim_start(receipt)
+    assert harness.port.claim_start(receipt) == "registry_changed"
     harness.backend._state = state
-    assert harness.port.claim_start(receipt)
-    assert not harness.port.claim_start(receipt)
+    assert harness.port.claim_start(receipt) is None
+    assert harness.port.claim_start(receipt) == "replay_denied"
     assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
 
 
 def test_start_declines_a_changed_worker_registry_binding() -> None:
     harness = _build_harness()
     receipt = _coordinate_success(harness)
-    assert harness.port.claim_start(receipt)
+    assert harness.port.claim_start(receipt) is None
     snapshot = harness.registry.snapshot
     harness.registry.snapshot = dataclasses.replace(
         snapshot, generation=snapshot.generation + 1, runtime_principals=(),

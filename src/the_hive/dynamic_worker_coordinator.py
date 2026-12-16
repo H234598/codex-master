@@ -117,15 +117,15 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     ) -> PreStartReceiptV1:
         return coordinate_dynamic_worker_pre_start(self, ticket, resolution)
 
-    def claim_start(self, receipt: PreStartReceiptV1) -> bool:
-        """Allow one launcher to enter preparation for this live receipt."""
+    def claim_start(self, receipt: PreStartReceiptV1) -> str | None:
+        """Claim this receipt once, returning a denial reason if it cannot be claimed."""
         with self._start_claim_lock:
             if (
                 type(receipt) is not PreStartReceiptV1
                 or receipt._port_token is not self._token
                 or self._receipt_states.get(id(receipt)) != "active"
             ):
-                return False
+                return "replay_denied"
             attempt = receipt._attempt
             ticket = attempt.ticket
             reserved = attempt.registry_reserved
@@ -133,11 +133,12 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
                 ticket.phase is not SpawnPhase.REGISTRY_RESERVED
                 or reserved is None
                 or self.ledger.read(ticket.request_id) is not ticket
-                or not _worker_start_registry_matches(
-                    reserved, self.registry_port.read_snapshot(), self.principal_id,
-                )
             ):
-                return False
+                return "replay_denied"
+            if not _worker_start_registry_matches(
+                reserved, self.registry_port.read_snapshot(), self.principal_id,
+            ):
+                return "registry_changed"
             intent = next(
                 (record for record in self.state_port.read().registry_intents if record.ticket_id == ticket.ticket_id),
                 None,
@@ -147,9 +148,9 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
                 if type(principal) is FleetDynamicWorkerPrincipalV2 and principal.principal_id == self.principal_id
             )
             if intent is None or intent.principal_digest != worker_registry_row_digest(worker):
-                return False
+                return "registry_changed"
             self._receipt_states[id(receipt)] = "starting"
-            return True
+            return None
 
     def advance_start(self, receipt: object, phase: SpawnPhase) -> bool:
         """Persist one start transition and keep the receipt bound to its ticket."""
@@ -177,6 +178,7 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
             advanced = self.ledger.append_phase(
                 ticket, phase, expected_revision=ticket.ledger_revision,
                 expected_fence_epoch=ticket.fence_epoch, teamlead=self.teamlead,
+                lease_binding=attempt.lease_binding if phase is SpawnPhase.START_GRANTED else None,
             )
         except SpawnDenied:
             # Retain exact readback solely so the caller can quarantine the uncertain start.
@@ -457,6 +459,8 @@ def coordinate_dynamic_worker_pre_start(
 def compensate_dynamic_worker_not_started(
     port: object,
     receipt: object,
+    *,
+    claimed_start: bool = False,
 ) -> dict[str, str]:
     """Compensate one exact pre-A3 reservation without CAS retry."""
 
@@ -473,16 +477,19 @@ def compensate_dynamic_worker_not_started(
     if (
         token is not port._token
         or type(attempt) is not _PreStartAttemptV1
-        or port._receipt_states.get(id(receipt)) not in {"active", "starting"}
         or type(attempt.ticket) is not WorkerSpawnTicketV2
         or type(attempt.lease_binding) is not LeaseBindingConsumerInputV1
         or type(attempt.reservation) is not WorkerRegistryReservationV2
     ):
         raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
-    current = port.ledger.read(attempt.ticket.request_id)
-    if current is not attempt.ticket or current.phase in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING):
-        raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
-    port._receipt_states[id(receipt)] = "used"
+    with port._start_claim_lock:
+        expected_state = "starting" if claimed_start else "active"
+        if port._receipt_states.get(id(receipt)) != expected_state:
+            raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
+        current = port.ledger.read(attempt.ticket.request_id)
+        if current is not attempt.ticket or current.phase in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING):
+            raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
+        port._receipt_states[id(receipt)] = "used"
 
     state = port.state_port.read()
     journals = tuple(

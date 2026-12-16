@@ -6,13 +6,14 @@ import os
 import stat
 from contextlib import contextmanager
 from dataclasses import replace
+from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
 import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
-from the_hive import fleet_v1_boot_owner
+from the_hive import fleet_v1_boot_owner, worker_spawn_ledger
 from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
 from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.fleet_registry import (
@@ -461,7 +462,10 @@ def _ticket_authority(harness, ticket):
 
 
 @pytest.mark.parametrize(
-    "grant_outcome", ["confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift"],
+    "grant_outcome", [
+        "confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift",
+        "revoked_lease", "expired_lease", "prepare_denied",
+    ],
 )
 def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     state_root, monkeypatch, grant_outcome,
@@ -527,7 +531,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
             return replace_private_bytes(relative_path, raw)
 
         monkeypatch.setattr(harness.backend._state, "replace_private_bytes", fail_before_grant_write)
-    elif grant_outcome != "confirmed":
+    elif grant_outcome in {"lost_acknowledgement", "registry_drift"}:
         compare_and_swap = harness.backend.compare_and_swap
 
         def intervene_at_grant(revision, replacement):
@@ -557,10 +561,26 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
     def prepare(bound):
         assert bound is receipt
         assert replay()["reason"] == "dynamic_worker_start_replay_denied"
-        return True
+        with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+            port.compensate_not_started(receipt)
+        lease = bound._attempt.lease_binding.lease
+        if grant_outcome == "revoked_lease":
+            harness.allocator.revoke(lease, "test revocation during preparation")
+        if grant_outcome == "expired_lease":
+            class ExpiredClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return lease.expires_at_utc
+
+            monkeypatch.setattr(worker_spawn_ledger, "datetime", ExpiredClock)
+        return grant_outcome != "prepare_denied"
 
     outcome = start_reserved_worker(port, receipt, prepare=prepare, execute=execute)
-    if grant_outcome != "confirmed":
+    if grant_outcome == "prepare_denied":
+        assert outcome["status"] == "not_started"
+        assert observer.read(ticket.request_id).phase is SpawnPhase.ROLLED_BACK
+        assert calls == []
+    elif grant_outcome != "confirmed":
         assert outcome["status"] == "quarantined"
         assert observer.read(ticket.request_id).phase is SpawnPhase.QUARANTINED
         assert calls == []
@@ -574,10 +594,10 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         port.compensate_not_started(receipt)
     expected_registry = (
         replace(reserved, generation=reserved.generation + 1, runtime_principals=())
-        if grant_outcome == "registry_drift" else reserved
+        if grant_outcome in {"registry_drift", "prepare_denied"} else reserved
     )
     assert registry.load() == expected_registry
-    assert harness.adapter.releases == 0
+    assert harness.adapter.releases == (1 if grant_outcome in {"revoked_lease", "prepare_denied"} else 0)
 
 
 def test_cas_cannot_reopen_a_legally_denied_ticket_or_restart_b5(state_root):

@@ -353,7 +353,10 @@ def _to_running(module, ledger, ticket):
         module.SpawnPhase.START_GRANTED,
         module.SpawnPhase.RUNNING,
     ):
-        ticket = _append(module, ledger, ticket, phase)
+        ticket = _append(
+            module, ledger, ticket, phase,
+            lease_binding=binding if phase is module.SpawnPhase.START_GRANTED else None,
+        )
     return ticket
 
 
