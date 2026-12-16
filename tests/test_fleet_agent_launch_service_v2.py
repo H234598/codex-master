@@ -4,15 +4,17 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 from time import monotonic_ns
+from types import SimpleNamespace
 
 import pytest
 
 from the_hive import fleet_agent_launch_service_v2 as launcher
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
-from the_hive.fleet_home_broker_protocol import AgentStartExecutablePin
+from the_hive.fleet_home_broker_protocol import AgentStartExecutablePin, DirectoryIdentity
 
 from test_fleet_control_release_v2 import SPEC
 
@@ -55,6 +57,51 @@ def test_launcher_preparation_closes_unapproved_scope(prepared, changes):
     ).encode("ascii")
     with pytest.raises(launcher.LauncherError, match="preparation invalid"):
         launcher.decode_agent_launcher_preparation(altered)
+
+
+@pytest.mark.parametrize("drift", [None, "missing", "extra", "mount_mode", "digest", "label", "inode"])
+def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_path, monkeypatch, drift):
+    workspace = tmp_path / "view"
+    monkeypatch.setattr(launcher, "REVIEW_WORKSPACE_PATH", str(workspace))
+    data = b'{"review":"fixture"}\n'
+    if drift != "missing":
+        workspace.mkdir()
+        (workspace / "manifest.json").write_bytes(data)
+        workspace.chmod(0o555)
+    if drift == "extra":
+        with pytest.raises(launcher.LauncherError, match="unexpected agent review workspace"):
+            launcher._check_launcher_review_view(prepared)
+        return
+    identity = workspace.stat() if workspace.exists() else tmp_path.stat()
+    view = DirectoryIdentity(identity.st_dev, identity.st_ino + (drift == "inode"), stat.S_IFDIR | 0o555)
+    digest = ("1" * 64) if drift == "digest" else sha256(data).hexdigest()
+    bound = replace(prepared, review_view=view, review_manifest_sha256=digest)
+    raw = launcher.encode_agent_launcher_preparation(bound)
+    assert json.loads(raw)["schema_version"] == 2
+    assert launcher.decode_agent_launcher_preparation(raw) == bound
+    real_fstat = os.fstat
+
+    def as_root_opened_file(fd):
+        found = real_fstat(fd)
+        return SimpleNamespace(
+            st_dev=found.st_dev, st_ino=found.st_ino, st_mode=found.st_mode,
+            st_uid=0, st_gid=0, st_nlink=found.st_nlink, st_size=found.st_size,
+        )
+
+    monkeypatch.setattr(launcher.os, "fstat", as_root_opened_file)
+    monkeypatch.setattr(
+        launcher.os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=0 if drift == "mount_mode" else os.ST_RDONLY),
+    )
+    categories = "c1,c5" if drift == "label" else prepared.mcs_pair
+    monkeypatch.setattr(
+        launcher.os, "getxattr",
+        lambda *_: f"system_u:object_r:the_hive_review_project_t:s0:{categories}".encode(),
+    )
+    if drift:
+        with pytest.raises(launcher.LauncherError, match="agent review"):
+            launcher._check_launcher_review_view(bound)
+    else:
+        launcher._check_launcher_review_view(bound)
 
 
 def test_real_pidfs_identity_is_stable_and_distinct_for_another_process():

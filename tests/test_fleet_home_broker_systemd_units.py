@@ -263,6 +263,9 @@ def test_v2_dynamic_agent_uses_mcs_bound_home_and_has_no_network_or_activation_g
         "StateDirectory": ["the-hive-agent-%I"],
         "StateDirectoryMode": ["0700"],
         "SELinuxContext": ["system_u:system_r:the_hive_agent_t:s0:%I"],
+        "BindReadOnlyPaths": [
+            "-/run/the-hive-home-broker/review-view-%I:/run/the-hive-review-project:norbind",
+        ],
     }
 
 
