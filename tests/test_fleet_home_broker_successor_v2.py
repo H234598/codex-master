@@ -1,6 +1,7 @@
 """Exercise the Root owner's successor transaction in a private filesystem."""
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 from hashlib import sha256
 import os
 from pathlib import Path
@@ -10,11 +11,14 @@ import pytest
 
 from the_hive import fleet_home_broker_successor_v2 as successor
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.worker_spawn_ledger import LedgerRevision, SpawnLedgerStateV2
+from the_hive.worker_spawn_ledger_store import _encode_state
 
 
 @pytest.mark.parametrize(
     "interrupt",
-    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced", "context_drift"],
+    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced",
+     "context_drift", "ledger_intent", "ledger_published"],
 )
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
@@ -22,6 +26,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     mcs = "c1,c9"
     owner = os.geteuid(), os.getegid()
     monkeypatch.setattr(successor, "_OWNER", owner)
+    monkeypatch.setattr(successor, "_STATE_PATH", "")
     root = tmp_path / "pid1"
     install = root / "packages"
     journal = install / ".install-v2"
@@ -34,6 +39,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     registry_path = root / "registry.json"
     registry_path.write_bytes(b"selected registry")
     registry_path.chmod(0o600)
+    ledger_path = root / successor._LEDGER_PATH.name
     fence = root / "run/the-hive-home-broker/legacy-admission.lock"
     fence.parent.mkdir(parents=True)
     fence.touch()
@@ -141,7 +147,15 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
 
         def write(descriptor, name, value):
             nonlocal interrupted
+            if name == successor._WORKER_LEDGER_RECEIPT and value["complete"] and interrupt == "ledger_published" and not interrupted:
+                interrupted = True
+                assert ledger_path.read_bytes() == _encode_state(SpawnLedgerStateV2.empty())
+                raise InterruptedError("after publishing the worker ledger")
             original_write(descriptor, name, value)
+            if name == successor._WORKER_LEDGER_RECEIPT and not value["complete"] and interrupt == "ledger_intent" and not interrupted:
+                interrupted = True
+                assert not ledger_path.exists()
+                raise InterruptedError("after recording intent to publish the worker ledger")
             if name == stage._POOL_SELECTION_RECEIPT and interrupt == "receipts" and not interrupted:
                 interrupted = True
                 raise InterruptedError("after updating receipts")
@@ -175,6 +189,19 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 recovered_sync = True
             original_fsync(descriptor)
 
+        original_read_pin = stage._read_host_asset_pin
+        original_projection = stage._install_host_asset_projection
+
+        def without_ledger_label(asset):
+            if asset.target == f"/{ledger_path.name}" and asset.selinux_context is not None:
+                assert asset.selinux_context == successor._STATE_CONTEXT.encode("ascii")
+                return replace(asset, selinux_context=None)
+            return asset
+
+        monkeypatch.setattr(stage, "_read_host_asset_pin", lambda fd, asset, who:
+                            original_read_pin(fd, without_ledger_label(asset), who))
+        monkeypatch.setattr(stage, "_install_host_asset_projection", lambda fd, assets, who, **options:
+                            original_projection(fd, tuple(map(without_ledger_label, assets)), who, **options))
         monkeypatch.setattr(host, "_lease_prepared_host_install", lease_install)
         monkeypatch.setattr(host, "_require_pid1_view", lambda fd: stage._identity(os.fstat(fd)))
         monkeypatch.setattr(host, "_lease_policy_state_owner", lambda *_: (check_mask, state_lock))
@@ -239,8 +266,23 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
         assert registry_path.stat().st_ino == registry_inode and registry_path.read_bytes() == b"selected registry"
         assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
         assert loaded(successor._RECEIPT)["committed"] is True
+        assert loaded(successor._RECEIPT)["worker_ledger_enrolled"] is True
+        assert loaded(successor._WORKER_LEDGER_RECEIPT)["complete"] is True
+        assert ledger_path.read_bytes() == _encode_state(SpawnLedgerStateV2.empty())
         assert loaded(stage._POOL_SELECTION_RECEIPT)["scope"]["authority"] == authority
         assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
+        if interrupt is None:
+            progressed = _encode_state(replace(SpawnLedgerStateV2.empty(), state_revision=LedgerRevision(1)))
+            ledger_path.write_bytes(progressed)
+            assert apply() == incoming
+            assert ledger_path.read_bytes() == progressed
+            ledger_path.unlink()
+            with pytest.raises(stage._InstallStageError, match=successor._LEDGER_ERROR):
+                apply()
+            (journal / successor._WORKER_LEDGER_RECEIPT).unlink()
+            with pytest.raises(stage._InstallStageError, match=successor._LEDGER_ERROR):
+                apply()
+            assert not ledger_path.exists()
 
 
 @contextmanager

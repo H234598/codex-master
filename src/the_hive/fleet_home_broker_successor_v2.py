@@ -29,13 +29,18 @@ from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_legacy_admission_fence import lease_legacy_admission_fence
 from the_hive.fleet_registry import MAX_DOCUMENT_BYTES
 from the_hive.fleet_v1_admission_mount import require_admission_mount
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.worker_spawn_ledger import SpawnLedgerStateV2
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state, _encode_state
 
 
 _OWNER = (0, 0)
 _RECEIPT = "host-successor-v2.json"
+_WORKER_LEDGER_RECEIPT = "host-worker-ledger-v2.json"
 _LIMIT = 32 * 1024 * 1024
 _PENDING_POINTER = "current-v2.successor"
 _ERROR = "host_successor_receipt_unverified"
+_LEDGER_ERROR = "host_worker_ledger_unverified"
 
 
 def _read(journal: int, name: str) -> dict | None:
@@ -46,22 +51,85 @@ def _write(journal: int, name: str, record: dict) -> None:
     host._write_receipt(journal, _OWNER, record, name=name, limit=_LIMIT)
 
 
-def _registry_asset(root: int) -> stage._ControlReleaseHostAsset:
-    target = f"{_STATE_PATH}/registry.json"
+def _read_pool_state_asset(
+    root: int, name: str, *, max_bytes: int,
+) -> stage._ControlReleaseHostAsset | None:
+    target = f"{_STATE_PATH}/{name}"
     with host._lease_parent(root, target, _OWNER) as (parent, name):
         flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_CLOEXEC
+        try:
+            os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
         with stage._open_at(parent, name, flags) as fd:
             info = os.fstat(fd)
-            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= MAX_DOCUMENT_BYTES:
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= max_bytes:
                 raise stage._InstallStageError(_ERROR)
             raw = os.pread(fd, info.st_size + 1, 0)
             if len(raw) != info.st_size:
                 raise stage._InstallStageError(_ERROR)
     asset = stage._ControlReleaseHostAsset(
-        target, ReleasePayloadSourceV2("registry.json", 0o600, raw), _STATE_CONTEXT.encode("ascii"),
+        target, ReleasePayloadSourceV2(name, 0o600, raw), _STATE_CONTEXT.encode("ascii"),
     )
     stage._read_host_asset_pin(root, asset, _OWNER)
     return asset
+
+
+def _registry_asset(root: int) -> stage._ControlReleaseHostAsset:
+    asset = _read_pool_state_asset(root, "registry.json", max_bytes=MAX_DOCUMENT_BYTES)
+    if asset is None:
+        raise stage._InstallStageError(_ERROR)
+    return asset
+
+
+def _enroll_worker_ledger(
+    root: int, journal: int, state_lock: dict, *, allow_initialize: bool, verify: Callable[[], None],
+) -> None:
+    """Provision the ledger once while the installed Pool and runner stop are held."""
+    verify()
+    state_source = {
+        "volume": state_lock["volume"], "objects": [state_lock["root"], state_lock["lock"]],
+    }
+    receipt = _read(journal, _WORKER_LEDGER_RECEIPT)
+    name = _LEDGER_PATH.name
+    initial = _encode_state(SpawnLedgerStateV2.empty())
+    asset = _read_pool_state_asset(root, name, max_bytes=MAX_HIVE_STATE_BYTES)
+    if receipt is None:
+        if not allow_initialize or asset is not None:
+            raise stage._InstallStageError(_LEDGER_ERROR)
+        receipt = {"schema": 1, "state_source": state_source, "complete": False}
+        _write(journal, _WORKER_LEDGER_RECEIPT, receipt)
+    if (
+        receipt.keys() != {"schema", "state_source", "complete"}
+        or type(receipt["schema"]) is not int or receipt["schema"] != 1
+        or type(receipt["complete"]) is not bool
+    ):
+        raise stage._InstallStageError(_LEDGER_ERROR)
+    if receipt["state_source"] != state_source:
+        try:
+            selection._rollback_source_device(receipt["state_source"], state_source)
+        except stage._InstallStageError as exc:
+            raise stage._InstallStageError(_LEDGER_ERROR) from exc
+    if receipt["complete"]:
+        if asset is None:
+            raise stage._InstallStageError(_LEDGER_ERROR)
+        try:
+            _decode_state(asset.member.data)
+        except ValueError as exc:
+            raise stage._InstallStageError(_LEDGER_ERROR) from exc
+        verify()
+        return
+    if not allow_initialize or (asset is not None and asset.member.data != initial):
+        raise stage._InstallStageError(_LEDGER_ERROR)
+    expected = stage._ControlReleaseHostAsset(
+        f"{_STATE_PATH}/{name}", ReleasePayloadSourceV2(name, 0o600, initial),
+        _STATE_CONTEXT.encode("ascii"),
+    )
+    stage._install_host_asset_projection(
+        root, (expected,), _OWNER, before_publication=lambda *_: verify(),
+    )
+    verify()
+    _write(journal, _WORKER_LEDGER_RECEIPT, {**receipt, "complete": True})
 
 
 def _successor_labels(root: int, install: int, incoming: str, tree: dict, prior: dict) -> dict:
@@ -202,6 +270,8 @@ def apply_prepared_control_release_successor(
         old_assets = stage._project_control_release_host_assets(old_tree, canary_mcs_pair)
         current = stage._read_pointer_at(install, stage._CURRENT_POINTER, _OWNER)
         record = _read(journal, _RECEIPT)
+        if record is not None and type(record.get("worker_ledger_enrolled", False)) is not bool:
+            raise stage._InstallStageError(_ERROR)
         binding = {"previous": previous, "incoming": incoming, "mcs_pair": canary_mcs_pair, "state_lock": state_lock, "registry": list(registry_pin.identity)}
         state_owner = _InstallJournalOwner(0, tuple(state_lock["root"]), tuple(state_lock["lock"]))
         if record is None or (record.get("committed") is True and record.get("incoming") == previous):
@@ -220,6 +290,7 @@ def apply_prepared_control_release_successor(
                 **binding, "pool": pool, "host": old_host, "policy": policy,
                 "retained": _successor_labels(root, install, incoming, incoming_tree, policy["retained"]),
                 "pointer": None, "replacements": {}, "committed": False,
+                "worker_ledger_enrolled": bool(record and record.get("worker_ledger_enrolled")),
             }
         if any(record.get(field) != value for field, value in binding.items()):
             raise stage._InstallStageError(_ERROR)
@@ -281,6 +352,14 @@ def apply_prepared_control_release_successor(
                for before, after in zip(old, new, strict=True)):
             raise stage._InstallStageError("host_successor_asset_not_owned")
         if not record["committed"]:
+            _write(journal, _RECEIPT, record)
+        _enroll_worker_ledger(
+            root, journal, state_lock,
+            allow_initialize=not record["committed"] and not record.get("worker_ledger_enrolled"),
+            verify=verify,
+        )
+        if not record.get("worker_ledger_enrolled"):
+            record["worker_ledger_enrolled"] = True
             _write(journal, _RECEIPT, record)
         pointer = _bind_successor_pointer(install, journal, record)
         if record["committed"] and current != pointer:
