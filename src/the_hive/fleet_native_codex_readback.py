@@ -73,6 +73,35 @@ def _readback_error() -> NoReturn:
     raise NativeCodexReadbackError("native_codex_readback_unconfirmed")
 
 
+def _authorized_frame(message: dict[str, object]) -> bytes:
+    data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
+    if len(data) > _MAX_FRAME_BYTES:
+        _readback_error()
+    return data
+
+
+def _turn_request(
+    request_id: str, thread_id: str, selection: AgentStartCodexSelection, text: str,
+) -> dict[str, object]:
+    if type(text) is not str or not text.strip():
+        _readback_error()
+    return {
+        "id": request_id,
+        "method": "turn/start",
+        "params": {
+            "threadId": thread_id,
+            "model": selection.model,
+            "effort": selection.reasoning,
+            "input": [{"type": "text", "text": text, "text_elements": []}],
+        },
+    }
+
+
+def require_native_review_input_fits(selection: AgentStartCodexSelection, text: str) -> None:
+    """Check the wire size using the request and UUID widths of a Root review."""
+    _authorized_frame(_turn_request("0" * 32, "0" * 36, selection, text))
+
+
 def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
     result: dict[str, object] = {}
     for key, value in pairs:
@@ -126,9 +155,7 @@ class _NativeReadbackExchange:
         message: dict[str, object],
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> None:
-        data = json.dumps(message, separators=(",", ":"), ensure_ascii=False).encode() + b"\n"
-        if len(data) > _MAX_FRAME_BYTES:
-            _readback_error()
+        data = _authorized_frame(message)
         self._wait(select.POLLOUT)
         with authorize():
             try:
@@ -237,22 +264,8 @@ class _NativeReadbackExchange:
         text: str,
         authorize: Callable[[], AbstractContextManager[None]],
     ) -> str:
-        if type(text) is not str or not text.strip():
-            _readback_error()
         request_id = token_hex(16)
-        self.send_authorized(
-            {
-                "id": request_id,
-                "method": "turn/start",
-                "params": {
-                    "threadId": thread_id,
-                    "model": selection.model,
-                    "effort": selection.reasoning,
-                    "input": [{"type": "text", "text": text, "text_elements": []}],
-                },
-            },
-            authorize,
-        )
+        self.send_authorized(_turn_request(request_id, thread_id, selection, text), authorize)
         return request_id
 
 

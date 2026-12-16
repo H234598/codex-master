@@ -3128,6 +3128,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
+    "review_demand_proof", "review_invalid_input",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3217,8 +3218,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     runner_checks = []
     review_submissions = []
     retired_views = []
+    review_input_checks = []
     deliver_review = failure in {
         "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
+        "review_demand_proof", "review_invalid_input",
     }
     review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
     review = deliver_review or failure in {
@@ -3282,7 +3285,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             ),
         ))
 
-    if deliver_review or failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}:
+    if (
+        (deliver_review and failure not in {"review_demand_proof", "review_invalid_input"})
+        or failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}
+    ):
         publish_model()
 
     @contextmanager
@@ -3384,7 +3390,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         return SimpleNamespace(turn_id="review-turn")
 
     def collect_review(_stream, _credentials, checked_thread_id, accepted, *, deadline_ns, cancelled):
-        assert deliver_review and failure in {"review_submitted", "review_result_timeout"}
+        assert deliver_review and failure in {"review_submitted", "review_result_timeout", "review_demand_proof"}
         assert checked_thread_id == thread_id and accepted.turn_id == "review-turn"
         assert deadline_ns > monotonic_ns()
         if failure == "review_result_timeout":
@@ -3393,10 +3399,20 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             )
         return "Fixture review result"
 
+    def verify_review_input(review, selection):
+        assert deliver_review and review == prepared_review
+        assert selection == AgentStartCodexSelection(first.model, first.reasoning)
+        assert not probes and not started
+        review_input_checks.append(review.assignment_id)
+        if failure == "review_invalid_input":
+            system_bus._fail("root_review_project_input_invalid")
+
     def request_model(challenge):
         assert challenge == system_bus.RegularModelChallenge(proof.request_id, first.model, "a" * 64)
         assert host.snapshot().active_leases_or_reservations == 1
         assert not ended
+        if deliver_review:
+            assert failure == "review_demand_proof" and review_input_checks == [thread_id]
         probes.append(challenge.request_id)
         if failure == "home_replaced_during_probe":
             replace_home()
@@ -3416,6 +3432,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             return operation(proof, -1, monotonic_ns() + 10**9, lambda: None, request_model)
 
         if deliver_review:
+            if failure == "review_invalid_input":
+                with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):
+                    call()
+                return
             if failure == "review_submission_unsent":
                 with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
                     call()
@@ -3462,14 +3482,22 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     broker._regular_cancelled = Event()
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
-        review_boot_id=review_boot_id, enable_prepared_reviews=deliver_review,
+        review_boot_id=review_boot_id, verify_review_input=verify_review_input if deliver_review else None,
     )
+    if failure == "review_invalid_input":
+        assert attempts == ["GPT1"] and review_input_checks == [thread_id]
+        assert ended == ["GPT1"] and not probes and not started and not review_submissions
+        assert not retired_views and not thread_binding.exists()
+        assert host.snapshot().active_leases_or_reservations == 0
+        assert host.snapshot().active_principals_or_agents == 0
+        return
     if deliver_review:
         assert attempts == started == ended == ["GPT1"]
-        assert not probes and review_submissions == [thread_id] and not thread_binding.exists()
+        assert probes == ([proof.request_id] if failure == "review_demand_proof" else [])
+        assert review_submissions == [thread_id] and not thread_binding.exists()
         assert retired_views == ([] if failure == "review_submission_unsent" else [(thread_id, -1)])
         completed = root / f"completed-review-{thread_id}.json"
-        if failure == "review_submitted":
+        if failure in {"review_submitted", "review_demand_proof"}:
             assert json.loads(completed.read_bytes())["text"] == "Fixture review result"
         else:
             assert not completed.exists()

@@ -181,6 +181,7 @@ from the_hive.fleet_native_codex_readback import (
     proof_canary_model_turn,
     proof_readback,
     read_managed_review_result,
+    require_native_review_input_fits,
     start_managed_thread,
     submit_managed_review_turn,
     verify_canary_resume,
@@ -5424,6 +5425,17 @@ class HomeBrokerControlService(dbus.service.Object):
         native_executable_mode: int,
         boot_id: str,
     ) -> None:
+        def verify_review_input(review: PreparedRootReviewAssignment, selection: AgentStartCodexSelection) -> None:
+            process = _NativePid1ProcessOperations()
+            with (
+                process.lease_system_root() as root_fd,
+                _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, observed),
+            ):
+                if observed != runtime_directory or _read_pid1_unit_boot_id(root_fd) != boot_id:
+                    _fail("root_review_project_view_unbound")
+                _verify_root_review_view(runtime_fd, staged.mcs_pair, review)
+                require_native_review_input_fits(selection, _read_root_review_input(runtime_fd, staged.mcs_pair, review))
+
         self.run_regular_pool_starts(
             helper, registry, read_usage, reserve,
             partial(
@@ -5433,7 +5445,7 @@ class HomeBrokerControlService(dbus.service.Object):
             ),
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
-            enable_prepared_reviews=True,
+            verify_review_input=verify_review_input,
         )
 
     def run_regular_pool_starts(
@@ -5453,7 +5465,7 @@ class HomeBrokerControlService(dbus.service.Object):
         *,
         model_account_sha256: str,
         review_boot_id: str | None = None,
-        enable_prepared_reviews: bool = False,
+        verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if type(registry) is not RootFleetV2RegistryStore:
@@ -5490,7 +5502,7 @@ class HomeBrokerControlService(dbus.service.Object):
                     proof.review_assignment_id, repository_id=proof.repository_id,
                     queen_id=proof.principal_id, boot_id=review_boot_id,
                 )
-                if not enable_prepared_reviews:
+                if verify_review_input is None:
                     _fail("root_review_project_view_unbound")
                 review_cancelled = self._regular_cancelled
                 if review_cancelled is None:
@@ -5529,8 +5541,12 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         if not evidenced:
-                            if resume is not None or review is not None:
+                            if resume is not None:
                                 return False
+                            if review is not None:
+                                assert verify_review_input is not None
+                                verify_review_input(review, source._binding.codex_selection)
+                                require_current()
                             if not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
                             )):

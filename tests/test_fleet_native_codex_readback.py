@@ -19,6 +19,7 @@ from the_hive.fleet_native_codex_readback import (
     proof_canary_model_turn,
     proof_readback,
     read_managed_review_result,
+    require_native_review_input_fits,
     start_managed_thread,
     submit_managed_review_turn,
     verify_canary_resume,
@@ -109,6 +110,12 @@ def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
             deadline_ns=monotonic_ns() + 10_000_000, cancelled=Event(),
         )
     assert error.value.stage == "native_codex_review_result_deadline_reached"
+
+
+def test_native_review_preflight_counts_json_escapes_in_the_wire_limit():
+    require_native_review_input_fits(_SELECTION, "é" * 19_000)
+    with pytest.raises(NativeCodexReadbackError):
+        require_native_review_input_fits(_SELECTION, "\0" * 12_000)
 
 
 @pytest.mark.parametrize("text", ["  ", "☀" * 22_000])
