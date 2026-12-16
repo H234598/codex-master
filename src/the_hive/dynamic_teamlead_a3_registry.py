@@ -79,6 +79,17 @@ def _review_assignment_record(assignment_id: str) -> PurePosixPath:
     return PurePosixPath(f"prepared-review-{assignment_id}.json")
 
 
+def _review_submission_record(assignment_id: str) -> PurePosixPath:
+    _review_assignment_record(assignment_id)
+    return PurePosixPath(f"submitted-review-{assignment_id}.json")
+
+
+def _encode_prepared_review(assignment: PreparedRootReviewAssignment) -> bytes:
+    return json.dumps(
+        asdict(assignment), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode()
+
+
 class FleetV2RegistryStore(Protocol):
     def load(self) -> FleetSnapshotV2: ...
 
@@ -182,7 +193,7 @@ class RootFleetV2RegistryStore:
             if type(assignment) is not PreparedRootReviewAssignment:
                 raise ValueError
             relative = _review_assignment_record(assignment.assignment_id)
-            raw = json.dumps(asdict(assignment), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            raw = _encode_prepared_review(assignment)
             with self._state.existing_pinned_locked(
                 self._lock_identity, exclusive=True, nonblocking=True,
             ):
@@ -199,6 +210,14 @@ class RootFleetV2RegistryStore:
         try:
             relative = _review_assignment_record(assignment_id)
             with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
+                consumed = _review_submission_record(assignment_id)
+                try:
+                    self._state._read_private_bytes_locked(consumed, max_bytes=1024)
+                except HiveStateError as error:
+                    if str(error) != "state_not_found":
+                        raise
+                else:
+                    raise ValueError
                 raw = self._state._read_private_bytes_locked(relative, max_bytes=_MAX_REVIEW_RECORD_BYTES)
                 fields = json.loads(raw, object_pairs_hook=_unique_registry_object)
                 if type(fields) is not dict:
@@ -214,6 +233,30 @@ class RootFleetV2RegistryStore:
                     raise ValueError
                 return assignment
         except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
+
+    def claim_review_submission(
+        self, assignment: PreparedRootReviewAssignment, *, thread_id: str,
+        before_create: Callable[[], None],
+    ) -> None:
+        """Durably consume the exact preparation before the first turn write."""
+        try:
+            if type(thread_id) is not str or str(UUID(thread_id)) != thread_id:
+                raise ValueError
+            relative = _review_assignment_record(assignment.assignment_id)
+            consumed = _review_submission_record(assignment.assignment_id)
+            with self._state.existing_pinned_locked(
+                self._lock_identity, exclusive=True, nonblocking=True,
+            ):
+                if self._state._read_private_bytes_locked(
+                    relative, max_bytes=_MAX_REVIEW_RECORD_BYTES,
+                ) != _encode_prepared_review(assignment):
+                    raise ValueError
+                self._state._replace_private_bytes_locked(
+                    consumed, (thread_id + "\n").encode("ascii"),
+                    create_only=True, before_create=before_create,
+                )
+        except (OSError, ValueError, AttributeError):
             raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
 
     def bind_managed_thread(

@@ -180,6 +180,7 @@ from the_hive.fleet_native_codex_readback import (
     proof_canary_model_turn,
     proof_readback,
     start_managed_thread,
+    submit_managed_review_turn,
     verify_canary_resume,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -3566,6 +3567,8 @@ class _RootManagedAgentSession(_NonTransferable):
     pidfd: int
     _resources: ExitStack
     _launch_resources: ExitStack = dataclass_field(default_factory=ExitStack)
+    verify_review_view: Callable[[], None] | None = None
+    review_input: str | None = dataclass_field(default=None, repr=False)
 
     def retain_launch_resources(self, resources: ExitStack) -> None:
         """Take the installed owner's running-unit and network leases."""
@@ -5413,6 +5416,7 @@ class HomeBrokerControlService(dbus.service.Object):
             ),
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
+            enable_prepared_reviews=True,
         )
 
     def run_regular_pool_starts(
@@ -5432,6 +5436,7 @@ class HomeBrokerControlService(dbus.service.Object):
         *,
         model_account_sha256: str,
         review_boot_id: str | None = None,
+        enable_prepared_reviews: bool = False,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
         if type(registry) is not RootFleetV2RegistryStore:
@@ -5459,16 +5464,24 @@ class HomeBrokerControlService(dbus.service.Object):
             require_current: Callable[[], None],
             request_model: Callable[[RegularModelChallenge], bool],
         ) -> bool:
+            review = None
+            review_cancelled = None
             if proof.review_assignment_id is not None:
                 if review_boot_id is None:
                     _fail("root_review_assignment_unavailable")
-                registry.require_prepared_review(
+                review = registry.require_prepared_review(
                     proof.review_assignment_id, repository_id=proof.repository_id,
                     queen_id=proof.principal_id, boot_id=review_boot_id,
                 )
-                _fail("root_review_project_view_unbound")
+                if not enable_prepared_reviews:
+                    _fail("root_review_project_view_unbound")
+                review_cancelled = self._regular_cancelled
+                if review_cancelled is None:
+                    _fail("control2_ingress_unavailable")
             initial, _ = rank()
             for plan in initial:
+                if review is not None and review.agent_id != plan.request.agent_id:
+                    continue
                 if sessions.occupied(plan.request.account_id):
                     continue
                 require_current()
@@ -5499,7 +5512,7 @@ class HomeBrokerControlService(dbus.service.Object):
                             _fail("root_agent_start_selection_invalid")
                         require_current()
                         if not evidenced:
-                            if resume is not None:
+                            if resume is not None or review is not None:
                                 return False
                             if not request_model(RegularModelChallenge(
                                 proof.request_id, plan.request.model, model_account_sha256,
@@ -5519,6 +5532,7 @@ class HomeBrokerControlService(dbus.service.Object):
                         try:
                             session = start(
                                 source, proof, worker_fd, deadline, require_current, principal,
+                                **({"review_assignment": review} if review is not None else {}),
                             )
                             if session is None:
                                 return False
@@ -5538,7 +5552,9 @@ class HomeBrokerControlService(dbus.service.Object):
                                 _require_open_peer(session.stream)
                                 source.require_prepared_home(deadline_ns=deadline)
 
-                            if resume is None:
+                            if review is not None:
+                                verify_thread_owner()
+                            elif resume is None:
                                 registry.bind_managed_thread(
                                     plan, thread_id=session.thread.thread_id,
                                     repository_id=proof.repository_id, queen_id=proof.principal_id,
@@ -5548,6 +5564,31 @@ class HomeBrokerControlService(dbus.service.Object):
                                 if session.thread.thread_id != resume:
                                     _fail("root_agent_managed_session_unavailable")
                                 verify_thread_owner()
+                            if review is not None:
+                                if not callable(session.verify_review_view) or session.review_input is None:
+                                    _fail("root_review_project_view_unbound")
+
+                                def verify_review() -> None:
+                                    verify_thread_owner()
+                                    session.verify_review_view()
+
+                                @contextmanager
+                                def authorize_review_turn() -> Iterator[None]:
+                                    registry.claim_review_submission(
+                                        review, thread_id=session.thread.thread_id,
+                                        before_create=verify_review,
+                                    )
+                                    verify_review()
+                                    yield
+
+                                submit_managed_review_turn(
+                                    session.stream,
+                                    (session.process.main_process.pid, session.process.agent_uid,
+                                     session.process.agent_gid),
+                                    session.thread, session.review_input, deadline_ns=deadline,
+                                    cancelled=review_cancelled,
+                                    authorize=authorize_review_turn,
+                                )
                             sessions.adopt(plan.request.account_id, session, principal)
                             adopted = True
                             return True
@@ -6509,6 +6550,10 @@ def _start_managed_v1_pool_attempt(
         if observed_runtime != runtime_directory:
             _fail("root_review_project_view_unbound")
         _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
+        review_input = (
+            _read_root_review_input(runtime_fd, staged.mcs_pair, review_assignment)
+            if review_assignment is not None else None
+        )
         for asset in relay_assets:
             spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
             if _read_pid1_unit_file(root_fd, spec)[:2] != asset.identity:
@@ -6560,6 +6605,11 @@ def _start_managed_v1_pool_attempt(
                     return None
                 session = attempt.take_managed_session()
                 try:
+                    if review_assignment is not None:
+                        session.verify_review_view = partial(
+                            _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
+                        )
+                        session.review_input = review_input
                     session.retain_launch_resources(lifetime)
                 except BaseException:
                     session.close()
@@ -6901,6 +6951,52 @@ def _verify_root_review_view(
         _fail("root_review_project_view_unbound")
     finally:
         os.close(descriptor)
+
+
+def _read_root_review_input(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment,
+) -> str:
+    """Supply the owner's attested patch to the tool-free review thread."""
+    process = _NativePid1ProcessOperations()
+    label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+    try:
+        with process._lease(_openat2, runtime_fd, f"review-view-{mcs_pair}", _DIRECTORY_FLAGS) as view:
+            info = os.fstat(view)
+            if DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != assignment.view_directory:
+                _fail("root_review_project_view_unbound")
+
+            def read_file(name: str) -> bytes:
+                with process._lease(
+                    _openat2, view, name, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK,
+                ) as file:
+                    before = os.fstat(file)
+                    if (
+                        before.st_mode != (stat.S_IFREG | 0o444)
+                        or (before.st_uid, before.st_gid, before.st_nlink) != (0, 0, 1)
+                        or not 1 <= before.st_size <= 48_000
+                        or os.getxattr(file, "security.selinux").rstrip(b"\0") != label
+                    ):
+                        _fail("root_review_project_input_invalid")
+                    raw = os.pread(file, before.st_size + 1, 0)
+                    after = os.fstat(file)
+                    if (
+                        len(raw) != before.st_size
+                        or after.st_mtime_ns != before.st_mtime_ns
+                        or after.st_ctime_ns != before.st_ctime_ns
+                    ):
+                        _fail("root_review_project_input_invalid")
+                    return raw
+
+            manifest = read_file("manifest.json")
+            if sha256(manifest).hexdigest() != assignment.view_sha256:
+                _fail("root_review_project_input_invalid")
+            fields = json.loads(manifest)
+            patch = read_file("review.diff")
+            if type(fields) is not dict or fields.get("diff_sha256") != sha256(patch).hexdigest():
+                _fail("root_review_project_input_invalid")
+            return f"{assignment.task}\n\nReview input from the prepared project view:\n{patch.decode('utf-8')}"
+    except (OSError, ValueError, RecursionError):
+        _fail("root_review_project_input_invalid")
 
 
 def _record_installed_v1_boot_witness(

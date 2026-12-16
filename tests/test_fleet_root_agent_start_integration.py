@@ -3126,6 +3126,7 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "runner_busy", "runner_busy_during_probe", "record_conflict",
     "resume", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
+    "review_submitted", "review_submission_uncertain",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
     tmp_path, monkeypatch, failure, model_id,
@@ -3213,8 +3214,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     started = []
     ended = []
     runner_checks = []
+    review_submissions = []
+    deliver_review = failure in {"review_submitted", "review_submission_uncertain"}
     review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
-    review = failure in {
+    review = deliver_review or failure in {
         "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     }
     resuming = failure in {
@@ -3275,7 +3278,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             ),
         ))
 
-    if failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}:
+    if deliver_review or failure in {"already_attested", "resume", "resume_other_project", "resume_missing_binding"}:
         publish_model()
 
     @contextmanager
@@ -3326,7 +3329,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         home_path.rename(home_parent / "former")
         home_path.mkdir(mode=0o700)
 
-    def start(source, accepted, _worker, _deadline, require_current, activity):
+    def start(source, accepted, _worker, _deadline, require_current, activity, *, review_assignment=None):
         require_current()
         assert accepted is proof and host.snapshot().active_leases_or_reservations == 1
         assert activity.host_generation == host.snapshot().host_generation
@@ -3346,9 +3349,27 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         pidfd = os.pidfd_open(_PID)
         resources.callback(os.close, pidfd)
         thread = system_bus.NativeCodexManagedThread(
-            thread_id, source._binding.codex_selection, (), b"",
+            thread_id, source._binding.codex_selection, (), b"", review_workspace=deliver_review,
         )
-        return system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
+        assert (review_assignment is not None) is deliver_review
+        session = system_bus._RootManagedAgentSession(thread, process, stream, pidfd, resources)
+        if deliver_review:
+            assert review_assignment == prepared_review
+            session.review_input = "attested fixture and review task"
+            session.verify_review_view = lambda: None
+        return session
+
+    def submit_review(_stream, _credentials, thread, task, *, deadline_ns, cancelled, authorize):
+        assert deliver_review and deadline_ns > monotonic_ns() and not cancelled.is_set()
+        assert thread.thread_id == thread_id and task == "attested fixture and review task"
+        consumed = root / f"submitted-review-{thread_id}.json"
+        assert not consumed.exists()
+        with authorize():
+            assert consumed.read_text() == thread_id + "\n"
+            review_submissions.append(thread.thread_id)
+            if failure == "review_submission_uncertain":
+                raise system_bus.NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
+        return "review-turn"
 
     def request_model(challenge):
         assert challenge == system_bus.RegularModelChallenge(proof.request_id, first.model, "a" * 64)
@@ -3372,7 +3393,15 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         def call():
             return operation(proof, -1, monotonic_ns() + 10**9, lambda: None, request_model)
 
-        if failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
+        if deliver_review:
+            if failure == "review_submission_uncertain":
+                with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
+                    call()
+            else:
+                assert call() is True
+            with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
+                call()
+        elif failure in {"drift", "model_denied", "quota_expired", "probe_unpublished"}:
             with pytest.raises(system_bus.RootSystemBusError, match="root_agent_start_selection_invalid"):
                 call()
         elif failure in {"home_replaced", "home_replaced_during_probe"}:
@@ -3398,10 +3427,18 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
 
     monkeypatch.setattr(system_bus.HomeBrokerControlService, "run_regular_starts", dispatch)
     monkeypatch.setattr(system_bus._RootRegistryAgentStartSource, "idle_runner", idle_runner)
+    monkeypatch.setattr(system_bus, "submit_managed_review_turn", submit_review)
+    broker._regular_cancelled = Event()
     broker.run_regular_pool_starts(
         object(), registry, lambda: usage, reserve, start, model_account_sha256="a" * 64,
-        review_boot_id=review_boot_id,
+        review_boot_id=review_boot_id, enable_prepared_reviews=deliver_review,
     )
+    if deliver_review:
+        assert attempts == started == ended == ["GPT1"]
+        assert not probes and review_submissions == [thread_id] and not thread_binding.exists()
+        assert host.snapshot().active_leases_or_reservations == 0
+        assert host.snapshot().active_principals_or_agents == 0
+        return
     if review:
         assert not attempts and not probes and not started and not ended and not runner_checks
         assert not thread_binding.exists()
@@ -3465,6 +3502,49 @@ def test_root_review_view_refuses_an_unbound_mount_in_an_ordinary_start(tmp_path
         (tmp_path / f"review-view-{MCS}").mkdir()
         with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
             system_bus._verify_root_review_view(fd, MCS, None)
+
+
+@pytest.mark.parametrize("drift", [None, "manifest", "patch"])
+def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drift):
+    from the_hive.dynamic_teamlead_a3_registry import PreparedRootReviewAssignment
+
+    view = tmp_path / f"review-view-{MCS}"
+    view.mkdir()
+    patch = b"+prepared fixture\n"
+    manifest = json.dumps({"diff_sha256": sha256(patch).hexdigest()}).encode()
+    for path, data in (
+        (view / "manifest.json", manifest + (b"\n" if drift == "manifest" else b"")),
+        (view / "review.diff", patch + (b"+unapproved\n" if drift == "patch" else b"")),
+    ):
+        path.write_bytes(data)
+        path.chmod(0o444)
+    view.chmod(0o555)
+    info = view.stat()
+    review = PreparedRootReviewAssignment(
+        "019de489-f2de-7e78-9aef-9753d389f710", "repo", "queen", "agent",
+        "019de489-f2de-7e78-9aef-9753d389f711", sha256(manifest).hexdigest(),
+        "Review fixture", DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
+    )
+    fstat = os.fstat
+
+    def root_file(fd):
+        state = fstat(fd)
+        return SimpleNamespace(
+            st_dev=state.st_dev, st_ino=state.st_ino, st_mode=state.st_mode,
+            st_uid=0, st_gid=0, st_nlink=state.st_nlink, st_size=state.st_size,
+            st_mtime_ns=state.st_mtime_ns, st_ctime_ns=state.st_ctime_ns,
+        )
+
+    monkeypatch.setattr(system_bus.os, "fstat", root_file)
+    monkeypatch.setattr(system_bus.os, "getxattr", lambda *_: f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode())
+    with ExitStack() as held:
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        held.callback(os.close, fd)
+        if drift is None:
+            assert system_bus._read_root_review_input(fd, MCS, review).endswith(patch.decode())
+        else:
+            with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):
+                system_bus._read_root_review_input(fd, MCS, review)
 
 
 @pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [

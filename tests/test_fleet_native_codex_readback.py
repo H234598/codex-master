@@ -18,11 +18,48 @@ from the_hive.fleet_native_codex_readback import (
     proof_canary_model_turn,
     proof_readback,
     start_managed_thread,
+    submit_managed_review_turn,
     verify_canary_resume,
 )
 
 
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
+
+
+def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kernel_credentials):
+    from the_hive.fleet_native_codex_readback import NativeCodexManagedThread
+
+    channel, peer = socket.socketpair()
+    thread = NativeCodexManagedThread("review-thread", _SELECTION, (), b"", review_workspace=True)
+    calls = []
+
+    @contextmanager
+    def authorize():
+        calls.append("authorized")
+        yield
+
+    def server():
+        with peer.makefile("rb") as native:
+            request = json.loads(native.readline())
+            assert calls == ["authorized"]
+            assert request["method"] == "turn/start"
+            assert request["params"] == {
+                "threadId": thread.thread_id,
+                "model": _SELECTION.model,
+                "effort": _SELECTION.reasoning,
+                "input": [{"type": "text", "text": "Review fixture", "text_elements": []}],
+            }
+            peer.sendall(json.dumps({
+                "id": request["id"], "result": {"turn": {"id": "review-turn", "status": "inProgress"}},
+            }).encode() + b"\n")
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(server)
+        assert submit_managed_review_turn(
+            channel, kernel_credentials, thread, "Review fixture",
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+        ) == "review-turn"
+        future.result(2)
 
 
 @pytest.mark.parametrize("text", ["  ", "☀" * 12_000])

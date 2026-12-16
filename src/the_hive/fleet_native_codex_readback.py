@@ -49,6 +49,7 @@ class NativeCodexManagedThread:
     selection: AgentStartCodexSelection
     notifications: tuple[dict[str, object], ...]
     buffered: bytes
+    review_workspace: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -469,10 +470,40 @@ def start_managed_thread(
             elif thread_id != resume_thread_id:
                 _readback_error()
             return NativeCodexManagedThread(
-                thread_id, selection, tuple(notifications), bytes(exchange._buffer),
+                thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
             )
     except (OSError, ValueError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
+
+
+def submit_managed_review_turn(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    thread: NativeCodexManagedThread,
+    task: str,
+    *,
+    deadline_ns: int,
+    cancelled: Event,
+    authorize: Callable[[], AbstractContextManager[None]],
+) -> str:
+    """Submit one turn to the confirmed review thread on its retained channel."""
+    try:
+        if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
+            _readback_error()
+        with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
+            exchange._buffer.extend(thread.buffered)
+            ticket = exchange.start_turn(thread.thread_id, thread.selection, task, authorize)
+            turn = exchange.response(ticket).get("turn")
+            turn_id = turn.get("id") if type(turn) is dict else None
+            if (
+                type(turn_id) is not str
+                or not 1 <= len(turn_id) <= 128
+                or turn.get("status") not in {"inProgress", "completed"}
+            ):
+                _readback_error()
+            return turn_id
+    except (OSError, ValueError, RecursionError, struct.error):
+        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed") from None
 
 
 def _run_fixed_canary_turn(
