@@ -3902,6 +3902,61 @@ def test_regular_pool_runner_requires_verified_unit_without_pending_job(
     assert calls == ["check manager", "qualify files", "check unit state and jobs"]
 
 
+def test_regular_gateway_republishes_after_exit_without_releasing_an_active_runner():
+    host = reconciled_host()
+    runner = host.begin_principal_or_agent()
+    root_generation = host.snapshot().host_generation
+    events = Queue()
+    current_peer = set()
+
+    @contextmanager
+    def launch(deadline):
+        assert deadline > monotonic_ns()
+        assert host.snapshot().active_principals_or_agents == 1
+        assert not current_peer
+        with subprocess.Popen(
+            [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"],
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ) as process:
+            pidfd = os.pidfd_open(process.pid)
+            current_peer.add(process.pid)
+            events.put(("published", process))
+            try:
+                yield pidfd
+            finally:
+                current_peer.remove(process.pid)
+                events.put(("retired", process))
+                process.stdin.close()
+                os.close(pidfd)
+
+    try:
+        with system_bus._lease_regular_gateway_recovery(launch, deadline_ns=monotonic_ns() + 3_000_000_000):
+            event, first = events.get(timeout=3)
+            assert event == "published" and current_peer == {first.pid}
+            first.stdin.close()
+            assert events.get(timeout=3) == ("retired", first)
+            event, second = events.get(timeout=3)
+            assert event == "published" and second.pid != first.pid
+            assert current_peer == {second.pid}
+            assert host.snapshot().host_generation == root_generation
+            assert host.snapshot().active_principals_or_agents == 1
+        assert events.get(timeout=3) == ("retired", second)
+        assert not current_peer and events.empty()
+    finally:
+        host.end_principal_or_agent(runner)
+
+
+def test_regular_gateway_reports_initial_authority_failure():
+    @contextmanager
+    def launch(_deadline):
+        system_bus._fail("control2_gateway_boot_invalid")
+        yield 0
+
+    with pytest.raises(system_bus.RootSystemBusError, match="control2_gateway_boot_invalid"):
+        with system_bus._lease_regular_gateway_recovery(launch, deadline_ns=monotonic_ns() + 1_000_000_000):
+            pytest.fail("the server must not publish readiness without the initial Gateway")
+
+
 @pytest.mark.parametrize(("exit_first", "network_failure"), [
     (True, False), (False, False), (True, True),
 ])

@@ -212,6 +212,7 @@ def qualify_v1_gateway_boot_units(
     service_drop_in: _ControlReleaseHostAssetPin | None = None,
     deadline_ns: int,
     manager: _BootSystemdOperations | None = None,
+    regular: bool = False,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     """Bind the approved Gateway and its socket to the manager's idle units."""
     return _qualify_boot_units(
@@ -220,6 +221,7 @@ def qualify_v1_gateway_boot_units(
         service_drop_in=service_drop_in,
         deadline_ns=deadline_ns,
         manager=manager,
+        recoverable_service=_GATEWAY_UNIT if regular else None,
     )
 
 
@@ -230,6 +232,7 @@ def _qualify_boot_units(
     service_drop_in: _ControlReleaseHostAssetPin | None,
     deadline_ns: int,
     manager: _BootSystemdOperations | None = None,
+    recoverable_service: str | None = None,
 ) -> tuple[OpenAICanaryInstalledUnit, ...]:
     if (
         os.geteuid() != 0
@@ -268,10 +271,7 @@ def _qualify_boot_units(
         raise CanaryProxyError("relay_boot_unit_unverified")
     for unit in units:
         initial = _read_unit_state(unit, deadline_ns, manager)
-        if (initial.active, initial.substate) != (
-            "inactive",
-            "dead",
-        ) or initial.job_present:
+        if not _unit_is_quiescent(initial, allow_failed=unit.name == recoverable_service):
             raise CanaryProxyError("relay_boot_unit_not_inactive")
     return units
 
@@ -288,6 +288,13 @@ def _gateway_owner(gateway: _BootUnitState) -> str:
     if match is None or match[1] != gateway.invocation:
         raise CanaryProxyError("gateway_boot_witness_invalid")
     return match[2]
+
+
+def _unit_is_quiescent(state: _BootUnitState, *, allow_failed: bool = False) -> bool:
+    observed = state.active, state.substate
+    return not state.job_present and (
+        observed == ("inactive", "dead") or (allow_failed and observed == ("failed", "failed"))
+    )
 
 
 def _is_credential(parent: int, name: str, opened: os.stat_result) -> bool:
@@ -444,6 +451,7 @@ def lease_regular_gateway(
                 deadline_ns, directory, group_id,
             ),
             manager=manager,
+            recover_failed=True,
         ) as running,
     ):
         yield _gateway_owner(running)
@@ -526,10 +534,11 @@ def _lease_invocation(
     *,
     preparation: AbstractContextManager[None] | None = None,
     manager: _BootSystemdOperations | None = None,
+    recover_failed: bool = False,
 ) -> Iterator[_BootUnitState]:
     with nullcontext() if manager is None else manager.lease_unit(unit, deadline_ns):
         state = _read_unit_state(unit, deadline_ns, manager)
-        if (state.active, state.substate) != ("inactive", "dead") or state.job_present:
+        if not _unit_is_quiescent(state, allow_failed=recover_failed):
             raise CanaryProxyError("relay_boot_unit_occupied")
         started = None
         submission_possible = False
@@ -563,7 +572,9 @@ def _lease_invocation(
             yield started
         finally:
             if submission_possible:
-                _stop_invocation(unit, started, start_unconfirmed, manager=manager)
+                _stop_invocation(
+                    unit, started, start_unconfirmed, manager=manager, recover_failed=recover_failed,
+                )
 
 
 def _stop_invocation(
@@ -572,9 +583,16 @@ def _stop_invocation(
     start_unconfirmed: bool,
     *,
     manager: _BootSystemdOperations | None = None,
+    recover_failed: bool = False,
 ) -> None:
     cleanup_deadline = monotonic_ns() + 10_000_000_000
     current = _read_unit_state(unit, cleanup_deadline, manager)
+    if (
+        recover_failed and not start_unconfirmed and started is not None
+        and current.invocation == started.invocation
+        and _unit_is_quiescent(current, allow_failed=True)
+    ):
+        return
     if (
         start_unconfirmed
         or (current.active, current.substate) != ("inactive", "dead")

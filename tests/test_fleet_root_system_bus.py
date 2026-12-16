@@ -3876,6 +3876,33 @@ def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success
     assert connection.close_calls == 1
 
 
+@pytest.mark.parametrize(("recover", "name", "allowed"), [
+    (True, system_bus._CONTROL2_GATEWAY_UNIT, True),
+    (False, system_bus._CONTROL2_GATEWAY_UNIT, False),
+    (True, "the-hive-v1-openai-relay.service", False),
+])
+def test_pid1_only_retries_the_failed_regular_gateway(monkeypatch, recover, name, allowed):
+    manager = system_bus._Pid1BootManager(object(), recover_failed_gateway=recover)
+    unit = system_bus.OpenAICanaryInstalledUnit(name, f"/usr/lib/systemd/system/{name}", ())
+    calls = []
+
+    def submit(requested, _deadline):
+        calls.append(requested)
+        return dbus.ObjectPath("/org/freedesktop/systemd1/job/123")
+
+    monkeypatch.setattr(manager, "unit_state", lambda *_: system_bus._BootUnitState(
+        "failed", "failed", "a" * 32, False,
+    ))
+    monkeypatch.setattr(manager, "_submit_start", submit)
+    if allowed:
+        manager.change_unit(unit, True, PID1_DEADLINE)
+        assert calls == [name]
+    else:
+        with pytest.raises(system_bus._BootStartNotSubmitted, match="control2_boot_unit_occupied"):
+            manager.change_unit(unit, True, PID1_DEADLINE)
+        assert calls == []
+
+
 def test_pid1_completion_requires_the_same_invocation_after_pidfd_exit(
     pid1_reference_inputs,
 ):
