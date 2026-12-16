@@ -760,7 +760,8 @@ def _publish_review_projection(
             _install_host_asset_projection(directory, assets, (0, 0))
             if os.getxattr(directory, "security.selinux").rstrip(b"\0") != label:
                 os.setxattr(directory, "security.selinux", label + b"\0")
-            os.fchmod(directory, 0o555)
+            # Dynamic users read this Root-owned bind under the exact review MCS label.
+            os.fchmod(directory, 0o555)  # nosec B103
             os.fsync(directory)
             os.fsync(private)
             os.fsync(runtime_fd)

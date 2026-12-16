@@ -143,6 +143,8 @@ def _publish_review(archives, release_sha256, path, expected_review_sha256):
     directory = os.open(path, flags)
     try:
         manifest = _read_artifact(directory, "manifest.json", 48_000)
+        if sha256(manifest).hexdigest() != expected_review_sha256:
+            raise ValueError
         patch = _read_artifact(directory, "review.diff", 48_000)
     finally:
         os.close(directory)

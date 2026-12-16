@@ -1406,6 +1406,20 @@ def test_root_entry_rejects_mixed_bundle_bytes_before_runtime_import(tmp_path):
         read_approved(str(tmp_path), digest)
 
 
+def test_root_entry_rejects_bad_review_pin_before_native_import(tmp_path, monkeypatch):
+    script = Path(__file__).parents[1] / "scripts/the-hive-home-broker-release-v2"
+    publish = runpy.run_path(str(script))["_publish_review"]
+    (tmp_path / "manifest.json").write_bytes(b"{}")
+    (tmp_path / "review.diff").write_bytes(b"+fixture\n")
+
+    def reject_import(_archives):
+        pytest.fail("unapproved review reached the native runtime")
+
+    monkeypatch.setitem(publish.__globals__, "_lease_approved_runtime", reject_import)
+    with pytest.raises(ValueError):
+        publish({}, "a" * 64, str(tmp_path), "0" * 64)
+
+
 @pytest.mark.skipif(not hasattr(os, "memfd_create"), reason="requires Linux memfd")
 def test_root_entry_loads_pool_owners_from_sealed_runtime(tmp_path):
     root = Path(__file__).parents[1]
@@ -1422,8 +1436,6 @@ def test_root_entry_loads_pool_owners_from_sealed_runtime(tmp_path):
     (tmp_path / "codex-master-control-release-v2.json").write_bytes(release.manifest)
     for bundle in release.bundles:
         (tmp_path / bundle.filename).write_bytes(bundle.raw)
-    (tmp_path / "manifest.json").write_bytes(b"{}")
-    (tmp_path / "review.diff").write_bytes(b"+fixture\n")
 
     program = """
 import runpy
@@ -1440,12 +1452,6 @@ assert callable(apply_prepared_control_release_pool_selection)
 assert callable(apply_prepared_control_release_successor)
 assert TaskKind.SIMPLE.value == 'simple'
 assert TaskKind.__module__ == 'the_hive._selection_legacy'
-try:
-    operator['_publish_review'](archives, sys.argv[3], sys.argv[2], '0' * 64)
-except ValueError:
-    pass
-else:
-    raise AssertionError('unapproved review was accepted')
 """
     result = subprocess.run(
         [
