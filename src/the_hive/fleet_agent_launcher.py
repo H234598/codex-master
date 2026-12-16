@@ -642,7 +642,7 @@ def _prepare_agent_start_launch(
                 )
                 _check_v2_home(attested.fd, home_fd, expected.home_directory, pins)
                 selection = validate_agent_start_codex_selection(
-                    envelope.codex_selection
+                    envelope.codex_selection, principal_id=envelope.principal.agent_id,
                 )
                 argv = (
                     expected.executable.path,

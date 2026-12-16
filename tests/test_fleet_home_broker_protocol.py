@@ -773,6 +773,36 @@ def test_private_envelope_requires_a_closed_codex_selection(selection):
 
 
 @pytest.mark.parametrize(
+    ("model", "reasoning", "accepted"),
+    (
+        ("gpt-6-luna", "low", True),
+        ("gpt-6.2-sol", "max", True),
+        ("gpt-6.1-sol", "max", False),
+        ("gpt-6-luna", "ultra", False),
+        ("gpt-6-astra", "low", False),
+        ("gpt-6-terra", "low", False),
+    ),
+)
+def test_private_worker_envelope_preserves_bound_codex_selection(model, reasoning, accepted):
+    envelope = agent_start_envelope()
+    worker = "dw-" + "a" * 32
+    worker_envelope = dataclasses.replace(
+        envelope,
+        principal=dataclasses.replace(envelope.principal, agent_id=worker),
+        expected=dataclasses.replace(envelope.expected, agent_id=worker),
+        identity=dataclasses.replace(envelope.identity, agent_id=worker),
+        codex_selection=AgentStartCodexSelection(model, reasoning),
+    )
+    if accepted:
+        assert decode_chpb_message(encode_chpb_message(worker_envelope)) == worker_envelope
+        with pytest.raises(ChpbValidationError):
+            encode_chpb_message(dataclasses.replace(worker_envelope, expected=envelope.expected))
+    else:
+        with pytest.raises(ChpbValidationError):
+            encode_chpb_message(worker_envelope)
+
+
+@pytest.mark.parametrize(
     "pair",
     ("c01,c2", "c2,c1", "c1,c1", "c1,c1024", r"c1\x2cc2", "c1,c2/other"),
 )

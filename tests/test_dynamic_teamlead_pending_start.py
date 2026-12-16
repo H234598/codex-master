@@ -1135,7 +1135,24 @@ def test_nobody_owned_home_rejects_even_root_owner_drift(field, case, io):
     assert_closed_once(io)
 
 
-@pytest.mark.parametrize("legacy_id", ["tl-a", "g01", "tl-" + "0" * 31 + "g"])
+def test_pending_start_binds_canonical_worker_luna_selection(case, io):
+    worker = "dw-" + "a" * 32
+    selected = AgentStartCodexSelection("gpt-6-luna", "low")
+    binding = replace(
+        case[0],
+        logical_principal_id=worker,
+        identity=replace(case[0].identity, agent_id=worker),
+        codex_selection=selected,
+    )
+    record = prepare(case, io, binding=binding)
+    submit(record, io)
+    result = claim(record, case, binding=binding)
+    assert result.principal.agent_id == result.expected.agent_id == result.identity.agent_id == worker
+    assert result.codex_selection == selected
+    assert_closed_once(io)
+
+
+@pytest.mark.parametrize("legacy_id", ["tl-a", "g01", "dw-a", "tl-" + "0" * 31 + "g"])
 def test_prepare_rejects_legacy_or_noncanonical_logical_id(legacy_id, case, io):
     binding = replace(
         case[0],

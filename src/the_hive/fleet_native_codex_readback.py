@@ -451,7 +451,9 @@ def start_managed_thread(
 ) -> NativeCodexManagedThread:
     """Create the declared persistent thread and leave its transport live."""
     try:
-        selection = validate_agent_start_codex_selection(selected)
+        selection = validate_agent_start_codex_selection(
+            selected, principal_id=None if review_workspace else agent_id,
+        )
         if review_workspace and resume_thread_id is not None:
             _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)

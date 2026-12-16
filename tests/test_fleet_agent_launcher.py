@@ -725,6 +725,25 @@ def _assert_only_borrow_remains(fixture):
             os.fstat(fd)
 
 
+def test_v2_launcher_projects_the_bound_worker_luna_arguments(native_v2_launch):
+    fixture = native_v2_launch
+    envelope = fixture.attested.envelope
+    worker = "dw-" + "a" * 32
+    fixture.attested = replace(
+        fixture.attested,
+        envelope=replace(
+            envelope,
+            principal=replace(envelope.principal, agent_id=worker),
+            expected=replace(envelope.expected, agent_id=worker),
+            identity=replace(envelope.identity, agent_id=worker),
+            codex_selection=AgentStartCodexSelection("gpt-6-luna", "low"),
+        ),
+    )
+    with _prepare_v2(fixture) as plan:
+        assert plan.argv[2:6] == ("-c", 'model="gpt-6-luna"', "-c", 'model_reasoning_effort="low"')
+    _assert_only_borrow_remains(fixture)
+
+
 @pytest.mark.parametrize("model", ("gpt-6-sol", "gpt-6.2-sol"))
 @pytest.mark.parametrize("reasoning", ["low", "medium", "high", "xhigh"])
 def test_v2_launcher_holds_owned_program_and_mapped_home_with_fixed_arguments(
