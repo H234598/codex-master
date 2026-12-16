@@ -587,9 +587,11 @@ def _stop_invocation(
 ) -> None:
     cleanup_deadline = monotonic_ns() + 10_000_000_000
     current = _read_unit_state(unit, cleanup_deadline, manager)
+    recoverable_invocation = (
+        started.invocation if recover_failed and not start_unconfirmed and started is not None else None
+    )
     if (
-        recover_failed and not start_unconfirmed and started is not None
-        and current.invocation == started.invocation
+        current.invocation == recoverable_invocation
         and _unit_is_quiescent(current, allow_failed=True)
     ):
         return
@@ -602,10 +604,7 @@ def _stop_invocation(
             raise CanaryProxyError("relay_boot_unit_changed")
         _change_unit(unit, False, cleanup_deadline, manager)
         stopped = _read_unit_state(unit, cleanup_deadline, manager)
-        if (stopped.active, stopped.substate) != (
-            "inactive",
-            "dead",
-        ) or stopped.job_present:
+        if not _unit_is_quiescent(stopped, allow_failed=stopped.invocation == recoverable_invocation):
             raise CanaryProxyError("relay_boot_unit_cleanup_unconfirmed")
 
 
