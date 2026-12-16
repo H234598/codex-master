@@ -60,7 +60,7 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
     )
     monkeypatch.setattr(model, "read_probe_gate", lambda: next(gate))
     monkeypatch.setattr(
-        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
+        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: model._CODEX_CLI)
 
@@ -228,7 +228,7 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
         lambda: {"allowed": False, "reason_code": "probe_model_evidence_required"},
     )
     monkeypatch.setattr(
-        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
+        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex")
     monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
@@ -246,7 +246,7 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
         model, "read_probe_gate", lambda: {"allowed": True, "reason_code": "ready"}
     )
     monkeypatch.setattr(
-        model, "_usage_python", lambda _home, _model_id: Path("/private/cli/bin/python")
+        model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
     monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe"))
 

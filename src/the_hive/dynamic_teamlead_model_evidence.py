@@ -23,11 +23,9 @@ from the_hive.usage_snapshot import (
     read_usage_evidence_v2,
 )
 
-_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-1df7a66e"
-_CLI_PACKAGE_SHA256 = "a298ca5b06d2e006681cbb09385676281acf15bbb60775d4d20618feb54d795f"
-# Codex Usage 72eb6171 handles registry revisions with a bound GPT1 challenge.
-_REVISION_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-bb279f5e"
-_REVISION_CLI_PACKAGE_SHA256 = "bb279f5eec96e3eb6c04ba7a26e1650e2863416e2b5429dbccf3a30c5b8bcf42"
+# Codex Usage 1aa2282c supports read-only verification and bound Sol revisions.
+_CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-109b8755"
+_CLI_PACKAGE_SHA256 = "109b875583dc9ad83869155657adf37b98107029ced559c3c085d5cba33b725a"
 _PUBLISHER = "codex-usage.service"
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
@@ -66,13 +64,8 @@ def _snapshot(model_id: str) -> tuple[UsageEvidenceV2, bool]:
     return evidence, capability is not None
 
 
-def _usage_python(home: Path, model_id: str) -> Path:
-    if model_id in BOOT_START_EVIDENCE_SOL_MODELS:
-        release = home / _CLI_RELEASE
-        expected_digest = _CLI_PACKAGE_SHA256
-    else:
-        release = home / _REVISION_CLI_RELEASE
-        expected_digest = _REVISION_CLI_PACKAGE_SHA256
+def _usage_python(home: Path) -> Path:
+    release = home / _CLI_RELEASE
     info = release.lstat()
     if (
         not stat.S_ISDIR(info.st_mode)
@@ -91,7 +84,7 @@ def _usage_python(home: Path, model_id: str) -> Path:
             raise GatewaySocketError("start_usage_cli_unavailable")
         digest.update(str(path.relative_to(package)).encode() + b"\0")
         digest.update(sha256(path.read_bytes()).digest())
-    if digest.hexdigest() != expected_digest:
+    if digest.hexdigest() != _CLI_PACKAGE_SHA256:
         raise GatewaySocketError("start_usage_cli_unavailable")
     python = release / "bin/python"
     if python.resolve(strict=True) != Path("/usr/bin/python3.15"):
@@ -144,7 +137,7 @@ def _check_usage_evidence(
     *,
     verify_only: bool = False,
 ) -> None:
-    python = _usage_python(home, model_id)
+    python = _usage_python(home)
     if not verify_only and shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
         raise GatewaySocketError("start_codex_cli_unavailable")
     arguments = [
