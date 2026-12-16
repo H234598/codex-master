@@ -433,6 +433,19 @@ class RuntimeAccountAllocator:
         if pending_release_id is not None:
             self._retry_pending_release(pending_release_id)
 
+    def revocation_confirmed(self, lease: object) -> bool:
+        """Report whether the provider released this exact credential lease."""
+        if type(lease) is not CredentialLease:
+            return False
+        with self._lock:
+            record = self._records.get(lease.lease_id)
+            return (
+                record is not None
+                and record.lease is lease
+                and record.state is LeaseState.REVOKED
+                and record.pending_release_id is None
+            )
+
     def recover(self, lease: object, transaction_evidence: object) -> LeaseState:
         if not (
             type(lease) is CredentialLease

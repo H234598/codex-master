@@ -188,6 +188,7 @@ class _Adapter:
         self.events = events
         self.reservations = 0
         self.releases = 0
+        self.release_confirmed = True
 
     def reserve_capability_atomically(self, _capability, evidence):
         self.events.append("lease:reserve")
@@ -208,7 +209,7 @@ class _Adapter:
     def release_reservation(self, _reservation):
         self.events.append("lease:revoke")
         self.releases += 1
-        return True
+        return self.release_confirmed
 
 
 class _Registry:
@@ -289,7 +290,7 @@ class _Harness:
             home_port=self.home_port,
             registry_port=self.registry_port,
             teamlead=self.teamlead,
-            principal_id="dw-" + "7" * 32,
+            principal_id=self.port.principal_id,
         )
 
 
@@ -334,7 +335,10 @@ def _central_selection():
     return decision, offer
 
 
-def _build_harness() -> _Harness:
+def _build_harness(
+    *, registry: _Registry | None = None, request_id: str = "b5-3-request",
+    principal_id: str = "dw-" + "7" * 32,
+) -> _Harness:
     module = _coordinator()
     events: list[str] = []
     backend = _LedgerBackend(events)
@@ -357,7 +361,7 @@ def _build_harness() -> _Harness:
     )
     decision, offer = _central_selection()
     requested = ledger.publish_requested(
-        request_id="b5-3-request",
+        request_id=request_id,
         requester=requester,
         work_package_id="b5-3-package",
         topic_digest=_digest("c"),
@@ -387,7 +391,8 @@ def _build_harness() -> _Harness:
         ticket_fence_epoch=ticket.fence_epoch,
     )
     carrier = build_worker_resolution_carrier(ticket, evidence)
-    registry = _Registry(events)
+    if registry is None:
+        registry = _Registry(events)
     harness_box: list[_Harness] = []
 
     def issue_allocation(offered, bound_carrier):
@@ -469,7 +474,7 @@ def _build_harness() -> _Harness:
         home_port=home_port,
         registry_port=registry_port,
         teamlead=teamlead,
-        principal_id="dw-" + "7" * 32,
+        principal_id=principal_id,
     )
     harness = _Harness(
         module=module,
@@ -1134,6 +1139,40 @@ def test_release_drift_quarantines_without_cleanup_or_revoke() -> None:
     assert harness.registry.cas_calls == 2
     assert harness.home_cleanup_calls == 0
     assert harness.adapter.releases == 0
+
+
+def test_compensation_keeps_another_workers_reservation() -> None:
+    first = _build_harness()
+    receipt = _coordinate_success(first)
+    second = _build_harness(
+        registry=first.registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipt = _coordinate_success(second)
+    live = first.registry.snapshot
+    own, other = live.runtime_principals
+
+    assert first.port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+    assert first.registry.snapshot == dataclasses.replace(
+        live, generation=live.generation + 1, runtime_principals=(other,),
+    )
+    assert own.principal_id == first.port.principal_id
+    assert first.adapter.releases == first.home_cleanup_calls == 1
+    assert second.adapter.releases == second.home_cleanup_calls == 0
+    assert second.port.claim_start(second_receipt) is None
+
+
+def test_unconfirmed_provider_release_is_not_compensated() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    harness.adapter.release_confirmed = False
+
+    assert harness.port.compensate_not_started(receipt)["status"] == "QUARANTINED"
+    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+    assert not harness.registry.snapshot.runtime_principals
+    assert harness.home_cleanup_calls == harness.adapter.releases == 1
+    assert not harness.allocator.revocation_confirmed(receipt._attempt.lease_binding.lease)
 
 
 def test_foreign_registry_snapshot_before_release_quarantines_without_cas() -> None:

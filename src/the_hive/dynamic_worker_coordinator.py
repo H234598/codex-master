@@ -527,7 +527,7 @@ def compensate_dynamic_worker_not_started(
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
             )
-        if snapshot == attempt.registry_reserved:
+        if _worker_start_registry_matches(attempt.registry_reserved, snapshot, port.principal_id):
             operation = DynamicWorkerRegistryPlannerV2(
                 port.allocator
             ).plan_dynamic_worker_principal_release(
@@ -593,9 +593,13 @@ def compensate_dynamic_worker_not_started(
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
             )
+    lease = attempt.lease_binding.lease
     try:
-        port.allocator.revoke(attempt.lease_binding.lease, "pre-a3-compensation")
+        port.allocator.revoke(lease, "pre-a3-compensation")
+        lease_revoked = port.allocator.revocation_confirmed(lease)
     except Exception:
+        lease_revoked = False
+    if not lease_revoked:
         current = port.ledger.advance_compensation_status(
             current,
             compensation_status=CompensationStatusV1.LEASE_RELEASE_FAILED,
