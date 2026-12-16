@@ -3134,7 +3134,8 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy", "revoked_before_adoption",
     "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
-    "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
+    "review_submitted", "review_accepted_request_lost", "review_submission_uncertain",
+    "review_submission_unsent", "review_result_timeout",
     "review_demand_proof", "review_invalid_input",
 ])
 def test_regular_pool_reserves_the_best_free_bound_principal(
@@ -3231,7 +3232,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
     retired_views = []
     review_input_checks = []
     deliver_review = failure in {
-        "review_submitted", "review_submission_uncertain", "review_submission_unsent", "review_result_timeout",
+        "review_submitted", "review_accepted_request_lost", "review_submission_uncertain",
+        "review_submission_unsent", "review_result_timeout",
         "review_demand_proof", "review_invalid_input",
     }
     review_boot_id = "019de489-f2de-7e78-9aef-9753d389f711"
@@ -3430,7 +3432,9 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         return SimpleNamespace(turn_id="review-turn")
 
     def collect_review(_stream, _credentials, checked_thread_id, accepted, *, deadline_ns, cancelled):
-        assert deliver_review and failure in {"review_submitted", "review_result_timeout", "review_demand_proof"}
+        assert deliver_review and failure in {
+            "review_submitted", "review_accepted_request_lost", "review_result_timeout", "review_demand_proof",
+        }
         assert checked_thread_id == thread_id and accepted.turn_id == "review-turn"
         assert deadline_ns > monotonic_ns()
         if failure == "review_result_timeout":
@@ -3478,9 +3482,13 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         def require_current():
             if failure == "revoked_before_adoption" and thread_binding.exists():
                 system_bus._fail("control2_ingress_unavailable")
+            if failure == "review_accepted_request_lost" and review_submissions:
+                system_bus._fail("control2_ingress_unavailable")
 
         def call():
             result = operation(proof, -1, monotonic_ns() + 10**9, require_current, request_model)
+            if result is True:
+                require_current()
             return True if result is system_bus._RegularPoolStartOutcome.ADOPTED else result
 
         if deliver_review:
@@ -3499,6 +3507,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             if failure == "review_submission_uncertain":
                 with pytest.raises(system_bus.NativeCodexReadbackError, match="submission_unconfirmed"):
                     call()
+            elif failure == "review_accepted_request_lost":
+                with pytest.raises(system_bus.RootSystemBusError, match="control2_ingress_unavailable"):
+                    call()
+                return
             else:
                 assert call() is True
             with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
@@ -3559,7 +3571,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert review_submissions == [thread_id] and not thread_binding.exists()
         assert retired_views == ([] if failure == "review_submission_unsent" else [(thread_id, -1)])
         completed = root / f"completed-review-{thread_id}.json"
-        if failure in {"review_submitted", "review_demand_proof"}:
+        if failure in {"review_submitted", "review_accepted_request_lost", "review_demand_proof"}:
             assert json.loads(completed.read_bytes())["text"] == "Fixture review result"
         else:
             assert not completed.exists()
