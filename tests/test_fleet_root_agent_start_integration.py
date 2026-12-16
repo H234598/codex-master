@@ -1748,7 +1748,7 @@ def test_managed_stdio_requires_regular_request_and_fixed_gpt1_scope(monkeypatch
         assert not checked
 
 
-def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch):
+def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch, tmp_path):
     host = reconciled_host()
     boot = "00000000-0000-0000-0000-000000000001"
     broker = SimpleNamespace(_host=host, _release=SPEC)
@@ -1780,6 +1780,19 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     )
     assets = ()
     directory = DirectoryIdentity(7, 8, 0o40750)
+    runtime_fds = []
+
+    @contextmanager
+    def lease_runtime(root_fd, broker_group):
+        assert (root_fd, broker_group) == (7, 36)
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        runtime_fds.append(fd)
+        try:
+            yield fd, directory
+        finally:
+            os.close(fd)
+
+    monkeypatch.setattr(system_bus, "_lease_installed_v1_runtime", lease_runtime)
     session = system_bus._RootManagedAgentSession(
         object(), object(), object(), 31, ExitStack(),
     )
@@ -1856,7 +1869,11 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
         "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
         "attempt released", "jobs closed", "observe closed",
     ]
+    assert len(runtime_fds) == 1
+    assert os.path.samestat(os.fstat(runtime_fds[0]), tmp_path.stat())
     session.close()
+    with pytest.raises(OSError):
+        os.fstat(runtime_fds[0])
     assert events[-2:] == ["relay stopped", "relay closed"]
 
 
@@ -3219,6 +3236,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             proof.principal_id, first.principal_id,
             thread_id if failure == "review_wrong_boot" else review_boot_id,
             "d" * 64, "Review the prepared source.",
+            DirectoryIdentity(9, 11, 0o40555),
         )
         registry.prepare_review_assignment(prepared_review, before_create=lambda: None)
         with pytest.raises(RootFleetV2RegistryError, match="fleet_v2_review_assignment_unavailable"):
@@ -3437,6 +3455,16 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert thread_binding.read_bytes() == existing_binding
     else:
         assert not thread_binding.exists()
+
+
+def test_root_review_view_refuses_an_unbound_mount_in_an_ordinary_start(tmp_path):
+    with ExitStack() as held:
+        fd = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+        held.callback(os.close, fd)
+        system_bus._verify_root_review_view(fd, MCS, None)
+        (tmp_path / f"review-view-{MCS}").mkdir()
+        with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_view_unbound"):
+            system_bus._verify_root_review_view(fd, MCS, None)
 
 
 @pytest.mark.parametrize(("active", "substate", "job_present", "idle"), [

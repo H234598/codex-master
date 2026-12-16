@@ -45,7 +45,7 @@ def test_native_turn_rejects_invalid_input_before_authorization(kernel_credentia
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace",
+    "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
               "ephemeral", "denied", "persist-denied", "persist-error",
               "resume", "resume-mismatch", "resume-workspace"],
 )
@@ -69,10 +69,23 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
             start = json.loads(raw)
             assert start["method"] == ("thread/resume" if resumed_id else "thread/start")
             model_params = {
-                "cwd": "/var/lib/private/the-hive-agent-c1,c9",
+                "cwd": "/run/the-hive-review-project" if drift == "review" else "/var/lib/private/the-hive-agent-c1,c9",
                 "model": _SELECTION.model,
                 "modelProvider": "openai",
             }
+            if drift == "review":
+                model_params.update({
+                    "approvalPolicy": "never",
+                    "sandbox": "read-only",
+                    "config": {
+                        "features.apps": False,
+                        "features.hooks": False,
+                        "features.plugins": False,
+                        "features.shell_tool": False,
+                        "mcp_servers": {},
+                        "web_search": "disabled",
+                    },
+                })
             assert start["params"] == model_params | (
                 {"threadId": resumed_id, "excludeTurns": True} if resumed_id
                 else {"ephemeral": False, "allowProviderModelFallback": False}
@@ -96,11 +109,11 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
-            if drift in (None, "persist-error"):
+            if drift in (None, "review", "persist-error"):
                 name = json.loads(native.readline())
                 assert name["method"] == "thread/name/set"
                 assert name["params"] == {"threadId": "persistent-thread", "name": "Hive v1"}
-                reply = {"result": {}} if drift is None else {"error": {"code": -32600}}
+                reply = {"error": {"code": -32600}} if drift == "persist-error" else {"result": {}}
                 peer.sendall(json.dumps({"id": name["id"], **reply}).encode() + b"\n")
             assert native.readline() == b""
 
@@ -120,11 +133,12 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 return start_managed_thread(
                     channel, kernel_credentials, _SELECTION, "c1,c9",
                     agent_id="v1", resume_thread_id=resumed_id,
+                    review_workspace=drift == "review",
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift in (None, "resume"):
+            if drift in (None, "resume", "review"):
                 session = managed()
                 assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == _SELECTION
@@ -134,7 +148,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                 with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
                     managed()
         future.result(3)
-    assert authorized == [True] * (2 if drift in (None, "persist-denied", "persist-error") else 1)
+    assert authorized == [True] * (2 if drift in (None, "review", "persist-denied", "persist-error") else 1)
 
 
 @pytest.mark.parametrize(

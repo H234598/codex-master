@@ -17,6 +17,7 @@ from typing import NoReturn
 
 from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
+    REVIEW_WORKSPACE_PATH,
     agent_start_home_path_for_mcs,
     validate_agent_start_codex_selection,
 )
@@ -416,6 +417,7 @@ def start_managed_thread(
     *,
     agent_id: str,
     resume_thread_id: str | None = None,
+    review_workspace: bool = False,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -423,7 +425,11 @@ def start_managed_thread(
     """Create the declared persistent thread and leave its transport live."""
     try:
         selection = validate_agent_start_codex_selection(selected)
+        if review_workspace and resume_thread_id is not None:
+            _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)
+        if review_workspace:
+            workspace = REVIEW_WORKSPACE_PATH
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange, experimental=True)
             ticket = token_hex(16)
@@ -432,6 +438,8 @@ def start_managed_thread(
                 "model": selection.model,
                 "modelProvider": "openai",
             }
+            if review_workspace:
+                parameters.update(_canary_thread_parameters(selection, workspace))
             if resume_thread_id is None:
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})

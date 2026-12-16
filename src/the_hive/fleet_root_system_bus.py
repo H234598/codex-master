@@ -87,6 +87,7 @@ from the_hive.dynamic_teamlead_a3_runner import (
     RootDynamicTeamleadStartComposition,
 )
 from the_hive.dynamic_teamlead_a3_registry import (
+    PreparedRootReviewAssignment,
     FleetV2RegistryOperations,
     RootFleetV2RegistryStore,
     _decode_pool_snapshot,
@@ -3545,6 +3546,7 @@ class _RootV1StdioHandoff:
     openai_relay: OpenAICanaryRelayBinding | None = None
     native_executable_mode: int | None = None
     staged_auth_sha256: str | None = None
+    review_assignment: PreparedRootReviewAssignment | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -4177,6 +4179,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 stdio.native_executable_mode,
                 deadline,
                 stdio.staged_auth_sha256,
+                review_view=stdio.review_assignment.view_directory if stdio.review_assignment else None,
+                review_manifest_sha256=stdio.review_assignment.view_sha256 if stdio.review_assignment else None,
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -4309,6 +4313,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 deadline_ns=self._deadline_ns,
                                 cancelled=self._stdio_cancelled,
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
+                                **({"review_workspace": True} if stdio.review_assignment is not None else {}),
                             )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())
@@ -6443,6 +6448,7 @@ def _start_managed_v1_pool_attempt(
     runtime_directory: DirectoryIdentity,
     broker_group: int,
     native_executable_mode: int,
+    review_assignment: PreparedRootReviewAssignment | None = None,
 ) -> _RootManagedAgentSession | None:
     """Start the installed v1/GPT1 scope and transfer its restricted network lease."""
     if (
@@ -6453,6 +6459,14 @@ def _start_managed_v1_pool_attempt(
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
     view = source._runner_view
+    if review_assignment is not None and (
+        type(review_assignment) is not PreparedRootReviewAssignment
+        or review_assignment.assignment_id != proof.review_assignment_id
+        or review_assignment.agent_id != prepared.logical_principal_id
+    ):
+        _fail("root_review_assignment_unavailable")
+    if (proof.review_assignment_id is None) != (review_assignment is None):
+        _fail("root_review_assignment_unavailable")
     if (
         type(staged) is not _StagedV1CanaryAuth
         or type(prepared) is not PendingStartBinding
@@ -6477,6 +6491,7 @@ def _start_managed_v1_pool_attempt(
     @contextmanager
     def authorize_submission() -> Iterator[None]:
         require_current()
+        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
         yield
 
     process = _NativePid1ProcessOperations()
@@ -6488,6 +6503,12 @@ def _start_managed_v1_pool_attempt(
     ):
         if view.boot_id != _read_pid1_unit_boot_id(root_fd):
             _fail("pid1_unit_view_invalid")
+        runtime_fd, observed_runtime = lifetime.enter_context(
+            _lease_installed_v1_runtime(root_fd, broker_group)
+        )
+        if observed_runtime != runtime_directory:
+            _fail("root_review_project_view_unbound")
+        _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
         for asset in relay_assets:
             spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
             if _read_pid1_unit_file(root_fd, spec)[:2] != asset.identity:
@@ -6528,6 +6549,7 @@ def _start_managed_v1_pool_attempt(
             stdio=_RootV1StdioHandoff(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
                 native_executable_mode, staged.auth_sha256,
+                review_assignment=review_assignment,
             ),
             managed=True, managed_request=proof.request_id,
             managed_resume_thread_id=proof.resume_thread_id, managed_check=require_current,
@@ -6849,6 +6871,36 @@ def _lease_installed_v1_runtime(
         ):
             _fail("control2_boot_witness_unavailable")
         yield runtime, DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
+
+
+def _verify_root_review_view(
+    runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment | None,
+) -> None:
+    agent_unit_name_for_mcs(mcs_pair)
+    name = f"review-view-{mcs_pair}"
+    try:
+        descriptor = os.open(name, _DIRECTORY_FLAGS | os.O_NOFOLLOW, dir_fd=runtime_fd)
+    except FileNotFoundError:
+        if assignment is not None:
+            _fail("root_review_project_view_unbound")
+        return
+    except OSError:
+        _fail("root_review_project_view_unbound")
+    try:
+        if assignment is None:
+            _fail("root_review_project_view_unbound")
+        info = os.fstat(descriptor)
+        expected_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
+        if (
+            DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != assignment.view_directory
+            or (info.st_uid, info.st_gid) != (0, 0)
+            or os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != expected_label
+        ):
+            _fail("root_review_project_view_unbound")
+    except OSError:
+        _fail("root_review_project_view_unbound")
+    finally:
+        os.close(descriptor)
 
 
 def _record_installed_v1_boot_witness(

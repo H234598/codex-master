@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import re
+import stat
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
@@ -47,6 +48,7 @@ class PreparedRootReviewAssignment:
     boot_id: str
     view_sha256: str
     task: str
+    view_directory: DirectoryIdentity
 
     def __post_init__(self) -> None:
         for value in (self.assignment_id, self.boot_id):
@@ -61,6 +63,12 @@ class PreparedRootReviewAssignment:
             or not self.task.strip()
             or "\0" in self.task
             or len(self.task) > _MAX_REVIEW_TASK_CHARS
+            or type(self.view_directory) is not DirectoryIdentity
+            or type(self.view_directory.dev) is not int
+            or not 0 <= self.view_directory.dev < 2**64
+            or type(self.view_directory.ino) is not int
+            or not 1 <= self.view_directory.ino < 2**64
+            or self.view_directory.mode != (stat.S_IFDIR | 0o555)
         ):
             raise ValueError("review_assignment_content_invalid")
 
@@ -192,7 +200,11 @@ class RootFleetV2RegistryStore:
             relative = _review_assignment_record(assignment_id)
             with self._state.existing_pinned_locked(self._lock_identity, nonblocking=True):
                 raw = self._state._read_private_bytes_locked(relative, max_bytes=_MAX_REVIEW_RECORD_BYTES)
-                assignment = PreparedRootReviewAssignment(**json.loads(raw, object_pairs_hook=_unique_registry_object))
+                fields = json.loads(raw, object_pairs_hook=_unique_registry_object)
+                if type(fields) is not dict:
+                    raise ValueError
+                fields["view_directory"] = DirectoryIdentity(**fields["view_directory"])
+                assignment = PreparedRootReviewAssignment(**fields)
                 if (
                     assignment.assignment_id != assignment_id
                     or assignment.repository_id != repository_id
@@ -201,7 +213,7 @@ class RootFleetV2RegistryStore:
                 ):
                     raise ValueError
                 return assignment
-        except (OSError, ValueError, TypeError, RecursionError):
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
             raise RootFleetV2RegistryError("fleet_v2_review_assignment_unavailable") from None
 
     def bind_managed_thread(

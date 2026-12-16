@@ -92,6 +92,7 @@ def test_v2_review_projection_is_a_read_only_agent_type() -> None:
     assert rules == {
         *((AGENT, project, "dir", permission) for permission in ("getattr", "open", "read", "search")),
         *((AGENT, project, "file", permission) for permission in ("getattr", "map", "open", "read")),
+        *((BROKER, project, "dir", permission) for permission in ("getattr", "open", "search")),
     }
     assert project not in POLICY.with_suffix(".fc").read_text()
 

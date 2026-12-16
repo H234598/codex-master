@@ -32,6 +32,7 @@ MAX_CHPB_DEVICE = 2**63 - 1
 MAX_CHPB_INODE = 2**63 - 1
 MAX_CHPB_MCS_CATEGORY = 1023
 CANONICAL_AGENT_HOME = "/run/the-hive-agent/home"
+REVIEW_WORKSPACE_PATH = "/run/the-hive-review-project"
 
 
 class ChpbValidationCode(str, Enum):

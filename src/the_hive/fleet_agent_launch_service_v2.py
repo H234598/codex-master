@@ -30,6 +30,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_DEVICE,
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
+    REVIEW_WORKSPACE_PATH,
     _validate_executable_pin,
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
@@ -42,7 +43,6 @@ _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_PREPARATION_BYTES = 2048
 _MAX_CA_BUNDLE_BYTES = 1 << 20
 _MAX_REVIEW_MANIFEST_BYTES = 1 << 20
-REVIEW_WORKSPACE_PATH = "/run/the-hive-review-project"
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
 _PID_FS_MAGIC = 0x50494446
 _BROKER_SOCKET_CONTEXT = "system_u:system_r:the_hive_home_broker_t:s0"
