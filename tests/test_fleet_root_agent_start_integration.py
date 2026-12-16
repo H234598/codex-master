@@ -3987,6 +3987,49 @@ def test_regular_gateway_reports_initial_authority_failure():
             pytest.fail("the server must not publish readiness without the initial Gateway")
 
 
+@pytest.mark.parametrize(
+    ("phase", "error_name", "retryable"),
+    [
+        ("connect", "Disconnected", True),
+        ("lookup", "NoReply", True),
+        ("lookup", "AccessDenied", False),
+        ("start", "Disconnected", False),
+    ],
+)
+def test_regular_gateway_retries_only_transport_failures_before_submission(
+    monkeypatch, phase, error_name, retryable,
+):
+    error = system_bus.dbus.DBusException("fixture", name=f"org.freedesktop.DBus.Error.{error_name}")
+    closed = []
+
+    class Bus:
+        def call_blocking(self, *_args, timeout):
+            assert 0 < timeout <= 2
+            if phase == "lookup":
+                raise error
+            return system_bus.dbus.String(":1.20")
+
+    bus = Bus()
+
+    @contextmanager
+    def connect():
+        if phase == "connect":
+            raise error
+        try:
+            yield bus
+        finally:
+            closed.append(True)
+
+    monkeypatch.setattr(system_bus._RootAgentStartAttempt, "_lease_native_system_bus", connect)
+    expected_error = system_bus._BootStartNotSubmitted if retryable else type(error)
+    with pytest.raises(expected_error) as caught:
+        with system_bus._lease_regular_gateway_system_bus(monotonic_ns() + 2_000_000_000) as binding:
+            assert phase == "start" and binding == (bus, ":1.20")
+            raise error
+    assert (caught.value.__cause__ if retryable else caught.value) is error
+    assert closed == ([] if phase == "connect" else [True])
+
+
 @pytest.mark.parametrize(("exit_first", "network_failure"), [
     (True, False), (False, False), (True, True),
 ])
