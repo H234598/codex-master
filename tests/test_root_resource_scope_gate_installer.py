@@ -440,6 +440,7 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     "extra_fedora_drop_in", "wrong_timeout_mode", "enable_failure_retry",
     "native_unit_upgrade", "native_unit_wrong_predecessor", "native_unit_restart_failure",
     "native_unit_retention_retry", "native_unit_write_retry", "native_unit_same_launch", "native_unit_quoted_launch",
+    "native_unit_unpinned_old_process",
 ))
 def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, case):
     fixture = _fixture(tmp_path)
@@ -494,7 +495,8 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
     if case == "native_unit_quoted_launch":
         previous = raw.replace(b" -I -B ", b' "-I" -B ')
     previous_pin = None
-    if case.startswith("native_unit_"):
+    unpinned_old_process = case == "native_unit_unpinned_old_process"
+    if case.startswith("native_unit_") and not unpinned_old_process:
         _write(target, previous, 0o644)
         previous_pin = "0" * 64 if case == "native_unit_wrong_predecessor" else hashlib.sha256(previous).hexdigest()
     fedora_cases = {"fedora_timeout", "changed_fedora_timeout", "extra_fedora_drop_in", "wrong_timeout_mode"}
@@ -545,7 +547,9 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
 
         monkeypatch.setitem(consumer, "_write_all", interrupt_write)
     calls = []
-    loaded = previous_pin is not None
+    if unpinned_old_process:
+        _write(target, raw, 0o644)
+    loaded = previous_pin is not None or unpinned_old_process
     running_candidate = False
 
     def manager(*arguments):
@@ -576,6 +580,8 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         if arguments[0] == "restart":
             if case == "native_unit_restart_failure" and calls.count(arguments) == 1:
                 raise consumer["GateInstallError"]("injected restart failure")
+            running_candidate = True
+        if arguments[0] == "start" and not unpinned_old_process:
             running_candidate = True
         if arguments[0] == "is-active":
             return "active\n"
@@ -613,12 +619,18 @@ def test_native_unit_install_is_bound_and_recoverable(tmp_path, monkeypatch, cas
         "native_unit_write_retry": "injected partial write",
         "native_unit_same_launch": "native_unit_predecessor_launch_unchanged",
         "native_unit_quoted_launch": "native_unit_start_unverified",
+        "native_unit_unpinned_old_process": "native_unit_start_unverified",
     }.get(case)
     if expected_error:
         with pytest.raises(consumer["GateInstallError"], match=expected_error):
             enable()
-        assert ("start", unit_name) not in calls
-        if case == "existing_foreign_unit":
+        if not unpinned_old_process:
+            assert ("start", unit_name) not in calls
+        if unpinned_old_process:
+            assert ("start", unit_name) in calls
+            assert ("restart", unit_name) not in calls
+            assert target.read_bytes() == raw
+        elif case == "existing_foreign_unit":
             assert target.read_bytes() == b"foreign unit\n"
         elif case in ("native_unit_wrong_predecessor", "native_unit_same_launch", "native_unit_quoted_launch"):
             assert target.read_bytes() == previous

@@ -9,12 +9,14 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive import fleet_home_broker_successor_v2 as successor
+from the_hive import fleet_home_broker_install_selinux_v2 as selinux_install
 from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
 
 
 @pytest.mark.parametrize(
     "interrupt",
-    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced", "context_drift"],
+    [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer",
+     "registry_replaced", "context_drift", "invalid_layout"],
 )
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
@@ -48,10 +50,25 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
     registry = asset("/registry.json", b"selected registry", 0o600)
 
     def policy_tree(policy: bytes):
-        return {("systemd", "selinux"): {
-            successor._POLICY_PACKAGE: ReleasePayloadSourceV2(successor._POLICY_PACKAGE, 0o644, policy),
-            successor._POLICY_FILE_CONTEXTS: ReleasePayloadSourceV2(successor._POLICY_FILE_CONTEXTS, 0o644, b"contexts"),
-        }}
+        config = "the-hive-home-broker-v2.conf"
+        mode = "0755" if policy == b"new policy" and interrupt == "invalid_layout" else "0750"
+        return {
+            ("systemd", "selinux"): {
+                successor._POLICY_PACKAGE: ReleasePayloadSourceV2(successor._POLICY_PACKAGE, 0o644, policy),
+                successor._POLICY_FILE_CONTEXTS: ReleasePayloadSourceV2(
+                    successor._POLICY_FILE_CONTEXTS, 0o644, b"contexts",
+                ),
+            },
+            ("systemd", "sysusers.d"): {
+                config: ReleasePayloadSourceV2(config, 0o644, b"g the-hive-broker -\n"),
+            },
+            ("systemd", "tmpfiles.d"): {
+                config: ReleasePayloadSourceV2(
+                    config, 0o644,
+                    f"d /run/the-hive-home-broker {mode} root the-hive-broker -\n".encode("ascii"),
+                ),
+            },
+        }
 
     old_tree, new_tree = policy_tree(b"old policy"), policy_tree(b"new policy")
     old_policy_digest = sha256(b"old policy").hexdigest()
@@ -216,11 +233,17 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert loaded(successor._RECEIPT) is None
             return
 
-        if interrupt == "context_drift":
-            with pytest.raises(stage._InstallStageError, match="host_policy_file_contexts_changed"):
+        if interrupt in {"context_drift", "invalid_layout"}:
+            expected_error = (
+                "host_policy_file_contexts_changed" if interrupt == "context_drift"
+                else "host_layout_rules_unverified"
+            )
+            with pytest.raises(stage._InstallStageError, match=expected_error):
                 apply()
             assert current_policy == old_policy_digest
             assert loaded(successor._RECEIPT) is None
+            assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
+            assert asset_path.read_bytes() == old_asset.member.data
             return
 
         if interrupt:
@@ -251,3 +274,28 @@ def ExitFds(*paths):
     finally:
         for descriptor in descriptors:
             os.close(descriptor)
+
+
+def test_uncommitted_policy_replacement_loads_the_already_installed_package(monkeypatch):
+    package = b"successor package"
+    events = []
+    handle = object()
+
+    def operation(name):
+        def call(received_handle, *options):
+            assert received_handle is handle
+            events.append((name, options))
+            return 0
+        return call
+
+    api = SimpleNamespace(
+        semanage_set_rebuild=operation("rebuild"),
+        semanage_set_reload=operation("reload"),
+        semanage_commit=operation("commit"),
+        semanage_begin_transaction=operation("reopen"),
+    )
+    store = selinux_install._PolicyStore(api, handle)
+    monkeypatch.setattr(store, "_installed_checksum", lambda: sha256(package).hexdigest())
+    monkeypatch.setattr(selinux_install, "_policy_loaded", lambda: True)
+    store.replace(-1, package, sha256(b"previous package").hexdigest())
+    assert events == [("rebuild", (1,)), ("reload", (1,)), ("commit", ()), ("reopen", ())]
