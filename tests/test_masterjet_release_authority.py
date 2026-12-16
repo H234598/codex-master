@@ -16,6 +16,8 @@ import the_hive.runtime_layout as runtime_layout_module
 from the_hive.runtime_layout import LayoutError, RuntimeLayout
 
 
+pytestmark = pytest.mark.usefixtures("private_pin_host")
+
 ROOT = Path(__file__).resolve().parents[1]
 F25 = "f25f60f6010d7b74b82a57f6471618e16df3e1a6"
 C4 = "c4b72abcfe0e8b208b05f90cc4f8275def851581"
