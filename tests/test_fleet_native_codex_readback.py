@@ -474,16 +474,18 @@ def _record_prepare(peer, thread_response):
 
 
 @pytest.mark.parametrize(
-    ("model", "effort", "ephemeral", "matches"),
+    ("model", "effort", "ephemeral", "matches", "principal_id", "selected"),
     (
-        ("gpt-6-sol", "low", True, True),
-        ("gpt-6-sol", "high", True, False),
-        ("gpt-6.2-sol", "low", True, False),
-        ("gpt-6-sol", "low", False, False),
+        ("gpt-6-sol", "low", True, True, None, _SELECTION),
+        ("gpt-6-sol", "high", True, False, None, _SELECTION),
+        ("gpt-6.2-sol", "low", True, False, None, _SELECTION),
+        ("gpt-6-sol", "low", False, False, None, _SELECTION),
+        ("gpt-6-luna", "low", True, True, "dw-" + "a" * 32,
+         AgentStartCodexSelection("gpt-6-luna", "low")),
     ),
 )
 def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
-    kernel_credentials, model, effort, ephemeral, matches
+    kernel_credentials, model, effort, ephemeral, matches, principal_id, selected
 ):
     def thread_response(request_id):
         return (
@@ -506,14 +508,14 @@ def test_native_readback_requires_exact_selection_and_never_asks_for_a_turn(
         kwargs = {"deadline_ns": monotonic_ns() + 2_000_000_000, "cancelled": Event()}
         if matches:
             assert proof_readback(
-                channel, kernel_credentials, _SELECTION, "c1,c9", **kwargs
-            ) == (NativeCodexReadback("gpt-6-sol", "low", True))
+                channel, kernel_credentials, selected, "c1,c9", principal_id=principal_id, **kwargs
+            ) == NativeCodexReadback(selected.model, selected.reasoning, True)
         else:
             with pytest.raises(
                 NativeCodexReadbackError, match="native_codex_readback_unconfirmed"
             ):
                 proof_readback(
-                    channel, kernel_credentials, _SELECTION, "c1,c9", **kwargs
+                    channel, kernel_credentials, selected, "c1,c9", principal_id=principal_id, **kwargs
                 )
         calls = result.result(3)
         assert [call["method"] for call in calls] == [

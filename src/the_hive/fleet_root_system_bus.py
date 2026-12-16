@@ -4274,6 +4274,7 @@ class _RootAgentStartAttempt(_NonTransferable):
                 envelope.principal.mcs_pair,
                 deadline_ns=self._deadline_ns,
                 cancelled=self._stdio_cancelled,
+                principal_id=envelope.principal.agent_id,
             )
         self._require_active()
         return stream

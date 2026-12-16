@@ -4564,8 +4564,10 @@ def test_private_root_owner_runs_one_prepared_attempt(
 
         monkeypatch.setattr(system_bus, "lease_v1_stdio_listener", prepare_stdio)
 
+        expected_agent_id = selection.logical_principal_id
+
         def verify_v1_stdio(
-            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled
+            stream, credentials, selection, mcs_pair, *, deadline_ns, cancelled, principal_id
         ):
             from the_hive.fleet_native_codex_readback import (
                 NativeCodexReadback,
@@ -4576,6 +4578,7 @@ def test_private_root_owner_runs_one_prepared_attempt(
             assert not cancelled.is_set()
             assert deadline_ns > monotonic_ns()
             assert credentials == (_PID, _UID, _GID) and mcs_pair == MCS
+            assert principal_id == expected_agent_id
             assert selection == AgentStartCodexSelection("gpt-6-sol", "low")
             (leased,) = observer_process.open_fds
             assert _pidfd_key(leased) == manager.pidfd_key

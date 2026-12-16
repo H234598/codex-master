@@ -332,6 +332,7 @@ def proof_readback(
     *,
     deadline_ns: int,
     cancelled: Event,
+    principal_id: str | None = None,
 ) -> NativeCodexReadback:
     """Check one ephemeral thread without issuing a model turn.
 
@@ -339,7 +340,7 @@ def proof_readback(
     lease throughout the exchange. This function never owns the stream.
     """
     try:
-        selection = validate_agent_start_codex_selection(selected)
+        selection = validate_agent_start_codex_selection(selected, principal_id=principal_id)
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange)
