@@ -51,18 +51,13 @@ class PreparedRootReviewAssignment:
     view_directory: DirectoryIdentity
 
     def __post_init__(self) -> None:
-        for value in (self.assignment_id, self.boot_id):
-            if type(value) is not str or str(UUID(value)) != value:
-                raise ValueError("review_assignment_id_invalid")
-        for value in (self.repository_id, self.queen_id, self.agent_id):
-            validate_identifier(value)
+        self.validate_scope(
+            assignment_id=self.assignment_id, repository_id=self.repository_id,
+            queen_id=self.queen_id, agent_id=self.agent_id, boot_id=self.boot_id, task=self.task,
+        )
         if (
             type(self.view_sha256) is not str
             or re.fullmatch(r"[a-f0-9]{64}", self.view_sha256) is None
-            or type(self.task) is not str
-            or not self.task.strip()
-            or "\0" in self.task
-            or len(self.task) > _MAX_REVIEW_TASK_CHARS
             or type(self.view_directory) is not DirectoryIdentity
             or type(self.view_directory.dev) is not int
             or not 0 <= self.view_directory.dev < 2**64
@@ -70,6 +65,18 @@ class PreparedRootReviewAssignment:
             or not 1 <= self.view_directory.ino < 2**64
             or self.view_directory.mode != (stat.S_IFDIR | 0o555)
         ):
+            raise ValueError("review_assignment_content_invalid")
+
+    @staticmethod
+    def validate_scope(
+        *, assignment_id: str, repository_id: str, queen_id: str, agent_id: str, boot_id: str, task: str,
+    ) -> None:
+        for value in (assignment_id, boot_id):
+            if type(value) is not str or str(UUID(value)) != value:
+                raise ValueError("review_assignment_id_invalid")
+        for value in (repository_id, queen_id, agent_id):
+            validate_identifier(value)
+        if type(task) is not str or not task.strip() or "\0" in task or len(task) > _MAX_REVIEW_TASK_CHARS:
             raise ValueError("review_assignment_content_invalid")
 
 

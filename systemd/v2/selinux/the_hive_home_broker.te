@@ -188,7 +188,7 @@ allow the_hive_agent_t the_hive_agent_home_t:file { append create getattr lock m
 # The projection owner labels each read-only view with the exact agent MCS pair.
 allow the_hive_agent_t the_hive_review_project_t:dir { getattr open read search };
 allow the_hive_agent_t the_hive_review_project_t:file { getattr map open read };
-allow the_hive_home_broker_t the_hive_review_project_t:dir { getattr open read rename search };
+allow the_hive_home_broker_t the_hive_review_project_t:dir { getattr open read rename search setattr };
 allow the_hive_home_broker_t the_hive_review_project_t:file { getattr open read };
 # The credential owner labels only the access-only GPT1 file with the exact
 # agent MCS pair. Codex reopens its name after exec, so this domain must not

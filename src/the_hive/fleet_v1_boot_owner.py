@@ -9,7 +9,6 @@ from hashlib import sha256
 import json
 import os
 import stat
-from uuid import UUID
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
@@ -729,11 +728,16 @@ def _publish_review_projection(
     verify_scope: Callable[[], None],
 ) -> PreparedRootReviewAssignment:
     root.agent_unit_name_for_mcs(mcs_pair)
-    assignment_id = manifest_fields.get("assignment_id")
-    if type(assignment_id) is not str or str(UUID(assignment_id)) != assignment_id:
+    try:
+        scope = {
+            key: manifest_fields[key]
+            for key in ("assignment_id", "repository_id", "queen_id", "agent_id", "boot_id", "task")
+        }
+        PreparedRootReviewAssignment.validate_scope(**scope)
+    except (KeyError, ValueError):
         root._fail("root_review_assignment_unavailable")
     final = f"review-view-{mcs_pair}"
-    staged = f".review-view-{assignment_id}"
+    staged = f".review-view-{scope['assignment_id']}"
     label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
     assets = tuple(
         _ControlReleaseHostAsset("/" + name, ReleasePayloadSourceV2(name, 0o444, data), label)
@@ -741,33 +745,34 @@ def _publish_review_projection(
     )
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
     with ExitStack() as held:
+        private = held.enter_context(root._lease_root_review_evidence(runtime_fd, create=True))
         try:
             directory = held.enter_context(_open_at(runtime_fd, final, flags))
-            source = final
+            parent, source = runtime_fd, final
         except FileNotFoundError:
             try:
-                os.mkdir(staged, 0o700, dir_fd=runtime_fd)
+                os.mkdir(staged, 0o700, dir_fd=private)
             except FileExistsError:
                 pass
-            directory = held.enter_context(_open_at(runtime_fd, staged, flags))
-            source = staged
+            directory = held.enter_context(_open_at(private, staged, flags))
+            parent, source = private, staged
         if source == staged:
             _install_host_asset_projection(directory, assets, (0, 0))
             if os.getxattr(directory, "security.selinux").rstrip(b"\0") != label:
                 os.setxattr(directory, "security.selinux", label + b"\0")
             os.fchmod(directory, 0o555)
             os.fsync(directory)
+            os.fsync(private)
             os.fsync(runtime_fd)
         info = os.fstat(directory)
         assignment = PreparedRootReviewAssignment(
-            assignment_id, manifest_fields["repository_id"], manifest_fields["queen_id"],
-            manifest_fields["agent_id"], manifest_fields["boot_id"], sha256(manifest).hexdigest(),
-            manifest_fields["task"], root.DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
+            **scope, view_sha256=sha256(manifest).hexdigest(),
+            view_directory=root.DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode),
         )
 
         def verify_projection() -> None:
             verify_scope()
-            named = os.stat(source, dir_fd=runtime_fd, follow_symlinks=False)
+            named = os.stat(source, dir_fd=parent, follow_symlinks=False)
             with _open_at(directory, ".", flags) as scan:
                 entries = set(os.listdir(scan))
             if (
@@ -781,7 +786,8 @@ def _publish_review_projection(
         def publish() -> None:
             verify_projection()
             if source == staged:
-                LocalFleetHomeV2Filesystem().rename_noreplace_at(runtime_fd, staged, final)
+                LocalFleetHomeV2Filesystem().rename_noreplace_between_at(private, staged, runtime_fd, final)
+                os.fsync(private)
             os.fsync(runtime_fd)
             root._verify_root_review_view(runtime_fd, mcs_pair, assignment)
 

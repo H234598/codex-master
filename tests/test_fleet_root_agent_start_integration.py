@@ -3562,9 +3562,17 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
     }
     manifest = json.dumps(fields).encode()
     target = runtime / f"review-view-{MCS}"
-    staged = runtime / f".review-view-{review_id}"
+    evidence = runtime / ".review-evidence"
+    staged = evidence / f".review-view-{review_id}"
     label = f"system_u:object_r:the_hive_review_project_t:s0:{MCS}".encode()
     setxattr, getxattr = os.setxattr, os.getxattr
+    fstat = os.fstat
+
+    def private_root_owner(fd):
+        state = fstat(fd)
+        if os.readlink(f"/proc/self/fd/{fd}") == str(evidence):
+            return SimpleNamespace(st_uid=0, st_gid=0, st_mode=state.st_mode, st_dev=state.st_dev)
+        return state
 
     def install(_fd, assets, owner):
         assert owner == (0, 0)
@@ -3597,28 +3605,38 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
             return b"fixture default context"
 
     filesystem = boot_owner.LocalFleetHomeV2Filesystem
-    rename = filesystem.rename_noreplace_at
+    rename = filesystem.rename_noreplace_between_at
     record = registry_path / f"prepared-review-{review_id}.json"
     calls = []
 
-    def interrupt(self, fd, source, destination):
-        if destination != target.name:
-            return rename(self, fd, source, destination)
+    def interrupt(self, source_fd, source, target_fd, destination):
         assert record.exists() and not target.exists()
         calls.append(destination)
         if len(calls) == 1:
             raise OSError("lost publication before rename")
-        return rename(self, fd, source, destination)
+        # Cross-parent directory renames may require DAC override for mode 0555.
+        staged.chmod(0o755)
+        rename(self, source_fd, source, target_fd, destination)
+        target.chmod(0o555)
 
     monkeypatch.setattr(boot_owner, "_install_host_asset_projection", install)
     monkeypatch.setattr(boot_owner, "_attest_host_asset_projection", attest)
     monkeypatch.setattr(system_bus, "_verify_root_review_view", check_view)
-    monkeypatch.setattr(filesystem, "rename_noreplace_at", interrupt)
+    monkeypatch.setattr(filesystem, "rename_noreplace_between_at", interrupt)
+    monkeypatch.setattr(os, "fstat", private_root_owner)
     monkeypatch.setattr(os, "setxattr", lambda fd, _, value: setxattr(fd, "user.hive_review_test", value))
     monkeypatch.setattr(os, "getxattr", get_test_label)
     with ExitStack() as held:
         fd = os.open(runtime, os.O_RDONLY | os.O_DIRECTORY)
         held.callback(os.close, fd)
+
+        for field in ("assignment_id", "repository_id", "queen_id", "agent_id", "boot_id", "task"):
+            incomplete = {key: value for key, value in fields.items() if key != field}
+            with pytest.raises(system_bus.RootSystemBusError, match="review_assignment_unavailable"):
+                boot_owner._publish_review_projection(
+                    fd, registry, MCS, incomplete, json.dumps(incomplete).encode(), patch, lambda: None,
+                )
+            assert list(runtime.iterdir()) == [] and list(registry_path.iterdir()) == [lock]
 
         def publish():
             return boot_owner._publish_review_projection(
@@ -3628,6 +3646,10 @@ def test_root_review_view_publication_resumes_after_interrupted_rename(tmp_path,
         with pytest.raises(ValueError, match="review_assignment_unavailable"):
             publish()
         assert record.exists() and staged.exists() and not target.exists()
+        evidence.chmod(0o755)
+        with pytest.raises(system_bus.RootSystemBusError, match="review_project_view_unbound"):
+            publish()
+        evidence.chmod(0o700)
         assignment = publish()
         assert publish() == assignment
         assert not staged.exists() and (target / "review.diff").read_bytes() == patch
@@ -3698,6 +3720,7 @@ def test_root_review_input_uses_only_the_pinned_diff(tmp_path, monkeypatch, drif
             system_bus._retire_root_review_view(fd, MCS, review)
             system_bus._verify_root_review_view(fd, MCS, None)
             assert retired.stat().st_ino == info.st_ino
+            assert retired.stat().st_mode & 0o777 == 0o500
             assert (retired / "review.diff").read_bytes() == patch
         else:
             with pytest.raises(system_bus.RootSystemBusError, match="root_review_project_input_invalid"):

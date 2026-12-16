@@ -6980,6 +6980,7 @@ def _lease_installed_v1_runtime(
 
 def _verify_root_review_view(
     runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment | None,
+    *, retiring: bool = False,
 ) -> None:
     agent_unit_name_for_mcs(mcs_pair)
     name = f"review-view-{mcs_pair}"
@@ -6998,9 +6999,12 @@ def _verify_root_review_view(
         if assignment is None:
             _fail("root_review_project_view_unbound")
         info = os.fstat(descriptor)
+        expected = assignment.view_directory
+        if retiring and info.st_mode == (stat.S_IFDIR | 0o500):
+            expected = replace(expected, mode=info.st_mode)
         expected_label = f"system_u:object_r:the_hive_review_project_t:s0:{mcs_pair}".encode("ascii")
         if (
-            DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != assignment.view_directory
+            DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != expected
             or (info.st_uid, info.st_gid) != (0, 0)
             or os.getxattr(descriptor, "security.selinux").rstrip(b"\0") != expected_label
         ):
@@ -7011,20 +7015,57 @@ def _verify_root_review_view(
         os.close(descriptor)
 
 
+@contextmanager
+def _lease_root_review_evidence(runtime_fd: int, *, create: bool = False) -> Iterator[int]:
+    """Keep staged views behind a Root-only directory on the same tmpfs."""
+    name = ".review-evidence"
+    if create:
+        try:
+            os.mkdir(name, 0o700, dir_fd=runtime_fd)
+        except FileExistsError:
+            pass
+    with _NativePid1ProcessOperations()._lease(
+        _openat2, runtime_fd, name, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+    ) as directory:
+        info = os.fstat(directory)
+        if (
+            (info.st_uid, info.st_gid, info.st_mode) != (0, 0, stat.S_IFDIR | 0o700)
+            or info.st_dev != os.fstat(runtime_fd).st_dev
+        ):
+            _fail("root_review_project_view_unbound")
+        yield directory
+
+
 def _retire_root_review_view(
     runtime_fd: int, mcs_pair: str, assignment: PreparedRootReviewAssignment,
 ) -> None:
-    """Make the view unavailable to new units while retaining its bound inode."""
-    _verify_root_review_view(runtime_fd, mcs_pair, assignment)
+    """Revoke agent access and preserve the bound view under its evidence name."""
+    _verify_root_review_view(runtime_fd, mcs_pair, assignment, retiring=True)
+    source = f"review-view-{mcs_pair}"
     retired = f".retired-review-view-{assignment.assignment_id}"
+    retired_identity = replace(assignment.view_directory, mode=stat.S_IFDIR | 0o500)
     try:
-        LocalFleetHomeV2Filesystem().rename_noreplace_at(
-            runtime_fd, f"review-view-{mcs_pair}", retired,
-        )
-        observed = os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
-        if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != assignment.view_directory:
+        try:
+            os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
             _fail("root_review_project_retirement_unconfirmed")
-        os.fsync(runtime_fd)
+        with _NativePid1ProcessOperations()._lease(
+            _openat2, runtime_fd, source, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC,
+        ) as directory:
+            observed = os.fstat(directory)
+            if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) not in (
+                assignment.view_directory, retired_identity,
+            ):
+                _fail("root_review_project_retirement_unconfirmed")
+            os.fchmod(directory, 0o500)
+            os.fsync(directory)
+            LocalFleetHomeV2Filesystem().rename_noreplace_at(runtime_fd, source, retired)
+            observed = os.stat(retired, dir_fd=runtime_fd, follow_symlinks=False)
+            if DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != retired_identity:
+                _fail("root_review_project_retirement_unconfirmed")
+            os.fsync(runtime_fd)
     except (OSError, FleetHomeV2CutoverError):
         _fail("root_review_project_retirement_unconfirmed")
 
