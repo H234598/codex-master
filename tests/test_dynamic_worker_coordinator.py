@@ -68,6 +68,9 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_coordinate_returns_only_bound_prestart_receipt"
     ),
+    "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.claim_start": (
+        "tests/test_dynamic_worker_coordinator.py::test_only_the_reservation_owner_can_claim_start_once"
+    ),
     "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.advance_start": (
         "tests/test_worker_spawn_ledger_store.py::"
         "test_durable_worker_start_binds_the_grant_and_running_to_the_receipt"
@@ -627,9 +630,23 @@ def test_b5_port_coordinate_returns_only_bound_prestart_receipt() -> None:
         harness.port.compensate_not_started(forged)
 
 
+def test_only_the_reservation_owner_can_claim_start_once() -> None:
+    harness = _build_harness()
+    receipt = _coordinate_success(harness)
+    assert not harness.restart_port().claim_start(receipt)
+    snapshot = harness.registry.snapshot
+    harness.registry.snapshot = dataclasses.replace(snapshot, runtime_principals=())
+    assert not harness.port.claim_start(receipt)
+    harness.registry.snapshot = snapshot
+    assert harness.port.claim_start(receipt)
+    assert not harness.port.claim_start(receipt)
+    assert _current_ticket(harness).phase is SpawnPhase.REGISTRY_RESERVED
+
+
 def test_start_declines_a_changed_worker_registry_binding() -> None:
     harness = _build_harness()
     receipt = _coordinate_success(harness)
+    assert harness.port.claim_start(receipt)
     snapshot = harness.registry.snapshot
     harness.registry.snapshot = dataclasses.replace(
         snapshot, generation=snapshot.generation + 1, runtime_principals=(),
@@ -1259,6 +1276,7 @@ def test_function_matrix_ast_imports_public_surface_and_nodes_are_exact() -> Non
         "__future__",
         "collections.abc",
         "dataclasses",
+        "threading",
         "the_hive.fleet_registry",
         "the_hive.runtime_account_allocator",
         "the_hive.worker_resolution_carrier",

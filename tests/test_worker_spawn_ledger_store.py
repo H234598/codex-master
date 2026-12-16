@@ -12,11 +12,7 @@ import pytest
 
 from test_dynamic_worker_coordinator import _build_harness
 from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
-from the_hive.dynamic_worker_start import (
-    _DynamicWorkerStartA3Port,
-    _DynamicWorkerStartB5Port,
-    dynamic_worker_start,
-)
+from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.fleet_registry import fleet_document
 from the_hive.hive.state import HiveStateStore
 from the_hive.runtime_account_allocator import _lease_binding_reference_from_document
@@ -514,18 +510,23 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
         monkeypatch.setattr(harness.backend, "compare_and_swap", intervene_at_grant)
 
-    b5 = _DynamicWorkerStartB5Port(
-        pre_start_port=port,
-        receipt=receipt,
-        prepare=lambda _receipt: True,
-        record_start_granted=lambda bound: port.advance_start(bound, SpawnPhase.START_GRANTED),
-        record_running=lambda bound: port.advance_start(bound, SpawnPhase.RUNNING),
-        compensate_not_started=lambda bound, _error: port.compensate_not_started(bound),
-        quarantine_unknown_or_started=lambda bound, _error:
-            port.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED",
-    )
-    a3 = _DynamicWorkerStartA3Port(receipt=receipt, execute=execute)
-    outcome = dynamic_worker_start(b5, a3)
+    def unexpected_prepare(_bound):
+        pytest.fail("the same receipt entered preparation twice")
+
+    def unexpected_start(_bound):
+        pytest.fail("the same receipt entered native execution twice")
+
+    def replay():
+        return start_reserved_worker(
+            port, receipt, prepare=unexpected_prepare, execute=unexpected_start,
+        )
+
+    def prepare(bound):
+        assert bound is receipt
+        assert replay()["reason"] == "dynamic_worker_start_replay_denied"
+        return True
+
+    outcome = start_reserved_worker(port, receipt, prepare=prepare, execute=execute)
     if grant_outcome != "confirmed":
         assert outcome["status"] == "quarantined"
         assert observer.read(ticket.request_id).phase is SpawnPhase.QUARANTINED
@@ -535,7 +536,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         assert observer.read(ticket.request_id).phase is SpawnPhase.RUNNING
         assert calls == ["start"]
 
-    assert dynamic_worker_start(b5, a3)["reason"] == "dynamic_worker_start_replay_denied"
+    assert replay()["reason"] == "dynamic_worker_start_replay_denied"
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
         port.compensate_not_started(receipt)
     expected_registry = (

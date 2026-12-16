@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
+from threading import Lock
 
 from the_hive.fleet_registry import (
     DynamicWorkerRegistryPlannerV2,
@@ -105,6 +106,7 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     _receipt_states: dict[int, str] = field(
         default_factory=dict, init=False, repr=False, compare=False
     )
+    _start_claim_lock: Lock = field(default_factory=Lock, init=False, repr=False)
 
     def coordinate(
         self,
@@ -113,12 +115,34 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
     ) -> PreStartReceiptV1:
         return coordinate_dynamic_worker_pre_start(self, ticket, resolution)
 
+    def claim_start(self, receipt: PreStartReceiptV1) -> bool:
+        """Allow one launcher to enter preparation for this live receipt."""
+        with self._start_claim_lock:
+            if (
+                type(receipt) is not PreStartReceiptV1
+                or receipt._port_token is not self._token
+                or self._receipt_states.get(id(receipt)) != "active"
+            ):
+                return False
+            attempt = receipt._attempt
+            ticket = attempt.ticket
+            if (
+                ticket.phase is not SpawnPhase.REGISTRY_RESERVED
+                or self.ledger.read(ticket.request_id) is not ticket
+                or not _worker_start_registry_matches(
+                    attempt.registry_reserved, self.registry_port.read_snapshot(), self.principal_id,
+                )
+            ):
+                return False
+            self._receipt_states[id(receipt)] = "starting"
+            return True
+
     def advance_start(self, receipt: object, phase: SpawnPhase) -> bool:
         """Persist one start transition and keep the receipt bound to its ticket."""
         if (
             type(receipt) is not PreStartReceiptV1
             or receipt._port_token is not self._token
-            or self._receipt_states.get(id(receipt)) != "active"
+            or self._receipt_states.get(id(receipt)) != "starting"
             or type(phase) is not SpawnPhase
             or phase not in (SpawnPhase.START_GRANTED, SpawnPhase.RUNNING)
         ):
@@ -434,7 +458,7 @@ def compensate_dynamic_worker_not_started(
     if (
         token is not port._token
         or type(attempt) is not _PreStartAttemptV1
-        or port._receipt_states.get(id(receipt)) != "active"
+        or port._receipt_states.get(id(receipt)) not in {"active", "starting"}
         or type(attempt.ticket) is not WorkerSpawnTicketV2
         or type(attempt.lease_binding) is not LeaseBindingConsumerInputV1
         or type(attempt.reservation) is not WorkerRegistryReservationV2
@@ -612,7 +636,7 @@ def quarantine_dynamic_worker_unknown_or_started(
         if (
             token is not port._token
             or type(attempt) is not _PreStartAttemptV1
-            or port._receipt_states.get(id(receipt)) != "active"
+            or port._receipt_states.get(id(receipt)) not in {"active", "starting"}
         ):
             raise DynamicWorkerCoordinatorDenied("pre-start receipt denied")
         current = port.ledger.read(attempt.ticket.request_id)
