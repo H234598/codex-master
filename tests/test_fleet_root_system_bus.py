@@ -3882,7 +3882,7 @@ def test_pid1_managed_start_pins_idle_prior_invocation_without_requiring_success
     (True, "the-hive-v1-openai-relay.service", False),
 ])
 def test_pid1_only_retries_the_failed_regular_gateway(monkeypatch, recover, name, allowed):
-    manager = system_bus._Pid1BootManager(object(), recover_failed_gateway=recover)
+    manager = system_bus._Pid1BootManager(object(), gateway_recover_failed=recover)
     unit = system_bus.OpenAICanaryInstalledUnit(name, f"/usr/lib/systemd/system/{name}", ())
     calls = []
 

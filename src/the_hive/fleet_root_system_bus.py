@@ -2564,11 +2564,11 @@ class _Pid1BootManager:
         observer: _Pid1StartObserver,
         start_guard: Callable[[], AbstractContextManager[None]] = nullcontext,
         *,
-        recover_failed_gateway: bool = False,
+        gateway_recover_failed: bool = False,
     ) -> None:
         self._observer = observer
         self._start_guard = start_guard
-        self._recover_failed_gateway = recover_failed_gateway
+        self._recover_failed_gateway = gateway_recover_failed
 
     @contextmanager
     def lease_unit(
@@ -7267,7 +7267,7 @@ def _installed_v1_unit_views(
     manager: _Pid1BootManager,
     deadline: int,
     *,
-    regular_gateway: bool = False,
+    gateway_regular: bool = False,
 ) -> tuple[
     _Pid1UnitViewAttestation, tuple[OpenAICanaryInstalledUnit, ...],
     tuple[OpenAICanaryInstalledUnit, ...], _Pid1UnitFileSpec,
@@ -7284,7 +7284,7 @@ def _installed_v1_unit_views(
         service_drop_in=vendor,
         deadline_ns=deadline,
         manager=manager,
-        regular=regular_gateway,
+        regular=gateway_regular,
     )
     fragment = _PRODUCT_UNIT_DIRECTORY + release.agent_unit_template
     canary_drop_in = f"/etc/systemd/system/{unit_name}.d/50-the-hive-v1-openai.conf"
@@ -7652,7 +7652,7 @@ def _serve_installed_regular_v1(
         manager = _Pid1BootManager(observer)
         view, relay, gateway, helper = _installed_v1_unit_views(
             root_fd, release, runner, pins, agent_unit_name_for_mcs(identity.mcs_pair),
-            boot, manager, deadline, regular_gateway=True,
+            boot, manager, deadline, gateway_regular=True,
         )
         relay_assets = tuple(pins[unit.fragment] for unit in relay)
         if _FEDORA_SERVICE_DROP_IN in pins:
@@ -7715,7 +7715,7 @@ def _serve_installed_regular_v1(
                     recovery_bus, str(recovery_bus.get_name_owner(_SYSTEMD_NAME)), service._host, runner,
                 )
                 recovery_manager = _Pid1BootManager(
-                    recovery_observer, start_guard=guard_gateway_start, recover_failed_gateway=True,
+                    recovery_observer, start_guard=guard_gateway_start, gateway_recover_failed=True,
                 )
                 for unit_file, identity in gateway_files.items():
                     if _read_pid1_unit_file(root_fd, unit_file)[:2] != identity:
