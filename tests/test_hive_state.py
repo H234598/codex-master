@@ -61,19 +61,29 @@ def test_host_lifecycle_source_registration_accepts_config_generation(
             validate_host_lifecycle_sources(sources)
 
 
-@pytest.mark.parametrize(("fault", "expected"), (
-    ("none", None),
-    ("old_inode_different", "host_authority_rebind_identity_changed"),
-    ("pending", "host_authority_rebind_anchor_unqualified"),
-    ("anchor_mismatch", "host_authority_rebind_anchor_changed"),
-    ("nonempty", "host_authority_rebind_ledger_not_empty"),
-    ("wrong_volume", "host_authority_rebind_volume_mismatch"),
-))
+@pytest.mark.parametrize(
+    ("fault", "expected"),
+    (
+        ("none", None),
+        ("old_inode_different", "host_authority_rebind_identity_changed"),
+        ("pending", "host_authority_rebind_anchor_unqualified"),
+        ("anchor_mismatch", "host_authority_rebind_anchor_changed"),
+        ("nonempty", "host_authority_rebind_ledger_not_empty"),
+        ("wrong_volume", "host_authority_rebind_volume_mismatch"),
+    ),
+)
 def test_rebind_committed_empty_ram_ledger_requires_original_volume(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, expected: str | None,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fault: str,
+    expected: str | None,
 ) -> None:
     from the_hive.hive import config, repositories, state
-    from the_hive.worktree_lifecycle import _HOST_RAM_PATH, _ram_host_document, _ram_machine_id
+    from the_hive.worktree_lifecycle import (
+        _HOST_RAM_PATH,
+        _ram_host_document,
+        _ram_machine_id,
+    )
 
     tmp_path.chmod(0o700)
     root = tmp_path / "host"
@@ -83,7 +93,11 @@ def test_rebind_committed_empty_ram_ledger_requires_original_volume(
     initial = {
         "schema_version": 1,
         "ledger_epoch": "e" * 64,
-        "host": {"machine_id": _ram_machine_id(), "operator_uid": os.geteuid(), "root": old_identity},
+        "host": {
+            "machine_id": _ram_machine_id(),
+            "operator_uid": os.geteuid(),
+            "root": old_identity,
+        },
         "revision": 7,
         "reservations": {"reserved": {}} if fault == "nonempty" else {},
     }
@@ -102,25 +116,48 @@ def test_rebind_committed_empty_ram_ledger_requires_original_volume(
 
     filesystem = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
     mount = SimpleNamespace(
-        boot_id="current", filesystem="btrfs", source="/dev/pinned", root="/home",
-        mountpoint=tmp_path, options=("rw",), super_options=("subvol=/home",),
+        boot_id="current",
+        filesystem="btrfs",
+        source="/dev/pinned",
+        root="/home",
+        mountpoint=tmp_path,
+        options=("rw",),
+        super_options=("subvol=/home",),
     )
     old_mount = SimpleNamespace(**{**vars(mount), "boot_id": "before"})
-    folder = SimpleNamespace(identity=SimpleNamespace(device=old_device), mount=old_mount)
-    protection = SimpleNamespace(
-        record={"config_bytes_base64": "e30="}, require_accepted=lambda: None, revalidate=lambda: None,
+    folder = SimpleNamespace(
+        identity=SimpleNamespace(device=old_device), mount=old_mount
     )
-    monkeypatch.setattr(HiveStateStore, "canonical_host", classmethod(lambda _cls: host))
-    monkeypatch.setattr(HiveStateStore, "open_vault_protection_checkpoint", staticmethod(lambda: nullcontext(protection)))
-    monkeypatch.setattr(config, "_protection_config", lambda _raw: SimpleNamespace(
-        vault_metadata=SimpleNamespace(directories=(folder,))
-    ))
+    protection = SimpleNamespace(
+        record={"config_bytes_base64": "e30="},
+        require_accepted=lambda: None,
+        revalidate=lambda: None,
+    )
+    monkeypatch.setattr(
+        HiveStateStore, "canonical_host", classmethod(lambda _cls: host)
+    )
+    monkeypatch.setattr(
+        HiveStateStore,
+        "open_vault_protection_checkpoint",
+        staticmethod(lambda: nullcontext(protection)),
+    )
+    monkeypatch.setattr(
+        config,
+        "_protection_config",
+        lambda _raw: SimpleNamespace(
+            vault_metadata=SimpleNamespace(directories=(folder,))
+        ),
+    )
     monkeypatch.setattr(repositories, "_mount_identity", lambda _fd: mount)
-    monkeypatch.setattr(state, "_vault_filesystem_uuid", lambda _root: (
-        "different" if fault == "wrong_volume" else filesystem
-    ))
+    monkeypatch.setattr(
+        state,
+        "_vault_filesystem_uuid",
+        lambda _root: ("different" if fault == "wrong_volume" else filesystem),
+    )
     options = {
-        "expected_anchor_digest": "sha256:" + "1" * 64 if fault == "anchor_mismatch" else state._vault_digest(raw_anchor),
+        "expected_anchor_digest": "sha256:" + "1" * 64
+        if fault == "anchor_mismatch"
+        else state._vault_digest(raw_anchor),
         "expected_ledger_digest": "sha256:" + anchor["committed"],
         "expected_filesystem_uuid": filesystem,
     }
@@ -131,15 +168,22 @@ def test_rebind_committed_empty_ram_ledger_requires_original_volume(
         assert (root / _HOST_RAM_PATH).read_bytes() == before_payload
         return
     repaired = HiveStateStore.rebind_empty_host_ram_authority(**options)
-    assert repaired["revision"] == 8 and repaired["ledger_epoch"] == initial["ledger_epoch"]
+    assert (
+        repaired["revision"] == 8
+        and repaired["ledger_epoch"] == initial["ledger_epoch"]
+    )
     assert repaired["reservations"] == {}
     with host.locked():
-        assert _ram_host_document(host.read_host_authority_locked(_HOST_RAM_PATH), host) == repaired
+        assert (
+            _ram_host_document(host.read_host_authority_locked(_HOST_RAM_PATH), host)
+            == repaired
+        )
     assert json.loads(os.getxattr(tmp_path, attr))["pending"] is None
 
 
 def test_vault_read_lease_uses_read_only_lock_and_journal(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import errno
     import fcntl
@@ -166,8 +210,13 @@ def test_vault_read_lease_uses_read_only_lock_and_journal(
         files = state._VaultFiles(read_only=True)
         try:
             assert files.journal({"journal_node": None}) == b"fixture\n"
-            assert fcntl.fcntl(files.lock_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
-            assert fcntl.fcntl(files.journal_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            assert (
+                fcntl.fcntl(files.lock_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDONLY
+            )
+            assert (
+                fcntl.fcntl(files.journal_fd, fcntl.F_GETFL) & os.O_ACCMODE
+                == os.O_RDONLY
+            )
             os.fsync(files.journal_fd)
             other = state._VaultFiles(read_only=True)
             try:
@@ -181,16 +230,78 @@ def test_vault_read_lease_uses_read_only_lock_and_journal(
         assert writer.journal({"journal_node": None}) == b"fixture\n"
         assert fcntl.fcntl(writer.lock_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
         assert fcntl.fcntl(writer.journal_fd, fcntl.F_GETFL) & os.O_ACCMODE == os.O_RDWR
-        with pytest.raises(state.VaultProtectionError, match="vault_protection_owner_busy"):
+        with pytest.raises(
+            state.VaultProtectionError, match="vault_protection_owner_busy"
+        ):
             state._VaultFiles(read_only=True)
 
     reader = state._VaultFiles(read_only=True)
     try:
-        with pytest.raises(state.VaultProtectionError, match="vault_protection_owner_busy"):
+        with pytest.raises(
+            state.VaultProtectionError, match="vault_protection_owner_busy"
+        ):
             with state._exclusive_vault():
                 pytest.fail("writer acquired an active reader lock")
     finally:
         reader.close()
+
+
+def test_vault_read_lease_rechecks_live_bytes_after_full_validation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from the_hive.hive import state
+
+    root = tmp_path / "owner"
+    root.mkdir(mode=0o700)
+    (root / ".vault-protection.lock").touch(mode=0o600)
+    journal = root / "vault-protection.jsonl"
+    journal.write_bytes(b"journal\n")
+    journal.chmod(0o600)
+    before = journal.stat()
+    anchor = {"phase": "committed", "journal_node": state._vault_node(before)}
+    raw_anchor = b"anchor"
+    calls = []
+
+    def validate(anchor, data):
+        calls.append(data)
+        if data == b"corrupt\n":
+            raise state.VaultProtectionError("vault_protection_checkpoint_invalid")
+        return [{"anchor": anchor, "data": data}]
+
+    monkeypatch.setattr(state, "_vault_root_path", lambda: root)
+    monkeypatch.setattr(state._VaultFiles, "anchor", lambda _: (raw_anchor, anchor))
+    monkeypatch.setattr(state, "_validate_committed_vault_journal", validate)
+    files = state._VaultFiles(read_only=True)
+    try:
+        expected = files.validate()
+        files.require_current(expected)
+        assert calls == [b"journal\n"]
+
+        raw_anchor = b"different valid anchor"
+        with pytest.raises(
+            state.VaultProtectionError, match="vault_protection_generation_changed"
+        ):
+            files.require_current(expected)
+        raw_anchor = b"anchor"
+        journal.write_bytes(b"corrupt\n")
+        os.utime(journal, ns=(before.st_atime_ns, before.st_mtime_ns))
+        with pytest.raises(
+            state.VaultProtectionError, match="vault_protection_checkpoint_invalid"
+        ):
+            files.require_current(expected)
+        assert calls == [b"journal\n", b"journal\n", b"corrupt\n"]
+
+        replacement = root / "replacement"
+        replacement.write_bytes(b"journal\n")
+        replacement.chmod(0o600)
+        replacement.replace(journal)
+        with pytest.raises(
+            state.VaultProtectionError, match="vault_protection_checkpoint_invalid"
+        ):
+            files.require_current(expected)
+    finally:
+        files.close()
 
 
 def test_state_store_round_trips_private_json_and_jsonl(tmp_path: Path) -> None:
