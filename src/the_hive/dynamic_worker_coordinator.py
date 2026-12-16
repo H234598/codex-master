@@ -207,10 +207,14 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
 
 def _worker_start_registry_matches(
     reserved: FleetSnapshotV2 | None, live: FleetSnapshotV2, principal_id: str,
+    *, worker_present: bool = True,
 ) -> bool:
     if (
         type(reserved) is not FleetSnapshotV2 or type(live) is not FleetSnapshotV2
-        or live.generation < reserved.generation or live.accounts != reserved.accounts
+        or live.schema_version != reserved.schema_version
+        or live.generation < reserved.generation
+        or (live.generation == reserved.generation and live != reserved)
+        or live.accounts != reserved.accounts
         or live.series != reserved.series
     ):
         return False
@@ -224,7 +228,33 @@ def _worker_start_registry_matches(
         p for p in live.runtime_principals
         if type(p) is not FleetDynamicWorkerPrincipalV2 or p.principal_id == principal_id
     )
-    return any(type(p) is FleetDynamicWorkerPrincipalV2 for p in pinned) and observed == pinned
+    has_worker = any(type(p) is FleetDynamicWorkerPrincipalV2 for p in pinned)
+    return has_worker is worker_present and observed == pinned
+
+
+def _confirm_worker_registry_change(
+    port: DynamicWorkerPreStartPortV1, candidate: FleetSnapshotV2 | None, *,
+    released_reservation: WorkerRegistryReservationV2 | None = None,
+) -> bool:
+    """Classify a lost registry acknowledgement with one fresh read."""
+    try:
+        live = port.registry_port.read_snapshot()
+    except Exception:
+        return False
+    if not _worker_start_registry_matches(
+        candidate, live, port.principal_id, worker_present=released_reservation is None,
+    ):
+        return False
+    if released_reservation is None:
+        return True
+    return not any(
+        type(principal) is FleetDynamicWorkerPrincipalV2
+        and (
+            principal.ticket_id == released_reservation.resolution.ticket_id
+            or principal.lease_binding_reference == released_reservation._binding_reference()
+        )
+        for principal in live.runtime_principals
+    )
 
 
 def coordinate_dynamic_worker_pre_start(
@@ -422,41 +452,14 @@ def coordinate_dynamic_worker_pre_start(
                 committed = port.registry_port.compare_and_swap(
                     candidate, expected_generation=before.generation
                 )
-        except Exception as exc:
-            try:
-                classified = port.registry_port.read_snapshot()
-            except Exception:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            committed = classified
-        if committed != candidate:
-            try:
-                classified = port.registry_port.read_snapshot()
-            except Exception as exc:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                ) from exc
-            if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                quarantine_dynamic_worker_unknown_or_started(
-                    port, receipt, recovery_unknown=True
-                )
-                raise DynamicWorkerCoordinatorDenied(
-                    "registry reservation outcome unknown"
-                )
+        except Exception:
+            committed = None
+        if (
+            (type(committed) is not FleetSnapshotV2 or committed != candidate)
+            and not _confirm_worker_registry_change(port, candidate)
+        ):
+            quarantine_dynamic_worker_unknown_or_started(port, receipt, recovery_unknown=True)
+            raise DynamicWorkerCoordinatorDenied("registry reservation outcome unknown")
         current = port.ledger.append_phase(
             current,
             SpawnPhase.REGISTRY_RESERVED,
@@ -568,28 +571,16 @@ def compensate_dynamic_worker_not_started(
                         candidate, expected_generation=snapshot.generation
                     )
             except Exception:
-                try:
-                    classified = port.registry_port.read_snapshot()
-                except Exception:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                released = classified
-            if released != candidate:
-                try:
-                    classified = port.registry_port.read_snapshot()
-                except Exception:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
-                if type(classified) is not FleetSnapshotV2 or classified != candidate:
-                    return quarantine_dynamic_worker_unknown_or_started(
-                        port, current, recovery_unknown=True
-                    )
+                released = None
+            if (
+                (type(released) is not FleetSnapshotV2 or released != candidate)
+                and not _confirm_worker_registry_change(
+                    port, candidate, released_reservation=attempt.reservation,
+                )
+            ):
+                return quarantine_dynamic_worker_unknown_or_started(
+                    port, current, recovery_unknown=True
+                )
         elif attempt.registry_before is None or snapshot != attempt.registry_before:
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True

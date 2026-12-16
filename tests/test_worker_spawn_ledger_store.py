@@ -461,6 +461,57 @@ def _ticket_authority(harness, ticket):
     }
 
 
+def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_root):
+    first = _build_harness()
+    second = _build_harness(request_id="second-request", principal_id="dw-" + "8" * 32)
+    third = _build_harness(request_id="third-request", principal_id="dw-" + "9" * 32)
+    workers = (first, second, third)
+    tickets = tuple(worker.ticket for worker in workers)
+    initial = replace(
+        first.backend.read(),
+        state_revision=LedgerRevision(sum(ticket.ledger_revision.value for ticket in tickets)),
+        tickets=tickets,
+    )
+    _write_private(state_root / _LEDGER, _encode_state(initial))
+    _write_private(state_root / "registry.json", _canonical_bytes(first.registry.snapshot))
+    state = _store(state_root)
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+
+    def coordinate(worker):
+        ticket = worker.ledger.read(worker.ticket.request_id)
+        return worker.port.coordinate(ticket, worker.carrier)
+
+    interleaving = iter((second, third))
+
+    def commit_then_lose_ack(snapshot, *, expected_generation):
+        registry.commit_snapshot(snapshot, expected_generation=expected_generation)
+        coordinate(next(interleaving))
+        raise TimeoutError("lost registry acknowledgement after durable update")
+
+    for worker in workers:
+        worker.backend = state
+        worker.ledger = _ledger_on(state, worker)
+        worker.registry_port = worker.module._DynamicWorkerRegistryPortV1(
+            read_snapshot=registry.load,
+            compare_and_swap=commit_then_lose_ack if worker is first else registry.commit_snapshot,
+        )
+        worker.port = worker.restart_port()
+
+    receipt = coordinate(first)
+    assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
+        first.port.principal_id, second.port.principal_id,
+    )
+    assert first.port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+    assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
+        second.port.principal_id, third.port.principal_id,
+    )
+    assert {ticket.request_id: ticket.phase for ticket in _store(state_root).read().tickets} == {
+        first.ticket.request_id: SpawnPhase.ROLLED_BACK,
+        second.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
+        third.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
+    }
+
+
 @pytest.mark.parametrize(
     "grant_outcome", [
         "confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift",

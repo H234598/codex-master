@@ -79,6 +79,10 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_start_declines_a_changed_worker_registry_binding"
     ),
+    "the_hive.dynamic_worker_coordinator._confirm_worker_registry_change": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_lost_reserve_ack_preserves_another_workers_commit"
+    ),
     "the_hive.dynamic_worker_coordinator.DynamicWorkerPreStartPortV1.compensate_not_started": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_b5_port_compensates_once_only_with_live_bound_receipt"
@@ -219,6 +223,7 @@ class _Registry:
         self.cas_calls = 0
         self.read_calls = 0
         self.mode = "success"
+        self.after_timed_out_write = None
         self.crash_on_read = False
         self.read_error_after: int | None = None
 
@@ -244,6 +249,8 @@ class _Registry:
             raise TimeoutError("secret registry timeout")
         if self.mode == "timeout_after":
             self.snapshot = candidate
+            if self.after_timed_out_write is not None:
+                self.after_timed_out_write(candidate)
             raise TimeoutError("secret registry timeout")
         if self.mode == "crash_after":
             self.snapshot = candidate
@@ -857,6 +864,65 @@ def test_reserve_cas_unreadable_classification_quarantines_without_retry() -> No
     assert harness.registry.read_calls == 2
     assert harness.home_cleanup_calls == 0
     assert harness.adapter.releases == 0
+
+
+def test_lost_reserve_ack_preserves_another_workers_commit() -> None:
+    first = _build_harness()
+    registry = first.registry
+    second = _build_harness(
+        registry=registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipts = []
+
+    def reserve_second(candidate):
+        registry.mode = "success"
+        second_receipts.append(_coordinate_success(second))
+        assert registry.snapshot.generation == candidate.generation + 1
+
+    registry.mode = "timeout_after"
+    registry.after_timed_out_write = reserve_second
+    first_receipt = _coordinate_success(first)
+
+    assert registry.cas_calls == 2
+    assert _current_ticket(first).phase is SpawnPhase.REGISTRY_RESERVED
+    assert first.port.claim_start(first_receipt) is None
+    assert second.port.claim_start(second_receipts[0]) is None
+
+
+@pytest.mark.parametrize("drift", ["none", "same_generation", "moved_ticket", "reused_lease"])
+def test_lost_release_ack_checks_the_selected_worker_in_a_later_generation(drift) -> None:
+    first = _build_harness()
+    receipt = _coordinate_success(first)
+    registry = first.registry
+    own, = registry.snapshot.runtime_principals
+    second = _build_harness(
+        registry=registry, request_id="other-request", principal_id="dw-" + "8" * 32,
+    )
+    second_receipts = []
+
+    def reserve_second(candidate):
+        registry.mode = "success"
+        second_receipts.append(_coordinate_success(second))
+        live = registry.snapshot
+        other, = live.runtime_principals
+        if drift == "same_generation":
+            registry.snapshot = dataclasses.replace(live, generation=candidate.generation)
+        if drift == "moved_ticket":
+            changed = dataclasses.replace(other, ticket_id=own.ticket_id)
+            registry.snapshot = dataclasses.replace(live, runtime_principals=(changed,))
+        if drift == "reused_lease":
+            changed = dataclasses.replace(other, lease_binding_reference=own.lease_binding_reference)
+            registry.snapshot = dataclasses.replace(live, runtime_principals=(changed,))
+
+    registry.mode = "timeout_after"
+    registry.after_timed_out_write = reserve_second
+    result = first.port.compensate_not_started(receipt)
+
+    assert registry.cas_calls == 3
+    assert first.adapter.releases == first.home_cleanup_calls == (1 if drift == "none" else 0)
+    assert result["status"] == ("ROLLED_BACK" if drift == "none" else "QUARANTINED")
+    if drift == "none":
+        assert second.port.claim_start(second_receipts[0]) is None
 
 
 def test_registry_initial_read_unreadable_quarantines_without_cleanup_or_revoke() -> (
