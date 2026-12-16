@@ -7544,6 +7544,32 @@ def _run_installed_regular_v1(
 
 
 @contextmanager
+def _lease_regular_gateway_system_bus(
+    deadline_ns: int,
+) -> Iterator[tuple[dbus.bus.BusConnection, str]]:
+    """Lease the bus and find PID1 before any Gateway start can be submitted."""
+    with ExitStack() as held:
+        try:
+            _pid1_now(deadline_ns)
+            bus = held.enter_context(_RootAgentStartAttempt._lease_native_system_bus())
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            owner = bus.call_blocking(
+                _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s",
+                (_SYSTEMD_NAME,), timeout=min(remaining / 10**9, 2_147_483),
+            )
+        except dbus.DBusException as error:
+            if error.get_dbus_name() not in {
+                "org.freedesktop.DBus.Error.Disconnected",
+                "org.freedesktop.DBus.Error.NoReply",
+                "org.freedesktop.DBus.Error.NoServer",
+                "org.freedesktop.DBus.Error.Timeout",
+            }:
+                raise
+            raise _BootStartNotSubmitted("control2_boot_start_not_submitted") from error
+        yield bus, str(owner)
+
+
+@contextmanager
 def _lease_regular_gateway_recovery(
     launch: Callable[[int], AbstractContextManager[int]], *,
     deadline_ns: int, on_failure: Callable[[Exception], None],
@@ -7710,9 +7736,9 @@ def _serve_installed_regular_v1(
         @contextmanager
         def launch_gateway(expires: int) -> Iterator[int]:
             require_gateway_owner()
-            with _RootAgentStartAttempt._lease_native_system_bus() as recovery_bus:
+            with _lease_regular_gateway_system_bus(expires) as (recovery_bus, pid1_owner):
                 recovery_observer = _Pid1StartObserver(
-                    recovery_bus, str(recovery_bus.get_name_owner(_SYSTEMD_NAME)), service._host, runner,
+                    recovery_bus, pid1_owner, service._host, runner,
                 )
                 recovery_manager = _Pid1BootManager(
                     recovery_observer, start_guard=guard_gateway_start, gateway_recover_failed=True,
