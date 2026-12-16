@@ -48,6 +48,7 @@ _PID_FS_MAGIC = 0x50494446
 _BROKER_SOCKET_CONTEXT = "system_u:system_r:the_hive_home_broker_t:s0"
 _LAUNCH_CREDENTIAL = "v1-agent-start"
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+_PATH_DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 _FILE_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
 
@@ -172,18 +173,46 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
     raise LauncherError("agent launch preparation invalid")
 
 
+def _mount_id(descriptor: int) -> int:
+    with Path(f"/proc/self/fdinfo/{descriptor}").open(encoding="ascii") as info:
+        for line in info:
+            if line.startswith("mnt_id:"):
+                return int(line.partition(":")[2])
+    raise LauncherError("agent review workspace mount unavailable")
+
+
+def _check_unmounted_review_destination(run: int, view: int) -> None:
+    if _mount_id(view) != _mount_id(run):
+        raise LauncherError("unexpected agent review workspace")
+    try:
+        with _open(".", _PATH_DIRECTORY_FLAGS, view):
+            pass
+    except PermissionError:
+        # PID1's leftover destination can be entirely inaccessible to the agent.
+        return
+    with _open(".", _DIRECTORY_FLAGS, view) as readable:
+        observed = os.fstat(readable)
+        if (
+            (observed.st_uid, observed.st_gid, observed.st_mode) != (0, 0, stat.S_IFDIR | 0o755)
+            or os.listdir(readable)
+        ):
+            raise LauncherError("unexpected agent review workspace")
+
+
 def _check_launcher_review_view(prepared: AgentLauncherPreparationV2) -> None:
     directory = Path(REVIEW_WORKSPACE_PATH)
+    flags = _PATH_DIRECTORY_FLAGS if prepared.review_view is None else _DIRECTORY_FLAGS
     with ExitStack() as held:
         try:
             run = held.enter_context(_open(str(directory.parent), _DIRECTORY_FLAGS))
-            view = held.enter_context(_open(directory.name, _DIRECTORY_FLAGS, run))
+            view = held.enter_context(_open(directory.name, flags, run))
         except FileNotFoundError:
             if prepared.review_view is not None:
                 raise LauncherError("agent review workspace unavailable") from None
             return
         if prepared.review_view is None:
-            raise LauncherError("unexpected agent review workspace")
+            _check_unmounted_review_destination(run, view)
+            return
         observed = os.fstat(view)
         label = f"system_u:object_r:the_hive_review_project_t:s0:{prepared.mcs_pair}".encode("ascii")
         if (

@@ -104,6 +104,51 @@ def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_pat
         launcher._check_launcher_review_view(bound)
 
 
+@pytest.mark.parametrize(
+    "placeholder",
+    ["empty", "unsearchable", "unlistable", "mounted", "nonempty", "writable", "not_owned_by_root"],
+)
+def test_ordinary_start_after_review_accepts_only_the_empty_bind_destination(
+    tmp_path, monkeypatch, prepared, placeholder,
+):
+    workspace = tmp_path / "review-project"
+    workspace.mkdir()
+    workspace.chmod(0o777 if placeholder == "writable" else 0o755)
+    if placeholder == "nonempty":
+        (workspace / "review.diff").write_text("unexpected review data")
+    monkeypatch.setattr(launcher, "REVIEW_WORKSPACE_PATH", str(workspace))
+
+    original_fstat = os.fstat
+
+    def observe_owner(fd):
+        values = list(original_fstat(fd))
+        values[stat.ST_UID] = 1000 if placeholder == "not_owned_by_root" else 0
+        values[stat.ST_GID] = 0
+        return os.stat_result(values)
+
+    monkeypatch.setattr(launcher.os, "fstat", observe_owner)
+    if placeholder == "mounted":
+        monkeypatch.setattr(launcher, "_mount_id", lambda fd: fd)
+    if placeholder in {"unsearchable", "unlistable"}:
+        original_open = launcher._open
+
+        def restrict_workspace(path, flags, parent=None):
+            if path == "." and (placeholder == "unsearchable" or not flags & os.O_PATH):
+                raise PermissionError
+            return original_open(path, flags, parent)
+
+        monkeypatch.setattr(launcher, "_open", restrict_workspace)
+
+    if placeholder in {"empty", "unsearchable"}:
+        launcher._check_launcher_review_view(prepared)
+    elif placeholder == "unlistable":
+        with pytest.raises(PermissionError):
+            launcher._check_launcher_review_view(prepared)
+    else:
+        with pytest.raises(launcher.LauncherError, match="unexpected agent review workspace"):
+            launcher._check_launcher_review_view(prepared)
+
+
 def test_real_pidfs_identity_is_stable_and_distinct_for_another_process():
     with (
         subprocess.Popen(
