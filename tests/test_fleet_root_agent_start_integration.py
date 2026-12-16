@@ -1611,11 +1611,13 @@ def test_control2_revokes_admission_before_first_attempt(
     monkeypatch.setattr(
         system_bus.HomeBrokerControlService, "_lose_participant", observe_lost
     )
+    ready = Event()
     worker = Thread(target=broker.run)
     worker.start()
     successor = None
     try:
-        _on_dispatch(lambda: None)
+        GLib.idle_add(ready.set)
+        assert ready.wait(3) and broker._loop.is_running()
         assert broker._control2 is None and host.snapshot().reconciled
         if loss == "successor":
             successor = dbus.bus.BusConnection(private_bus.address)
