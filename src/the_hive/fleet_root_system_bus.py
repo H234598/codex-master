@@ -3603,18 +3603,30 @@ class _RootManagedPoolSessions:
     def __init__(self, host: FleetRootRuntimeHost) -> None:
         self._host = host
         self._lock = Lock()
+        self._reservations: dict[str, object] = {}
         self._watchers: dict[str, Thread] = {}
         self._closing = False
         self._cancel_reviews = Event()
         self._stop = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
 
-    def occupied(self, account_id: str) -> bool:
+    def claim(self, account_id: str) -> object | None:
+        """Reserve one account before any Home preparation or model request."""
         with self._lock:
-            return account_id in self._watchers
+            if self._closing or account_id in self._reservations or account_id in self._watchers:
+                return None
+            reservation = object()
+            self._reservations[account_id] = reservation
+            return reservation
+
+    def release(self, account_id: str, reservation: object) -> None:
+        with self._lock:
+            if account_id in self._reservations and self._reservations[account_id] is reservation:
+                del self._reservations[account_id]
 
     def adopt(
         self,
         account_id: str,
+        reservation: object,
         session: _RootManagedAgentSession,
         activity: RootRuntimeActivityOwnership,
     ) -> None:
@@ -3625,7 +3637,10 @@ class _RootManagedPoolSessions:
             name="hive-managed-agent-exit",
         )
         with self._lock:
-            if self._closing or account_id in self._watchers:
+            if (
+                self._closing or account_id in self._watchers
+                or account_id not in self._reservations or self._reservations[account_id] is not reservation
+            ):
                 _fail("root_agent_managed_session_unavailable")
             self._watchers[account_id] = watcher
             try:
@@ -3633,6 +3648,7 @@ class _RootManagedPoolSessions:
             except BaseException:
                 del self._watchers[account_id]
                 raise
+            del self._reservations[account_id]
 
     def _watch(
         self,
@@ -5529,11 +5545,14 @@ class HomeBrokerControlService(dbus.service.Object):
             for plan in initial:
                 if review is not None and review.agent_id != plan.request.agent_id:
                     continue
-                if sessions.occupied(plan.request.account_id):
+                account_id = plan.request.account_id
+                account_reservation = sessions.claim(account_id)
+                if account_reservation is None:
                     continue
-                require_current()
-                activity = self._host.begin_lease_or_reservation()
+                activity = None
                 try:
+                    require_current()
+                    activity = self._host.begin_lease_or_reservation()
                     with reserve(plan, proof.repository_id, deadline) as source:
                         if source is None:
                             continue
@@ -5676,7 +5695,7 @@ class HomeBrokerControlService(dbus.service.Object):
                                     )
 
                                 session.collect_review = collect_review
-                            sessions.adopt(plan.request.account_id, session, principal)
+                            sessions.adopt(account_id, account_reservation, session, principal)
                             adopted = True
                             return True
                         finally:
@@ -5685,7 +5704,9 @@ class HomeBrokerControlService(dbus.service.Object):
                                     session.close()
                                 self._host.end_principal_or_agent(principal)
                 finally:
-                    self._host.end_lease_or_reservation(activity)
+                    if activity is not None:
+                        self._host.end_lease_or_reservation(activity)
+                    sessions.release(account_id, account_reservation)
             return False
 
         try:

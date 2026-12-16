@@ -3867,6 +3867,11 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
     host = reconciled_host()
     activity = host.begin_principal_or_agent()
     sessions = system_bus._RootManagedPoolSessions(host)
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        claims = tuple(pool.map(sessions.claim, ("account", "account")))
+    (reservation,) = (claim for claim in claims if claim is not None)
+    sessions.release("account", object())
+    assert sessions.claim("account") is None
     closed = []
     with (
         subprocess.Popen(
@@ -3901,8 +3906,10 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
             network.callback(close_network)
             session.retain_launch_resources(network)
         try:
-            sessions.adopt("account", session, activity)
-            assert sessions.occupied("account") and not closed
+            with pytest.raises(system_bus.RootSystemBusError, match="root_agent_managed_session_unavailable"):
+                sessions.adopt("account", object(), session, activity)
+            sessions.adopt("account", reservation, session, activity)
+            assert sessions.claim("account") is None and not closed
             assert host.snapshot().active_principals_or_agents == 1
             if exit_first:
                 watcher = sessions._watchers["account"]
@@ -3912,7 +3919,7 @@ def test_managed_pool_releases_channel_and_network_when_its_owner_ends(
                 assert not watcher.is_alive()
             else:
                 sessions.close()
-            assert sessions.occupied("account") is network_failure
+            assert ("account" in sessions._watchers) is network_failure
             assert host.snapshot().active_principals_or_agents == int(network_failure)
             assert closed == [-1] and peer.recv(1) == b""
             if network_failure:
