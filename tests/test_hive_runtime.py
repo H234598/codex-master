@@ -1,3 +1,4 @@
+from collections.abc import Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -7,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
 import the_hive.usage_snapshot as usage_snapshot
 from the_hive.hive.config import (
     load_agent_class_catalog,
@@ -109,27 +111,41 @@ def snapshot_bundle(tmp_path: Path):
     return snapshot, config
 
 
+@pytest.fixture
+def protected_runtime_owner(tmp_path: Path) -> Iterator[tuple[OwnerFixture, dict[str, Path]]]:
+    owner = create_owner_fixture(tmp_path, open_initial=False)
+    roots = {
+        row["repo_id"]: Path(row["project_container"]) / "repo"
+        for row in owner.config.repositories
+    }
+    with owner.bindings():
+        yield owner, roots
+
+
 def test_snapshot_composer_pins_digest_and_reuses_immutable_classes(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, protected_runtime_owner
 ) -> None:
-    snapshot, config = snapshot_bundle(tmp_path)
-    monkeypatch.setattr(
-        Path,
-        "read_bytes",
-        lambda _: (_ for _ in ()).throw(AssertionError("composer_read")),
-    )
-    runtime = _compose_hive_runtime_from_catalog_snapshot(
-        config,
+    snapshot, _ = snapshot_bundle(tmp_path)
+    owner, roots = protected_runtime_owner
+    read_bytes = Path.read_bytes
+
+    def reject_catalog_reread(path: Path) -> bytes:
+        assert path != tmp_path / "classes.json", "composer reread the snapshot catalog"
+        return read_bytes(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reject_catalog_reread)
+    with _compose_hive_runtime_from_catalog_snapshot(
+        owner.config,
         snapshot,
-        repository_roots={"repo-one": repo(tmp_path)},
+        repository_roots=roots,
         state_root=tmp_path / "state",
         expected_catalog_digest=snapshot.digest,
         materialize_principals=True,
         now=lambda: NOW,
-    )
-    assert runtime.catalog_digest == snapshot.digest
-    assert runtime.classes is snapshot.classes
-    assert isinstance(runtime.events, HiveEventStore)
+    ) as runtime:
+        assert runtime.catalog_digest == snapshot.digest
+        assert runtime.classes is snapshot.classes
+        assert isinstance(runtime.events, HiveEventStore)
 
 
 def test_snapshot_composer_rejects_digest_mismatch_type_length_and_case(
@@ -187,65 +203,63 @@ def test_snapshot_composer_rejects_invalid_snapshot_without_public_secret(
 
 
 def test_runtime_materializes_and_reloads_exact_authoritative_principal_set(
-    tmp_path: Path,
+    tmp_path: Path, protected_runtime_owner,
 ) -> None:
-    classes, config = config_bundle()
-    roots = {"repo-one": repo(tmp_path)}
+    owner, roots = protected_runtime_owner
 
-    created = build_hive_runtime(
-        config,
-        classes,
+    with build_hive_runtime(
+        owner.config,
+        owner.classes,
         repository_roots=roots,
         state_root=tmp_path / "state",
         materialize_principals=True,
         now=lambda: NOW,
-    )
-    assert created.public_status() == {
-        "schema_version": 1,
-        "mode": "enforced",
-        "principal_count": 2,
-        "repository_count": 1,
-        "feature_flags": {
-            "sp0_passive": False,
-            "sp1_deadline": False,
-            "sp2_secondary_model": False,
-            "sp3_fairness": False,
-        },
-        "raw_output": "not_returned",
-    }
-    assert created.repositories.validate("repo-one").allowed is True
+    ) as created:
+        assert created.public_status() == {
+            "schema_version": 1,
+            "mode": "enforced",
+            "principal_count": 2,
+            "repository_count": 1,
+            "feature_flags": {
+                "sp0_passive": False,
+                "sp1_deadline": False,
+                "sp2_secondary_model": False,
+                "sp3_fairness": False,
+            },
+            "raw_output": "not_returned",
+        }
+        assert created.repositories.validate("repo-one").allowed is True
 
-    reloaded = build_hive_runtime(
-        config,
-        classes,
+    with build_hive_runtime(
+        owner.config,
+        owner.classes,
         repository_roots=roots,
         state_root=tmp_path / "state",
         now=lambda: NOW,
-    )
-    assert [item.principal_id for item in reloaded.principals.list()] == [
-        "godbee-main",
-        "queen-repo-one",
-    ]
+    ) as reloaded:
+        assert [item.principal_id for item in reloaded.principals.list()] == [
+            "godbee-main",
+            "queen-repo-one",
+        ]
 
 
 def test_runtime_requires_explicit_materialization_and_rejects_root_mismatch(
-    tmp_path: Path,
+    tmp_path: Path, protected_runtime_owner,
 ) -> None:
-    classes, config = config_bundle()
-    roots = {"repo-one": repo(tmp_path)}
+    owner, roots = protected_runtime_owner
 
     with pytest.raises(HiveRuntimeError, match="hive_principal_set_mismatch"):
         build_hive_runtime(
-            config,
-            classes,
+            owner.config,
+            owner.classes,
             repository_roots=roots,
             state_root=tmp_path / "state",
             now=lambda: NOW,
         )
     with pytest.raises(HiveRuntimeError, match="repository_root_set_mismatch"):
         build_hive_runtime(
-            config,
-            classes,
+            owner.config,
+            owner.classes,
             repository_roots={},
             state_root=tmp_path / "other-state",
             materialize_principals=True,
@@ -253,17 +267,30 @@ def test_runtime_requires_explicit_materialization_and_rejects_root_mismatch(
         )
 
 
-def test_runtime_rejects_principal_state_drift(tmp_path: Path) -> None:
+def test_legacy_config_cannot_activate_a_runtime(tmp_path: Path) -> None:
     classes, config = config_bundle()
-    roots = {"repo-one": repo(tmp_path)}
+    state_root = tmp_path / "state"
+    with pytest.raises(HiveRuntimeError, match="runtime_protection_migration_required"):
+        build_hive_runtime(
+            config,
+            classes,
+            repository_roots={"repo-one": repo(tmp_path)},
+            state_root=state_root,
+            materialize_principals=True,
+        )
+    assert not state_root.exists()
+
+
+def test_runtime_rejects_principal_state_drift(tmp_path: Path, protected_runtime_owner) -> None:
+    owner, roots = protected_runtime_owner
     build_hive_runtime(
-        config,
-        classes,
+        owner.config,
+        owner.classes,
         repository_roots=roots,
         state_root=tmp_path / "state",
         materialize_principals=True,
         now=lambda: NOW,
-    )
+    ).close()
     state_file = tmp_path / "state" / "principals.json"
     payload = state_file.read_text(encoding="utf-8").replace(
         "queen-repo-one", "queen-drifted"
@@ -274,8 +301,8 @@ def test_runtime_rejects_principal_state_drift(tmp_path: Path) -> None:
         match="hive_principal_state_invalid|hive_principal_set_mismatch",
     ):
         build_hive_runtime(
-            config,
-            classes,
+            owner.config,
+            owner.classes,
             repository_roots=roots,
             state_root=tmp_path / "state",
             now=lambda: NOW,
@@ -283,30 +310,30 @@ def test_runtime_rejects_principal_state_drift(tmp_path: Path) -> None:
 
 
 def test_server_factory_accepts_one_bundle_and_rejects_split_authority_state(
-    tmp_path: Path,
+    tmp_path: Path, protected_runtime_owner,
 ) -> None:
-    classes, config = config_bundle()
-    bundle = build_hive_runtime(
-        config,
-        classes,
-        repository_roots={"repo-one": repo(tmp_path)},
+    owner, roots = protected_runtime_owner
+    with build_hive_runtime(
+        owner.config,
+        owner.classes,
+        repository_roots=roots,
         state_root=tmp_path / "state",
         materialize_principals=True,
         now=lambda: NOW,
-    )
-    assert (
-        build_server_admission_runtime(
-            hive_runtime=bundle,
-            pool_authority_reader=unused_pool_authority_reader,
+    ) as bundle:
+        assert (
+            build_server_admission_runtime(
+                hive_runtime=bundle,
+                pool_authority_reader=unused_pool_authority_reader,
+            )
+            is not None
         )
-        is not None
-    )
-    with pytest.raises(AgentError, match="conflicting_repository_runtime"):
-        build_server_admission_runtime(
-            hive_runtime=bundle,
-            repository_registry=RepositoryRegistry(()),
-            pool_authority_reader=unused_pool_authority_reader,
-        )
+        with pytest.raises(AgentError, match="conflicting_repository_runtime"):
+            build_server_admission_runtime(
+                hive_runtime=bundle,
+                repository_registry=RepositoryRegistry(()),
+                pool_authority_reader=unused_pool_authority_reader,
+            )
 
 
 def test_runtime_evidence_is_read_only_and_data_sparse_when_state_is_missing(
@@ -385,24 +412,23 @@ def test_runtime_evidence_returns_schema_complete_fail_closed_dto_for_bad_inputs
 
 
 def test_runtime_evidence_reuses_read_only_assembled_runtime_without_materializing_state(
-    tmp_path: Path,
+    tmp_path: Path, protected_runtime_owner,
 ) -> None:
-    classes, config = config_bundle()
-    roots = {"repo-one": repo(tmp_path)}
+    owner, roots = protected_runtime_owner
     state_root = tmp_path / "state"
     build_hive_runtime(
-        config,
-        classes,
+        owner.config,
+        owner.classes,
         repository_roots=roots,
         state_root=state_root,
         materialize_principals=True,
         now=lambda: NOW,
-    )
+    ).close()
     before = (state_root / "principals.json").read_bytes()
 
     evidence = read_hive_runtime_evidence(
         catalog_path=ROOT / "tests/fixtures/hive/classes-valid.json",
-        config_path=ROOT / "tests/fixtures/hive/hive-enforced-valid.json",
+        config_path=tmp_path / "config.json",
         state_root=state_root,
         repository_roots=roots,
         now=lambda: NOW,
@@ -417,25 +443,24 @@ def test_runtime_evidence_reuses_read_only_assembled_runtime_without_materializi
 
 
 def test_runtime_evidence_fails_closed_for_untrusted_principal_state(
-    tmp_path: Path,
+    tmp_path: Path, protected_runtime_owner,
 ) -> None:
-    classes, config = config_bundle()
-    roots = {"repo-one": repo(tmp_path)}
+    owner, roots = protected_runtime_owner
     state_root = tmp_path / "state"
     build_hive_runtime(
-        config,
-        classes,
+        owner.config,
+        owner.classes,
         repository_roots=roots,
         state_root=state_root,
         materialize_principals=True,
         now=lambda: NOW,
-    )
+    ).close()
     principal_state = state_root / "principals.json"
     principal_state.chmod(0o644)
 
     evidence = read_hive_runtime_evidence(
         catalog_path=ROOT / "tests/fixtures/hive/classes-valid.json",
-        config_path=ROOT / "tests/fixtures/hive/hive-enforced-valid.json",
+        config_path=tmp_path / "config.json",
         state_root=state_root,
         repository_roots=roots,
         now=lambda: NOW,
