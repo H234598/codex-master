@@ -86,6 +86,16 @@ def test_v2_broker_only_observes_cgroup_directory_identity() -> None:
     }
 
 
+def test_v2_review_projection_is_a_read_only_agent_type() -> None:
+    project = "the_hive_review_project_t"
+    rules = {rule for rule in _rules() if rule[1] == project}
+    assert rules == {
+        *((AGENT, project, "dir", permission) for permission in ("getattr", "open", "read", "search")),
+        *((AGENT, project, "file", permission) for permission in ("getattr", "map", "open", "read")),
+    }
+    assert project not in POLICY.with_suffix(".fc").read_text()
+
+
 def test_v2_broker_rechecks_installed_unit_files_and_gateway_without_execution() -> (
     None
 ):
