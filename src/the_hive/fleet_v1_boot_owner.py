@@ -26,7 +26,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1, _WorkerHomeNotPublished
+from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1, _WorkerHomeLeaseEnded, _WorkerHomeNotPublished
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     _REGISTRY_PATH,
@@ -1817,6 +1817,10 @@ def remote_worker_home_port(
             ):
                 root._fail("root_worker_home_scope_unverified")
             verify()
+            try:
+                held.close()
+            except AllocationDenied as error:
+                raise _WorkerHomeLeaseEnded(committed) from error
             return committed
 
     def cleanup(ticket: WorkerSpawnTicketV2, committed: object) -> None:

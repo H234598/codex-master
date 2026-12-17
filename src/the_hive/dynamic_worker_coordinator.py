@@ -51,6 +51,14 @@ class _WorkerHomeNotPublished(ValueError):
     """The Home owner confirmed rejection before publishing the reserved Home."""
 
 
+class _WorkerHomeLeaseEnded(ValueError):
+    """The Home owner confirmed publication before the broker could close the lease check."""
+
+    def __init__(self, home_receipt: object) -> None:
+        super().__init__("Worker Home publication confirmed after lease denial")
+        self.home_receipt = home_receipt
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _DynamicWorkerAllocationPortV1(_RedactedNonSerializable):
     issue: Callable[
@@ -495,6 +503,9 @@ def coordinate_dynamic_worker_pre_start(
             )
         except _WorkerHomeNotPublished:
             object.__setattr__(attempt, "home_rejected_before_publication", True)
+            raise
+        except _WorkerHomeLeaseEnded as error:
+            object.__setattr__(attempt, "home_receipt", error.home_receipt)
             raise
         except Exception as exc:
             quarantine_dynamic_worker_unknown_or_started(

@@ -50,6 +50,10 @@ from the_hive.worker_spawn_ledger import (
 
 
 FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
+    "the_hive.dynamic_worker_coordinator._WorkerHomeLeaseEnded.__init__": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_published_home_is_cleaned_if_lease_ends_before_broker_confirmation"
+    ),
     "the_hive.dynamic_worker_coordinator.coordinate_dynamic_worker_pre_start": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_coordinate_dynamic_worker_pre_start_orders_bindings_intent_home_and_single_reserve_cas"
@@ -784,6 +788,24 @@ def test_confirmed_home_rejection_releases_fresh_lease_without_terminal_capsule(
     assert harness.adapter.releases == 1
     assert harness.registry.cas_calls == 0
     assert harness.home_cleanup_calls == 0
+
+
+def test_published_home_is_cleaned_if_lease_ends_before_broker_confirmation() -> None:
+    harness = _build_harness()
+    commit = harness.home_port.commit
+
+    def publish_then_lose_lease(*args):
+        raise harness.module._WorkerHomeLeaseEnded(commit(*args))
+
+    object.__setattr__(harness.home_port, "commit", publish_then_lose_lease)
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is SpawnPhase.ROLLED_BACK
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert harness.home_cleanup_calls == 1
+    assert harness.adapter.releases == 1
+    assert harness.registry.cas_calls == 0
 
 
 def test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry() -> (

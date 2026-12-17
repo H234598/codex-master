@@ -772,6 +772,19 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: receipt.encode())
         assert remote.commit(current, identity, reservation) == receipt
         assert not held
+
+        @contextmanager
+        def reserve_until_publication(*args):
+            with reserve(*args) as binding:
+                yield binding
+                raise boot.AllocationDenied("runtime account allocation denied")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(provider, "lease_account_binding", reserve_until_publication)
+            with pytest.raises(boot._WorkerHomeLeaseEnded) as rejected:
+                remote.commit(current, identity, reservation)
+            assert rejected.value.home_receipt == receipt
+        assert not held
         return original(current, projection, reservation)
 
     object.__setattr__(harness.home_port, "commit", check_home_order)
