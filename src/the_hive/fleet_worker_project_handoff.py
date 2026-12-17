@@ -26,6 +26,7 @@ _MAX_HOME_BYTES = 8192
 _HOME_FRAME = b"H"
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
+ROOT_WORKER_PROJECT_SOCKET = Path("/run/the-hive/worker-project-owner.sock")
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 _OWNER_FILE_CONTEXT = b"system_u:object_r:the_hive_worker_owner_socket_t:s0"
 _OWNER_PEER_CONTEXT = b"system_u:object_r:the_hive_worker_owner_peer_t:s0"

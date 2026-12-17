@@ -2321,17 +2321,23 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             return prepared
 
         with monkeypatch.context() as scoped:
+            @contextmanager
+            def project_receiver(*, deadline_ns):
+                assert deadline_ns == 500
+                yield receiver, 42
+
+            scoped.setattr(root, "_lease_worker_project_receiver", project_receiver)
             scoped.setattr(boot_owner, "_encode_worker_project_home", lambda _binding, _home: b"owner home pin")
             scoped.setattr(root, "send_worker_project_handoff", send)
             scoped.setattr(root, "receive_worker_project_prepared", receive)
             scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)
             options = dict(binding=binding, host=host, runner_units=runner_units, deadline_ns=500)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
-                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, permission_bytes, **options)
+                proof.handoff_project(replace(bound_use, assignment_id="other"), 41, permission_bytes, **options)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
-                proof.handoff_project(receiver, bound_use, 41, 42, b"wrong plan", **options)
+                proof.handoff_project(bound_use, 41, b"wrong plan", **options)
             assert not forwarded
-            assert proof.handoff_project(receiver, bound_use, 41, 42, permission_bytes, **options) is prepared
+            assert proof.handoff_project(bound_use, 41, permission_bytes, **options) is prepared
             assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity
@@ -2438,6 +2444,75 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
                 assert calls == ["launch", "bind", "adopt"]
         finally:
             host.end_principal_or_agent(handoff["activity"])
+
+
+@pytest.mark.parametrize("mode", ("verified", "foreign_peer", "wrong_unit", "restarted", "restarted_after_reply"))
+def test_worker_project_receiver_matches_the_current_pid1_service(tmp_path, monkeypatch, mode):
+    root = system_bus
+    pid = os.getpid()
+    initial = root._Pid1ServiceObservation(
+        "/org/freedesktop/systemd1/unit/native", "a" * 32, pid, f"/system.slice/{root._NATIVE_MCP_UNIT}", 100,
+    )
+    observations = []
+    checked = []
+    receipts = []
+    process = root._NativePid1ProcessOperations()
+
+    def observe(unit, _deadline):
+        assert unit == root._NATIVE_MCP_UNIT
+        observations.append(unit)
+        if mode == "wrong_unit":
+            return replace(initial, control_group="/system.slice/foreign.service")
+        if (mode == "restarted" and len(observations) > 1) or (
+            mode == "restarted_after_reply" and len(observations) > 2
+        ):
+            return replace(initial, invocation_id="b" * 32)
+        return initial
+
+    def check_unit(fd, unit, expected, _deadline):
+        assert unit == root._NATIVE_MCP_UNIT and expected == initial
+        assert root.pidfs_identity(fd) == root.pidfs_identity(known_pidfd)
+        checked.append(fd)
+
+    bus = SimpleNamespace(call_blocking=lambda *_args, **_kw: ":1.3")
+    observer = SimpleNamespace(
+        _process=process, _check_owner=lambda _: None, _service=observe, _check_pidfd_unit=check_unit,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(root, "ROOT_WORKER_PROJECT_SOCKET", "project.sock")
+    monkeypatch.setattr(root._RootAgentStartAttempt, "_lease_native_system_bus", lambda: nullcontext(bus))
+    monkeypatch.setattr(root, "_Pid1StartObserver", lambda *_args: observer)
+    monkeypatch.setattr(root._ConnectedSeqpacketSocketOptions, "selinux_enforcing", lambda _options: True)
+    monkeypatch.setattr(
+        root._ConnectedSeqpacketSocketOptions, "peer_credentials",
+        lambda _options: (pid + (mode == "foreign_peer"), 0, 0),
+    )
+    monkeypatch.setattr(root, "_require_project_owner_peer", lambda _connection: None)
+    known_pidfd = os.pidfd_open(pid)
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as listener:
+            listener.bind("project.sock")
+            listener.listen(1)
+
+            def invoke():
+                with root._lease_worker_project_receiver(deadline_ns=monotonic_ns() + 2_000_000_000) as (channel, fd):
+                    assert channel.getpeername() == "project.sock"
+                    assert root.pidfs_identity(fd) == root.pidfs_identity(known_pidfd)
+                    receipts.append((channel, fd))
+
+            if mode == "verified":
+                invoke()
+                assert len(checked) == 2
+            else:
+                with pytest.raises(root.RootSystemBusError, match="root_worker_project_receiver_unverified"):
+                    invoke()
+                assert len(checked) == (1 if mode == "restarted_after_reply" else 0)
+            for channel, fd in receipts:
+                assert channel.fileno() == -1
+                with pytest.raises(OSError, match="Bad file descriptor"):
+                    os.fstat(fd)
+    finally:
+        os.close(known_pidfd)
 
 
 @pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "oversize", "permissive", "no_passcred"))

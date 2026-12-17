@@ -276,10 +276,13 @@ from the_hive.worker_spawn_ledger import (
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
+    ROOT_WORKER_PROJECT_SOCKET,
     WorkerProjectHandoff,
+    _require_project_owner_peer,
     receive_worker_project_prepared,
     send_worker_project_handoff,
 )
+from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
@@ -3571,6 +3574,47 @@ class _PreparedRootWorkerSelection:
     lease_reference: LeaseBindingReferenceV1
 
 
+@contextmanager
+def _lease_worker_project_receiver(*, deadline_ns: int) -> Iterator[tuple[socket.socket, int]]:
+    """Connect only to the project endpoint of PID1's current Native MCP service."""
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+        socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection,
+    ):
+        sender = bus.call_blocking(
+            _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s", (_SYSTEMD_NAME,),
+            timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+        )
+        observer = _Pid1StartObserver(bus, str(sender), None, None)
+
+        def observe_service() -> _Pid1ServiceObservation:
+            observer._check_owner(deadline_ns)
+            service = observer._service(_NATIVE_MCP_UNIT, deadline_ns)
+            if service.control_group != f"/system.slice/{_NATIVE_MCP_UNIT}":
+                _fail("root_worker_project_receiver_unverified")
+            return service
+
+        service = observe_service()
+        connection.settimeout((deadline_ns - _pid1_now(deadline_ns)) / 1e9)
+        connection.connect(str(ROOT_WORKER_PROJECT_SOCKET))
+        connection.setblocking(False)
+        options = _ConnectedSeqpacketSocketOptions(connection, observer._process)
+        if not options.selinux_enforcing() or options.peer_credentials() != (service.main_pid, 0, 0):
+            _fail("root_worker_project_receiver_unverified")
+        _require_project_owner_peer(connection)
+        with options.acquire_peer_pidfd() as pidfd:
+            def revalidate() -> None:
+                _require_control2_pidfd(pidfd, service.main_pid)
+                if observe_service() != service:
+                    _fail("root_worker_project_receiver_unverified")
+                observer._check_pidfd_unit(pidfd, _NATIVE_MCP_UNIT, service, deadline_ns)
+                _require_control2_pidfd(pidfd, service.main_pid)
+
+            revalidate()
+            yield connection, pidfd
+            revalidate()
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _ManagedWorkerStartAuthorization(_NonTransferable):
     """Local launch authority issued from the Teamleader's current Worker grant."""
@@ -3613,8 +3657,7 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             _fail("root_worker_project_start_unverified")
 
     def handoff_project(
-        self, connection: socket.socket, lease: UseLease, owner_pidfd: int,
-        receiver_pidfd: int, permission_bytes: bytes, *,
+        self, lease: UseLease, owner_pidfd: int, permission_bytes: bytes, *,
         binding: PendingStartBinding, host: FleetRootRuntimeHost,
         runner_units: RootHostParticipantBinding, deadline_ns: int,
     ) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
@@ -3636,12 +3679,13 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             _fail("root_worker_project_start_unverified")
         from the_hive.fleet_v1_boot_owner import _encode_worker_project_home
 
-        send_worker_project_handoff(
-            connection, lease, owner_pidfd, receiver_pidfd,
-            _encode_worker_project_home(binding, self._start._attempt.home_receipt),
-            permission_bytes, deadline_ns=deadline_ns,
-        )
-        raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
+        home = _encode_worker_project_home(binding, self._start._attempt.home_receipt)
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, receiver_pidfd):
+            self.require_current()
+            send_worker_project_handoff(
+                connection, lease, owner_pidfd, receiver_pidfd, home, permission_bytes, deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
         self.require_current()
         return _bind_worker_project_prepared(raw, lease, binding, host, runner_units)
 

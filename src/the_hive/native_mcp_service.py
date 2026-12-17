@@ -26,6 +26,7 @@ from the_hive.native_codex_payload import (
     verify_root_code_mode_host,
 )
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
+from the_hive.fleet_worker_project_handoff import ROOT_WORKER_PROJECT_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, _G5_CONTROLLERS, _open_witness_cgroup, _read_kernel_membership,
@@ -34,7 +35,6 @@ from the_hive.native_owner_witness import (
 from the_hive.native_witness_supervisor import NativeWitnessSupervisor
 
 ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
-ROOT_WORKER_PROJECT_SOCKET = ROOT_MCP_SOCKET.with_name("worker-project-owner.sock")
 _SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
 _SERVICE_CONFIG_MAX_BYTES = 16 * 1024
 
