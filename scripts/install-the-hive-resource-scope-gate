@@ -835,7 +835,7 @@ def _parse_uid(value: str) -> int:
 def _systemctl(*arguments: str) -> str:
     try:
         return subprocess.run(
-            (_SYSTEMCTL, "--no-pager", *arguments), check=True,
+            (_SYSTEMCTL, "--no-pager", "--no-ask-password", *arguments), check=True,
             capture_output=True, text=True, timeout=120,
             env={"PATH": "/usr/sbin:/usr/bin", "LANG": "C"},
         ).stdout

@@ -433,6 +433,23 @@ def test_root_publisher_is_atomic_and_idempotent_on_private_fixture(
     assert _publish(consumer, target_dir, gate) == "already_installed"
 
 
+def test_native_unit_manager_does_not_open_password_prompts(monkeypatch):
+    consumer = _consumer()
+
+    def run(arguments, **_options):
+        assert arguments == (
+            consumer["_SYSTEMCTL"],
+            "--no-pager",
+            "--no-ask-password",
+            "restart",
+            "the-hive-native-mcp.service",
+        )
+        return SimpleNamespace(stdout="")
+
+    monkeypatch.setattr(subprocess, "run", run)
+    assert consumer["_systemctl"]("restart", "the-hive-native-mcp.service") == ""
+
+
 @pytest.mark.parametrize("case", (
     "success", "wrong_unit_pin", "wrong_credential", "missing_payload", "wrong_gate",
     "code_mode_host", "invalid_code_mode_host", "null_code_mode_host", "unknown_payload_pin",
