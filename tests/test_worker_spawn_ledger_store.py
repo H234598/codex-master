@@ -501,7 +501,14 @@ def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_bi
         calls.append(entry.access_verifier)
         return (("native-c", observed),)
 
-    credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
+    def validate_managed_auth(entry, binding_id):
+        assert binding_id == observed.binding_id
+        calls.append(entry.access_verifier)
+
+    credentials = SimpleNamespace(
+        _qualify_openai_profile_batch=qualify, _managed_access_only_auth=validate_managed_auth,
+        _lock=nullcontext(), _require_open=lambda: None,
+    )
     monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
     monkeypatch.setattr(boot, "_lease_worker_credentials", lambda *_args: nullcontext((Path("/usage"), credentials)))
     monkeypatch.setattr(boot, "registered_worker_account_profiles", lambda _snapshot: (("native-c", "GPT1", registered.binding_id),))
@@ -509,11 +516,22 @@ def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_bi
     monkeypatch.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
     monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *_args: "GPT1")
     monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *_args: {"backend_account_id": backend})
-    assert boot.qualify_worker_gpt1(
-        SPEC, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
-        require_broker=lambda: None, deadline_ns=100,
-    ) == observed
-    assert calls == ([None, verifier] if renewed else [None])
+
+    def qualify_capacity():
+        return boot.qualify_worker_gpt1(
+            SPEC, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+            require_broker=lambda: None, deadline_ns=100,
+        )
+
+    assert qualify_capacity() == observed
+    assert calls == [None, verifier if renewed else None]
+
+    def incomplete_auth(_entry, _binding_id):
+        raise boot.CredentialAuthorityError("credential_canary_managed_auth_incomplete")
+
+    credentials._managed_access_only_auth = incomplete_auth
+    with pytest.raises(boot.CredentialAuthorityError, match="credential_canary_managed_auth_incomplete"):
+        qualify_capacity()
 
 
 @pytest.mark.parametrize("renewed", (False, True))
@@ -785,6 +803,31 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 remote.commit(current, identity, reservation)
             assert rejected.value.home_receipt == receipt
         assert not held
+
+        for reason in ("pid1_read_deadline", "root_worker_project_start_unverified"):
+            calls = 0
+
+            def verify_after_publication(ticket, projection):
+                nonlocal calls
+                verify_slot(ticket, projection)
+                calls += 1
+                if calls == 3:
+                    raise boot.root.RootSystemBusError(reason)
+
+            checked_remote = boot.remote_worker_home_port(
+                harness.ledger, provider=provider, release=SPEC,
+                require_current_slot=verify_after_publication, deadline_ns=100,
+            )
+            if reason == "pid1_read_deadline":
+                with monkeypatch.context() as expired:
+                    expired.setattr(provider, "lease_account_binding", reserve_until_publication)
+                    with pytest.raises(boot._WorkerHomeLeaseEnded) as rejected:
+                        checked_remote.commit(current, identity, reservation)
+                assert rejected.value.home_receipt == receipt
+            else:
+                with pytest.raises(boot.root.RootSystemBusError, match=reason):
+                    checked_remote.commit(current, identity, reservation)
+            assert calls == 3 and not held
         return original(current, projection, reservation)
 
     object.__setattr__(harness.home_port, "commit", check_home_order)

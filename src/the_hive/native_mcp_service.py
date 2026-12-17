@@ -235,7 +235,7 @@ def _managed_worker_project_owner(
                             release, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
                             operator_gid=account.pw_gid, require_broker=require_broker, deadline_ns=deadline,
                         )
-                    except (KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
+                    except (ImportError, KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
                         require_broker()
                     else:
                         ready += binding.binding_id.encode("ascii")

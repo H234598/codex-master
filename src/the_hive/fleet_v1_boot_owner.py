@@ -1,7 +1,7 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext, suppress
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 import fcntl
@@ -1567,10 +1567,10 @@ def qualify_worker_gpt1(
         entry = _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False)
         ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
         if qualified != registered:
-            verifier = _worker_openai_access_verifier(authority.pid1_root)
-            ((_, qualified),) = credentials._qualify_openai_profile_batch((
-                replace(entry, access_verifier=verifier),
-            ))
+            entry = replace(entry, access_verifier=_worker_openai_access_verifier(authority.pid1_root))
+        with credentials._lock:
+            credentials._require_open()
+            credentials._managed_access_only_auth(entry, qualified.binding_id)
         require_broker()
         root._pid1_now(deadline_ns)
         return qualified
@@ -1816,7 +1816,14 @@ def remote_worker_home_port(
                 or committed.auth.profile != profile
             ):
                 root._fail("root_worker_home_scope_unverified")
-            verify()
+            try:
+                verify()
+            except root.RootSystemBusError as error:
+                if error.code != "pid1_read_deadline":
+                    raise
+                with suppress(AllocationDenied):
+                    held.close()
+                raise _WorkerHomeLeaseEnded(committed) from error
             try:
                 held.close()
             except AllocationDenied as error:

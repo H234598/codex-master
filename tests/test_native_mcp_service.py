@@ -22,8 +22,9 @@ class NativeMcpServiceTests(unittest.TestCase):
         for result in (None, "hmac-sha256:" + "e" * 64, ""):
             with self.subTest(gpt1_binding=result):
                 self._check_worker_capacity_guard(result)
+        self._check_worker_capacity_guard("", qualification_error=ImportError("signing module missing"))
 
-    def _check_worker_capacity_guard(self, result):
+    def _check_worker_capacity_guard(self, result, *, qualification_error=None):
         import socket
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import contextmanager, nullcontext
@@ -45,6 +46,8 @@ class NativeMcpServiceTests(unittest.TestCase):
             self.assertGreater(deadline_ns, monotonic_ns())
             require_broker()
             requests.append(release)
+            if qualification_error is not None:
+                raise qualification_error
             if not result:
                 raise broker.RootSystemBusError("root_worker_gpt1_backend_unverified")
             return broker.ProfileCredentialBinding("GPT1", result)

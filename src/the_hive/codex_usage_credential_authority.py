@@ -104,9 +104,9 @@ class _OpenAIAccessTokenVerifier:
     """Verify signed OpenAI account claims with the Root owner's public keys."""
 
     def __init__(self, jwks_fd: int) -> None:
-        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
-
         try:
+            from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
+
             metadata = _file_metadata(os.fstat(jwks_fd), 0, 0, 65536)
             raw = os.pread(jwks_fd, metadata[6] + 1, 0)
             if len(raw) != metadata[6] or _file_metadata(os.fstat(jwks_fd), 0, 0, 65536) != metadata:
@@ -129,7 +129,7 @@ class _OpenAIAccessTokenVerifier:
                 if public.key_size < 2048:
                     raise ValueError
                 keys[kid] = public
-        except (KeyError, OSError, RecursionError, TypeError, ValueError):
+        except (ImportError, KeyError, OSError, RecursionError, TypeError, ValueError):
             _fail("credential_openai_signing_keys_unverified")
         self._keys = keys
 

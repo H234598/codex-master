@@ -719,6 +719,14 @@ def _batch_entry(fleet_ref, profile_id, backend_id, canary):
     )
 
 
+def test_missing_signing_library_fails_as_unverified(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.rsa", None)
+    with pytest.raises(CredentialAuthorityError, match="credential_openai_signing_keys_unverified"):
+        authority_module._OpenAIAccessTokenVerifier(-1)
+
+
 def test_nested_signing_keys_fail_as_unverified(tmp_path, monkeypatch):
     import sys
 
