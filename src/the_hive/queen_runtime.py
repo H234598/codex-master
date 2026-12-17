@@ -741,25 +741,31 @@ class QueenRuntimeHomeManager:
                 raise ValueError("noncanonical session ID")
         except (TypeError, ValueError, AttributeError) as exc:
             raise QueenRuntimeError("queen_resume_session_invalid") from exc
-        registry = self._load_registry()
+
+        def candidates() -> dict[str, dict[str, Any]]:
+            homes = {}
+            for key, entry in self._load_registry()["homes"].items():
+                if not isinstance(entry, dict):
+                    raise QueenRuntimeError("queen_runtime_registry_invalid")
+                lease_id = entry.get("lease_id")
+                if (
+                    entry.get("state") == "active"
+                    and isinstance(lease_id, str)
+                    and lease_id.startswith("start-")
+                    and (entry.get("principal_id"), entry.get("repository_id"))
+                    == (principal_id, repository_id)
+                ):
+                    homes[key] = entry
+            return homes
+
+        homes = candidates()
         match = None
-        for key, entry in registry["homes"].items():
-            if not isinstance(entry, dict):
-                raise QueenRuntimeError("queen_runtime_registry_invalid")
-            lease_id = entry.get("lease_id")
-            if (
-                entry.get("state") != "active"
-                or not isinstance(lease_id, str)
-                or not lease_id.startswith("start-")
-                or (entry.get("principal_id"), entry.get("repository_id"))
-                != (principal_id, repository_id)
-            ):
-                continue
+        for key, entry in homes.items():
             home = self.read_prepared_start(
                 f"Queen{key}",
                 principal_id=principal_id,
                 repository_id=repository_id,
-                start_id=lease_id.removeprefix("start-"),
+                start_id=entry["lease_id"].removeprefix("start-"),
                 profile_id=entry["profile_id"],
                 owner_uid=os.geteuid(),
             )
@@ -769,7 +775,7 @@ class QueenRuntimeHomeManager:
                 if home.profile_id != profile_id:
                     raise QueenRuntimeError("queen_runtime_profile_mismatch")
                 match = home, source
-        if self._load_registry() != registry:
+        if candidates() != homes:
             raise QueenRuntimeError("queen_runtime_binding_mismatch")
         return match
 

@@ -95,14 +95,17 @@ def _queen_relay_overrides(
 
 def _queen_working_root_arguments(
     cwd: Path, registered_root: Path, *, trust: bool
-) -> list[str]:
+) -> tuple[list[str], Path | None]:
+    trusted_project = (
+        cwd if cwd == registered_root and cwd.resolve(strict=True) == cwd else None
+    )
     arguments = ["--cd", str(cwd)]
     if trust:
-        if cwd != registered_root or cwd.resolve(strict=True) != cwd:
+        if trusted_project is None:
             raise QueenRuntimeError("queen_resume_working_root_unconfirmed")
         key = json.dumps(str(cwd), ensure_ascii=False)
         arguments.extend(("-c", f'projects.{key}.trust_level="trusted"'))
-    return arguments
+    return arguments, trusted_project
 
 
 def _ensure_configuration(
@@ -260,7 +263,7 @@ def _require_resume_quiescent(source: QueenResumeSource, uid: int) -> None:
         try:
             if process.stat().st_uid != uid or not (
                 process / "comm"
-            ).read_text().lower().startswith("codex"):
+            ).read_bytes().lower().startswith(b"codex"):
                 continue
             with (process / "cmdline").open("rb") as command:
                 argv = command.read(1024 * 1024 + 1)
@@ -376,6 +379,7 @@ def supervise_prepared_queen(
     reasoning: str,
     home_manager: QueenRuntimeHomeManager | None = None,
     trust_working_root: bool = False,
+    registered_root: Path | None = None,
     owned_resume: QueenResumeSource | None = None,
     release_guard: Callable[[], AbstractContextManager[object]] = nullcontext,
 ) -> int:
@@ -416,9 +420,11 @@ def supervise_prepared_queen(
             account.pw_uid,
         )
         owner.enter_context(hold_queen_principal(runtime.principal_id))
-        working_root = _queen_working_root_arguments(
+        working_root, trusted_project = _queen_working_root_arguments(
             cwd,
-            Path(account.pw_dir) / "Projekte" / runtime.repository_id / "repo",
+            registered_root
+            if registered_root is not None
+            else Path(account.pw_dir) / "Projekte" / runtime.repository_id / "repo",
             trust=trust_working_root,
         )
         exe_fd = os.open(executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
@@ -443,7 +449,7 @@ def supervise_prepared_queen(
             _QUEEN_HOME_CONFIG,
             account.pw_uid,
             account.pw_gid,
-            trusted_project=cwd if trust_working_root else None,
+            trusted_project=trusted_project,
         )
         lease = owner.enter_context(
             authority.lease_queen_access(
@@ -776,6 +782,7 @@ def launch_registered_queen(
         held.callback(authority.close)
         binding = authority.attest(profile_id)
         held.enter_context(hold_root_native_codex(executable, digest))
+        working_root = Path(scope["working_root"])
         return supervise_prepared_queen(
             runtime,
             authority,
@@ -785,7 +792,8 @@ def launch_registered_queen(
             release_root=release_root,
             release_generation=stage.name,
             release_manifest=generation.manifest_digest,
-            cwd=Path(scope["working_root"]),
+            cwd=working_root,
+            registered_root=working_root,
             terminal=terminal,
             model=model,
             reasoning=reasoning,

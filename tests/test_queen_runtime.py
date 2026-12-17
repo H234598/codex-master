@@ -169,6 +169,10 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
         )
         assert (tmp_path / "config.toml").read_bytes() == tui_config
         project = tmp_path / "repo"
+        project.mkdir()
+        _, trusted_project = queen_launch._queen_working_root_arguments(
+            project, project, trust=False
+        )
         project_config = (
             tui_config + f'\n[projects."{project}"]\ntrust_level = "trusted"\n'.encode()
         )
@@ -178,7 +182,7 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
             config,
             os.geteuid(),
             os.getegid(),
-            trusted_project=project,
+            trusted_project=trusted_project,
         )
         default_tier_config = (
             config + b'\nservice_tier = "default"\n' + project_config[len(config) :]
@@ -234,20 +238,30 @@ def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_regist
 ):
     project = tmp_path / "Hive project" / "repo"
     project.mkdir(parents=True)
-    args = queen_launch._queen_working_root_arguments(project, project, trust=True)
+    args, trusted_project = queen_launch._queen_working_root_arguments(
+        project, project, trust=True
+    )
+    assert trusted_project == project
     assert args[:3] == ["--cd", str(project), "-c"]
     assert tomllib.loads(args[3]) == {
         "projects": {str(project): {"trust_level": "trusted"}}
     }
     assert queen_launch._queen_working_root_arguments(
+        project, project, trust=False
+    ) == (["--cd", str(project)], project)
+    assert queen_launch._queen_working_root_arguments(
         tmp_path, project, trust=False
-    ) == ["--cd", str(tmp_path)]
+    ) == (["--cd", str(tmp_path)], None)
     with pytest.raises(
         QueenRuntimeError, match="queen_resume_working_root_unconfirmed"
     ):
         queen_launch._queen_working_root_arguments(tmp_path, project, trust=True)
     alias = tmp_path / "alias"
     alias.symlink_to(project, target_is_directory=True)
+    assert queen_launch._queen_working_root_arguments(alias, alias, trust=False) == (
+        ["--cd", str(alias)],
+        None,
+    )
     with pytest.raises(
         QueenRuntimeError, match="queen_resume_working_root_unconfirmed"
     ):
@@ -1032,6 +1046,56 @@ def test_starter_prepares_a_fresh_home_bound_to_one_start_request(
     }
 
 
+@pytest.mark.parametrize("concurrent_principal", ("other-queen", "queen-1"))
+def test_owned_resume_revalidates_only_its_candidate_homes(
+    tmp_path, monkeypatch, concurrent_principal
+):
+    owner = manager(tmp_path)
+    home = owner.materialize(
+        principal_id="queen-1",
+        repository_id="repo",
+        lease_id="start-019b2a1c-2236-7d70-8519-57851144d16c",
+        fence="fence",
+        generation=1,
+        profile_id="GPT1",
+    )
+    session_id = "019b2a1c-2236-7d70-8519-57851144d16d"
+    date = home.codex_home / "sessions/2026/12/16"
+    date.mkdir(parents=True)
+    transcript = date / f"rollout-fixture-{session_id}.jsonl"
+    transcript.write_text("fixture", encoding="utf-8")
+    scan = queen_runtime._queen_resume_candidates
+
+    def scan_with_concurrent_home(*args):
+        found = scan(*args)
+        owner.materialize(
+            principal_id=concurrent_principal,
+            repository_id="repo",
+            lease_id="start-019b2a1c-2236-7d70-8519-57851144d16e",
+            fence="fence",
+            generation=1,
+            profile_id="GPT1",
+        )
+        return found
+
+    monkeypatch.setattr(
+        queen_runtime, "_queen_resume_candidates", scan_with_concurrent_home
+    )
+    scope = dict(
+        principal_id="queen-1",
+        repository_id="repo",
+        profile_id="GPT1",
+        session_id=session_id,
+    )
+    if concurrent_principal == "queen-1":
+        with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
+            owner.find_owned_resume(**scope)
+    else:
+        found, source = owner.find_owned_resume(**scope)
+        assert found == home
+        assert source.path == transcript
+
+
 def test_starter_launch_can_request_home_preparation_from_the_root_operator(
     monkeypatch, capsys
 ):
@@ -1109,10 +1173,13 @@ def test_queen_resume_refuses_a_live_codex_holding_a_transcript_alias(
     ):
         original_iterdir = Path.iterdir
         proc = Path("/proc")
+        unrelated = tmp_path / "17"
+        unrelated.mkdir()
+        (unrelated / "comm").write_bytes(b"background-\xff\n")
         monkeypatch.setattr(
             Path,
             "iterdir",
-            lambda path: iter([proc / str(process.pid)])
+            lambda path: iter([unrelated, proc / str(process.pid)])
             if path == proc
             else original_iterdir(path),
         )
