@@ -285,6 +285,9 @@ from the_hive.fleet_worker_project_handoff import (
     send_worker_home_request,
     send_worker_project_handoff,
 )
+from the_hive.fleet_worker_order_ingress import (
+    WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
+)
 from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
@@ -4015,6 +4018,15 @@ def _require_worker_family_exit(session: _RootManagedAgentSession, stop: int) ->
     raise RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _AcceptedWorkerOrder:
+    order: TeamleadWorkerOrder
+    runtime_teamlead_id: str
+    peer: GatewaySocketPeer
+    pidfd: int
+    owner: _RootManagedPoolSessions
+
+
 class _RootManagedPoolSessions:
     """Keep the Root reservation through process exit or broker shutdown."""
 
@@ -4049,8 +4061,8 @@ class _RootManagedPoolSessions:
 
     @contextmanager
     def lease_worker_order(
-        self, connection: socket.socket, teamlead_id: str, *, deadline_ns: int,
-    ) -> Iterator[tuple[bytes, GatewaySocketPeer, int]]:
+        self, connection: socket.socket, teamlead_id: str | None, *, deadline_ns: int,
+    ) -> Iterator[_AcceptedWorkerOrder]:
         """Receive one order from the original kernel peer and hold it through launch."""
         with ExitStack() as held:
             try:
@@ -4066,14 +4078,37 @@ class _RootManagedPoolSessions:
                 pidfd = held.enter_context(options.acquire_peer_pidfd())
                 peer = GatewaySocketPeer(*credentials, *pidfs_identity(pidfd))
 
+                if teamlead_id is None:
+                    teamlead_id = self._identify_worker_order_teamlead(peer, pidfd)
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
-                order = _receive_gateway_peer_packet(
+                payload = _receive_gateway_peer_packet(
                     connection, peer, pidfd, deadline_ns, limit=TEAMLEAD_WORKER_ORDER_MAX_BYTES,
                 )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
+                order = TeamleadWorkerOrder.decode(payload)
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
-            yield order, peer, pidfd
+            yield _AcceptedWorkerOrder(order, teamlead_id, peer, pidfd, self)
+
+    def _identify_worker_order_teamlead(self, peer: GatewaySocketPeer, pidfd: int) -> str:
+        """Find the adopted Teamleiterin from kernel identity before reading the order."""
+        require_gateway_socket_peer(peer)
+        _require_control2_pidfd(pidfd, peer.pid)
+        process = _NativePid1ProcessOperations()
+        with process.lease_proc_root() as proc_root, process.lease_proc_pid(proc_root, peer.pid) as proc:
+            origin = process.read_pid1_start_proc(proc)
+        with self._lock:
+            matches = [
+                identity.agent_id
+                for _, session in self._watchers.values()
+                if (identity := session.teamlead_identity) is not None
+                and session.teamlead_scope is not None
+                and (session.process.agent_uid, session.process.agent_gid) == (peer.uid, peer.gid)
+                and origin.cgroup_path == f"/system.slice/{session.process.unit_name}"
+            ]
+            if self._closing or len(matches) != 1:
+                _fail("root_worker_requester_unverified")
+        return matches[0]
 
     def require_teamlead_origin(self, teamlead_id: str, peer: GatewaySocketPeer, pidfd: int) -> tuple[str, str] | None:
         """Bind the origin of a Worker order to the live Teamleader's native unit."""
@@ -4561,8 +4596,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
             return self._released
 
     def start_worker(
-        self, teamlead: VerifiedPrincipalV2 | None, *,
-        request_socket: socket.socket, deadline_ns: int,
+        self, teamlead: VerifiedPrincipalV2 | None = None, *,
+        request_socket: socket.socket | None = None, accepted_order: _AcceptedWorkerOrder | None = None,
+        deadline_ns: int,
         dispatcher: HiveWorkDispatcher, authority: AuthorityEngine,
         resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
         delegable_classes: frozenset[str],
@@ -4581,28 +4617,40 @@ class _RootWorkerUsageProvider(_NonTransferable):
         """Check the order's socket before claiming or reserving any Worker resources."""
         if (
             not all(map(callable, (resolve, prepare, launch, bind_use, finish_use)))
-            or (runtime_teamlead_id is None and type(teamlead) is not VerifiedPrincipalV2)
-            or (runtime_teamlead_id is not None and (
-                teamlead is not None or not isinstance(runtime_teamlead_id, str)
+            or (request_socket is None) == (accepted_order is None)
+            or (teamlead is not None and (
+                type(teamlead) is not VerifiedPrincipalV2 or runtime_teamlead_id is not None
+            ))
+            or (teamlead is None and (
+                (runtime_teamlead_id is not None and not isinstance(runtime_teamlead_id, str))
                 or type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine
             ))
         ):
             _fail("root_worker_project_start_unverified")
-        source_id = teamlead.principal_id if runtime_teamlead_id is None else runtime_teamlead_id
-        with self._sessions.lease_worker_order(request_socket, source_id, deadline_ns=deadline_ns) as (
-            payload, origin, origin_pidfd,
-        ):
-            order = TeamleadWorkerOrder.decode(payload)
-            if runtime_teamlead_id is not None:
+        expected_source = teamlead.principal_id if teamlead is not None else runtime_teamlead_id
+        dispatched = teamlead is None
+        with (
+            self._sessions.lease_worker_order(request_socket, expected_source, deadline_ns=deadline_ns)
+            if accepted_order is None else nullcontext(accepted_order)
+        ) as request:
+            if (
+                type(request) is not _AcceptedWorkerOrder
+                or request.owner is not self._sessions
+                or (expected_source is not None and request.runtime_teamlead_id != expected_source)
+            ):
+                _fail("root_worker_requester_unverified")
+            source_id, order = request.runtime_teamlead_id, request.order
+            origin, origin_pidfd = request.peer, request.pidfd
+            if dispatched:
+                scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
                 workpackage = dispatcher.leadership_workpackage(
                     workpackage_id=order.work_package_id, expected_version=order.expected_version,
                 )
-                scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
                 teamlead = self._worker_dispatch_teamlead(source_id, authority, order, workpackage, scope)
 
             def require_requester() -> None:
                 current_scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
-                if runtime_teamlead_id is None:
+                if not dispatched:
                     if current_scope is not None:
                         _fail("root_worker_requester_unverified")
                 elif (
@@ -6655,6 +6703,80 @@ class HomeBrokerControlService(dbus.service.Object):
         if not self._active:
             _fail("service_stale")
         self._loop.run()
+
+    @contextmanager
+    def lease_worker_order_ingress(
+        self, runtime_fd: int, broker_group: int, sessions: _RootManagedPoolSessions,
+        dispatch: Callable[[_AcceptedWorkerOrder, int], dict[str, str]],
+    ) -> Iterator[None]:
+        """Serve orders alongside the regular control loop using the existing broker process."""
+        from the_hive.native_mcp_service import _root_service_listener
+
+        parent = os.fstat(runtime_fd)
+        if (
+            not self._active
+            or not self._control2_only
+            or sessions._host is not self._host
+            or (parent.st_uid, parent.st_gid, parent.st_mode) != (0, broker_group, stat.S_IFDIR | 0o750)
+            or not os.path.samestat(parent, WORKER_ORDER_SOCKET.parent.lstat())
+            or not callable(dispatch)
+        ):
+            _fail("root_worker_requester_unverified")
+        cancelled = Event()
+        pending: Future | None = None
+
+        def handle(connection: socket.socket, deadline: int) -> None:
+            with connection:
+                try:
+                    with sessions.lease_worker_order(connection, None, deadline_ns=deadline) as request:
+                        if cancelled.is_set():
+                            return
+                        outcome = dispatch(request, deadline)
+                        send_worker_order_result(connection, request.pidfd, outcome["status"], deadline_ns=deadline)
+                except Exception as error:
+                    _report_control2_failure(error)
+
+        def accept(listener: socket.socket, condition: GLib.IOCondition) -> bool:
+            nonlocal pending
+            if cancelled.is_set() or condition != GLib.IO_IN:
+                return False
+            try:
+                connection, _ = listener.accept()
+            except BlockingIOError:
+                return True
+            except OSError as error:
+                _report_control2_failure(error)
+                return False
+            if pending is not None and not pending.done():
+                connection.close()
+                return True
+            connection.setblocking(False)
+            pending = worker.submit(handle, connection, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+            return True
+
+        with (
+            _root_service_listener(WORKER_ORDER_SOCKET, gid=broker_group, witness=True,
+                                   socket_type=socket.SOCK_SEQPACKET) as listener,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-order") as worker,
+        ):
+            if (
+                os.getxattr(WORKER_ORDER_SOCKET, "security.selinux", follow_symlinks=False).rstrip(b"\0")
+                != WORKER_ORDER_SOCKET_CONTEXT
+                or not os.path.samestat(parent, WORKER_ORDER_SOCKET.parent.lstat())
+            ):
+                _fail("root_worker_requester_unverified")
+            listener.setblocking(False)
+            watch = GLib.io_add_watch(
+                listener.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP,
+                lambda _fd, condition: accept(listener, condition),
+            )
+            try:
+                yield
+            finally:
+                cancelled.set()
+                source = GLib.MainContext.default().find_source_by_id(watch)
+                if source is not None:
+                    source.destroy()
 
     def run_regular_v1_pool_starts(
         self,

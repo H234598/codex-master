@@ -231,10 +231,11 @@ allow the_hive_agent_t the_hive_home_broker_t:fd use;
 
 # The broker uses its own socket domain for both activation and native stdio.
 type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_stdio_t "v1-stdio.sock";
+type_transition the_hive_home_broker_t the_hive_home_broker_runtime_t:sock_file the_hive_home_broker_stdio_t "worker-order.sock";
 # The boot owner opens and synchronizes this directory for atomic credentials.
 allow the_hive_home_broker_t the_hive_home_broker_runtime_t:dir { add_name getattr open read remove_name search write };
-allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink };
-allow the_hive_home_broker_t self:unix_stream_socket { accept bind create getattr getopt listen read setopt shutdown write };
+allow the_hive_home_broker_t the_hive_home_broker_stdio_t:sock_file { create getattr setattr unlink write };
+allow the_hive_home_broker_t self:unix_stream_socket { accept bind connect connectto create getattr getopt listen read setopt shutdown write };
 allow the_hive_agent_t the_hive_home_broker_stdio_t:sock_file write;
 allow the_hive_agent_t the_hive_home_broker_t:unix_stream_socket connectto;
 

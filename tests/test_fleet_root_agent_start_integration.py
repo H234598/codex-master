@@ -2223,7 +2223,6 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     dispatcher, authority, package = object(), object(), object()
     claimed = False
     order = root.TeamleadWorkerOrder("b5-3-request", "codex-master", harness.ticket.work_package_id, 7)
-    payload = json.dumps(asdict(order)).encode()
 
     def claim_order(ledger, seen_order, *, dispatcher, authority, teamlead, resolve):
         nonlocal claimed
@@ -2269,7 +2268,7 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     def lease_order(channel, teamlead_id, *, deadline_ns):
         assert channel is request_socket and deadline_ns == 500
         require_origin(teamlead_id, origin, 12)
-        yield payload, origin, 12
+        yield root._AcceptedWorkerOrder(order, teamlead_id, origin, 12, provider._sessions)
 
     provider._sessions = SimpleNamespace(
         _host=host, require_teamlead_origin=require_origin, lease_worker_order=lease_order,
@@ -2535,6 +2534,7 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
         root._NativePid1ProcessOperations, "selinux_enforcing", lambda self: mode != "permissive",
     )
     tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    order = root.TeamleadWorkerOrder("worker-request", "codex-master", "workpackage-one", 7)
     try:
         with tx, rx:
             if mode != "no_passcred":
@@ -2545,13 +2545,13 @@ def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypa
                     pass_fds=(tx.fileno(),), check=True,
                 )
             else:
-                tx.send(b"x" * 4097 if mode == "oversize" else b"worker order")
+                tx.send(b"x" * 4097 if mode == "oversize" else order.encode())
             lease = sessions.lease_worker_order(rx, principal, deadline_ns=monotonic_ns() + 1_000_000_000)
             if mode == "authorized":
-                with lease as (payload, peer, fd):
-                    assert payload == b"worker order" and peer.pid == os.getpid()
-                    assert checked == [fd, fd]
-                    assert not os.get_inheritable(fd)
+                with lease as request:
+                    assert request.order == order and request.peer.pid == os.getpid()
+                    assert checked == [request.pidfd, request.pidfd]
+                    assert not os.get_inheritable(request.pidfd)
             else:
                 with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
                     with lease:
@@ -2614,9 +2614,83 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
         else:
             assert sessions.require_teamlead_origin(requester, peer, 11) == session.teamlead_scope
             assert pidfd_reads == [(11, peer.pid), (12, post.main_process.pid)] * 2
+            assert sessions._identify_worker_order_teamlead(peer, 11) == requester
     finally:
         sessions._watchers.clear()
         sessions.close()
+
+
+def test_regular_worker_order_ingress_delivers_the_authenticated_connection(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from the_hive import fleet_worker_order_ingress as ingress
+    from the_hive import native_mcp_service
+
+    root = system_bus
+    host = reconciled_host()
+    sessions = root._RootManagedPoolSessions(host)
+    broker = SimpleNamespace(_active=True, _control2_only=True, _host=host)
+    monkeypatch.chdir(tmp_path)
+    path = Path("worker-order.sock")
+    group = os.getegid()
+    tmp_path.chmod(0o750)
+    real_fstat = os.fstat
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    info = real_fstat(parent)
+    pinned = os.stat_result((*info[:4], 0, group, *info[6:]))
+    order = root.TeamleadWorkerOrder("worker-request", "codex-master", "workpackage-one", 7)
+    principal = "tl-" + "7" * 32
+    dispatched = []
+    done = Event()
+
+    @contextmanager
+    def endpoint(seen_path, *, gid, witness, socket_type):
+        assert (seen_path, gid, witness, socket_type) == (path, group, True, socket.SOCK_SEQPACKET)
+        with socket.socket(socket.AF_UNIX, socket_type) as listener:
+            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            listener.bind(str(path))
+            listener.listen(1)
+            yield listener
+
+    def verify_origin(seen_principal, peer, pidfd):
+        assert seen_principal == principal and peer.pid == os.getpid()
+        assert (peer.pidfs_device, peer.pidfs_inode) == root.pidfs_identity(pidfd)
+        return "codex-master", "queen-codex-master"
+
+    def dispatch(request, deadline):
+        assert request.owner is sessions and request.order == order
+        assert request.runtime_teamlead_id == principal and deadline > monotonic_ns()
+        verify_origin(principal, request.peer, request.pidfd)
+        dispatched.append(request.pidfd)
+        return {"status": "started", "reason": "dynamic_worker_started"}
+
+    monkeypatch.setattr(root, "WORKER_ORDER_SOCKET", path)
+    monkeypatch.setattr(ingress, "WORKER_ORDER_SOCKET", path)
+    monkeypatch.setattr(native_mcp_service, "_root_service_listener", endpoint)
+    monkeypatch.setattr(os, "getxattr", lambda *_args, **_kw: ingress.WORKER_ORDER_SOCKET_CONTEXT)
+    monkeypatch.setattr(os, "fstat", lambda fd: pinned if fd == parent else real_fstat(fd))
+    monkeypatch.setattr(ingress, "_require_worker_order_broker", lambda _: None)
+    monkeypatch.setattr(root._NativePid1ProcessOperations, "selinux_enforcing", lambda _: True)
+    monkeypatch.setattr(sessions, "_identify_worker_order_teamlead", lambda *_args: principal)
+    monkeypatch.setattr(sessions, "require_teamlead_origin", verify_origin)
+    context = root.GLib.MainContext.default()
+    deadline = monotonic_ns() + 2_000_000_000
+    try:
+        with root.HomeBrokerControlService.lease_worker_order_ingress(broker, parent, group, sessions, dispatch):
+            with ThreadPoolExecutor(max_workers=1) as client:
+                pending = client.submit(ingress.submit_worker_order, order, deadline_ns=deadline)
+                pending.add_done_callback(lambda _: done.set())
+                while not done.is_set() and monotonic_ns() < deadline:
+                    context.iteration(False)
+                    done.wait(0.005)
+                assert pending.result(timeout=1) == "started"
+        assert len(dispatched) == 1
+        with pytest.raises(OSError, match="Bad file descriptor"):
+            real_fstat(dispatched[0])
+    finally:
+        sessions.close()
+        os.close(parent)
 
 
 @pytest.mark.parametrize("outcome", ("confirmed", "shutdown", "wrong_cgroup"))

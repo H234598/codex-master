@@ -778,10 +778,8 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     def lease_order(channel, principal, *, deadline_ns):
         assert channel is request_socket and deadline_ns == 500
         require_teamlead(principal, peer, 12)
-        yield json.dumps({
-            "request_id": "root-worker", "repo_id": "codex-master",
-            "work_package_id": package.workpackage_id, "expected_version": package.version,
-        }).encode(), peer, 12
+        order = root.TeamleadWorkerOrder("root-worker", "codex-master", package.workpackage_id, package.version)
+        yield root._AcceptedWorkerOrder(order, principal, peer, 12, sessions)
 
     sessions = SimpleNamespace(lease_worker_order=lease_order, require_teamlead_origin=require_teamlead)
     provider = root._RootWorkerUsageProvider(
@@ -825,14 +823,16 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             source = None
         else:
             actor, source = (harness.teamlead, None) if runtime_id is None else (None, runtime_id)
-        return provider.start_worker(
-            actor, delegable_classes=frozenset({"worker.research"}),
-            issue_capacity=issue_capacity, projection=harness.projection_port, home=home,
-            request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority,
-            resolve=lambda _package: (resolver_evidence[0], False),
+        options = dict(
+            delegable_classes=frozenset({"worker.research"}), issue_capacity=issue_capacity,
+            projection=harness.projection_port, home=home, deadline_ns=500, dispatcher=dispatcher,
+            authority=authority, resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
-            runtime_teamlead_id=source,
         )
+        if capacity_mode == "runtime_mapped":
+            with sessions.lease_worker_order(request_socket, source, deadline_ns=500) as accepted:
+                return provider.start_worker(accepted_order=accepted, **options)
+        return provider.start_worker(actor, request_socket=request_socket, runtime_teamlead_id=source, **options)
 
     if capacity_mode == "missing_ledger":
         (state_root / _LEDGER).rename(state_root / "unavailable-ledger.json")

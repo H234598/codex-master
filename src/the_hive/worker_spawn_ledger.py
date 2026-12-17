@@ -60,6 +60,16 @@ class TeamleadWorkerOrder:
     work_package_id: str
     expected_version: int
 
+    def encode(self) -> bytes:
+        payload = json.dumps({
+            "request_id": self.request_id,
+            "repo_id": self.repo_id,
+            "work_package_id": self.work_package_id,
+            "expected_version": self.expected_version,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.decode(payload)
+        return payload
+
     @classmethod
     def decode(cls, raw: bytes) -> TeamleadWorkerOrder:
         from the_hive.hive.dispatch import _version
