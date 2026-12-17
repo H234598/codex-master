@@ -7,7 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -175,13 +175,14 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
     )
     lifecycle = object.__new__(WorktreeLifecycleStore)
     monkeypatch.setattr(lifecycle, "snapshot", lambda: SimpleNamespace(active_uses=(lease,)))
-    approval = SimpleNamespace(logical_principal_id=principal)
+    approval = SimpleNamespace(logical_principal_id=principal, release=object())
     order = WorkerProjectHandoff.from_lease(lease)
     if drift == "lease_revision":
         order = replace(order, revision=2)
     elif drift == "principal":
         order = replace(order, principal_id="dw-" + "8" * 32)
     channel = object()
+    inspect_unit = object()
 
     @contextmanager
     def authenticated_handoff(connection, _enforcement, *, deadline_ns):
@@ -189,11 +190,19 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         yield order, 11
 
     def prepare(*args, owner_pidfd, deadline_ns):
-        assert args == (1, 2, 3, "registry", "manager", approval, "home", lease, "permissions", b"plan", lifecycle, b"release")
+        assert args == (
+            1, 2, 3, "registry", inspect_unit, approval, "home", lease, "permissions", b"plan", lifecycle, b"release",
+        )
         assert (owner_pidfd, deadline_ns) == (11, 100)
         return "unit", "project"
 
+    @contextmanager
+    def installed_authority(release, *, deadline_ns):
+        assert release is approval.release and deadline_ns == 100
+        yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, "registry", b"release", inspect_unit)
+
     monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(fleet_v1_boot_owner, "prepare_installed_worker_start", prepare)
     replied = []
 
@@ -207,7 +216,7 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
 
     monkeypatch.setattr(root, "_encode_worker_project_prepared", encode)
     monkeypatch.setattr(fleet_v1_boot_owner, "send_worker_project_prepared", send_reply)
-    args = (channel, 1, 2, 3, "registry", "manager", approval, "home", "permissions", b"plan", lifecycle, b"release")
+    args = (channel, approval, "home", "permissions", b"plan", lifecycle)
     if drift is None:
         assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
         assert replied == [b"prepared"]
@@ -215,6 +224,152 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
             fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
         assert not replied
+
+
+@pytest.mark.parametrize("drift", (None, "boot", "state_root", "release", "runtime", "selection", "admission"))
+def test_worker_preparation_reopens_the_current_installed_authority(state_root, monkeypatch, drift):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import fleet_root_system_bus as root
+
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    installed = SimpleNamespace(
+        inputs={
+            "state_root_identity": list(_identity(state_root)),
+            "state_lock_identity": list(_identity(state_root / _LOCK)),
+            "identity": dict(agent_id="v1", manifest_generation=3, mcs_pair="c1,c9", slot_snapshot="slot",
+                             policy_generation=7, projection_digest="a" * 64, executable_fingerprint="b" * 64,
+                             fencing_epoch=4),
+            "credential_binding_id": "hmac-sha256:" + "a" * 64,
+            "home": dict(dev=7, ino=8, mode=stat.S_IFDIR | 0o700),
+            "staged_auth_sha256": "a" * 64, "backend_account_sha256": "b" * 64,
+            "broker_group": 12, "runtime_directory": dict(dev=7, ino=9, mode=stat.S_IFDIR | 0o750),
+        },
+        registry_sha256="b" * 64,
+        principal_id="v1",
+    )
+    expected_release = sha256(root.encode_control_release_v2(SPEC)).hexdigest()
+    reads = []
+    held_selection = []
+    registry_bytes = b"existing worker registry"
+    _write_private(state_root / "registry.json", registry_bytes)
+    descriptor = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
+
+    def lease(_self, _op, *args):
+        reads.append(args)
+        return nullcontext(descriptor)
+
+    def current_scope(_root, *, boot_id, release_sha256):
+        assert (boot_id, release_sha256) == (boot, expected_release)
+        scope_reads.append(True)
+        return None if drift == "selection" and len(scope_reads) == 2 else installed
+
+    @contextmanager
+    def selection(_fd, release, actual_boot, digest, stage):
+        assert (release, actual_boot, digest) == (expected_release, boot, installed.registry_sha256)
+        assert stage["mcs_pair"] == "c1,c9"
+        held_selection.append(True)
+        try:
+            legacy = SimpleNamespace(admission_lock_identity=(7, 42), owner=(1000, 1000))
+            yield lambda: None, legacy, None, digest
+        finally:
+            held_selection.pop()
+
+    def attest(_installed, _identity, _pid1_root, release, *, canary_mcs_pair):
+        assert (release, canary_mcs_pair) == (expected_release, "c1,c9") and held_selection == [True]
+        return object() if drift == "release" else SPEC, (), b"installed systemd archive"
+
+    @contextmanager
+    def registry_lease(_registry):
+        with _registry._state.existing_pinned_locked(_registry._lock_identity, nonblocking=True):
+            yield object()
+
+    def inspect_unit(_unit, _deadline):
+        pytest.fail("opening the installed authority must not change units")
+
+    def verify_pool(_registry, raw, selected, _legacy, *, error_code):
+        assert raw == registry_bytes and selected == installed.registry_sha256
+        assert error_code == "root_worker_unit_scope_unverified" and held_selection == [True]
+
+    scope_reads = []
+    monkeypatch.setattr(root, "_V1_BOOT_STATE_ROOT", state_root)
+    monkeypatch.setattr(root, "_pid1_now", lambda _deadline: 1)
+    monkeypatch.setattr(root._NativePid1ProcessOperations, "_lease", lease)
+    monkeypatch.setattr(root, "_read_pid1_unit_boot_id", lambda _root: boot)
+    monkeypatch.setattr(root, "_control2_boot_id", lambda: "different-boot" if drift == "boot" else boot)
+    monkeypatch.setattr(fleet_v1_boot_owner, "read_regular_v1_preparation", current_scope)
+    monkeypatch.setattr(root, "_installed_preparation_participants", lambda values, **_: values)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_require_pid1_state_owner", lambda *_args: None)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_require_installed_v1_selection", selection)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_v1_stage_scope", lambda _a, _p, slot: {"mcs_pair": slot})
+    monkeypatch.setattr(
+        fleet_v1_boot_owner, "legacy_admission_identity",
+        lambda _inputs: (7, 43 if drift == "admission" else 42, 1000, 1000),
+    )
+    monkeypatch.setattr(fleet_v1_boot_owner, "_regular_pool_snapshot", verify_pool)
+    monkeypatch.setattr(root.RootFleetV2RegistryStore, "_lease_current_snapshot", registry_lease)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_attest_active_control_release_with_systemd_archive", attest)
+    runtime = root.DirectoryIdentity(7, 0 if drift == "runtime" else 9, stat.S_IFDIR | 0o750)
+    monkeypatch.setattr(root, "_lease_installed_v1_runtime", lambda *_args: nullcontext((descriptor, runtime)))
+    monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", lambda fd: fd == descriptor)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_lease_worker_unit_inspection", lambda _deadline: nullcontext(inspect_unit))
+    if drift == "state_root":
+        installed.inputs["state_root_identity"] = [7, 42]
+
+    try:
+        authority = fleet_v1_boot_owner._lease_installed_worker_project_authority(SPEC, deadline_ns=100)
+        if drift is None:
+            with authority as opened:
+                assert opened.systemd_archive == b"installed systemd archive"
+                assert opened.registry._state._root_identity == _identity(state_root)
+                assert opened.pid1_root == opened.home_parent == opened.runtime_fd == descriptor
+                assert opened.inspect_unit is inspect_unit
+                assert held_selection == [True]
+            assert (descriptor, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS) in reads
+        else:
+            with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"), authority:
+                pytest.fail("unverified installed resources reached the privileged preparation")
+        assert not held_selection
+    finally:
+        os.close(descriptor)
+
+
+def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch):
+    from the_hive import fleet_root_system_bus as root
+
+    calls = []
+
+    @contextmanager
+    def native_bus():
+        calls.append("open")
+        try:
+            yield bus
+        finally:
+            calls.append("closed")
+
+    def read(bus_name, path, interface, method, signature, args, *, timeout):
+        assert (bus_name, path, interface, method, signature, args) == (
+            root._DBUS_NAME, root._DBUS_PATH, root._DBUS_INTERFACE, "GetNameOwner", "s", (root._SYSTEMD_NAME,),
+        )
+        assert timeout > 0
+        return ":1.3"
+
+    bus = SimpleNamespace(call_blocking=read)
+
+    def observe(connection, sender, host, runner_units):
+        assert (connection, sender, host, runner_units) == (bus, ":1.3", None, None)
+        return SimpleNamespace(_check_owner=lambda deadline: calls.append(("checked", deadline)))
+
+    def unit_state(_manager, unit, deadline):
+        calls.append((unit, deadline))
+        return "quiescent"
+
+    monkeypatch.setattr(root._RootAgentStartAttempt, "_lease_native_system_bus", native_bus)
+    monkeypatch.setattr(root, "_Pid1StartObserver", observe)
+    monkeypatch.setattr(root._Pid1BootManager, "unit_state", unit_state)
+    deadline = monotonic_ns() + 1_000_000_000
+    with fleet_v1_boot_owner._lease_worker_unit_inspection(deadline) as inspect_unit:
+        assert inspect_unit("worker-unit", deadline) == "quiescent"
+    assert calls == ["open", ("checked", deadline), ("worker-unit", deadline), "closed"]
 
 
 @pytest.mark.parametrize("capacity_mode", ("verified", "stale", "replayed_fence", "missing_ledger"))
@@ -744,8 +899,6 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     overlay = root._ControlReleaseHostAssetPin(overlay_path, (7, 9), 0o644, "c" * 64)
     vendor = root._ControlReleaseHostAssetPin(root._FEDORA_SERVICE_DROP_IN, (7, 8), 0o644, "d" * 64)
     regular = SimpleNamespace(inputs={"files": [asdict(vendor)]}, release_sha256="e" * 64)
-    manager = object.__new__(root._Pid1BootManager)
-    manager._observer = SimpleNamespace(_host=object(), _runner_units=object())
     binding = SimpleNamespace(identity=SimpleNamespace(mcs_pair=pair), release=SPEC)
     home = SimpleNamespace(boot_id="01234567-89ab-cdef-0123-456789abcdef")
     receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
@@ -800,10 +953,9 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
         return project
 
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_installed_worker_slot_overlay", publish_overlay)
-    monkeypatch.setattr(root._Pid1BootManager, "unit_state", lambda _self, *args: unit_state(*args))
     monkeypatch.setattr(root, "_read_privileged_pid1_unit_view", verify_view)
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_worker_project_views", publish_project)
-    args = (7, 8, 9, registry, manager, binding, home, lease, receipt, b"permission plan", lifecycle, b"archive")
+    args = (7, 8, 9, registry, unit_state, binding, home, lease, receipt, b"permission plan", lifecycle, b"archive")
     if drift is None:
         assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100) == (view, project)
         assert events == ["lease", "drop-in", "manager", "view", ("owner", lease, 11), "project"]

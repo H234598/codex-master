@@ -1,6 +1,6 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
@@ -37,6 +37,7 @@ from the_hive.codex_usage_credential_authority import (
 )
 from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
 from the_hive.fleet_control_release_v2 import (
+    ControlReleaseSpecV2,
     WORKER_OPENAI_AGENT_OVERLAY,
     ReleasePayloadSourceV2,
     encode_control_release_v2,
@@ -803,23 +804,118 @@ def _publish_installed_worker_slot_overlay(
     return pin, scope
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _InstalledWorkerProjectAuthority:
+    pid1_root: int
+    home_parent: int
+    runtime_fd: int
+    registry: root.RootFleetV2RegistryStore
+    systemd_archive: bytes
+    inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]
+
+
+@contextmanager
+def _lease_worker_unit_inspection(
+    deadline_ns: int,
+) -> Iterator[Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]]:
+    with root._RootAgentStartAttempt._lease_native_system_bus() as bus:
+        sender = bus.call_blocking(
+            root._DBUS_NAME, root._DBUS_PATH, root._DBUS_INTERFACE, "GetNameOwner", "s", (root._SYSTEMD_NAME,),
+            timeout=(deadline_ns - root._pid1_now(deadline_ns)) / 1e9,
+        )
+        observer = root._Pid1StartObserver(bus, str(sender), None, None)
+        observer._check_owner(deadline_ns)
+        yield root._Pid1BootManager(observer).unit_state
+
+
+@contextmanager
+def _lease_installed_worker_project_authority(
+    release: ControlReleaseSpecV2, *, deadline_ns: int,
+) -> Iterator[_InstalledWorkerProjectAuthority]:
+    """Reopen the privileged preparation inputs from the approved installed generation."""
+    root._pid1_now(deadline_ns)
+    if type(release) is not ControlReleaseSpecV2:
+        root._fail("root_worker_unit_scope_unverified")
+    release_sha = sha256(encode_control_release_v2(release)).hexdigest()
+    process = root._NativePid1ProcessOperations()
+    with ExitStack() as held:
+        pid1_root = held.enter_context(process._lease(os.open, "/proc/1/root", root._DIRECTORY_FLAGS))
+        boot = root._read_pid1_unit_boot_id(pid1_root)
+        scope = read_regular_v1_preparation(pid1_root, boot_id=boot, release_sha256=release_sha)
+        if scope is None or boot != root._control2_boot_id():
+            root._fail("root_worker_unit_scope_unverified")
+        inputs = scope.inputs
+        root._installed_preparation_participants(inputs, fields=root._V1_REGULAR_FIELDS)
+        owner = journal._InstallJournalOwner(
+            0, tuple(inputs["state_root_identity"]), tuple(inputs["state_lock_identity"]),
+        )
+        registry = root.RootFleetV2RegistryStore(root._V1_BOOT_STATE_ROOT, expected_lock_identity=owner.lock_identity)
+        pid1_state = held.enter_context(process._lease(
+            root._openat2, pid1_root, str(root._V1_BOOT_STATE_ROOT).removeprefix("/"), root._DIRECTORY_FLAGS,
+        ))
+        _require_pid1_state_owner(pid1_state, owner)
+        if registry._state._root_identity != owner.root_identity:
+            root._fail("root_worker_unit_scope_unverified")
+
+        identity = root.BrokerIdentity(**inputs["identity"])
+        if scope.principal_id != identity.agent_id:
+            root._fail("root_worker_unit_scope_unverified")
+        profile = ProfileBinding("GPT1", inputs["credential_binding_id"])
+        auth = _StagedV1CanaryAuth(
+            ProfileCredentialBinding(profile.profile_id, profile.credential_binding_id),
+            root.DirectoryIdentity(**inputs["home"]), identity.mcs_pair,
+            inputs["staged_auth_sha256"], inputs["backend_account_sha256"],
+        )
+        verify_legacy_source, legacy, _, selected_sha = held.enter_context(_require_installed_v1_selection(
+            pid1_root, release_sha, boot, scope.registry_sha256, _v1_stage_scope(auth, profile, identity.mcs_pair),
+        ))
+        if legacy_admission_identity(inputs) != legacy.admission_lock_identity + legacy.owner:
+            root._fail("root_worker_unit_scope_unverified")
+        with registry._lease_current_snapshot():
+            _regular_pool_snapshot(
+                registry, registry._read_bytes(), selected_sha, verify_legacy_source,
+                error_code="root_worker_unit_scope_unverified",
+            )
+        installed = held.enter_context(process._lease(
+            root._openat2, pid1_root, "usr/lib/the-hive-home-broker", root._DIRECTORY_FLAGS,
+        ))
+        installed_info = os.fstat(installed)
+        confirmed, _, archive = _attest_active_control_release_with_systemd_archive(
+            installed, (installed_info.st_dev, installed_info.st_ino), pid1_root, release_sha,
+            canary_mcs_pair=identity.mcs_pair,
+        )
+        runtime_fd, runtime = held.enter_context(root._lease_installed_v1_runtime(pid1_root, inputs["broker_group"]))
+        home_parent = held.enter_context(process._lease(
+            root._openat2, pid1_root, _WORKER_HOME_PARENT.removeprefix("/"), root._DIRECTORY_FLAGS,
+        ))
+        _require_worker_home_parent(home_parent)
+        if (
+            confirmed != release
+            or runtime != root.DirectoryIdentity(**inputs["runtime_directory"])
+            or read_regular_v1_preparation(pid1_root, boot_id=boot, release_sha256=release_sha) != scope
+        ):
+            root._fail("root_worker_unit_scope_unverified")
+        inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
+        yield _InstalledWorkerProjectAuthority(pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit)
+
+
 def prepare_worker_project_handoff_once(
-    connection: socket.socket, pid1_root: int, parent_fd: int, runtime_fd: int,
-    registry: root.RootFleetV2RegistryStore, manager: root._Pid1BootManager,
+    connection: socket.socket,
     binding: PendingStartBinding, home: _CommittedWorkerHome,
     permissions: WorkerPermissionReceipt, permission_bytes: bytes,
-    lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *, deadline_ns: int,
+    lifecycle: WorktreeLifecycleStore, *, deadline_ns: int,
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare a granted Worker using only the registered lease named by the broker."""
     with lease_worker_project_handoff(
         connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
     ) as (request, owner_pidfd):
         lease = request.resolve(lifecycle, binding.logical_principal_id)
-        prepared = prepare_installed_worker_start(
-            pid1_root, parent_fd, runtime_fd, registry, manager, binding, home, lease,
-            permissions, permission_bytes, lifecycle, systemd_archive,
-            owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
-        )
+        with _lease_installed_worker_project_authority(binding.release, deadline_ns=deadline_ns) as authority:
+            prepared = prepare_installed_worker_start(
+                authority.pid1_root, authority.home_parent, authority.runtime_fd, authority.registry,
+                authority.inspect_unit, binding, home, lease, permissions, permission_bytes, lifecycle, authority.systemd_archive,
+                owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
+            )
         send_worker_project_prepared(
             connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
         )
@@ -828,7 +924,8 @@ def prepare_worker_project_handoff_once(
 
 def prepare_installed_worker_start(
     pid1_root: int, parent_fd: int, runtime_fd: int,
-    registry: root.RootFleetV2RegistryStore, manager: root._Pid1BootManager,
+    registry: root.RootFleetV2RegistryStore,
+    inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState],
     binding: PendingStartBinding, home: _CommittedWorkerHome,
     lease: UseLease, permissions: WorkerPermissionReceipt, permission_bytes: bytes,
     lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *,
@@ -836,7 +933,7 @@ def prepare_installed_worker_start(
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare the verified PID1 unit and project views for a granted Worker."""
     if (
-        type(manager) is not root._Pid1BootManager
+        not callable(inspect_unit)
         or type(lifecycle) is not WorktreeLifecycleStore
         or type(owner_pidfd) is not int
         or owner_pidfd < 0
@@ -855,7 +952,7 @@ def prepare_installed_worker_start(
             root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
             tuple(pin.target for pin in drop_ins),
         )
-        if not _unit_is_quiescent(manager.unit_state(unit, deadline_ns), allow_failed=True):
+        if not _unit_is_quiescent(inspect_unit(unit, deadline_ns), allow_failed=True):
             root._fail("root_worker_unit_scope_unverified")
         view = root._read_privileged_pid1_unit_view(
             pid1_root_fd=pid1_root,

@@ -1619,7 +1619,7 @@ def _read_pid1_unit_file(root_fd: int, spec: _Pid1UnitFileSpec) -> tuple[int, ..
 
 
 def _pid1_runner_binding(
-    host: FleetRootRuntimeHost, binding: RootHostParticipantBinding
+    host: FleetRootRuntimeHost | None, binding: RootHostParticipantBinding | None
 ) -> tuple[int, int]:
     if (
         type(host) is not FleetRootRuntimeHost
@@ -1918,8 +1918,8 @@ class _Pid1StartObserver:
         self,
         connection: _Pid1ReadConnection,
         pid1_owner: str,
-        host: FleetRootRuntimeHost,
-        runner_units: RootHostParticipantBinding,
+        host: FleetRootRuntimeHost | None,
+        runner_units: RootHostParticipantBinding | None,
         *,
         process: _Pid1ProcessOperations | None = None,
         pid1_unit_view: _Pid1UnitViewAttestation | None = None,
