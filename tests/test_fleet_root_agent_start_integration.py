@@ -1444,6 +1444,9 @@ def test_installed_boot_revocation_prevents_new_unit_submission(
         with boot_scope._lease_invocation(unit, "listening", deadline, manager=manager):
             pytest.fail("a revoked scope reached the listening unit")
     assert not submitted
+    with pytest.raises(system_bus.RootSystemBusError, match="pid1_unit_drift"):
+        manager.change_unit(unit, False, deadline, expected_invocation="1" * 32)
+    assert not submitted
     manager.change_unit(unit, False, deadline)
     assert submitted == ["StopUnit"]
 

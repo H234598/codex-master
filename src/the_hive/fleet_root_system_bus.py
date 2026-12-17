@@ -2878,7 +2878,8 @@ class _Pid1BootManager:
         )
 
     def change_unit(
-        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int
+        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int, *,
+        expected_invocation: str | None = None,
     ) -> None:
         observer = self._observer
         try:
@@ -2897,6 +2898,8 @@ class _Pid1BootManager:
                 raise _BootStartNotSubmitted("control2_boot_unit_occupied")
             job = self._submit_start(unit.name, deadline_ns)
         else:
+            if expected_invocation is not None and (before.invocation != expected_invocation or before.job_present):
+                _fail("pid1_unit_drift")
             job = observer._read(
                 observer._owner,
                 _SYSTEMD_PATH,
@@ -4064,6 +4067,7 @@ class _RootManagedAgentSession(_NonTransferable):
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
     collect_worker: Callable[[Event], None] | None = None
+    stop_failed_worker: Callable[[Pid1PostStart], None] | None = None
     confirm_worker_exit: Callable[[], None] | None = None
     worker_cgroup_fd: int | None = None
     observe_worker_family_end: Callable[[int], bool] | None = None
@@ -5299,6 +5303,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         managed_request: str | None = None,
         managed_resume_thread_id: str | None = None,
         managed_check: Callable[[], None] | None = None,
+        stop_failed_worker: Callable[[Pid1PostStart], None] | None = None,
     ) -> None:
         if (
             (
@@ -5360,6 +5365,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._control2: _Control2Ingress | None = None
         self._managed = managed
         self._managed_request = managed_request
+        self._stop_failed_worker = stop_failed_worker
         self._managed_resume_thread_id = managed_resume_thread_id
         self._managed_check = managed_check
         self._managed_ready = False
@@ -5904,6 +5910,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         with ExitStack() as handoff, ThreadPoolExecutor(max_workers=1) as jobs:
             managed = None
             worker_cgroup_fd = None
+            post = None
             try:
                 with self._lock:
                     self._job_adapter = adapter
@@ -5999,6 +6006,14 @@ class _RootAgentStartAttempt(_NonTransferable):
                             canary_proof = _RootNativeCanaryProof(
                                 native, post.invocation_id
                             )
+            except BaseException as error:
+                stop_worker = getattr(self, "_stop_failed_worker", None)
+                if post is not None and stop_worker is not None:
+                    try:
+                        stop_worker(post)
+                    except Exception:
+                        error.add_note("Stopping the failed Worker invocation could not be confirmed")
+                raise
             finally:
                 try:
                     closed = adapter.close_and_wait(self._deadline_ns / 10**9)
@@ -8421,6 +8436,7 @@ def _start_managed_v1_pool_attempt(
         pin = observer.qualify_unit_release_pin(
             None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
         )
+        stop_worker = None
         if worker_project is not None:
             worker_unit = OpenAICanaryInstalledUnit(
                 view.profile.unit_name, view.profile.fragment.path,
@@ -8428,6 +8444,18 @@ def _start_managed_v1_pool_attempt(
             )
             manager.unit_state(worker_unit, deadline_ns)
             lifetime.enter_context(manager.lease_unit(worker_unit, deadline_ns))
+
+            def stop_worker(post: Pid1PostStart) -> None:
+                cleanup_deadline = monotonic_ns() + 10_000_000_000
+                if post.unit_name != worker_unit.name:
+                    _fail("pid1_unit_drift")
+                if not manager._observer.worker_family_ended(post, cleanup_deadline):
+                    manager.change_unit(
+                        worker_unit, False, cleanup_deadline, expected_invocation=post.invocation_id,
+                    )
+                    if not manager._observer.worker_family_ended(post, cleanup_deadline):
+                        _fail("root_agent_managed_cleanup_unconfirmed")
+
         relay_options = {
             "service_drop_in": next(
                 (asset for asset in selected_relay_assets if asset.target == _FEDORA_SERVICE_DROP_IN), None,
@@ -8467,6 +8495,7 @@ def _start_managed_v1_pool_attempt(
             ),
             managed=True, managed_request=proof.request_id,
             managed_resume_thread_id=resume_thread_id, managed_check=require_current_start,
+            stop_failed_worker=stop_worker,
         )
         with attempt._resources:
             try:
@@ -8475,6 +8504,7 @@ def _start_managed_v1_pool_attempt(
                 session = attempt.take_managed_session()
                 try:
                     if worker_project is not None:
+                        session.stop_failed_worker = stop_worker
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
@@ -8494,7 +8524,12 @@ def _start_managed_v1_pool_attempt(
                         )
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
-                except BaseException:
+                except BaseException as error:
+                    if stop_worker is not None:
+                        try:
+                            stop_worker(session.process)
+                        except Exception:
+                            error.add_note("Stopping the failed Worker invocation could not be confirmed")
                     session.close()
                     raise
                 return session
@@ -9693,7 +9728,12 @@ def _serve_installed_regular_v1(
                             session.stream, credentials, session.thread, approval.package.objective,
                             deadline_ns=expires, cancelled=sessions._cancel_reviews, authorize=authorize_task,
                         )
-                    except BaseException:
+                    except BaseException as error:
+                        if session.stop_failed_worker is not None:
+                            try:
+                                session.stop_failed_worker(session.process)
+                            except Exception:
+                                error.add_note("Stopping the failed Worker invocation could not be confirmed")
                         session.close()
                         raise
                     def collect_worker(cancelled: Event) -> None:
