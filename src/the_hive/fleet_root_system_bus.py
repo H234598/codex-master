@@ -264,6 +264,7 @@ from the_hive.runtime_account_allocator import (
 )
 from the_hive.worker_spawn_ledger import (
     TEAMLEAD_WORKER_ORDER_MAX_BYTES,
+    LeaseBindingConsumerInputV1,
     LedgerRevision,
     PrincipalRole,
     SpawnDenied,
@@ -9411,7 +9412,8 @@ def _serve_installed_regular_v1(
     preparation: RegularV1Preparation,
     participants: tuple[RootHostParticipantBinding, ...],
 ) -> None:
-    """Serve current Queens using the root owner's qualified Home and asset pins."""
+    """Serve regular Hive starts using the root owner's qualified asset pins."""
+    from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome
     deadline = monotonic_ns() + _REQUEST_BUDGET_NS
     release = service._release
     boot = _control2_boot_id()
@@ -9445,7 +9447,7 @@ def _serve_installed_regular_v1(
     with (
         process.lease_system_root() as root_fd,
         process._lease(_openat2, root_fd, _POOL_USAGE_DIRECTORY, _DIRECTORY_FLAGS) as usage_fd,
-        _lease_installed_v1_runtime(root_fd, broker_group) as (_, runtime),
+        _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, runtime),
         _RootAgentStartAttempt._lease_native_system_bus() as bus,
     ):
         _check_pool_start_directory(usage_fd, publisher_uid, broker_group)
@@ -9557,7 +9559,107 @@ def _serve_installed_regular_v1(
                 launch_gateway, deadline_ns=deadline, on_failure=stop_gateway_admission,
             ),
             closing(_RootManagedPoolSessions(service._host)) as sessions,
+            ExitStack() as ingress,
         ):
+            def dispatch_worker(request: _AcceptedWorkerOrder, expires: int) -> dict[str, str]:
+                approval = sessions.read_worker_assignment(request, deadline_ns=expires)
+                with registry._lease_current_snapshot() as snapshot:
+                    accounts = {row.account_id: row.credential_binding_id for row in snapshot.accounts if row.enabled}
+                    profiles = tuple(sorted({
+                        (row.account_id, row.profile_id, row.credential_binding_id)
+                        for row in snapshot.runtime_principals
+                        if type(row) is FleetRuntimePrincipalV2 and row.enabled
+                        and row.provider == "openai_chatgpt"
+                        and accounts.get(row.account_id) == row.credential_binding_id
+                    }))
+                provider = _RootWorkerUsageProvider(
+                    registry, sessions, read_usage,
+                    tuple((account, ProfileBinding(name, binding)) for account, name, binding in profiles),
+                    approval.worker_id,
+                )
+                projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None
+
+                def project(
+                    ticket: WorkerSpawnTicketV2, _resolution: WorkerResolutionCarrierV2,
+                    _lease_binding: LeaseBindingConsumerInputV1,
+                ) -> WorkerStartProjection:
+                    nonlocal projected
+                    projected = sessions.plan_worker_project(
+                        request, approval, ticket,
+                        lambda pair: BrokerIdentity(
+                            approval.worker_id, identity.manifest_generation, pair, ticket.ticket_id,
+                            ticket.policy_generation.value, ticket.resolution_decision_digest.removeprefix("sha256:"),
+                            identity.executable_fingerprint, ticket.fence_epoch.value,
+                        ),
+                        release=release, deadline_ns=expires,
+                    )
+                    return projected[1]
+
+                def require_slot(ticket: WorkerSpawnTicketV2, selected: object) -> None:
+                    _pid1_now(expires)
+                    require_gateway_owner()
+                    if (
+                        projected is None or selected != projected[1].home_projection
+                        or ticket.ticket_id != projected[1].ticket.ticket_id
+                        or ticket.fence_epoch != projected[1].ticket.fence_epoch
+                    ):
+                        _fail("root_worker_project_start_unverified")
+
+                def prepare(receipt: PreStartReceiptV1) -> bool:
+                    attempt = receipt._attempt
+                    require_slot(attempt.ticket, attempt.projection_receipt)
+                    return (
+                        type(attempt.home_receipt) is _CommittedWorkerHome
+                        and attempt.home_receipt.ticket_id == attempt.ticket.ticket_id
+                        and attempt.project_permissions == projected[1].project_permissions
+                    )
+
+                def launch(
+                    selection: _PreparedRootWorkerSelection, proof: _ManagedWorkerStartAuthorization,
+                    origin_pidfd: int, activity: RootRuntimeActivityOwnership,
+                ) -> _RootManagedAgentSession | None:
+                    if projected is None:
+                        _fail("root_worker_project_start_unverified")
+                    lease, projection, permissions = projected
+                    attempt = proof._start._attempt
+                    require_slot(attempt.ticket, projection.home_projection)
+                    auth = attempt.home_receipt.auth
+                    worker = selection.principal
+                    binding = PendingStartBinding(
+                        release, selection.registry_generation, worker.principal_id, projection.home_projection,
+                        auth.home, sha256(attempt.home_receipt.encode()).hexdigest(), 65534, 65534, executable,
+                        AgentStartCodexSelection(worker.model, worker.reasoning),
+                    )
+                    with (
+                        _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd,
+                        process.lease_pidfd(os.getpid()) as broker_pidfd,
+                    ):
+                        worker_view, workspace = proof.handoff_project(
+                            lease, broker_pidfd, permissions, binding=binding, host=service._host,
+                            runner_units=runner, runtime_fd=runtime_fd, deadline_ns=expires,
+                        )
+                        source = _RootRegistryAgentStartSource(
+                            registry, selection, selection.profile, binding, home_fd, parent,
+                            runner_view=worker_view,
+                        )
+                        return _start_managed_v1_pool_attempt(
+                            service, source, proof, origin_pidfd, expires, require_gateway_owner, activity,
+                            listener=listener, staged=auth, relay_assets=relay_assets,
+                            runtime_directory=runtime, broker_group=broker_group,
+                            native_executable_mode=inputs["executable_mode"], worker_project=workspace,
+                            worker_permissions=selection.permissions, prepared_worker_use=lease,
+                        )
+
+                return provider.start_worker(
+                    accepted_order=request, deadline_ns=expires,
+                    projection=_DynamicWorkerProjectionPortV1(project),
+                    home=partial(provider.worker_home_port, release=release, require_current_slot=require_slot,
+                                 deadline_ns=expires),
+                    prepare=prepare, launch=launch,
+                )
+
+            if _WORKER_OPENAI_RELAY_PATHS <= pins.keys():
+                ingress.enter_context(service.lease_worker_order_ingress(runtime_fd, broker_group, sessions, dispatch_worker))
             service.run_regular_v1_pool_starts(
                 helper, registry, read_usage, reserve,
                 sessions=sessions,
