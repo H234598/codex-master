@@ -97,12 +97,12 @@ def test_worker_project_view_joins_current_registered_use_and_write_scope(tmp_pa
     scope = scope_store.bind(
         principal, repository, ["baseline.txt"], assignment_id="assignment-1", provider_generation=4,
     )
+    if drift == "second_use":
+        owner.begin_use(binding, principal_id="other-principal", session_id="other-session", assignment_id="other", now=1)
     lease = owner.begin_use(
         binding, principal_id=principal, session_id="worker-session",
         assignment_id="assignment-2" if drift == "other_assignment" else "assignment-1", now=1,
     )
-    if drift == "second_use":
-        owner.begin_use(binding, principal_id="other-principal", session_id="other-session", assignment_id="other", now=1)
     if drift == "old_owner":
         lease = replace(lease, owner_process=replace(lease.owner_process, pid=lease.owner_process.pid + 1))
     approved_file = source / "baseline.txt"
@@ -171,6 +171,75 @@ def test_worker_source_can_be_borrowed_by_root_from_the_live_registered_owner(wo
             os.close(owner_pidfd)
             if holder.poll() is None:
                 holder.terminate()
+
+
+def test_native_worker_order_reserves_the_registered_worktree_once(worker_project_owner, monkeypatch):
+    from the_hive import native_worker_project_owner as native
+    from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery, WorkerProjectReservationQuery
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+    from types import SimpleNamespace
+
+    fixture = worker_project_owner
+    lifecycle, runtime = fixture.store, fixture.runtime
+    principal = "dw-" + "7" * 32
+    repo_id = fixture.config.repositories[0]["repo_id"]
+    query = WorkerAssignmentQuery(
+        TeamleadWorkerOrder("request-one", repo_id, "assignment-1", 1),
+        "tl-" + "8" * 32, "queen-one",
+    )
+    request = WorkerProjectReservationQuery(query, "sha256:" + "a" * 64, "sha256:" + "b" * 64, principal)
+    assert WorkerProjectReservationQuery.decode(request.encode()) == request
+    approval = SimpleNamespace(
+        worker_id=principal, package=SimpleNamespace(workpackage_id="assignment-1"),
+        topic_digest=request.topic_digest, teamlead=SimpleNamespace(authority_digest=request.teamlead_authority_digest),
+    )
+    monkeypatch.setattr(native, "_authorize_worker_assignment", lambda runtime, query: approval)
+    scope_store = HeadlessWriteScopeStore(
+        fixture.root / "worker-scope", storage_registry=runtime.repositories,
+    )
+    source = fixture.binding.canonical_source_path
+    attestation = scope_store.create(
+        principal, fixture.attestation.repository_root, source,
+        base_ref=None, managed_worktree_root=source.parent,
+    )
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE,
+    ) as broker:
+        broker_pidfd = os.pidfd_open(broker.pid)
+        helper_pidfd = os.pidfd_open(os.getpid())
+        try:
+            owner = {"broker_pid": broker.pid, "broker_pidfd": broker_pidfd}
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_origin_unverified"):
+                native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=1)
+            lifecycle._record_created_worktree(fixture.binding, attestation)
+            changed = replace(request, topic_digest="sha256:" + "c" * 64)
+            with pytest.raises(WorkerProjectHandoffError, match="worker_assignment_changed"):
+                native._reserve_worker_worktree(runtime, scope_store, changed, **owner, now=1)
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
+                native._reserve_worker_worktree(
+                    runtime, scope_store, request, broker_pid=broker.pid, broker_pidfd=helper_pidfd, now=1,
+                )
+            lease = native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=1)
+            assert lease.binding == fixture.binding
+            assert lease.owner_process.pid == broker.pid
+            assert native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=2) == lease
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_use_busy"):
+                lifecycle.begin_use(
+                    fixture.binding, principal_id="other", session_id="unrelated",
+                    assignment_id="other", now=2,
+                )
+            with lifecycle.lease_worker_source(lease, owner_pidfd=broker_pidfd) as descriptor:
+                assert os.fstat(descriptor).st_ino == fixture.binding.inode
+            assert broker.stdin is not None
+            broker.stdin.close()
+            assert broker.wait(timeout=5) == 0
+            assert lifecycle.active_use_for_assignment("assignment-1") == lease
+        finally:
+            os.close(helper_pidfd)
+            os.close(broker_pidfd)
+            if broker.poll() is None:
+                broker.terminate()
 
 
 def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(

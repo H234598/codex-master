@@ -112,7 +112,10 @@ class NativeMcpServiceTests(unittest.TestCase):
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
         for operation, with_descriptor in product(
-            (wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME, wire.WORKER_AUTHORIZATION_FRAME),
+            (
+                wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
+                wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_RESERVE_PROJECT_FRAME,
+            ),
             (False, True),
         ):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
@@ -127,6 +130,8 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
                 patch("the_hive.native_worker_project_owner.read_operator_worker_assignment",
                       return_value=b"authorized") as authorize,
+                patch("the_hive.native_worker_project_owner.reserve_operator_worker_project",
+                      return_value=b"reserved") as reserve,
             ):
                 receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
@@ -138,6 +143,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     commit.assert_not_called()
                     cleanup.assert_not_called()
                     authorize.assert_not_called()
+                    reserve.assert_not_called()
                 else:
                     sender.send(frame)
                     handler(receiver)
@@ -151,11 +157,19 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(sender.recv(32), b"discarded")
                         self.assertEqual(cleanup.call_args.args, (b"order",))
                         commit.assert_not_called()
-                    else:
+                    elif operation == wire.WORKER_AUTHORIZATION_FRAME:
                         self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(10))
                         self.assertEqual(sender.recv(32), b"authorized")
                         self.assertEqual(authorize.call_args.args[0], b"order")
                         self.assertEqual(authorize.call_args.kwargs["uid"], account.pw_uid)
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
+                        self.assertEqual(sender.recv(32), b"reserved")
+                        self.assertEqual(reserve.call_args.args[:2], (b"order", os.getpid()))
+                        self.assertEqual(reserve.call_args.kwargs["uid"], account.pw_uid)
+                        authorize.assert_not_called()
                         commit.assert_not_called()
                         cleanup.assert_not_called()
                 project.assert_not_called()

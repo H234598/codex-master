@@ -11,15 +11,16 @@ import socket
 from struct import pack
 import subprocess
 import sys
-from time import monotonic_ns
+from time import monotonic_ns, time
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.hive.runtime import HiveRuntime
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live
 from the_hive.fleet_worker_assignment_handoff import (
-    WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerSelectionPolicy,
+    WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery, WorkerSelectionPolicy,
 )
 from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE,
@@ -42,6 +43,11 @@ _AUTHORIZATION_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from the_hive.native_worker_project_owner import serve_authorization_child; "
     "raise SystemExit(serve_authorization_child())"
+)
+_PROJECT_RESERVATION_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "from the_hive.native_worker_project_owner import serve_reservation_child; "
+    "raise SystemExit(serve_reservation_child())"
 )
 _CAPACITY_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -180,6 +186,94 @@ def read_operator_worker_assignment(
     if child.returncode != 0:
         raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
     WorkerAssignmentAuthorization.decode(child.stdout, query)
+    return child.stdout
+
+
+def _reserve_worker_worktree(
+    runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
+    *, broker_pid: int, broker_pidfd: int, now: int,
+) -> UseLease:
+    """Use the registered repository and the operator's existing write-scope attestation."""
+    query = request.assignment
+    approved = _authorize_worker_assignment(runtime, query)
+    if not request.matches(approved):
+        raise WorkerProjectHandoffError("worker_assignment_changed")
+    repository = runtime.repositories.get(query.order.repo_id)
+    common = repository.common_git_identity
+    if common is None:
+        raise WorkerProjectHandoffError("worker_project_origin_unverified")
+    with scope_store._locked(repo_id=repository.repo_id):
+        attestation = scope_store.available_worktree(approved.worker_id)
+        if (
+            attestation is None or attestation.repository_root != repository.local_root
+            or (attestation.common_git_dir, attestation.common_git_device, attestation.common_git_inode)
+            != (common.path, common.device, common.inode)
+        ):
+            raise WorkerProjectHandoffError("worker_project_origin_unverified")
+        lifecycle = WorktreeLifecycleStore(runtime.state)
+        with (
+            scope_store._hold_registered_worktree(repository.local_root, attestation.worktree_path),
+            lifecycle._owner_entry(),
+        ):
+            if _authorize_worker_assignment(runtime, query) != approved:
+                raise WorkerProjectHandoffError("worker_assignment_changed")
+            return lifecycle.begin_worker_use(
+                attestation, session_id=query.order.request_id,
+                assignment_id=approved.package.workpackage_id,
+                owner_pid=broker_pid, owner_pidfd=broker_pidfd, now=now,
+            )
+
+
+def serve_reservation_child() -> int:
+    from the_hive.headless_write_scope import HeadlessWriteScopeStore
+    from the_hive.server import STATE_ROOT, build_current_hive_runtime
+
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 3:
+        raise WorkerProjectHandoffError("worker_project_owner_unverified")
+    broker_pid, broker_pidfd = map(int, sys.argv[1:])
+    os.set_inheritable(broker_pidfd, False)
+    request = WorkerProjectReservationQuery.decode(sys.stdin.buffer.read(8193))
+    with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+        scope_store = HeadlessWriteScopeStore(
+            STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
+        )
+        lease = _reserve_worker_worktree(
+            runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=int(time()),
+        )
+    sys.stdout.buffer.write(_encode_lease(lease))
+    return 0
+
+
+def reserve_operator_worker_project(
+    payload: bytes, broker_pid: int, broker_pidfd: int, deadline_ns: int, *,
+    image: Path, uid: int, gid: int, home: str, user: str,
+) -> bytes:
+    if (
+        os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute()
+        or type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
+    ):
+        raise WorkerProjectHandoffError("worker_project_owner_unverified")
+    query = WorkerProjectReservationQuery.decode(payload).assignment
+    remaining = deadline_ns - monotonic_ns()
+    if remaining <= 0:
+        raise WorkerProjectHandoffError("worker_project_owner_deadline")
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _PROJECT_RESERVATION_CHILD, str(image / "src"),
+         str(broker_pid), str(broker_pidfd)],
+        user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(broker_pidfd,),
+        env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=remaining / 1e9, check=False,
+    )
+    if child.returncode != 0 or not 1 <= len(child.stdout) <= _LEASE_BYTES:
+        raise WorkerProjectHandoffError("worker_project_reservation_unverified")
+    lease = _decode_lease(child.stdout)
+    if (
+        lease.owner_process.pid != broker_pid or lease.session_id != query.order.request_id
+        or lease.assignment_id != query.order.work_package_id
+    ):
+        raise WorkerProjectHandoffError("worker_project_reservation_unverified")
+    WorktreeLifecycleStore._require_worker_source_owner(lease, broker_pidfd)
     return child.stdout
 
 

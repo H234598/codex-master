@@ -650,7 +650,7 @@ class HeadlessWriteScopeStore:
             return attestation
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, repo_id: str | None = None) -> Iterator[None]:
         held = self._journal_state_fd.get()
         if held is not None:
             if self._journal_owner.get() != (os.getpid(), threading.get_ident()):
@@ -675,7 +675,8 @@ class HeadlessWriteScopeStore:
         with ExitStack() as stack:
             registry = self.storage_registry
             if registry is not None:
-                for key in sorted(registry._bindings):
+                repo_ids = (repo_id,) if repo_id is not None else sorted(registry._bindings)
+                for key in repo_ids:
                     binding = registry.get(key)
                     if binding.common_git_identity is None:
                         raise ValueError("headless_storage_binding_unavailable")

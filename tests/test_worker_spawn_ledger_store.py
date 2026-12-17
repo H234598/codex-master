@@ -839,6 +839,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         monkeypatch.setattr(root, "_lease_worker_project_receiver", lambda **_: nullcontext(("native-channel", 17)))
         monkeypatch.setattr(root, "send_worker_owner_request", send_owner_query)
         monkeypatch.setattr(root, "receive_worker_authorization", lambda *_args, **_kw: responses[-1])
+        sessions._worker_assignment_query = root._RootManagedPoolSessions._worker_assignment_query.__get__(sessions)
         sessions.read_worker_assignment = root._RootManagedPoolSessions.read_worker_assignment.__get__(sessions)
     if automatic:
         def current_usage():

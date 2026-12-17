@@ -286,6 +286,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_REQUEST,
     WORKER_HOME_CLEANUP_FRAME,
     WORKER_HOME_COMMIT_FRAME,
+    WORKER_RESERVE_PROJECT_FRAME,
     WorkerProjectHandoff,
     _require_project_owner_peer,
     receive_worker_project_prepared,
@@ -293,13 +294,15 @@ from the_hive.fleet_worker_project_handoff import (
     send_worker_owner_request,
     send_worker_project_handoff,
 )
-from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization, WorkerAssignmentQuery
+from the_hive.fleet_worker_assignment_handoff import (
+    WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
+)
 from the_hive.fleet_worker_order_ingress import (
     WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
 from the_hive.runtime_process import WorkerServiceScopeIdentity
-from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
+from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion, WorktreeLifecycleStore
 
 
 BUS_NAME = "org.the_hive.HomeBrokerControl"
@@ -4176,21 +4179,56 @@ class _RootManagedPoolSessions:
     def read_worker_assignment(
         self, request: _AcceptedWorkerOrder, *, deadline_ns: int,
     ) -> WorkerAssignmentAuthorization:
+        query = self._worker_assignment_query(request)
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        if self._worker_assignment_query(request) != query:
+            _fail("root_worker_requester_unverified")
+        return WorkerAssignmentAuthorization.decode(raw, query)
+
+    def _worker_assignment_query(self, request: _AcceptedWorkerOrder) -> WorkerAssignmentQuery:
         if type(request) is not _AcceptedWorkerOrder or request.owner is not self:
             _fail("root_worker_requester_unverified")
         source_id, order = request.runtime_teamlead_id, request.order
         scope = self.require_teamlead_origin(source_id, request.peer, request.pidfd)
         if scope is None or scope[0] != order.repo_id:
             _fail("root_worker_requester_unverified")
-        query = WorkerAssignmentQuery(order, source_id, scope[1])
+        return WorkerAssignmentQuery(order, source_id, scope[1])
+
+    def reserve_worker_project(
+        self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization, *, deadline_ns: int,
+    ) -> UseLease:
+        """Reserve the project's existing worktree under this broker's process identity."""
+        from the_hive.native_worker_project_owner import _decode_lease
+
+        query = self._worker_assignment_query(request)
+        if (
+            type(approval) is not WorkerAssignmentAuthorization
+            or approval.package.workpackage_id != query.order.work_package_id
+            or approval.package.version != query.order.expected_version
+        ):
+            _fail("root_worker_project_start_unverified")
+        reservation = WorkerProjectReservationQuery(
+            query, approval.topic_digest, approval.teamlead.authority_digest, approval.worker_id,
+        )
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
-                connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
+                connection, owner_pidfd, WORKER_RESERVE_PROJECT_FRAME, reservation.encode(), deadline_ns=deadline_ns,
             )
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        if self.require_teamlead_origin(source_id, request.peer, request.pidfd) != scope:
-            _fail("root_worker_requester_unverified")
-        return WorkerAssignmentAuthorization.decode(raw, query)
+        lease = _decode_lease(raw)
+        if (
+            self._worker_assignment_query(request) != query
+            or lease.principal_id != approval.worker_id
+            or lease.session_id != query.order.request_id
+            or lease.assignment_id != query.order.work_package_id
+        ):
+            _fail("root_worker_project_start_unverified")
+        WorktreeLifecycleStore._require_worker_source_owner(lease, None)
+        return lease
 
     def adopt(
         self,

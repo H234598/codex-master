@@ -103,3 +103,46 @@ class WorkerAssignmentAuthorization:
             return binding
         except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
             raise ValueError("invalid Worker assignment authorization") from error
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkerProjectReservationQuery:
+    assignment: WorkerAssignmentQuery
+    topic_digest: str
+    teamlead_authority_digest: str
+    worker_id: str
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "assignment": self.assignment.encode().decode("utf-8"),
+            "topic_digest": self.topic_digest,
+            "teamlead_authority_digest": self.teamlead_authority_digest,
+            "worker_id": self.worker_id,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "WorkerProjectReservationQuery":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            request = cls(
+                WorkerAssignmentQuery.decode(data["assignment"].encode("utf-8")),
+                data["topic_digest"], data["teamlead_authority_digest"], data["worker_id"],
+            )
+            if (
+                any(re.fullmatch(r"sha256:[0-9a-f]{64}", digest) is None for digest in (
+                    request.topic_digest, request.teamlead_authority_digest,
+                ))
+                or re.fullmatch(r"dw-[0-9a-f]{32}", request.worker_id) is None
+                or request.encode() != raw
+            ):
+                raise ValueError
+            return request
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+            raise ValueError("invalid Worker project reservation") from error
+
+    def matches(self, approval: WorkerAssignmentAuthorization) -> bool:
+        return (
+            self.topic_digest == approval.topic_digest
+            and self.teamlead_authority_digest == approval.teamlead.authority_digest
+            and self.worker_id == approval.worker_id
+        )
