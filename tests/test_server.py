@@ -48081,12 +48081,17 @@ class NativeAgentRegistryTest(unittest.TestCase):
     def test_native_resume_admission_reopens_completed_agent_without_global_cap(
         self,
     ) -> None:
-        with tempfile.TemporaryDirectory() as tmpdir:
-            state = Path(tmpdir) / "state"
+        from lifecycle_owner_fixture import create_owner_fixture
+
+        with tempfile.TemporaryDirectory() as tmpdir, contextlib.ExitStack() as cleanup:
+            owner = create_owner_fixture(Path(tmpdir))
+            cleanup.callback(owner.close)
+            state = owner.root / "state"
             lock_dir = state / "locks"
             record_path = state / "native-agents.json"
             lock_path = lock_dir / "native-agents.lock"
             with (
+                owner.bindings(),
                 patch("the_hive.server.STATE_ROOT", state),
                 patch("the_hive.server.LOCK_DIR", lock_dir),
                 patch("the_hive.server.NATIVE_AGENT_REGISTRY_FILE", record_path),
@@ -48094,9 +48099,10 @@ class NativeAgentRegistryTest(unittest.TestCase):
                 patch("the_hive.server._native_child_model", return_value="gpt-6-luna"),
                 patch(
                     "the_hive.server._worktree_lifecycle_store",
-                    return_value=WorktreeLifecycleStore(
-                        HiveStateStore(state / "lifecycle")
-                    ),
+                    return_value=owner.store,
+                ),
+                patch.object(
+                    server_module, "_native_reasoning_evidence_available", return_value=True
                 ),
                 patch("the_hive.server._total_running_agent_count", return_value=10),
                 patch(
