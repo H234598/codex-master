@@ -2055,12 +2055,17 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             monkeypatch.setattr(system_bus.CodexUsageCredentialAuthority, "_materialize_worker_auth", materialize)
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
                 provider.stage_worker_auth(
-                    allocator, lease, receipt, authority, replace(qualification, fleet_account_ref=old.account_id),
+                    allocator, lease, receipt, authority, (replace(qualification, fleet_account_ref=old.account_id),),
                     7, home, mcs_pair=MCS,
                 )
             assert not calls
             assert provider.stage_worker_auth(
-                allocator, lease, receipt, authority, qualification, 7, home, mcs_pair=MCS,
+                allocator, lease, receipt, authority,
+                (replace(
+                    qualification, fleet_account_ref=old.account_id, profile_id="GPT1",
+                    expected_backend_account_id="backend-alt",
+                ), qualification),
+                7, home, mcs_pair=MCS,
             ) is staged
             assert calls == [True]
 

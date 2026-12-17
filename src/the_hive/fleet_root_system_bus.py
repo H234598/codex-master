@@ -46,6 +46,7 @@ from the_hive.codex_usage_credential_authority import (
     ProfileCredentialBinding,
     _OpenAIProfileQualificationInput,
     _StagedV1CanaryAuth,
+    _validate_openai_profile_batch,
 )
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
@@ -4260,18 +4261,21 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
     def stage_worker_auth(
         self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
-        authority: CodexUsageCredentialAuthority, qualification: _OpenAIProfileQualificationInput,
+        authority: CodexUsageCredentialAuthority, qualifications: tuple[_OpenAIProfileQualificationInput, ...],
         home_fd: int, home: DirectoryIdentity, *, mcs_pair: str,
     ) -> _StagedV1CanaryAuth:
         with self.lease_account_binding(allocator, lease, receipt) as (binding, _):
-            if (
-                type(authority) is not CodexUsageCredentialAuthority
-                or type(qualification) is not _OpenAIProfileQualificationInput
-                or qualification.fleet_account_ref != binding.account_id
-            ):
+            if type(authority) is not CodexUsageCredentialAuthority:
+                raise RootSystemBusError("root_worker_account_binding_unverified")
+            _validate_openai_profile_batch(qualifications)
+            matches = [
+                item for item in qualifications
+                if (item.fleet_account_ref, item.profile_id) == (binding.account_id, binding.profile.profile_id)
+            ]
+            if len(matches) != 1:
                 raise RootSystemBusError("root_worker_account_binding_unverified")
             return authority._materialize_worker_auth(
-                qualification,
+                matches[0],
                 ProfileCredentialBinding(binding.profile.profile_id, binding.profile.credential_binding_id),
                 home_fd, home, mcs_pair=mcs_pair,
             )

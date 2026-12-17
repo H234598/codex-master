@@ -21,13 +21,16 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     _REGISTRY_PATH,
     _unique_registry_object,
 )
 from the_hive.codex_usage_credential_authority import (
+    CodexUsageCredentialAuthority,
     ProfileCredentialBinding,
+    _OpenAIProfileQualificationInput,
     _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
 )
@@ -90,8 +93,11 @@ from the_hive.fleet_worker_project_permissions import (
     require_prepared_worker_source, require_worker_return_binding, restore_worker_project_source,
 )
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
+from the_hive.runtime_account_allocator import RuntimeAccountAllocator
 from the_hive.runtime_process import worker_service_unit_snapshot
-from the_hive.worker_spawn_ledger import FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnTicketV2
+from the_hive.worker_spawn_ledger import (
+    FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnLedger, WorkerSpawnTicketV2,
+)
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
 
@@ -843,10 +849,48 @@ def prepare_installed_worker_start(
     return view, project
 
 
+def worker_home_port(
+    parent_fd: int, ledger: WorkerSpawnLedger, provider: root._RootWorkerUsageProvider,
+    authority: CodexUsageCredentialAuthority, qualifications: tuple[_OpenAIProfileQualificationInput, ...],
+    *, require_current_slot: Callable[[WorkerSpawnTicketV2, root.BrokerIdentity], None],
+) -> _DynamicWorkerHomePortV1:
+    """Provide the coordinator with Home staging and rollback from the existing Root owner."""
+    if type(ledger) is not WorkerSpawnLedger or not callable(require_current_slot):
+        root._fail("root_worker_home_scope_unverified")
+    allocator = ledger._allocator
+
+    def require_current(ticket: WorkerSpawnTicketV2) -> None:
+        if ledger.read(ticket.request_id) is not ticket:
+            root._fail("root_worker_home_scope_unverified")
+
+    def commit(
+        ticket: WorkerSpawnTicketV2, projection: object, reservation: WorkerRegistryReservationV2,
+    ) -> _CommittedWorkerHome:
+        if type(projection) is not root.BrokerIdentity:
+            root._fail("root_worker_home_scope_unverified")
+
+        def verify() -> None:
+            require_current(ticket)
+            require_current_slot(ticket, projection)
+
+        return _commit_worker_home(
+            parent_fd, projection, ticket, reservation, provider=provider, allocator=allocator,
+            authority=authority, qualifications=qualifications, require_current=verify,
+        )
+
+    def cleanup(ticket: WorkerSpawnTicketV2, committed: object) -> None:
+        if type(committed) is not _CommittedWorkerHome:
+            root._fail("root_worker_home_scope_unverified")
+        _discard_worker_home(parent_fd, ticket, committed, require_current=lambda: require_current(ticket))
+
+    return _DynamicWorkerHomePortV1(commit, cleanup)
+
+
 def _commit_worker_home(
     parent_fd: int, identity: root.BrokerIdentity,
     ticket: WorkerSpawnTicketV2, reservation: WorkerRegistryReservationV2,
-    *, stage_auth: Callable[[int, root.DirectoryIdentity], _StagedV1CanaryAuth],
+    *, provider: root._RootWorkerUsageProvider, allocator: RuntimeAccountAllocator,
+    authority: CodexUsageCredentialAuthority, qualifications: tuple[_OpenAIProfileQualificationInput, ...],
     require_current: Callable[[], None],
 ) -> _CommittedWorkerHome:
     """Create one reserved Worker Home and publish it only after staging succeeds."""
@@ -854,18 +898,24 @@ def _commit_worker_home(
         type(identity) is not root.BrokerIdentity
         or type(ticket) is not WorkerSpawnTicketV2
         or type(reservation) is not WorkerRegistryReservationV2
+        or type(provider) is not root._RootWorkerUsageProvider
+        or type(allocator) is not RuntimeAccountAllocator
+        or allocator._provider_adapter is not provider
+        or type(authority) is not CodexUsageCredentialAuthority
         or ticket.phase is not SpawnPhase.PROJECTED
         or ticket.ticket_id != reservation.resolution.ticket_id
         or ticket.fence_epoch != reservation.ticket_fence_epoch
         or ticket.ledger_revision.value != reservation.ticket_ledger_revision.value + 1
         or ticket.lease_binding_reference != reservation._binding_reference()
         or identity.agent_id != reservation.principal_id
+        or identity.agent_id != provider._principal_id
         or not identity.agent_id.startswith("dw-")
     ):
         root._fail("root_worker_home_scope_unverified")
     _require_worker_home_parent(parent_fd)
     mcs_pair = identity.mcs_pair
     target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+    account = reservation._binding_input()
     require_current()
     filesystem = LocalFleetHomeV2Filesystem()
     if not filesystem._lstat_absent(parent_fd, target):
@@ -880,7 +930,9 @@ def _commit_worker_home(
         home = root.DirectoryIdentity(original.device, original.inode, original.mode)
         label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
         os.setxattr(home_fd, "security.selinux", label + b"\0")
-        auth = stage_auth(home_fd, home)
+        auth = provider.stage_worker_auth(
+            allocator, account.lease, account.receipt, authority, qualifications, home_fd, home, mcs_pair=mcs_pair,
+        )
         if (
             type(auth) is not _StagedV1CanaryAuth
             or auth.home != home
@@ -891,12 +943,15 @@ def _commit_worker_home(
             root._fail("root_worker_home_scope_unverified")
         _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
         filesystem.fsync_directory(home_fd)
-        require_current()
-        filesystem.rename_noreplace_at(parent_fd, stage, target)
-        published = True
-        filesystem.fsync_directory(parent_fd)
-        if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
-            root._fail("root_worker_home_scope_unverified")
+        with provider.lease_account_binding(allocator, account.lease, account.receipt) as (_, reference):
+            if reference != ticket.lease_binding_reference:
+                root._fail("root_worker_home_scope_unverified")
+            require_current()
+            filesystem.rename_noreplace_at(parent_fd, stage, target)
+            published = True
+            filesystem.fsync_directory(parent_fd)
+            if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
+                root._fail("root_worker_home_scope_unverified")
         return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, root._control2_boot_id(), original, auth)
     finally:
         os.close(home_fd)

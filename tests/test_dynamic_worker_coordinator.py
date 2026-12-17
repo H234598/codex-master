@@ -1020,11 +1020,15 @@ def test_worker_project_projection_rejects_another_ticket_before_home_commit():
 
 
 @pytest.mark.parametrize(
-    "collision", ("none", "present", "during_stage", "rollback", "rollback_active", "rollback_replaced"),
+    "collision", (
+        "none", "present", "during_stage", "wrong_profile", "slot_changed", "lease_expired",
+        "rollback", "rollback_active", "rollback_replaced",
+    ),
 )
 def test_worker_home_commit_preserves_existing_homes_and_publishes_only_completed_stage(
     tmp_path, monkeypatch, collision,
 ):
+    from contextlib import contextmanager
     from hashlib import sha256
     from types import SimpleNamespace
 
@@ -1058,6 +1062,18 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
     monkeypatch.setattr(boot.os, "getxattr", lambda fd, name: labels[label_key(fd, name)])
     observed = []
     filesystem = boot.LocalFleetHomeV2Filesystem()
+    provider = object.__new__(boot.root._RootWorkerUsageProvider)
+    allocator = harness.allocator
+    provider.adapter_id = harness.adapter.adapter_id
+    provider._principal_id = harness.port.principal_id
+    monkeypatch.setattr(provider, "reserve_capability_atomically", harness.adapter.reserve_capability_atomically)
+    monkeypatch.setattr(provider, "release_reservation", harness.adapter.release_reservation)
+    monkeypatch.setattr(allocator, "_provider_adapter", provider)
+    authority = object.__new__(boot.CodexUsageCredentialAuthority)
+    selected_profile = boot.ProfileBinding("GPT2", "hmac-sha256:" + "a" * 64)
+    qualification = boot._OpenAIProfileQualificationInput(
+        "account-worker", "GPT3" if collision == "wrong_profile" else "GPT2", "backend-fixture", False,
+    )
 
     def as_root(operation, *args, **kwargs):
         with monkeypatch.context() as root:
@@ -1069,11 +1085,34 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
             ))
             return operation(*args, **kwargs)
 
-    def commit(ticket, _projection, reservation):
-        def verify_current():
-            assert harness.ledger.read(ticket.request_id) is ticket
+    def require_slot(ticket, projection):
+        assert projection is identity
+        assert harness.ledger.read(ticket.request_id) is ticket
+        if collision == "slot_changed":
+            raise boot.root.RootSystemBusError("root_worker_home_scope_unverified")
 
-        def stage_auth(home_fd, home):
+    home_port = boot.worker_home_port(
+        parent, harness.ledger, provider, authority, (qualification,), require_current_slot=require_slot,
+    )
+
+    def commit(ticket, projection, reservation):
+        binding_checks = 0
+
+        @contextmanager
+        def lease_account_binding(seen_allocator, lease, receipt):
+            nonlocal binding_checks
+            binding_checks += 1
+            if collision == "lease_expired" and binding_checks == 2:
+                raise boot.root.RootSystemBusError("root_worker_account_binding_unverified")
+            account = reservation._binding_input()
+            assert seen_allocator is allocator
+            assert lease is account.lease and receipt is account.receipt
+            yield SimpleNamespace(account_id="account-worker", profile=selected_profile), reservation._binding_reference()
+
+        def materialize(owner, entry, profile, home_fd, home, *, mcs_pair):
+            assert owner is authority and entry == qualification
+            assert profile == boot.ProfileCredentialBinding(selected_profile.profile_id, selected_profile.credential_binding_id)
+            assert mcs_pair == identity.mcs_pair
             assert not target.exists()
             observed.append(home)
             with filesystem.lease_written_file_at(home_fd, "auth.json", auth_bytes, 0o400, uid, gid) as fd:
@@ -1086,18 +1125,16 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
                 home, identity.mcs_pair, sha256(auth_bytes).hexdigest(), "c" * 64,
             )
 
-        return as_root(
-            boot._commit_worker_home, parent, identity, ticket, reservation,
-            stage_auth=stage_auth, require_current=verify_current,
-        )
+        with monkeypatch.context() as scoped:
+            scoped.setattr(provider, "lease_account_binding", lease_account_binding)
+            scoped.setattr(boot.CodexUsageCredentialAuthority, "_materialize_worker_auth", materialize)
+            return as_root(home_port.commit, ticket, projection, reservation)
 
     def cleanup(ticket, committed):
-        def verify_current():
-            assert harness.ledger.read(ticket.request_id) is ticket
-            assert harness.adapter.releases == 0
+        assert harness.adapter.releases == 0
+        return as_root(home_port.cleanup, ticket, committed)
 
-        return as_root(boot._discard_worker_home, parent, ticket, committed, require_current=verify_current)
-
+    object.__setattr__(harness.projection_port, "project", lambda *_args: identity)
     object.__setattr__(harness.home_port, "commit", commit)
     object.__setattr__(harness.home_port, "cleanup", cleanup)
     monkeypatch.setattr(boot, "worker_service_unit_snapshot", lambda _unit: (
@@ -1130,7 +1167,11 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
         else:
             with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
                 harness.port.coordinate(harness.ticket, harness.carrier)
-            assert (target / "existing").read_bytes() == original
+            if collision in {"wrong_profile", "slot_changed", "lease_expired"}:
+                assert not target.exists()
+                assert len(observed) == (1 if collision == "lease_expired" else 0)
+            else:
+                assert (target / "existing").read_bytes() == original
             assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
         assert not list(tmp_path.glob(".hive-worker-home-*"))
     finally:
