@@ -18,6 +18,7 @@ from unittest.mock import patch
 import pytest
 
 from the_hive.hive.state import HiveStateStore
+from the_hive.hive.config import load_agent_class_catalog, load_hive_config
 from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
 from the_hive.headless_write_scope import HeadlessWriteScopeStore
 from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
@@ -680,20 +681,65 @@ def _begin_use_and_exit(
     )
 
 
-def _claim_in_process(
-    state_root: str,
+def _race_lifecycle_in_process(
+    owner_root: Path,
+    checkpoint_record: dict,
     binding: WorktreeBinding,
+    operation: str,
     barrier: multiprocessing.Barrier,
     output: multiprocessing.Queue,
 ) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    barrier.wait()
+    classes = load_agent_class_catalog(Path(__file__).parent / "fixtures/hive/classes-valid.json")
+    config = load_hive_config(owner_root / "config.json", classes)
+    owner = OwnerFixture(owner_root, binding, None, config, classes, checkpoint_record)
     try:
-        claim = store.claim_maintenance(binding, now=5)
-    except WorktreeLifecycleError as exc:
-        output.put(("blocked", str(exc)))
-    else:
-        output.put(("claimed", claim))
+        store = owner.open()
+        with owner.bindings():
+            barrier.wait(timeout=30)
+            try:
+                if operation == "claim":
+                    outcome = ("claimed", store.claim_maintenance(binding, now=5))
+                else:
+                    outcome = ("began", store.begin_use(
+                        binding,
+                        principal_id="principal.racer",
+                        session_id="session.racer",
+                        assignment_id="assignment.racer",
+                        now=6,
+                    ))
+            except WorktreeLifecycleError as exc:
+                outcome = ("blocked", str(exc))
+        output.put(outcome)
+    finally:
+        owner.close()
+
+
+def _run_lifecycle_race(owner: OwnerFixture, binding: WorktreeBinding, operations: tuple[str, str]):
+    context = multiprocessing.get_context("spawn")
+    barrier = context.Barrier(2)
+    output = context.Queue()
+    processes = [
+        context.Process(
+            target=_race_lifecycle_in_process,
+            args=(owner.root, owner.checkpoint_record, binding, operation, barrier, output),
+        )
+        for operation in operations
+    ]
+    try:
+        for process in processes:
+            process.start()
+        results = (output.get(timeout=45), output.get(timeout=45))
+        for process in processes:
+            process.join(timeout=10)
+        assert all(process.exitcode == 0 for process in processes)
+        return results
+    finally:
+        for process in processes:
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        output.close()
+        output.join_thread()
 
 
 def _claim_and_exit(
@@ -714,28 +760,6 @@ def _begin_use_in_process(
             session_id="session.alias",
             assignment_id="assignment.alias",
             now=2,
-        )
-    except WorktreeLifecycleError as exc:
-        output.put(("blocked", str(exc)))
-    else:
-        output.put(("began", lease))
-
-
-def _race_begin_use_in_process(
-    state_root: str,
-    binding: WorktreeBinding,
-    barrier: multiprocessing.Barrier,
-    output: multiprocessing.Queue,
-) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    barrier.wait()
-    try:
-        lease = store.begin_use(
-            binding,
-            principal_id="principal.racer",
-            session_id="session.racer",
-            assignment_id="assignment.racer",
-            now=6,
         )
     except WorktreeLifecycleError as exc:
         output.put(("blocked", str(exc)))
@@ -1587,78 +1611,34 @@ def test_maintenance_phase_is_persisted_and_claim_recovers_under_new_fence(
 
 
 def test_competing_processes_cannot_both_own_maintenance_claim(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    context = multiprocessing.get_context("spawn")
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
-    barrier = context.Barrier(2)
-    output = context.Queue()
-    processes = [
-        context.Process(
-            target=_claim_in_process,
-            args=(str(state_root), binding, barrier, output),
-        )
-        for _ in range(2)
-    ]
-
-    for process in processes:
-        process.start()
-    results = [output.get(), output.get()]
-    for process in processes:
-        process.join()
-    output.close()
-    output.join_thread()
-
-    assert all(process.exitcode == 0 for process in processes)
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    results = _run_lifecycle_race(owner, binding, ("claim", "claim"))
     assert sorted(result[0] for result in results) == ["blocked", "claimed"]
     claim = next(result[1] for result in results if result[0] == "claimed")
-    reopened = WorktreeLifecycleStore(HiveStateStore(state_root))
+    owner.close()
+    reopened = owner.open()
     assert reopened.snapshot().maintenance_claims == (claim,)
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_active"):
         reopened.claim_maintenance(binding, now=2)
 
 
 def test_start_and_maintenance_claim_race_has_one_atomic_winner(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    context = multiprocessing.get_context("spawn")
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
-    barrier = context.Barrier(2)
-    output = context.Queue()
-    processes = (
-        context.Process(
-            target=_race_begin_use_in_process,
-            args=(str(state_root), binding, barrier, output),
-        ),
-        context.Process(
-            target=_claim_in_process,
-            args=(str(state_root), binding, barrier, output),
-        ),
-    )
-    for process in processes:
-        process.start()
-    results = (output.get(), output.get())
-    for process in processes:
-        process.join()
-    output.close()
-    output.join_thread()
-
-    assert all(process.exitcode == 0 for process in processes)
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    results = _run_lifecycle_race(owner, binding, ("begin", "claim"))
     outcomes = {result[0]: result[1] for result in results}
     assert set(outcomes) in ({"blocked", "claimed"}, {"began", "blocked"})
     if "claimed" in outcomes:
         assert outcomes["blocked"] == "maintenance_claim_active"
     else:
         assert outcomes["blocked"] == "worktree_in_use"
-    final = WorktreeLifecycleStore(HiveStateStore(state_root)).snapshot()
+    owner.close()
+    final = owner.open().snapshot()
     assert len(final.active_uses) + len(final.maintenance_claims) == 1
 
 
