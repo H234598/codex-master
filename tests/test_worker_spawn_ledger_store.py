@@ -128,7 +128,7 @@ def test_native_worker_return_acknowledges_only_restored_or_already_completed_us
             "mode=sys.argv[3]; "
             "exec(\"if mode != 'replay':\\n s.sendmsg([b'R'], "
             "[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack('=i',fd))]); "
-            "s.send(b'P'+(b'plan' if mode=='restore' else b'fake')); assert s.recv(1)==b'A'\"); "
+            "s.send(b'P'+(b'plan' if mode=='restore' else b'fake')); assert s.recv(2)==b'OK'\"); "
             "s.send(bytes.fromhex(sys.argv[4])); assert s.recv(1)==b''; os.close(fd)"
         )
         return actual_popen(
@@ -171,7 +171,10 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     from the_hive.worktree_lifecycle import RuntimeProcessIdentity, UseLease, WorktreeBinding, _current_process_identity
 
     boot = fleet_v1_boot_owner
-    harness = _build_harness()
+    order_id = "return-request"
+    harness = _build_harness(claim_assignment=lambda ledger, teamlead, evidence: ledger._insert_teamlead_assignment(
+        order_id, "b5-3-package", "sha256:" + "c" * 64, teamlead, evidence, False,
+    ))
     reserved = harness.port.coordinate(harness.ticket, harness.carrier)
     ticket = replace(reserved._attempt.ticket, phase=SpawnPhase.RUNNING if drift != "phase" else SpawnPhase.START_GRANTED)
     ledger = harness.backend.read()
@@ -190,7 +193,7 @@ def test_root_worker_project_return_requires_the_current_ledger_grant(state_root
     current = _current_process_identity()
     prepared = UseLease(
         "root-worker-use", WorktreeBinding("repo:1:2", state_root, state_root, *_identity(state_root), 1),
-        harness.port.principal_id, ticket.request_id, ticket.work_package_id if drift != "assignment" else "other",
+        harness.port.principal_id, order_id, ticket.work_package_id if drift != "assignment" else "other",
         3, 5, current, None, None, 1,
     )
     unit = agent_unit_name_for_mcs("c1,c9")
@@ -257,7 +260,10 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
     boot = fleet_v1_boot_owner
-    harness = _build_harness()
+    order_id = "plan-request"
+    harness = _build_harness(claim_assignment=lambda ledger, teamlead, evidence: ledger._insert_teamlead_assignment(
+        order_id, "b5-3-package", "sha256:" + "c" * 64, teamlead, evidence, False,
+    ))
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     original_stat = os.fstat
     monkeypatch.setattr(boot.os, "fstat", lambda fd: SimpleNamespace(st_gid=42) if fd == directory else original_stat(fd))
@@ -275,7 +281,7 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
         monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
         query = WorkerProjectReservationQuery(
             WorkerAssignmentQuery(
-                TeamleadWorkerOrder(ticket.request_id, "codex-master", ticket.work_package_id, 1),
+                TeamleadWorkerOrder(order_id, "codex-master", ticket.work_package_id, 1),
                 "tl-" + "7" * 32, "queen-codex-master",
             ), ticket.topic_digest, ticket.authorized_teamlead_authority_digest, harness.port.principal_id,
         )

@@ -143,7 +143,7 @@ class _NativeReadbackExchange:
         self,
         channel: socket.socket,
         credentials: tuple[int, int, int],
-        deadline_ns: int,
+        deadline_ns: int | None,
         cancelled: Event,
     ) -> None:
         self._channel = channel
@@ -153,6 +153,10 @@ class _NativeReadbackExchange:
         self._buffer = bytearray()
 
     def _remaining(self) -> int:
+        if self._deadline_ns is None:
+            if self._cancelled.is_set():
+                _readback_error()
+            return 50
         remaining_ns = self._deadline_ns - monotonic_ns()
         if self._cancelled.is_set() or remaining_ns <= 0:
             _readback_error()
@@ -296,7 +300,7 @@ class _NativeReadbackExchange:
 def _lease_exchange(
     channel: socket.socket,
     credentials: tuple[int, int, int],
-    deadline_ns: int,
+    deadline_ns: int | None,
     cancelled: Event,
 ) -> Iterator[_NativeReadbackExchange]:
     if (
@@ -312,7 +316,7 @@ def _lease_exchange(
             type(value) is not int or not 1 <= value < 2**32 - 1
             for value in credentials[1:]
         )
-        or type(deadline_ns) is not int
+        or (deadline_ns is not None and type(deadline_ns) is not int)
         or type(cancelled) is not Event
         or channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
         != _CREDENTIALS.pack(*credentials)
@@ -762,7 +766,7 @@ def start_managed_thread(
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
 
 
-def submit_managed_review_turn(
+def _submit_managed_turn(
     channel: socket.socket,
     credentials: tuple[int, int, int],
     thread: NativeCodexManagedThread,
@@ -774,8 +778,6 @@ def submit_managed_review_turn(
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     try:
-        if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
-            _readback_error()
         # Preserve peer credentials on bytes arriving between the submit and collect leases.
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
@@ -794,8 +796,52 @@ def submit_managed_review_turn(
     except (OSError, ValueError, RecursionError, struct.error) as error:
         stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
         raise NativeCodexReadbackError(
-            "native_codex_review_submission_unconfirmed", stage=stage,
+            "native_codex_turn_submission_unconfirmed", stage=stage,
         ) from None
+
+
+def submit_managed_review_turn(channel, credentials, thread, task, *, deadline_ns, cancelled, authorize):
+    if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
+        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
+    try:
+        return _submit_managed_turn(
+            channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        )
+    except NativeCodexReadbackError as error:
+        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed", stage=error.stage) from None
+
+
+def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_ns, cancelled, authorize):
+    if type(thread) is not NativeCodexManagedThread or thread.review_workspace:
+        _readback_error()
+    return _submit_managed_turn(
+        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+    )
+
+
+def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled):
+    """Wait for this turn's terminal event while the broker still owns the channel."""
+    with _lease_exchange(channel, credentials, None, cancelled) as exchange:
+        exchange._buffer.extend(accepted.buffered)
+        pending = iter(accepted.notifications)
+        while True:
+            event = next(pending, None)
+            if event is None:
+                event = exchange.message()
+            method, params = event.get("method"), event.get("params")
+            if "id" in event or type(method) is not str or type(params) is not dict:
+                _readback_error()
+            if params.get("threadId") != thread_id:
+                continue
+            if method == "model/rerouted":
+                _readback_error()
+            if method == "turn/completed":
+                turn = params.get("turn")
+                if type(turn) is not dict or turn.get("id") != accepted.turn_id:
+                    _readback_error()
+                if turn.get("status") not in {"completed", "failed", "interrupted"}:
+                    _readback_error()
+                return
 
 
 def read_managed_review_result(

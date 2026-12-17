@@ -1157,9 +1157,10 @@ def _tracked_unit_snapshot(unit_name: str, systemctl: Callable[..., bytes]) -> t
 
 
 def _manager_unit_properties(
-    unit_name: str, systemctl: Callable[..., bytes], properties: tuple[str, ...],
+    unit_name: str, systemctl: Callable[..., bytes], properties: tuple[str, ...], *, system: bool = False,
 ) -> dict[str, str]:
-    environment = minimal_environment(home=Path.home())
+    # The system manager uses the host bus and has no per-user runtime directory.
+    environment = {"LANG": "C.UTF-8", "PATH": "/usr/bin:/bin"} if system else minimal_environment(home=Path.home())
     output = systemctl(
         (
             "show",
@@ -1268,6 +1269,7 @@ def worker_service_unit_snapshot(unit_name: str) -> tuple[str, str, str]:
         unit_name,
         lambda *args, **kwargs: _systemctl(*args, system=True, **kwargs),
         ("ControlGroup", "InvocationID", "LoadState", "ActiveState", "MainPID", "Job"),
+        system=True,
     )
     if (
         values["LoadState"] == "loaded"

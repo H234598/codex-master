@@ -37,6 +37,9 @@ def resolve_worker_assignment(
     if not usage.generation_id:
         raise ValueError("worker_pool_generation_unavailable")
     available = frozenset(item.model_id for item in models if item.family in {"luna", "sol"})
+    classes = tuple(
+        item for item in classes if not item.allowed_model_ids or available.intersection(item.allowed_model_ids)
+    )
     policy_offer = build_selection_offer(classes=classes, models=models, available_models=available)
     defaults = {item.class_id: item.default_lifecycle for item in classes}
     eligible: dict[SelectionOption, tuple[tuple[str, ProfileBinding], ...]] = {}

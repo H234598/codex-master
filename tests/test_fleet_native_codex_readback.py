@@ -106,6 +106,48 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
+def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials):
+    from the_hive.fleet_native_codex_readback import (
+        NativeCodexManagedThread, submit_managed_worker_turn, wait_managed_worker_turn,
+    )
+
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"")
+    task = "Implement the authorized WorkPackage"
+    authorized = Event()
+
+    @contextmanager
+    def authorize():
+        authorized.set()
+        yield
+
+    def server():
+        with peer.makefile("rb") as native:
+            request = json.loads(native.readline())
+            assert authorized.is_set()
+            assert request["method"] == "turn/start"
+            assert request["params"]["threadId"] == thread.thread_id
+            assert request["params"]["input"][0]["text"] == task
+            frames = [
+                {"id": request["id"], "result": {"turn": {"id": "worker-turn", "status": "inProgress"}}},
+                {"method": "item/completed", "params": {"threadId": thread.thread_id, "item": {"type": "commandExecution"}}},
+                {"method": "turn/completed", "params": {"threadId": "other", "turn": {"id": "other", "status": "completed"}}},
+                {"method": "turn/completed", "params": {"threadId": thread.thread_id, "turn": {"id": "worker-turn", "status": "completed"}}},
+            ]
+            peer.sendall(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(server)
+        accepted = submit_managed_worker_turn(
+            channel, kernel_credentials, thread, task,
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+        )
+        assert accepted.turn_id == "worker-turn"
+        wait_managed_worker_turn(channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event())
+        future.result(2)
+
+
 def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
     channel, peer = socket.socketpair()
     with channel, peer, pytest.raises(NativeCodexReadbackError) as error:

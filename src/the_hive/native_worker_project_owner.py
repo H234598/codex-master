@@ -701,7 +701,7 @@ def serve_project_return_child() -> int:
                                socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != 1:
                 return False
             send_worker_permission_bytes(channel, supervisor_pidfd, raw, deadline_ns=deadline)
-            return _receive_peer_packet(channel, credentials, supervisor_pidfd, deadline, limit=1) == b"A"
+            return _receive_peer_packet(channel, credentials, supervisor_pidfd, deadline, limit=2) == b"OK"
 
         with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
@@ -782,7 +782,7 @@ def return_operator_worker_project(
                     raise WorkerProjectHandoffError("worker_project_return_unverified")
                 raw = _read_worker_project_permissions(parent, pidfd, credentials, request.permissions, deadline_ns=deadline_ns)
                 restore(source, raw)
-            _send(parent, pidfd, b"A", deadline_ns)
+            _send(parent, pidfd, b"OK", deadline_ns)
         result = _receive_peer_packet(parent, credentials, pidfd, deadline_ns, limit=len(request.completion()))
         if result != request.completion():
             raise WorkerProjectHandoffError("worker_project_return_unverified")

@@ -110,6 +110,7 @@ from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator, _lease_binding_reference_to_document
 from the_hive.runtime_process import worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
+    teamlead_assignment_request_id,
     CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
     WorkerSpawnLedger, WorkerSpawnTicketV2,
 )
@@ -1317,7 +1318,7 @@ def return_worker_project_once(
             if (
                 ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
                 or ticket.work_package_id != request.bound.assignment_id
-                or ticket.request_id != request.bound.session_id
+                or ticket.request_id != teamlead_assignment_request_id(request.bound.session_id)
                 or intent.project_permissions != request.permissions
             ):
                 root._fail("root_worker_project_return_unverified")
@@ -1389,7 +1390,8 @@ def plan_worker_project_once(
             state = _decode_worker_ledger(
                 registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
             )
-            ticket = next((row for row in state.tickets if row.request_id == request.request_id), None)
+            ledger_id = teamlead_assignment_request_id(request.request_id)
+            ticket = next((row for row in state.tickets if row.request_id == ledger_id), None)
             if (
                 ticket is None or ticket.phase is not SpawnPhase.LEASE_RESERVED
                 or ticket.work_package_id != request.work_package_id or ticket.topic_digest != query.topic_digest

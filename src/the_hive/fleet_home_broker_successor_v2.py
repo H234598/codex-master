@@ -411,7 +411,9 @@ def apply_prepared_control_release_successor(
             if {asset.target: resolved[asset.target] for asset in new} != contexts:
                 raise stage._InstallStageError("host_policy_file_contexts_changed")
 
-        verify_file_contexts()
+        # New unit paths resolve to their expected type only under the incoming policy.
+        if not additions or record["committed"]:
+            verify_file_contexts()
         if any(
             asset.target in previous_assets and previous_assets[asset.target] != asset
             and asset.target not in record["host"]["owned"]

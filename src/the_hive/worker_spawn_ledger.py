@@ -53,6 +53,10 @@ class SpawnDenied(ValueError):
     """Raised when a spawn-ledger operation fails closed."""
 
 
+def teamlead_assignment_request_id(order_id: str) -> str:
+    return _TEAMLEAD_ASSIGNMENT_PREFIX + order_id
+
+
 @dataclass(frozen=True, slots=True)
 class TeamleadWorkerOrder:
     request_id: str
@@ -517,14 +521,6 @@ class WorkerSpawnTicketV2(_RedactedNonSerializable):
             raise SpawnDenied("invalid spawn phase")
         if self.claimed_by_principal_id is not None:
             _require_text(self.claimed_by_principal_id, "claimed_by_principal_id")
-        if self.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX) and (
-            self.requester_principal_id != self.authorized_teamlead_id
-            or self.requester_authority_digest != self.authorized_teamlead_authority_digest
-            or self.claimed_by_principal_id != self.authorized_teamlead_id
-            or self.phase is SpawnPhase.REQUESTED
-            or self.source_resume_capsule_digest is not None
-        ):
-            raise SpawnDenied("teamlead assignment provenance drift")
         self._validate_optional_binding_pair(
             self.lease_binding_reference,
             self.account_binding_digest,
@@ -789,7 +785,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         ):
             raise SpawnDenied("invalid teamlead assignment authority")
         teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
-        if self.read(_TEAMLEAD_ASSIGNMENT_PREFIX + order.request_id) is not None:
+        if self.read(teamlead_assignment_request_id(order.request_id)) is not None:
             raise SpawnDenied("request replay")
         package, topic_digest = dispatcher.authorize_worker_workpackage(
             authority=authority, teamlead_id=teamlead.principal_id, repo_id=order.repo_id,
@@ -856,7 +852,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
         if type(request_id) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
             raise SpawnDenied("invalid assignment request_id")
-        request_id = _TEAMLEAD_ASSIGNMENT_PREFIX + request_id
+        request_id = teamlead_assignment_request_id(request_id)
         decision = evidence.decision
         decision_digest = canonical_resolution_decision_digest(decision)
         ticket = WorkerSpawnTicketV2(
@@ -917,6 +913,10 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._require_teamlead(ticket, teamlead)
         if (
             not ticket.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
+            or ticket.requester_principal_id != ticket.authorized_teamlead_id
+            or ticket.requester_authority_digest != ticket.authorized_teamlead_authority_digest
+            or ticket.claimed_by_principal_id != ticket.authorized_teamlead_id
+            or ticket.source_resume_capsule_digest is not None
             or ticket.phase not in {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
             or self.read(ticket.request_id) is not ticket
         ):

@@ -212,6 +212,8 @@ from the_hive.fleet_native_codex_readback import (
     require_native_review_input_fits,
     start_managed_thread,
     submit_managed_review_turn,
+    submit_managed_worker_turn,
+    wait_managed_worker_turn,
     verify_canary_resume,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -275,6 +277,7 @@ from the_hive.worker_spawn_ledger import (
     WorkerProjectStartConfirmation,
     WorkerSpawnLedger,
     WorkerSpawnTicketV2,
+    teamlead_assignment_request_id,
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2, WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
@@ -4060,6 +4063,7 @@ class _RootManagedAgentSession(_NonTransferable):
     review_claimed: bool = False
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
+    collect_worker: Callable[[Event], None] | None = None
     confirm_worker_exit: Callable[[], None] | None = None
     worker_cgroup_fd: int | None = None
     observe_worker_family_end: Callable[[int], bool] | None = None
@@ -4302,7 +4306,8 @@ class _RootManagedPoolSessions:
             or approval.package.workpackage_id != query.order.work_package_id
             or approval.package.version != query.order.expected_version
             or type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.LEASE_RESERVED
-            or ticket.request_id != query.order.request_id or ticket.topic_digest != approval.topic_digest
+            or ticket.request_id != teamlead_assignment_request_id(query.order.request_id)
+            or ticket.topic_digest != approval.topic_digest
             or not callable(build_identity)
         ):
             _fail("root_worker_project_start_unverified")
@@ -4392,6 +4397,9 @@ class _RootManagedPoolSessions:
                     except Exception as error:
                         _report_control2_failure(error)
                 else:
+                    if session.collect_worker is not None:
+                        session.collect_worker(self._cancel_reviews)
+                        session.stream.shutdown(socket.SHUT_WR)
                     poller = select.poll()
                     poller.register(session.pidfd, select.POLLIN)
                     poller.register(self._stop, select.POLLIN)
@@ -9660,13 +9668,41 @@ def _serve_installed_regular_v1(
                             registry, selection, selection.profile, binding, home_fd, parent,
                             runner_view=worker_view,
                         )
-                        return _start_managed_v1_pool_attempt(
+                        session = _start_managed_v1_pool_attempt(
                             service, source, proof, origin_pidfd, expires, require_gateway_owner, activity,
                             listener=listener, staged=auth, relay_assets=relay_assets,
                             runtime_directory=runtime, broker_group=broker_group,
                             native_executable_mode=inputs["executable_mode"], worker_project=workspace,
                             worker_permissions=selection.permissions, prepared_worker_use=lease,
                         )
+                    if session is None:
+                        return None
+
+                    @contextmanager
+                    def authorize_task() -> Iterator[None]:
+                        require_gateway_owner()
+                        proof.require_current()
+                        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+                        yield
+
+                    credentials = (
+                        session.process.main_process.pid, session.process.agent_uid, session.process.agent_gid,
+                    )
+                    try:
+                        accepted = submit_managed_worker_turn(
+                            session.stream, credentials, session.thread, approval.package.objective,
+                            deadline_ns=expires, cancelled=sessions._cancel_reviews, authorize=authorize_task,
+                        )
+                    except BaseException:
+                        session.close()
+                        raise
+                    def collect_worker(cancelled: Event) -> None:
+                        wait_managed_worker_turn(
+                            session.stream, credentials, session.thread.thread_id, accepted, cancelled=cancelled,
+                        )
+
+                    session.collect_worker = collect_worker
+                    return session
 
                 return provider.start_worker(
                     accepted_order=request, deadline_ns=expires,

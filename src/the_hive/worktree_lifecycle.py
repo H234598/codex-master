@@ -3506,7 +3506,7 @@ class WorktreeLifecycleStore:
                     or origin["creation_generation"] != worker_origin.creation_generation
                 ):
                     raise WorktreeLifecycleError("worker_project_origin_unverified")
-                if any(row["phase"] != "ended" for row in tree["temporary_producers"]):
+                if any(row["ended_at"] is None for row in tree["temporary_producers"]):
                     raise WorktreeLifecycleError("worker_project_use_busy")
                 self._require_worker_owner_process(owner_process, worker_owner_pidfd)
                 if tree["active_uses"]:
@@ -3602,7 +3602,7 @@ class WorktreeLifecycleStore:
             or tree["origin"] is None
             or tree["maintenance_claim"] is not None
             or tree["active_uses"] != [_lease_payload(lease)]
-            or any(row["phase"] != "ended" for row in tree["temporary_producers"])
+            or any(row["ended_at"] is None for row in tree["temporary_producers"])
         ):
             raise WorktreeLifecycleError("worker_project_use_unbound")
         _validate_live_binding(lease.binding)
