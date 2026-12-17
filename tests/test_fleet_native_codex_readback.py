@@ -3,6 +3,7 @@ from contextlib import contextmanager
 from datetime import UTC, datetime
 import json
 import os
+from pathlib import Path
 import socket
 from threading import Event
 from time import monotonic_ns
@@ -15,7 +16,9 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexReadback,
     NativeCodexReadbackError,
     NativeCodexReviewTurn,
+    NativeWorkerWorkspace,
     _lease_exchange,
+    _require_worker_workspace_identity,
     proof_canary_model_turn,
     proof_readback,
     read_managed_review_result,
@@ -24,6 +27,7 @@ from the_hive.fleet_native_codex_readback import (
     submit_managed_review_turn,
     verify_canary_resume,
 )
+from the_hive.native_original import NativeBindingError
 
 
 _SELECTION = AgentStartCodexSelection("gpt-6-sol", "low")
@@ -102,6 +106,48 @@ def test_native_review_turn_carries_the_bound_thread_and_uses_authorization(kern
         future.result(2)
 
 
+def test_native_worker_submits_workpackage_and_waits_for_its_terminal_turn(kernel_credentials):
+    from the_hive.fleet_native_codex_readback import (
+        NativeCodexManagedThread, submit_managed_worker_turn, wait_managed_worker_turn,
+    )
+
+    channel, peer = socket.socketpair()
+    peer.settimeout(3)
+    thread = NativeCodexManagedThread("worker-thread", _SELECTION, (), b"")
+    task = "Implement the authorized WorkPackage"
+    authorized = Event()
+
+    @contextmanager
+    def authorize():
+        authorized.set()
+        yield
+
+    def server():
+        with peer.makefile("rb") as native:
+            request = json.loads(native.readline())
+            assert authorized.is_set()
+            assert request["method"] == "turn/start"
+            assert request["params"]["threadId"] == thread.thread_id
+            assert request["params"]["input"][0]["text"] == task
+            frames = [
+                {"id": request["id"], "result": {"turn": {"id": "worker-turn", "status": "inProgress"}}},
+                {"method": "item/completed", "params": {"threadId": thread.thread_id, "item": {"type": "commandExecution"}}},
+                {"method": "turn/completed", "params": {"threadId": "other", "turn": {"id": "other", "status": "completed"}}},
+                {"method": "turn/completed", "params": {"threadId": thread.thread_id, "turn": {"id": "worker-turn", "status": "completed"}}},
+            ]
+            peer.sendall(b"".join(json.dumps(frame).encode() + b"\n" for frame in frames))
+
+    with channel, peer, ThreadPoolExecutor(1) as pool:
+        future = pool.submit(server)
+        accepted = submit_managed_worker_turn(
+            channel, kernel_credentials, thread, task,
+            deadline_ns=monotonic_ns() + 2_000_000_000, cancelled=Event(), authorize=authorize,
+        )
+        assert accepted.turn_id == "worker-turn"
+        wait_managed_worker_turn(channel, kernel_credentials, thread.thread_id, accepted, cancelled=Event())
+        future.result(2)
+
+
 def test_native_review_readback_bounds_a_silent_peer(kernel_credentials):
     channel, peer = socket.socketpair()
     with channel, peer, pytest.raises(NativeCodexReadbackError) as error:
@@ -160,17 +206,40 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
 
 
 @pytest.mark.parametrize(
-    "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
-              "ephemeral", "denied", "persist-denied", "persist-error",
-              "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden", "worker-luna"],
+    "drift",
+    [
+        None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
+        "ephemeral", "denied", "persist-denied", "persist-error",
+        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "worker-luna", "worker-project", "worker-extra-write-root",
+        "worker-extra-workspace-root", "worker-source-drift",
+        "worker-resume", "worker-resume-extra-write-root",
+    ],
 )
-def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
-    agent_id = "dw-" + "a" * 32 if drift == "worker-luna" else "v1"
-    selected = AgentStartCodexSelection("gpt-6-luna", "low") if drift == "worker-luna" else _SELECTION
+def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift, tmp_path):
+    worker = drift in {
+        "worker-luna", "worker-project", "worker-extra-write-root",
+        "worker-extra-workspace-root", "worker-source-drift",
+        "worker-resume", "worker-resume-extra-write-root",
+    }
+    agent_id = "dw-" + "a" * 32 if worker else "v1"
+    selected = AgentStartCodexSelection("gpt-6-luna", "low") if worker else _SELECTION
+    worker_workspace = None
+    source = tmp_path / "source"
+    if worker and drift != "worker-luna":
+        (source / "src").mkdir(parents=True)
+        project = source.stat()
+        editable = (source / "src").stat()
+        worker_workspace = NativeWorkerWorkspace(
+            "/run/hive-project",
+            (("/run/hive-project/src", editable.st_dev, editable.st_ino, "directory"),),
+            source, (project.st_dev, project.st_ino),
+        )
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
         "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
+        "worker-resume", "worker-resume-extra-write-root",
     } else None
 
     def app_server():
@@ -180,7 +249,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
             peer.sendall(json.dumps({"id": init["id"], "result": {}}).encode() + b"\n")
             assert json.loads(native.readline())["method"] == "initialized"
             raw = native.readline()
-            if drift == "denied":
+            if drift in {"denied", "worker-source-drift"}:
                 assert raw == b""
                 return
             if resumed_id:
@@ -214,6 +283,22 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                         "web_search": "disabled",
                     },
                 })
+            if worker_workspace is not None:
+                model_params.update({
+                    "cwd": "/run/hive-project",
+                    "approvalPolicy": "never",
+                    "permissions": "hive-assignment",
+                    "runtimeWorkspaceRoots": ["/run/hive-project"],
+                    "config": {
+                        "features.use_legacy_landlock": False,
+                        "permissions": {
+                            "hive-assignment": {
+                                "extends": ":read-only",
+                                "filesystem": {"/run/hive-project/src": "write"},
+                            },
+                        },
+                    },
+                })
             assert start["params"] == model_params | (
                 {"threadId": resumed_id, "excludeTurns": True} if resumed_id
                 else {"ephemeral": False, "allowProviderModelFallback": False}
@@ -226,18 +311,38 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     "reasoningEffort": "high" if drift == "effort" else selected.reasoning,
                     "cwd": "/var/empty" if drift in {"workspace", "resume-workspace"} else model_params["cwd"],
                     "thread": {
-                        "id": resumed_id if drift in {"resume", "resume-workspace"} else "persistent-thread",
+                        "id": (resumed_id or "persistent-thread") if drift != "resume-mismatch"
+                        else "other-thread",
                         "ephemeral": drift == "ephemeral",
                     },
                 },
             }
             if drift == "missing-workspace":
                 del response["result"]["cwd"]
+            if worker_workspace is not None:
+                roots = ["/run/hive-project/src"]
+                workspaces = ["/run/hive-project"]
+                if drift in {"worker-extra-write-root", "worker-resume-extra-write-root"}:
+                    roots.append("/run/hive-project")
+                if drift == "worker-extra-workspace-root":
+                    workspaces.append("/run/other-project")
+                response["result"].update({
+                    "activePermissionProfile": {"id": "hive-assignment", "extends": ":read-only"},
+                    "approvalPolicy": "never",
+                    "runtimeWorkspaceRoots": workspaces,
+                    "sandbox": {
+                        "type": "workspaceWrite",
+                        "networkAccess": False,
+                        "excludeSlashTmp": True,
+                        "excludeTmpdirEnvVar": True,
+                        "writableRoots": roots,
+                    },
+                })
             peer.sendall(
                 b'{"method":"thread/started","params":{}}\n'
                 + json.dumps(response).encode() + b"\n"
             )
-            if drift in (None, "review", "persist-error", "worker-luna"):
+            if drift in (None, "review", "persist-error", "worker-luna", "worker-project"):
                 name = json.loads(native.readline())
                 assert name["method"] == "thread/name/set"
                 assert name["params"] == {"threadId": "persistent-thread", "name": f"Hive {agent_id}"}
@@ -252,6 +357,9 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
         authorized.append(True)
         if drift == "denied" or (drift == "persist-denied" and len(authorized) == 2):
             raise NativeCodexReadbackError("scope revoked")
+        if drift == "worker-source-drift":
+            (source / "src").rename(source / "archived-src")
+            (source / "src").mkdir()
         yield
 
     with ThreadPoolExecutor(1) as pool:
@@ -262,11 +370,12 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     channel, kernel_credentials, selected, "c1,c9",
                     agent_id=agent_id, resume_thread_id=resumed_id,
                     review_workspace=drift == "review",
+                    worker_workspace=worker_workspace,
                     deadline_ns=monotonic_ns() + 2_000_000_000,
                     cancelled=Event(), authorize=authorize,
                 )
 
-            if drift in (None, "resume", "review", "worker-luna"):
+            if drift in (None, "resume", "review", "worker-luna", "worker-project", "worker-resume"):
                 session = managed()
                 assert session.thread_id == (resumed_id or "persistent-thread")
                 assert session.selection == selected
@@ -278,10 +387,84 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
         future.result(3)
     assert authorized == [True] * (
         2 if drift in (
-            None, "review", "persist-denied", "persist-error", "worker-luna",
+            None, "review", "persist-denied", "persist-error", "worker-luna", "worker-project",
             "resume", "resume-mismatch", "resume-workspace",
+            "worker-resume", "worker-resume-extra-write-root",
         ) else 1
     )
+
+
+def test_worker_thread_rejects_write_root_outside_its_project(kernel_credentials, tmp_path):
+    channel, peer = socket.socketpair()
+    project = tmp_path.stat()
+    workspace = NativeWorkerWorkspace(
+        "/run/hive-project", (("/run/other-project/src", 7, 42, "directory"),),
+        tmp_path, (project.st_dev, project.st_ino),
+    )
+
+    @contextmanager
+    def authorize():
+        pytest.fail("foreign project reached authorization")
+        yield
+
+    with channel, peer:
+        with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
+            start_managed_thread(
+                channel, kernel_credentials, AgentStartCodexSelection("gpt-6-luna", "low"), "c1,c9",
+                agent_id="dw-" + "a" * 32, worker_workspace=workspace,
+                deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(), authorize=authorize,
+            )
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_worker_thread_rejects_write_root_on_nested_mount(kernel_credentials):
+    source = Path("/")
+    project = source.stat()
+    nested_mount = (source / "proc").stat()
+    workspace = NativeWorkerWorkspace(
+        "/run/hive-project",
+        (("/run/hive-project/proc", nested_mount.st_dev, nested_mount.st_ino, "directory"),),
+        source, (project.st_dev, project.st_ino),
+    )
+    channel, peer = socket.socketpair()
+
+    @contextmanager
+    def authorize():
+        pytest.fail("nested mount reached authorization")
+        yield
+
+    with channel, peer:
+        with pytest.raises(NativeCodexReadbackError, match="native_codex_managed_thread_unconfirmed"):
+            start_managed_thread(
+                channel, kernel_credentials, AgentStartCodexSelection("gpt-6-luna", "low"), "c1,c9",
+                agent_id="dw-" + "a" * 32, worker_workspace=workspace,
+                deadline_ns=monotonic_ns() + 1_000_000_000, cancelled=Event(), authorize=authorize,
+            )
+        peer.setblocking(False)
+        with pytest.raises(BlockingIOError):
+            peer.recv(1)
+
+
+def test_worker_readback_checks_the_borrowed_source_without_reopening_its_host_path(tmp_path):
+    source = tmp_path / "source"
+    editable = source / "editable"
+    editable.mkdir(parents=True)
+    project = source.stat()
+    leaf = editable.stat()
+    descriptor = os.open(source, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        workspace = NativeWorkerWorkspace(
+            "/run/hive-project",
+            (("/run/hive-project/editable", leaf.st_dev, leaf.st_ino, "directory"),),
+            tmp_path / "not-visible-from-broker", (project.st_dev, project.st_ino), source_fd=descriptor,
+        )
+        _require_worker_workspace_identity(workspace)
+    finally:
+        os.close(descriptor)
+    with pytest.raises(NativeBindingError, match="native_assignment_filesystem_path_unavailable"):
+        _require_worker_workspace_identity(workspace)
 
 
 @pytest.mark.parametrize(

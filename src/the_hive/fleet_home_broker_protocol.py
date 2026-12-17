@@ -7,6 +7,7 @@ import re
 
 from the_hive.agent_resolver import REASONING_RANK
 from the_hive.fleet_control_release_v2 import (
+    WORKER_OPENAI_RELAY_UNITS,
     ControlReleaseSpecV2,
     decode_control_release_v2,
     encode_control_release_v2,
@@ -36,6 +37,7 @@ MAX_CHPB_INODE = 2**63 - 1
 MAX_CHPB_MCS_CATEGORY = 1023
 CANONICAL_AGENT_HOME = "/run/the-hive-agent/home"
 REVIEW_WORKSPACE_PATH = "/run/the-hive-review-project"
+WORKER_WORKSPACE_PATH = "/run/the-hive-worker-project"
 
 
 class ChpbValidationCode(str, Enum):
@@ -417,6 +419,17 @@ def agent_unit_name_for_mcs(mcs_pair: object) -> str:
     if _MCS_INSTANCE.fullmatch(instance) is None:
         _fail(ChpbValidationCode.INVALID_BINDING)
     return f"the-hive-agent@{instance}.service"
+
+
+def worker_openai_relay_unit_names(mcs_pair: str) -> tuple[str, str, str]:
+    """Derive the isolated socket, namespace witness and relay for one Worker slot."""
+    instance = agent_unit_name_for_mcs(mcs_pair).split("@", 1)[1].removesuffix(".service")
+    socket_unit, namespace_unit, relay_unit = WORKER_OPENAI_RELAY_UNITS
+    return (
+        socket_unit.replace("@.", f"@{instance}."),
+        namespace_unit.replace("@.", f"@{instance}."),
+        relay_unit.replace("@.", f"@{instance}."),
+    )
 
 
 def _fail(code: ChpbValidationCode):

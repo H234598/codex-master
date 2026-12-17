@@ -458,7 +458,7 @@ def _inventory() -> DynamicPoolInventoryV1:
 
 
 def _real_assignment_authority(
-    tmp_path: Path,
+    tmp_path: Path, *, role_capabilities: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[AuthorityEngine, RepositoryRegistry]:
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
@@ -469,7 +469,7 @@ def _real_assignment_authority(
             "godbee-main",
             "gottbiene",
             None,
-            "profile",
+            "godbee" if role_capabilities is not None else "profile",
             "global",
             None,
             "active",
@@ -480,7 +480,7 @@ def _real_assignment_authority(
             "queen-codex-master",
             "koenigin",
             "godbee-main",
-            "profile",
+            "queen" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -491,7 +491,7 @@ def _real_assignment_authority(
             "teamlead-one",
             "teamleiterin",
             "queen-codex-master",
-            "profile",
+            "teamlead" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -502,7 +502,7 @@ def _real_assignment_authority(
             "specialist-one",
             "spezialistin",
             "teamlead-one",
-            "profile",
+            "specialist" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -527,13 +527,128 @@ def _real_assignment_authority(
             AuthorityContext(
                 principals,
                 repositories,
-                {"profile": frozenset({"hive.specialist.assign"})},
+                role_capabilities if role_capabilities is not None else {"profile": frozenset({"hive.specialist.assign"})},
             ),
             state=authority_state,
             now=lambda: NOW,
         ),
         repositories,
     )
+
+
+def _worker_assignment_authority(tmp_path: Path) -> tuple[AuthorityEngine, RepositoryRegistry]:
+    from the_hive.hive.config import load_agent_class_catalog
+
+    catalog = load_agent_class_catalog(Path(__file__).resolve().parents[1] / "codex-agent-classes.json")
+    capabilities = {entry.authority_profile: frozenset(entry.capabilities) for entry in catalog.values()}
+    return _real_assignment_authority(tmp_path, role_capabilities=capabilities)
+
+
+def test_worker_assignment_requires_the_catalog_workpackage_capability(tmp_path):
+    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
+    dispatcher = HiveWorkDispatcher(control)
+    workpackage = replace(_workpackage(), state="ready", version=1)
+    allowed_root, legacy_root = tmp_path / "allowed", tmp_path / "legacy"
+    allowed_root.mkdir()
+    legacy_root.mkdir()
+    allowed, _ = _worker_assignment_authority(allowed_root)
+    legacy, _ = _real_assignment_authority(legacy_root)
+    publication = {"queen_id": "queen-codex-master", "repo_id": "codex-master", "now": NOW}
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="worker_workpackage_authority_denied"):
+        dispatcher.publish_worker_workpackage(authority=legacy, workpackage=workpackage, **publication)
+    with pytest.raises(HiveStateError, match="control_plane_state_unavailable"):
+        control.load_task9()
+    assert dispatcher.publish_worker_workpackage(authority=allowed, workpackage=workpackage, **publication) == workpackage
+    revision = control.load_task9()["revision"]
+    assert dispatcher.publish_worker_workpackage(authority=allowed, workpackage=workpackage, **publication) == workpackage
+    assert control.load_task9()["revision"] == revision
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="duplicate_hive_workpackage"):
+        dispatcher.publish_worker_workpackage(
+            authority=allowed, workpackage=replace(workpackage, objective="Conflicting task"), **publication,
+        )
+
+    args = {
+        "teamlead_id": workpackage.owner_teamlead_principal_id, "repo_id": "codex-master",
+        "workpackage_id": workpackage.workpackage_id, "expected_version": workpackage.version,
+    }
+    assert dispatcher.authorize_worker_workpackage(authority=allowed, **args)[0] == workpackage
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="worker_workpackage_authority_denied"):
+        dispatcher.authorize_worker_workpackage(authority=legacy, **args)
+
+
+def test_queen_prepares_a_replayable_worker_order_for_the_bound_project(tmp_path, monkeypatch):
+    from contextlib import nullcontext
+    import subprocess
+    from types import SimpleNamespace
+
+    from the_hive import server
+    from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery
+    from the_hive.native_worker_project_owner import _authorize_worker_assignment
+    from the_hive.queen_role import QueenProcessBinding
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    authority, repositories = _worker_assignment_authority(tmp_path)
+    repository = repositories.get("codex-master")
+    for command in (
+        ("init", "--quiet", "-b", "main"),
+        ("remote", "add", "origin", repository.remote_identity),
+        ("-c", "user.name=Hive Test", "-c", "user.email=hive@example.invalid",
+         "commit", "--quiet", "--allow-empty", "-m", "baseline"),
+    ):
+        subprocess.run(["git", *command], cwd=repository.local_root, check=True)
+    state = HiveStateStore(tmp_path / "state")
+    hive = SimpleNamespace(state=state, repositories=repositories, principals=authority.context.principals, authority=authority)
+    gate = server.ResourceGateRuntime(state, "boot", lambda: NOW, lambda: 1, None, None, hive_runtime=hive)
+    home = tmp_path / "Queen1"
+    binding = QueenProcessBinding("queen-codex-master", "codex-master", "GPT1", "lease", None)
+    monkeypatch.setattr(server, "active_codex_home_path", lambda: home)
+    monkeypatch.setattr(server, "_is_isolated_queen_home", lambda path: path == home)
+    monkeypatch.setattr(server, "_queen_process_role_for_mcp", lambda path, requester: binding)
+    monkeypatch.setattr(server, "_resource_gate_composer_scope", nullcontext)
+    monkeypatch.setattr(server, "_SUPERVISED_MCP_REQUESTER", SimpleNamespace(get=lambda: (1, 2)))
+    monkeypatch.setattr(server, "_RESOURCE_GATE_RUNTIME", SimpleNamespace(get=lambda: gate))
+    visible = server._masterjet_visible_tools(server.TOOLS)
+    assert any(tool["name"] == "worker_order_prepare" for tool in visible)
+    args = {
+        "request_id": "1" * 32, "repo_id": "codex-master", "teamlead_id": "tl-" + "2" * 32,
+        "task": "Edit one file", "scope": ["src"], "write_paths": ["src/task.py"], "complexity": "simple",
+    }
+
+    with pytest.raises(server.AgentError, match="native_assignment_queen_required"):
+        server.call_validated_tool("worker_order_prepare", args, principal_class="teamleiterin")
+    with pytest.raises(server.AgentError, match="native_assignment_queen_project_unbound"):
+        server.call_validated_tool("worker_order_prepare", args | {"repo_id": "other"}, principal_class="koenigin")
+    result = server.call_validated_tool("worker_order_prepare", args, principal_class="koenigin")
+    control = HiveControlPlaneStore(state)
+    revision = control.load_task9()["revision"]
+    assert server.call_validated_tool("worker_order_prepare", args, principal_class="koenigin") == result
+    assert control.load_task9()["revision"] == revision
+    with pytest.raises(server.AgentError, match="duplicate_hive_workpackage"):
+        server.call_validated_tool("worker_order_prepare", args | {"task": "Changed task"}, principal_class="koenigin")
+    query = WorkerAssignmentQuery(
+        TeamleadWorkerOrder(result["request_id"], result["repo_id"], result["work_package_id"], result["version"]),
+        args["teamlead_id"], binding.principal_id,
+    )
+    approval = _authorize_worker_assignment(hive, query)
+    assert approval.worker_id == result["worker_id"]
+    assert approval.package.resource_profile["complexity"] == "simple"
+
+
+def test_worker_package_publication_leaves_an_existing_execution_aggregate_alone(tmp_path):
+    control, dispatcher = _task9_dispatcher(tmp_path)
+    authority, _ = _worker_assignment_authority(tmp_path)
+    workpackage = _workpackage()
+    dispatcher.persist(
+        workpackage=workpackage, intent=_intent(), grant=_grant(), selection=_selection(),
+        dynamic_inventory=_inventory(), scope_digest=DIGEST, base_admission_id="admission-one", now=NOW,
+    )
+    before = control.load_task9()
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="duplicate_hive_workpackage"):
+        dispatcher.publish_worker_workpackage(
+            authority=authority, queen_id="queen-codex-master", repo_id="codex-master",
+            workpackage=replace(workpackage, state="ready", version=1), now=NOW,
+        )
+    assert control.load_task9() == before
 
 
 def _real_assignment_grant(authority: AuthorityEngine) -> DelegationGrant:

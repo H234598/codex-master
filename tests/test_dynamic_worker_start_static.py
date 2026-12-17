@@ -142,8 +142,11 @@ def test_positive_import_and_a3_call_gate_is_exact() -> None:
     assert project_import.module == "the_hive.dynamic_worker_coordinator"
     assert [(alias.name, alias.asname) for alias in project_import.names] == [
         ("DynamicWorkerPreStartPortV1", None),
+        ("FleetDynamicWorkerPrincipalV2", None),
         ("PreStartReceiptV1", None),
         ("SpawnPhase", None),
+        ("WorkerPermissionReceipt", None),
+        ("WorkerProjectStartConfirmation", None),
         ("compensate_dynamic_worker_not_started", None),
     ]
     assert not [node for node in tree.body if isinstance(node, ast.Import)]
@@ -232,6 +235,7 @@ def test_function_matrix_matches_parent_ast_diff_and_callable_ports_exactly() ->
     for node_id in matrix.values():
         path, separator, function_name = node_id.partition("::")
         assert path in {
+            "tests/test_dynamic_worker_coordinator.py",
             "tests/test_dynamic_worker_start.py",
             "tests/test_worker_spawn_ledger_store.py",
         }
@@ -265,7 +269,7 @@ def test_public_and_private_values_are_sparse_redacted_and_not_serializable() ->
     )
     a3_port = module._DynamicWorkerStartA3Port(
         receipt=receipt,
-        execute=lambda _receipt: None,
+        execute=lambda _receipt: True,
     )
     result = module._DynamicWorkerStartResult(
         status="started",

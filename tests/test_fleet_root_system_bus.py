@@ -6158,6 +6158,70 @@ def test_owner_unit_view_carries_verified_manifest_files_and_runner_binding(
     os.fstat(files.root)
 
 
+@pytest.mark.parametrize("overlay", ("signed", "modified", "absent_from_release"))
+def test_owner_unit_view_requires_signed_worker_overlay(owner_unit_view_inputs, tmp_path, monkeypatch, overlay):
+    from the_hive.fleet_control_release_v2 import WORKER_OPENAI_AGENT_OVERLAY, _WORKER_SYSTEMD_MODES
+    from test_fleet_control_release_v2 import UNIT_MEMBERS, _systemd_fixture
+
+    _, _, release, inputs = owner_unit_view_inputs
+    unit = system_bus.agent_unit_name_for_mcs(PID1_AGENT_MCS)
+    path = system_bus._worker_openai_drop_in_path(unit)
+    contents = b"[Service]\nPrivateNetwork=yes\n"
+    if overlay != "absent_from_release":
+        entries = dict(UNIT_MEMBERS)
+        entries[WORKER_OPENAI_AGENT_OVERLAY] = contents
+        raw = _systemd_fixture(
+            entries=tuple((name, entries.get(name, b"fixture")) for name in sorted(_WORKER_SYSTEMD_MODES)),
+        )
+        release = replace(
+            release,
+            payloads=(
+                *release.payloads[:-1],
+                replace(release.payloads[-1], sha256=hashlib.sha256(raw).hexdigest()),
+            ),
+        )
+        inputs = {**inputs, **_owner_view_manifest(release), "systemd_units_payload": raw}
+    if overlay == "modified":
+        contents = b"[Service]\nPrivateNetwork=no\n"
+    target = tmp_path / path.lstrip("/")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(contents)
+    target.chmod(0o644)
+    spec = system_bus._Pid1UnitFileSpec(path, 0o644, hashlib.sha256(contents).hexdigest(), "host")
+    options = dict(approved_host_drop_ins=(spec,), observed_drop_in_paths=(path,))
+    if overlay == "signed":
+        from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+        from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff
+        from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+        view = _issue_owner_unit_view(inputs, **options)
+        assert view.profile.drop_ins == (spec,)
+        privileged_inputs = {k: v for k, v in inputs.items() if k not in {"host", "runner_units"}}
+        receipt = system_bus._read_privileged_pid1_unit_view(**(privileged_inputs | options))
+        principal = "dw-" + "7" * 32
+        identity = system_bus.BrokerIdentity(principal, 3, PID1_AGENT_MCS, "slot", 7, "a" * 64, "b" * 64, 4)
+        project = system_bus.DirectoryIdentity(7, 9, stat.S_IFDIR | 0o750)
+        lease = UseLease(
+            "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 9, 1),
+            principal, "worker-session", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+        )
+        binding = PendingStartBinding(release, 7, principal, identity, None, "prepared", 0, 0, None, None)
+        request = WorkerProjectHandoff.from_lease(lease)
+        packet = system_bus._encode_worker_project_prepared(request, receipt, project)
+        monkeypatch.setattr(system_bus, "_control2_boot_id", lambda: view.boot_id)
+        assert system_bus._bind_worker_project_prepared(
+            packet, lease, binding, inputs["host"], inputs["runner_units"],
+        ) == (view, project)
+        changed_lease = replace(lease, assignment_id="another-workpackage")
+        with pytest.raises(RootSystemBusError, match="root_worker_project_preparation_unverified"):
+            system_bus._bind_worker_project_prepared(
+                packet, changed_lease, binding, inputs["host"], inputs["runner_units"],
+            )
+    else:
+        with pytest.raises(RootSystemBusError, match="pid1_worker_openai_overlay_unverified"):
+            _issue_owner_unit_view(inputs, **options)
+
+
 @pytest.mark.parametrize(
     "defect",
     [

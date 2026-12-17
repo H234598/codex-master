@@ -22,7 +22,8 @@ from the_hive.worker_spawn_ledger_store import _encode_state
 @pytest.mark.parametrize(
     "interrupt",
     [None, "policy", "host_asset", "receipts", "pointer", "parked_pointer", "registry_replaced",
-     "context_drift", "invalid_layout", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered"],
+     "context_drift", "invalid_layout", "ledger_intent", "ledger_published", "worker_registry_advanced", "worker_registry_tampered",
+     "worker_unit_added", "foreign_worker_unit"],
 )
 def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, monkeypatch, interrupt):
     host, stage, selection = successor.host, successor.stage, successor.selection
@@ -61,6 +62,17 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
 
     old_asset = asset("/relay.socket", b"old unit", 0o644)
     new_asset = asset("/relay.socket", b"new unit", 0o644)
+    worker_assets = tuple(
+        asset(path, b"worker template", 0o644)
+        for path in sorted(successor._WORKER_RELAY_TEMPLATES)
+    ) if interrupt in {"worker_unit_added", "foreign_worker_unit"} else ()
+    incoming_assets = (new_asset, *worker_assets)
+    worker_files = tuple(root / item.target.lstrip("/") for item in worker_assets)
+    if worker_files:
+        worker_files[0].parent.mkdir(parents=True)
+    if interrupt == "foreign_worker_unit":
+        worker_files[0].write_bytes(worker_assets[0].member.data)
+        worker_files[0].chmod(0o644)
     registry = replace(
         asset("/registry.json", original_registry, 0o600),
         selinux_context=selection._STATE_CONTEXT.encode("ascii"),
@@ -160,7 +172,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert (digest, pair, for_pool_selection) == (incoming, mcs, True)
             stopped = True
             try:
-                yield root_fd, install_fd, journal_fd, (new_asset,), new_tree, check_mask
+                yield root_fd, install_fd, journal_fd, incoming_assets, new_tree, check_mask
             finally:
                 stopped = False
 
@@ -170,7 +182,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
 
         def resolve_file_contexts(_selinux, _journal, _profile, modes, *, required):
             assert old_asset.target in modes and old_asset.target not in required
-            return {old_asset.target: "drift" if interrupt == "context_drift" else "fixture"}
+            return {
+                old_asset.target: "drift" if interrupt == "context_drift" else "fixture",
+                **{item.target: successor._WORKER_RELAY_UNIT_CONTEXT for item in worker_assets},
+            }
 
         def verify_selection(*_args):
             assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
@@ -181,7 +196,7 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             return FleetSnapshot(1, legacy_generation, (), ())
 
         def verify_host(_root, _base, _journal, assets, _tree, release, *_rest):
-            assert assets == ((old_asset,) if release == previous else (new_asset,))
+            assert assets == ((old_asset,) if release == previous else incoming_assets)
             expected_policy = old_policy_digest if release == previous else new_policy_digest
             assert current_policy == expected_policy
             assert loaded(host._POLICY_RECEIPT)["scope"]["release"] == release
@@ -235,7 +250,10 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
                 and stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)[0] == incoming
                 and not (install / successor._PENDING_POINTER).is_symlink()
             )
-            if after_host_replace or after_parked_unlink:
+            after_worker_unit = interrupt == "worker_unit_added" and (
+                info.st_ino == worker_files[0].parent.stat().st_ino and worker_files[0].exists()
+            )
+            if after_host_replace or after_parked_unlink or after_worker_unit:
                 if not interrupted:
                     interrupted = True
                     raise InterruptedError("before directory sync")
@@ -297,17 +315,22 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             assert loaded(successor._RECEIPT) is None
             return
 
-        if interrupt in {"context_drift", "invalid_layout"}:
-            expected_error = (
-                "host_policy_file_contexts_changed" if interrupt == "context_drift"
-                else "host_layout_rules_unverified"
-            )
+        if interrupt in {"context_drift", "invalid_layout", "foreign_worker_unit"}:
+            expected_error = {
+                "context_drift": "host_policy_file_contexts_changed",
+                "invalid_layout": "host_layout_rules_unverified",
+                "foreign_worker_unit": "host_successor_asset_not_owned",
+            }[interrupt]
+            foreign_inode = worker_files[0].stat().st_ino if worker_files else None
             with pytest.raises(stage._InstallStageError, match=expected_error):
                 apply()
             assert current_policy == old_policy_digest
             assert loaded(successor._RECEIPT) is None
             assert stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner) == old_pointer
             assert asset_path.read_bytes() == old_asset.member.data
+            if foreign_inode is not None:
+                assert worker_files[0].stat().st_ino == foreign_inode
+                assert all(not path.exists() for path in worker_files[1:])
             return
 
         if interrupt and interrupt != "worker_registry_advanced":
@@ -317,12 +340,17 @@ def test_successor_preserves_registry_and_fence_across_interruption(tmp_path, mo
             active_release, _ = stage._read_pointer_at(install_fd, stage._CURRENT_POINTER, owner)
             assert active_release == (incoming if interrupt in {"pointer", "parked_pointer"} else previous)
         assert apply() == incoming
-        if interrupt in {"host_asset", "parked_pointer"}:
+        if interrupt in {"host_asset", "parked_pointer", "worker_unit_added"}:
             assert recovered_sync
         new_inode = asset_path.stat().st_ino
+        worker_inodes = tuple(path.stat().st_ino for path in worker_files)
         assert apply() == incoming
         assert new_inode != original_inode and asset_path.stat().st_ino == new_inode
         assert asset_path.read_bytes() == b"new unit"
+        assert tuple(path.stat().st_ino for path in worker_files) == worker_inodes
+        assert tuple(path.read_bytes() for path in worker_files) == tuple(
+            item.member.data for item in worker_assets
+        )
         assert registry_path.stat().st_ino == registry_inode and registry_path.read_bytes() == live_registry.member.data
         assert fence.stat().st_ino == fence_inode and spent.read_bytes() == b"spent activation"
         assert loaded(successor._RECEIPT)["committed"] is True

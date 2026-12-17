@@ -6,7 +6,8 @@ import sys
 
 def main() -> int:
     arguments = sys.argv[1:]
-    if arguments not in ([], ["--namespace-cookie"]):
+    worker = len(arguments) == 2 and arguments[0] == "--worker-slot"
+    if not worker and arguments not in ([], ["--namespace-cookie"]):
         return 64
     try:
         bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
@@ -17,8 +18,10 @@ def main() -> int:
             report_namespace_cookie,
         )
 
-        if arguments:
+        if arguments == ["--namespace-cookie"]:
             return report_namespace_cookie()
+        if worker:
+            return relay_main(generation.manifest_sha256, worker_mcs_pair=arguments[1])
         return relay_main(generation.manifest_sha256)
     except Exception:
         sys.stderr.write("the-hive v1 OpenAI relay bootstrap failed\n")

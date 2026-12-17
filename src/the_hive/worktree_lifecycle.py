@@ -18,10 +18,11 @@ import time
 from typing import cast, TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from the_hive.headless_write_scope import ScopeAttestation
     from the_hive.hive.principals import Principal
     from the_hive.quality_formatter import FormatterProjection, FormatterAdoption
     from the_hive.resource_cgroup import PreparedAgentScope, SystemdUserCgroupAdapter
-    from the_hive.runtime_process import G5ScopeIdentity
+    from the_hive.runtime_process import G5ScopeIdentity, WorkerServiceScopeIdentity
 
 from the_hive.hive.state import (
     MAX_HIVE_STATE_BYTES,
@@ -171,7 +172,7 @@ class UseLease:
     fence: int
     owner_process: ProcessIdentity
     runtime_process: RuntimeProcessIdentity | None
-    runtime_scope: G5ScopeIdentity | None
+    runtime_scope: G5ScopeIdentity | WorkerServiceScopeIdentity | None
     started_at: int
 
     def __post_init__(self) -> None:
@@ -185,9 +186,14 @@ class UseLease:
         ):
             raise WorktreeLifecycleError("use_lease_invalid")
         if self.runtime_scope is not None:
-            from the_hive.runtime_process import G5ScopeIdentity
+            from the_hive.runtime_process import G5ScopeIdentity, WorkerServiceScopeIdentity
 
-            if type(self.runtime_scope) is not G5ScopeIdentity:
+            if type(self.runtime_scope) not in (G5ScopeIdentity, WorkerServiceScopeIdentity):
+                raise WorktreeLifecycleError("use_lease_invalid")
+            if type(self.runtime_scope) is WorkerServiceScopeIdentity and (
+                self.runtime_process is None
+                or self.runtime_process.boot_id != self.runtime_scope.boot_id
+            ):
                 raise WorktreeLifecycleError("use_lease_invalid")
         _require_text(self.lease_id, code="use_lease_invalid", maximum=128)
         for value in (self.principal_id, self.session_id, self.assignment_id):
@@ -356,7 +362,7 @@ class RuntimeEndEvidence:
     session_id: str
     assignment_id: str
     runtime_process: RuntimeProcessIdentity | None
-    runtime_scope: G5ScopeIdentity | None
+    runtime_scope: G5ScopeIdentity | WorkerServiceScopeIdentity | None
     observed_at: int
     _seal: object
 
@@ -366,9 +372,7 @@ class RuntimeEndEvidence:
             raise WorktreeLifecycleError("end_evidence_invalid")
         _require_integer(now, code="end_evidence_invalid")
         if lease.runtime_scope is not None:
-            from the_hive.runtime_process import g5_scope_is_empty
-
-            if not g5_scope_is_empty(lease.runtime_scope):
+            if not _runtime_scope_is_empty(lease.runtime_scope):
                 raise WorktreeLifecycleError("runtime_process_active")
         elif lease.runtime_process is None:
             raise WorktreeLifecycleError("runtime_binding_pending")
@@ -392,6 +396,31 @@ class RuntimeEndEvidence:
         object.__setattr__(evidence, "observed_at", now)
         object.__setattr__(evidence, "_seal", _END_EVIDENCE_SEAL)
         return evidence
+
+
+_WORKER_USE_COMPLETION_SEAL = object()
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class WorkerUseCompletion:
+    """The owner finished the filesystem handback and committed the lease end."""
+
+    lease: UseLease
+    _seal: object
+
+    @classmethod
+    def _issue(cls, lease: UseLease) -> WorkerUseCompletion:
+        completion = object.__new__(cls)
+        object.__setattr__(completion, "lease", lease)
+        object.__setattr__(completion, "_seal", _WORKER_USE_COMPLETION_SEAL)
+        return completion
+
+    def confirms(self, lease: UseLease) -> bool:
+        return (
+            type(self) is WorkerUseCompletion
+            and getattr(self, "_seal", None) is _WORKER_USE_COMPLETION_SEAL
+            and self.lease == lease
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -492,10 +521,10 @@ def _runtime_process_is_active(identity: RuntimeProcessIdentity) -> bool:
     return True
 
 
-def _mount_id(path: Path) -> int:
+def _mount_id(path: Path, *, project_fd: int | None = None) -> int:
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
     try:
-        descriptor = os.open(path, flags)
+        descriptor = os.open(path, flags) if project_fd is None else os.dup(project_fd)
         try:
             text = Path(f"/proc/self/fdinfo/{descriptor}").read_text(encoding="ascii")
         finally:
@@ -674,38 +703,35 @@ def _runtime_process_from_payload(payload: object) -> RuntimeProcessIdentity:
     )
 
 
-def _runtime_scope_payload(identity: G5ScopeIdentity) -> dict[str, object]:
-    return {
-        "unit_name": identity.unit_name,
-        "control_group": identity.control_group,
-        "invocation_id": identity.invocation_id,
-        "device": identity.device,
-        "inode": identity.inode,
-    }
+def _runtime_scope_payload(identity: G5ScopeIdentity | WorkerServiceScopeIdentity) -> dict[str, object]:
+    result = asdict(identity)
+    if "worker_uid" in result and result["worker_uid"] is None:
+        del result["worker_uid"], result["worker_gid"]
+    return result
 
 
-def _runtime_scope_from_payload(payload: object) -> G5ScopeIdentity:
-    if not isinstance(payload, Mapping) or set(payload) != {
-        "unit_name",
-        "control_group",
-        "invocation_id",
-        "device",
-        "inode",
-    }:
+def _runtime_scope_from_payload(payload: object) -> G5ScopeIdentity | WorkerServiceScopeIdentity:
+    from the_hive.runtime_process import G5ScopeIdentity, WorkerServiceScopeIdentity
+
+    fields = {"unit_name", "control_group", "invocation_id", "device", "inode"}
+    if not isinstance(payload, Mapping) or set(payload) not in (
+        fields, fields | {"boot_id"}, fields | {"boot_id", "worker_uid", "worker_gid"},
+    ):
         raise WorktreeLifecycleError("lifecycle_state_invalid")
-    from the_hive.runtime_process import G5ScopeIdentity
-
     try:
-        return G5ScopeIdentity(
-            unit_name=payload["unit_name"],
-            control_group=payload["control_group"],
-            invocation_id=payload["invocation_id"],
-            device=payload["device"],
-            inode=payload["inode"],
-        )
+        if "boot_id" in payload:
+            return WorkerServiceScopeIdentity(**payload)
+        return G5ScopeIdentity(**payload)
     except Exception as exc:
         raise WorktreeLifecycleError("lifecycle_state_invalid") from exc
 
+
+def _runtime_scope_is_empty(identity: G5ScopeIdentity | WorkerServiceScopeIdentity) -> bool:
+    from the_hive.runtime_process import WorkerServiceScopeIdentity, g5_scope_is_empty, worker_service_scope_is_empty
+
+    if type(identity) is WorkerServiceScopeIdentity:
+        return worker_service_scope_is_empty(identity)
+    return g5_scope_is_empty(identity)
 
 def _lease_payload(lease: UseLease) -> dict[str, object]:
     return {
@@ -814,7 +840,7 @@ def _runtime_reference_count(
 
 
 def _g5_scope_reference_count(
-    document: Mapping[str, object], identity: G5ScopeIdentity
+    document: Mapping[str, object], identity: G5ScopeIdentity | WorkerServiceScopeIdentity
 ) -> int:
     expected = _runtime_scope_payload(identity)
     count = 0
@@ -3420,20 +3446,82 @@ class WorktreeLifecycleStore:
         assignment_id: str,
         now: int,
     ) -> UseLease:
+        return self._begin_use(
+            binding, principal_id=principal_id, session_id=session_id,
+            assignment_id=assignment_id, now=now, owner_process=_current_process_identity(),
+        )
+
+    def begin_worker_use(
+        self, attestation: ScopeAttestation, *, session_id: str, assignment_id: str,
+        owner_pid: int, owner_pidfd: int, now: int,
+    ) -> UseLease:
+        """Reserve the registered worktree for an authenticated live broker."""
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+        from the_hive.headless_write_scope import ScopeAttestation
+
+        if (
+            type(attestation) is not ScopeAttestation
+            or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(attestation.agent_id)
+            or attestation.lifecycle not in {"available", "bound"}
+            or (attestation.lifecycle == "bound" and attestation.assignment_id != assignment_id)
+        ):
+            raise WorktreeLifecycleError("worker_project_origin_unverified")
+        observed = _read_process_stat(owner_pid) if type(owner_pid) is int and owner_pid > 0 else None
+        if observed is None:
+            raise WorktreeLifecycleError("worker_project_owner_unverified")
+        owner = ProcessIdentity(owner_pid, observed[1], _boot_id())
+        self._require_worker_owner_process(owner, owner_pidfd)
+        return self._begin_use(
+            WorktreeBinding.from_creation_attestation(attestation),
+            principal_id=attestation.agent_id, session_id=session_id,
+            assignment_id=assignment_id, now=now, owner_process=owner,
+            worker_origin=attestation, worker_owner_pidfd=owner_pidfd,
+        )
+
+    def _begin_use(
+        self, binding: WorktreeBinding, *, principal_id: str, session_id: str,
+        assignment_id: str, now: int, owner_process: ProcessIdentity,
+        worker_origin: ScopeAttestation | None = None, worker_owner_pidfd: int | None = None,
+    ) -> UseLease:
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+
         if type(binding) is not WorktreeBinding:
             raise WorktreeLifecycleError("worktree_binding_invalid")
         for value in (principal_id, session_id, assignment_id):
             _require_text(value, code="use_identity_invalid")
         _require_integer(now, code="lifecycle_time_invalid")
         _validate_live_binding(binding)
-        owner_process = _current_process_identity()
         with self._owner_entry():
             document = self._read_locked()
             key = _binding_key(binding)
-            tree = self._get_tree(document, key, binding)
+            tree = self._get_tree(document, key, binding, create=worker_origin is None)
             _assert_no_ram_reference(document, key)
-            if tree["maintenance_claim"] is not None:
+            if tree is not None and tree["maintenance_claim"] is not None:
                 raise WorktreeLifecycleError("maintenance_claim_active")
+            if worker_origin is not None:
+                origin = tree["origin"] if tree is not None else None
+                if (
+                    origin is None or origin["attestation_id"] != worker_origin.attestation_id
+                    or origin["agent_id"] != principal_id
+                    or origin["creation_generation"] != worker_origin.creation_generation
+                ):
+                    raise WorktreeLifecycleError("worker_project_origin_unverified")
+                if any(row["ended_at"] is None for row in tree["temporary_producers"]):
+                    raise WorktreeLifecycleError("worker_project_use_busy")
+                self._require_worker_owner_process(owner_process, worker_owner_pidfd)
+                if tree["active_uses"]:
+                    if len(tree["active_uses"]) == 1:
+                        active = _lease_from_payload(binding, tree["active_uses"][0])
+                        if (
+                            (active.principal_id, active.session_id, active.assignment_id)
+                            == (principal_id, session_id, assignment_id)
+                            and active.owner_process == owner_process
+                            and active.runtime_process is None and active.runtime_scope is None
+                        ):
+                            return active
+                    raise WorktreeLifecycleError("worker_project_use_busy")
+            elif any(_DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(row["principal_id"]) for row in tree["active_uses"]):
+                raise WorktreeLifecycleError("worker_project_use_busy")
             tree["revision"] += 1
             tree["fence"] += 1
             document["revision"] += 1
@@ -3453,6 +3541,98 @@ class WorktreeLifecycleStore:
             tree["active_uses"].append(_lease_payload(lease))
             self._write_locked(document)
             return lease
+
+    @contextmanager
+    def lease_worker_source(self, lease: UseLease, *, owner_pidfd: int | None = None) -> Iterator[int]:
+        """Borrow the registered worktree while its use owner is still live."""
+        if (
+            type(lease) is not UseLease
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+        ):
+            raise WorktreeLifecycleError("worker_project_use_not_pending")
+        self._require_worker_source_owner(lease, owner_pidfd)
+        binding = lease.binding
+        source = binding.canonical_source_path
+        with self._owner_entry(read_only=True):
+            document = self._read_locked()
+            self._require_pending_worker_source(document, lease)
+            descriptor = os.open(source, _DIRECTORY_FLAGS)
+            try:
+                info = os.fstat(descriptor)
+                if (
+                    (info.st_dev, info.st_ino) != (binding.device, binding.inode)
+                    or _mount_id(source, project_fd=descriptor) != binding.mount_id
+                ):
+                    raise WorktreeLifecycleError("worktree_binding_changed")
+                self._require_worker_source_owner(lease, owner_pidfd)
+                yield descriptor
+            finally:
+                os.close(descriptor)
+
+    @staticmethod
+    def _require_worker_source_owner(lease: UseLease, owner_pidfd: int | None) -> None:
+        if owner_pidfd is None:
+            if lease.owner_process != _current_process_identity():
+                raise WorktreeLifecycleError("worker_project_use_not_pending")
+            return
+        WorktreeLifecycleStore._require_worker_owner_process(lease.owner_process, owner_pidfd)
+
+    @staticmethod
+    def _require_worker_owner_process(owner: ProcessIdentity, owner_pidfd: int | None) -> None:
+        from the_hive.native_original import NativeBindingError
+        from the_hive.native_owner_witness import _live_identity
+
+        try:
+            if type(owner_pidfd) is not int or owner_pidfd < 0 or os.get_inheritable(owner_pidfd):
+                raise WorktreeLifecycleError("worker_project_owner_unverified")
+            _live_identity(owner_pidfd, owner.pid)
+            if not _process_is_active(owner):
+                raise WorktreeLifecycleError("worker_project_owner_unverified")
+            _live_identity(owner_pidfd, owner.pid)
+        except (NativeBindingError, OSError) as exc:
+            raise WorktreeLifecycleError("worker_project_owner_unverified") from exc
+
+    def _require_pending_worker_source(self, document: dict[str, object], lease: UseLease) -> dict[str, object]:
+        key = _binding_key(lease.binding)
+        _assert_no_ram_reference(document, key)
+        tree = self._get_tree(document, key, lease.binding, create=False)
+        if (
+            tree is None
+            or tree["origin"] is None
+            or tree["maintenance_claim"] is not None
+            or tree["active_uses"] != [_lease_payload(lease)]
+            or any(row["ended_at"] is None for row in tree["temporary_producers"])
+        ):
+            raise WorktreeLifecycleError("worker_project_use_unbound")
+        _validate_live_binding(lease.binding)
+        return tree
+
+    def abort_unstarted_worker_plan(self, lease: UseLease, *, owner_pidfd: int, now: int) -> None:
+        """Close a pending Worker use after its owner confirms there was no start."""
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+
+        if (
+            type(lease) is not UseLease
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id) is None
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+        ):
+            raise WorktreeLifecycleError("worker_project_use_not_pending")
+        _require_integer(now, code="lifecycle_time_invalid", minimum=lease.started_at)
+        with self._owner_entry():
+            document = self._read_locked()
+            tree = self._require_pending_worker_source(document, lease)
+            self._require_worker_source_owner(lease, owner_pidfd)
+            tree["active_uses"].remove(_lease_payload(lease))
+            tree["use_history"].append({
+                "lease_id": lease.lease_id, "event": "launch_aborted_before_spawn", "observed_at": now,
+            })
+            del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
+            tree["revision"] += 1
+            tree["fence"] += 1
+            document["revision"] += 1
+            self._write_locked(document)
 
     def bind_runtime(
         self,
@@ -3480,10 +3660,92 @@ class WorktreeLifecycleStore:
             raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
         if not _runtime_process_is_active(evidence.runtime_process):
             raise WorktreeLifecycleError("runtime_process_not_active")
+        return self._persist_runtime_scope(lease, None, evidence.runtime_process)
+
+    def bind_worker_runtime(
+        self, lease: UseLease, post: object, pidfd: int, group_fd: int, *, now: int,
+        owner_pidfd: int | None = None, workspace_fd: int | None = None,
+    ) -> UseLease:
+        """Bind the already authenticated Root Worker to its registered project use."""
+        from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
+        from the_hive.fleet_home_broker_protocol import WORKER_WORKSPACE_PATH, _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+        from the_hive.native_original import NativeBindingError
+        from the_hive.native_owner_witness import _live_identity
+        from the_hive.runtime_process import (
+            BoundedProcessError, WorkerServiceScopeIdentity, _CGROUP_ROOT, _scratch_pid_identity, worker_service_unit_snapshot,
+        )
+
+        if (
+            type(lease) is not UseLease
+            or type(post) is not Pid1PostStart
+            or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id)
+            or (workspace_fd is not None and owner_pidfd is None)
+        ):
+            raise WorktreeLifecycleError("runtime_binding_evidence_invalid")
+        self._require_worker_source_owner(lease, owner_pidfd)
+        _require_integer(now, code="runtime_binding_evidence_invalid")
+        if now < lease.started_at:
+            raise WorktreeLifecycleError("runtime_binding_evidence_invalid")
+
+        pid = post.main_process.pid
+        identity = _runtime_process_identity(pid)
+        scope = WorkerServiceScopeIdentity(
+            post.unit_name, f"/system.slice/{post.unit_name}", post.invocation_id,
+            post.cgroup_dev, post.cgroup_ino, identity.boot_id, post.agent_uid, post.agent_gid,
+        )
+
+        def verify_pidfd() -> None:
+            if workspace_fd is None:
+                if _scratch_pid_identity(pid, pidfd) != (post.main_process.start_time, scope.boot_id):
+                    raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
+            else:
+                _live_identity(pidfd, pid)
+
+        def verify_worker() -> None:
+            self._require_worker_source_owner(lease, owner_pidfd)
+            try:
+                group = os.fstat(group_fd)
+                selected_group = (_CGROUP_ROOT / scope.control_group.lstrip("/")).lstat()
+                verify_pidfd()
+                workspace = (
+                    os.stat(f"/proc/{pid}/root{WORKER_WORKSPACE_PATH}", follow_symlinks=False)
+                    if workspace_fd is None else os.fstat(workspace_fd)
+                )
+                runtime_group = hashlib.sha256(f"0::{scope.control_group}\n".encode("ascii")).hexdigest()
+                if (
+                    not stat.S_ISDIR(group.st_mode)
+                    or (group.st_dev, group.st_ino) != (scope.device, scope.inode)
+                    or (selected_group.st_dev, selected_group.st_ino) != (scope.device, scope.inode)
+                    or not stat.S_ISDIR(workspace.st_mode)
+                    or (workspace.st_dev, workspace.st_ino) != (lease.binding.device, lease.binding.inode)
+                    or identity.start_time_ticks != post.main_process.start_time
+                    or identity.cgroup_digest != runtime_group
+                    or worker_service_unit_snapshot(scope.unit_name) != (scope.control_group, scope.invocation_id, "loaded")
+                    or _runtime_process_identity(pid) != identity
+                ):
+                    raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
+                verify_pidfd()
+            except (NativeBindingError, BoundedProcessError, OSError, ValueError) as error:
+                raise WorktreeLifecycleError("runtime_binding_evidence_mismatch") from error
+
+        if lease.runtime_process is not None or lease.runtime_scope is not None:
+            with self._owner_entry(read_only=True):
+                current = self.active_use_for_assignment(lease.assignment_id, lease_id=lease.lease_id)
+                if current != lease or lease.runtime_process != identity or lease.runtime_scope != scope:
+                    raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
+                verify_worker()
+                return lease
+        return self._persist_runtime_scope(lease, scope, identity, verify_worker=verify_worker)
+
+    def _persist_runtime_scope(
+        self, lease: UseLease, scope: G5ScopeIdentity | WorkerServiceScopeIdentity | None,
+        process: RuntimeProcessIdentity | None, *, verify_worker: Callable[[], None] | None = None,
+    ) -> UseLease:
         with self._owner_entry():
             document = self._read_locked()
             key = _binding_key(lease.binding)
-            _assert_no_ram_reference(document, key)
+            if scope is None:
+                _assert_no_ram_reference(document, key)
             tree = self._get_tree(document, key, lease.binding, create=False)
             if tree is None:
                 raise WorktreeLifecycleError("use_lease_inactive")
@@ -3491,8 +3753,13 @@ class WorktreeLifecycleStore:
             matches = [row for row in tree["active_uses"] if row == expected]
             if len(matches) != 1:
                 raise WorktreeLifecycleError("use_lease_stale")
-            if _runtime_reference_count(document, evidence.runtime_process) != 0:
+            if scope is not None and _g5_scope_reference_count(document, scope) != 0:
                 raise WorktreeLifecycleError("runtime_reference_already_bound")
+            if process is not None and _runtime_reference_count(document, process) != 0:
+                raise WorktreeLifecycleError("runtime_reference_already_bound")
+            if verify_worker is not None:
+                self._require_pending_worker_source(document, lease)
+                verify_worker()
             tree["revision"] += 1
             tree["fence"] += 1
             document["revision"] += 1
@@ -3500,8 +3767,8 @@ class WorktreeLifecycleStore:
                 lease,
                 revision=tree["revision"],
                 fence=tree["fence"],
-                runtime_process=evidence.runtime_process,
-                runtime_scope=None,
+                runtime_process=process,
+                runtime_scope=scope,
             )
             tree["active_uses"].remove(matches[0])
             tree["active_uses"].append(_lease_payload(bound_lease))
@@ -3532,37 +3799,7 @@ class WorktreeLifecycleStore:
             or evidence.assignment_id != lease.assignment_id
         ):
             raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
-        with self._owner_entry():
-            document = self._read_locked()
-            key = _binding_key(lease.binding)
-            tree = self._get_tree(document, key, lease.binding, create=False)
-            if tree is None:
-                raise WorktreeLifecycleError("use_lease_inactive")
-            expected = _lease_payload(lease)
-            matches = [row for row in tree["active_uses"] if row == expected]
-            if len(matches) != 1:
-                raise WorktreeLifecycleError("use_lease_stale")
-            if _g5_scope_reference_count(document, evidence.runtime_scope) != 0:
-                raise WorktreeLifecycleError("runtime_reference_already_bound")
-            if (
-                evidence.runtime_process is not None
-                and _runtime_reference_count(document, evidence.runtime_process) != 0
-            ):
-                raise WorktreeLifecycleError("runtime_reference_already_bound")
-            tree["revision"] += 1
-            tree["fence"] += 1
-            document["revision"] += 1
-            bound_lease = replace(
-                lease,
-                revision=tree["revision"],
-                fence=tree["fence"],
-                runtime_process=evidence.runtime_process,
-                runtime_scope=evidence.runtime_scope,
-            )
-            tree["active_uses"].remove(matches[0])
-            tree["active_uses"].append(_lease_payload(bound_lease))
-            self._write_locked(document)
-            return bound_lease
+        return self._persist_runtime_scope(lease, evidence.runtime_scope, evidence.runtime_process)
 
     def bind_native_original_runtime(
         self, lease: UseLease, original: object, *, now: int
@@ -3627,7 +3864,54 @@ class WorktreeLifecycleStore:
             return bound_lease
 
     def end_use(self, lease: UseLease, evidence: RuntimeEndEvidence, *, now: int) -> None:
-        from the_hive.runtime_process import g5_scope_is_empty
+        self._end_use(lease, evidence, now=now)
+
+    def finish_worker_use(
+        self, lease: UseLease, *, restore: Callable[[int], bool], now: int,
+    ) -> WorkerUseCompletion:
+        """Return the registered worktree before releasing its exclusive use."""
+        from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+        if (
+            type(lease) is not UseLease
+            or type(lease.runtime_scope) is not WorkerServiceScopeIdentity
+            or not callable(restore)
+        ):
+            raise WorktreeLifecycleError("worker_project_return_unverified")
+        observed = RuntimeEndEvidence.observe(lease, now=now)
+        self._end_use(lease, observed, now=now, restore_worker=restore)
+        return WorkerUseCompletion._issue(lease)
+
+    def completed_worker_use(self, lease: UseLease) -> WorkerUseCompletion | None:
+        """Recover exactly the return already committed by this lifecycle owner."""
+        from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+        if type(lease) is not UseLease or type(lease.runtime_scope) is not WorkerServiceScopeIdentity:
+            raise WorktreeLifecycleError("worker_project_return_unverified")
+        proof = self._worker_return_digest(lease)
+        with self._owner_entry(read_only=True):
+            tree = self._get_tree(self._read_locked(), _binding_key(lease.binding), lease.binding, create=False)
+            if (
+                tree is None or any(row["lease_id"] == lease.lease_id for row in tree["active_uses"])
+                or not any(
+                    row.get("lease_id") == lease.lease_id and row.get("event") == "process_exit_observed"
+                    and row.get("worker_return_digest") == proof
+                    for row in tree["use_history"]
+                )
+            ):
+                return None
+            return WorkerUseCompletion._issue(lease)
+
+    @staticmethod
+    def _worker_return_digest(lease: UseLease) -> str:
+        payload = {"binding": _binding_payload(lease.binding), "lease": _lease_payload(lease)}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+    def _end_use(
+        self, lease: UseLease, evidence: RuntimeEndEvidence, *, now: int,
+        restore_worker: Callable[[int], bool] | None = None,
+    ) -> None:
+        from the_hive.runtime_process import WorkerServiceScopeIdentity
 
         if type(lease) is not UseLease or type(evidence) is not RuntimeEndEvidence:
             raise WorktreeLifecycleError('end_evidence_invalid')
@@ -3639,6 +3923,8 @@ class WorktreeLifecycleStore:
             raise WorktreeLifecycleError('runtime_reference_boundary_unavailable')
         if evidence.runtime_scope != lease.runtime_scope:
             raise WorktreeLifecycleError('runtime_binding_pending')
+        if (type(lease.runtime_scope) is WorkerServiceScopeIdentity) != (restore_worker is not None):
+            raise WorktreeLifecycleError("worker_project_return_unverified")
         _require_integer(now, code='lifecycle_time_invalid')
         if now < evidence.observed_at or evidence.observed_at < lease.started_at:
             raise WorktreeLifecycleError("end_evidence_invalid")
@@ -3652,7 +3938,7 @@ class WorktreeLifecycleStore:
             or evidence.runtime_scope != lease.runtime_scope
         ):
             raise WorktreeLifecycleError("end_evidence_binding_mismatch")
-        if not g5_scope_is_empty(lease.runtime_scope) or (
+        if not _runtime_scope_is_empty(lease.runtime_scope) or (
             lease.runtime_process is not None
             and _process_is_active(lease.runtime_process)
         ):
@@ -3675,12 +3961,17 @@ class WorktreeLifecycleStore:
             # Recheck the family boundary while holding the lifecycle owner
             # transaction so an empty-scope observation cannot race a later
             # use of this scope into a durable end record.
-            if not g5_scope_is_empty(lease.runtime_scope) or (
+            if not _runtime_scope_is_empty(lease.runtime_scope) or (
                 lease.runtime_process is not None
                 and _process_is_active(lease.runtime_process)
             ):
                 raise WorktreeLifecycleError('runtime_process_active')
             _validate_live_binding(lease.binding)
+            if restore_worker is not None:
+                self._return_worker_worktree(lease, restore_worker)
+                if not _runtime_scope_is_empty(lease.runtime_scope) or _process_is_active(lease.runtime_process):
+                    raise WorktreeLifecycleError("runtime_process_active")
+                _validate_live_binding(lease.binding)
             for producer in tree['temporary_producers']:
                 if producer['lease_id'] == lease.lease_id:
                     if evidence.observed_at < producer['created_at']:
@@ -3692,12 +3983,30 @@ class WorktreeLifecycleStore:
                         raise WorktreeLifecycleError('native_association_stale')
                     reference.update(phase='runtime_ended_retained', runtime_end={'scope': asdict(lease.runtime_scope), 'observed_at': evidence.observed_at}, revision=cast(int, reference['revision']) + 1)
             tree['active_uses'].remove(matches[0])
-            tree['use_history'].append({'lease_id': lease.lease_id, 'event': 'process_exit_observed', 'observed_at': evidence.observed_at})
+            ended = {'lease_id': lease.lease_id, 'event': 'process_exit_observed', 'observed_at': evidence.observed_at}
+            if restore_worker is not None:
+                ended['worker_return_digest'] = self._worker_return_digest(lease)
+            tree['use_history'].append(ended)
             del tree['use_history'][:-_MAX_HISTORY_PER_WORKTREE]
             tree['revision'] += 1
             tree['fence'] += 1
             document['revision'] += 1
             self._write_locked(document)
+
+    def _return_worker_worktree(self, lease: UseLease, restore: Callable[[int], bool]) -> None:
+        binding = lease.binding
+        source = binding.canonical_source_path
+        descriptor = os.open(source, _DIRECTORY_FLAGS)
+        try:
+            info = os.fstat(descriptor)
+            if (
+                (info.st_dev, info.st_ino) != (binding.device, binding.inode)
+                or _mount_id(source, project_fd=descriptor) != binding.mount_id
+                or restore(descriptor) is not True
+            ):
+                raise WorktreeLifecycleError("worker_project_return_unverified")
+        finally:
+            os.close(descriptor)
 
     def reconcile_native_runtime_ends(self, *, now: int) -> tuple[str, ...]:
         """Replay only durable native rows with positive process-and-family end.

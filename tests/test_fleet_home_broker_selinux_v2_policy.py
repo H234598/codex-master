@@ -43,6 +43,7 @@ def test_v2_socket_boundaries() -> None:
     )
     assert {rule for rule in rules if rule[0] == AGENT and rule[2] == "sock_file"} == {
         (AGENT, CHPB, "sock_file", "write"),
+        (AGENT, STDIO, "sock_file", "getattr"),
         (AGENT, STDIO, "sock_file", "write"),
     }
     assert {rule for rule in rules if rule[0] == AGENT and rule[3] == "connectto"} == {
@@ -57,6 +58,42 @@ def test_v2_socket_boundaries() -> None:
     assert (BROKER, "self", "unix_stream_socket", "accept") in rules
     assert (BROKER, "init_t", "fd", "use") in rules
     assert (AGENT, BROKER, "fd", "use") in rules
+
+
+def test_v2_worker_order_uses_the_verified_launcher(monkeypatch, capsys) -> None:
+    import runpy
+    import sys
+    from types import SimpleNamespace
+
+    from the_hive import fleet_worker_order_ingress as ingress
+
+    path = POLICY.parents[1] / "libexec" / "the-hive-agent-launcher"
+    launch = runpy.run_path(str(path))["main"]
+    verified = []
+
+    def verify():
+        verified.append(True)
+        return SimpleNamespace(import_root=str(POLICY))
+
+    def submit(order, *, deadline_ns):
+        assert verified == [True]
+        assert (order.request_id, order.repo_id, order.work_package_id, order.expected_version) == (
+            "1" * 32, "codex-master", "work-one", 1,
+        )
+        assert deadline_ns > ingress.monotonic_ns()
+        return "started"
+
+    monkeypatch.setattr(sys, "path", list(sys.path))
+    monkeypatch.setattr(runpy, "run_path", lambda name: {"verify_active_generation": verify})
+    monkeypatch.setattr(ingress, "submit_worker_order", submit)
+    monkeypatch.setattr(
+        sys, "argv", [str(path), "worker-order", "1" * 32, "codex-master", "work-one", "1"],
+    )
+    assert launch() == 0
+    assert capsys.readouterr().out == "started\n"
+    sys.argv[-1] = "-1"
+    assert launch() == 64
+    assert capsys.readouterr().out == ""
 
 
 def test_v2_home_boundaries() -> None:

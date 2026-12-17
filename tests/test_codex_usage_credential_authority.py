@@ -523,14 +523,20 @@ def test_key_replacement_during_read_fails_closed_without_fd_leak(
 ) -> None:
     profiles_root, key_path, _auth_path = _authority_layout(tmp_path)
     authority = _open_authority(profiles_root, key_path)
-    key_inode = key_path.stat().st_ino
+    initial_key = key_path.stat()
     real_pread = authority_module.os.pread
+    real_metadata = authority_module._file_metadata
     replaced = False
+
+    def metadata_with_coarse_timestamps(info, *args):
+        if (info.st_dev, info.st_ino) == (initial_key.st_dev, initial_key.st_ino):
+            return real_metadata(initial_key, *args)
+        return real_metadata(info, *args)
 
     def replacing_pread(fd: int, length: int, offset: int) -> bytes:
         nonlocal replaced
         value = real_pread(fd, length, offset)
-        if not replaced and os.fstat(fd).st_ino == key_inode:
+        if not replaced and os.fstat(fd).st_ino == initial_key.st_ino:
             replaced = True
             replacement_fd = os.open(key_path, os.O_WRONLY | os.O_TRUNC)
             try:
@@ -539,6 +545,7 @@ def test_key_replacement_during_read_fails_closed_without_fd_leak(
                 os.close(replacement_fd)
         return value
 
+    monkeypatch.setattr(authority_module, "_file_metadata", metadata_with_coarse_timestamps)
     monkeypatch.setattr(authority_module.os, "pread", replacing_pread)
     try:
         _assert_error_without_fd_leak(authority, lambda: authority.attest(PROFILE_ID))
@@ -1073,6 +1080,7 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
     )
     raw = json.dumps(source_document).encode()
     source = _add_batch_profile(profiles_root, "GPT1", raw)
+    worker_source = _add_batch_profile(profiles_root, "GPT2", raw)
     authority = _open_authority(profiles_root, key_path)
     stage = tmp_path / "stage"
     _private_directory(stage)
@@ -1235,6 +1243,24 @@ def test_v1_auth_stage_requires_gpt1_and_exact_pinned_source_and_destination(
         assert projected.stat().st_ino == projected_metadata.st_ino
 
         projected.unlink()
+        worker_profile = authority.attest("GPT2")
+        worker_entry = _batch_entry("fleet-worker", "GPT2", "fixture-backend-first", False)
+        with pytest.raises(
+            CredentialAuthorityError, match="invalid_credential_qualification"
+        ):
+            authority._materialize_worker_auth(
+                worker_entry, expected, stage_fd, identity, mcs_pair=mcs_pair,
+            )
+        assert not projected.exists()
+        staged_worker = authority._materialize_worker_auth(
+            worker_entry, worker_profile, stage_fd, identity, mcs_pair=mcs_pair,
+        )
+        assert staged_worker.profile == worker_profile
+        assert staged_worker.home == identity
+        assert json.loads(projected.read_bytes()) == source_document
+        assert worker_source.read_bytes() == raw
+        projected.unlink()
+
         displaced = stage / "displaced"
         sync_directory = authority_module.LocalFleetHomeV2Filesystem.fsync_directory
 

@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
-from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
-from dataclasses import dataclass, replace, field as dataclass_field
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
+from dataclasses import asdict, dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 import ctypes
 from enum import Enum
@@ -16,6 +16,7 @@ from pathlib import Path
 import platform
 from posixpath import normpath
 import re
+from secrets import token_hex
 import select
 import signal
 import socket
@@ -40,7 +41,13 @@ from dbus.mainloop.glib import DBusGMainLoop
 from gi.repository import GLib
 
 import the_hive.fleet_home_broker_runtime as broker_runtime
-from the_hive.codex_usage_credential_authority import ProfileCredentialBinding, _StagedV1CanaryAuth
+from the_hive.codex_usage_credential_authority import (
+    CodexUsageCredentialAuthority,
+    ProfileCredentialBinding,
+    _OpenAIProfileQualificationInput,
+    _StagedV1CanaryAuth,
+    _validate_openai_profile_batch,
+)
 from the_hive.fleet_agent_launch_service_v2 import (
     AgentLauncherPreparationV2,
     pidfs_identity,
@@ -57,6 +64,8 @@ from the_hive.dynamic_teamlead import (
     ProfileBinding,
     prepare_dynamic_teamlead,
     rank_registered_teamleads,
+    rank_worker_account_profiles,
+    registered_worker_account_profiles,
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding, RegularGatewayMCPBinding
@@ -67,9 +76,21 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _REGULAR_REQUEST_BUDGET_NS,
     _REQUEST_BUDGET_NS,
     _ROOT_START_RESERVE_NS,
+    _receive as _receive_gateway_peer_packet,
+    _send as _send_gateway_peer_packet,
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
+from the_hive.dynamic_worker_coordinator import (
+    DynamicWorkerCoordinatorDenied,
+    DynamicWorkerPreStartPortV1,
+    PreStartReceiptV1,
+    WorkerStartProjection,
+    _DynamicWorkerAllocationPortV1,
+    _DynamicWorkerHomePortV1,
+    _DynamicWorkerProjectionPortV1,
+)
+from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.queen_start_authorization import (
     QueenStartAuthorization,
     _LIFETIME_NS as _QUEEN_SCOPE_LIFETIME_NS,
@@ -79,6 +100,7 @@ from the_hive.usage_snapshot import (
     ONE_HOUR_MODEL_EVIDENCE_PRODUCER,
     UsageEvidenceV2,
     _check_pool_start_directory,
+    current_account_quota,
     read_pool_start_usage,
 )
 from the_hive.dynamic_teamlead_a3_runner import (
@@ -108,7 +130,11 @@ from the_hive.dynamic_teamlead_pending_start import (
 from the_hive.dynamic_teamlead_systemd_dbus import _DBusSystemdJobConnection
 from the_hive.dynamic_teamlead_systemd_job import _SystemdJobOperations
 from the_hive.dynamic_teamlead_start import dynamic_teamlead_start
+from the_hive.fleet_home_broker_selection_v2 import require_worker_project_start
+from the_hive.fleet_v1_admission_mount import lease_worker_project_mount
 from the_hive.fleet_control_release_v2 import (
+    WORKER_OPENAI_AGENT_OVERLAY,
+    WORKER_OPENAI_RELAY_UNITS,
     ControlReleaseSpecV2,
     ControlReleaseV2Error,
     decode_control_release_v2,
@@ -152,6 +178,7 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_MESSAGE_BYTES,
     MAX_CHPB_OBJECT_FIELDS,
     PrincipalBinding,
+    WORKER_WORKSPACE_PATH,
     _validate_agent_start_release,
     _validate_executable_pin,
     agent_start_home_path_for_mcs,
@@ -179,12 +206,15 @@ from the_hive.fleet_native_codex_readback import (
     NativeCodexCanaryProof,
     NativeCodexManagedThread,
     NativeCodexReadbackError,
+    NativeWorkerWorkspace,
     proof_canary_model_turn,
     proof_readback,
     read_managed_review_result,
     require_native_review_input_fits,
     start_managed_thread,
     submit_managed_review_turn,
+    submit_managed_worker_turn,
+    wait_managed_worker_turn,
     verify_canary_resume,
 )
 from the_hive.fleet_openai_canary_boot import (
@@ -192,6 +222,7 @@ from the_hive.fleet_openai_canary_boot import (
     _BootStartNotSubmitted,
     _BootUnitState,
     _FEDORA_SERVICE_DROP_IN,
+    _lease_openai_relay,
     _lease_openai_v1_relay,
     lease_regular_gateway,
     lease_regular_gateway_client_binding,
@@ -200,9 +231,11 @@ from the_hive.fleet_openai_canary_boot import (
     lease_v1_gateway_boot_attempt,
     lease_v1_gateway_client_binding,
     qualify_openai_canary_boot_units,
+    qualify_worker_openai_boot_units,
     qualify_v1_gateway_boot_units,
 )
 from the_hive.fleet_registry import (
+    FleetDynamicWorkerPrincipalV2,
     FleetRuntimePrincipalV2,
     FleetSnapshotV2,
     _RUNTIME_PRINCIPAL_ID_RE,
@@ -224,7 +257,59 @@ from the_hive.fleet_v1_boot_preparation import (
     read_v1_boot_preparation,
 )
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
-from the_hive.hive.state import _ExistingReadContext
+from the_hive.hive.authority import AuthorityEngine
+from the_hive.hive.dispatch import WorkPackage
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES, _ExistingReadContext
+from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+from the_hive.runtime_account_allocator import (
+    AccountReservation, CapacityEvidence, CredentialLease, LeaseBindingReceiptV1, LeaseBindingReferenceV1,
+    RuntimeAccountAllocator, ValidatedAllocationTicket,
+)
+from the_hive.worker_spawn_ledger import (
+    TEAMLEAD_WORKER_ORDER_MAX_BYTES,
+    LeaseBindingConsumerInputV1,
+    LedgerRevision,
+    PrincipalRole,
+    SpawnDenied,
+    SpawnPhase,
+    TeamleadWorkerOrder,
+    VerifiedPrincipalV2,
+    WorkerPermissionReceipt,
+    WorkerProjectStartConfirmation,
+    WorkerSpawnLedger,
+    WorkerSpawnTicketV2,
+    teamlead_assignment_request_id,
+)
+from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
+from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
+from the_hive.fleet_worker_project_handoff import (
+    ROOT_WORKER_PROJECT_SOCKET,
+    WORKER_AUTHORIZATION_FRAME,
+    WORKER_BIND_PROJECT_FRAME,
+    WORKER_CAPACITY_FRAME,
+    WORKER_CAPACITY_READY,
+    WORKER_CAPACITY_RELEASE,
+    WORKER_CAPACITY_RELEASED,
+    WORKER_CAPACITY_REQUEST,
+    WORKER_PLAN_PROJECT_FRAME,
+    WORKER_RETURN_PROJECT_FRAME,
+    WorkerProjectHandoff,
+    WorkerRuntimeUse,
+    _require_project_owner_peer,
+    receive_worker_project_prepared,
+    receive_worker_authorization,
+    send_worker_owner_request,
+    send_worker_project_handoff,
+)
+from the_hive.fleet_worker_assignment_handoff import (
+    WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
+)
+from the_hive.fleet_worker_order_ingress import (
+    WORKER_ORDER_REQUEST_ID, WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
+)
+from the_hive.queen_role import _NATIVE_MCP_UNIT
+from the_hive.runtime_process import WorkerServiceScopeIdentity
+from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion, WorktreeLifecycleStore
 
 
 BUS_NAME = "org.the_hive.HomeBrokerControl"
@@ -1300,6 +1385,9 @@ def _borrow_pid1_fd(
 
 
 _PRODUCT_UNIT_DIRECTORY = "/usr/lib/systemd/system/"
+_WORKER_OPENAI_RELAY_PATHS = frozenset(
+    _PRODUCT_UNIT_DIRECTORY + unit for unit in WORKER_OPENAI_RELAY_UNITS
+)
 _HOST_UNIT_DIRECTORIES = (
     _PRODUCT_UNIT_DIRECTORY,
     "/usr/local/lib/systemd/system/",
@@ -1348,6 +1436,16 @@ class _Pid1UnitViewAttestation:
 
 
 @dataclass(frozen=True, slots=True)
+class _PrivilegedPid1UnitView:
+    """PID1 file evidence that can be bound to the broker's own runner authority."""
+
+    boot_id: str
+    release_sha256: str
+    profile: _Pid1UnitFileProfile
+    file_identities: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Pid1VerifiedUnitFiles:
     release: ControlReleaseSpecV2
     profile: _Pid1UnitFileProfile
@@ -1371,6 +1469,10 @@ class _Pid1UnitReleasePin:
 @dataclass(frozen=True, slots=True)
 class _Pid1QualifiedUnitReleasePin(_Pid1UnitReleasePin):
     """Distinguish issued pins from the metadata-only observer fixtures."""
+
+
+def _worker_openai_drop_in_path(unit: str) -> str:
+    return f"/etc/systemd/system/{unit}.d/50-the-hive-worker-openai.conf"
 
 
 def _pid1_unit_file_path(path: object) -> bool:
@@ -1545,7 +1647,7 @@ def _read_pid1_unit_file(root_fd: int, spec: _Pid1UnitFileSpec) -> tuple[int, ..
 
 
 def _pid1_runner_binding(
-    host: FleetRootRuntimeHost, binding: RootHostParticipantBinding
+    host: FleetRootRuntimeHost | None, binding: RootHostParticipantBinding | None
 ) -> tuple[int, int]:
     if (
         type(host) is not FleetRootRuntimeHost
@@ -1613,11 +1715,9 @@ def _inspect_pid1_unit_files(
     return root_identity, tuple(files), boot_id
 
 
-def _qualify_pid1_unit_view(
+def _read_privileged_pid1_unit_view(
     *,
     pid1_root_fd: int,
-    host: FleetRootRuntimeHost,
-    runner_units: RootHostParticipantBinding,
     release: ControlReleaseSpecV2,
     release_manifest: bytes,
     expected_manifest_sha256: str,
@@ -1627,7 +1727,7 @@ def _qualify_pid1_unit_view(
     observed_fragment_path: str,
     observed_drop_in_paths: tuple[str, ...],
     deadline_ns: int,
-) -> _Pid1UnitViewAttestation:
+) -> _PrivilegedPid1UnitView:
     """Verify one unit view for the privileged install or boot owner.
 
     The caller retains its independently pinned PID1 root FD. The manifest
@@ -1636,7 +1736,6 @@ def _qualify_pid1_unit_view(
     this target unit. This helper verifies the files in the supplied view.
     """
     _pid1_now(deadline_ns)
-    generation = _pid1_runner_binding(host, runner_units)
     if (
         type(release) is not ControlReleaseSpecV2
         or type(release_manifest) is not bytes
@@ -1650,7 +1749,9 @@ def _qualify_pid1_unit_view(
         confirmed = decode_control_release_v2(release_manifest, release.payload_version)
         if confirmed != release:
             _fail("pid1_unit_view_release_invalid")
-        members = verify_systemd_units_payload(release, systemd_units_payload)
+        members = verify_systemd_units_payload(
+            release, systemd_units_payload, include_worker_overlay=True,
+        )
     except ControlReleaseV2Error:
         _fail("pid1_unit_view_release_invalid")
     try:
@@ -1681,6 +1782,17 @@ def _qualify_pid1_unit_view(
         approved_host_drop_ins,
     )
     _validate_pid1_unit_file_profile(release, unit, profile)
+    worker_drop_in = next(
+        (spec for spec in profile.drop_ins if spec.path == _worker_openai_drop_in_path(unit)),
+        None,
+    )
+    if worker_drop_in is not None:
+        overlay = next(
+            (entry for entry in members if entry.relative_path == WORKER_OPENAI_AGENT_OVERLAY),
+            None,
+        )
+        if overlay is None or (worker_drop_in.mode, worker_drop_in.sha256) != (overlay.mode, overlay.sha256):
+            _fail("pid1_worker_openai_overlay_unverified")
     if (
         any(spec.source != "host" for spec in profile.drop_ins)
         or type(observed_fragment_path) is not str
@@ -1700,15 +1812,94 @@ def _qualify_pid1_unit_view(
         raise
     except Exception:
         _fail("pid1_unit_file_read_failed")
-    if _pid1_runner_binding(host, runner_units) != generation:
-        _fail("pid1_runner_binding_invalid")
     _pid1_now(deadline_ns)
     if boot_id is None:
         _fail("pid1_unit_view_boot_invalid")
     identities = tuple((stamp[0], stamp[1]) for stamp in files)
     if not _valid_pid1_unit_view_file_identities(identities, 1 + len(profile.drop_ins)):
         _fail("pid1_unit_view_invalid")
-    return _Pid1UnitViewAttestation(boot_id, release, runner_units, profile, identities)
+    return _PrivilegedPid1UnitView(boot_id, expected_manifest_sha256, profile, identities)
+
+
+def _qualify_pid1_unit_view(
+    *,
+    pid1_root_fd: int,
+    host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+    release: ControlReleaseSpecV2,
+    release_manifest: bytes,
+    expected_manifest_sha256: str,
+    systemd_units_payload: bytes,
+    mcs_pair: str,
+    approved_host_drop_ins: tuple[_Pid1UnitFileSpec, ...],
+    observed_fragment_path: str,
+    observed_drop_in_paths: tuple[str, ...],
+    deadline_ns: int,
+) -> _Pid1UnitViewAttestation:
+    _pid1_now(deadline_ns)
+    generation = _pid1_runner_binding(host, runner_units)
+    view = _read_privileged_pid1_unit_view(
+        pid1_root_fd=pid1_root_fd, release=release, release_manifest=release_manifest,
+        expected_manifest_sha256=expected_manifest_sha256, systemd_units_payload=systemd_units_payload,
+        mcs_pair=mcs_pair, approved_host_drop_ins=approved_host_drop_ins,
+        observed_fragment_path=observed_fragment_path, observed_drop_in_paths=observed_drop_in_paths,
+        deadline_ns=deadline_ns,
+    )
+    if _pid1_runner_binding(host, runner_units) != generation:
+        _fail("pid1_runner_binding_invalid")
+    _pid1_now(deadline_ns)
+    return _Pid1UnitViewAttestation(view.boot_id, release, runner_units, view.profile, view.file_identities)
+
+
+def _encode_worker_project_prepared(
+    request: WorkerProjectHandoff, view: _PrivilegedPid1UnitView, project: DirectoryIdentity,
+) -> bytes:
+    return json.dumps(
+        {"request": asdict(request), "view": asdict(view), "project": asdict(project)},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _bind_worker_project_prepared(
+    raw: bytes, lease: UseLease, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
+    request = WorkerProjectHandoff.from_lease(lease)
+    try:
+        fields = json.loads(raw.decode("utf-8"))
+        raw_view = fields["view"]
+        raw_profile = raw_view["profile"]
+        profile = _Pid1UnitFileProfile(
+            raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
+            _Pid1UnitFileSpec(**raw_profile["fragment"]),
+            tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
+        )
+        view = _PrivilegedPid1UnitView(
+            raw_view["boot_id"], raw_view["release_sha256"], profile,
+            tuple(tuple(identity) for identity in raw_view["file_identities"]),
+        )
+        project = DirectoryIdentity(**fields["project"])
+        if (
+            _encode_worker_project_prepared(request, view, project) != raw
+            or view.boot_id != _control2_boot_id()
+            or view.release_sha256 != sha256(encode_control_release_v2(binding.release)).hexdigest()
+            or lease.principal_id != binding.logical_principal_id
+            or any(type(value) is not int for value in (project.dev, project.ino, project.mode))
+            or (project.dev, project.ino) != (lease.binding.device, lease.binding.inode)
+            or not 0 <= project.mode <= 0o177777
+            or not stat.S_ISDIR(project.mode)
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(profile.drop_ins))
+        ):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise RootSystemBusError("root_worker_project_preparation_unverified") from exc
+    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    _validate_pid1_unit_file_profile(binding.release, unit, profile)
+    overlay = _worker_openai_drop_in_path(unit)
+    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
+        _fail("pid1_worker_openai_overlay_unverified")
+    _pid1_runner_binding(host, runner_units)
+    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities), project
 
 
 @dataclass(frozen=True, slots=True)
@@ -1755,8 +1946,8 @@ class _Pid1StartObserver:
         self,
         connection: _Pid1ReadConnection,
         pid1_owner: str,
-        host: FleetRootRuntimeHost,
-        runner_units: RootHostParticipantBinding,
+        host: FleetRootRuntimeHost | None,
+        runner_units: RootHostParticipantBinding | None,
         *,
         process: _Pid1ProcessOperations | None = None,
         pid1_unit_view: _Pid1UnitViewAttestation | None = None,
@@ -2488,6 +2679,44 @@ class _Pid1StartObserver:
             cancelled.wait(min(0.05, remaining / 10**9))
         _fail("pid1_invocation_completion_cancelled")
 
+    def worker_family_ended(self, post: Pid1PostStart, deadline_ns: int) -> bool:
+        """Check the referenced unit through authenticated PID 1."""
+        self._require_observation_thread()
+        generation = self._runner_binding()
+        if generation[1] != post.unit_generation:
+            _fail("pid1_runner_binding_invalid")
+        self._check_owner(deadline_ns)
+        path = self._get_unit(post.unit_name, deadline_ns)
+        read = partial(self._property, path, _UNIT_INTERFACE)
+        invocation = _pid1_invocation(read("InvocationID", deadline_ns), allow_empty=True)
+        state = read("ActiveState", deadline_ns)
+        if (
+            type(state) is not dbus.String
+            or invocation not in (post.invocation_id, None)
+            or (invocation is None and state not in ("inactive", "failed"))
+        ):
+            _fail("pid1_unit_drift")
+        if state not in ("inactive", "failed"):
+            self._finish_read(generation, deadline_ns)
+            return False
+        self._require_completed_invocation(path, deadline_ns, require_success=False)
+        rows = self._read(
+            self._owner, _SYSTEMD_PATH, _SYSTEMD_MANAGER, "GetUnitProcesses",
+            "s", "a(sus)", (post.unit_name,), deadline_ns,
+        )
+        if type(rows) is not dbus.Array or str(rows.signature) != "(sus)":
+            _fail("pid1_reply_invalid")
+        if _pid1_invocation(read("InvocationID", deadline_ns), allow_empty=True) != invocation:
+            _fail("pid1_unit_drift")
+        self._require_completed_invocation(path, deadline_ns, require_success=False)
+        self._finish_read(generation, deadline_ns)
+        return not rows
+
+    def wait_for_aborted_worker_exit(self, post: Pid1PostStart, deadline_ns: int) -> None:
+        while not self.worker_family_ended(post, deadline_ns):
+            remaining = deadline_ns - _pid1_now(deadline_ns)
+            sleep(min(0.05, remaining / 1e9))
+
     @contextmanager
     def _lease_referenced_post_start(
         self, reference: _Pid1UnitReference
@@ -2653,7 +2882,7 @@ class _Pid1BootManager:
         )
 
     def change_unit(
-        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int
+        self, unit: OpenAICanaryInstalledUnit, start: bool, deadline_ns: int,
     ) -> None:
         observer = self._observer
         try:
@@ -3366,6 +3595,209 @@ class _RootAgentStartSource(Protocol):
     ) -> AbstractContextManager[tuple[int, DirectoryIdentity]]: ...
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _PreparedRootWorkerSelection:
+    principal: FleetDynamicWorkerPrincipalV2
+    registry_generation: int
+    permissions: WorkerPermissionReceipt
+    profile: ProfileBinding
+    lease_reference: LeaseBindingReferenceV1
+
+
+@contextmanager
+def _lease_worker_project_receiver(*, deadline_ns: int) -> Iterator[tuple[socket.socket, int]]:
+    """Connect only to the project endpoint of PID1's current Native MCP service."""
+    with (
+        _RootAgentStartAttempt._lease_native_system_bus() as bus,
+        socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as connection,
+    ):
+        sender = bus.call_blocking(
+            _DBUS_NAME, _DBUS_PATH, _DBUS_INTERFACE, "GetNameOwner", "s", (_SYSTEMD_NAME,),
+            timeout=(deadline_ns - _pid1_now(deadline_ns)) / 1e9,
+        )
+        observer = _Pid1StartObserver(bus, str(sender), None, None)
+
+        def observe_service() -> _Pid1ServiceObservation:
+            observer._check_owner(deadline_ns)
+            service = observer._service(_NATIVE_MCP_UNIT, deadline_ns)
+            if service.control_group != f"/system.slice/{_NATIVE_MCP_UNIT}":
+                _fail("root_worker_project_receiver_unverified")
+            return service
+
+        service = observe_service()
+        connection.settimeout((deadline_ns - _pid1_now(deadline_ns)) / 1e9)
+        connection.connect(str(ROOT_WORKER_PROJECT_SOCKET))
+        connection.setblocking(False)
+        options = _ConnectedSeqpacketSocketOptions(connection, observer._process)
+        if not options.selinux_enforcing() or options.peer_credentials() != (service.main_pid, 0, 0):
+            _fail("root_worker_project_receiver_unverified")
+        _require_project_owner_peer(connection)
+        with options.acquire_peer_pidfd() as pidfd:
+            def revalidate() -> None:
+                _require_control2_pidfd(pidfd, service.main_pid)
+                if observe_service() != service:
+                    _fail("root_worker_project_receiver_unverified")
+                observer._check_pidfd_unit(pidfd, _NATIVE_MCP_UNIT, service, deadline_ns)
+                _require_control2_pidfd(pidfd, service.main_pid)
+
+            revalidate()
+            yield connection, pidfd
+            revalidate()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _ManagedWorkerStartAuthorization(_NonTransferable):
+    """Local launch authority issued from the Teamleader's current Worker grant."""
+
+    request_id: str
+    worker: GatewaySocketPeer
+    selection: _PreparedRootWorkerSelection
+    _coordinator: DynamicWorkerPreStartPortV1
+    _start: PreStartReceiptV1
+    _require_requester: Callable[[], None]
+
+    @classmethod
+    def from_grant(
+        cls, coordinator: DynamicWorkerPreStartPortV1, start: PreStartReceiptV1,
+        selection: _PreparedRootWorkerSelection, peer: GatewaySocketPeer, *,
+        require_requester: Callable[[], None],
+    ) -> _ManagedWorkerStartAuthorization:
+        require_gateway_socket_peer(peer)
+        if (
+            type(coordinator) is not DynamicWorkerPreStartPortV1
+            or type(selection) is not _PreparedRootWorkerSelection
+            or not callable(require_requester)
+        ):
+            _fail("root_worker_project_start_unverified")
+        worker = coordinator.granted_worker(start)
+        if worker != selection.principal or worker.lease_binding_reference != selection.lease_reference:
+            _fail("root_worker_project_start_unverified")
+        if start._attempt.project_permissions != selection.permissions:
+            _fail("root_worker_project_start_unverified")
+        request_id = sha256(worker.ticket_id.encode("utf-8")).hexdigest()[:32]
+        return cls(request_id, peer, selection, coordinator, start, require_requester)
+
+    def require_current(self, *, running: bool = False) -> None:
+        self._require_requester()
+        try:
+            worker = self._coordinator.granted_worker(self._start, running=running)
+        except DynamicWorkerCoordinatorDenied as exc:
+            raise RootSystemBusError("root_worker_project_start_unverified") from exc
+        if worker != self.selection.principal or self._start._attempt.project_permissions != self.selection.permissions:
+            _fail("root_worker_project_start_unverified")
+
+    def handoff_project(
+        self, lease: UseLease, owner_pidfd: int, permission_bytes: bytes, *,
+        binding: PendingStartBinding, host: FleetRootRuntimeHost,
+        runner_units: RootHostParticipantBinding, runtime_fd: int, deadline_ns: int,
+    ) -> tuple[_Pid1UnitViewAttestation, tuple[DirectoryIdentity, NativeWorkerWorkspace]]:
+        """Return the privileged preparation bound to the current local start grant."""
+        self.require_current()
+        if (
+            type(lease) is not UseLease
+            or type(binding) is not PendingStartBinding
+            or lease.principal_id != self.selection.principal.principal_id
+            or binding.logical_principal_id != lease.principal_id
+            or binding.snapshot_generation != self.selection.registry_generation
+            or lease.assignment_id != self._start._attempt.ticket.work_package_id
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+            or type(permission_bytes) is not bytes
+            or len(permission_bytes) != self.selection.permissions.size
+            or sha256(permission_bytes).hexdigest() != self.selection.permissions.sha256
+        ):
+            _fail("root_worker_project_start_unverified")
+        from the_hive.fleet_v1_boot_owner import _encode_worker_project_home
+        from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
+
+        home = _encode_worker_project_home(binding, self._start._attempt.home_receipt)
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, receiver_pidfd):
+            self.require_current()
+            send_worker_project_handoff(
+                connection, lease, owner_pidfd, receiver_pidfd, home, permission_bytes, deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
+        self.require_current()
+        view, project = _bind_worker_project_prepared(raw, lease, binding, host, runner_units)
+        mcs_pair = binding.identity.mcs_pair
+        plan = _decode_worker_permission_plan(permission_bytes, lease, mcs_pair)
+        with lease_worker_project_mount(runtime_fd, mcs_pair, project) as descriptor:
+            workspace = NativeWorkerWorkspace.from_project_view(lease, plan, mcs_pair, descriptor)
+        self.require_current()
+        return view, (project, workspace)
+
+    def bind_project_runtime(
+        self, lease: UseLease, session: _RootManagedAgentSession, *,
+        binding: PendingStartBinding, deadline_ns: int,
+    ) -> UseLease:
+        from the_hive.fleet_v1_boot_owner import encode_worker_runtime_order, _encode_worker_project_home
+        from the_hive.native_worker_project_owner import _decode_lease
+
+        self.require_current()
+        if (
+            type(lease) is not UseLease or type(session) is not _RootManagedAgentSession
+            or lease.principal_id != self.selection.principal.principal_id
+            or lease.assignment_id != self._start._attempt.ticket.work_package_id
+            or session.worker_permissions != self.selection.permissions
+            or session.worker_project_identity != (lease.binding.device, lease.binding.inode)
+            or session.process.unit_name != agent_unit_name_for_mcs(binding.identity.mcs_pair)
+        ):
+            _fail("root_worker_runtime_unverified")
+        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+        observed = WorkerRuntimeUse(WorkerProjectHandoff.from_lease(lease), session.process, pidfs_identity(session.pidfd))
+        order = encode_worker_runtime_order(observed, _encode_worker_project_home(binding, self._start._attempt.home_receipt))
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_BIND_PROJECT_FRAME, order, deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        self.require_current()
+        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+        use = _decode_lease(raw, bound=True)
+        if (
+            type(use.runtime_scope) is not WorkerServiceScopeIdentity
+            or (use.runtime_scope.worker_uid, use.runtime_scope.worker_gid)
+            != (session.process.agent_uid, session.process.agent_gid)
+            or use.revision <= lease.revision or use.fence <= lease.fence
+            or replace(use, runtime_scope=None, runtime_process=None, revision=lease.revision, fence=lease.fence) != lease
+        ):
+            _fail("root_worker_runtime_unverified")
+        return use
+
+    def finish_project_runtime(
+        self, prepared: UseLease, bound: UseLease, *,
+        binding: PendingStartBinding,
+    ) -> WorkerUseCompletion:
+        from the_hive.fleet_v1_boot_owner import encode_worker_return_order
+        from the_hive.native_worker_project_owner import WorkerProjectReturn
+
+        attempt = self._start._attempt
+
+        def require_running_ticket() -> None:
+            ticket = attempt.ticket
+            if (
+                ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+                or self._coordinator.ledger.read(ticket.request_id) is not ticket
+                or bound.principal_id != self.selection.principal.principal_id
+                or bound.assignment_id != ticket.work_package_id
+            ):
+                _fail("root_worker_completion_receipt_unverified")
+
+        require_running_ticket()
+        request = WorkerProjectReturn(prepared, bound, self.selection.permissions, binding.identity.mcs_pair)
+        deadline_ns = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_RETURN_PROJECT_FRAME,
+                encode_worker_return_order(binding.release, request), deadline_ns=deadline_ns,
+            )
+            result = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        require_running_ticket()
+        if result != request.completion():
+            _fail("root_worker_completion_receipt_unverified")
+        return WorkerUseCompletion._issue(bound)
+
+
 class _RootRegistryAgentStartSource(_NonTransferable):
     """Borrow the preparation and pin its Pool selection on the attempt worker.
 
@@ -3377,7 +3809,7 @@ class _RootRegistryAgentStartSource(_NonTransferable):
     def __init__(
         self,
         registry: RootFleetV2RegistryStore,
-        selection: DynamicTeamleadRequest,
+        selection: DynamicTeamleadRequest | _PreparedRootWorkerSelection,
         profile: ProfileBinding,
         binding: PendingStartBinding,
         parent_fd: int,
@@ -3422,6 +3854,46 @@ class _RootRegistryAgentStartSource(_NonTransferable):
         ):
             _fail("root_agent_start_selection_invalid")
         return selection
+
+    def require_worker_selection(self, snapshot: FleetSnapshotV2) -> AgentStartCodexSelection:
+        expected = self._selection
+        binding = self._binding
+        if type(expected) is not _PreparedRootWorkerSelection:
+            raise RootSystemBusError("root_worker_project_start_unverified")
+        try:
+            worker = require_worker_project_start(
+                snapshot,
+                self._registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+                binding.logical_principal_id, expected.permissions,
+            )
+        except (OSError, ValueError, RecursionError):
+            raise RootSystemBusError("root_worker_project_start_unverified") from None
+        selection = AgentStartCodexSelection(worker.model, worker.reasoning)
+        if (
+            worker != expected.principal
+            or self._profile != expected.profile
+            or worker.lease_binding_reference != expected.lease_reference
+            or snapshot.generation != expected.registry_generation
+            or binding.snapshot_generation != snapshot.generation
+            or binding.identity.agent_id != worker.principal_id
+            or validate_agent_start_codex_selection(binding.codex_selection, principal_id=worker.principal_id) != selection
+        ):
+            _fail("root_worker_project_start_unverified")
+        return selection
+
+    def allows_openai_relay(
+        self, principal_id: str, permissions: WorkerPermissionReceipt | None,
+    ) -> bool:
+        if permissions is None:
+            return self._profile.profile_id == "GPT1"
+        selection = self._selection
+        return (
+            type(selection) is _PreparedRootWorkerSelection
+            and selection.permissions == permissions
+            and selection.principal.principal_id == principal_id
+            and selection.principal.lease_binding_reference == selection.lease_reference
+            and selection.profile == self._profile
+        )
 
     def require_prepared_home(self, *, deadline_ns: int) -> None:
         """Check the held Home reservation with directory metadata alone."""
@@ -3473,10 +3945,13 @@ class _RootRegistryAgentStartSource(_NonTransferable):
                 _fail("root_agent_start_selection_already_used")
             self._used = True
         with self._registry._lease_current_snapshot() as snapshot:
-            plan = prepare_dynamic_teamlead(
-                snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
-            )
-            codex_selection = self.require_plan_binding(plan)
+            if type(self._selection) is _PreparedRootWorkerSelection:
+                codex_selection = self.require_worker_selection(snapshot)
+            else:
+                plan = prepare_dynamic_teamlead(
+                    snapshot, self._selection, self._profile, allow_sol_revision=self._allow_sol_revision,
+                )
+                codex_selection = self.require_plan_binding(plan)
             raw = self._registry._read_bytes()
             if _decode_pool_snapshot(raw) != snapshot:
                 _fail("root_agent_start_selection_changed")
@@ -3566,6 +4041,8 @@ class _RootV1StdioHandoff:
     native_executable_mode: int | None = None
     staged_auth_sha256: str | None = None
     review_assignment: PreparedRootReviewAssignment | None = None
+    worker_project: tuple[DirectoryIdentity, NativeWorkerWorkspace] | None = None
+    worker_permissions: WorkerPermissionReceipt | None = None
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3590,10 +4067,32 @@ class _RootManagedAgentSession(_NonTransferable):
     review_claimed: bool = False
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
+    collect_worker: Callable[[Event], None] | None = None
+    submit_worker_task: Callable[[], None] | None = None
+    stop_failed_worker: Callable[[Pid1PostStart], None] | None = None
+    confirm_worker_exit: Callable[[], None] | None = None
+    worker_cgroup_fd: int | None = None
+    observe_worker_family_end: Callable[[int], bool] | None = None
+    worker_project_identity: tuple[int, int] | None = None
+    worker_permissions: WorkerPermissionReceipt | None = None
+    worker_use: UseLease | None = None
+    finish_worker_project: Callable[[], WorkerUseCompletion] | None = None
+    teamlead_identity: BrokerIdentity | None = None
+    teamlead_scope: tuple[str, str] | None = None
+    _adopted: bool = False
 
     def retain_launch_resources(self, resources: ExitStack) -> None:
         """Take the installed owner's running-unit and network leases."""
         self._launch_resources.callback(resources.pop_all().close)
+
+    def abort_worker(self) -> None:
+        if self.stop_failed_worker is None:
+            return
+        try:
+            self.stream.shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+        self.stop_failed_worker(self.process)
 
     def close(self) -> None:
         try:
@@ -3609,6 +4108,41 @@ class _RegularPoolStartOutcome(Enum):
     ADOPTED = "adopted"
 
 
+def _require_worker_family_exit(session: _RootManagedAgentSession, stop: int) -> None:
+    group = session.worker_cgroup_fd
+    post = session.process
+    observe = session.observe_worker_family_end
+    if not _pid1_fd_valid(group) or observe is None:
+        raise RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
+    current = os.fstat(group)
+    if (current.st_dev, current.st_ino) != (post.cgroup_dev, post.cgroup_ino):
+        raise RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
+    control_group = Path("/sys/fs/cgroup/system.slice") / post.unit_name
+    poller = select.poll()
+    poller.register(stop, select.POLLIN)
+    while not poller.poll(0):
+        if observe(monotonic_ns() + 5_000_000_000) is True:
+            try:
+                found = control_group.lstat()
+            except FileNotFoundError:
+                return
+            if (found.st_dev, found.st_ino) == (post.cgroup_dev, post.cgroup_ino):
+                return
+            break
+        if poller.poll(250):
+            break
+    raise RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _AcceptedWorkerOrder:
+    order: TeamleadWorkerOrder
+    runtime_teamlead_id: str
+    peer: GatewaySocketPeer
+    pidfd: int
+    owner: _RootManagedPoolSessions
+
+
 class _RootManagedPoolSessions:
     """Keep the Root reservation through process exit or broker shutdown."""
 
@@ -3616,7 +4150,7 @@ class _RootManagedPoolSessions:
         self._host = host
         self._lock = Lock()
         self._reservations: dict[str, object] = {}
-        self._watchers: dict[str, Thread] = {}
+        self._watchers: dict[str, tuple[Thread, _RootManagedAgentSession]] = {}
         self._closing = False
         self._cancel_reviews = Event()
         self._stop = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
@@ -3630,10 +4164,216 @@ class _RootManagedPoolSessions:
             self._reservations[account_id] = reservation
             return reservation
 
-    def release(self, account_id: str, reservation: object) -> None:
+    def release(self, account_id: str, reservation: object) -> bool:
         with self._lock:
             if account_id in self._reservations and self._reservations[account_id] is reservation:
                 del self._reservations[account_id]
+                return True
+            return False
+
+    def holds_reservation(self, account_id: str, reservation: object) -> bool:
+        with self._lock:
+            return not self._closing and self._reservations.get(account_id) is reservation
+
+    def free_worker_profiles(
+        self, profiles: tuple[tuple[str, ProfileBinding], ...],
+    ) -> tuple[tuple[str, ProfileBinding], ...]:
+        with self._lock:
+            if self._closing:
+                return ()
+            return tuple(
+                (account_id, profile) for account_id, profile in profiles
+                if account_id not in self._reservations and account_id not in self._watchers
+            )
+
+    @contextmanager
+    def lease_worker_order(
+        self, connection: socket.socket, teamlead_id: str | None, *, deadline_ns: int,
+    ) -> Iterator[_AcceptedWorkerOrder]:
+        """Receive one order from the original kernel peer and hold it through launch."""
+        with ExitStack() as held:
+            try:
+                options = _ConnectedSeqpacketSocketOptions(connection, _NativePid1ProcessOperations())
+                if (
+                    options.socket_family() != socket.AF_UNIX
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+                    or not options.selinux_enforcing()
+                ):
+                    _fail("root_worker_requester_unverified")
+                credentials = options.peer_credentials()
+                pidfd = held.enter_context(options.acquire_peer_pidfd())
+                peer = GatewaySocketPeer(*credentials, *pidfs_identity(pidfd))
+
+                if teamlead_id is None:
+                    teamlead_id = self._identify_worker_order_teamlead(peer, pidfd)
+                self.require_teamlead_origin(teamlead_id, peer, pidfd)
+                payload = _receive_gateway_peer_packet(
+                    connection, peer, pidfd, deadline_ns, limit=TEAMLEAD_WORKER_ORDER_MAX_BYTES,
+                )
+                self.require_teamlead_origin(teamlead_id, peer, pidfd)
+                order = TeamleadWorkerOrder.decode(payload)
+                if WORKER_ORDER_REQUEST_ID.fullmatch(order.request_id) is None:
+                    _fail("root_worker_requester_unverified")
+            except (OSError, ValueError) as exc:
+                raise RootSystemBusError("root_worker_requester_unverified") from exc
+            yield _AcceptedWorkerOrder(order, teamlead_id, peer, pidfd, self)
+
+    def _identify_worker_order_teamlead(self, peer: GatewaySocketPeer, pidfd: int) -> str:
+        """Find the adopted Teamleiterin from kernel identity before reading the order."""
+        require_gateway_socket_peer(peer)
+        _require_control2_pidfd(pidfd, peer.pid)
+        process = _NativePid1ProcessOperations()
+        with process.lease_proc_root() as proc_root, process.lease_proc_pid(proc_root, peer.pid) as proc:
+            origin = process.read_pid1_start_proc(proc)
+        with self._lock:
+            matches = [
+                identity.agent_id
+                for _, session in self._watchers.values()
+                if (identity := session.teamlead_identity) is not None
+                and session.teamlead_scope is not None
+                and (session.process.agent_uid, session.process.agent_gid) == (peer.uid, peer.gid)
+                and origin.cgroup_path == f"/system.slice/{session.process.unit_name}"
+            ]
+            if self._closing or len(matches) != 1:
+                _fail("root_worker_requester_unverified")
+        return matches[0]
+
+    def require_teamlead_origin(self, teamlead_id: str, peer: GatewaySocketPeer, pidfd: int) -> tuple[str, str] | None:
+        """Bind the origin of a Worker order to the live Teamleader's native unit."""
+        require_gateway_socket_peer(peer)
+        with self._lock:
+            matches = [
+                (account_id, watcher, session, identity)
+                for account_id, (watcher, session) in self._watchers.items()
+                if (identity := session.teamlead_identity) is not None and identity.agent_id == teamlead_id
+            ]
+            if self._closing or len(matches) != 1:
+                _fail("root_worker_requester_unverified")
+        account_id, watcher, session, identity = matches[0]
+        post = session.process
+        group_path = f"/system.slice/{post.unit_name}"
+        agent_label = f"system_u:system_r:the_hive_agent_t:s0:{identity.mcs_pair}".encode("ascii")
+        _require_control2_pidfd(pidfd, peer.pid)
+        _require_control2_pidfd(session.pidfd, post.main_process.pid)
+        process = _NativePid1ProcessOperations()
+        with (
+            process.lease_proc_root() as proc_root,
+            process.lease_proc_pid(proc_root, peer.pid) as proc,
+            process.lease_cgroup_root() as cgroup_root,
+            process.lease_cgroup(cgroup_root, group_path) as cgroup,
+        ):
+            origin = process.read_pid1_start_proc(proc)
+            if (
+                post.unit_name != agent_unit_name_for_mcs(identity.mcs_pair)
+                or pidfs_identity(pidfd) != (peer.pidfs_device, peer.pidfs_inode)
+                or (origin.effective_uid, origin.effective_gid) != (peer.uid, peer.gid)
+                or (peer.uid, peer.gid) != (post.agent_uid, post.agent_gid)
+                or origin.cgroup_path != group_path
+                or process.cgroup_identity(cgroup) != (post.cgroup_dev, post.cgroup_ino)
+                or process.read_proc_label(proc) != agent_label
+                or process.read_pid1_start_proc(proc) != origin
+            ):
+                _fail("root_worker_requester_unverified")
+            _require_control2_pidfd(pidfd, peer.pid)
+            _require_control2_pidfd(session.pidfd, post.main_process.pid)
+        with self._lock:
+            if self._closing or self._watchers.get(account_id) != (watcher, session):
+                _fail("root_worker_requester_unverified")
+            return session.teamlead_scope
+
+    def read_worker_assignment(
+        self, request: _AcceptedWorkerOrder, *, deadline_ns: int, profile_ids: tuple[str, ...] = (),
+    ) -> WorkerAssignmentAuthorization:
+        scope = self._worker_assignment_query(request)
+        query = replace(scope, profile_ids=profile_ids)
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        if self._worker_assignment_query(request) != scope:
+            _fail("root_worker_requester_unverified")
+        return WorkerAssignmentAuthorization.decode(raw, query)
+
+    def _worker_assignment_query(self, request: _AcceptedWorkerOrder) -> WorkerAssignmentQuery:
+        if type(request) is not _AcceptedWorkerOrder or request.owner is not self:
+            _fail("root_worker_requester_unverified")
+        source_id, order = request.runtime_teamlead_id, request.order
+        scope = self.require_teamlead_origin(source_id, request.peer, request.pidfd)
+        if scope is None or scope[0] != order.repo_id:
+            _fail("root_worker_requester_unverified")
+        return WorkerAssignmentQuery(order, source_id, scope[1])
+
+    def plan_worker_project(
+        self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,
+        ticket: WorkerSpawnTicketV2, build_identity: Callable[[str], BrokerIdentity], *,
+        release: ControlReleaseSpecV2, deadline_ns: int, rollback: ExitStack,
+    ) -> tuple[UseLease, WorkerStartProjection, bytes]:
+        """Return the existing B5 projection and the exact inputs for Native handoff."""
+        from the_hive.fleet_v1_boot_owner import _WorkerProjectPlanOrder
+        from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
+        from the_hive.native_worker_project_owner import _decode_lease
+
+        query = self._worker_assignment_query(request)
+        if (
+            type(approval) is not WorkerAssignmentAuthorization
+            or approval.package.workpackage_id != query.order.work_package_id
+            or approval.package.version != query.order.expected_version
+            or type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.LEASE_RESERVED
+            or ticket.request_id != teamlead_assignment_request_id(query.order.request_id)
+            or ticket.topic_digest != approval.topic_digest
+            or not callable(build_identity)
+        ):
+            _fail("root_worker_project_start_unverified")
+        reservation = WorkerProjectReservationQuery(
+            query, approval.topic_digest, approval.teamlead.authority_digest, approval.worker_id,
+        )
+        order = _WorkerProjectPlanOrder(
+            release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value,
+        )
+        rollback.callback(self._cancel_worker_project, replace(order, cancel=True).encode())
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order.encode(), deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        pair, separator, body = raw.partition(b"\n")
+        if not separator or len(pair) > 11 or not pair.isascii():
+            _fail("root_worker_project_start_unverified")
+        mcs_pair = pair.decode("ascii")
+        agent_unit_name_for_mcs(mcs_pair)
+        identity = build_identity(mcs_pair)
+        if (
+            type(identity) is not BrokerIdentity or identity.agent_id != approval.worker_id
+            or identity.fencing_epoch != ticket.fence_epoch.value or identity.mcs_pair != mcs_pair
+        ):
+            _fail("root_worker_project_start_unverified")
+        header, _, plan = body.partition(b"\n")
+        lease = _decode_lease(header)
+        if (
+            self._worker_assignment_query(request) != query
+            or lease.principal_id != approval.worker_id
+            or lease.session_id != query.order.request_id
+            or lease.assignment_id != query.order.work_package_id
+        ):
+            _fail("root_worker_project_start_unverified")
+        WorktreeLifecycleStore._require_worker_source_owner(lease, None)
+        _decode_worker_permission_plan(plan, lease, identity.mcs_pair)
+        permissions = WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
+        return lease, WorkerStartProjection(ticket, identity, permissions), plan
+
+    def _cancel_worker_project(self, order: bytes) -> None:
+        deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        try:
+            with _lease_worker_project_receiver(deadline_ns=deadline) as (connection, owner_pidfd):
+                send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order, deadline_ns=deadline,
+                )
+                if receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline) != b"OK":
+                    _fail("root_worker_project_rollback_unconfirmed")
+        except Exception as error:
+            _report_control2_failure(error)
 
     def adopt(
         self,
@@ -3641,7 +4381,10 @@ class _RootManagedPoolSessions:
         reservation: object,
         session: _RootManagedAgentSession,
         activity: RootRuntimeActivityOwnership,
-    ) -> None:
+        *,
+        worker_exit: Callable[[], None] | None = None,
+    ) -> bool:
+        """Confirm the native process has a Root watcher and owns the account."""
         _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
         _require_open_peer(session.stream)
         watcher = Thread(
@@ -3650,17 +4393,22 @@ class _RootManagedPoolSessions:
         )
         with self._lock:
             if (
-                self._closing or account_id in self._watchers
+                self._closing or account_id in self._watchers or session._adopted
                 or account_id not in self._reservations or self._reservations[account_id] is not reservation
             ):
                 _fail("root_agent_managed_session_unavailable")
-            self._watchers[account_id] = watcher
+            session._adopted = True
+            session.confirm_worker_exit = worker_exit
+            self._watchers[account_id] = watcher, session
             try:
                 watcher.start()
             except BaseException:
                 del self._watchers[account_id]
+                session._adopted = False
+                session.confirm_worker_exit = None
                 raise
             del self._reservations[account_id]
+        return True
 
     def _watch(
         self,
@@ -3669,6 +4417,7 @@ class _RootManagedPoolSessions:
         activity: RootRuntimeActivityOwnership,
     ) -> None:
         try:
+            worker_exit = session.confirm_worker_exit
             try:
                 if session.collect_review is not None:
                     try:
@@ -3676,14 +4425,23 @@ class _RootManagedPoolSessions:
                     except Exception as error:
                         _report_control2_failure(error)
                 else:
+                    if session.collect_worker is not None:
+                        session.collect_worker(self._cancel_reviews)
+                        session.stream.shutdown(socket.SHUT_WR)
                     poller = select.poll()
                     poller.register(session.pidfd, select.POLLIN)
                     poller.register(self._stop, select.POLLIN)
                     ready = dict(poller.poll())
                     if not any(ready.get(fd, 0) & select.POLLIN for fd in (session.pidfd, self._stop)):
                         _fail("root_agent_managed_cleanup_unconfirmed")
+                    if worker_exit is not None and not ready.get(session.pidfd, 0) & select.POLLIN:
+                        _fail("root_agent_managed_cleanup_unconfirmed")
+                    if worker_exit is not None:
+                        _require_worker_family_exit(session, self._stop)
             finally:
                 session.close()
+            if worker_exit is not None:
+                worker_exit()
             self._host.end_principal_or_agent(activity)
         except Exception as error:
             # The account stays occupied while its cleanup is unconfirmed.
@@ -3698,7 +4456,7 @@ class _RootManagedPoolSessions:
                 return
             self._closing = True
             self._cancel_reviews.set()
-            watchers = tuple(self._watchers.values())
+            watchers = tuple(watcher for watcher, _ in self._watchers.values())
         try:
             os.eventfd_write(self._stop, 1)
             for watcher in watchers:
@@ -3708,6 +4466,710 @@ class _RootManagedPoolSessions:
                     _fail("root_agent_managed_cleanup_unconfirmed")
         finally:
             os.close(self._stop)
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _WorkerPoolReservation:
+    account_id: str
+    profile: ProfileBinding
+    claim: object
+    reservation: AccountReservation
+
+
+def _record_completed_worker(
+    coordinator: DynamicWorkerPreStartPortV1, receipt: PreStartReceiptV1, completion: WorkerUseCompletion,
+) -> None:
+    """Close a started Worker after its lifecycle owner has returned the worktree."""
+    if (
+        type(receipt) is not PreStartReceiptV1
+        or receipt._port_token is not coordinator._token
+        or coordinator._receipt_states.get(id(receipt)) != "starting"
+        or type(completion) is not WorkerUseCompletion
+        or not completion.confirms(completion.lease)
+    ):
+        _fail("root_worker_completion_receipt_unverified")
+    attempt = receipt._attempt
+    ticket = attempt.ticket
+    phases = (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED, SpawnPhase.STOPPED)
+    if (
+        attempt.project_permissions is None
+        or completion.lease.principal_id != coordinator.principal_id
+        or completion.lease.assignment_id != ticket.work_package_id
+        or ticket.phase not in phases
+        or coordinator.ledger.read(ticket.request_id) is not ticket
+    ):
+        _fail("root_worker_completion_receipt_unverified")
+    # A session that requires a recovery capsule retains its reservation
+    # until the existing checkpoint owner records that capsule.
+    coordinator.ledger._require_terminal_binding(ticket)
+    for phase in phases[phases.index(ticket.phase) + 1:]:
+        try:
+            ticket = coordinator.ledger.append_phase(
+                ticket, phase, expected_revision=ticket.ledger_revision,
+                expected_fence_epoch=ticket.fence_epoch, teamlead=coordinator.teamlead,
+            )
+        except SpawnDenied:
+            expected = replace(
+                ticket, phase=phase, ledger_revision=LedgerRevision(ticket.ledger_revision.value + 1),
+            )
+            observed = coordinator.ledger.read(ticket.request_id)
+            if observed != expected:
+                raise
+            ticket = observed
+        object.__setattr__(attempt, "ticket", ticket)
+
+
+class _RootWorkerUsageProvider(_NonTransferable):
+    """Reserve one evidenced Worker account through the existing Root pool."""
+
+    adapter_id = "codex-usage-openai"
+
+    def __init__(
+        self,
+        registry: RootFleetV2RegistryStore,
+        sessions: _RootManagedPoolSessions,
+        read_usage: Callable[[], UsageEvidenceV2],
+        profiles: tuple[tuple[str, ProfileBinding], ...],
+        principal_id: str,
+    ) -> None:
+        self._registry = registry
+        self._sessions = sessions
+        self._read_usage = read_usage
+        self._profiles = profiles
+        self._principal_id = principal_id
+        self._ticket: ValidatedAllocationTicket | None = None
+        self._lock = Lock()
+        self._attempted = False
+        self._binding: _WorkerPoolReservation | None = None
+        self._released = False
+        self._process_ended = False
+        self._capacity_deadline_ns: int | None = None
+
+    def _issue_worker_capacity(self, ticket: ValidatedAllocationTicket) -> CapacityEvidence:
+        deadline = self._capacity_deadline_ns
+        available = self._sessions.free_worker_profiles(self._profiles)
+        with self._registry._lease_current_snapshot() as snapshot:
+            evidence = self._read_usage()
+            now = datetime.now(UTC)
+            remaining = deadline - _pid1_now(deadline)
+            ranked = rank_worker_account_profiles(
+                snapshot, evidence, available, ticket.resolution_decision, principal_id=self._principal_id, now=now,
+            )
+            quotas = tuple(current_account_quota(evidence, account_id=profile.metered_account_id, now=now) for _, profile in ranked)
+            if not quotas or any(quota is None for quota in quotas):
+                _fail("root_worker_pool_capacity_unavailable")
+            expires = min(now + timedelta(microseconds=remaining // 1_000), *(quota.expires_at for quota in quotas))
+            return CapacityEvidence(
+                ticket_id=str(ticket.ticket_id), resolver_offer_generation=str(ticket.resolver_offer_generation),
+                policy_generation=ticket.policy_generation, capability_binding_digest=str(ticket.capability_binding_digest),
+                ledger_revision=ticket.ledger_revision, fencing_token=str(ticket.fencing_token),
+                fence_epoch=ticket.fence_epoch, provider_adapter_id=self.adapter_id,
+                capacity_units=1, quota_units=1, cost_units=1, resource_units=1,
+                evidence_revision=snapshot.generation, observed_at_utc=now, expires_at_utc=expires,
+            )
+
+    @contextmanager
+    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[None]:
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_CAPACITY_FRAME, WORKER_CAPACITY_REQUEST, deadline_ns=deadline_ns,
+            )
+            if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_READY:
+                _fail("root_worker_capacity_unavailable")
+            try:
+                yield
+            finally:
+                _send_gateway_peer_packet(connection, owner_pidfd, WORKER_CAPACITY_RELEASE, deadline_ns)
+                if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_RELEASED:
+                    _fail("root_worker_capacity_release_unconfirmed")
+
+    def coordinator(
+        self, teamlead: VerifiedPrincipalV2, *,
+        delegable_classes: frozenset[str],
+        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
+        projection: _DynamicWorkerProjectionPortV1,
+        home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
+    ) -> DynamicWorkerPreStartPortV1:
+        """Bind the existing Root registry, Worker ledger and account allocator for one request."""
+        if (
+            type(self._registry) is not RootFleetV2RegistryStore
+            or type(teamlead) is not VerifiedPrincipalV2
+            or teamlead.role is not PrincipalRole.TEAMLEADER
+            or not callable(issue_capacity)
+            or type(projection) is not _DynamicWorkerProjectionPortV1
+            or (type(home) is not _DynamicWorkerHomePortV1 and not callable(home))
+        ):
+            _fail("root_worker_project_start_unverified")
+        registry_port = self._registry.worker_port(self._principal_id)
+        state = self._registry._state
+        state_port = WorkerSpawnLedgerStore(state._root, expected_lock_identity=self._registry._lock_identity)
+        if state_port._state._root_identity != state._root_identity:
+            _fail("root_worker_project_start_unverified")
+        state_port.read()
+        allocator = RuntimeAccountAllocator(self)
+        ledger = WorkerSpawnLedger(
+            state_port=state_port, delegable_nonleadership_class_ids=delegable_classes, allocator=allocator,
+        )
+        if callable(home):
+            home = home(ledger)
+        if type(home) is not _DynamicWorkerHomePortV1:
+            _fail("root_worker_home_scope_unverified")
+
+        def issue(
+            ticket: WorkerSpawnTicketV2, resolution: WorkerResolutionCarrierV2,
+        ) -> tuple[ValidatedAllocationTicket, CapacityEvidence]:
+            offer = ValidatedAllocationTicket(
+                ticket_id=ticket.ticket_id, resolution_decision=resolution.decision,
+                selection_offer=resolution.offer, resolver_offer_generation=resolution.resolver_offer_generation,
+                policy_generation=ticket.policy_generation.value, policy_digest=ticket.policy_digest,
+                capability_binding_digest=resolution.capability_binding_digest,
+                ledger_revision=ticket.ledger_revision.value, phase=ticket.phase.value,
+                fencing_token=token_hex(16), fence_epoch=ticket.fence_epoch.value,
+            )
+            capacity = issue_capacity(offer)
+            if (
+                not RuntimeAccountAllocator._allocation_binding_invariant(offer, capacity)
+                or capacity.provider_adapter_id != self.adapter_id
+            ):
+                _fail("root_worker_account_binding_unverified")
+            ledger._require_allocation_ticket(ticket, offer, capacity)
+            self.bind_allocation_ticket(offer)
+            return offer, capacity
+
+        return DynamicWorkerPreStartPortV1(
+            ledger, state_port, allocator, _DynamicWorkerAllocationPortV1(issue),
+            projection, home, registry_port, teamlead, self._principal_id,
+        )
+
+    def bind_allocation_ticket(self, ticket: ValidatedAllocationTicket) -> None:
+        """Bind the offer validated by the Worker ledger before reserving an account."""
+        with self._lock:
+            if (
+                type(ticket) is not ValidatedAllocationTicket
+                or ticket.phase != "OFFER_VALIDATED"
+                or self._ticket is not None
+            ):
+                _fail("root_worker_account_binding_unverified")
+            self._ticket = ticket
+
+    def reserve_capability_atomically(
+        self, capability_binding_digest: str, capacity_evidence: CapacityEvidence,
+    ) -> AccountReservation | None:
+        with self._lock:
+            ticket = self._ticket
+            if (
+                ticket is None
+                or capability_binding_digest != ticket.capability_binding_digest
+                or not RuntimeAccountAllocator._allocation_binding_invariant(ticket, capacity_evidence)
+                or capacity_evidence.provider_adapter_id != self.adapter_id
+            ):
+                return None
+            if self._attempted:
+                _fail("root_worker_account_reservation_already_attempted")
+            self._attempted = True
+            deadline = self._capacity_deadline_ns
+            selected = None
+            try:
+                with (
+                    self._lease_worker_capacity(deadline) if deadline is not None else nullcontext(),
+                    self._registry._lease_current_snapshot() as snapshot,
+                ):
+                    evidence, now = self._read_usage(), datetime.now(UTC)
+                    if capacity_evidence.expires_at_utc <= now:
+                        return None
+                    ranked = rank_worker_account_profiles(
+                        snapshot, evidence, self._profiles, ticket.resolution_decision,
+                        principal_id=self._principal_id, now=now,
+                    )
+                    for account_id, profile in ranked:
+                        quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
+                        if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
+                            continue
+                        reservation = AccountReservation(
+                            reservation_id=token_hex(16),
+                            account_binding_digest=self._digest("account", account_id),
+                            profile_binding_digest=self._digest("profile", profile.profile_id, profile.credential_binding_id),
+                            provider_adapter_id=self.adapter_id,
+                            capacity_evidence=capacity_evidence,
+                            lease_revision=capacity_evidence.evidence_revision,
+                            evidence_revision=capacity_evidence.evidence_revision,
+                            fencing_token=str(capacity_evidence.fencing_token),
+                            fence_epoch=capacity_evidence.fence_epoch,
+                            expires_at_utc=capacity_evidence.expires_at_utc,
+                        )
+                        claim = self._sessions.claim(account_id)
+                        if claim is not None:
+                            selected = _WorkerPoolReservation(account_id, profile, claim, reservation)
+                            break
+            except BaseException as error:
+                released = selected is None or self._sessions.release(selected.account_id, selected.claim)
+                if not released:
+                    error.add_note("worker account claim release could not be confirmed")
+                    raise
+                if not isinstance(error, Exception):
+                    raise
+                _report_control2_failure(error)
+                return None
+            self._binding = selected
+            return selected.reservation if selected is not None else None
+
+    @staticmethod
+    def _digest(kind: str, *fields: str) -> str:
+        payload = json.dumps(["hive-openai-worker", kind, *fields], separators=(",", ":")).encode()
+        return "sha256:" + sha256(payload).hexdigest()
+
+    @contextmanager
+    def lease_account_binding(
+        self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
+    ) -> Iterator[tuple[_WorkerPoolReservation, LeaseBindingReferenceV1]]:
+        with self._lock:
+            binding = self._binding
+            ticket = self._ticket
+            if (
+                self._released
+                or binding is None
+                or ticket is None
+                or type(lease) is not CredentialLease
+                or type(allocator) is not RuntimeAccountAllocator
+                or allocator._provider_adapter is not self
+                or (
+                    lease.account_binding_digest, lease.profile_binding_digest, lease.provider_adapter_id,
+                    lease.lease_revision, lease.expires_at_utc,
+                ) != (
+                    binding.reservation.account_binding_digest, binding.reservation.profile_binding_digest,
+                    binding.reservation.provider_adapter_id, binding.reservation.lease_revision,
+                    binding.reservation.expires_at_utc,
+                )
+                or lease.expires_at_utc <= datetime.now(UTC)
+                or not self._sessions.holds_reservation(binding.account_id, binding.claim)
+            ):
+                raise RootSystemBusError("root_worker_account_binding_unverified")
+        verification = allocator.verify_lease_binding_receipt(
+            receipt, expected_lease=lease, expected_ticket=ticket,
+            expected_capacity_evidence=binding.reservation.capacity_evidence,
+        )
+        try:
+            yield binding, allocator.lease_binding_reference_for(verification)
+        finally:
+            allocator.close_lease_binding_verification(verification, require_live=True)
+
+    def stage_worker_auth(
+        self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
+        authority: CodexUsageCredentialAuthority, qualifications: tuple[_OpenAIProfileQualificationInput, ...],
+        home_fd: int, home: DirectoryIdentity, *, mcs_pair: str,
+    ) -> _StagedV1CanaryAuth:
+        with self.lease_account_binding(allocator, lease, receipt) as (binding, _):
+            if type(authority) is not CodexUsageCredentialAuthority:
+                raise RootSystemBusError("root_worker_account_binding_unverified")
+            _validate_openai_profile_batch(qualifications)
+            matches = [
+                item for item in qualifications
+                if (item.fleet_account_ref, item.profile_id) == (binding.account_id, binding.profile.profile_id)
+            ]
+            if len(matches) != 1:
+                raise RootSystemBusError("root_worker_account_binding_unverified")
+            return authority._materialize_worker_auth(
+                matches[0],
+                ProfileCredentialBinding(binding.profile.profile_id, binding.profile.credential_binding_id),
+                home_fd, home, mcs_pair=mcs_pair,
+            )
+
+    def release_reservation(self, reservation: AccountReservation) -> bool:
+        with self._lock:
+            binding = self._binding
+            if binding is None or binding.reservation is not reservation:
+                return False
+            if not self._released:
+                self._released = self._process_ended or self._sessions.release(binding.account_id, binding.claim)
+            return self._released
+
+    def start_worker(
+        self, teamlead: VerifiedPrincipalV2 | None = None, *,
+        request_socket: socket.socket | None = None, accepted_order: _AcceptedWorkerOrder | None = None,
+        deadline_ns: int,
+        dispatcher: HiveWorkDispatcher | None = None, authority: AuthorityEngine | None = None,
+        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]] | None = None,
+        delegable_classes: frozenset[str] | None = None,
+        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence] | None = None,
+        projection: _DynamicWorkerProjectionPortV1,
+        home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
+        prepare: Callable[[PreStartReceiptV1], object],
+        launch: Callable[
+            [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
+            _RootManagedAgentSession | None,
+        ],
+        bind_use: Callable[[Pid1PostStart, int, int], UseLease] | None = None,
+        finish_use: Callable[[UseLease], WorkerUseCompletion] | None = None,
+        runtime_teamlead_id: str | None = None,
+    ) -> dict[str, str]:
+        """Check the order's socket before claiming or reserving any Worker resources."""
+        native_assignment = teamlead is None and dispatcher is None and authority is None
+        if (
+            not all(map(callable, (prepare, launch)))
+            or (finish_use is not None and not callable(finish_use))
+            or (bind_use is not None and not callable(bind_use))
+            or (not callable(issue_capacity) and not (native_assignment and issue_capacity is None))
+            or (not callable(resolve) and not (native_assignment and resolve is None))
+            or (type(delegable_classes) is not frozenset and not (native_assignment and resolve is None and delegable_classes is None))
+            or (request_socket is None) == (accepted_order is None)
+            or (teamlead is not None and (
+                type(teamlead) is not VerifiedPrincipalV2 or runtime_teamlead_id is not None
+            ))
+            or (teamlead is None and (
+                (runtime_teamlead_id is not None and not isinstance(runtime_teamlead_id, str))
+                or (not native_assignment and (type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine))
+            ))
+        ):
+            _fail("root_worker_project_start_unverified")
+        expected_source = teamlead.principal_id if teamlead is not None else runtime_teamlead_id
+        dispatched = teamlead is None
+        with (
+            self._sessions.lease_worker_order(request_socket, expected_source, deadline_ns=deadline_ns)
+            if accepted_order is None else nullcontext(accepted_order)
+        ) as request, ExitStack() as held:
+            if (
+                type(request) is not _AcceptedWorkerOrder
+                or request.owner is not self._sessions
+                or (expected_source is not None and request.runtime_teamlead_id != expected_source)
+            ):
+                _fail("root_worker_requester_unverified")
+            source_id, order = request.runtime_teamlead_id, request.order
+            origin, origin_pidfd = request.peer, request.pidfd
+            if native_assignment:
+                configured_aliases = {
+                    profile.profile_id: profile.metered_account_id for _, profile in self._profiles
+                    if profile.usage_account_id is not None
+                }
+
+                def read_approval() -> WorkerAssignmentAuthorization:
+                    options = {"profile_ids": tuple(sorted(configured_aliases))} if configured_aliases else {}
+                    return self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns, **options)
+
+                approval = read_approval()
+                if approval.worker_id != self._principal_id or dict(approval.profile_usage_accounts) != configured_aliases:
+                    _fail("root_worker_requester_unverified")
+                teamlead = approval.teamlead
+                if resolve is None:
+                    from the_hive.worker_model_resolution import load_worker_selection_policy, resolve_worker_assignment
+
+                    policy = approval.selection_policy
+                    if policy is None:
+                        _fail("root_worker_selection_policy_unavailable")
+                    classes, models = load_worker_selection_policy(policy)
+                    if delegable_classes is not None:
+                        classes = tuple(item for item in classes if item.class_id in delegable_classes)
+                    delegable_classes = frozenset(item.class_id for item in classes)
+
+                    def resolve(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
+                        with self._registry._lease_current_snapshot() as snapshot:
+                            return resolve_worker_assignment(
+                                package, policy, classes, models, snapshot, self._read_usage(),
+                                self._sessions.free_worker_profiles(self._profiles),
+                                principal_id=self._principal_id, now=datetime.now(UTC),
+                            ), False
+            elif dispatched:
+                scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
+                workpackage = dispatcher.leadership_workpackage(
+                    workpackage_id=order.work_package_id, expected_version=order.expected_version,
+                )
+                teamlead = self._worker_dispatch_teamlead(source_id, authority, order, workpackage, scope)
+
+            def require_requester() -> None:
+                current_scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
+                if not dispatched:
+                    if current_scope is not None:
+                        _fail("root_worker_requester_unverified")
+                elif native_assignment:
+                    self._require_worker_teamlead_enabled(source_id)
+                elif (
+                    self._worker_dispatch_teamlead(source_id, authority, order, workpackage, current_scope) != teamlead
+                ):
+                    _fail("root_worker_requester_unverified")
+
+            require_requester()
+            if issue_capacity is None:
+                host = self._sessions._host
+                activity = host.begin_lease_or_reservation()
+                held.callback(host.end_lease_or_reservation, activity)
+                self._capacity_deadline_ns = deadline_ns
+                issue_capacity = self._issue_worker_capacity
+            coordinator = self.coordinator(
+                teamlead, delegable_classes=delegable_classes, issue_capacity=issue_capacity,
+                projection=projection, home=home,
+            )
+
+            def resolve_current(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
+                result = resolve(package)
+                require_requester()
+                return result
+
+            if native_assignment:
+                evidence, resume = resolve_current(approval.package)
+                if read_approval() != approval:
+                    _fail("root_worker_requester_unverified")
+                ticket, resolution = coordinator.ledger._insert_teamlead_assignment(
+                    order.request_id, order.work_package_id, approval.topic_digest,
+                    coordinator.teamlead, evidence, resume,
+                )
+            else:
+                ticket, resolution = coordinator.ledger.claim_teamlead_order(
+                    order, dispatcher=dispatcher, authority=authority, teamlead=coordinator.teamlead,
+                    resolve=resolve_current,
+                )
+            try:
+                require_requester()
+            except (RootSystemBusError, OSError, ValueError) as exc:
+                try:
+                    coordinator.ledger.append_phase(
+                        ticket, SpawnPhase.DENIED, expected_revision=ticket.ledger_revision,
+                        expected_fence_epoch=ticket.fence_epoch, teamlead=coordinator.teamlead,
+                    )
+                except SpawnDenied:
+                    exc.add_note("worker order denial could not be confirmed")
+                raise
+            reserved = coordinator.coordinate(ticket, resolution)
+
+            def require_current_order() -> None:
+                require_requester()
+                current = reserved._attempt.ticket
+                running = current.phase is SpawnPhase.RUNNING
+                if native_assignment:
+                    coordinator.ledger._require_reserved_teamlead_assignment(
+                        current, coordinator.teamlead, running=running,
+                    )
+                    if read_approval() != approval:
+                        _fail("root_worker_requester_unverified")
+                else:
+                    coordinator.ledger.require_current_teamlead_assignment(
+                        current, dispatcher=dispatcher, authority=authority, repo_id=order.repo_id,
+                        expected_version=order.expected_version, teamlead=coordinator.teamlead, running=running,
+                    )
+
+            return self._start_reserved_worker(
+                coordinator, reserved, origin, origin_pidfd, require_requester=require_current_order,
+                prepare=prepare, launch=launch, bind_use=bind_use, finish_use=finish_use,
+            )
+
+    def _require_worker_teamlead_enabled(self, runtime_teamlead_id: str) -> None:
+        with self._registry._lease_current_snapshot() as snapshot:
+            row = next(
+                (item for item in snapshot.runtime_principals if type(item) is FleetRuntimePrincipalV2
+                 and item.principal_id == runtime_teamlead_id),
+                None,
+            )
+            if row is None or row.enabled is not True or row.class_id != "teamleiterin":
+                _fail("root_worker_requester_unverified")
+
+    def _worker_dispatch_teamlead(
+        self, runtime_teamlead_id: str, authority: AuthorityEngine,
+        order: TeamleadWorkerOrder, workpackage: WorkPackage, scope: tuple[str, str] | None,
+    ) -> VerifiedPrincipalV2:
+        self._require_worker_teamlead_enabled(runtime_teamlead_id)
+        try:
+            principal, authority_digest, _ = authority.context.principals.require_native_worker_teamlead(
+                principal_id=workpackage.owner_teamlead_principal_id, runtime_teamlead_id=runtime_teamlead_id,
+                repo_id=order.repo_id, dispatch_id=workpackage.dispatch_id, worker_id=self._principal_id,
+            )
+        except ValueError as exc:
+            raise RootSystemBusError("root_worker_requester_unverified") from exc
+        if scope != (order.repo_id, principal.parent_principal_id):
+            _fail("root_worker_requester_unverified")
+        return VerifiedPrincipalV2(principal.principal_id, PrincipalRole.TEAMLEADER, authority_digest)
+
+    def _start_reserved_worker(
+        self, coordinator: DynamicWorkerPreStartPortV1, reserved: PreStartReceiptV1,
+        origin: GatewaySocketPeer, origin_pidfd: int, *,
+        require_requester: Callable[[], None],
+        prepare: Callable[[PreStartReceiptV1], object],
+        launch: Callable[
+            [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
+            _RootManagedAgentSession | None,
+        ],
+        bind_use: Callable[[Pid1PostStart, int, int], UseLease] | None,
+        finish_use: Callable[[UseLease], WorkerUseCompletion] | None,
+    ) -> dict[str, str]:
+        recorded = Event()
+        running = False
+        submit_task: Callable[[], None] | None = None
+
+        def prepare_current(bound: PreStartReceiptV1) -> object:
+            require_requester()
+            return prepare(bound)
+
+        def finish_after_start(
+            worker: FleetDynamicWorkerPrincipalV2, use: UseLease, finish: Callable[[], WorkerUseCompletion],
+        ) -> WorkerUseCompletion:
+            recorded.wait()
+            if not running:
+                _fail("root_agent_managed_cleanup_unconfirmed")
+            completion = finish()
+            if type(completion) is not WorkerUseCompletion or not completion.confirms(use):
+                _fail("root_agent_managed_cleanup_unconfirmed")
+            _record_completed_worker(coordinator, reserved, completion)
+            self._registry.retire_completed_worker(worker, completion)
+            return completion
+
+        def execute_project(
+            grant: PreStartReceiptV1, worker: FleetDynamicWorkerPrincipalV2, permissions: WorkerPermissionReceipt,
+        ) -> WorkerProjectStartConfirmation | None:
+            nonlocal submit_task
+            account = grant._attempt.lease_binding
+            registry = grant._attempt.registry_reserved
+            activity = self._sessions._host.begin_principal_or_agent()
+            session = None
+            try:
+                with self.lease_worker_selection(
+                    coordinator.allocator, account.lease, account.receipt,
+                    worker, registry.generation, permissions,
+                ) as (selection, _):
+                    proof = _ManagedWorkerStartAuthorization.from_grant(
+                        coordinator, grant, selection, origin, require_requester=require_requester,
+                    )
+                    session = launch(selection, proof, origin_pidfd, activity)
+                if session is None:
+                    return None
+                if (
+                    type(session) is not _RootManagedAgentSession
+                    or session.worker_permissions != permissions
+                    or not _pid1_fd_valid(session.worker_cgroup_fd)
+                    or session.thread.selection != AgentStartCodexSelection(worker.model, worker.reasoning)
+                ):
+                    _fail("root_worker_project_start_unverified")
+                use = session.worker_use
+                if use is None and bind_use is not None:
+                    use = bind_use(session.process, session.pidfd, session.worker_cgroup_fd)
+                if type(use) is not UseLease or use.assignment_id != grant._attempt.ticket.work_package_id:
+                    _fail("root_worker_project_start_unverified")
+                finish = session.finish_worker_project
+                if finish is None:
+                    if finish_use is None:
+                        _fail("root_worker_completion_receipt_unverified")
+                    finish = partial(finish_use, use)
+                collect = session.collect_worker
+                if collect is not None:
+                    def collect_after_recording(cancelled: Event) -> None:
+                        recorded.wait()
+                        if not running:
+                            session.abort_worker()
+                            _fail("root_agent_managed_cleanup_unconfirmed")
+                        collect(cancelled)
+
+                    session.collect_worker = collect_after_recording
+                confirmation = self.adopt_worker_session(
+                    coordinator.allocator, account.lease, account.receipt, session, activity,
+                    use=use, finish=partial(finish_after_start, worker, use, finish),
+                )
+                if confirmation is not None:
+                    submit_task = session.submit_worker_task
+                return confirmation
+            finally:
+                if type(session) is not _RootManagedAgentSession or not session._adopted:
+                    try:
+                        if type(session) is _RootManagedAgentSession:
+                            try:
+                                session.abort_worker()
+                            except Exception as error:
+                                _report_control2_failure(error)
+                            finally:
+                                session.close()
+                    finally:
+                        self._sessions._host.end_principal_or_agent(activity)
+
+        def submit_after_start() -> None:
+            if submit_task is not None:
+                submit_task()
+
+        try:
+            outcome = start_reserved_worker(
+                coordinator, reserved, prepare=prepare_current, execute_project=execute_project,
+                submit_project_task=submit_after_start,
+            )
+            running = outcome["status"] == "started"
+            return outcome
+        finally:
+            recorded.set()
+
+    def adopt_worker_session(
+        self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
+        session: _RootManagedAgentSession, activity: RootRuntimeActivityOwnership,
+        *, use: UseLease, finish: Callable[[], WorkerUseCompletion],
+    ) -> WorkerProjectStartConfirmation | None:
+        """Move the account lease to the existing watcher until Worker cleanup succeeds."""
+        if (
+            type(session) is not _RootManagedAgentSession
+            or session.confirm_worker_exit is not None
+            or session.collect_review is not None
+            or session.thread.review_workspace
+            or not _pid1_fd_valid(session.worker_cgroup_fd)
+            or not callable(session.observe_worker_family_end)
+            or not callable(finish)
+            or type(use) is not UseLease
+            or use.principal_id != self._principal_id
+            or (use.binding.device, use.binding.inode) != session.worker_project_identity
+            or type(session.worker_permissions) is not WorkerPermissionReceipt
+        ):
+            raise RootSystemBusError("root_worker_account_binding_unverified")
+        scope, process, post = use.runtime_scope, use.runtime_process, session.process
+        if (
+            type(scope) is not WorkerServiceScopeIdentity
+            or process is None
+            or (scope.unit_name, scope.invocation_id, scope.device, scope.inode) != (
+                post.unit_name, post.invocation_id, post.cgroup_dev, post.cgroup_ino,
+            )
+            or (process.pid, process.start_time_ticks) != (post.main_process.pid, post.main_process.start_time)
+            or scope.boot_id != _control2_boot_id()
+        ):
+            raise RootSystemBusError("root_worker_account_binding_unverified")
+        handed_off = Event()
+        authorized = False
+
+        def finish_worker() -> None:
+            handed_off.wait()
+            if not authorized:
+                _fail("root_agent_managed_cleanup_unconfirmed")
+            completion = finish()
+            if type(completion) is not WorkerUseCompletion or not completion.confirms(use):
+                _fail("root_agent_managed_cleanup_unconfirmed")
+            with self._lock:
+                self._process_ended = True
+            allocator.revoke(lease, "confirmed-worker-exit")
+            if not allocator.revocation_confirmed(lease):
+                raise RootSystemBusError("root_agent_managed_cleanup_unconfirmed")
+
+        try:
+            with self.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+                adopted = self._sessions.adopt(binding.account_id, binding.claim, session, activity, worker_exit=finish_worker)
+            authorized = adopted
+            return (
+                WorkerProjectStartConfirmation._issue(self._principal_id, reference, session.worker_permissions)
+                if adopted else None
+            )
+        finally:
+            handed_off.set()
+
+    @contextmanager
+    def lease_worker_selection(
+        self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
+        worker: FleetDynamicWorkerPrincipalV2, registry_generation: int, permissions: WorkerPermissionReceipt,
+    ) -> Iterator[tuple[_PreparedRootWorkerSelection, _WorkerPoolReservation]]:
+        with self.lease_account_binding(allocator, lease, receipt) as (binding, reference):
+            if (
+                type(worker) is not FleetDynamicWorkerPrincipalV2
+                or worker.principal_id != self._principal_id
+                or worker.lease_binding_reference != reference
+                or type(permissions) is not WorkerPermissionReceipt
+            ):
+                raise RootSystemBusError("root_worker_account_binding_unverified")
+            with self._registry._lease_current_snapshot() as snapshot:
+                eligible = rank_worker_account_profiles(
+                    snapshot, self._read_usage(), self._profiles, worker.resolution_evidence.decision,
+                    principal_id=self._principal_id, now=datetime.now(UTC),
+                )
+                if (binding.account_id, binding.profile) not in eligible:
+                    _fail("root_worker_model_evidence_changed")
+            yield _PreparedRootWorkerSelection(
+                worker, registry_generation, permissions, binding.profile, reference,
+            ), binding
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -3807,6 +5269,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         managed_request: str | None = None,
         managed_resume_thread_id: str | None = None,
         managed_check: Callable[[], None] | None = None,
+        stop_failed_worker: Callable[[Pid1PostStart], None] | None = None,
     ) -> None:
         if (
             (
@@ -3868,6 +5331,8 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._control2: _Control2Ingress | None = None
         self._managed = managed
         self._managed_request = managed_request
+        self._stop_failed_worker = stop_failed_worker
+        self._verified_worker_start: Pid1PostStart | None = None
         self._managed_resume_thread_id = managed_resume_thread_id
         self._managed_check = managed_check
         self._managed_ready = False
@@ -3906,16 +5371,29 @@ class _RootAgentStartAttempt(_NonTransferable):
             if self._job_adapter is not None:
                 self._job_adapter.close()
             resume = self._active_resume
+            discard = getattr(self, "_managed_ready", False)
         if resume is not None:
             resume.close()
-        self._discard_managed_session()
+        if discard:
+            self._discard_managed_session()
 
     def _discard_managed_session(self) -> None:
         with self._lock:
             session = getattr(self, "_managed_session", None)
             self._managed_session = None
-        if session is not None:
-            session.close()
+            post = getattr(self, "_verified_worker_start", None)
+            self._verified_worker_start = None
+        try:
+            if post is not None:
+                if session is None:
+                    self._stop_failed_worker(post)
+                else:
+                    session.abort_worker()
+        except Exception as error:
+            _report_control2_failure(error)
+        finally:
+            if session is not None:
+                session.close()
 
     def take_managed_session(self) -> _RootManagedAgentSession:
         """Transfer ownership once after the whole attempt has committed."""
@@ -3924,6 +5402,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             if self._closed or not self._managed_ready or session is None:
                 _fail("root_agent_managed_session_unavailable")
             self._managed_session = None
+            self._verified_worker_start = None
             return session
 
     def _require_active(self) -> None:
@@ -4039,6 +5518,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 post, pidfd = reference.read_post_start(), None
             else:
                 post, pidfd = stdio_leases.enter_context(reference.lease_post_start())
+            if getattr(self, "_stop_failed_worker", None) is not None:
+                self._verified_worker_start = post
             current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
             self._require_binding(current, reference.release)
             self._require_submission(pending)
@@ -4134,14 +5615,31 @@ class _RootAgentStartAttempt(_NonTransferable):
             type(stdio) is not _RootV1StdioHandoff
             or type(stdio.logical_principal_id) is not str
             or stdio.logical_principal_id != binding.logical_principal_id
+            or stdio.logical_principal_id.startswith("dw-") != (stdio.worker_project is not None)
+            or (stdio.worker_project is not None) != (stdio.worker_permissions is not None)
         ):
             _fail("root_agent_stdio_binding_invalid")
+        if stdio.worker_project is not None:
+            view, workspace = stdio.worker_project
+            if (
+                not getattr(self, "_managed", False)
+                or stdio.openai_relay is None
+                or stdio.review_assignment is not None
+                or type(view) is not DirectoryIdentity
+                or type(workspace) is not NativeWorkerWorkspace
+                or type(stdio.worker_permissions) is not WorkerPermissionReceipt
+                or workspace.path != WORKER_WORKSPACE_PATH
+                or workspace.source_identity != (view.dev, view.ino)
+            ):
+                raise RootSystemBusError("root_agent_stdio_binding_invalid")
         relay = stdio.openai_relay
         if relay is not None:
             if (
                 type(relay) is not OpenAICanaryRelayBinding
                 or type(self._source) is not _RootRegistryAgentStartSource
-                or self._source._profile.profile_id != "GPT1"
+                or not self._source.allows_openai_relay(
+                    binding.logical_principal_id, stdio.worker_permissions,
+                )
                 or relay.deadline_ns != self._deadline_ns
                 or type(stdio.native_executable_mode) is not int
                 or stdio.native_executable_mode not in (0o555, 0o755)
@@ -4185,6 +5683,58 @@ class _RootAgentStartAttempt(_NonTransferable):
         return self._lease_launcher_stdio(binding, stdio, relay, listener)
 
     @contextmanager
+    def _lease_worker_project(self, binding: PendingStartBinding) -> Iterator[NativeWorkerWorkspace | None]:
+        stdio = self._stdio
+        if stdio is None or stdio.worker_project is None:
+            yield None
+            return
+        view, workspace = stdio.worker_project
+        with ExitStack() as held:
+            try:
+                self._require_worker_project_grant(binding, stdio)
+                runtime = held.enter_context(_NativePid1ProcessOperations()._lease(
+                    os.open, DIRECTORY_PATH, _DIRECTORY_FLAGS | os.O_NOFOLLOW,
+                ))
+                info = os.fstat(runtime)
+                if (
+                    DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != stdio.directory
+                    or (info.st_uid, info.st_gid, info.st_mode) != (0, stdio.group_id, stat.S_IFDIR | 0o750)
+                ):
+                    raise ValueError("root_worker_project_mount_unverified")
+                descriptor = held.enter_context(
+                    lease_worker_project_mount(runtime, binding.identity.mcs_pair, view),
+                )
+                held.enter_context(
+                    lease_worker_project_mount(runtime, binding.identity.mcs_pair, view, writable=True),
+                )
+            except (OSError, ValueError):
+                raise RootSystemBusError("root_worker_project_mount_unverified") from None
+            yield replace(workspace, source_fd=descriptor)
+
+    def _require_worker_project_grant(self, binding: PendingStartBinding, stdio: _RootV1StdioHandoff) -> None:
+        source = self._source
+        if (
+            type(source) is not _RootRegistryAgentStartSource
+            or type(source._selection) is not _PreparedRootWorkerSelection
+            or source._selection.permissions != stdio.worker_permissions
+        ):
+            raise RootSystemBusError("root_worker_project_start_unverified")
+        source.verify_current_selection(deadline_ns=self._deadline_ns)
+        if type(source._registry_bytes) is not bytes:
+            _fail("root_worker_project_start_unverified")
+        try:
+            snapshot = _decode_pool_snapshot(source._registry_bytes)
+            selection = source.require_worker_selection(snapshot)
+        except (OSError, ValueError, RecursionError):
+            raise RootSystemBusError("root_worker_project_start_unverified") from None
+        if (
+            binding.snapshot_generation != snapshot.generation
+            or binding.logical_principal_id != source._selection.principal.principal_id
+            or binding.codex_selection != selection
+        ):
+            _fail("root_worker_project_start_unverified")
+
+    @contextmanager
     def _lease_launcher_stdio(
         self,
         binding: PendingStartBinding,
@@ -4195,6 +5745,13 @@ class _RootAgentStartAttempt(_NonTransferable):
         unit = "the-hive-home-broker.service"
         deadline = self._deadline_ns
         observer = self._observer
+        if stdio.worker_project is not None and (
+            relay.worker_principal_id != stdio.logical_principal_id
+            or relay.worker_mcs_pair != binding.identity.mcs_pair
+        ):
+            _fail("root_worker_project_start_unverified")
+        if stdio.worker_project is None and relay.worker_mcs_pair is not None:
+            _fail("root_agent_openai_scope_invalid")
         observer._check_owner(deadline)
         service = observer._service(unit, deadline)
         if (
@@ -4236,6 +5793,9 @@ class _RootAgentStartAttempt(_NonTransferable):
                 stdio.staged_auth_sha256,
                 review_view=stdio.review_assignment.view_directory if stdio.review_assignment else None,
                 review_manifest_sha256=stdio.review_assignment.view_sha256 if stdio.review_assignment else None,
+                worker_view=stdio.worker_project[0] if stdio.worker_project is not None else None,
+                worker_principal_id=stdio.logical_principal_id if stdio.worker_project is not None else None,
+                worker_write_roots=stdio.worker_project[1].write_roots if stdio.worker_project is not None else (),
             )
             with (
                 lease_v1_agent_launcher_credential(
@@ -4323,6 +5883,8 @@ class _RootAgentStartAttempt(_NonTransferable):
         pending: PendingStart,
         mcs_pair: str,
         listener: _V1StdioListener | None,
+        *,
+        worker_workspace: NativeWorkerWorkspace | None = None,
     ) -> _RootNativeCanaryProof | None:
         adapter = _DBusSystemdJobConnection(
             self._job_bus, self._observer._owner, mcs_pair, pending_start=pending
@@ -4330,6 +5892,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         canary_proof = None
         with ExitStack() as handoff, ThreadPoolExecutor(max_workers=1) as jobs:
             managed = None
+            worker_cgroup_fd = None
             try:
                 with self._lock:
                     self._job_adapter = adapter
@@ -4362,6 +5925,16 @@ class _RootAgentStartAttempt(_NonTransferable):
                             post.agent_gid,
                         )
                         if self._managed:
+                            if worker_workspace is not None:
+                                operations = self._observer._process
+                                with (
+                                    operations.lease_cgroup_root() as root,
+                                    operations.lease_cgroup(root, f"/system.slice/{post.unit_name}") as group,
+                                ):
+                                    if operations.cgroup_identity(group) != (post.cgroup_dev, post.cgroup_ino):
+                                        _fail("root_agent_managed_cleanup_unconfirmed")
+                                    worker_cgroup_fd = os.dup(group)
+                                    handoff.callback(os.close, worker_cgroup_fd)
                             thread = start_managed_thread(
                                 stream, credentials, envelope.codex_selection, mcs_pair,
                                 agent_id=envelope.principal.agent_id,
@@ -4369,7 +5942,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                                 deadline_ns=self._deadline_ns,
                                 cancelled=self._stdio_cancelled,
                                 authorize=partial(self._authorize_native_request, stream, pidfd),
-                                **({"review_workspace": True} if stdio.review_assignment is not None else {}),
+                                review_workspace=stdio.review_assignment is not None,
+                                worker_workspace=worker_workspace,
                             )
                             self._check_started_stdio(stream, pidfd)
                             owned_stream = handoff.enter_context(stream.dup())
@@ -4425,7 +5999,12 @@ class _RootAgentStartAttempt(_NonTransferable):
                 with self._lock:
                     if self._closed:
                         _fail("root_agent_start_attempt_closed")
-                    self._managed_session = _RootManagedAgentSession(*managed, handoff.pop_all())
+                    self._managed_session = _RootManagedAgentSession(
+                        *managed, handoff.pop_all(), worker_cgroup_fd=worker_cgroup_fd,
+                        worker_project_identity=worker_workspace.source_identity if worker_workspace is not None else None,
+                        worker_permissions=self._stdio.worker_permissions if self._stdio is not None else None,
+                        stop_failed_worker=getattr(self, "_stop_failed_worker", None),
+                    )
         return canary_proof
 
     def _run(self) -> _RootNativeCanaryProof | None:
@@ -4478,12 +6057,13 @@ class _RootAgentStartAttempt(_NonTransferable):
                         effect_guard=self._effect_guard,
                     ) as pending,
                     self._lease_stdio(binding) as stdio_listener,
+                    self._lease_worker_project(binding) as worker_workspace,
                 ):
                     self._require_active()
                     reference.require_pre_start_current()
                     self._source.verify_current_selection(deadline_ns=deadline_ns)
                     proof = self._run_prepared(
-                        reference, pending, mcs_pair, stdio_listener
+                        reference, pending, mcs_pair, stdio_listener, worker_workspace=worker_workspace,
                     )
                 if proof is not None and resume is None:
                     # Preserve the PID1 reference and the worker's Registry
@@ -5442,6 +7022,80 @@ class HomeBrokerControlService(dbus.service.Object):
             _fail("service_stale")
         self._loop.run()
 
+    @contextmanager
+    def lease_worker_order_ingress(
+        self, runtime_fd: int, broker_group: int, sessions: _RootManagedPoolSessions,
+        dispatch: Callable[[_AcceptedWorkerOrder, int], dict[str, str]],
+    ) -> Iterator[None]:
+        """Serve orders alongside the regular control loop using the existing broker process."""
+        from the_hive.native_mcp_service import _root_service_listener
+
+        parent = os.fstat(runtime_fd)
+        if (
+            not self._active
+            or not self._control2_only
+            or sessions._host is not self._host
+            or (parent.st_uid, parent.st_gid, parent.st_mode) != (0, broker_group, stat.S_IFDIR | 0o750)
+            or not os.path.samestat(parent, WORKER_ORDER_SOCKET.parent.lstat())
+            or not callable(dispatch)
+        ):
+            _fail("root_worker_requester_unverified")
+        cancelled = Event()
+        pending: Future | None = None
+
+        def handle(connection: socket.socket, deadline: int) -> None:
+            with connection:
+                try:
+                    with sessions.lease_worker_order(connection, None, deadline_ns=deadline) as request:
+                        if cancelled.is_set():
+                            return
+                        outcome = dispatch(request, deadline)
+                        send_worker_order_result(connection, request.pidfd, outcome["status"], deadline_ns=deadline)
+                except Exception as error:
+                    _report_control2_failure(error)
+
+        def accept(listener: socket.socket, condition: GLib.IOCondition) -> bool:
+            nonlocal pending
+            if cancelled.is_set() or condition != GLib.IO_IN:
+                return False
+            try:
+                connection, _ = listener.accept()
+            except BlockingIOError:
+                return True
+            except OSError as error:
+                _report_control2_failure(error)
+                return False
+            if pending is not None and not pending.done():
+                connection.close()
+                return True
+            connection.setblocking(False)
+            pending = worker.submit(handle, connection, monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS)
+            return True
+
+        with (
+            _root_service_listener(WORKER_ORDER_SOCKET, gid=broker_group, witness=True,
+                                   socket_type=socket.SOCK_SEQPACKET) as listener,
+            ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-order") as worker,
+        ):
+            if (
+                os.getxattr(WORKER_ORDER_SOCKET, "security.selinux", follow_symlinks=False).rstrip(b"\0")
+                != WORKER_ORDER_SOCKET_CONTEXT
+                or not os.path.samestat(parent, WORKER_ORDER_SOCKET.parent.lstat())
+            ):
+                _fail("root_worker_requester_unverified")
+            listener.setblocking(False)
+            watch = GLib.io_add_watch(
+                listener.fileno(), GLib.PRIORITY_DEFAULT, GLib.IO_IN | GLib.IO_ERR | GLib.IO_HUP,
+                lambda _fd, condition: accept(listener, condition),
+            )
+            try:
+                yield
+            finally:
+                cancelled.set()
+                source = GLib.MainContext.default().find_source_by_id(watch)
+                if source is not None:
+                    source.destroy()
+
     def run_regular_v1_pool_starts(
         self,
         helper: _Pid1UnitFileSpec,
@@ -5452,6 +7106,7 @@ class HomeBrokerControlService(dbus.service.Object):
             AbstractContextManager[_RootRegistryAgentStartSource | None],
         ],
         *,
+        sessions: _RootManagedPoolSessions,
         listener: socket.socket,
         staged: _StagedV1CanaryAuth,
         relay_assets: tuple[_ControlReleaseHostAssetPin, ...],
@@ -5478,6 +7133,7 @@ class HomeBrokerControlService(dbus.service.Object):
                 relay_assets=relay_assets, runtime_directory=runtime_directory,
                 broker_group=broker_group, native_executable_mode=native_executable_mode,
             ),
+            sessions=sessions,
             model_account_sha256=staged.account_sha256,
             review_boot_id=boot_id,
             verify_review_input=verify_review_input,
@@ -5498,15 +7154,18 @@ class HomeBrokerControlService(dbus.service.Object):
             _RootManagedAgentSession | None,
         ],
         *,
+        sessions: _RootManagedPoolSessions,
         model_account_sha256: str,
         review_boot_id: str | None = None,
         verify_review_input: Callable[[PreparedRootReviewAssignment, AgentStartCodexSelection], None] | None = None,
     ) -> None:
         """Join regular Control2 to the Root Registry and prepared Home owner."""
-        if type(registry) is not RootFleetV2RegistryStore:
+        if (
+            type(registry) is not RootFleetV2RegistryStore
+            or type(sessions) is not _RootManagedPoolSessions
+            or sessions._host is not self._host
+        ):
             _fail("root_agent_start_selection_invalid")
-
-        sessions = _RootManagedPoolSessions(self._host)
 
         def rank(
             candidate: DynamicTeamleadPlan | None = None,
@@ -5720,8 +7379,7 @@ class HomeBrokerControlService(dbus.service.Object):
                                 session.collect_review = collect_review
                             if review is None:
                                 require_current()
-                            sessions.adopt(account_id, account_reservation, session, principal)
-                            adopted = True
+                            adopted = sessions.adopt(account_id, account_reservation, session, principal)
                             account_releasable = True
                             # An accepted review must reach its result collector even if the
                             # requesting process exits before the regular ingress can reply.
@@ -5742,10 +7400,7 @@ class HomeBrokerControlService(dbus.service.Object):
                         sessions.release(account_id, account_reservation)
             return False
 
-        try:
-            self.run_regular_starts(helper, start_reserved, model_challenges=True)
-        finally:
-            sessions.close()
+        self.run_regular_starts(helper, start_reserved, model_challenges=True)
 
     def run_regular_starts(
         self,
@@ -6619,7 +8274,7 @@ def _run_approved_v1_control2_gateway(
 def _start_managed_v1_pool_attempt(
     service: HomeBrokerControlService,
     source: _RootRegistryAgentStartSource,
-    proof: QueenStartAuthorization,
+    proof: QueenStartAuthorization | _ManagedWorkerStartAuthorization,
     worker_fd: int,
     deadline_ns: int,
     require_current: Callable[[], None],
@@ -6632,31 +8287,49 @@ def _start_managed_v1_pool_attempt(
     broker_group: int,
     native_executable_mode: int,
     review_assignment: PreparedRootReviewAssignment | None = None,
+    worker_project: tuple[DirectoryIdentity, NativeWorkerWorkspace] | None = None,
+    worker_permissions: WorkerPermissionReceipt | None = None,
+    prepared_worker_use: UseLease | None = None,
 ) -> _RootManagedAgentSession | None:
-    """Start the installed v1/GPT1 scope and transfer its restricted network lease."""
+    """Start a bound managed agent and transfer its restricted network lease."""
     if (
         type(source) is not _RootRegistryAgentStartSource
-        or type(proof) is not QueenStartAuthorization
         or type(activity) is not RootRuntimeActivityOwnership
     ):
         _fail("root_agent_openai_scope_invalid")
     prepared = source._binding
     view = source._runner_view
+    if worker_project is not None:
+        if type(proof) is not _ManagedWorkerStartAuthorization or proof.selection is not source._selection:
+            _fail("root_worker_project_start_unverified")
+        review_id = resume_thread_id = None
+    else:
+        if type(proof) is not QueenStartAuthorization:
+            _fail("root_agent_openai_scope_invalid")
+        review_id = proof.review_assignment_id
+        resume_thread_id = proof.resume_thread_id
     if review_assignment is not None and (
         type(review_assignment) is not PreparedRootReviewAssignment
-        or review_assignment.assignment_id != proof.review_assignment_id
+        or review_assignment.assignment_id != review_id
         or review_assignment.agent_id != prepared.logical_principal_id
     ):
         _fail("root_review_assignment_unavailable")
-    if (proof.review_assignment_id is None) != (review_assignment is None):
+    if (review_id is None) != (review_assignment is None):
         _fail("root_review_assignment_unavailable")
+    if (
+        (worker_project is None) != (worker_permissions is None)
+        or (worker_project is None) != (prepared_worker_use is None)
+        or worker_project is not None and review_assignment is not None
+    ):
+        _fail("root_worker_project_start_unverified")
     if (
         type(staged) is not _StagedV1CanaryAuth
         or type(prepared) is not PendingStartBinding
+        or prepared.logical_principal_id.startswith("dw-") != (worker_project is not None)
         or type(view) is not _Pid1UnitViewAttestation
         or prepared.release is not service._release
         or view.release is not prepared.release
-        or source._profile.profile_id != "GPT1"
+        or not source.allows_openai_relay(prepared.logical_principal_id, worker_permissions)
         or staged.profile != ProfileCredentialBinding(
             source._profile.profile_id, source._profile.credential_binding_id,
         )
@@ -6667,13 +8340,30 @@ def _start_managed_v1_pool_attempt(
         or native_executable_mode not in (0o555, 0o755)
     ):
         _fail("root_agent_openai_scope_invalid")
-    require_current()
+    if worker_project is not None:
+        unit = agent_unit_name_for_mcs(staged.mcs_pair)
+        worker_overlay = _worker_openai_drop_in_path(unit)
+        if view.profile.unit_name != unit or tuple(spec.path for spec in view.profile.drop_ins) not in (
+            (worker_overlay,),
+            (_FEDORA_SERVICE_DROP_IN, worker_overlay),
+        ):
+            _fail("pid1_worker_openai_overlay_unverified")
+    def require_current_start() -> None:
+        require_current()
+        if type(proof) is _ManagedWorkerStartAuthorization:
+            proof.require_current()
+
+    require_current_start()
     _require_control2_pidfd(worker_fd, proof.worker.pid)
+    if type(proof) is _ManagedWorkerStartAuthorization and pidfs_identity(worker_fd) != (
+        proof.worker.pidfs_device, proof.worker.pidfs_inode,
+    ):
+        _fail("root_worker_project_start_unverified")
     source.require_prepared_home(deadline_ns=deadline_ns)
 
     @contextmanager
     def authorize_submission() -> Iterator[None]:
-        require_current()
+        require_current_start()
         _verify_root_review_view(runtime_fd, staged.mcs_pair, review_assignment)
         yield
 
@@ -6696,7 +8386,12 @@ def _start_managed_v1_pool_attempt(
             _read_root_review_input(runtime_fd, staged.mcs_pair, review_assignment)
             if review_assignment is not None else None
         )
-        for asset in relay_assets:
+        selected_relay_assets = tuple(
+            asset for asset in relay_assets
+            if asset.target == _FEDORA_SERVICE_DROP_IN
+            or (asset.target in _WORKER_OPENAI_RELAY_PATHS) == (worker_project is not None)
+        )
+        for asset in selected_relay_assets:
             spec = _Pid1UnitFileSpec(asset.target, asset.mode, asset.sha256, "host")
             if _read_pid1_unit_file(root_fd, spec)[:2] != asset.identity:
                 _fail("pid1_unit_file_drift")
@@ -6716,19 +8411,47 @@ def _start_managed_v1_pool_attempt(
         pin = observer.qualify_unit_release_pin(
             None, prepared.release, view.profile, staged.mcs_pair, deadline_ns=deadline_ns,
         )
-        relay_units = qualify_openai_canary_boot_units(
-            relay_assets,
-            service_drop_in=next(
-                (asset for asset in relay_assets if asset.target == _FEDORA_SERVICE_DROP_IN), None,
+        stop_worker = None
+        if worker_project is not None:
+            worker_unit = OpenAICanaryInstalledUnit(
+                view.profile.unit_name, view.profile.fragment.path,
+                tuple(item.path for item in view.profile.drop_ins),
+            )
+            manager.unit_state(worker_unit, deadline_ns)
+            lifetime.enter_context(manager.lease_unit(worker_unit, deadline_ns))
+
+            def stop_worker(post: Pid1PostStart) -> None:
+                cleanup_deadline = monotonic_ns() + 10_000_000_000
+                if post.unit_name != worker_unit.name:
+                    _fail("pid1_unit_drift")
+                manager._observer.wait_for_aborted_worker_exit(post, cleanup_deadline)
+
+        relay_options = {
+            "service_drop_in": next(
+                (asset for asset in selected_relay_assets if asset.target == _FEDORA_SERVICE_DROP_IN), None,
             ),
-            deadline_ns=deadline_ns, manager=manager,
-        )
-        relay = lifetime.enter_context(_lease_openai_v1_relay(
-            proof.request_id, view.boot_id,
-            sha256(encode_control_release_v2(prepared.release)).hexdigest(),
-            relay_units, runtime_directory, broker_group,
-            deadline_ns=deadline_ns, manager=manager, managed=True,
-        ))
+            "deadline_ns": deadline_ns, "manager": manager,
+        }
+        release_digest = sha256(encode_control_release_v2(prepared.release)).hexdigest()
+        if worker_project is None:
+            relay_units = qualify_openai_canary_boot_units(selected_relay_assets, **relay_options)
+            relay_context = _lease_openai_v1_relay(
+                proof.request_id, view.boot_id, release_digest, relay_units,
+                runtime_directory, broker_group, deadline_ns=deadline_ns,
+                manager=manager, managed=True,
+            )
+        else:
+            relay_units = qualify_worker_openai_boot_units(
+                staged.mcs_pair, selected_relay_assets, **relay_options,
+            )
+            relay_context = _lease_openai_relay(
+                proof.request_id, view.boot_id, release_digest, relay_units,
+                runtime_directory, broker_group, deadline_ns=deadline_ns,
+                manager=manager, managed=True,
+                worker_principal_id=prepared.logical_principal_id,
+                worker_mcs_pair=staged.mcs_pair,
+            )
+        relay = lifetime.enter_context(relay_context)
         attempt = _RootAgentStartAttempt(
             source, activity, _RootAgentStartResources(observer, job_bus), pin,
             observer._process, None, observer._process,
@@ -6737,9 +8460,12 @@ def _start_managed_v1_pool_attempt(
                 runtime_directory, broker_group, prepared.logical_principal_id, relay,
                 native_executable_mode, staged.auth_sha256,
                 review_assignment=review_assignment,
+                worker_project=worker_project,
+                worker_permissions=worker_permissions,
             ),
             managed=True, managed_request=proof.request_id,
-            managed_resume_thread_id=proof.resume_thread_id, managed_check=require_current,
+            managed_resume_thread_id=resume_thread_id, managed_check=require_current_start,
+            stop_failed_worker=stop_worker,
         )
         with attempt._resources:
             try:
@@ -6747,6 +8473,17 @@ def _start_managed_v1_pool_attempt(
                     return None
                 session = attempt.take_managed_session()
                 try:
+                    if worker_project is not None:
+                        session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
+                        session.worker_use = proof.bind_project_runtime(
+                            prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
+                        )
+                        session.finish_worker_project = partial(
+                            proof.finish_project_runtime, prepared_worker_use, session.worker_use, binding=prepared,
+                        )
+                    elif review_assignment is None:
+                        session.teamlead_identity = prepared.identity
+                        session.teamlead_scope = proof.repository_id, proof.principal_id
                     if review_assignment is not None:
                         session.verify_review_view = partial(
                             _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
@@ -6756,7 +8493,11 @@ def _start_managed_v1_pool_attempt(
                         )
                         session.review_input = review_input
                     session.retain_launch_resources(lifetime)
-                except BaseException:
+                except BaseException as error:
+                    try:
+                        session.abort_worker()
+                    except Exception:
+                        error.add_note("The failed Worker invocation's exit could not be confirmed")
                     session.close()
                     raise
                 return session
@@ -7348,12 +9089,16 @@ def _installed_v1_unit_views(
     drop_ins = ((_FEDORA_SERVICE_DROP_IN,) if vendor is not None else ()) + (
         canary_drop_in,
     )
-    if set(pins) != {
+    required_paths = {
         fragment,
         _CONTROL2_GATEWAY_HELPER,
         *drop_ins,
         *(unit.fragment for unit in (*relay, *gateway)),
-    }:
+    }
+    additional_paths = pins.keys() - required_paths
+    if not required_paths <= pins.keys() or (
+        additional_paths and (not gateway_regular or additional_paths != _WORKER_OPENAI_RELAY_PATHS)
+    ):
         _fail("control2_boot_activation_invalid")
 
     def verify_file(
@@ -7690,7 +9435,8 @@ def _serve_installed_regular_v1(
     preparation: RegularV1Preparation,
     participants: tuple[RootHostParticipantBinding, ...],
 ) -> None:
-    """Serve current Queens using the root owner's qualified Home and asset pins."""
+    """Serve regular Hive starts using the root owner's qualified asset pins."""
+    from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome, remote_worker_home_port
     deadline = monotonic_ns() + _REQUEST_BUDGET_NS
     release = service._release
     boot = _control2_boot_id()
@@ -7724,7 +9470,7 @@ def _serve_installed_regular_v1(
     with (
         process.lease_system_root() as root_fd,
         process._lease(_openat2, root_fd, _POOL_USAGE_DIRECTORY, _DIRECTORY_FLAGS) as usage_fd,
-        _lease_installed_v1_runtime(root_fd, broker_group) as (_, runtime),
+        _lease_installed_v1_runtime(root_fd, broker_group) as (runtime_fd, runtime),
         _RootAgentStartAttempt._lease_native_system_bus() as bus,
     ):
         _check_pool_start_directory(usage_fd, publisher_uid, broker_group)
@@ -7737,9 +9483,8 @@ def _serve_installed_regular_v1(
             root_fd, release, runner, pins, agent_unit_name_for_mcs(identity.mcs_pair),
             boot, manager, deadline, gateway_regular=True,
         )
-        relay_assets = tuple(pins[unit.fragment] for unit in relay)
-        if _FEDORA_SERVICE_DROP_IN in pins:
-            relay_assets = (*relay_assets, pins[_FEDORA_SERVICE_DROP_IN])
+        relay_paths = {_FEDORA_SERVICE_DROP_IN, *(unit.fragment for unit in relay)} | _WORKER_OPENAI_RELAY_PATHS
+        relay_assets = tuple(pins[path] for path in sorted(relay_paths & pins.keys()))
 
         def read_usage() -> UsageEvidenceV2:
             return read_pool_start_usage(
@@ -7832,11 +9577,150 @@ def _serve_installed_regular_v1(
                 if state.reconciled and not state.admission_stopped:
                     raise
 
-        with _lease_regular_gateway_recovery(
-            launch_gateway, deadline_ns=deadline, on_failure=stop_gateway_admission,
+        with (
+            _lease_regular_gateway_recovery(
+                launch_gateway, deadline_ns=deadline, on_failure=stop_gateway_admission,
+            ),
+            closing(_RootManagedPoolSessions(service._host)) as sessions,
+            ExitStack() as ingress,
         ):
+            def dispatch_worker(request: _AcceptedWorkerOrder, expires: int) -> dict[str, str]:
+                with registry._lease_current_snapshot() as snapshot:
+                    profiles = registered_worker_account_profiles(snapshot)
+                approval = sessions.read_worker_assignment(
+                    request, deadline_ns=expires, profile_ids=tuple(sorted({name for _, name, _ in profiles})),
+                )
+                aliases = dict(approval.profile_usage_accounts)
+                provider = _RootWorkerUsageProvider(
+                    registry, sessions, read_usage,
+                    tuple(
+                        (account, ProfileBinding(name, binding, aliases[name]))
+                        for account, name, binding in profiles if name in aliases
+                    ),
+                    approval.worker_id,
+                )
+                projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None
+
+                def project(
+                    ticket: WorkerSpawnTicketV2, _resolution: WorkerResolutionCarrierV2,
+                    _lease_binding: LeaseBindingConsumerInputV1,
+                ) -> WorkerStartProjection:
+                    nonlocal projected
+                    projected = sessions.plan_worker_project(
+                        request, approval, ticket,
+                        lambda pair: BrokerIdentity(
+                            approval.worker_id, identity.manifest_generation, pair, ticket.ticket_id,
+                            ticket.policy_generation.value, ticket.resolution_decision_digest.removeprefix("sha256:"),
+                            identity.executable_fingerprint, ticket.fence_epoch.value,
+                        ),
+                        release=release, deadline_ns=expires, rollback=project_rollback,
+                    )
+                    return projected[1]
+
+                def require_slot(ticket: WorkerSpawnTicketV2, selected: object) -> None:
+                    _pid1_now(expires)
+                    require_gateway_owner()
+                    if (
+                        projected is None or selected != projected[1].home_projection
+                        or ticket.ticket_id != projected[1].ticket.ticket_id
+                        or ticket.fence_epoch != projected[1].ticket.fence_epoch
+                    ):
+                        _fail("root_worker_project_start_unverified")
+
+                def prepare(receipt: PreStartReceiptV1) -> bool:
+                    attempt = receipt._attempt
+                    require_slot(attempt.ticket, attempt.projection_receipt)
+                    return (
+                        type(attempt.home_receipt) is _CommittedWorkerHome
+                        and attempt.home_receipt.ticket_id == attempt.ticket.ticket_id
+                        and attempt.project_permissions == projected[1].project_permissions
+                    )
+
+                def launch(
+                    selection: _PreparedRootWorkerSelection, proof: _ManagedWorkerStartAuthorization,
+                    origin_pidfd: int, activity: RootRuntimeActivityOwnership,
+                ) -> _RootManagedAgentSession | None:
+                    if projected is None:
+                        _fail("root_worker_project_start_unverified")
+                    lease, projection, permissions = projected
+                    attempt = proof._start._attempt
+                    require_slot(attempt.ticket, projection.home_projection)
+                    auth = attempt.home_receipt.auth
+                    worker = selection.principal
+                    binding = PendingStartBinding(
+                        release, selection.registry_generation, worker.principal_id, projection.home_projection,
+                        auth.home, sha256(attempt.home_receipt.encode()).hexdigest(), 65534, 65534, executable,
+                        AgentStartCodexSelection(worker.model, worker.reasoning),
+                    )
+                    with (
+                        _lease_installed_v1_home_parent(root_fd, binding, parent) as home_fd,
+                        process.lease_pidfd(os.getpid()) as broker_pidfd,
+                    ):
+                        worker_view, workspace = proof.handoff_project(
+                            lease, broker_pidfd, permissions, binding=binding, host=service._host,
+                            runner_units=runner, runtime_fd=runtime_fd, deadline_ns=expires,
+                        )
+                        source = _RootRegistryAgentStartSource(
+                            registry, selection, selection.profile, binding, home_fd, parent,
+                            runner_view=worker_view,
+                        )
+                        session = _start_managed_v1_pool_attempt(
+                            service, source, proof, origin_pidfd, expires, require_gateway_owner, activity,
+                            listener=listener, staged=auth, relay_assets=relay_assets,
+                            runtime_directory=runtime, broker_group=broker_group,
+                            native_executable_mode=inputs["executable_mode"], worker_project=workspace,
+                            worker_permissions=selection.permissions, prepared_worker_use=lease,
+                        )
+                    if session is None:
+                        return None
+
+                    @contextmanager
+                    def authorize_task() -> Iterator[None]:
+                        require_gateway_owner()
+                        proof.require_current(running=True)
+                        _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
+                        yield
+
+                    credentials = (
+                        session.process.main_process.pid, session.process.agent_uid, session.process.agent_gid,
+                    )
+                    accepted = None
+
+                    def submit_task() -> None:
+                        nonlocal accepted
+                        accepted = submit_managed_worker_turn(
+                            session.stream, credentials, session.thread, approval.package.objective,
+                            deadline_ns=expires, cancelled=sessions._cancel_reviews, authorize=authorize_task,
+                        )
+
+                    def collect_worker(cancelled: Event) -> None:
+                        if accepted is None:
+                            _fail("root_worker_project_start_unverified")
+                        wait_managed_worker_turn(
+                            session.stream, credentials, session.thread.thread_id, accepted, cancelled=cancelled,
+                        )
+
+                    session.submit_worker_task = submit_task
+                    session.collect_worker = collect_worker
+                    return session
+
+                with ExitStack() as project_rollback:
+                    outcome = provider.start_worker(
+                        accepted_order=request, deadline_ns=expires,
+                        projection=_DynamicWorkerProjectionPortV1(project),
+                        home=partial(remote_worker_home_port, provider=provider, release=release,
+                                     require_current_slot=require_slot, deadline_ns=expires),
+                        prepare=prepare, launch=launch,
+                    )
+                    if outcome["status"] == "started":
+                        project_rollback.pop_all()
+                    return outcome
+
+            if _WORKER_OPENAI_RELAY_PATHS <= pins.keys():
+                ingress.enter_context(service.lease_worker_order_ingress(runtime_fd, broker_group, sessions, dispatch_worker))
             service.run_regular_v1_pool_starts(
                 helper, registry, read_usage, reserve,
+                sessions=sessions,
                 listener=listener, staged=staged, relay_assets=relay_assets,
                 runtime_directory=runtime, broker_group=broker_group,
                 native_executable_mode=inputs["executable_mode"],

@@ -20,6 +20,7 @@ from the_hive.fleet_home_broker_protocol import (
     DirectoryIdentity,
     GetTerminalResultRequest,
     HomeAttestation,
+    MAX_CHPB_AGENT_ID_BYTES,
     MAX_CHPB_DEVICE,
     MAX_CHPB_INODE,
     PolicyBinding,
@@ -28,8 +29,10 @@ from the_hive.fleet_home_broker_protocol import (
     QueryTransactionRequest,
     ReplaceHomeRequest,
     TransactionStatus,
+    _AGENT,
     _digest,
     _integer,
+    _string,
     _validate_agent_start_release,
     _validate_directory,
     _validate_executable_pin,
@@ -77,6 +80,7 @@ class AgentStartExpectation:
     cgroup_ino: int
     executable: AgentStartExecutablePin
     home_directory: DirectoryIdentity
+    principal_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -381,6 +385,8 @@ def _validate_agent_start_expectation(expected: object) -> None:
     if expected.executable.path == release.launcher_path:
         raise BrokerClientError("agent start executable is the bootstrap launcher")
     _validate_directory(expected.home_directory)
+    if expected.principal_id is not None:
+        _string(expected.principal_id, _AGENT, MAX_CHPB_AGENT_ID_BYTES)
 
 
 def _attest_agent_start_frame(
@@ -432,6 +438,7 @@ def _attest_agent_start_frame(
         or principal.invocation_id != expected.invocation_id
         or principal.cgroup_dev != expected.cgroup_dev
         or principal.cgroup_ino != expected.cgroup_ino
+        or (expected.principal_id is not None and principal.agent_id != expected.principal_id)
         or envelope.executable != expected.executable
         or envelope.home_preparation.directory != expected.home_directory
     ):

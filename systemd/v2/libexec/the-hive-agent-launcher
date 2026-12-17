@@ -5,12 +5,17 @@ import sys
 
 
 def main() -> int:
-    if len(sys.argv) != 2:
+    worker_order = len(sys.argv) == 6 and sys.argv[1] == "worker-order"
+    if not worker_order and len(sys.argv) != 2:
         return 64
     try:
         bootstrap = runpy.run_path("/usr/libexec/the_hive_bootstrap.py")
         generation = bootstrap["verify_active_generation"]()
         sys.path.insert(0, generation.import_root)
+        if worker_order:
+            from the_hive.fleet_worker_order_ingress import worker_order_cli
+
+            return worker_order_cli(sys.argv[2:])
         from the_hive.fleet_agent_launch_service_v2 import main as launch
 
         return launch(sys.argv[1], generation.manifest, generation.manifest_sha256)

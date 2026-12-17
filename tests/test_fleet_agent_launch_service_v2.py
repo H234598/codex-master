@@ -59,7 +59,66 @@ def test_launcher_preparation_closes_unapproved_scope(prepared, changes):
         launcher.decode_agent_launcher_preparation(altered)
 
 
-@pytest.mark.parametrize("drift", [None, "missing", "extra", "mount_mode", "digest", "label", "inode"])
+@pytest.mark.parametrize(
+    "drift", [None, "missing", "inode", "label", "write_inode", "write_label", "readonly", "unsolicited"],
+)
+def test_worker_workspace_requires_the_prepared_mount(prepared, tmp_path, monkeypatch, drift):
+    workspace = tmp_path / "worker-project"
+    monkeypatch.setattr(launcher, "WORKER_WORKSPACE_PATH", str(workspace))
+    if drift != "missing":
+        workspace.mkdir()
+        (workspace / "editable").mkdir()
+    observed = workspace.stat() if workspace.exists() else tmp_path.stat()
+    identity = DirectoryIdentity(observed.st_dev, observed.st_ino + (drift == "inode"), observed.st_mode)
+    if drift != "unsolicited":
+        leaf = (workspace / "editable").stat() if workspace.exists() else observed
+        prepared = replace(
+            prepared, worker_view=identity, worker_principal_id="dw-" + "7" * 32,
+            worker_write_roots=((str(workspace / "editable"), leaf.st_dev, leaf.st_ino + (drift == "write_inode"), "directory"),),
+        )
+        raw = launcher.encode_agent_launcher_preparation(prepared)
+        assert json.loads(raw)["schema_version"] == 3
+        assert launcher.decode_agent_launcher_preparation(raw) == prepared
+
+    monkeypatch.setattr(
+        launcher, "_mount_id", lambda fd: 2 if os.readlink(f"/proc/self/fd/{fd}") == str(workspace) else 1,
+    )
+    categories = "c1,c5" if drift == "label" else prepared.mcs_pair
+    def label(target, _name):
+        object_type = "the_hive_agent_home_t" if type(target) is str and drift != "write_label" else "the_hive_review_project_t"
+        return f"system_u:object_r:{object_type}:s0:{categories}".encode()
+
+    monkeypatch.setattr(launcher.os, "getxattr", label)
+    monkeypatch.setattr(
+        launcher.os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=os.ST_RDONLY if drift == "readonly" else 0),
+    )
+    if drift:
+        with pytest.raises(launcher.LauncherError, match="agent (worker|project)"):
+            launcher._check_launcher_worker_view(prepared)
+    else:
+        launcher._check_launcher_worker_view(prepared)
+
+
+def test_worker_credential_rejects_review_view_and_unbound_principal(prepared):
+    worker = replace(
+        prepared, worker_view=DirectoryIdentity(8, 41, stat.S_IFDIR | 0o775),
+        worker_principal_id="dw-" + "7" * 32,
+        worker_write_roots=((f"{launcher.WORKER_WORKSPACE_PATH}/editable", 8, 42, "directory"),),
+    )
+    for changed in (
+        replace(worker, review_view=DirectoryIdentity(8, 42, stat.S_IFDIR | 0o555), review_manifest_sha256="b" * 64),
+        replace(worker, worker_principal_id="v1"),
+        replace(worker, worker_view=None),
+        replace(worker, worker_write_roots=()),
+        replace(worker, worker_write_roots=(("/outside/worker", 8, 42, "directory"),)),
+    ):
+        with pytest.raises(launcher.LauncherError, match="agent launch preparation invalid"):
+            launcher.encode_agent_launcher_preparation(changed)
+
+
+@pytest.mark.parametrize(
+    "drift", [None, "missing", "extra", "mount_mode", "no_mount", "nested_manifest", "digest", "label", "inode"],
+)
 def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_path, monkeypatch, drift):
     workspace = tmp_path / "view"
     monkeypatch.setattr(launcher, "REVIEW_WORKSPACE_PATH", str(workspace))
@@ -89,6 +148,16 @@ def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_pat
         )
 
     monkeypatch.setattr(launcher.os, "fstat", as_root_opened_file)
+
+    def mount_id(fd):
+        opened = os.readlink(f"/proc/self/fd/{fd}")
+        if drift == "no_mount" or opened == str(workspace.parent):
+            return 1
+        if drift == "nested_manifest" and opened.endswith("/manifest.json"):
+            return 3
+        return 2
+
+    monkeypatch.setattr(launcher, "_mount_id", mount_id)
     monkeypatch.setattr(
         launcher.os, "fstatvfs", lambda _fd: SimpleNamespace(f_flag=0 if drift == "mount_mode" else os.ST_RDONLY),
     )
@@ -98,7 +167,7 @@ def test_review_workspace_requires_the_prepared_readonly_mount(prepared, tmp_pat
         lambda *_: f"system_u:object_r:the_hive_review_project_t:s0:{categories}".encode(),
     )
     if drift:
-        with pytest.raises(launcher.LauncherError, match="agent review"):
+        with pytest.raises(launcher.LauncherError, match="agent (review|project)"):
             launcher._check_launcher_review_view(bound)
     else:
         launcher._check_launcher_review_view(bound)

@@ -1,0 +1,24 @@
+[Unit]
+Description=The Hive Worker OpenAI relay %I
+BindsTo=the-hive-worker-openai-relay@%i.socket
+After=the-hive-worker-openai-relay@%i.socket
+
+[Service]
+Type=notify
+NotifyAccess=main
+DynamicUser=yes
+Sockets=the-hive-worker-openai-relay@%i.socket
+LoadCredential=v1-openai-binding:/run/the-hive-home-broker/worker-openai-relay-%I.json
+WorkingDirectory=/var/empty
+ExecStart=/usr/libexec/the-hive-v1-openai-relay --worker-slot %I
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateMounts=yes
+PrivateUsers=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+SocketBindDeny=any
+CapabilityBoundingSet=
+AmbientCapabilities=

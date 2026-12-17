@@ -340,6 +340,7 @@ from the_hive.agent_resolver import (
     ResolutionDecision,
     ResolutionRequest,
     build_selection_offer,
+    delegable_nonleadership_classes,
     policies_from_catalogs,
     resolve_agent_selection,
     validate_canonical_agent_tuple,
@@ -616,62 +617,17 @@ def _native_assignment_write_roots(
     project_fd: int | None = None,
     project_identity: tuple[int, int] | None = None,
 ) -> tuple[tuple[str, int, int, str], ...]:
-    """Resolve exact write roots relative to one opened, verified worktree."""
-    import errno
+    from the_hive.native_original import NativeBindingError, resolve_native_write_roots
 
-    if not declared_paths:
-        raise AgentError("native_assignment_filesystem_scope_missing")
-    flags = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    roots: list[tuple[str, int, int, str]] = []
     try:
-        fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
-        try:
-            base = os.fstat(fd)
-            if (
-                project_identity is not None
-                and (base.st_dev, base.st_ino) != project_identity
-            ):
-                raise AgentError("native_assignment_worktree_changed")
-            for raw in declared_paths:
-                relative = PurePosixPath(raw)
-                path = cwd / relative
-                if (
-                    not raw
-                    or not raw.isprintable()
-                    or relative.is_absolute()
-                    or ".." in relative.parts
-                    or relative.as_posix() != raw
-                    or any(character in str(path) for character in "*?[]")
-                ):
-                    raise AgentError("native_assignment_filesystem_path_invalid")
-                current = os.dup(fd)
-                try:
-                    for index, part in enumerate(relative.parts):
-                        component_flags = (
-                            flags
-                            if index + 1 < len(relative.parts)
-                            else flags & ~os.O_DIRECTORY
-                        )
-                        child = os.open(part, component_flags, dir_fd=current)
-                        os.close(current)
-                        current = child
-                    opened = os.fstat(current)
-                    if stat_module.S_ISDIR(opened.st_mode):
-                        kind = "directory"
-                    elif stat_module.S_ISREG(opened.st_mode) and opened.st_nlink == 1:
-                        kind = "file"
-                    else:
-                        raise AgentError("native_assignment_filesystem_target_type")
-                    roots.append((str(path), opened.st_dev, opened.st_ino, kind))
-                finally:
-                    os.close(current)
-        finally:
-            os.close(fd)
-    except OSError as exc:
-        if exc.errno in {errno.ENOTDIR, errno.ELOOP}:
-            raise AgentError("native_assignment_filesystem_directory_required") from exc
-        raise AgentError("native_assignment_filesystem_path_unavailable") from exc
-    return tuple(dict.fromkeys(roots))
+        return resolve_native_write_roots(
+            cwd,
+            declared_paths,
+            project_fd=project_fd,
+            project_identity=project_identity,
+        )
+    except NativeBindingError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def _native_assignment_scope_args(
@@ -682,17 +638,29 @@ def _native_assignment_scope_args(
     roots: tuple[tuple[str, int, int, str], ...] | None = None,
 ) -> list[str]:
     """Translate the admitted write scope without widening a filesystem grant."""
+    from the_hive.native_original import (
+        NATIVE_WRITE_PERMISSION_BASE,
+        NATIVE_WRITE_PERMISSION_PROFILE,
+        NativeBindingError,
+        native_write_filesystem,
+    )
+
     observed = _native_assignment_write_roots(cwd, declared_paths)
     if roots is not None and roots != observed:
         raise AgentError("native_assignment_write_roots_changed")
+    try:
+        filesystem = native_write_filesystem(observed)
+    except NativeBindingError as exc:
+        raise AgentError("native_assignment_write_roots_unrepresentable") from exc
     grants = [
-        f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed
+        f"{json.dumps(path, ensure_ascii=False)}={json.dumps(access)}"
+        for path, access in filesystem.items()
     ]
     suffix = ["--yolo", "-s", "danger-full-access", "--search"]
     if legacy_args[-len(suffix) :] != suffix:
         raise AgentError("native_assignment_filesystem_argv_unrecognized")
-    permissions = 'permissions={hive-assignment={extends=":read-only",filesystem={'
-    permissions += ",".join(dict.fromkeys(grants)) + "}}}"
+    permissions = f'permissions={{{NATIVE_WRITE_PERMISSION_PROFILE}={{extends="{NATIVE_WRITE_PERMISSION_BASE}",filesystem={{'
+    permissions += ",".join(grants) + "}}}"
     return [
         *legacy_args[: -len(suffix)],
         "--search",
@@ -701,7 +669,7 @@ def _native_assignment_scope_args(
         "-c",
         'cli_auth_credentials_store="file"',
         "-c",
-        'default_permissions="hive-assignment"',
+        f'default_permissions="{NATIVE_WRITE_PERMISSION_PROFILE}"',
         "-c",
         permissions,
         "-c",
@@ -4242,7 +4210,7 @@ def master_tool_access_status() -> dict[str, Any]:
             and _queen_process_role_for_mcp(home, requester)
             else None
         )
-        return _master_role_status(role)
+        return _master_role_status(role, worker_order_visible=role is not None and requester is not None)
 
     inventory = effective_observation_inventory()[0] if requester else None
     bound = (
@@ -4287,13 +4255,15 @@ def master_tool_access_status() -> dict[str, Any]:
     return _master_role_status(principal_class)
 
 
-def _master_role_status(principal_class: str | None) -> dict[str, Any]:
+def _master_role_status(
+    principal_class: str | None, *, worker_order_visible: bool = False,
+) -> dict[str, Any]:
     authorized = principal_class is not None
     visible_tool_count = (
         len(
             {
                 tool["name"]
-                for tool in _masterjet_visible_tools(TOOLS)
+                for tool in _masterjet_visible_tools(TOOLS, worker_order_visible=worker_order_visible)
                 if tool["name"]
                 in allowed_tool_names_for_principal_class(principal_class)
             }
@@ -13354,26 +13324,10 @@ def delegable_nonleadership_class_ids(
 ) -> frozenset[str]:
     """Return the non-leading classes available to one bound principal."""
 
-    authority = class_catalog.get(authority_class)
-    if authority is None:
-        raise AgentError("verified principal class is unknown")
-    allowed: set[str] = set()
-    pending = list(authority.delegation_targets)
-    while pending:
-        class_id = pending.pop()
-        if class_id in allowed:
-            continue
-        profile = class_catalog.get(class_id)
-        if profile is None:
-            continue
-        allowed.add(class_id)
-        pending.extend(profile.delegation_targets)
-    allowed -= LEADERSHIP_CLASS_IDS
-    if not allowed and authority_class not in LEADERSHIP_CLASS_IDS:
-        allowed.add(authority_class)
-    if not allowed:
-        raise AgentError("verified principal cannot delegate to a non-leading class")
-    return frozenset(allowed)
+    try:
+        return delegable_nonleadership_classes(authority_class, class_catalog)
+    except ValueError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def agent_selection_options(
@@ -25426,10 +25380,24 @@ def _worktree_create_for_agent_owned(
     registered: RepositoryBinding,
     access: Any,
     lifecycle: WorktreeLifecycleStore,
+    approved_worker: object | None = None,
+    scope_store: HeadlessWriteScopeStore | None = None,
 ) -> dict[str, Any]:
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
-    agent = canonical_agent_id(agent)
+    if approved_worker is None:
+        agent = canonical_agent_id(agent)
+    else:
+        from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization
+
+        if (
+            type(approved_worker) is not WorkerAssignmentAuthorization
+            or agent != approved_worker.worker_id
+            or type(scope_store) is not HeadlessWriteScopeStore
+            or scope_store.storage_registry is not access._registry
+            or base_ref is not None
+        ):
+            raise AgentError("worker_project_origin_unverified")
     path = (
         bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
         if path is not None
@@ -25664,7 +25632,8 @@ def _worktree_create_for_agent_owned(
             )
         ):
             raise AgentError("headless_attestation_invalid")
-        scope_store = _headless_write_scope_store()
+        if scope_store is None:
+            scope_store = _headless_write_scope_store()
         with scope_store._locked():
             try:
                 attestation = scope_store.create(
@@ -31096,6 +31065,10 @@ def call_tool(
     runtime: MasterjetRuntime | None = None,
 ) -> dict[str, Any]:
     authority_class = principal_class or "arbeitsbiene"
+    if name == "worker_order_prepare":
+        if authority_class != "koenigin":
+            raise AgentError("native_assignment_queen_required")
+        return _prepare_pool_worker_order(args)
     if name in _MASTERJET_ADMIN_TOOL_ROUTES:
         return _masterjet_admin_tool_call(name, args)
     if name == "agent_selection_preview":
@@ -42739,6 +42712,7 @@ def _disconnect_masterjet_admin_socket(created: bool) -> None:
 
 def _masterjet_visible_tools(
     tools: Iterable[dict[str, Any]],
+    *, worker_order_visible: bool | None = None,
 ) -> list[dict[str, Any]]:
     binding = _MASTERJET_ADMIN_BINDING
     if binding is None:
@@ -42750,12 +42724,23 @@ def _masterjet_visible_tools(
             for operation, metadata in ADMIN_OPERATION_METADATA.items()
             if metadata.scope in scopes
         )
-    return [
+    visible = [
         tool
         for tool in tools
         if tool["name"] not in _MASTERJET_ADMIN_TOOL_ROUTES
         or _MASTERJET_ADMIN_TOOL_ROUTES[tool["name"]][0] in allowed_operations
     ]
+    if any(tool["name"] == "worker_order_prepare" for tool in visible):
+        if worker_order_visible is None:
+            requester = _SUPERVISED_MCP_REQUESTER.get()
+            if requester:
+                home = active_codex_home_path()
+                worker_order_visible = bool(
+                    _is_isolated_queen_home(home) and _queen_process_role_for_mcp(home, requester)
+                )
+        if not worker_order_visible:
+            visible = [tool for tool in visible if tool["name"] != "worker_order_prepare"]
+    return visible
 
 
 def _masterjet_admin_tool_definition(
@@ -42837,6 +42822,24 @@ NATIVE_WRITE_ARGUMENTS = frozenset(
 TOOLS: list[dict[str, Any]] = [
     *_MASTERJET_ADMIN_TOOLS,
     runtime_status_tool(),
+    {
+        "name": "worker_order_prepare",
+        "description": "Publish a scoped Worker WorkPackage for a managed Teamleiterin in the Queen's project.",
+        "inputSchema": {
+            "type": "object",
+            "required": ["request_id", "repo_id", "teamlead_id", "task", "scope", "write_paths"],
+            "properties": {
+                "request_id": text_schema(32, description="A unique lowercase hexadecimal request ID. Reuse it for retries."),
+                "repo_id": text_schema(128),
+                "teamlead_id": text_schema(35),
+                "task": text_schema(MAX_TASK_TEXT),
+                "scope": text_array_schema(max_chars=MAX_PATH_TEXT, min_items=1),
+                "write_paths": text_array_schema(max_chars=MAX_PATH_TEXT, min_items=1),
+                "complexity": {"type": "string", "enum": [item.value for item in TaskComplexity]},
+            },
+            "additionalProperties": False,
+        },
+    },
     {
         "name": "agent_spawn_offers",
         "description": "Return short-lived, advisory spawn offers for currently admitted routes. Does not reserve capacity or return raw output.",
@@ -48941,6 +48944,64 @@ class _NativeCodexAssignmentStart:
             agent_class=self.agent_class,
             enter_effect=self.enter_effect,
         )
+
+
+def _prepare_pool_worker_order(args: Mapping[str, Any]) -> dict[str, Any]:
+    from the_hive.fleet_worker_order_ingress import WORKER_ORDER_REQUEST_ID
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.dispatch import WorkPackage
+    from the_hive.hive.principals import PrincipalError
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcher, HiveWorkDispatcherError
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    request, repo, teamlead = (args[key] for key in ("request_id", "repo_id", "teamlead_id"))
+    if WORKER_ORDER_REQUEST_ID.fullmatch(request) is None or re.fullmatch(r"tl-[0-9a-f]{32}", teamlead) is None:
+        raise AgentError("worker_order_identifiers_invalid")
+    requester = _SUPERVISED_MCP_REQUESTER.get()
+    home = active_codex_home_path()
+    if not requester or not _is_isolated_queen_home(home):
+        raise AgentError("native_assignment_queen_required")
+    binding = _queen_process_role_for_mcp(home, requester)
+    if binding is None or binding.repository_id != repo:
+        raise AgentError("native_assignment_queen_project_unbound")
+
+    order = TeamleadWorkerOrder(request, repo, f"work-{request}", 1)
+    order.encode()
+    with _resource_gate_composer_scope():
+        gate = _RESOURCE_GATE_RUNTIME.get()
+        if not isinstance(gate, ResourceGateRuntime) or gate.hive_runtime is None:
+            raise AgentError("native_start_project_owner_unavailable")
+        hive = gate.hive_runtime
+        declaration = hive.repositories.get(repo)
+        if not hive.repositories.validate(repo).allowed:
+            raise AgentError("repository_not_eligible")
+        if not scope_check(args["scope"], args["write_paths"], declaration.local_root)["allowed"]:
+            raise AgentError("native_assignment_scope_denied")
+        hive.repositories.scope_digest(repo, "write", args["write_paths"])
+        try:
+            with hive.state.locked():
+                if _queen_process_role_for_mcp(home, requester) != binding:
+                    raise AgentError("native_assignment_queen_project_unbound")
+                lead, _ = hive.principals.register_native_assignment_roles(
+                    queen_id=binding.principal_id, repo_id=repo, dispatch_id=f"dispatch-{request}",
+                    agent_id=f"dw-{request}", runtime_teamlead_id=teamlead,
+                )
+                package = WorkPackage(
+                    order.work_package_id, f"dispatch-{request}", lead.principal_id, args["task"],
+                    tuple(args["scope"]), tuple(args["write_paths"]),
+                    ("Complete the task within the declared scope.",), (), "teamlead_commit", (),
+                    {"complexity": args.get("complexity", TaskComplexity.UNKNOWN.value)}, "ready",
+                )
+                HiveWorkDispatcher(HiveControlPlaneStore(hive.state)).publish_worker_workpackage(
+                    authority=hive.authority, queen_id=binding.principal_id, repo_id=repo,
+                    workpackage=package, now=_dt.datetime.now(_dt.timezone.utc),
+                )
+        except (PrincipalError, HiveWorkDispatcherError) as exc:
+            raise AgentError(str(exc)) from exc
+    return {
+        "status": "ready", "teamlead_id": teamlead, "worker_id": f"dw-{request}",
+        "request_id": request, "repo_id": repo, "work_package_id": order.work_package_id, "version": order.expected_version,
+    }
 
 
 def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:

@@ -139,8 +139,12 @@ def test_load_normalizes_legacy_v1_document_missing_pool_dispatches_under_its_lo
     control = HiveControlPlaneStore(state)
     legacy = _empty_document()
     del legacy["pool_dispatches"]
-    state.replace_private_bytes(TASK9_PATH, json.dumps(legacy).encode("utf-8"))
+    raw = json.dumps(legacy).encode("utf-8")
+    state.replace_private_bytes(TASK9_PATH, raw)
 
+    read_only = HiveControlPlaneStore(HiveStateStore(tmp_path / "state", create=False, read_only=True))
+    assert read_only.load_task9()["pool_dispatches"] == []
+    assert (tmp_path / "state" / TASK9_PATH).read_bytes() == raw
     loaded = control.load_task9()
 
     assert loaded["pool_dispatches"] == []

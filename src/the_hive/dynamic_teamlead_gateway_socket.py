@@ -142,6 +142,19 @@ def _receive(
     *,
     limit: int = 2,
 ) -> bytes:
+    return _receive_peer_packet(
+        channel, (peer.pid, peer.uid, peer.gid), pidfd, deadline_ns, limit=limit,
+    )
+
+
+def _receive_peer_packet(
+    channel: socket.socket,
+    credentials: tuple[int, int, int],
+    pidfd: int,
+    deadline_ns: int,
+    *,
+    limit: int,
+) -> bytes:
     _wait(channel, pidfd, select.POLLIN, deadline_ns)
     data, messages, flags, _ = channel.recvmsg(
         limit,
@@ -160,7 +173,7 @@ def _receive(
             (
                 socket.SOL_SOCKET,
                 socket.SCM_CREDENTIALS,
-                _CREDENTIALS.pack(peer.pid, peer.uid, peer.gid),
+                _CREDENTIALS.pack(*credentials),
             )
         ]
     ):

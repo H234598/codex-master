@@ -10,7 +10,11 @@ import stat
 from the_hive import fleet_home_broker_install_host_v2 as host
 from the_hive import fleet_home_broker_install_stage_v2 as stage
 from the_hive import fleet_home_broker_selection_v2 as selection
-from the_hive.fleet_control_release_v2 import ReleasePayloadSourceV2
+from the_hive.fleet_control_release_v2 import (
+    ReleasePayloadSourceV2,
+    _CANARY_SYSTEMD_MODES,
+    _WORKER_SYSTEMD_MODES,
+)
 from the_hive.fleet_home_broker_install_journal_v2 import _InstallJournalOwner
 from the_hive.fleet_home_broker_install_labels_v2 import (
     _STATE_CONTEXT,
@@ -42,6 +46,12 @@ _LIMIT = 32 * 1024 * 1024
 _PENDING_POINTER = "current-v2.successor"
 _ERROR = "host_successor_receipt_unverified"
 _LEDGER_ERROR = "host_worker_ledger_unverified"
+_WORKER_RELAY_TEMPLATES = frozenset(
+    "/usr/lib/systemd/system/" + path.rsplit("/", 1)[1]
+    for path in _WORKER_SYSTEMD_MODES.keys() - _CANARY_SYSTEMD_MODES.keys()
+    if path.startswith("systemd/system/")
+)
+_WORKER_RELAY_UNIT_CONTEXT = "system_u:object_r:the_hive_v2_managed_unit_t:s0"
 
 
 def _read(journal: int, name: str) -> dict | None:
@@ -147,16 +157,17 @@ def _successor_labels(root: int, install: int, incoming: str, tree: dict, prior:
 
 
 def _advance_asset(
-    root: int, journal: int, record: dict, old: stage._ControlReleaseHostAsset,
+    root: int, journal: int, record: dict, old: stage._ControlReleaseHostAsset | None,
     new: stage._ControlReleaseHostAsset, verify: Callable[[], None],
 ) -> dict | None:
-    owned = record["host"]["owned"].get(old.target)
+    filesystem = LocalFleetHomeV2Filesystem()
+    owned = record["host"]["owned"].get(new.target)
     if old == new:
         pin = stage._read_host_asset_pin(root, old, _OWNER)
         if owned is not None and list(pin.identity) != owned["file"]:
             raise stage._InstallStageError(_ERROR)
         return owned
-    if owned is None:
+    if old is not None and owned is None:
         raise stage._InstallStageError("host_successor_asset_not_owned")
     directory_path, _, name = new.target.rpartition("/")
     # A recorded new inode permits recognizing an interrupted exchange by
@@ -181,28 +192,37 @@ def _advance_asset(
             return pending
     if record["committed"]:
         raise stage._InstallStageError(_ERROR)
-    original = stage._read_host_asset_pin(root, old, _OWNER)
-    if list(original.identity) != owned["file"]:
-        raise stage._InstallStageError(_ERROR)
+    original = None
+    if old is None:
+        with host._lease_parent(root, new.target, _OWNER) as (parent, name):
+            if not filesystem._lstat_absent(parent, name):
+                raise stage._InstallStageError("host_successor_asset_not_owned")
+    else:
+        original = stage._read_host_asset_pin(root, old, _OWNER)
+        if list(original.identity) != owned["file"]:
+            raise stage._InstallStageError(_ERROR)
     temporary = ".the-hive-v2-" + sha256((record["incoming"] + new.target).encode()).hexdigest()[:32]
     staged_asset = replace(new, target=f"{directory_path}/{temporary}")
     (prepared,) = stage._install_host_asset_projection(root, (staged_asset,), _OWNER)
     with host._lease_parent(root, new.target, _OWNER) as (parent, _):
-        if list(stage._identity(os.fstat(parent))) != owned["parent"]:
+        parent_pin = list(stage._identity(os.fstat(parent)))
+        if owned is not None and parent_pin != owned["parent"]:
             raise stage._InstallStageError(_ERROR)
-        next_owned = {"temporary": temporary, "file": list(prepared.identity), "parent": owned["parent"]}
+        next_owned = {"temporary": temporary, "file": list(prepared.identity), "parent": parent_pin}
         if pending is None:
             record["replacements"][new.target] = next_owned
             _write(journal, _RECEIPT, record)
         elif pending != next_owned:
             raise stage._InstallStageError(_ERROR)
         verify()
-        if (
-            stage._read_host_asset_pin(root, old, _OWNER) != original
-            or stage._read_host_asset_pin(root, staged_asset, _OWNER) != prepared
-        ):
+        if stage._read_host_asset_pin(root, staged_asset, _OWNER) != prepared:
             raise stage._InstallStageError(_ERROR)
-        os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
+        if old is None:
+            filesystem.rename_noreplace_at(parent, temporary, name)
+        else:
+            if stage._read_host_asset_pin(root, old, _OWNER) != original:
+                raise stage._InstallStageError(_ERROR)
+            os.replace(temporary, name, src_dir_fd=parent, dst_dir_fd=parent)
         os.fsync(parent)
         if stage._read_host_asset_pin(root, new, _OWNER).identity != prepared.identity:
             raise stage._InstallStageError(_ERROR)
@@ -365,13 +385,21 @@ def apply_prepared_control_release_successor(
         old_policy_scope = {"root": list(root_identity), "release": previous, "package": previous_policy_sha}
         if record["policy"]["scope"] != old_policy_scope:
             raise stage._InstallStageError(_ERROR)
-        contexts = record["policy"]["contexts"]
-        old = host._labeled_host_assets(old_assets, contexts)
-        new = host._labeled_host_assets(incoming_assets, contexts)
+        previous_contexts = record["policy"]["contexts"]
+        old = host._labeled_host_assets(old_assets, previous_contexts)
         if record["host"]["scope"] != host._host_asset_scope(root, old, _OWNER, previous, None):
             raise stage._InstallStageError(_ERROR)
-        if [asset.target for asset in old] != [asset.target for asset in new]:
+        previous_assets = {asset.target: asset for asset in old}
+        incoming_targets = {asset.target for asset in incoming_assets}
+        additions = incoming_targets - previous_assets.keys()
+        if previous_assets.keys() - incoming_targets or additions not in (set(), _WORKER_RELAY_TEMPLATES):
             raise stage._InstallStageError("host_successor_layout_changed")
+        for path in sorted(additions - record["replacements"].keys()):
+            with host._lease_parent(root, path, _OWNER) as (parent, name):
+                if not LocalFleetHomeV2Filesystem()._lstat_absent(parent, name):
+                    raise stage._InstallStageError("host_successor_asset_not_owned")
+        contexts = previous_contexts | dict.fromkeys(additions, _WORKER_RELAY_UNIT_CONTEXT)
+        new = host._labeled_host_assets(incoming_assets, contexts)
         observed = _read_retained_labels(root, install, incoming, incoming_tree)
         modes = {asset.target: stat.S_IFREG | asset.member.mode for asset in new} | {
             path: node.mode for path, node in observed.items()
@@ -383,9 +411,14 @@ def apply_prepared_control_release_successor(
             if {asset.target: resolved[asset.target] for asset in new} != contexts:
                 raise stage._InstallStageError("host_policy_file_contexts_changed")
 
-        verify_file_contexts()
-        if any(before != after and before.target not in record["host"]["owned"]
-               for before, after in zip(old, new, strict=True)):
+        # New unit paths resolve to their expected type only under the incoming policy.
+        if not additions or record["committed"]:
+            verify_file_contexts()
+        if any(
+            asset.target in previous_assets and previous_assets[asset.target] != asset
+            and asset.target not in record["host"]["owned"]
+            for asset in new
+        ):
             raise stage._InstallStageError("host_successor_asset_not_owned")
         if not record["committed"]:
             _write(journal, _RECEIPT, record)
@@ -413,8 +446,8 @@ def apply_prepared_control_release_successor(
                 store.replace(journal, package.data, previous_policy_sha)
                 verify_file_contexts()
         owned = {}
-        for before, after in zip(old, new, strict=True):
-            pin = _advance_asset(root, journal, record, before, after, verify)
+        for after in new:
+            pin = _advance_asset(root, journal, record, previous_assets.get(after.target), after, verify)
             if pin is not None:
                 owned[after.target] = pin
         if not record["committed"]:

@@ -353,15 +353,23 @@ class HeadlessWriteScopeStore:
     def has_available(self, agent_id: str) -> bool:
         return bool(self._available(agent_id))
 
-    def available_worktree(self, agent_id: str) -> ScopeAttestation | None:
-        """Read an available worktree without expiring or consuming its record."""
+    def available_worktree(
+        self, agent_id: str, *, assignment_id: str | None = None,
+    ) -> ScopeAttestation | None:
+        """Find a fresh attestation or the same assignment's previously bound one."""
         agent_id = self._require_text(agent_id, "agent_id", 200)
         with self._locked():
             records = self._load_records_unlocked()
         available = [
             attestation
             for _path, attestation in records
-            if attestation.agent_id == agent_id and attestation.lifecycle == "available"
+            if attestation.agent_id == agent_id and (
+                attestation.lifecycle == "available"
+                or (
+                    assignment_id is not None and attestation.lifecycle == "bound"
+                    and attestation.assignment_id == assignment_id
+                )
+            )
         ]
         if len(available) > 1:
             raise self._failure(
@@ -372,7 +380,7 @@ class HeadlessWriteScopeStore:
         if not available:
             return None
         attestation = available[0]
-        if self._is_expired(attestation):
+        if attestation.lifecycle == "available" and self._is_expired(attestation):
             raise self._failure(
                 "headless_attestation_expired",
                 "worktree attestation has expired",
@@ -388,6 +396,7 @@ class HeadlessWriteScopeStore:
         *,
         assignment_id: str,
         provider_generation: int | str,
+        expected_attestation_id: str | None = None,
     ) -> ScopeBinding:
         agent_id = self._require_text(agent_id, "agent_id", 200)
         assignment_id = self._require_text(
@@ -397,7 +406,14 @@ class HeadlessWriteScopeStore:
         declarations = self._normalize_declared_paths(write_paths)
         repository = self._real_directory(repository_root)
         with self._locked():
-            available = self._available_unlocked(agent_id)
+            if expected_attestation_id is None:
+                available = self._available_unlocked(agent_id)
+            else:
+                exact = self._read_unlocked(expected_attestation_id)
+                available = [exact] if (
+                    exact.lifecycle == "available" and not self._is_expired(exact)
+                    or exact.lifecycle == "bound" and exact.assignment_id == assignment_id
+                ) else []
             if not available:
                 raise self._failure(
                     "headless_write_scope_unenforced",
@@ -416,40 +432,61 @@ class HeadlessWriteScopeStore:
             declarations = self._verify_declared_paths(
                 attestation.worktree_path, declarations
             )
-            updated = self._replace(
-                attestation,
-                lifecycle="bound",
-                assignment_id=assignment_id,
-                provider_generation=provider_generation,
-                declared_write_paths=declarations,
+            if attestation.lifecycle == "bound":
+                if (
+                    attestation.provider_generation != provider_generation
+                    or attestation.declared_write_paths != declarations
+                ):
+                    raise self._failure(
+                        "headless_attestation_invalid",
+                        "the bound write scope differs from the original allocation",
+                        "recover the original assignment and its scope",
+                    )
+                updated = attestation
+            else:
+                updated = self._replace(
+                    attestation,
+                    lifecycle="bound",
+                    assignment_id=assignment_id,
+                    provider_generation=provider_generation,
+                    declared_write_paths=declarations,
+                )
+                self._write_unlocked(updated)
+        return self._bound_scope(updated)
+
+    def _bound_scope(self, attestation: ScopeAttestation) -> ScopeBinding:
+        if attestation.assignment_id is None or attestation.provider_generation is None:
+            raise self._failure(
+                "headless_attestation_invalid",
+                "scope has no assignment or provider generation",
+                "recover the original assignment and its scope",
             )
-            self._write_unlocked(updated)
         return ScopeBinding(
-            attestation_id=updated.attestation_id,
-            agent_id=updated.agent_id,
-            assignment_id=assignment_id,
-            repository_root=updated.repository_root,
-            repository_device=updated.repository_device,
-            repository_inode=updated.repository_inode,
-            worktree_path=updated.worktree_path,
-            baseline_commit=updated.baseline_commit,
-            provider_generation=provider_generation,
-            declared_write_paths=declarations,
-            worktree_device=updated.worktree_device,
-            worktree_inode=updated.worktree_inode,
-            common_git_dir=updated.common_git_dir,
-            common_git_device=updated.common_git_device,
-            common_git_inode=updated.common_git_inode,
-            branch=updated.branch,
-            detached=updated.detached,
-            requested_base_ref=updated.requested_base_ref,
-            creation_generation=updated.creation_generation,
-            created_at_utc=updated.created_at_utc,
-            history_reflog_count=updated.history_reflog_count,
-            history_reflog_digest=updated.history_reflog_digest,
-            history_reflog_anchor=updated.history_reflog_anchor,
-            index_flags=updated.index_flags,
-            git_metadata_digest=updated.git_metadata_digest,
+            attestation_id=attestation.attestation_id,
+            agent_id=attestation.agent_id,
+            assignment_id=attestation.assignment_id,
+            repository_root=attestation.repository_root,
+            repository_device=attestation.repository_device,
+            repository_inode=attestation.repository_inode,
+            worktree_path=attestation.worktree_path,
+            baseline_commit=attestation.baseline_commit,
+            provider_generation=attestation.provider_generation,
+            declared_write_paths=attestation.declared_write_paths,
+            worktree_device=attestation.worktree_device,
+            worktree_inode=attestation.worktree_inode,
+            common_git_dir=attestation.common_git_dir,
+            common_git_device=attestation.common_git_device,
+            common_git_inode=attestation.common_git_inode,
+            branch=attestation.branch,
+            detached=attestation.detached,
+            requested_base_ref=attestation.requested_base_ref,
+            creation_generation=attestation.creation_generation,
+            created_at_utc=attestation.created_at_utc,
+            history_reflog_count=attestation.history_reflog_count,
+            history_reflog_digest=attestation.history_reflog_digest,
+            history_reflog_anchor=attestation.history_reflog_anchor,
+            index_flags=attestation.index_flags,
+            git_metadata_digest=attestation.git_metadata_digest,
         )
 
     def revalidate(
@@ -650,7 +687,7 @@ class HeadlessWriteScopeStore:
             return attestation
 
     @contextmanager
-    def _locked(self) -> Iterator[None]:
+    def _locked(self, *, repo_id: str | None = None) -> Iterator[None]:
         held = self._journal_state_fd.get()
         if held is not None:
             if self._journal_owner.get() != (os.getpid(), threading.get_ident()):
@@ -675,7 +712,8 @@ class HeadlessWriteScopeStore:
         with ExitStack() as stack:
             registry = self.storage_registry
             if registry is not None:
-                for key in sorted(registry._bindings):
+                repo_ids = (repo_id,) if repo_id is not None else sorted(registry._bindings)
+                for key in repo_ids:
                     binding = registry.get(key)
                     if binding.common_git_identity is None:
                         raise ValueError("headless_storage_binding_unavailable")

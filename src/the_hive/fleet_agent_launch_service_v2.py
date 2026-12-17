@@ -31,16 +31,20 @@ from the_hive.fleet_home_broker_protocol import (
     MAX_CHPB_GENERATION,
     MAX_CHPB_INODE,
     REVIEW_WORKSPACE_PATH,
+    WORKER_WORKSPACE_PATH,
+    _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     _validate_executable_pin,
     agent_start_home_path_for_mcs,
     agent_unit_name_for_mcs,
 )
 from the_hive.fleet_openai_canary_relay_service import _open
+from the_hive.native_original import NativeBindingError, native_write_roots_payload, resolve_native_write_roots
 
 _BOOT_ID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", re.ASCII)
 _INVOCATION = re.compile(r"[0-9a-f]{32}", re.ASCII)
 _DIGEST = re.compile(r"[0-9a-f]{64}", re.ASCII)
 _MAX_PREPARATION_BYTES = 2048
+_MAX_WORKER_PREPARATION_BYTES = 65536
 _MAX_CA_BUNDLE_BYTES = 1 << 20
 _MAX_REVIEW_MANIFEST_BYTES = 1 << 20
 _BOOT_ID_PATH = Path("/proc/sys/kernel/random/boot_id")
@@ -69,6 +73,9 @@ class AgentLauncherPreparationV2:
     staged_auth_sha256: str
     review_view: DirectoryIdentity | None = None
     review_manifest_sha256: str | None = None
+    worker_view: DirectoryIdentity | None = None
+    worker_principal_id: str | None = None
+    worker_write_roots: tuple[tuple[str, int, int, str], ...] = ()
 
 
 def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> bytes:
@@ -135,20 +142,52 @@ def encode_agent_launcher_preparation(prepared: AgentLauncherPreparationV2) -> b
             review_view=[identity.dev, identity.ino, identity.mode],
             review_manifest_sha256=prepared.review_manifest_sha256,
         )
+    if prepared.worker_view is not None or prepared.worker_principal_id is not None or prepared.worker_write_roots:
+        identity = prepared.worker_view
+        if (
+            prepared.review_view is not None
+            or type(identity) is not DirectoryIdentity
+            or type(identity.dev) is not int
+            or not 0 <= identity.dev <= MAX_CHPB_DEVICE
+            or type(identity.ino) is not int
+            or not 1 <= identity.ino <= MAX_CHPB_INODE
+            or type(identity.mode) is not int
+            or not stat.S_IFDIR <= identity.mode <= (stat.S_IFDIR | 0o777)
+            or type(prepared.worker_principal_id) is not str
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(prepared.worker_principal_id) is None
+        ):
+            raise LauncherError("agent launch preparation invalid")
+        try:
+            worker_roots = native_write_roots_payload(prepared.worker_write_roots)
+        except NativeBindingError:
+            raise LauncherError("agent launch preparation invalid") from None
+        if any(
+            not str(row["path"]).startswith(WORKER_WORKSPACE_PATH + "/")
+            for row in worker_roots
+        ):
+            raise LauncherError("agent launch preparation invalid")
+        document.update(
+            schema_version=3,
+            agent=prepared.worker_principal_id,
+            worker_view=[identity.dev, identity.ino, identity.mode],
+            worker_write_roots=prepared.worker_write_roots,
+        )
     raw = (json.dumps(document, sort_keys=True, separators=(",", ":")) + "\n").encode(
         "ascii"
     )
-    if len(raw) > _MAX_PREPARATION_BYTES:
+    limit = _MAX_WORKER_PREPARATION_BYTES if prepared.worker_view is not None else _MAX_PREPARATION_BYTES
+    if len(raw) > limit:
         raise LauncherError("agent launch preparation invalid")
     return raw
 
 
 def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
-    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_PREPARATION_BYTES:
+    if type(raw) is not bytes or not 0 < len(raw) <= _MAX_WORKER_PREPARATION_BYTES:
         raise LauncherError("agent launch preparation invalid")
     try:
         fields = json.loads(raw.decode("ascii"))
         review_view = fields.get("review_view")
+        worker_view = fields.get("worker_view")
         prepared = AgentLauncherPreparationV2(
             activation_id=fields["activation_id"],
             boot_id=fields["boot_id"],
@@ -165,6 +204,12 @@ def decode_agent_launcher_preparation(raw: bytes) -> AgentLauncherPreparationV2:
             staged_auth_sha256=fields["staged_auth_sha256"],
             review_view=DirectoryIdentity(*review_view) if review_view is not None else None,
             review_manifest_sha256=fields.get("review_manifest_sha256"),
+            worker_view=DirectoryIdentity(*worker_view) if worker_view is not None else None,
+            worker_principal_id=fields["agent"] if worker_view is not None else None,
+            worker_write_roots=tuple(
+                (path, device, inode, kind)
+                for path, device, inode, kind in fields.get("worker_write_roots", ())
+            ),
         )
         if raw == encode_agent_launcher_preparation(prepared):
             return prepared
@@ -178,12 +223,27 @@ def _mount_id(descriptor: int) -> int:
         for line in info:
             if line.startswith("mnt_id:"):
                 return int(line.partition(":")[2])
-    raise LauncherError("agent review workspace mount unavailable")
+    raise LauncherError("agent project workspace mount unavailable")
 
 
-def _check_unmounted_review_destination(run: int, view: int) -> None:
+def _check_bound_project_mount(
+    parent: int, view: int, expected: DirectoryIdentity, label: bytes, *, read_only: bool,
+) -> int:
+    mount = _mount_id(view)
+    observed = os.fstat(view)
+    if (
+        mount == _mount_id(parent)
+        or DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != expected
+        or bool(os.fstatvfs(view).f_flag & os.ST_RDONLY) != read_only
+        or os.getxattr(view, "security.selinux").rstrip(b"\0") != label
+    ):
+        raise LauncherError("agent project workspace binding invalid")
+    return mount
+
+
+def _check_unmounted_project_destination(run: int, view: int, kind: str) -> None:
     if _mount_id(view) != _mount_id(run):
-        raise LauncherError("unexpected agent review workspace")
+        raise LauncherError(f"unexpected agent {kind} workspace")
     try:
         with _open(".", _PATH_DIRECTORY_FLAGS, view):
             pass
@@ -196,7 +256,7 @@ def _check_unmounted_review_destination(run: int, view: int) -> None:
             (observed.st_uid, observed.st_gid, observed.st_mode) != (0, 0, stat.S_IFDIR | 0o755)
             or os.listdir(readable)
         ):
-            raise LauncherError("unexpected agent review workspace")
+            raise LauncherError(f"unexpected agent {kind} workspace")
 
 
 def _check_launcher_review_view(prepared: AgentLauncherPreparationV2) -> None:
@@ -211,16 +271,12 @@ def _check_launcher_review_view(prepared: AgentLauncherPreparationV2) -> None:
                 raise LauncherError("agent review workspace unavailable") from None
             return
         if prepared.review_view is None:
-            _check_unmounted_review_destination(run, view)
+            _check_unmounted_project_destination(run, view, "review")
             return
-        observed = os.fstat(view)
         label = f"system_u:object_r:the_hive_review_project_t:s0:{prepared.mcs_pair}".encode("ascii")
-        if (
-            DirectoryIdentity(observed.st_dev, observed.st_ino, observed.st_mode) != prepared.review_view
-            or (observed.st_uid, observed.st_gid) != (0, 0)
-            or not os.fstatvfs(view).f_flag & os.ST_RDONLY
-            or os.getxattr(view, "security.selinux").rstrip(b"\0") != label
-        ):
+        mount = _check_bound_project_mount(run, view, prepared.review_view, label, read_only=True)
+        observed = os.fstat(view)
+        if (observed.st_uid, observed.st_gid) != (0, 0):
             raise LauncherError("agent review workspace binding invalid")
         manifest = held.enter_context(_open("manifest.json", _FILE_FLAGS, view))
         info = os.fstat(manifest)
@@ -228,12 +284,45 @@ def _check_launcher_review_view(prepared: AgentLauncherPreparationV2) -> None:
             not stat.S_ISREG(info.st_mode)
             or (info.st_uid, info.st_gid, info.st_nlink) != (0, 0, 1)
             or not 1 <= info.st_size <= _MAX_REVIEW_MANIFEST_BYTES
+            or _mount_id(manifest) != mount
             or os.getxattr(manifest, "security.selinux").rstrip(b"\0") != label
         ):
             raise LauncherError("agent review manifest binding invalid")
         raw = os.pread(manifest, info.st_size + 1, 0)
         if len(raw) != info.st_size or sha256(raw).hexdigest() != prepared.review_manifest_sha256:
             raise LauncherError("agent review manifest binding invalid")
+
+
+def _check_launcher_worker_view(prepared: AgentLauncherPreparationV2) -> None:
+    directory = Path(WORKER_WORKSPACE_PATH)
+    identity = prepared.worker_view
+    flags = _PATH_DIRECTORY_FLAGS if identity is None else _DIRECTORY_FLAGS
+    with ExitStack() as held:
+        try:
+            run = held.enter_context(_open(str(directory.parent), _DIRECTORY_FLAGS))
+            view = held.enter_context(_open(directory.name, flags, run))
+        except FileNotFoundError:
+            if identity is not None:
+                raise LauncherError("agent worker workspace unavailable") from None
+            return
+        if identity is None:
+            _check_unmounted_project_destination(run, view, "worker")
+            return
+        label = f"system_u:object_r:the_hive_review_project_t:s0:{prepared.mcs_pair}".encode("ascii")
+        _check_bound_project_mount(run, view, identity, label, read_only=False)
+        write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{prepared.mcs_pair}".encode("ascii")
+        try:
+            declared_paths = tuple(
+                Path(path).relative_to(directory).as_posix() for path, _, _, _ in prepared.worker_write_roots
+            )
+            opened = resolve_native_write_roots(
+                directory, declared_paths, project_fd=view, project_identity=(identity.dev, identity.ino),
+                require_same_mount=True, expected_label=write_label,
+            )
+        except (NativeBindingError, ValueError):
+            raise LauncherError("agent worker workspace write roots invalid") from None
+        if opened != prepared.worker_write_roots:
+            raise LauncherError("agent worker workspace write roots invalid")
 
 
 def _credential_size(descriptor: int, owners: set[int], limit: int) -> int:
@@ -272,8 +361,8 @@ def _read_launcher_preparation(unit: str) -> AgentLauncherPreparationV2:
             with _open(V1_CA_BUNDLE_CREDENTIAL, _FILE_FLAGS, directory) as certificate:
                 _credential_size(certificate, owners, _MAX_CA_BUNDLE_BYTES)
             with _open(_LAUNCH_CREDENTIAL, _FILE_FLAGS, directory) as descriptor:
-                size = _credential_size(descriptor, owners, _MAX_PREPARATION_BYTES)
-                raw = os.pread(descriptor, _MAX_PREPARATION_BYTES + 1, 0)
+                size = _credential_size(descriptor, owners, _MAX_WORKER_PREPARATION_BYTES)
+                raw = os.pread(descriptor, size + 1, 0)
                 if len(raw) != size:
                     raise LauncherError("agent launch credential unavailable")
     return decode_agent_launcher_preparation(raw)
@@ -338,6 +427,7 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             manifest, json.loads(manifest)["payload_version"]
         )
         _check_launcher_review_view(prepared)
+        _check_launcher_worker_view(prepared)
         cgroup_dev, cgroup_ino = _process_cgroup(proc, f"/system.slice/{unit}")
         with _lease_v2_path(
             agent_start_home_path_for_mcs(mcs_pair), set(), program=False
@@ -357,6 +447,7 @@ def main(mcs_pair: str, manifest: bytes, manifest_sha256: str) -> int:
             cgroup_ino,
             prepared.executable,
             directory,
+            principal_id=prepared.worker_principal_id,
         )
         responder = AgentStartResponderIdentity(
             prepared.broker_pid,

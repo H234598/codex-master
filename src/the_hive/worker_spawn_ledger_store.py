@@ -28,12 +28,14 @@ from the_hive.worker_spawn_ledger import (
     WorkerFailureCodeV1,
     WorkerFailureJournalV1,
     WorkerFailureOriginV1,
+    WorkerPermissionReceipt,
     WorkerRegistryIntentV1,
     WorkerSpawnLedger,
     WorkerSpawnTicketV2,
     _NEXT_COMPENSATION,
     _NEXT_PHASES,
     _RESUME_BIND_PHASES,
+    _TEAMLEAD_ASSIGNMENT_PREFIX,
     _initial_compensation_status,
     _require_failure_journal_for_phase,
 )
@@ -247,12 +249,29 @@ def _record_binding(fields: dict[str, object]) -> dict[str, object]:
 
 
 def _intent_from_document(value: object) -> WorkerRegistryIntentV1:
+    if type(value) is dict and "project_permissions" in value:
+        fields = _fields(value, (*_RECORD_FIELDS, "principal_digest", "project_permissions"))
+        receipt = _fields(fields["project_permissions"], ("sha256", "size"))
+        return WorkerRegistryIntentV1(
+            **_record_binding(fields), principal_digest=_digest(fields["principal_digest"]),
+            project_permissions=WorkerPermissionReceipt(receipt["sha256"], _counter(receipt["size"])),
+        )
     if type(value) is dict and "principal_digest" in value:
         fields = _fields(value, (*_RECORD_FIELDS, "principal_digest"))
         return WorkerRegistryIntentV1(
             **_record_binding(fields), principal_digest=_digest(fields["principal_digest"]),
         )
     return WorkerRegistryIntentV1(**_record_binding(_fields(value, _RECORD_FIELDS)))
+
+
+def _intent_to_document(record: WorkerRegistryIntentV1) -> dict[str, object]:
+    result = _record_to_document(record)
+    if record.principal_digest is not None:
+        result["principal_digest"] = record.principal_digest
+    if record.project_permissions is not None:
+        receipt = record.project_permissions
+        result["project_permissions"] = {"sha256": receipt.sha256, "size": receipt.size}
+    return result
 
 
 def _failure_from_document(value: object) -> WorkerFailureJournalV1:
@@ -292,14 +311,7 @@ def _encode_state(state: SpawnLedgerStateV2) -> bytes:
             _lease_binding_reference_to_document(reference)
             for reference in state.used_lease_binding_references
         ],
-        "registry_intents": [
-            (
-                _record_to_document(record)
-                if record.principal_digest is None
-                else {**_record_to_document(record), "principal_digest": record.principal_digest}
-            )
-            for record in state.registry_intents
-        ],
+        "registry_intents": [_intent_to_document(record) for record in state.registry_intents],
         "failure_journals": [
             {
                 **_record_to_document(record),
@@ -547,11 +559,12 @@ def _require_ticket_progress(
         raise ValueError("spawn ledger failure history drift")
     initial = previous
     if initial is None:
+        direct_assignment = target.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
         initial = replace(
             target,
             ledger_revision=LedgerRevision(1),
-            phase=SpawnPhase.REQUESTED,
-            claimed_by_principal_id=None,
+            phase=SpawnPhase.CLAIMED if direct_assignment else SpawnPhase.REQUESTED,
+            claimed_by_principal_id=target.authorized_teamlead_id if direct_assignment else None,
             lease_binding_reference=None,
             account_binding_digest=None,
             resume_capsule_digest=None,

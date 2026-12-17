@@ -4,6 +4,290 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_capacity_accepts_only_green_resources_or_the_separate_model_check(self):
+        from the_hive.native_worker_project_owner import _worker_capacity_ready
+
+        for allowed, reason, expected in (
+            (True, "probe_ready", True),
+            (False, "probe_model_evidence_required", True),
+            (False, "probe_stale", False),
+            (False, "probe_red", False),
+            (True, "probe_model_evidence_required", False),
+        ):
+            self.assertEqual(_worker_capacity_ready({
+                "allowed": allowed, "reason_code": reason, "raw_output": "not_returned",
+            }), expected)
+
+    def test_worker_capacity_guard_stays_held_until_the_broker_acknowledges(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager, nullcontext
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_root_system_bus as broker, fleet_worker_project_handoff as wire
+        from the_hive import native_mcp_service, native_worker_project_owner
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        observed = []
+
+        @contextmanager
+        def hold(deadline, **_operator):
+            self.assertGreater(deadline, monotonic_ns())
+            observed.append("locked")
+            yield lambda: self.assertEqual(observed, ["locked"])
+            observed.append("released")
+
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        pidfd = os.pidfd_open(os.getpid())
+        try:
+            with (
+                sender, receiver, ThreadPoolExecutor(max_workers=1) as pool,
+                patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+                patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+                patch.object(wire, "_require_project_owner_peer"),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(native_worker_project_owner, "hold_operator_worker_capacity", side_effect=hold),
+                patch.object(native_worker_project_owner, "lease_worker_operator_image",
+                             return_value=nullcontext(Path("/host-image"))),
+                patch.object(broker, "_lease_worker_project_receiver", return_value=nullcontext((sender, pidfd))),
+            ):
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
+                pending = pool.submit(handler, receiver)
+                provider = object.__new__(broker._RootWorkerUsageProvider)
+                with provider._lease_worker_capacity(monotonic_ns() + 2_000_000_000):
+                    self.assertEqual(observed, ["locked"])
+                pending.result(timeout=2)
+                self.assertEqual(observed, ["locked", "released"])
+        finally:
+            os.close(pidfd)
+
+    def test_managed_worker_project_owner_binds_the_configured_operator(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff, native_mcp_service
+        from the_hive import native_worker_project_owner, fleet_home_broker_install_selinux_v2
+        from the_hive import fleet_home_broker_install_stage_v2
+
+        image = Path("/approved-image")
+        host_image = Path("/host-image")
+        manifest_digest = "sha256:" + "a" * 64
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        channel = object()
+        for enabled in (False, True):
+            with (
+                patch.object(fleet_worker_project_handoff, "worker_project_socket_policy_loaded", return_value=enabled),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as prepare,
+                patch.object(native_worker_project_owner, "borrow_operator_worktree",
+                             Mock(return_value=nullcontext("source"))) as borrow,
+                patch.object(native_worker_project_owner, "lease_worker_operator_image",
+                             return_value=nullcontext(host_image)) as mount,
+                patch.object(fleet_worker_project_handoff, "lease_worker_owner_peer",
+                             return_value=nullcontext((18, (7, 0, 0), b"{"))),
+            ):
+                owner = native_mcp_service._managed_worker_project_owner(
+                    image, account, manifest_digest=manifest_digest,
+                )
+                if not enabled:
+                    self.assertIsNone(owner)
+                    prepare.assert_not_called()
+                    continue
+                owner(channel)
+                original_channel, borrow_under_operator = prepare.call_args.args
+                self.assertIs(original_channel, channel)
+                with borrow_under_operator("request", 18, 123) as source:
+                    self.assertEqual(source, "source")
+                mount.assert_called_once_with(image, uid=1000, gid=1000, manifest_digest=manifest_digest)
+                borrow.assert_called_once_with(
+                    "request", 18, 123, image=host_image, uid=1000, gid=1000, home="/home/operator", user="operator",
+                )
+
+    def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
+        import socket
+        from contextlib import nullcontext
+        from itertools import product
+        from struct import pack
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff as wire, native_mcp_service
+        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        for operation, with_descriptor in product(
+            (
+                wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
+                wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_PLAN_PROJECT_FRAME, wire.WORKER_BIND_PROJECT_FRAME,
+                wire.WORKER_RETURN_PROJECT_FRAME,
+            ),
+            (False, True),
+        ):
+            sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with (
+                sender, receiver,
+                patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+                patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(fleet_v1_boot_owner, "commit_worker_home_once", return_value=b"committed") as commit,
+                patch.object(fleet_v1_boot_owner, "cleanup_worker_home_once", return_value=b"discarded") as cleanup,
+                patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
+                patch.object(fleet_v1_boot_owner, "plan_worker_project_once",
+                             side_effect=lambda order, *, plan, **_: plan(order, (42, 3, "c1,c9"))),
+                patch.object(fleet_v1_boot_owner, "bind_worker_project_once",
+                             side_effect=lambda order, *, bind, **_: bind(order, 21, 22, 23)),
+                patch.object(fleet_v1_boot_owner, "return_worker_project_once",
+                             side_effect=lambda order, *, finish, **_: finish(order, lambda *_: None)),
+                patch("the_hive.native_worker_project_owner.read_operator_worker_assignment",
+                      return_value=b"authorized") as authorize,
+                patch("the_hive.native_worker_project_owner.plan_operator_worker_project",
+                      return_value=b"reserved") as reserve,
+                patch("the_hive.native_worker_project_owner.bind_operator_worker_runtime",
+                      return_value=b"bound") as bind,
+                patch("the_hive.native_worker_project_owner.return_operator_worker_project",
+                      return_value=b"returned") as finish,
+                patch("the_hive.native_worker_project_owner.lease_worker_operator_image",
+                      return_value=nullcontext(Path("/host-image"))) as mount,
+            ):
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
+                frame = operation + b"order"
+                if with_descriptor:
+                    sender.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", sender.fileno()))])
+                    with self.assertRaises(GatewaySocketError):
+                        handler(receiver)
+                    commit.assert_not_called()
+                    cleanup.assert_not_called()
+                    authorize.assert_not_called()
+                    reserve.assert_not_called()
+                    bind.assert_not_called()
+                    finish.assert_not_called()
+                    mount.assert_not_called()
+                else:
+                    sender.send(frame)
+                    handler(receiver)
+                    if operation == wire.WORKER_HOME_COMMIT_FRAME:
+                        self.assertEqual(sender.recv(32), b"committed")
+                        self.assertEqual(commit.call_args.args, (b"order",))
+                        self.assertEqual(commit.call_args.kwargs["operator_home"], Path(account.pw_dir))
+                        self.assertEqual(commit.call_args.kwargs["operator_uid"], account.pw_uid)
+                        cleanup.assert_not_called()
+                    elif operation == wire.WORKER_HOME_CLEANUP_FRAME:
+                        self.assertEqual(sender.recv(32), b"discarded")
+                        self.assertEqual(cleanup.call_args.args, (b"order",))
+                        commit.assert_not_called()
+                    elif operation == wire.WORKER_AUTHORIZATION_FRAME:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(10))
+                        self.assertEqual(sender.recv(32), b"authorized")
+                        self.assertEqual(authorize.call_args.args[0], b"order")
+                        self.assertEqual(authorize.call_args.kwargs["uid"], account.pw_uid)
+                        self.assertEqual(authorize.call_args.kwargs["image"], Path("/host-image"))
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
+                    elif operation == wire.WORKER_PLAN_PROJECT_FRAME:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
+                        self.assertEqual(sender.recv(32), b"reserved")
+                        self.assertEqual(reserve.call_args.args[:2], (b"order", os.getpid()))
+                        self.assertEqual(reserve.call_args.kwargs["uid"], account.pw_uid)
+                        self.assertEqual(reserve.call_args.kwargs["image"], Path("/host-image"))
+                        self.assertEqual(reserve.call_args.kwargs["projection"], (42, 3, "c1,c9"))
+                        authorize.assert_not_called()
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
+                    elif operation == wire.WORKER_BIND_PROJECT_FRAME:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(5))
+                        self.assertEqual(sender.recv(32), b"bound")
+                        self.assertEqual(bind.call_args.args[0], b"order")
+                        self.assertEqual(bind.call_args.args[1][1:], (21, 22, 23))
+                        self.assertEqual(bind.call_args.kwargs["image"], Path("/host-image"))
+                        authorize.assert_not_called()
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
+                        self.assertEqual(sender.recv(32), b"returned")
+                        self.assertEqual(finish.call_args.args[0], b"order")
+                        self.assertEqual(finish.call_args.kwargs["image"], Path("/host-image"))
+                        authorize.assert_not_called()
+                        bind.assert_not_called()
+                project.assert_not_called()
+
+    def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import fleet_worker_project_handoff as handoff
+
+        calls = []
+
+        def remember(kind):
+            return Mock(side_effect=lambda label: calls.append((kind, getattr(label, "value", label))) or 0)
+
+        api = SimpleNamespace(
+            security_getenforce=Mock(return_value=1), freecon=Mock(),
+            getsockcreatecon_raw=Mock(return_value=0), getfscreatecon_raw=Mock(return_value=0),
+            setsockcreatecon_raw=remember("peer"), setfscreatecon_raw=remember("file"),
+        )
+        with patch.object(handoff.ctypes, "CDLL", return_value=api):
+            with self.assertRaisesRegex(RuntimeError, "bind failed"), handoff.worker_project_socket_labels():
+                self.assertEqual(calls, [
+                    ("peer", handoff._OWNER_PEER_CONTEXT), ("file", handoff._OWNER_FILE_CONTEXT),
+                ])
+                raise RuntimeError("bind failed")
+        self.assertEqual(calls, [
+            ("peer", handoff._OWNER_PEER_CONTEXT), ("file", handoff._OWNER_FILE_CONTEXT),
+            ("file", None), ("peer", None),
+        ])
+
+    def test_native_worker_owner_socket_checks_label_before_listening(self):
+        import socket
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+
+        from the_hive import fleet_worker_project_handoff as handoff
+        from the_hive import native_mcp_service as service
+
+        calls = []
+        endpoint = service.ROOT_WORKER_PROJECT_SOCKET
+        listener = MagicMock()
+        listener.__enter__.return_value = listener
+        listener.bind.side_effect = lambda _: calls.append("bind")
+
+        @contextmanager
+        def socket_labels():
+            calls.append("set")
+            yield
+            calls.append("restore")
+
+        with (
+            patch.object(service, "_reclaim_stale_native_listener"),
+            patch.object(service.socket, "socket", return_value=listener) as create,
+            patch.object(Path, "lstat", side_effect=FileNotFoundError) as lstat,
+            patch.object(handoff, "worker_project_socket_labels", socket_labels),
+            patch.object(handoff, "require_worker_project_socket_file") as verify,
+        ):
+            lstat.side_effect = [os.stat("."), FileNotFoundError]
+            verify.side_effect = lambda _: calls.append("verify")
+            listener.listen.side_effect = lambda _: calls.append("listen")
+            with patch.object(service.os, "chown"), patch.object(Path, "chmod"):
+                with service._root_service_listener(
+                    endpoint, gid=0, witness=True, socket_type=socket.SOCK_SEQPACKET, mode=0o600,
+                ) as bound:
+                    self.assertIs(bound, listener)
+            create.assert_called_once_with(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.assertEqual(calls, ["set", "bind", "restore", "verify", "listen"])
+
     def test_listener_owner_creates_missing_runtime_directory(self):
         import stat
         import tempfile
@@ -46,7 +330,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     self.fail("owner accepted a directory that clients cannot traverse")
             self.assertEqual(stat.S_IMODE(inaccessible.stat().st_mode), 0o700)
 
-    def test_pins_release_until_both_listeners_are_ready(self):
+    def test_pins_release_until_configured_listeners_are_ready(self):
         from contextlib import contextmanager, nullcontext
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -62,6 +346,7 @@ class NativeMcpServiceTests(unittest.TestCase):
 
         supervisor = Mock()
         supervisor.add_mcp_listener.side_effect = lambda *_, **__: calls.append("ingress_watched")
+        supervisor.add_worker_project_listener.side_effect = lambda *_, **__: calls.append("project_owner_watched")
         handlers = {}
 
         def step(_timeout):
@@ -69,6 +354,17 @@ class NativeMcpServiceTests(unittest.TestCase):
             handlers[service.signal.SIGTERM]()
 
         supervisor.step.side_effect = step
+
+        def listen(path, *, gid, witness, **options):
+            if path == service.ROOT_WORKER_PROJECT_SOCKET:
+                self.assertEqual((gid, witness, options), (
+                    0, True, {"socket_type": service.socket.SOCK_SEQPACKET, "mode": 0o600},
+                ))
+                calls.append("project_owner_bound")
+            else:
+                calls.append("witness_bound" if witness else "ingress_bound")
+            return nullcontext(Mock())
+
         with (
             patch.object(service.os, "geteuid", return_value=0),
             patch.object(service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
@@ -80,9 +376,8 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(service, "_read_kernel_membership", return_value=b" ".join(service._G5_CONTROLLERS)),
             patch.object(service, "prepare_protected_mcp_launcher", return_value=nullcontext(Mock())),
             patch.object(service, "_hold_native_listener_owner", return_value=nullcontext()),
-            patch.object(service, "_root_service_listener", side_effect=lambda *_, witness, **__: (
-                calls.append("witness_bound" if witness else "ingress_bound") or nullcontext(Mock())
-            )),
+            patch.object(service, "_managed_worker_project_owner", return_value=None),
+            patch.object(service, "_root_service_listener", side_effect=listen),
             patch.object(service, "NativeWitnessSupervisor", return_value=nullcontext(supervisor)),
             patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({
                 signum: callback,
@@ -91,14 +386,18 @@ class NativeMcpServiceTests(unittest.TestCase):
                 calls.append("ready" if managed else "unmanaged_ready")
             )),
         ):
-            self.assertEqual(service.serve_native_mcp_supervisor(
-                image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
-                manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
-            ), 0)
-        self.assertEqual(calls, [
-            "release_held", "witness_bound", "ingress_bound", "ingress_watched",
-            "ready", "release_closed", "serve",
-        ])
+            for worker_project_owner in (None, Mock()):
+                calls.clear()
+                self.assertEqual(service.serve_native_mcp_supervisor(
+                    image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
+                    manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
+                    worker_project_owner=worker_project_owner,
+                ), 0)
+                expected = ["release_held", "witness_bound", "ingress_bound", "ingress_watched"]
+                if worker_project_owner is not None:
+                    expected.extend(("project_owner_bound", "project_owner_watched"))
+                    self.assertIs(supervisor.add_worker_project_listener.call_args.kwargs["serve"], worker_project_owner)
+                self.assertEqual(calls, [*expected, "ready", "release_closed", "serve"])
 
     @unittest.skipIf(os.geteuid() == 0, "needs a nonroot service candidate")
     def test_service_rejects_an_unprivileged_start_before_binding_an_endpoint(self):

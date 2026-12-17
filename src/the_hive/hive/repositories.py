@@ -230,7 +230,7 @@ def _fd_identity(fd: int) -> NodeIdentity:
 
 
 def _mount_table() -> Mapping[int, tuple]:
-    return _parse_mount_table(Path("/proc/self/mountinfo").read_bytes())
+    return _parse_mount_table(Path("/proc/thread-self/mountinfo").read_bytes())
 
 
 @lru_cache(maxsize=1)
@@ -383,7 +383,7 @@ def _mount_identity(fd: int) -> MountIdentity:
         # Validate raw decoded values before Path can normalize their spelling.
         _canonical_path(row[3])
         _canonical_path(row[4])
-        namespace = Path("/proc/self/ns/mnt").stat()
+        namespace = Path("/proc/thread-self/ns/mnt").stat()
         return MountIdentity(
             namespace.st_dev,
             namespace.st_ino,

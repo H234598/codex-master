@@ -30,7 +30,7 @@ from the_hive.fleet_agent_launch_service_v2 import (
 from the_hive.fleet_agent_stdio_v2 import _require_directory
 from the_hive.fleet_control_release_v2 import encode_control_release_v2
 from the_hive.fleet_home_broker_install_stage_v2 import _ControlReleaseHostAssetPin
-from the_hive.fleet_home_broker_protocol import DirectoryIdentity
+from the_hive.fleet_home_broker_protocol import DirectoryIdentity, worker_openai_relay_unit_names
 from the_hive.fleet_home_broker_system import DIRECTORY_PATH
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_openai_canary_proxy import CanaryProxyError
@@ -130,7 +130,9 @@ def _systemctl(deadline_ns: int, *arguments: str) -> bytes:
 
 def _unit_state(unit: OpenAICanaryInstalledUnit, deadline_ns: int) -> _BootUnitState:
     keys = _UNIT_PROPERTIES
-    if unit.name in (_NAMESPACE_UNIT, _GATEWAY_UNIT):
+    if unit.name in (_NAMESPACE_UNIT, _GATEWAY_UNIT) or unit.name.startswith(
+        "the-hive-worker-openai-namespace@"
+    ):
         keys += ("StatusText",)
     properties = "--property=" + ",".join(keys)
     raw = _systemctl(deadline_ns, "show", properties, "--", unit.name)
@@ -206,6 +208,20 @@ def qualify_openai_canary_boot_units(
     )
 
 
+def qualify_worker_openai_boot_units(
+    mcs_pair: str,
+    installed_assets: tuple[_ControlReleaseHostAssetPin, ...],
+    *,
+    service_drop_in: _ControlReleaseHostAssetPin | None = None,
+    deadline_ns: int,
+    manager: _BootSystemdOperations | None = None,
+) -> tuple[OpenAICanaryInstalledUnit, ...]:
+    """Qualify the existing relay lifecycle for one isolated Worker instance."""
+    return _qualify_boot_units(
+        worker_openai_relay_unit_names(mcs_pair), installed_assets,
+        service_drop_in=service_drop_in, deadline_ns=deadline_ns, manager=manager,
+    )
+
 def qualify_v1_gateway_boot_units(
     installed_assets: tuple[_ControlReleaseHostAssetPin, ...],
     *,
@@ -256,7 +272,7 @@ def _qualify_boot_units(
     units = tuple(
         OpenAICanaryInstalledUnit(
             name,
-            f"/usr/lib/systemd/system/{name}",
+            "/usr/lib/systemd/system/" + re.sub(r"@[^.]+(?=\.)", "@", name),
             drop_ins if name.endswith(".service") else (),
         )
         for name in names
@@ -337,6 +353,13 @@ def _label_boot_credential(descriptor: int, source_name: str) -> None:
         raise CanaryProxyError("relay_boot_credential_label_unverified") from None
 
 
+def _worker_credential_source(mcs_pair: str, source_name: str) -> str:
+    worker_openai_relay_unit_names(mcs_pair)
+    if source_name not in (_CREDENTIAL_SOURCE, _AGENT_CREDENTIAL_SOURCE):
+        raise CanaryProxyError("relay_boot_credential_unavailable")
+    return f"worker-{source_name.removeprefix('v1-').removesuffix('.json')}-{mcs_pair}.json"
+
+
 def lease_openai_canary_relay_credential(
     binding: OpenAICanaryRelayBinding, directory: DirectoryIdentity, group_id: int
 ) -> AbstractContextManager[None]:
@@ -348,12 +371,15 @@ def lease_openai_canary_relay_credential(
     credential copy for that invocation.
     """
     return _lease_boot_credential(
-        _CREDENTIAL_SOURCE,
+        _CREDENTIAL_SOURCE if binding.worker_mcs_pair is None else _worker_credential_source(
+            binding.worker_mcs_pair, _CREDENTIAL_SOURCE,
+        ),
         encode_openai_canary_relay_binding(binding),
         binding.activation_id,
         binding.deadline_ns,
         directory,
         group_id,
+        label_source=_CREDENTIAL_SOURCE,
     )
 
 
@@ -362,12 +388,15 @@ def lease_v1_agent_launcher_credential(
 ) -> AbstractContextManager[None]:
     """Publish the v1 proof only while Root owns the initial systemd start."""
     return _lease_boot_credential(
-        _AGENT_CREDENTIAL_SOURCE,
+        _AGENT_CREDENTIAL_SOURCE if prepared.worker_principal_id is None else _worker_credential_source(
+            prepared.mcs_pair, _AGENT_CREDENTIAL_SOURCE,
+        ),
         encode_agent_launcher_preparation(prepared),
         prepared.activation_id,
         prepared.deadline_ns,
         directory,
         group_id,
+        label_source=_AGENT_CREDENTIAL_SOURCE,
     )
 
 
@@ -467,6 +496,7 @@ def _lease_boot_credential(
     group_id: int,
     *,
     mode: int = 0o400,
+    label_source: str | None = None,
 ) -> Iterator[None]:
     if (
         os.geteuid() != 0
@@ -502,7 +532,7 @@ def _lease_boot_credential(
         os.fsync(descriptor)
         if os.pread(descriptor, len(raw) + 1, 0) != raw:
             raise CanaryProxyError("relay_boot_credential_unavailable")
-        _label_boot_credential(descriptor, source_name)
+        _label_boot_credential(descriptor, source_name if label_source is None else label_source)
         os.fsync(descriptor)
         _require_directory(DIRECTORY_PATH, parent, directory, 0, group_id)
         LocalFleetHomeV2Filesystem().rename_noreplace_at(parent, staged, source_name)
@@ -640,19 +670,23 @@ def lease_openai_canary_boot_attempt(
 
 def _require_relay_scope(
     units: tuple[OpenAICanaryInstalledUnit, ...], deadline_ns: int,
+    *, worker_mcs_pair: str | None = None,
 ) -> None:
+    names = (
+        (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+        if worker_mcs_pair is None else worker_openai_relay_unit_names(worker_mcs_pair)
+    )
     if (
         os.geteuid() != 0
         or type(units) is not tuple
         or any(type(unit) is not OpenAICanaryInstalledUnit for unit in units)
-        or tuple(unit.name for unit in units) != (_SOCKET_UNIT, _NAMESPACE_UNIT, _RELAY_UNIT)
+        or tuple(unit.name for unit in units) != names
         or type(deadline_ns) is not int
         or not monotonic_ns() < deadline_ns < 2**63
     ):
         raise CanaryProxyError("relay_boot_attempt_unverified")
 
 
-@contextmanager
 def _lease_openai_v1_relay(
     request_id: str,
     boot_id: str,
@@ -664,9 +698,32 @@ def _lease_openai_v1_relay(
     deadline_ns: int,
     manager: _BootSystemdOperations | None,
     managed: bool = False,
+) -> AbstractContextManager[OpenAICanaryRelayBinding]:
+    return _lease_openai_relay(
+        request_id, boot_id, manifest_sha256, units, directory, group_id,
+        deadline_ns=deadline_ns, manager=manager, managed=managed,
+    )
+
+
+@contextmanager
+def _lease_openai_relay(
+    request_id: str,
+    boot_id: str,
+    manifest_sha256: str,
+    units: tuple[OpenAICanaryInstalledUnit, ...],
+    directory: DirectoryIdentity,
+    group_id: int,
+    *,
+    deadline_ns: int,
+    manager: _BootSystemdOperations | None,
+    managed: bool = False,
+    worker_principal_id: str | None = None,
+    worker_mcs_pair: str | None = None,
 ) -> Iterator[OpenAICanaryRelayBinding]:
-    """Lease the same fixed relay units for a qualified Root launch."""
-    _require_relay_scope(units, deadline_ns)
+    """Lease the authenticated socket and credential for one Root launch."""
+    if (worker_principal_id is None) != (worker_mcs_pair is None):
+        raise CanaryProxyError("relay_boot_attempt_unverified")
+    _require_relay_scope(units, deadline_ns, worker_mcs_pair=worker_mcs_pair)
     if _BOOT_ID_PATH.read_text(encoding="ascii") != boot_id + "\n":
         raise CanaryProxyError("relay_boot_attempt_unverified")
     listener_unit, namespace_unit, relay_unit = units
@@ -684,6 +741,8 @@ def _lease_openai_v1_relay(
             cookie,
             deadline_ns,
             managed=managed,
+            worker_principal_id=worker_principal_id,
+            worker_mcs_pair=worker_mcs_pair,
         )
         with _lease_invocation(
             relay_unit,

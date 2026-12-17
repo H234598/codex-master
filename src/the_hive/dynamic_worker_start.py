@@ -6,8 +6,11 @@ from threading import Lock
 
 from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerPreStartPortV1,
+    FleetDynamicWorkerPrincipalV2,
     PreStartReceiptV1,
     SpawnPhase,
+    WorkerPermissionReceipt,
+    WorkerProjectStartConfirmation,
     compensate_dynamic_worker_not_started,
 )
 
@@ -58,7 +61,7 @@ class _DynamicWorkerStartB5Port(_RedactedNonSerializable):
 @dataclass(frozen=True, slots=True, repr=False)
 class _DynamicWorkerStartA3Port(_RedactedNonSerializable):
     receipt: PreStartReceiptV1
-    execute: Callable[[PreStartReceiptV1], None]
+    execute: Callable[[PreStartReceiptV1], bool]
     _seal: _RedactedNonSerializable = field(
         default_factory=_RedactedNonSerializable,
         init=False,
@@ -193,8 +196,11 @@ def dynamic_worker_start(
     b5_port._state.add("start_granted")
     b5_port._state.add("a3_entered")
     try:
-        a3_port.execute(receipt)
+        launch_confirmed = a3_port.execute(receipt)
     except Exception as primary:
+        return _record_quarantine(b5_port, primary, "dynamic_worker_a3_outcome_unknown")
+    if launch_confirmed is not True:
+        primary = RuntimeError("dynamic worker launch was not confirmed")
         return _record_quarantine(b5_port, primary, "dynamic_worker_a3_outcome_unknown")
 
     b5_port._state.add("a3_returned")
@@ -223,23 +229,60 @@ def start_reserved_worker(
     receipt: PreStartReceiptV1,
     *,
     prepare: Callable[[PreStartReceiptV1], object],
-    execute: Callable[[PreStartReceiptV1], None],
+    execute: Callable[[PreStartReceiptV1, FleetDynamicWorkerPrincipalV2], bool] | None = None,
+    execute_project: Callable[
+        [PreStartReceiptV1, FleetDynamicWorkerPrincipalV2, WorkerPermissionReceipt],
+        WorkerProjectStartConfirmation | None,
+    ] | None = None,
+    submit_project_task: Callable[[], None] | None = None,
 ) -> dict[str, str]:
-    """Run an injected launcher with journal transitions owned by the reservation."""
-    if type(pre_start) is not DynamicWorkerPreStartPortV1 or not (
-        callable(prepare) and callable(execute)
+    """Run the launcher and require confirmation before recording a running Worker.
+
+    The launcher receives the exact Worker row checked against the start grant.
+    A project start supplies the receipt issued by the Root watcher after adoption.
+    An unconfirmed result leaves ownership with the reservation for reconciliation.
+    """
+    if (
+        type(pre_start) is not DynamicWorkerPreStartPortV1
+        or not callable(prepare)
+        or (execute is not None and not callable(execute))
+        or (submit_project_task is not None and not callable(submit_project_task))
     ):
         return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
     denial = pre_start.claim_start(receipt)
     if denial is not None:
+        if denial == "registry_changed" and receipt._attempt.project_permissions is not None:
+            compensate_dynamic_worker_not_started(pre_start, receipt)
         return _DynamicWorkerStartResult("denied", f"dynamic_worker_start_{denial}").to_public()
+
+    project = receipt._attempt.project_permissions
+    has_launcher = callable(execute if project is None else execute_project)
+    confirmation: WorkerProjectStartConfirmation | None = None
+
+    def launch(bound: PreStartReceiptV1) -> bool:
+        nonlocal confirmation
+        worker = pre_start.granted_worker(bound)
+        if project is None:
+            return execute is not None and execute(bound, worker)
+        if not callable(execute_project) or bound._attempt.project_permissions != project:
+            return False
+        confirmation = execute_project(bound, worker, project)
+        return type(confirmation) is WorkerProjectStartConfirmation
+
+    def record_running(bound: PreStartReceiptV1) -> bool:
+        if not pre_start.advance_start(bound, SpawnPhase.RUNNING, confirmation=confirmation):
+            return False
+        if project is not None and submit_project_task is not None:
+            submit_project_task()
+        return True
+
     return dynamic_worker_start(
         _DynamicWorkerStartB5Port(
             pre_start_port=pre_start,
             receipt=receipt,
-            prepare=prepare,
+            prepare=prepare if has_launcher else (lambda _bound: False),
             record_start_granted=lambda bound: pre_start.advance_start(bound, SpawnPhase.START_GRANTED),
-            record_running=lambda bound: pre_start.advance_start(bound, SpawnPhase.RUNNING),
+            record_running=record_running,
             compensate_not_started=lambda bound, _error: compensate_dynamic_worker_not_started(
                 pre_start, bound, claimed_start=True,
             ),
@@ -247,7 +290,9 @@ def start_reserved_worker(
                 pre_start.quarantine_unknown_or_started(bound)["status"] == "QUARANTINED"
             ),
         ),
-        _DynamicWorkerStartA3Port(receipt=receipt, execute=execute),
+        _DynamicWorkerStartA3Port(
+            receipt=receipt, execute=launch,
+        ),
     )
 
 

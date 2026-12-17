@@ -1337,6 +1337,26 @@ def test_agent_start_client_rejects_valid_envelopes_with_wrong_local_binding(
     assert operations.fstat_calls == []
 
 
+@pytest.mark.parametrize("match", [True, False])
+def test_agent_start_client_checks_principal_pinned_by_launcher(match):
+    envelope = agent_start_envelope()
+    expected = replace(
+        agent_start_expectation(),
+        principal_id=envelope.principal.agent_id if match else "dw-" + "7" * 32,
+    )
+    operations = FakeAgentStartOperations(agent_start_frame(envelope))
+    if match:
+        with client.receive_attested_agent_start(agent_start_claim(), expected, operations) as received:
+            assert received.envelope == envelope
+    else:
+        with (
+            pytest.raises(client.BrokerClientError, match="agent start envelope binding drifted"),
+            client.receive_attested_agent_start(agent_start_claim(), expected, operations),
+        ):
+            pytest.fail("different principal received Worker start")
+    assert operations.closed == [61]
+
+
 def test_agent_start_client_accepts_server_preparation_and_fresh_generation():
     envelope = agent_start_envelope()
     envelope = replace(

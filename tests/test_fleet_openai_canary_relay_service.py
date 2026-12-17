@@ -62,6 +62,26 @@ def test_credential_must_match_live_boot_release_and_deadline(binding, field):
         relay._decode_binding(raw, binding.release_manifest_sha256)
 
 
+def test_worker_credential_only_authorizes_the_bound_slot(binding):
+    worker = replace(
+        binding, managed=True, worker_principal_id="dw-" + "7" * 32,
+        worker_mcs_pair="c1,c9",
+    )
+    raw = relay.encode_openai_canary_relay_binding(worker)
+    assert relay._decode_binding(
+        raw, binding.release_manifest_sha256, worker_mcs_pair="c1,c9",
+    ) == worker
+    with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):
+        relay._decode_binding(raw, binding.release_manifest_sha256, worker_mcs_pair="c1,c10")
+    with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):
+        relay._decode_binding(raw, binding.release_manifest_sha256)
+    with pytest.raises(relay.CanaryProxyError, match="relay_binding_out_of_scope"):
+        relay._decode_binding(
+            relay.encode_openai_canary_relay_binding(binding), binding.release_manifest_sha256,
+            worker_mcs_pair="c1,c9",
+        )
+
+
 @pytest.mark.parametrize("managed", [False, True])
 def test_readiness_passes_to_verified_socket_and_stop_cancels(binding, monkeypatch, managed):
     binding = replace(binding, managed=managed)

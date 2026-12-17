@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, ExitStack
+from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import errno
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import signal
 import socket
 import stat
 import sys
+from time import monotonic_ns
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
@@ -24,6 +26,7 @@ from the_hive.native_codex_payload import (
     verify_root_code_mode_host,
 )
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
+from the_hive.fleet_worker_project_handoff import ROOT_WORKER_PROJECT_SOCKET
 from the_hive.native_original import NativeBindingError
 from the_hive.native_owner_witness import (
     DelegatedNativeG5Slice, _G5_CONTROLLERS, _open_witness_cgroup, _read_kernel_membership,
@@ -85,14 +88,14 @@ def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
         os.close(directory_fd)
 
 
-def _reclaim_stale_native_listener(path: Path) -> None:
+def _reclaim_stale_native_listener(path: Path, *, socket_type: int = socket.SOCK_STREAM) -> None:
     try:
         original = path.lstat()
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(original.st_mode) or original.st_uid != 0:
         raise NativeBindingError("native_mcp_service_socket_occupied")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as probe:
+    with socket.socket(socket.AF_UNIX, socket_type | socket.SOCK_NONBLOCK) as probe:
         if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
             raise NativeBindingError("native_mcp_service_socket_occupied")
     if not os.path.samestat(original, path.lstat()):
@@ -101,26 +104,38 @@ def _reclaim_stale_native_listener(path: Path) -> None:
 
 
 @contextmanager
-def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[socket.socket]:
-    _reclaim_stale_native_listener(path)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
-        if witness:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        listener.bind(str(path))
-        original = path.lstat()
+def _root_service_listener(
+    path: Path, *, gid: int, witness: bool, socket_type: int = socket.SOCK_STREAM, mode: int = 0o660,
+) -> Iterator[socket.socket]:
+    _reclaim_stale_native_listener(path, socket_type=socket_type)
+    project = path == ROOT_WORKER_PROJECT_SOCKET
+    labels = nullcontext()
+    if project:
+        from the_hive.fleet_worker_project_handoff import require_worker_project_socket_file, worker_project_socket_labels
+
+        labels = worker_project_socket_labels()
+
+    def unlink_owned(original: os.stat_result) -> None:
         try:
-            os.chown(path, 0, gid, follow_symlinks=False)
-            path.chmod(0o660)
-            listener.listen(32)
-            yield listener
-        finally:
-            try:
-                observed = path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if os.path.samestat(original, observed):
-                    path.unlink()
+            observed = path.lstat()
+        except FileNotFoundError:
+            return
+        if os.path.samestat(original, observed):
+            path.unlink()
+
+    with ExitStack() as held:
+        with labels:
+            listener = held.enter_context(socket.socket(socket.AF_UNIX, socket_type))
+            if witness:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            listener.bind(str(path))
+            held.callback(unlink_owned, path.lstat())
+        if project:
+            require_worker_project_socket_file(path)
+        os.chown(path, 0, gid, follow_symlinks=False)
+        path.chmod(mode)
+        listener.listen(32)
+        yield listener
 
 
 def _notify_ready(*, managed: bool = False) -> None:
@@ -143,14 +158,136 @@ def _notify_ready(*, managed: bool = False) -> None:
         raise NativeBindingError("native_mcp_service_notify_unacknowledged")
 
 
+def _managed_worker_project_owner(
+    image: Path, account: pwd.struct_passwd, *, manifest_digest: str,
+) -> Callable[[socket.socket], None] | None:
+    from the_hive.fleet_worker_project_handoff import (
+        WORKER_AUTHORIZATION_FRAME,
+        WORKER_BIND_PROJECT_FRAME,
+        WORKER_CAPACITY_FRAME,
+        WORKER_CAPACITY_READY,
+        WORKER_CAPACITY_RELEASE,
+        WORKER_CAPACITY_RELEASED,
+        WORKER_CAPACITY_REQUEST,
+        WORKER_HOME_COMMIT_FRAME,
+        WORKER_PLAN_PROJECT_FRAME,
+        WORKER_RETURN_PROJECT_FRAME,
+        _NativeEnforcement,
+        _OWNER_REQUEST_FRAMES,
+        lease_worker_owner_peer,
+        receive_worker_owner_request,
+        send_worker_authorization,
+        send_worker_project_prepared,
+        worker_project_socket_policy_loaded,
+    )
+
+    if not worker_project_socket_policy_loaded():
+        return None
+    from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+    from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+
+    with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
+        from the_hive.fleet_v1_boot_owner import (
+            bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
+            prepare_worker_project_handoff_once, return_worker_project_once,
+        )
+
+    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
+    from the_hive.native_worker_project_owner import (
+        bind_operator_worker_runtime, borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
+        lease_worker_operator_image, plan_operator_worker_project, return_operator_worker_project,
+    )
+
+    @contextmanager
+    def host_operator():
+        with lease_worker_operator_image(
+            image, uid=account.pw_uid, gid=account.pw_gid, manifest_digest=manifest_digest,
+        ) as view:
+            yield dict(image=view, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
+
+    @contextmanager
+    def borrow(request, owner_pidfd, deadline):
+        with host_operator() as operator, borrow_operator_worktree(request, owner_pidfd, deadline, **operator) as source:
+            yield source
+
+    def serve(connection: socket.socket) -> None:
+        deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
+            broker_pidfd, credentials, operation,
+        ):
+            if operation not in _OWNER_REQUEST_FRAMES:
+                prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
+                return
+            order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
+            require_broker = partial(_require_live, broker_pidfd)
+            if operation == WORKER_CAPACITY_FRAME:
+                if order != WORKER_CAPACITY_REQUEST:
+                    raise NativeBindingError("native_worker_capacity_request_invalid")
+                with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
+                    require_operator()
+                    send_worker_project_prepared(connection, WORKER_CAPACITY_READY, deadline_ns=deadline)
+                    if _receive_peer_packet(
+                        connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
+                    ) != WORKER_CAPACITY_RELEASE:
+                        raise NativeBindingError("native_worker_capacity_release_invalid")
+                    require_operator()
+                reply = WORKER_CAPACITY_RELEASED
+            elif operation == WORKER_AUTHORIZATION_FRAME:
+                with host_operator() as operator:
+                    reply = read_operator_worker_assignment(order, deadline, **operator)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_PLAN_PROJECT_FRAME:
+                def plan(query: bytes, projection: tuple[int, int, str]) -> bytes:
+                    with host_operator() as operator:
+                        return plan_operator_worker_project(
+                            query, credentials[0], broker_pidfd, deadline, projection=projection, **operator,
+                        )
+
+                reply = plan_worker_project_once(order, plan=plan, require_broker=require_broker, deadline_ns=deadline)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_BIND_PROJECT_FRAME:
+                def bind(observed, worker_fd: int, group_fd: int, workspace_fd: int) -> bytes:
+                    with host_operator() as operator:
+                        return bind_operator_worker_runtime(
+                            observed, (broker_pidfd, worker_fd, group_fd, workspace_fd), deadline, **operator,
+                        )
+
+                reply = bind_worker_project_once(order, bind=bind, require_broker=require_broker, deadline_ns=deadline)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_RETURN_PROJECT_FRAME:
+                def finish(request, restore) -> bytes:
+                    with host_operator() as operator:
+                        return return_operator_worker_project(request, broker_pidfd, deadline, restore, **operator)
+
+                reply = return_worker_project_once(order, finish=finish, require_broker=require_broker, deadline_ns=deadline)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_HOME_COMMIT_FRAME:
+                reply = commit_worker_home_once(
+                    order, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid, operator_gid=account.pw_gid,
+                    require_broker=require_broker, deadline_ns=deadline,
+                )
+            else:
+                reply = cleanup_worker_home_once(order, require_broker=require_broker, deadline_ns=deadline)
+            send_worker_project_prepared(connection, reply, deadline_ns=deadline)
+
+    return serve
+
+
 def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
     native_codex: tuple[Path, str] | None = None,
     hold_release: Callable[[], AbstractContextManager[object]] | None = None,
+    worker_project_owner: Callable[[socket.socket], None] | None = None,
 ) -> int:
     """Serve the fixed Linux endpoints for one root-approved existing owner."""
     if os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
+    if worker_project_owner is not None and (hold_release is None or not callable(worker_project_owner)):
+        raise NativeBindingError("native_worker_project_owner_unverified")
     scope = _managed_g5_slice(uid)
     require_native_mcp_peer_pidfd()
     account = pwd.getpwuid(uid)
@@ -181,6 +318,17 @@ def serve_native_mcp_supervisor(
         supervisor = held.enter_context(NativeWitnessSupervisor(witness))
         supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
                                     launch=launch)
+        if worker_project_owner is None and hold_release is not None:
+            worker_project_owner = _managed_worker_project_owner(image, account, manifest_digest=manifest_digest)
+        if worker_project_owner is not None:
+            from the_hive.fleet_worker_project_handoff import require_worker_project_broker
+
+            projects = held.enter_context(_root_service_listener(
+                ROOT_WORKER_PROJECT_SOCKET, gid=0, witness=True, socket_type=socket.SOCK_SEQPACKET, mode=0o600,
+            ))
+            supervisor.add_worker_project_listener(
+                projects, authorize=require_worker_project_broker, serve=worker_project_owner,
+            )
         stop = False
 
         def request_stop(*_) -> None:

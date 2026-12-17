@@ -21,6 +21,10 @@ class AllocationDenied(Exception):
     pass
 
 
+class NoAccountReservation(AllocationDenied):
+    """The provider confirmed there was no account reservation."""
+
+
 class _OpaqueText(str):
     __slots__ = ()
 
@@ -174,7 +178,9 @@ class CapabilityProviderAdapter(Protocol):
 
     def reserve_capability_atomically(
         self, capability_binding_digest: str, capacity_evidence: CapacityEvidence
-    ) -> AccountReservation | None: ...
+    ) -> AccountReservation | None:
+        """Return None only when no reservation was made."""
+        ...
 
     def release_reservation(self, reservation: AccountReservation) -> bool: ...
 
@@ -394,6 +400,9 @@ class RuntimeAccountAllocator:
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
 
+        if reservation is None:
+            raise NoAccountReservation("runtime account allocation denied")
+
         with self._lock:
             lease, pending_release_id = self._bind_reservation_locked(
                 ticket,
@@ -402,8 +411,8 @@ class RuntimeAccountAllocator:
                 reservation,
             )
 
-        if pending_release_id is not None:
-            self._retry_pending_release(pending_release_id)
+        if pending_release_id is not None and self._retry_pending_release(pending_release_id):
+            raise NoAccountReservation("runtime account allocation denied")
         if lease is None:
             raise AllocationDenied("runtime account allocation denied") from None
         return lease

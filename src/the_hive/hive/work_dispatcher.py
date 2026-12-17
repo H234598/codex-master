@@ -25,7 +25,13 @@ from the_hive.dynamic_pool import (
     account_pool_binding_from_payload,
     account_pool_binding_payload,
 )
-from the_hive.hive.authority import AuthorityEngine, AuthorityError, DelegationGrant
+from the_hive.hive.authority import (
+    WORKPACKAGE_ASSIGNMENT_CAPABILITY,
+    AuthorityEngine,
+    AuthorityError,
+    AuthorityRequest,
+    DelegationGrant,
+)
 from the_hive.hive.control_plane_store import HiveControlPlaneStore
 from the_hive.hive.dispatch import (
     AssignmentIntent,
@@ -34,13 +40,19 @@ from the_hive.hive.dispatch import (
     plan_queen_assignment_from_selection,
 )
 from the_hive.hive.types import DispatchPriority, TaskComplexity
+from the_hive.hive.state import HiveStateError
 from the_hive.headless_write_scope import ScopeResult
 from the_hive.producer_handle import ProducerHandle
 from the_hive.runtime_process import BoundedProcessResult, ProducerHold
 from the_hive.selection import SelectionBand, SelectionResult
 from the_hive.selection_service import MAX_EXECUTION_ATTEMPTS
 from the_hive.usage_snapshot import UsageEvidenceV2
-from the_hive.hive.principals import ExecutionBinding, Principal, PrincipalRegistry
+from the_hive.hive.principals import (
+    ExecutionBinding,
+    Principal,
+    PrincipalError,
+    PrincipalRegistry,
+)
 from the_hive.hive.repositories import RepositoryError, RepositoryRegistry
 
 
@@ -500,6 +512,87 @@ class HiveWorkDispatcher:
         if workpackage.state not in {"planned", "ready", "queued", "admission_planned"}:
             raise HiveWorkDispatcherError("leadership_workpackage_not_admissible")
         return workpackage
+
+    def authorize_worker_workpackage(
+        self,
+        *,
+        authority: AuthorityEngine,
+        teamlead_id: str,
+        repo_id: str,
+        workpackage_id: str,
+        expected_version: int,
+    ) -> tuple[WorkPackage, str]:
+        """Bind a direct Worker order to its Teamleiterin's current WorkPackage."""
+        package = self.leadership_workpackage(
+            workpackage_id=workpackage_id, expected_version=expected_version,
+        )
+        if package.owner_teamlead_principal_id != teamlead_id or package.state == "planned":
+            raise HiveWorkDispatcherError("worker_workpackage_not_assignable")
+        try:
+            actor = authority.context.principals.get(teamlead_id)
+            decision = authority.authorize(AuthorityRequest(
+                actor_principal_id=teamlead_id,
+                capability=WORKPACKAGE_ASSIGNMENT_CAPABILITY,
+                repo_id=repo_id,
+                dispatch_id=package.dispatch_id,
+                workpackage_id=package.workpackage_id,
+                scope=package.scope,
+                write_paths=package.write_paths,
+            ))
+        except (AuthorityError, PrincipalError) as exc:
+            raise HiveWorkDispatcherError("worker_workpackage_authority_unavailable") from exc
+        if actor.class_id not in {"teamleiterin", "teamlead"} or not decision.allowed:
+            raise HiveWorkDispatcherError("worker_workpackage_authority_denied")
+        return package, _digest({"repo_id": repo_id, "workpackage": _workpackage_payload(package)})
+
+    def publish_worker_workpackage(
+        self, *, authority: AuthorityEngine, queen_id: str, repo_id: str,
+        workpackage: WorkPackage, now: datetime,
+    ) -> WorkPackage:
+        """Publish the Queen's initial, scoped package for an existing Teamleiterin."""
+        if type(workpackage) is not WorkPackage or workpackage.version != 1 or workpackage.state != "ready":
+            raise HiveWorkDispatcherError("invalid_worker_workpackage_publication")
+        with self._control_plane._state.locked():
+            try:
+                queen = authority.context.principals.get(queen_id)
+                teamlead = authority.context.principals.get(workpackage.owner_teamlead_principal_id)
+                if (
+                    queen.class_id != "koenigin"
+                    or teamlead.class_id not in {"teamleiterin", "teamlead"}
+                    or teamlead.parent_principal_id != queen_id
+                ):
+                    raise HiveWorkDispatcherError("worker_workpackage_authority_denied")
+                for principal_id, capability in (
+                    (queen_id, "hive.dispatch.plan"),
+                    (teamlead.principal_id, WORKPACKAGE_ASSIGNMENT_CAPABILITY),
+                ):
+                    decision = authority.authorize(AuthorityRequest(
+                        actor_principal_id=principal_id, capability=capability, repo_id=repo_id,
+                        dispatch_id=workpackage.dispatch_id, workpackage_id=workpackage.workpackage_id,
+                        scope=workpackage.scope, write_paths=workpackage.write_paths,
+                    ))
+                    if not decision.allowed:
+                        raise HiveWorkDispatcherError("worker_workpackage_authority_denied")
+            except (AuthorityError, PrincipalError) as exc:
+                raise HiveWorkDispatcherError("worker_workpackage_authority_unavailable") from exc
+            try:
+                document = self._control_plane.load_task9()
+            except HiveStateError as exc:
+                if not isinstance(exc.__cause__, HiveStateError) or str(exc.__cause__) != "state_not_found":
+                    raise
+                document = self._control_plane.initialize_task9(now=now)
+            packages = [_workpackage_from_payload(item) for item in document["workpackages"]]
+            matches = [item for item in packages if item.workpackage_id == workpackage.workpackage_id]
+            if matches == [workpackage]:
+                return workpackage
+            if matches or any(
+                (item["workpackage"]["workpackage_id"] if item["kind"] == _RECORD_KIND else item["workpackage_id"])
+                == workpackage.workpackage_id for item in _records(document)
+            ):
+                raise HiveWorkDispatcherError("duplicate_hive_workpackage")
+            document["workpackages"] = [*document["workpackages"], _workpackage_payload(workpackage)]
+            self._control_plane.replace_task9(document, expected_revision=_revision(document), now=now)
+            return workpackage
 
     def append_leadership_prepare(
         self, record: Mapping[str, object], *, now: datetime

@@ -218,8 +218,11 @@ def test_legacy_teamlead_exclusions_remain_before_start_side_effects() -> None:
     options = _function(server, "agent_selection_options")
     assert _call_lines(options, "delegable_nonleadership_class_ids")
     delegated = _function(server, "delegable_nonleadership_class_ids")
+    assert _call_lines(delegated, "delegable_nonleadership_classes")
+    resolver = _module(ROOT / "src/the_hive/agent_resolver.py")
+    shared = _function(resolver, "delegable_nonleadership_classes")
     assert "LEADERSHIP_CLASS_IDS" in {
-        node.id for node in ast.walk(delegated) if isinstance(node, ast.Name)
+        node.id for node in ast.walk(shared) if isinstance(node, ast.Name)
     }
 
 

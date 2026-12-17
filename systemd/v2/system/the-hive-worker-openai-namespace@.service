@@ -1,0 +1,25 @@
+[Unit]
+Description=The Hive Worker OpenAI namespace witness %I
+BindsTo=the-hive-worker-openai-relay@%i.socket
+After=the-hive-worker-openai-relay@%i.socket
+JoinsNamespaceOf=the-hive-worker-openai-relay@%i.socket
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+NotifyAccess=main
+DynamicUser=yes
+WorkingDirectory=/var/empty
+ExecStart=/usr/libexec/the-hive-v1-openai-relay --namespace-cookie
+PrivateNetwork=yes
+PrivateUsers=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+RestrictAddressFamilies=AF_UNIX AF_INET
+IPAddressDeny=any
+SocketBindDeny=any
+CapabilityBoundingSet=
+AmbientCapabilities=

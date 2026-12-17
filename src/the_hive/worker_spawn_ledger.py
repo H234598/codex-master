@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
+import json
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
-from the_hive.agent_resolver import canonical_resolution_decision_digest
+from the_hive.agent_resolver import (
+    canonical_resolution_decision_digest,
+    canonical_worker_lifecycle,
+)
 from the_hive.runtime_account_allocator import (
     AllocationDenied,
     CapacityEvidence,
@@ -30,11 +35,74 @@ from the_hive.worker_resume import (
     require_terminal_capsule,
 )
 
+if TYPE_CHECKING:
+    from the_hive.hive.authority import AuthorityEngine
+    from the_hive.hive.dispatch import WorkPackage
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+    from the_hive.worker_resolution_carrier import (
+        WorkerResolutionCarrierV2,
+        WorkerResolutionEvidenceV2,
+    )
+
 _DIGEST_RE: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
+_TEAMLEAD_ASSIGNMENT_PREFIX: Final = "teamlead-assignment:"
+TEAMLEAD_WORKER_ORDER_MAX_BYTES: Final = 4096
 
 
 class SpawnDenied(ValueError):
     """Raised when a spawn-ledger operation fails closed."""
+
+
+def teamlead_assignment_request_id(order_id: str) -> str:
+    return _TEAMLEAD_ASSIGNMENT_PREFIX + order_id
+
+
+@dataclass(frozen=True, slots=True)
+class TeamleadWorkerOrder:
+    request_id: str
+    repo_id: str
+    work_package_id: str
+    expected_version: int
+
+    def encode(self) -> bytes:
+        payload = json.dumps({
+            "request_id": self.request_id,
+            "repo_id": self.repo_id,
+            "work_package_id": self.work_package_id,
+            "expected_version": self.expected_version,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        self.decode(payload)
+        return payload
+
+    @classmethod
+    def decode(cls, raw: bytes) -> TeamleadWorkerOrder:
+        from the_hive.hive.dispatch import _version
+        from the_hive.hive.messages import _id
+
+        def exact_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            fields = dict(pairs)
+            if len(pairs) != 4 or fields.keys() != {
+                "request_id", "repo_id", "work_package_id", "expected_version",
+            }:
+                raise SpawnDenied("invalid worker order fields")
+            return fields
+
+        if type(raw) is not bytes or not 1 <= len(raw) <= TEAMLEAD_WORKER_ORDER_MAX_BYTES:
+            raise SpawnDenied("invalid worker order size")
+        try:
+            fields = json.loads(raw.decode("utf-8"), object_pairs_hook=exact_fields)
+            if type(fields) is not dict:
+                raise SpawnDenied("invalid worker order fields")
+            request_id = fields["request_id"]
+            if type(request_id) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
+                raise SpawnDenied("invalid assignment request_id")
+            _version(fields["expected_version"])
+            return cls(
+                request_id, _id(fields["repo_id"], "repo"),
+                _id(fields["work_package_id"], "workpackage"), fields["expected_version"],
+            )
+        except (ValueError, RecursionError) as exc:
+            raise SpawnDenied("invalid worker order") from exc
 
 
 class _RedactedNonSerializable:
@@ -264,11 +332,45 @@ class FenceEpoch(_RedactedNonSerializable):
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class WorkerPermissionReceipt(_RedactedNonSerializable):
+    sha256: str
+    size: int
+
+    def __post_init__(self) -> None:
+        if type(self.sha256) is not str or re.fullmatch(r"[0-9a-f]{64}", self.sha256) is None:
+            raise SpawnDenied("invalid project permissions digest")
+        _require_counter(self.size, "project permissions size")
+        if not 1 <= self.size < 2**63:
+            raise SpawnDenied("invalid project permissions size")
+
+
+@dataclass(frozen=True, slots=True, init=False, repr=False)
+class WorkerProjectStartConfirmation(_RedactedNonSerializable):
+    """Local Root receipt for a verified native Worker adopted by its watcher."""
+
+    principal_id: str
+    lease_reference: LeaseBindingReferenceV1
+    permissions: WorkerPermissionReceipt
+
+    @classmethod
+    def _issue(
+        cls, principal_id: str, lease_reference: LeaseBindingReferenceV1,
+        permissions: WorkerPermissionReceipt,
+    ) -> WorkerProjectStartConfirmation:
+        confirmation = object.__new__(cls)
+        object.__setattr__(confirmation, "principal_id", principal_id)
+        object.__setattr__(confirmation, "lease_reference", lease_reference)
+        object.__setattr__(confirmation, "permissions", permissions)
+        return confirmation
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class WorkerRegistryIntentV1(_RedactedNonSerializable):
     ticket_id: str
     ledger_revision: LedgerRevision
     fence_epoch: FenceEpoch
     principal_digest: str | None = None
+    project_permissions: WorkerPermissionReceipt | None = None
 
     def __post_init__(self) -> None:
         _require_text(self.ticket_id, "ticket_id")
@@ -278,6 +380,10 @@ class WorkerRegistryIntentV1(_RedactedNonSerializable):
             raise SpawnDenied("invalid fence epoch")
         if self.principal_digest is not None:
             _require_digest(self.principal_digest, "registry principal digest")
+        if self.project_permissions is not None and (
+            type(self.project_permissions) is not WorkerPermissionReceipt or self.principal_digest is None
+        ):
+            raise SpawnDenied("project permissions require a registry principal intent")
 
 
 @dataclass(frozen=True, slots=True, repr=False)
@@ -615,6 +721,8 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         fence_epoch: object,
     ) -> WorkerSpawnTicketV2:
         request_id = _require_text(request_id, "request_id")
+        if request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX):
+            raise SpawnDenied("reserved request namespace")
         requester = self._require_principal(
             requester, PrincipalRole.NON_LEADERSHIP, "requester"
         )
@@ -622,8 +730,6 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             authorized_teamlead, PrincipalRole.TEAMLEADER, "teamlead"
         )
         target_class_id = _require_text(target_class_id, "target_class_id")
-        if target_class_id not in self._delegable_class_ids:
-            raise SpawnDenied("leadership target forbidden")
         if type(resolution_generation) is not Generation:
             raise SpawnDenied("invalid resolution generation")
         if type(policy_generation) is not Generation:
@@ -635,9 +741,6 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         if type(fence_epoch) is not FenceEpoch:
             raise SpawnDenied("invalid fence epoch")
 
-        state = self._read_state()
-        if self._find_ticket(state, request_id) is not None:
-            raise SpawnDenied("request replay")
         ticket = WorkerSpawnTicketV2(
             ticket_id=f"ticket:{request_id}",
             request_id=request_id,
@@ -660,8 +763,177 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             ledger_revision=LedgerRevision(1),
             phase=SpawnPhase.REQUESTED,
         )
-        self._commit(state, tickets=state.tickets + (ticket,))
+        self._insert_initial(ticket)
         return ticket
+
+    def claim_teamlead_order(
+        self, order: TeamleadWorkerOrder, *,
+        dispatcher: HiveWorkDispatcher,
+        authority: AuthorityEngine,
+        teamlead: VerifiedPrincipalV2,
+        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
+    ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
+        """Resolve only a current, authorized WorkPackage, then claim it in the ledger."""
+        from the_hive.hive.authority import AuthorityEngine
+        from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+
+        if (
+            type(order) is not TeamleadWorkerOrder
+            or type(dispatcher) is not HiveWorkDispatcher
+            or type(authority) is not AuthorityEngine
+            or not callable(resolve)
+        ):
+            raise SpawnDenied("invalid teamlead assignment authority")
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        if self.read(teamlead_assignment_request_id(order.request_id)) is not None:
+            raise SpawnDenied("request replay")
+        package, topic_digest = dispatcher.authorize_worker_workpackage(
+            authority=authority, teamlead_id=teamlead.principal_id, repo_id=order.repo_id,
+            workpackage_id=order.work_package_id, expected_version=order.expected_version,
+        )
+        evidence, resume_requirement = resolve(package)
+        return self.claim_teamlead_assignment(
+            dispatcher=dispatcher, authority=authority, request_id=order.request_id,
+            repo_id=order.repo_id, work_package_id=order.work_package_id,
+            expected_version=order.expected_version, teamlead=teamlead, evidence=evidence,
+            resume_requirement=resume_requirement, resolved_topic_digest=topic_digest,
+        )
+
+    def claim_teamlead_assignment(
+        self,
+        *,
+        dispatcher: HiveWorkDispatcher,
+        authority: AuthorityEngine,
+        request_id: str,
+        repo_id: str,
+        work_package_id: str,
+        expected_version: int,
+        teamlead: VerifiedPrincipalV2,
+        evidence: WorkerResolutionEvidenceV2,
+        resume_requirement: bool,
+        resolved_topic_digest: str | None = None,
+    ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
+        """Claim a direct order after binding its WorkPackage and resolver evidence."""
+        from the_hive.hive.authority import AuthorityEngine
+        from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+        from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2
+
+        if (
+            type(dispatcher) is not HiveWorkDispatcher
+            or type(authority) is not AuthorityEngine
+            or type(evidence) is not WorkerResolutionEvidenceV2
+        ):
+            raise SpawnDenied("invalid teamlead assignment authority")
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        request_id = _require_text(request_id, "request_id")
+        if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
+            raise SpawnDenied("invalid assignment request_id")
+        package, topic_digest = dispatcher.authorize_worker_workpackage(
+            authority=authority,
+            teamlead_id=teamlead.principal_id,
+            repo_id=repo_id,
+            workpackage_id=work_package_id,
+            expected_version=expected_version,
+        )
+        if resolved_topic_digest is not None and topic_digest != resolved_topic_digest:
+            raise SpawnDenied("teamlead assignment scope changed during resolution")
+        return self._insert_teamlead_assignment(
+            request_id, package.workpackage_id, topic_digest, teamlead, evidence, resume_requirement,
+        )
+
+    def _insert_teamlead_assignment(
+        self, request_id: str, work_package_id: str, topic_digest: str, teamlead: VerifiedPrincipalV2,
+        evidence: WorkerResolutionEvidenceV2, resume_requirement: bool,
+    ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
+        from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2, build_worker_resolution_carrier
+
+        if type(evidence) is not WorkerResolutionEvidenceV2:
+            raise SpawnDenied("invalid teamlead assignment authority")
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        if type(request_id) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
+            raise SpawnDenied("invalid assignment request_id")
+        request_id = teamlead_assignment_request_id(request_id)
+        decision = evidence.decision
+        decision_digest = canonical_resolution_decision_digest(decision)
+        ticket = WorkerSpawnTicketV2(
+            ticket_id=f"ticket:{request_id}",
+            request_id=request_id,
+            requester_principal_id=teamlead.principal_id,
+            requester_authority_digest=teamlead.authority_digest,
+            work_package_id=work_package_id,
+            topic_digest=topic_digest,
+            target_class_id=decision.class_id,
+            authorized_teamlead_id=teamlead.principal_id,
+            authorized_teamlead_authority_digest=teamlead.authority_digest,
+            resolution_decision_digest=decision_digest,
+            resolution_generation=evidence.resolution_generation,
+            policy_digest=evidence.policy_digest,
+            policy_generation=evidence.policy_generation,
+            lifecycle=WorkerLifecycle(canonical_worker_lifecycle(decision.lifecycle)),
+            resume_requirement=resume_requirement,
+            fence_epoch=evidence.ticket_fence_epoch,
+            ledger_revision=LedgerRevision(1),
+            phase=SpawnPhase.CLAIMED,
+            claimed_by_principal_id=teamlead.principal_id,
+        )
+        carrier = build_worker_resolution_carrier(ticket, evidence)
+        self._insert_initial(ticket)
+        return ticket, carrier
+
+    def require_current_teamlead_assignment(
+        self,
+        ticket: WorkerSpawnTicketV2,
+        *,
+        dispatcher: HiveWorkDispatcher,
+        authority: AuthorityEngine,
+        repo_id: str,
+        expected_version: int,
+        teamlead: VerifiedPrincipalV2,
+        running: bool = False,
+    ) -> None:
+        """Recheck the direct order at launch or before sending the running Worker its task."""
+        from the_hive.hive.authority import AuthorityEngine
+        from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+
+        if type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine:
+            raise SpawnDenied("invalid teamlead assignment authority")
+        self._require_reserved_teamlead_assignment(ticket, teamlead, running=running)
+        _, topic_digest = dispatcher.authorize_worker_workpackage(
+            authority=authority,
+            teamlead_id=teamlead.principal_id,
+            repo_id=repo_id,
+            workpackage_id=ticket.work_package_id,
+            expected_version=expected_version,
+        )
+        if topic_digest != ticket.topic_digest:
+            raise SpawnDenied("teamlead assignment scope changed")
+
+    def _require_reserved_teamlead_assignment(
+        self, ticket: WorkerSpawnTicketV2, teamlead: VerifiedPrincipalV2, *, running: bool = False,
+    ) -> None:
+        ticket = self._require_ticket_value(ticket)
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        self._require_teamlead(ticket, teamlead)
+        if (
+            not ticket.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
+            or ticket.requester_principal_id != ticket.authorized_teamlead_id
+            or ticket.requester_authority_digest != ticket.authorized_teamlead_authority_digest
+            or ticket.claimed_by_principal_id != ticket.authorized_teamlead_id
+            or ticket.source_resume_capsule_digest is not None
+            or ticket.phase not in (
+                {SpawnPhase.RUNNING} if running else {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
+            )
+            or self.read(ticket.request_id) is not ticket
+        ):
+            raise SpawnDenied("teamlead assignment not reserved")
+
+    def _insert_initial(self, ticket: WorkerSpawnTicketV2) -> None:
+        if ticket.target_class_id not in self._delegable_class_ids:
+            raise SpawnDenied("leadership target forbidden")
+        state = self._read_state()
+        if self._find_ticket(state, ticket.request_id) is not None:
+            raise SpawnDenied("request replay")
+        self._commit(state, tickets=state.tickets + (ticket,))
 
     def claim(
         self,
@@ -699,6 +971,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         expected_fence_epoch: object,
         teamlead: object,
         principal_digest: str | None = None,
+        project_permissions: WorkerPermissionReceipt | None = None,
     ) -> WorkerSpawnTicketV2:
         ticket = self._require_ticket_value(ticket)
         if type(expected_revision) is not LedgerRevision:
@@ -726,6 +999,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             ledger_revision=advanced.ledger_revision,
             fence_epoch=advanced.fence_epoch,
             principal_digest=principal_digest,
+            project_permissions=project_permissions,
         )
         self._commit(
             state,
@@ -1016,6 +1290,8 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         if type(capsule) is not WorkerResumeCapsuleV2:
             raise SpawnDenied("worker resume capsule v2 required")
         new_request_id = _require_text(new_request_id, "new_request_id")
+        if new_request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX):
+            raise SpawnDenied("reserved request namespace")
         if type(new_fence_epoch) is not FenceEpoch:
             raise SpawnDenied("invalid new fence")
         if type(expected_revision) is not LedgerRevision:

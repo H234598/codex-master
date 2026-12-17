@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 import json
 from itertools import chain
 import os
+from pathlib import Path, PurePosixPath
 from secrets import token_hex
 import select
 import socket
@@ -17,10 +18,31 @@ from typing import NoReturn
 
 from the_hive.fleet_home_broker_protocol import (
     AgentStartCodexSelection,
+    DirectoryIdentity,
     REVIEW_WORKSPACE_PATH,
+    WORKER_WORKSPACE_PATH,
+    _DYNAMIC_WORKER_PRINCIPAL_ID_RE,
     agent_start_home_path_for_mcs,
     validate_agent_start_codex_selection,
 )
+from the_hive.dynamic_worker_coordinator import DynamicWorkerPreStartPortV1, PreStartReceiptV1
+from the_hive.headless_write_scope import HeadlessWriteScopeStore, ScopeBinding
+from the_hive.fleet_worker_project_permissions import (
+    WorkerPermissionReceipt,
+    WorkerProjectPermission,
+    apply_worker_permission_receipt,
+    existing_worker_permission_receipt, persist_worker_permission_plan,
+    plan_worker_project_permissions,
+)
+from the_hive.hive.repositories import StorageLocation
+from the_hive.native_original import (
+    NATIVE_WRITE_PERMISSION_BASE,
+    NATIVE_WRITE_PERMISSION_PROFILE,
+    NativeBindingError,
+    native_write_filesystem,
+    resolve_native_write_roots,
+)
+from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore
 
 _CREDENTIALS = struct.Struct("=iII")
 _MAX_FRAME_BYTES = 64 * 1024
@@ -121,7 +143,7 @@ class _NativeReadbackExchange:
         self,
         channel: socket.socket,
         credentials: tuple[int, int, int],
-        deadline_ns: int,
+        deadline_ns: int | None,
         cancelled: Event,
     ) -> None:
         self._channel = channel
@@ -131,6 +153,10 @@ class _NativeReadbackExchange:
         self._buffer = bytearray()
 
     def _remaining(self) -> int:
+        if self._deadline_ns is None:
+            if self._cancelled.is_set():
+                _readback_error()
+            return 50
         remaining_ns = self._deadline_ns - monotonic_ns()
         if self._cancelled.is_set() or remaining_ns <= 0:
             _readback_error()
@@ -274,7 +300,7 @@ class _NativeReadbackExchange:
 def _lease_exchange(
     channel: socket.socket,
     credentials: tuple[int, int, int],
-    deadline_ns: int,
+    deadline_ns: int | None,
     cancelled: Event,
 ) -> Iterator[_NativeReadbackExchange]:
     if (
@@ -290,7 +316,7 @@ def _lease_exchange(
             type(value) is not int or not 1 <= value < 2**32 - 1
             for value in credentials[1:]
         )
-        or type(deadline_ns) is not int
+        or (deadline_ns is not None and type(deadline_ns) is not int)
         or type(cancelled) is not Event
         or channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
         != _CREDENTIALS.pack(*credentials)
@@ -437,6 +463,225 @@ def _persistent_thread_id(
     return thread_id
 
 
+@dataclass(frozen=True, slots=True)
+class NativeWorkerWorkspace:
+    """Worktree and write roots already pinned by the assignment owner."""
+
+    path: str
+    write_roots: tuple[tuple[str, int, int, str], ...]
+    source: Path
+    source_identity: tuple[int, int]
+    source_fd: int | None = None
+
+    @classmethod
+    def from_project_view(
+        cls, lease: UseLease, plan: tuple[WorkerProjectPermission, ...], mcs_pair: str, descriptor: int,
+    ) -> "NativeWorkerWorkspace":
+        """Recover the approved write roots from the applied plan and the mounted inodes."""
+        label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+        writable = {entry.path: entry.identity for entry in plan if entry.label == label}
+        roots = tuple(
+            path.as_posix() for path in writable if not any(parent in writable for parent in path.parents)
+        )
+        if "." in roots:
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        source = lease.binding.canonical_source_path
+        project = (lease.binding.device, lease.binding.inode)
+        opened = resolve_native_write_roots(
+            source, roots, project_fd=descriptor, project_identity=project, require_same_mount=True,
+            expected_label=label,
+        )
+        write_roots = []
+        workspace = Path(WORKER_WORKSPACE_PATH)
+        for path, device, inode, kind in opened:
+            relative = Path(path).relative_to(source)
+            if writable.get(relative) != (device, inode):
+                raise NativeBindingError("native_worker_project_assignment_unbound")
+            write_roots.append((str(workspace / relative), device, inode, kind))
+        result = cls(str(workspace), tuple(write_roots), source, project)
+        _worker_thread_permissions(result, lease.principal_id)
+        return result
+
+    def permission_plan(self, broker_gid: int, mcs_pair: str) -> tuple[WorkerProjectPermission, ...]:
+        """Snapshot metadata on the borrowed project before any owner mutation."""
+        descriptor = self.source_fd
+        if type(descriptor) is not int or descriptor <= 2:
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        _require_worker_workspace_identity(self)
+        project = Path(self.path)
+        relative = tuple(
+            (Path(path).relative_to(project).as_posix(), device, inode, kind)
+            for path, device, inode, kind in self.write_roots
+        )
+        return plan_worker_project_permissions(descriptor, relative, broker_gid, mcs_pair)
+
+    def persist_permissions(
+        self, location: StorageLocation, lease: UseLease, broker_gid: int, mcs_pair: str,
+    ) -> WorkerPermissionReceipt:
+        if (
+            lease.binding.canonical_source_path != self.source
+            or self.source_identity != (lease.binding.device, lease.binding.inode)
+        ):
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        original = existing_worker_permission_receipt(location, lease, mcs_pair, broker_gid)
+        if original is not None:
+            return original
+        return persist_worker_permission_plan(location, lease, mcs_pair, self.permission_plan(broker_gid, mcs_pair))
+
+    @classmethod
+    @contextmanager
+    def lease_granted_project_view(
+        cls, lifecycle: WorktreeLifecycleStore, lease: UseLease,
+        scope_store: HeadlessWriteScopeStore, scope: ScopeBinding, *,
+        coordinator: DynamicWorkerPreStartPortV1, start: PreStartReceiptV1,
+        location: StorageLocation, mcs_pair: str,
+    ) -> Iterator[tuple[DirectoryIdentity, "NativeWorkerWorkspace", bytes]]:
+        """Apply the durable permissions only while the registry grants this Worker start."""
+        if (
+            type(coordinator) is not DynamicWorkerPreStartPortV1
+            or type(lease) is not UseLease
+            or coordinator.principal_id != lease.principal_id
+        ):
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        with cls.lease_project_view(lifecycle, lease, scope_store, scope) as (identity, workspace):
+            receipt = coordinator.granted_project_permissions(start)
+            if type(receipt) is not WorkerPermissionReceipt or workspace.source_fd is None:
+                raise NativeBindingError("native_worker_project_assignment_unbound")
+            raw = apply_worker_permission_receipt(location, lease, mcs_pair, receipt, workspace.source_fd)
+            if coordinator.granted_project_permissions(start) != receipt:
+                raise NativeBindingError("native_worker_project_assignment_unbound")
+            yield identity, workspace, raw
+
+    @classmethod
+    @contextmanager
+    def lease_project_view(
+        cls, lifecycle: WorktreeLifecycleStore, lease: UseLease,
+        scope_store: HeadlessWriteScopeStore, scope: ScopeBinding, *, owner_pidfd: int | None = None,
+    ) -> Iterator[tuple[DirectoryIdentity, "NativeWorkerWorkspace"]]:
+        """Join the two existing project owners while preparing a single Worker bind."""
+        if (
+            type(lease) is not UseLease
+            or type(scope) is not ScopeBinding
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id) is None
+            or scope.agent_id != lease.principal_id
+            or scope.assignment_id != lease.assignment_id
+            or scope.worktree_path != lease.binding.canonical_source_path
+            or (scope.worktree_device, scope.worktree_inode) != (lease.binding.device, lease.binding.inode)
+            or scope.common_git_dir != lease.binding.git_common_directory
+        ):
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        source = lease.binding.canonical_source_path
+        project_identity = (lease.binding.device, lease.binding.inode)
+        paths = tuple(name for name, _ in scope.declared_write_paths)
+        workspace = Path(WORKER_WORKSPACE_PATH)
+        with scope_store.producer_guard(scope), lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
+            roots = resolve_native_write_roots(
+                source, paths, project_fd=descriptor, project_identity=project_identity, require_same_mount=True,
+            )
+            kinds = tuple(kind for _, _, _, kind in roots)
+            if kinds != tuple("directory" if directory else "file" for _, directory in scope.declared_write_paths):
+                raise NativeBindingError("native_worker_project_write_type_changed")
+            write_roots = tuple(
+                (str(workspace / Path(path).relative_to(source)), device, inode, kind)
+                for path, device, inode, kind in roots
+            )
+            worker = cls(str(workspace), write_roots, source, project_identity, source_fd=descriptor)
+            _worker_thread_permissions(worker, lease.principal_id)
+            info = os.fstat(descriptor)
+            yield DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode), worker
+
+
+def _worker_thread_permissions(
+    workspace: NativeWorkerWorkspace, agent_id: str,
+) -> dict[str, object]:
+    if (
+        type(workspace) is not NativeWorkerWorkspace
+        or type(agent_id) is not str
+        or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(agent_id)
+        or type(workspace.path) is not str
+        or not 1 < len(workspace.path) <= 4096
+        or not workspace.path.isprintable()
+    ):
+        _readback_error()
+    project = PurePosixPath(workspace.path)
+    if (
+        not project.is_absolute() or workspace.path.startswith("//")
+        or ".." in project.parts or project.as_posix() != workspace.path
+    ):
+        _readback_error()
+    filesystem = native_write_filesystem(workspace.write_roots)
+    if any(
+        not PurePosixPath(root).is_relative_to(project) or any(char in root for char in "*?[]")
+        for root in filesystem
+    ):
+        _readback_error()
+    return {
+        "approvalPolicy": "never",
+        "permissions": NATIVE_WRITE_PERMISSION_PROFILE,
+        "runtimeWorkspaceRoots": [workspace.path],
+        "config": {
+            "features.use_legacy_landlock": False,
+            "permissions": {
+                NATIVE_WRITE_PERMISSION_PROFILE: {
+                    "extends": NATIVE_WRITE_PERMISSION_BASE,
+                    "filesystem": filesystem,
+                },
+            },
+        },
+    }
+
+
+def _require_worker_thread_permissions(
+    response: dict[str, object], workspace: NativeWorkerWorkspace,
+) -> None:
+    profile = response.get("activePermissionProfile")
+    sandbox = response.get("sandbox")
+    if (
+        profile != {"id": NATIVE_WRITE_PERMISSION_PROFILE, "extends": NATIVE_WRITE_PERMISSION_BASE}
+        or response.get("approvalPolicy") != "never"
+        or response.get("runtimeWorkspaceRoots") != [workspace.path]
+        or type(sandbox) is not dict
+        or sandbox.get("type") != "workspaceWrite"
+        or sandbox.get("networkAccess") is not False
+        or sandbox.get("excludeSlashTmp") is not True
+        or sandbox.get("excludeTmpdirEnvVar") is not True
+    ):
+        _readback_error()
+    reported = sandbox.get("writableRoots")
+    expected = [entry[0] for entry in workspace.write_roots]
+    if (
+        type(reported) is not list
+        or any(type(root) is not str for root in reported)
+        or sorted(reported) != sorted(expected)
+    ):
+        _readback_error()
+
+
+def _require_worker_workspace_identity(workspace: NativeWorkerWorkspace) -> None:
+    project = PurePosixPath(workspace.path)
+    if (
+        not isinstance(workspace.source, Path)
+        or not workspace.source.is_absolute()
+        or type(workspace.source_identity) is not tuple
+        or len(workspace.source_identity) != 2
+        or any(type(value) is not int for value in workspace.source_identity)
+        or workspace.source_identity[0] < 0
+        or workspace.source_identity[1] <= 0
+        or (workspace.source_fd is not None and (type(workspace.source_fd) is not int or workspace.source_fd <= 2))
+    ):
+        _readback_error()
+    relative_paths = tuple(
+        PurePosixPath(path).relative_to(project).as_posix()
+        for path, _device, _inode, _kind in workspace.write_roots
+    )
+    observed = resolve_native_write_roots(
+        workspace.source, relative_paths, project_identity=workspace.source_identity,
+        project_fd=workspace.source_fd, require_same_mount=True,
+    )
+    if tuple(entry[1:] for entry in observed) != tuple(entry[1:] for entry in workspace.write_roots):
+        _readback_error()
+
+
 def start_managed_thread(
     channel: socket.socket,
     credentials: tuple[int, int, int],
@@ -446,6 +691,7 @@ def start_managed_thread(
     agent_id: str,
     resume_thread_id: str | None = None,
     review_workspace: bool = False,
+    worker_workspace: NativeWorkerWorkspace | None = None,
     deadline_ns: int,
     cancelled: Event,
     authorize: Callable[[], AbstractContextManager[None]],
@@ -455,11 +701,25 @@ def start_managed_thread(
         selection = validate_agent_start_codex_selection(
             selected, principal_id=None if review_workspace else agent_id,
         )
-        if review_workspace and resume_thread_id is not None:
+        if review_workspace and (resume_thread_id is not None or worker_workspace is not None):
             _readback_error()
         workspace = agent_start_home_path_for_mcs(mcs_pair)
         if review_workspace:
             workspace = REVIEW_WORKSPACE_PATH
+        worker_permissions = {}
+        authorize_send = authorize
+        if worker_workspace is not None:
+            worker_permissions = _worker_thread_permissions(worker_workspace, agent_id)
+            _require_worker_workspace_identity(worker_workspace)
+            workspace = worker_workspace.path
+
+            @contextmanager
+            def authorize_worker():
+                with authorize():
+                    _require_worker_workspace_identity(worker_workspace)
+                    yield
+
+            authorize_send = authorize_worker
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
             _initialize(exchange, experimental=True)
             ticket = token_hex(16)
@@ -467,6 +727,7 @@ def start_managed_thread(
                 "cwd": workspace,
                 "model": selection.model,
                 "modelProvider": "openai",
+                **worker_permissions,
             }
             if review_workspace:
                 parameters.update(_canary_thread_parameters(selection, workspace))
@@ -474,18 +735,19 @@ def start_managed_thread(
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
             else:
-                with authorize():
+                with authorize_send():
                     _require_visible_model(exchange, selection.model)
                 method = "thread/resume"
                 parameters.update({"threadId": resume_thread_id, "excludeTurns": True})
             exchange.send_authorized(
                 {"id": ticket, "method": method, "params": parameters},
-                authorize,
+                authorize_send,
             )
             notifications: list[dict[str, object]] = []
-            thread_id = _persistent_thread_id(
-                exchange.response(ticket, pending=notifications), selection, workspace,
-            )
+            response = exchange.response(ticket, pending=notifications)
+            thread_id = _persistent_thread_id(response, selection, workspace)
+            if worker_workspace is not None:
+                _require_worker_thread_permissions(response, worker_workspace)
             if resume_thread_id is None:
                 # Naming materializes the deferred rollout without a model turn.
                 name_ticket = token_hex(16)
@@ -495,7 +757,7 @@ def start_managed_thread(
                         "method": "thread/name/set",
                         "params": {"threadId": thread_id, "name": f"Hive {agent_id}"},
                     },
-                    authorize,
+                    authorize_send,
                 )
                 exchange.response(name_ticket, pending=notifications)
             elif thread_id != resume_thread_id:
@@ -503,11 +765,11 @@ def start_managed_thread(
             return NativeCodexManagedThread(
                 thread_id, selection, tuple(notifications), bytes(exchange._buffer), review_workspace,
             )
-    except (OSError, ValueError, RecursionError, struct.error):
+    except (OSError, ValueError, NativeBindingError, RecursionError, struct.error):
         raise NativeCodexReadbackError("native_codex_managed_thread_unconfirmed") from None
 
 
-def submit_managed_review_turn(
+def _submit_managed_turn(
     channel: socket.socket,
     credentials: tuple[int, int, int],
     thread: NativeCodexManagedThread,
@@ -519,8 +781,6 @@ def submit_managed_review_turn(
 ) -> NativeCodexReviewTurn:
     """Submit one turn to the confirmed review thread on its retained channel."""
     try:
-        if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
-            _readback_error()
         # Preserve peer credentials on bytes arriving between the submit and collect leases.
         channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         with _lease_exchange(channel, credentials, deadline_ns, cancelled) as exchange:
@@ -539,8 +799,52 @@ def submit_managed_review_turn(
     except (OSError, ValueError, RecursionError, struct.error) as error:
         stage = error.stage if isinstance(error, NativeCodexReadbackError) else None
         raise NativeCodexReadbackError(
-            "native_codex_review_submission_unconfirmed", stage=stage,
+            "native_codex_turn_submission_unconfirmed", stage=stage,
         ) from None
+
+
+def submit_managed_review_turn(channel, credentials, thread, task, *, deadline_ns, cancelled, authorize):
+    if type(thread) is not NativeCodexManagedThread or thread.review_workspace is not True:
+        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed")
+    try:
+        return _submit_managed_turn(
+            channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+        )
+    except NativeCodexReadbackError as error:
+        raise NativeCodexReadbackError("native_codex_review_submission_unconfirmed", stage=error.stage) from None
+
+
+def submit_managed_worker_turn(channel, credentials, thread, task, *, deadline_ns, cancelled, authorize):
+    if type(thread) is not NativeCodexManagedThread or thread.review_workspace:
+        _readback_error()
+    return _submit_managed_turn(
+        channel, credentials, thread, task, deadline_ns=deadline_ns, cancelled=cancelled, authorize=authorize,
+    )
+
+
+def wait_managed_worker_turn(channel, credentials, thread_id, accepted, *, cancelled):
+    """Wait for this turn's terminal event while the broker still owns the channel."""
+    with _lease_exchange(channel, credentials, None, cancelled) as exchange:
+        exchange._buffer.extend(accepted.buffered)
+        pending = iter(accepted.notifications)
+        while True:
+            event = next(pending, None)
+            if event is None:
+                event = exchange.message()
+            method, params = event.get("method"), event.get("params")
+            if "id" in event or type(method) is not str or type(params) is not dict:
+                _readback_error()
+            if params.get("threadId") != thread_id:
+                continue
+            if method == "model/rerouted":
+                _readback_error()
+            if method == "turn/completed":
+                turn = params.get("turn")
+                if type(turn) is not dict or turn.get("id") != accepted.turn_id:
+                    _readback_error()
+                if turn.get("status") not in {"completed", "failed", "interrupted"}:
+                    _readback_error()
+                return
 
 
 def read_managed_review_result(
