@@ -4,6 +4,38 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_managed_worker_project_owner_binds_the_configured_operator(self):
+        from contextlib import nullcontext
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff, native_mcp_service
+        from the_hive import native_worker_project_owner, fleet_home_broker_install_selinux_v2
+        from the_hive import fleet_home_broker_install_stage_v2
+
+        image = Path("/approved-image")
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        channel = object()
+        for enabled in (False, True):
+            with (
+                patch.object(fleet_worker_project_handoff, "worker_project_socket_policy_loaded", return_value=enabled),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as prepare,
+                patch.object(native_worker_project_owner, "borrow_operator_worktree", Mock()) as borrow,
+            ):
+                owner = native_mcp_service._managed_worker_project_owner(image, account)
+                if not enabled:
+                    self.assertIsNone(owner)
+                    prepare.assert_not_called()
+                    continue
+                owner(channel)
+                original_channel, borrow_under_operator = prepare.call_args.args
+                self.assertIs(original_channel, channel)
+                borrow_under_operator("request", 18, 123)
+                borrow.assert_called_once_with(
+                    "request", 18, 123, image=image, uid=1000, gid=1000, home="/home/operator", user="operator",
+                )
+
     def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -156,6 +188,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(service, "_read_kernel_membership", return_value=b" ".join(service._G5_CONTROLLERS)),
             patch.object(service, "prepare_protected_mcp_launcher", return_value=nullcontext(Mock())),
             patch.object(service, "_hold_native_listener_owner", return_value=nullcontext()),
+            patch.object(service, "_managed_worker_project_owner", return_value=None),
             patch.object(service, "_root_service_listener", side_effect=listen),
             patch.object(service, "NativeWitnessSupervisor", return_value=nullcontext(supervisor)),
             patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({

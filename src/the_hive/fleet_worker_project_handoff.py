@@ -36,6 +36,15 @@ class WorkerProjectHandoffError(ValueError):
     """The privileged owner could not verify the project handoff."""
 
 
+def worker_project_socket_policy_loaded() -> bool:
+    api = ctypes.CDLL("libselinux.so.1", use_errno=True)
+    if api.security_getenforce() != 1:
+        return False
+    api.security_check_context_raw.argtypes = (ctypes.c_char_p,)
+    api.security_check_context_raw.restype = ctypes.c_int
+    return all(api.security_check_context_raw(label) == 0 for label in (_OWNER_PEER_CONTEXT, _OWNER_FILE_CONTEXT))
+
+
 @contextmanager
 def worker_project_socket_labels() -> Iterator[None]:
     """Apply the two endpoint labels only during socket creation and bind."""
@@ -186,9 +195,19 @@ def require_worker_project_socket_file(path: Path) -> None:
 def _lease_project_packet(
     connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], *, deadline_ns: int,
 ) -> Iterator[tuple[WorkerProjectHandoff, int]]:
-    _wait(connection, broker_pidfd, select.POLLIN, deadline_ns)
+    with lease_project_peer_fd(
+        connection, broker_pidfd, credentials, limit=_MAX_REQUEST_BYTES, deadline_ns=deadline_ns,
+    ) as (raw, owner_pidfd):
+        yield WorkerProjectHandoff.decode(raw), owner_pidfd
+
+
+@contextmanager
+def lease_project_peer_fd(
+    connection: socket.socket, peer_pidfd: int, credentials: tuple[int, int, int], *, limit: int, deadline_ns: int,
+) -> Iterator[tuple[bytes, int]]:
+    _wait(connection, peer_pidfd, select.POLLIN, deadline_ns)
     raw, messages, flags, _ = connection.recvmsg(
-        _MAX_REQUEST_BYTES,
+        limit,
         socket.CMSG_SPACE(_CREDENTIALS.size) + socket.CMSG_SPACE(_FD.size),
         socket.MSG_CMSG_CLOEXEC | socket.MSG_DONTWAIT,
     )
@@ -209,8 +228,8 @@ def _lease_project_packet(
             or packet_creds != [_CREDENTIALS.pack(*credentials)]
         ):
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
-        _require_live(broker_pidfd)
-        yield WorkerProjectHandoff.decode(raw), received_fds[0]
+        _require_live(peer_pidfd)
+        yield raw, received_fds[0]
 
 
 def _read_worker_project_permissions(

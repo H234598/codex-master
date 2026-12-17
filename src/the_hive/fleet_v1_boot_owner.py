@@ -1,7 +1,7 @@
 """Prepare and publish one installed v1 activation in the privileged install owner."""
 
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 import fcntl
@@ -97,7 +97,9 @@ from the_hive.fleet_worker_project_permissions import (
     _decode_worker_permission_plan, require_prepared_worker_source, require_worker_return_binding,
     restore_worker_project_source,
 )
-from the_hive.fleet_worker_project_handoff import lease_worker_project_handoff, send_worker_project_prepared
+from the_hive.fleet_worker_project_handoff import (
+    WorkerProjectHandoff, lease_worker_project_handoff, send_worker_project_prepared,
+)
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator
 from the_hive.runtime_process import worker_service_unit_snapshot
@@ -105,7 +107,7 @@ from the_hive.worker_spawn_ledger import (
     FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnLedger, WorkerSpawnTicketV2,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
-from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease, WorktreeLifecycleStore
+from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
 
 
 _WORKER_HOME_PARENT = "/var/lib/private"
@@ -1009,15 +1011,25 @@ def _lease_installed_worker_project_authority(
 
 
 def prepare_worker_project_handoff_once(
-    connection: socket.socket, lifecycle: WorktreeLifecycleStore, *, deadline_ns: int,
+    connection: socket.socket,
+    borrow_worktree: Callable[
+        [WorkerProjectHandoff, int, int], AbstractContextManager[tuple[UseLease, int, Callable[[], None]]],
+    ],
+    *, deadline_ns: int,
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare a granted Worker using only the registered lease named by the broker."""
     with lease_worker_project_handoff(
         connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
     ) as (request, owner_pidfd, home_bytes, read_permissions):
         order = _WorkerProjectHomeOrder.decode(home_bytes)
-        lease = request.resolve(lifecycle, order.identity.agent_id)
-        with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        if request.principal_id != order.identity.agent_id:
+            root._fail("root_worker_project_start_unverified")
+        with (
+            borrow_worktree(request, owner_pidfd, deadline_ns) as (lease, source_fd, require_owner),
+            _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority,
+        ):
+            if request != WorkerProjectHandoff.from_lease(lease):
+                root._fail("root_worker_project_start_unverified")
             registry = authority.registry
             with registry._lease_current_snapshot() as snapshot:
                 worker, permissions = read_worker_project_start(
@@ -1029,8 +1041,8 @@ def prepare_worker_project_handoff_once(
             _decode_worker_permission_plan(permission_bytes, lease, binding.identity.mcs_pair)
             prepared = prepare_installed_worker_start(
                 authority.pid1_root, authority.home_parent, authority.runtime_fd, registry,
-                authority.inspect_unit, binding, home, lease, permissions, permission_bytes, lifecycle, authority.systemd_archive,
-                owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
+                authority.inspect_unit, binding, home, lease, permissions, permission_bytes, source_fd, authority.systemd_archive,
+                require_owner=require_owner, deadline_ns=deadline_ns,
             )
         send_worker_project_prepared(
             connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
@@ -1044,53 +1056,53 @@ def prepare_installed_worker_start(
     inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState],
     binding: PendingStartBinding, home: _CommittedWorkerHome,
     lease: UseLease, permissions: WorkerPermissionReceipt, permission_bytes: bytes,
-    lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *,
-    owner_pidfd: int, deadline_ns: int,
+    source_fd: int, systemd_archive: bytes, *,
+    require_owner: Callable[[], None], deadline_ns: int,
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare the verified PID1 unit and project views for a granted Worker."""
     if (
         not callable(inspect_unit)
-        or type(lifecycle) is not WorktreeLifecycleStore
-        or type(owner_pidfd) is not int
-        or owner_pidfd < 0
+        or not callable(require_owner)
+        or type(source_fd) is not int
+        or source_fd < 0
     ):
         root._fail("root_worker_unit_scope_unverified")
-    with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as source_fd:
-        overlay, regular = _publish_installed_worker_slot_overlay(
-            pid1_root, parent_fd, registry, binding, home, permissions, systemd_archive,
-            deadline_ns=deadline_ns,
-        )
-        installed = root._installed_v1_file_pins(regular.inputs)
-        vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
-        drop_ins = (overlay,) if vendor is None else (vendor, overlay)
-        unit = OpenAICanaryInstalledUnit(
-            root.agent_unit_name_for_mcs(binding.identity.mcs_pair),
-            root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
-            tuple(pin.target for pin in drop_ins),
-        )
-        if not _unit_is_quiescent(inspect_unit(unit, deadline_ns), allow_failed=True):
-            root._fail("root_worker_unit_scope_unverified")
-        view = root._read_privileged_pid1_unit_view(
-            pid1_root_fd=pid1_root,
-            release=binding.release,
-            release_manifest=encode_control_release_v2(binding.release),
-            expected_manifest_sha256=regular.release_sha256,
-            systemd_units_payload=systemd_archive,
-            mcs_pair=binding.identity.mcs_pair,
-            approved_host_drop_ins=tuple(
-                root._Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host") for pin in drop_ins
-            ),
-            observed_fragment_path=unit.fragment,
-            observed_drop_in_paths=unit.drop_ins,
-            deadline_ns=deadline_ns,
-        )
-        if view.boot_id != home.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
-            root._fail("root_worker_unit_scope_unverified")
-        project = _publish_worker_project_views(
-            runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
-            require_owner=lambda: lifecycle._require_worker_source_owner(lease, owner_pidfd),
-        )
-        return view, project
+    require_owner()
+    overlay, regular = _publish_installed_worker_slot_overlay(
+        pid1_root, parent_fd, registry, binding, home, permissions, systemd_archive,
+        deadline_ns=deadline_ns,
+    )
+    installed = root._installed_v1_file_pins(regular.inputs)
+    vendor = installed.get(root._FEDORA_SERVICE_DROP_IN)
+    drop_ins = (overlay,) if vendor is None else (vendor, overlay)
+    unit = OpenAICanaryInstalledUnit(
+        root.agent_unit_name_for_mcs(binding.identity.mcs_pair),
+        root._PRODUCT_UNIT_DIRECTORY + binding.release.agent_unit_template,
+        tuple(pin.target for pin in drop_ins),
+    )
+    if not _unit_is_quiescent(inspect_unit(unit, deadline_ns), allow_failed=True):
+        root._fail("root_worker_unit_scope_unverified")
+    view = root._read_privileged_pid1_unit_view(
+        pid1_root_fd=pid1_root,
+        release=binding.release,
+        release_manifest=encode_control_release_v2(binding.release),
+        expected_manifest_sha256=regular.release_sha256,
+        systemd_units_payload=systemd_archive,
+        mcs_pair=binding.identity.mcs_pair,
+        approved_host_drop_ins=tuple(
+            root._Pid1UnitFileSpec(pin.target, pin.mode, pin.sha256, "host") for pin in drop_ins
+        ),
+        observed_fragment_path=unit.fragment,
+        observed_drop_in_paths=unit.drop_ins,
+        deadline_ns=deadline_ns,
+    )
+    if view.boot_id != home.boot_id or view.file_identities[1:] != tuple(pin.identity for pin in drop_ins):
+        root._fail("root_worker_unit_scope_unverified")
+    project = _publish_worker_project_views(
+        runtime_fd, registry, binding, lease, permissions, permission_bytes, source_fd,
+        require_owner=require_owner,
+    )
+    return view, project
 
 
 def worker_home_port(

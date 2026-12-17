@@ -8,6 +8,7 @@ import ctypes
 from dataclasses import dataclass
 import errno
 import fcntl
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,7 @@ import signal
 import socket
 import stat
 import sys
+from time import monotonic_ns
 
 from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
 from the_hive.native_mcp_child_launcher import prepare_protected_mcp_launcher
@@ -156,6 +158,33 @@ def _notify_ready(*, managed: bool = False) -> None:
         raise NativeBindingError("native_mcp_service_notify_unacknowledged")
 
 
+def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Callable[[socket.socket], None] | None:
+    from the_hive.fleet_worker_project_handoff import worker_project_socket_policy_loaded
+
+    if not worker_project_socket_policy_loaded():
+        return None
+    from the_hive.fleet_home_broker_install_selinux_v2 import _lease_system_site_paths
+    from the_hive.fleet_home_broker_install_stage_v2 import _open_at
+
+    with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
+        from the_hive.fleet_v1_boot_owner import prepare_worker_project_handoff_once
+
+    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
+    from the_hive.native_worker_project_owner import borrow_operator_worktree
+
+    borrow = partial(
+        borrow_operator_worktree, image=image, uid=account.pw_uid, gid=account.pw_gid,
+        home=account.pw_dir, user=account.pw_name,
+    )
+
+    def serve(connection: socket.socket) -> None:
+        prepare_worker_project_handoff_once(
+            connection, borrow, deadline_ns=monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS,
+        )
+
+    return serve
+
+
 def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
     native_codex: tuple[Path, str] | None = None,
@@ -197,6 +226,8 @@ def serve_native_mcp_supervisor(
         supervisor = held.enter_context(NativeWitnessSupervisor(witness))
         supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
                                     launch=launch)
+        if worker_project_owner is None and hold_release is not None:
+            worker_project_owner = _managed_worker_project_owner(image, account)
         if worker_project_owner is not None:
             from the_hive.fleet_worker_project_handoff import require_worker_project_broker
 

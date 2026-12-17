@@ -226,11 +226,19 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         assert connection is channel and deadline_ns == 100
         yield order, 11, b"bound home", read_permissions
 
-    def prepare(*args, owner_pidfd, deadline_ns):
-        assert args == (
-            1, 2, 3, registry, inspect_unit, approval, "home", lease, permissions, b"plan", lifecycle, b"release",
-        )
+    def require_owner():
+        return None
+
+    @contextmanager
+    def borrow_worktree(request, owner_pidfd, deadline_ns):
         assert (owner_pidfd, deadline_ns) == (11, 100)
+        yield request.resolve(lifecycle, principal), 12, require_owner
+
+    def prepare(*args, require_owner, deadline_ns):
+        assert args == (
+            1, 2, 3, registry, inspect_unit, approval, "home", lease, permissions, b"plan", 12, b"release",
+        )
+        assert callable(require_owner) and deadline_ns == 100
         return "unit", "project"
 
     @contextmanager
@@ -257,14 +265,82 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
 
     monkeypatch.setattr(root, "_encode_worker_project_prepared", encode)
     monkeypatch.setattr(fleet_v1_boot_owner, "send_worker_project_prepared", send_reply)
-    args = (channel, lifecycle)
+    args = (channel, borrow_worktree)
     if drift is None:
         assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
         assert replied == [b"prepared"]
-    else:
+    elif drift == "lease_revision":
         with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
             fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
         assert not replied
+    else:
+        with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+            fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
+        assert not replied
+
+
+@pytest.mark.parametrize("wrong_lease", (False, True))
+def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state_root, monkeypatch, wrong_lease):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerProjectHandoffError
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or not gid:
+        pytest.skip("operator child test requires a non-root identity")
+    owner_identity = _current_process_identity()
+    binding = WorktreeBinding(
+        "repo:1:2", state_root, state_root, *_identity(state_root), 1,
+    )
+    lease = UseLease(
+        "root-worker-use", binding, "dw-" + "7" * 32, "worker-session", "workpackage-one", 3, 5,
+        owner_identity, None, None, 1,
+    )
+    request = WorkerProjectHandoff.from_lease(lease)
+    owner_pidfd = os.pidfd_open(os.getpid())
+    actual_popen = subprocess.Popen
+    executable = sys.executable
+    children = []
+
+    def launch(argv, **scope):
+        assert (scope["user"], scope["group"], scope["extra_groups"]) == (uid, gid, ())
+        child_fd, original_fd = scope["pass_fds"]
+        assert original_fd == owner_pidfd and str(child_fd) in argv
+        code = (
+            "import os,socket,struct,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+            "fd=os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY); "
+            "s.sendmsg([bytes.fromhex(sys.argv[3])], "
+            "[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack('=i',fd))]); s.recv(1); os.close(fd)"
+        )
+        transferred = replace(lease, assignment_id="other-project") if wrong_lease else lease
+        child = actual_popen(
+            [executable, "-c", code, str(child_fd), str(state_root), owner._encode_lease(transferred).hex()],
+            pass_fds=(child_fd, original_fd), stderr=subprocess.DEVNULL,
+        )
+        children.append(child)
+        return child
+
+    monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(owner.subprocess, "Popen", launch)
+    try:
+        borrowed = owner.borrow_operator_worktree(
+            request, owner_pidfd, monotonic_ns() + 5_000_000_000,
+            image=state_root, uid=uid, gid=gid, home=str(state_root), user="operator",
+        )
+        if wrong_lease:
+            with pytest.raises(WorkerProjectHandoffError, match="native_worker_project_lease_unverified"), borrowed:
+                pytest.fail("the unrelated source descriptor was accepted")
+        else:
+            with borrowed as (current, fd, require_current):
+                assert current == lease
+                assert (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == _identity(state_root)
+                assert children[0].poll() is None
+                require_current()
+            assert children[0].returncode == 0
+    finally:
+        os.close(owner_pidfd)
+    assert children and children[0].poll() is not None
 
 
 @pytest.mark.parametrize("drift", (None, "profile", "ticket", "inode"))
@@ -994,7 +1070,7 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     from dataclasses import asdict
     from the_hive import fleet_root_system_bus as root
     from test_fleet_control_release_v2 import SPEC
-    from the_hive.worktree_lifecycle import WorktreeLifecycleError, WorktreeLifecycleStore
+    from the_hive.worktree_lifecycle import WorktreeLifecycleError
 
     pair = "c1,c9"
     unit_name = root.agent_unit_name_for_mcs(pair)
@@ -1007,21 +1083,11 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
     lease, registry = object(), object()
     events = []
-    lifecycle = object.__new__(WorktreeLifecycleStore)
-
-    @contextmanager
-    def lease_source(current, *, owner_pidfd):
-        assert current is lease and owner_pidfd == 11
-        events.append("lease")
+    def require_source_owner():
+        events.append("owner")
         if drift == "owner_pidfd":
             raise WorktreeLifecycleError("worker_project_owner_unverified")
-        yield 10
 
-    monkeypatch.setattr(lifecycle, "lease_worker_source", lease_source)
-    monkeypatch.setattr(
-        lifecycle, "_require_worker_source_owner",
-        lambda current, pidfd: events.append(("owner", current, pidfd)),
-    )
     def publish_overlay(*args, **kwargs):
         assert args == (7, 8, registry, binding, home, receipt, b"archive")
         events.append("drop-in")
@@ -1058,18 +1124,19 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_installed_worker_slot_overlay", publish_overlay)
     monkeypatch.setattr(root, "_read_privileged_pid1_unit_view", verify_view)
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_worker_project_views", publish_project)
-    args = (7, 8, 9, registry, unit_state, binding, home, lease, receipt, b"permission plan", lifecycle, b"archive")
+    args = (7, 8, 9, registry, unit_state, binding, home, lease, receipt, b"permission plan", 10, b"archive")
+    options = dict(require_owner=require_source_owner, deadline_ns=100)
     if drift is None:
-        assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100) == (view, project)
-        assert events == ["lease", "drop-in", "manager", "view", ("owner", lease, 11), "project"]
+        assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options) == (view, project)
+        assert events == ["owner", "drop-in", "manager", "view", "owner", "project"]
     elif drift == "owner_pidfd":
         with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
-            fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100)
-        assert events == ["lease"]
+            fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options)
+        assert events == ["owner"]
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
-            fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100)
-        assert events == (["lease", "drop-in", "manager"] if drift == "active_unit" else ["lease", "drop-in", "manager", "view"])
+            fleet_v1_boot_owner.prepare_installed_worker_start(*args, **options)
+        assert events == (["owner", "drop-in", "manager"] if drift == "active_unit" else ["owner", "drop-in", "manager", "view"])
 
 
 def test_durable_store_runs_b5_and_confirmed_quarantine_with_exact_tickets(state_root):
