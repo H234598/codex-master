@@ -35,6 +35,7 @@ from the_hive.dynamic_teamlead_a3_registry import (
 from the_hive.codex_usage_credential_authority import (
     CodexUsageCredentialAuthority,
     ProfileCredentialBinding,
+    _OpenAIAccessTokenVerifier,
     _OpenAIProfileQualificationInput,
     _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
@@ -1512,6 +1513,15 @@ def _require_gpt1_backend(
         root._fail("root_worker_gpt1_backend_unverified")
 
 
+def _worker_openai_access_verifier(pid1_root: int) -> _OpenAIAccessTokenVerifier:
+    path = "/var/lib/codex-master-home-broker/.v1-gpt1-qualification/openai-signing-keys.json"
+    with (
+        _lease_parent(pid1_root, path, (0, 0)) as (parent, name),
+        _open_at(parent, name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC) as jwks,
+    ):
+        return _OpenAIAccessTokenVerifier(jwks)
+
+
 def qualify_worker_gpt1(
     release: ControlReleaseSpecV2, *, operator_home: Path, operator_uid: int, operator_gid: int,
     require_broker: Callable[[], None], deadline_ns: int,
@@ -1539,8 +1549,9 @@ def qualify_worker_gpt1(
         account_id = _usage_account_for_profile(usage, "GPT1", operator_uid)
         backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
         _require_gpt1_backend(ProfileCredentialBinding("GPT1", registered_binding), backend, authority.gpt1_auth)
+        verifier = _worker_openai_access_verifier(authority.pid1_root)
         ((_, qualified),) = credentials._qualify_openai_profile_batch((
-            _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False),
+            _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False, access_verifier=verifier),
         ))
         require_broker()
         root._pid1_now(deadline_ns)
@@ -1581,11 +1592,13 @@ def commit_worker_home_once(
                 if account_id != order.usage_account_id:
                     root._fail("root_worker_home_scope_unverified")
             record = _queen_usage_account(usage, account_id, operator_uid)
+            verifier = None
             if order.renewed_binding_id is not None:
                 _require_gpt1_backend(profile, record["backend_account_id"], authority.gpt1_auth)
                 profile = ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id)
+                verifier = _worker_openai_access_verifier(authority.pid1_root)
             qualification = _OpenAIProfileQualificationInput(
-                account_ref, profile.profile_id, record["backend_account_id"], False,
+                account_ref, profile.profile_id, record["backend_account_id"], False, access_verifier=verifier,
             )
 
             def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:

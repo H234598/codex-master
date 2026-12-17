@@ -569,6 +569,8 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 1, 2, 3, registry, b"release", None, (1000, 1000), replace(auth, profile=profile),
             )
             native.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+            verifier = object()
+            native.setattr(boot, "_worker_openai_access_verifier", lambda root_fd: verifier)
             native.setattr(boot, "worker_service_unit_snapshot", lambda _unit: ("", "", "not-found"))
             native.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
             opened = []
@@ -594,6 +596,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             def materialize(qualification, selected_profile, fd, seen_home, *, mcs_pair):
                 assert qualification.fleet_account_ref == account.account_id
                 assert qualification.expected_backend_account_id == backend
+                assert qualification.access_verifier is (verifier if renewed else None)
                 assert (selected_profile, fd, seen_home, mcs_pair) == (effective_profile, 17, home, identity.mcs_pair)
                 return auth
 

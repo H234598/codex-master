@@ -42,6 +42,9 @@ _PROFILE_LOGIN_FIELDS = frozenset({"login_owner_id", "oauth_provenance"})
 _ACCOUNT_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,255}\Z")
 _DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW
 _FILE_FLAGS = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK
+_OPENAI_TOKEN_ISSUER = "https://auth.openai.com"
+_OPENAI_TOKEN_AUDIENCE = "https://api.openai.com/v1"
+_OPENAI_TOKEN_AUTH_CLAIM = "https://api.openai.com/auth"
 
 
 class CredentialAuthorityError(ValueError):
@@ -92,6 +95,41 @@ class _OpenAIProfileQualificationInput:
     profile_id: str
     expected_backend_account_id: str
     active_canary: bool
+    access_verifier: _OpenAIAccessTokenVerifier | None = None
+
+
+class _OpenAIAccessTokenVerifier:
+    """Verify signed OpenAI account claims with the Root owner's public keys."""
+
+    def __init__(self, jwks_fd: int) -> None:
+        from the_hive.admin_auth import AdminAuthError, _jwks_from_fd, _parse_jwks
+
+        try:
+            metadata = _file_metadata(os.fstat(jwks_fd), 0, 0, 65536)
+            self._keys = _parse_jwks(_jwks_from_fd(jwks_fd), frozenset({"RS256"}))
+            if _file_metadata(os.fstat(jwks_fd), 0, 0, 65536) != metadata:
+                _fail("credential_openai_signing_keys_unverified")
+        except (AdminAuthError, OSError):
+            _fail("credential_openai_signing_keys_unverified")
+
+    def verify(self, token: str, expected_backend_account_id: str) -> None:
+        import jwt
+
+        try:
+            header = jwt.get_unverified_header(token)
+            if header.get("alg") != "RS256" or header.keys() & {"crit", "jku", "jwk", "x5u", "x5c"}:
+                raise ValueError
+            key = self._keys[header["kid"]]
+            claims = jwt.decode(
+                token, key=key.key, algorithms=("RS256",),
+                issuer=_OPENAI_TOKEN_ISSUER, audience=_OPENAI_TOKEN_AUDIENCE,
+                options={"require": ("iss", "aud", "sub", "iat", "exp")},
+            )
+            account = claims[_OPENAI_TOKEN_AUTH_CLAIM]["chatgpt_account_id"]
+            if not isinstance(account, str) or not hmac.compare_digest(account, expected_backend_account_id):
+                raise ValueError
+        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
+            _fail("credential_openai_token_account_unverified")
 
 
 def _fail(code: str) -> NoReturn:
@@ -356,6 +394,7 @@ def _validate_openai_profile_batch(
             or type(entry.expected_backend_account_id) is not str
             or _ACCOUNT_ID_RE.fullmatch(entry.expected_backend_account_id) is None
             or type(entry.active_canary) is not bool
+            or (entry.access_verifier is not None and type(entry.access_verifier) is not _OpenAIAccessTokenVerifier)
         ):
             _fail("invalid_credential_qualification")
         profile_id = _profile_id(entry.profile_id)
@@ -390,6 +429,8 @@ def _qualify_openai_profile_auth(
         or not document["tokens"].get("refresh_token", "").strip()
     ):
         _fail("credential_canary_not_refreshable")
+    if entry.access_verifier is not None:
+        entry.access_verifier.verify(document["tokens"]["access_token"], entry.expected_backend_account_id)
     return document
 
 
