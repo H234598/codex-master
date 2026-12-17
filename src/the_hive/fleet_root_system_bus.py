@@ -4284,7 +4284,8 @@ class _RootManagedPoolSessions:
 
     def plan_worker_project(
         self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,
-        ticket: WorkerSpawnTicketV2, identity: BrokerIdentity, *, release: ControlReleaseSpecV2, deadline_ns: int,
+        ticket: WorkerSpawnTicketV2, build_identity: Callable[[str], BrokerIdentity], *,
+        release: ControlReleaseSpecV2, deadline_ns: int,
     ) -> tuple[UseLease, WorkerStartProjection, bytes]:
         """Return the existing B5 projection and the exact inputs for Native handoff."""
         from the_hive.fleet_v1_boot_owner import _WorkerProjectPlanOrder
@@ -4298,22 +4299,32 @@ class _RootManagedPoolSessions:
             or approval.package.version != query.order.expected_version
             or type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.LEASE_RESERVED
             or ticket.request_id != query.order.request_id or ticket.topic_digest != approval.topic_digest
-            or type(identity) is not BrokerIdentity or identity.agent_id != approval.worker_id
-            or identity.fencing_epoch != ticket.fence_epoch.value
+            or not callable(build_identity)
         ):
             _fail("root_worker_project_start_unverified")
         reservation = WorkerProjectReservationQuery(
             query, approval.topic_digest, approval.teamlead.authority_digest, approval.worker_id,
         )
         order = _WorkerProjectPlanOrder(
-            release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value, identity.mcs_pair,
+            release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value,
         )
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order.encode(), deadline_ns=deadline_ns,
             )
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        header, _, plan = raw.partition(b"\n")
+        pair, separator, body = raw.partition(b"\n")
+        if not separator or len(pair) > 11 or not pair.isascii():
+            _fail("root_worker_project_start_unverified")
+        mcs_pair = pair.decode("ascii")
+        agent_unit_name_for_mcs(mcs_pair)
+        identity = build_identity(mcs_pair)
+        if (
+            type(identity) is not BrokerIdentity or identity.agent_id != approval.worker_id
+            or identity.fencing_epoch != ticket.fence_epoch.value or identity.mcs_pair != mcs_pair
+        ):
+            _fail("root_worker_project_start_unverified")
+        header, _, plan = body.partition(b"\n")
         lease = _decode_lease(header)
         if (
             self._worker_assignment_query(request) != query

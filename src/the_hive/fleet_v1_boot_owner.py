@@ -1341,7 +1341,6 @@ class _WorkerProjectPlanOrder:
     query: WorkerProjectReservationQuery
     revision: int
     fence: int
-    mcs_pair: str
 
     def encode(self) -> bytes:
         return json.dumps({
@@ -1349,7 +1348,6 @@ class _WorkerProjectPlanOrder:
             "query": self.query.encode().decode("utf-8"),
             "revision": self.revision,
             "fence": self.fence,
-            "mcs_pair": self.mcs_pair,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -1360,9 +1358,8 @@ class _WorkerProjectPlanOrder:
             order = cls(
                 decode_control_release_v2(release, json.loads(release)["payload_version"]),
                 WorkerProjectReservationQuery.decode(data["query"].encode("utf-8")),
-                data["revision"], data["fence"], data["mcs_pair"],
+                data["revision"], data["fence"],
             )
-            root.agent_unit_name_for_mcs(order.mcs_pair)
             if (
                 any(type(counter) is not int or not 1 <= counter < 2**63 for counter in (order.revision, order.fence))
                 or order.encode() != raw
@@ -1382,8 +1379,6 @@ def plan_worker_project_once(
     order = _WorkerProjectPlanOrder.decode(raw)
     query = order.query
     request = query.assignment.order
-    unit = root.agent_unit_name_for_mcs(order.mcs_pair)
-    home_name = root.agent_start_home_path_for_mcs(order.mcs_pair).rsplit("/", 1)[-1]
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
         registry = authority.registry
         with registry._lease_current_snapshot() as snapshot:
@@ -1401,18 +1396,34 @@ def plan_worker_project_once(
             ):
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
-            if (
-                worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
-                or not LocalFleetHomeV2Filesystem()._lstat_absent(authority.home_parent, home_name)
-            ):
-                root._fail("root_worker_project_plan_unverified")
+            filesystem = LocalFleetHomeV2Filesystem()
+            for attempt in range(32):
+                root._pid1_now(deadline_ns)
+                candidate = sha256(f"{query.worker_id}:{attempt}".encode("ascii")).digest()
+                low, high = sorted((
+                    int.from_bytes(candidate[:2], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+                    int.from_bytes(candidate[2:4], "big") % (root.MAX_CHPB_MCS_CATEGORY + 1),
+                ))
+                if low == high:
+                    continue
+                pair = f"c{low},c{high}"
+                home = root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
+                if not filesystem._lstat_absent(authority.home_parent, home):
+                    continue
+                if worker_service_unit_snapshot(root.agent_unit_name_for_mcs(pair)) in (
+                    ("", "", "retired"), ("", "", "not-found"),
+                ):
+                    break
+            else:
+                root._fail("root_worker_project_plan_slot_unavailable")
             broker_group = os.fstat(authority.runtime_fd).st_gid
             if broker_group <= 0:
                 root._fail("root_worker_project_plan_unverified")
-            response = plan(query.encode(), (broker_group, order.fence, order.mcs_pair))
+            require_broker()
+            response = plan(query.encode(), (broker_group, order.fence, pair))
             require_broker()
             root._pid1_now(deadline_ns)
-            return response
+            return pair.encode("ascii") + b"\n" + response
 
 
 def commit_worker_home_once(

@@ -279,7 +279,7 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
                 "tl-" + "7" * 32, "queen-codex-master",
             ), ticket.topic_digest, ticket.authorized_teamlead_authority_digest, harness.port.principal_id,
         )
-        order = boot._WorkerProjectPlanOrder(SPEC, query, ticket.ledger_revision.value, ticket.fence_epoch.value, "c1,c9")
+        order = boot._WorkerProjectPlanOrder(SPEC, query, ticket.ledger_revision.value, ticket.fence_epoch.value)
         observed = []
 
         def produce(payload, projection):
@@ -295,7 +295,7 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
                 boot.plan_worker_project_once(invalid.encode(), plan=produce, require_broker=lambda: None,
                                               deadline_ns=monotonic_ns() + 1_000_000_000)
         stage[0] = ("/system.slice/occupied", "a" * 32, "loaded")
-        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_slot_unavailable"):
             boot.plan_worker_project_once(order.encode(), plan=produce, require_broker=lambda: None,
                                           deadline_ns=monotonic_ns() + 1_000_000_000)
         assert observed == []
@@ -304,8 +304,22 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             order.encode(), plan=produce, require_broker=lambda: None,
             deadline_ns=monotonic_ns() + 1_000_000_000,
         )
-        assert response == b"plan"
-        assert observed == [(query, (42, ticket.fence_epoch.value, "c1,c9"))]
+        selected, plan = response.split(b"\n", 1)
+        assert plan == b"plan"
+        pair = selected.decode("ascii")
+        boot.root.agent_unit_name_for_mcs(pair)
+        assert observed == [(query, (42, ticket.fence_epoch.value, pair))]
+        occupied = boot.root.agent_start_home_path_for_mcs(pair).rsplit("/", 1)[-1]
+        os.mkdir(occupied, dir_fd=directory)
+        try:
+            alternate = boot.plan_worker_project_once(
+                order.encode(), plan=produce, require_broker=lambda: None,
+                deadline_ns=monotonic_ns() + 1_000_000_000,
+            ).split(b"\n", 1)[0].decode("ascii")
+            assert alternate != pair
+            assert observed[-1] == (query, (42, ticket.fence_epoch.value, alternate))
+        finally:
+            os.rmdir(occupied, dir_fd=directory)
         return harness.projection_port.project(ticket, carrier, lease_binding)
 
     try:
