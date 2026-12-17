@@ -326,6 +326,21 @@ def rank_registered_teamleads(
     return tuple(plan for _, plan in ranked)
 
 
+def registered_worker_account_profiles(snapshot: FleetSnapshotV2) -> tuple[tuple[str, str, str], ...]:
+    """Read the registered profile of each enabled OpenAI account in the Worker pool."""
+    accounts = {
+        row.account_id: row.credential_binding_id
+        for row in snapshot.accounts
+        if row.enabled and row.provider is Provider.OPENAI_CHATGPT and row.credential_binding_id is not None
+    }
+    return tuple(sorted({
+        (row.account_id, row.profile_id, row.credential_binding_id)
+        for row in snapshot.runtime_principals
+        if type(row) is FleetRuntimePrincipalV2 and row.provider is Provider.OPENAI_CHATGPT
+        and accounts.get(row.account_id) == row.credential_binding_id
+    }))
+
+
 def rank_worker_account_profiles(
     snapshot: FleetSnapshotV2,
     evidence: UsageEvidenceV2,

@@ -2123,6 +2123,28 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
         assert grants == [(binding, stdio)]
 
 
+def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
+    snapshot = registry_snapshot()
+    account = snapshot.accounts[0]
+    principal = snapshot.runtime_principals[0]
+    worker_account = replace(account, account_id="second-account", credential_binding_id="hmac-sha256:" + "b" * 64)
+    dormant = replace(
+        principal, principal_id="tl-" + "7" * 32, account_id=worker_account.account_id,
+        profile_id="GPT2", credential_binding_id=worker_account.credential_binding_id, enabled=False,
+    )
+    snapshot = replace(snapshot, accounts=(account, worker_account), runtime_principals=(principal, dormant))
+    expected = (account.account_id, principal.profile_id, principal.credential_binding_id)
+    other = (worker_account.account_id, dormant.profile_id, dormant.credential_binding_id)
+
+    assert set(system_bus.registered_worker_account_profiles(snapshot)) == {expected, other}
+    for ineligible in (
+        replace(worker_account, enabled=False),
+        replace(worker_account, credential_binding_id="hmac-sha256:" + "e" * 64),
+    ):
+        changed = replace(snapshot, accounts=(account, ineligible))
+        assert system_bus.registered_worker_account_profiles(changed) == (expected,)
+
+
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
                  "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded", "guard_release_failed"],
