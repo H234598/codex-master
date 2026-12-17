@@ -3583,7 +3583,7 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
 
 
 def test_worktree_create_rejects_success_without_git_metadata(
-    tmp_path: Path, monkeypatch, registered_headless_project
+    monkeypatch, registered_headless_project
 ) -> None:
     real_run_command = server.run_command
     target = registered_headless_project.worktrees / "agent-d1"
@@ -3642,7 +3642,7 @@ def test_worktree_create_rejects_target_swap_after_git_operation(
 
 
 def test_worktree_create_rolls_back_own_worktree_when_attestation_fails(
-    tmp_path: Path, monkeypatch, registered_headless_project
+    monkeypatch, registered_headless_project
 ) -> None:
     repository = registered_headless_project.repository
     monkeypatch.setattr(
@@ -3882,7 +3882,7 @@ def test_rollback_recovery_never_targets_repository_root(
 
 
 def test_worktree_create_rolls_back_when_add_registers_then_returns_error(
-    tmp_path: Path, monkeypatch, registered_headless_project
+    monkeypatch, registered_headless_project
 ) -> None:
     real_run_command = server.run_command
     calls: list[list[str]] = []
@@ -4211,12 +4211,14 @@ def test_headless_write_runner_rejects_parent_path_swap_after_revalidation(
     scope_store.finalize.assert_called_once_with(binding)
 
 
-@pytest.mark.parametrize("scenario", ["normal", "claim", "swapped_attestation"])
+@pytest.mark.parametrize(
+    "scenario", ["normal", "claim", "early_attestation_swap", "late_attestation_swap"]
+)
 def test_headless_write_worktree_create_assign_runner_integration(
     monkeypatch, tmp_path: Path, scenario: str, registered_headless_project,
 ) -> None:
     maintenance_claim = scenario == "claim"
-    swap_attestation = scenario == "swapped_attestation"
+    swap_attestation = scenario in {"early_attestation_swap", "late_attestation_swap"}
     repository = registered_headless_project.repository
     scope_store = registered_headless_project.scope_store
     lifecycle_store = registered_headless_project.lifecycle
@@ -4411,10 +4413,14 @@ def test_headless_write_worktree_create_assign_runner_integration(
     if swap_attestation:
         original_available_worktree = scope_store.available_worktree
         swapped: list[object] = []
+        checks = 0
+        swap_on_check = 1 if scenario == "early_attestation_swap" else 2
 
         def switch_available_worktree(agent_id: str):
+            nonlocal checks
             selected = original_available_worktree(agent_id)
-            if not swapped:
+            checks += 1
+            if checks == swap_on_check:
                 prior_binding = scope_store.bind(
                     agent_id,
                     repository,
@@ -4473,15 +4479,19 @@ def test_headless_write_worktree_create_assign_runner_integration(
         assert swapped
         assert not server.subprocess.Popen.called
         leases = lifecycle_store.snapshot().active_uses
-        assert len(leases) == 1
-        assert leases[0].binding.canonical_source_path == Path(
-            scope_store.read(created["write_scope"]["attestation_id"]).worktree_path
-        )
+        if scenario == "early_attestation_swap":
+            assert not leases
+            assert scope_store.read(swapped[0].attestation_id).lifecycle == "available"
+        else:
+            assert len(leases) == 1
+            assert leases[0].binding.canonical_source_path == scope_store.read(
+                created["write_scope"]["attestation_id"]
+            ).worktree_path
+            assert scope_store.read(swapped[0].attestation_id).lifecycle == "consumed"
         assert (
             scope_store.read(created["write_scope"]["attestation_id"]).lifecycle
             == "consumed"
         )
-        assert scope_store.read(swapped[0].attestation_id).lifecycle == "consumed"
         return
 
     if maintenance_claim:
