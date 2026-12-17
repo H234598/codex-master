@@ -776,9 +776,10 @@ class _WorkerHomeCommitOrder:
     lease_reference: str
     profile_id: str
     usage_account_id: str | None = None
+    lease_expires_at_utc: str | None = None
 
     def encode(self) -> bytes:
-        return json.dumps({
+        document = {
             "release": encode_control_release_v2(self.release).decode("utf-8"),
             "snapshot_generation": self.snapshot_generation,
             "identity": asdict(self.identity),
@@ -787,7 +788,10 @@ class _WorkerHomeCommitOrder:
             "lease_reference": self.lease_reference,
             "profile_id": self.profile_id,
             "usage_account_id": self.usage_account_id,
-        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        }
+        if self.lease_expires_at_utc is not None:
+            document["lease_expires_at_utc"] = self.lease_expires_at_utc
+        return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def decode(cls, raw: bytes) -> "_WorkerHomeCommitOrder":
@@ -799,6 +803,10 @@ class _WorkerHomeCommitOrder:
             _valid_profile_id(order.profile_id)
             if order.usage_account_id is not None:
                 _valid_profile_id(order.usage_account_id)
+            if order.lease_expires_at_utc is not None:
+                expires = datetime.fromisoformat(order.lease_expires_at_utc)
+                if expires.tzinfo is None or expires.astimezone(UTC).isoformat() != order.lease_expires_at_utc:
+                    raise ValueError
             if (
                 not order.identity.agent_id.startswith("dw-")
                 or type(order.request_id) is not str
@@ -1480,6 +1488,7 @@ def commit_worker_home_once(
 
     order = _WorkerHomeCommitOrder.decode(raw)
     mcs_pair = order.identity.mcs_pair
+    lease_expiry = datetime.fromisoformat(order.lease_expires_at_utc) if order.lease_expires_at_utc else None
     usage = operator_home / ".local/share/codex-usage"
     with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
         if authority.operator_owner != (operator_uid, operator_gid) or not operator_home.is_absolute():
@@ -1497,6 +1506,11 @@ def commit_worker_home_once(
                     root._fail("root_worker_home_scope_unverified")
                 require_broker()
                 root._pid1_now(deadline_ns)
+
+            def require_live_publication() -> None:
+                require_current()
+                if lease_expiry is not None and datetime.now(UTC) >= lease_expiry:
+                    raise _WorkerHomeNotPublished("Worker lease expired before Home publication")
 
             require_current()
             profiles = root._openat2(authority.pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
@@ -1531,7 +1545,7 @@ def commit_worker_home_once(
             try:
                 committed = _publish_worker_home(
                     parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
-                    lease_publication=nullcontext, require_current=require_current,
+                    lease_publication=nullcontext, require_current=require_live_publication,
                 )
             except _WorkerHomeNotPublished:
                 require_current()
@@ -1681,10 +1695,13 @@ def remote_worker_home_port(
             order = _WorkerHomeCommitOrder(
                 release, generation, projection, ticket.request_id, ticket.ledger_revision.value,
                 _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
+                lease_expires_at_utc=account.lease.expires_at_utc.astimezone(UTC).isoformat(),
             )
             encoded = order.encode()
             with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
+                if datetime.now(UTC) >= account.lease.expires_at_utc:
+                    raise _WorkerHomeNotPublished("Worker Home request was not sent")
                 root.send_worker_owner_request(
                     connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
                 )
