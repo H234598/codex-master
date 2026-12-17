@@ -70,6 +70,7 @@ class _WorkerProjectIngress:
     authorize: Callable[[socket.socket], None]
     serve: Callable[[socket.socket], None]
     executor: ThreadPoolExecutor
+    ready_fd: int
     active: Future[None] | None = None
 
 
@@ -109,7 +110,10 @@ class NativeWitnessSupervisor:
         finally:
             if self._worker_projects is not None:
                 self._worker_projects.listener.close()
-                self._worker_projects.executor.shutdown()
+                try:
+                    self._worker_projects.executor.shutdown()
+                finally:
+                    os.close(self._worker_projects.ready_fd)
                 self._worker_projects = None
             self._selector.close()
             self._listener.close()
@@ -178,10 +182,15 @@ class NativeWitnessSupervisor:
         ):
             raise NativeBindingError("native_worker_project_ingress")
         listener.setblocking(False)
-        self._selector.register(listener, selectors.EVENT_READ, ("worker_project", None))
-        self._worker_projects = _WorkerProjectIngress(
-            listener, authorize, serve, ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-project"),
-        )
+        with ExitStack() as held:
+            ready = os.eventfd(0, os.EFD_CLOEXEC | os.EFD_NONBLOCK)
+            held.callback(os.close, ready)
+            worker = held.enter_context(ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-project"))
+            self._selector.register(ready, selectors.EVENT_READ, ("worker_project_ready", None))
+            held.callback(self._selector.unregister, ready)
+            self._selector.register(listener, selectors.EVENT_READ, ("worker_project", None))
+            self._worker_projects = _WorkerProjectIngress(listener, authorize, serve, worker, ready)
+            held.pop_all()
 
     def _accept_worker_project(self, ingress: _WorkerProjectIngress) -> None:
         connection = self._accept(ingress.listener)
@@ -189,8 +198,6 @@ class NativeWitnessSupervisor:
             return
         with ExitStack() as held:
             held.callback(connection.close)
-            if ingress.active is not None and not ingress.active.done():
-                return
             try:
                 ingress.authorize(connection)
             except (OSError, ValueError):
@@ -201,6 +208,8 @@ class NativeWitnessSupervisor:
                     ingress.serve(connection)
 
             ingress.active = ingress.executor.submit(serve_once)
+            self._selector.unregister(ingress.listener)
+            ingress.active.add_done_callback(lambda _: os.eventfd_write(ingress.ready_fd, 1))
             held.pop_all()
 
     @staticmethod
@@ -491,6 +500,9 @@ class NativeWitnessSupervisor:
             self._accept_mcp(self._mcp_ingress)
         elif kind == "worker_project" and self._worker_projects is not None:
             self._accept_worker_project(self._worker_projects)
+        elif kind == "worker_project_ready" and self._worker_projects is not None:
+            os.eventfd_read(self._worker_projects.ready_fd)
+            self._selector.register(self._worker_projects.listener, selectors.EVENT_READ, ("worker_project", None))
         elif kind == "verify" and self._registrations.get(target.scope.requester.pid) is target:
             self._verify(target)
         elif kind == "witness" and target in self._witnesses:

@@ -1965,7 +1965,7 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
-                 "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown"],
+                 "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded", "guard_release_failed"],
 )
 def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(scenario, tmp_path, monkeypatch):
     from test_runtime_account_allocator import _central_ticket, _unselected_capacity_evidence
@@ -2014,6 +2014,22 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
         provider = system_bus._RootWorkerUsageProvider(
             registry, sessions, lambda: evidence, profiles, "dw-" + "7" * 32,
         )
+        guarded = scenario in {"guarded", "guard_release_failed"}
+        if guarded:
+            provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
+            capacity = provider._issue_worker_capacity(ticket)
+            assert capacity.expires_at_utc <= now + timedelta(minutes=3)
+
+            @contextmanager
+            def guard(deadline):
+                assert deadline == provider._capacity_deadline_ns
+                assert not sessions._reservations
+                yield
+                assert old.account_id in sessions._reservations
+                if scenario == "guard_release_failed":
+                    raise system_bus.RootSystemBusError("root_worker_capacity_release_unconfirmed")
+
+            monkeypatch.setattr(provider, "_lease_worker_capacity", guard)
         allocator = allocation.RuntimeAccountAllocator(provider)
         if scenario == "highest":
             assert provider.reserve_capability_atomically(ticket.capability_binding_digest, capacity) is None
@@ -2021,6 +2037,12 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
                 provider.bind_allocation_ticket(replace(ticket, phase="CLAIMED"))
         provider.bind_allocation_ticket(ticket)
+        if scenario == "guard_release_failed":
+            with pytest.raises(allocation.AllocationDenied):
+                allocator.allocate(ticket, capacity)
+            assert not sessions._reservations
+            assert provider._binding is None
+            return
         if scenario == "highest":
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
                 provider.bind_allocation_ticket(ticket)

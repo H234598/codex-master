@@ -34,7 +34,7 @@ def test_worker_project_preparation_does_not_block_the_native_witness():
 
         def authorize(connection):
             authorization.append(connection)
-            if len(authorization) > 1:
+            if len(authorization) > 2:
                 raise ValueError("unapproved broker")
 
         def prepare(connection):
@@ -55,16 +55,20 @@ def test_worker_project_preparation_does_not_block_the_native_witness():
         busy = connect(projects)
         witness_client = connect(witness)
         supervisor.step(2)
-        assert busy.recv(1) == b""
         assert witness_client.recv(1) == b""
         assert len(authorization) == 1
         finish.set()
         assert project.recv(64) == b"prepared"
         supervisor._worker_projects.active.result(timeout=2)
+        supervisor.step(2)
+        supervisor.step(2)
+        assert busy.recv(64) == b"prepared"
+        supervisor._worker_projects.active.result(timeout=2)
         denied = connect(projects)
         supervisor.step(2)
+        supervisor.step(2)
         assert denied.recv(1) == b""
-        assert len(authorization) == 2
+        assert len(authorization) == 3
 
 
 @pytest.mark.parametrize("watch_failure", [False, True])

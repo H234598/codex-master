@@ -727,11 +727,12 @@ def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch)
 @pytest.mark.parametrize("capacity_mode", (
     "verified", "stale", "replayed_fence", "missing_ledger",
     "runtime_mapped", "runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping",
-    "runtime_native_owner", "runtime_native_changed", "runtime_native_auto",
+    "runtime_native_owner", "runtime_native_changed", "runtime_native_auto", "runtime_native_capacity",
 ))
 def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
     from datetime import timedelta
 
+    from test_fleet_root_agent_start_integration import reconciled_host
     from test_hive_work_dispatcher import _task9_dispatcher, _worker_assignment_authority, _workpackage
     from the_hive import fleet_root_system_bus as root
     from the_hive import native_worker_project_owner as native_owner
@@ -748,6 +749,8 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     authority, _ = _worker_assignment_authority(tmp_path)
     worker_id = "dw-" + "7" * 32
     runtime_id = "tl-" + "7" * 32 if capacity_mode.startswith("runtime_") else None
+    automatic = capacity_mode in ("runtime_native_auto", "runtime_native_capacity")
+    deadline = monotonic_ns() + 30_000_000_000 if capacity_mode == "runtime_native_capacity" else 500
     if runtime_id is not None:
         lead, _ = authority.context.principals.register_native_assignment_roles(
             queen_id="queen-codex-master", repo_id="codex-master", dispatch_id=package.dispatch_id,
@@ -755,7 +758,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             runtime_teamlead_id=runtime_id,
         )
         package = replace(package, owner_teamlead_principal_id=lead.principal_id, state="ready", version=1)
-        if capacity_mode == "runtime_native_auto":
+        if automatic:
             package = replace(package, resource_profile={"complexity": "simple"})
         dispatcher.publish_worker_workpackage(
             authority=authority, queen_id="queen-codex-master", repo_id="codex-master",
@@ -806,13 +809,13 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
 
     @contextmanager
     def lease_order(channel, principal, *, deadline_ns):
-        assert channel is request_socket and deadline_ns == 500
+        assert channel is request_socket and deadline_ns == deadline
         require_teamlead(principal, peer, 12)
         order = root.TeamleadWorkerOrder("root-worker", "codex-master", package.workpackage_id, package.version)
         yield root._AcceptedWorkerOrder(order, principal, peer, 12, sessions)
 
     sessions = SimpleNamespace(lease_worker_order=lease_order, require_teamlead_origin=require_teamlead)
-    native_modes = ("runtime_native_owner", "runtime_native_changed", "runtime_native_auto")
+    native_modes = ("runtime_native_owner", "runtime_native_changed", "runtime_native_auto", "runtime_native_capacity")
     if capacity_mode in native_modes:
         runtime = SimpleNamespace(state=control._state, principals=authority.context.principals, authority=authority)
         responses = []
@@ -827,7 +830,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             assert operation == root.WORKER_AUTHORIZATION_FRAME
             query = root.WorkerAssignmentQuery.decode(payload)
             response = native_owner._authorize_worker_assignment(runtime, query)
-            if capacity_mode == "runtime_native_auto":
+            if automatic:
                 response = replace(response, selection_policy=policy)
             if capacity_mode == "runtime_native_changed" and responses:
                 response = replace(response, worker_id="dw-" + "8" * 32)
@@ -837,7 +840,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         monkeypatch.setattr(root, "send_worker_owner_request", send_owner_query)
         monkeypatch.setattr(root, "receive_worker_authorization", lambda *_args, **_kw: responses[-1])
         sessions.read_worker_assignment = root._RootManagedPoolSessions.read_worker_assignment.__get__(sessions)
-    if capacity_mode == "runtime_native_auto":
+    if automatic:
         def current_usage():
             now = datetime.now(UTC)
             return UsageEvidenceV2(
@@ -852,6 +855,8 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
 
         profiles = ((account.account_id, root.ProfileBinding("GPT1", account.credential_binding_id)),)
         sessions.free_worker_profiles = lambda configured: configured
+        if capacity_mode == "runtime_native_capacity":
+            sessions._host = reconciled_host()
     else:
         profiles = ()
 
@@ -865,7 +870,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
 
     def issue_capacity(offer):
         assert offer.phase == "OFFER_VALIDATED"
-        if capacity_mode == "runtime_native_auto":
+        if automatic:
             selection = offer.resolution_decision
             assert (selection.class_id, selection.model, selection.reasoning) == ("arbeitsbiene", "gpt-6.2-sol", "low")
         now = datetime.now(UTC)
@@ -883,6 +888,12 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     def reserve(digest, evidence):
         assert provider._ticket.capability_binding_digest == digest
         assert provider._ticket.fencing_token == evidence.fencing_token
+        if capacity_mode == "runtime_native_capacity":
+            assert provider._capacity_deadline_ns == deadline
+            assert sessions._host.snapshot().active_leases_or_reservations == 1
+            assert evidence.capacity_units == evidence.quota_units == evidence.cost_units == evidence.resource_units == 1
+            selection = provider._ticket.resolution_decision
+            assert (selection.model, selection.reasoning) == ("gpt-6.2-sol", "low")
         reservations.append(evidence)
         return None
 
@@ -904,16 +915,18 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             actor, source = (harness.teamlead, None) if runtime_id is None else (None, runtime_id)
         options = dict(
             delegable_classes=frozenset({"worker.research"}), issue_capacity=issue_capacity,
-            projection=harness.projection_port, home=home, deadline_ns=500, dispatcher=dispatcher,
+            projection=harness.projection_port, home=home, deadline_ns=deadline, dispatcher=dispatcher,
             authority=authority, resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
         )
         if capacity_mode in ("runtime_mapped", *native_modes):
             if capacity_mode != "runtime_mapped":
                 del options["dispatcher"], options["authority"]
-            if capacity_mode == "runtime_native_auto":
+            if automatic:
                 del options["resolve"], options["delegable_classes"]
-            with sessions.lease_worker_order(request_socket, source, deadline_ns=500) as accepted:
+            if capacity_mode == "runtime_native_capacity":
+                del options["issue_capacity"]
+            with sessions.lease_worker_order(request_socket, source, deadline_ns=deadline) as accepted:
                 return provider.start_worker(accepted_order=accepted, **options)
         return provider.start_worker(actor, request_socket=request_socket, runtime_teamlead_id=source, **options)
 
@@ -937,9 +950,11 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     assert ticket.phase is SpawnPhase.DENIED
     assert ticket.claimed_by_principal_id == package.owner_teamlead_principal_id
     assert registry.load() == initial
-    reached_pool = capacity_mode in ("verified", "runtime_mapped", "runtime_native_owner", "runtime_native_auto")
+    reached_pool = capacity_mode in ("verified", "runtime_mapped", "runtime_native_owner", "runtime_native_auto", "runtime_native_capacity")
     assert len(reservations) == (1 if reached_pool else 0)
     assert (provider._ticket is not None) == reached_pool
+    if capacity_mode == "runtime_native_capacity":
+        assert sessions._host.snapshot().active_leases_or_reservations == 0
 
 
 def _requested(ticket, request_id):

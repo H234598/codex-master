@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import replace
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,12 @@ from typing import TYPE_CHECKING
 if TYPE_CHECKING:
     from the_hive.hive.runtime import HiveRuntime
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live
+from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live
 from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerSelectionPolicy,
 )
 from the_hive.fleet_worker_project_handoff import (
+    WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE,
     WorkerProjectHandoff, WorkerProjectHandoffError, lease_project_peer_fd,
 )
 from the_hive.native_mcp_child_launcher import _stop_worker
@@ -41,6 +43,71 @@ _AUTHORIZATION_CHILD = (
     "from the_hive.native_worker_project_owner import serve_authorization_child; "
     "raise SystemExit(serve_authorization_child())"
 )
+_CAPACITY_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "from the_hive.native_worker_project_owner import serve_capacity_child; "
+    "raise SystemExit(serve_capacity_child())"
+)
+
+
+def _worker_capacity_ready(gate: dict) -> bool:
+    return gate.get("raw_output") == "not_returned" and (
+        (gate.get("allowed") is True and gate.get("reason_code") == "probe_ready")
+        # The broker independently requires fresh evidence for the selected
+        # model and account before it can consume this resource admission.
+        or (gate.get("allowed") is False and gate.get("reason_code") == "probe_model_evidence_required")
+    )
+
+
+def serve_capacity_child() -> int:
+    """Keep the existing probe publication lock held through one broker effect."""
+    from the_hive.hive.hourly_probe import probe_capacity_guard
+
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 2:
+        raise WorkerProjectHandoffError("worker_capacity_owner_unverified")
+    with socket.socket(fileno=int(sys.argv[1])) as channel, probe_capacity_guard() as gate:
+        if not _worker_capacity_ready(gate):
+            channel.sendall(WORKER_CAPACITY_UNAVAILABLE)
+            return 0
+        channel.sendall(WORKER_CAPACITY_READY)
+        if channel.recv(1):
+            raise WorkerProjectHandoffError("worker_capacity_release_invalid")
+    return 0
+
+
+@contextmanager
+def hold_operator_worker_capacity(
+    deadline_ns: int, *, image: Path, uid: int, gid: int, home: str, user: str,
+) -> Iterator[Callable[[], None]]:
+    if (
+        os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute()
+        or type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
+    ):
+        raise WorkerProjectHandoffError("worker_capacity_owner_unverified")
+    with ExitStack() as held:
+        supervisor, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        held.enter_context(supervisor)
+        held.enter_context(child)
+        supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        worker = subprocess.Popen(
+            [sys.executable, "-I", "-B", "-c", _CAPACITY_CHILD, str(image / "src"), str(child.fileno())],
+            user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(),), cwd="/",
+            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        held.callback(_stop_worker, worker)
+        child.close()
+        child_pidfd = os.pidfd_open(worker.pid)
+        held.callback(os.close, child_pidfd)
+        result = _receive_peer_packet(
+            supervisor, (worker.pid, uid, gid), child_pidfd, deadline_ns, limit=len(WORKER_CAPACITY_UNAVAILABLE),
+        )
+        if result != WORKER_CAPACITY_READY:
+            raise WorkerProjectHandoffError("worker_capacity_probe_unavailable")
+        yield partial(_require_live, child_pidfd)
+        supervisor.shutdown(socket.SHUT_WR)
+        if worker.wait(timeout=max(0, deadline_ns - monotonic_ns()) / 1e9) != 0:
+            raise WorkerProjectHandoffError("worker_capacity_release_unconfirmed")
 
 
 def _authorize_worker_assignment(runtime: "HiveRuntime", query: WorkerAssignmentQuery) -> WorkerAssignmentAuthorization:

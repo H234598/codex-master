@@ -76,6 +76,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _REQUEST_BUDGET_NS,
     _ROOT_START_RESERVE_NS,
     _receive as _receive_gateway_peer_packet,
+    _send as _send_gateway_peer_packet,
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
@@ -278,6 +279,11 @@ from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2, Work
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
     WORKER_AUTHORIZATION_FRAME,
+    WORKER_CAPACITY_FRAME,
+    WORKER_CAPACITY_READY,
+    WORKER_CAPACITY_RELEASE,
+    WORKER_CAPACITY_RELEASED,
+    WORKER_CAPACITY_REQUEST,
     WORKER_HOME_CLEANUP_FRAME,
     WORKER_HOME_COMMIT_FRAME,
     WorkerProjectHandoff,
@@ -4351,6 +4357,45 @@ class _RootWorkerUsageProvider(_NonTransferable):
         self._binding: _WorkerPoolReservation | None = None
         self._released = False
         self._process_ended = False
+        self._capacity_deadline_ns: int | None = None
+
+    def _issue_worker_capacity(self, ticket: ValidatedAllocationTicket) -> CapacityEvidence:
+        deadline = self._capacity_deadline_ns
+        available = self._sessions.free_worker_profiles(self._profiles)
+        with self._registry._lease_current_snapshot() as snapshot:
+            evidence = self._read_usage()
+            now = datetime.now(UTC)
+            remaining = deadline - _pid1_now(deadline)
+            ranked = rank_worker_account_profiles(
+                snapshot, evidence, available, ticket.resolution_decision, principal_id=self._principal_id, now=now,
+            )
+            quotas = tuple(current_account_quota(evidence, account_id=profile.profile_id, now=now) for _, profile in ranked)
+            if not quotas or any(quota is None for quota in quotas):
+                _fail("root_worker_pool_capacity_unavailable")
+            expires = min(now + timedelta(microseconds=remaining // 1_000), *(quota.expires_at for quota in quotas))
+            return CapacityEvidence(
+                ticket_id=str(ticket.ticket_id), resolver_offer_generation=str(ticket.resolver_offer_generation),
+                policy_generation=ticket.policy_generation, capability_binding_digest=str(ticket.capability_binding_digest),
+                ledger_revision=ticket.ledger_revision, fencing_token=str(ticket.fencing_token),
+                fence_epoch=ticket.fence_epoch, provider_adapter_id=self.adapter_id,
+                capacity_units=1, quota_units=1, cost_units=1, resource_units=1,
+                evidence_revision=snapshot.generation, observed_at_utc=now, expires_at_utc=expires,
+            )
+
+    @contextmanager
+    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[None]:
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_CAPACITY_FRAME, WORKER_CAPACITY_REQUEST, deadline_ns=deadline_ns,
+            )
+            if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_READY:
+                _fail("root_worker_capacity_unavailable")
+            try:
+                yield
+            finally:
+                _send_gateway_peer_packet(connection, owner_pidfd, WORKER_CAPACITY_RELEASE, deadline_ns)
+                if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_RELEASED:
+                    _fail("root_worker_capacity_release_unconfirmed")
 
     def coordinator(
         self, teamlead: VerifiedPrincipalV2, *,
@@ -4436,33 +4481,46 @@ class _RootWorkerUsageProvider(_NonTransferable):
             if self._attempted:
                 _fail("root_worker_account_reservation_already_attempted")
             self._attempted = True
-            with self._registry._lease_current_snapshot() as snapshot:
-                evidence, now = self._read_usage(), datetime.now(UTC)
-                ranked = rank_worker_account_profiles(
-                    snapshot, evidence, self._profiles, ticket.resolution_decision,
-                    principal_id=self._principal_id, now=now,
-                )
-                for account_id, profile in ranked:
-                    quota = current_account_quota(evidence, account_id=profile.profile_id, now=now)
-                    if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
-                        continue
-                    reservation = AccountReservation(
-                        reservation_id=token_hex(16),
-                        account_binding_digest=self._digest("account", account_id),
-                        profile_binding_digest=self._digest("profile", profile.profile_id, profile.credential_binding_id),
-                        provider_adapter_id=self.adapter_id,
-                        capacity_evidence=capacity_evidence,
-                        lease_revision=capacity_evidence.evidence_revision,
-                        evidence_revision=capacity_evidence.evidence_revision,
-                        fencing_token=str(capacity_evidence.fencing_token),
-                        fence_epoch=capacity_evidence.fence_epoch,
-                        expires_at_utc=capacity_evidence.expires_at_utc,
+            deadline = self._capacity_deadline_ns
+            selected = None
+            try:
+                with (
+                    self._lease_worker_capacity(deadline) if deadline is not None else nullcontext(),
+                    self._registry._lease_current_snapshot() as snapshot,
+                ):
+                    evidence, now = self._read_usage(), datetime.now(UTC)
+                    if capacity_evidence.expires_at_utc <= now:
+                        return None
+                    ranked = rank_worker_account_profiles(
+                        snapshot, evidence, self._profiles, ticket.resolution_decision,
+                        principal_id=self._principal_id, now=now,
                     )
-                    claim = self._sessions.claim(account_id)
-                    if claim is not None:
-                        self._binding = _WorkerPoolReservation(account_id, profile, claim, reservation)
-                        return reservation
-            return None
+                    for account_id, profile in ranked:
+                        quota = current_account_quota(evidence, account_id=profile.profile_id, now=now)
+                        if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
+                            continue
+                        reservation = AccountReservation(
+                            reservation_id=token_hex(16),
+                            account_binding_digest=self._digest("account", account_id),
+                            profile_binding_digest=self._digest("profile", profile.profile_id, profile.credential_binding_id),
+                            provider_adapter_id=self.adapter_id,
+                            capacity_evidence=capacity_evidence,
+                            lease_revision=capacity_evidence.evidence_revision,
+                            evidence_revision=capacity_evidence.evidence_revision,
+                            fencing_token=str(capacity_evidence.fencing_token),
+                            fence_epoch=capacity_evidence.fence_epoch,
+                            expires_at_utc=capacity_evidence.expires_at_utc,
+                        )
+                        claim = self._sessions.claim(account_id)
+                        if claim is not None:
+                            selected = _WorkerPoolReservation(account_id, profile, claim, reservation)
+                            break
+            except BaseException as error:
+                if selected is not None and not self._sessions.release(selected.account_id, selected.claim):
+                    error.add_note("worker account claim release could not be confirmed")
+                raise
+            self._binding = selected
+            return selected.reservation if selected is not None else None
 
     @staticmethod
     def _digest(kind: str, *fields: str) -> str:
@@ -4635,7 +4693,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         dispatcher: HiveWorkDispatcher | None = None, authority: AuthorityEngine | None = None,
         resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]] | None = None,
         delegable_classes: frozenset[str] | None = None,
-        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
+        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence] | None = None,
         projection: _DynamicWorkerProjectionPortV1,
         home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
         prepare: Callable[[PreStartReceiptV1], object],
@@ -4651,6 +4709,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         native_assignment = teamlead is None and dispatcher is None and authority is None
         if (
             not all(map(callable, (prepare, launch, bind_use, finish_use)))
+            or (not callable(issue_capacity) and not (native_assignment and issue_capacity is None))
             or (not callable(resolve) and not (native_assignment and resolve is None))
             or (type(delegable_classes) is not frozenset and not (native_assignment and resolve is None and delegable_classes is None))
             or (request_socket is None) == (accepted_order is None)
@@ -4668,7 +4727,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         with (
             self._sessions.lease_worker_order(request_socket, expected_source, deadline_ns=deadline_ns)
             if accepted_order is None else nullcontext(accepted_order)
-        ) as request:
+        ) as request, ExitStack() as held:
             if (
                 type(request) is not _AcceptedWorkerOrder
                 or request.owner is not self._sessions
@@ -4720,6 +4779,12 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     _fail("root_worker_requester_unverified")
 
             require_requester()
+            if issue_capacity is None:
+                host = self._sessions._host
+                activity = host.begin_lease_or_reservation()
+                held.callback(host.end_lease_or_reservation, activity)
+                self._capacity_deadline_ns = deadline_ns
+                issue_capacity = self._issue_worker_capacity
             coordinator = self.coordinator(
                 teamlead, delegable_classes=delegable_classes, issue_capacity=issue_capacity,
                 projection=projection, home=home,

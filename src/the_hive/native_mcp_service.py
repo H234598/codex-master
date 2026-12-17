@@ -161,6 +161,11 @@ def _notify_ready(*, managed: bool = False) -> None:
 def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
         WORKER_AUTHORIZATION_FRAME,
+        WORKER_CAPACITY_FRAME,
+        WORKER_CAPACITY_READY,
+        WORKER_CAPACITY_RELEASE,
+        WORKER_CAPACITY_RELEASED,
+        WORKER_CAPACITY_REQUEST,
         WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
         _NativeEnforcement,
@@ -181,8 +186,10 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
             cleanup_worker_home_once, commit_worker_home_once, prepare_worker_project_handoff_once,
         )
 
-    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _require_live
-    from the_hive.native_worker_project_owner import borrow_operator_worktree, read_operator_worker_assignment
+    from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
+    from the_hive.native_worker_project_owner import (
+        borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
+    )
 
     operator = dict(image=image, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
     borrow = partial(borrow_operator_worktree, **operator)
@@ -192,12 +199,24 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
         with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
             broker_pidfd, credentials, operation,
         ):
-            if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME):
+            if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME, WORKER_CAPACITY_FRAME):
                 prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
                 return
             order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)
-            if operation == WORKER_AUTHORIZATION_FRAME:
+            if operation == WORKER_CAPACITY_FRAME:
+                if order != WORKER_CAPACITY_REQUEST:
+                    raise NativeBindingError("native_worker_capacity_request_invalid")
+                with hold_operator_worker_capacity(deadline, **operator) as require_operator:
+                    require_operator()
+                    send_worker_project_prepared(connection, WORKER_CAPACITY_READY, deadline_ns=deadline)
+                    if _receive_peer_packet(
+                        connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
+                    ) != WORKER_CAPACITY_RELEASE:
+                        raise NativeBindingError("native_worker_capacity_release_invalid")
+                    require_operator()
+                reply = WORKER_CAPACITY_RELEASED
+            elif operation == WORKER_AUTHORIZATION_FRAME:
                 reply = read_operator_worker_assignment(order, deadline, **operator)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return

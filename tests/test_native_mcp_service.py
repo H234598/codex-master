@@ -4,6 +4,66 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_capacity_accepts_only_green_resources_or_the_separate_model_check(self):
+        from the_hive.native_worker_project_owner import _worker_capacity_ready
+
+        for allowed, reason, expected in (
+            (True, "probe_ready", True),
+            (False, "probe_model_evidence_required", True),
+            (False, "probe_stale", False),
+            (False, "probe_red", False),
+            (True, "probe_model_evidence_required", False),
+        ):
+            self.assertEqual(_worker_capacity_ready({
+                "allowed": allowed, "reason_code": reason, "raw_output": "not_returned",
+            }), expected)
+
+    def test_worker_capacity_guard_stays_held_until_the_broker_acknowledges(self):
+        import socket
+        from concurrent.futures import ThreadPoolExecutor
+        from contextlib import contextmanager, nullcontext
+        from time import monotonic_ns
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_root_system_bus as broker, fleet_worker_project_handoff as wire
+        from the_hive import native_mcp_service, native_worker_project_owner
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        observed = []
+
+        @contextmanager
+        def hold(deadline, **_operator):
+            self.assertGreater(deadline, monotonic_ns())
+            observed.append("locked")
+            yield lambda: self.assertEqual(observed, ["locked"])
+            observed.append("released")
+
+        sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        pidfd = os.pidfd_open(os.getpid())
+        try:
+            with (
+                sender, receiver, ThreadPoolExecutor(max_workers=1) as pool,
+                patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+                patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+                patch.object(wire, "_require_project_owner_peer"),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(native_worker_project_owner, "hold_operator_worker_capacity", side_effect=hold),
+                patch.object(broker, "_lease_worker_project_receiver", return_value=nullcontext((sender, pidfd))),
+            ):
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
+                pending = pool.submit(handler, receiver)
+                provider = object.__new__(broker._RootWorkerUsageProvider)
+                with provider._lease_worker_capacity(monotonic_ns() + 2_000_000_000):
+                    self.assertEqual(observed, ["locked"])
+                pending.result(timeout=2)
+                self.assertEqual(observed, ["locked", "released"])
+        finally:
+            os.close(pidfd)
+
     def test_managed_worker_project_owner_binds_the_configured_operator(self):
         from contextlib import nullcontext
         from types import SimpleNamespace
