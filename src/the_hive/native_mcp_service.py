@@ -32,6 +32,7 @@ from the_hive.native_owner_witness import (
 from the_hive.native_witness_supervisor import NativeWitnessSupervisor
 
 ROOT_WITNESS_SOCKET = ROOT_MCP_SOCKET.with_name("native-admission-witness.sock")
+ROOT_WORKER_PROJECT_SOCKET = ROOT_MCP_SOCKET.with_name("worker-project-owner.sock")
 _SERVICE_CONFIG_CREDENTIAL = "native-mcp-generation"
 _SERVICE_CONFIG_MAX_BYTES = 16 * 1024
 
@@ -85,14 +86,14 @@ def _hold_native_listener_owner(directory: Path) -> Iterator[None]:
         os.close(directory_fd)
 
 
-def _reclaim_stale_native_listener(path: Path) -> None:
+def _reclaim_stale_native_listener(path: Path, *, socket_type: int = socket.SOCK_STREAM) -> None:
     try:
         original = path.lstat()
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(original.st_mode) or original.st_uid != 0:
         raise NativeBindingError("native_mcp_service_socket_occupied")
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM | socket.SOCK_NONBLOCK) as probe:
+    with socket.socket(socket.AF_UNIX, socket_type | socket.SOCK_NONBLOCK) as probe:
         if probe.connect_ex(str(path)) != errno.ECONNREFUSED:
             raise NativeBindingError("native_mcp_service_socket_occupied")
     if not os.path.samestat(original, path.lstat()):
@@ -101,16 +102,18 @@ def _reclaim_stale_native_listener(path: Path) -> None:
 
 
 @contextmanager
-def _root_service_listener(path: Path, *, gid: int, witness: bool) -> Iterator[socket.socket]:
-    _reclaim_stale_native_listener(path)
-    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+def _root_service_listener(
+    path: Path, *, gid: int, witness: bool, socket_type: int = socket.SOCK_STREAM, mode: int = 0o660,
+) -> Iterator[socket.socket]:
+    _reclaim_stale_native_listener(path, socket_type=socket_type)
+    with socket.socket(socket.AF_UNIX, socket_type) as listener:
         if witness:
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         listener.bind(str(path))
         original = path.lstat()
         try:
             os.chown(path, 0, gid, follow_symlinks=False)
-            path.chmod(0o660)
+            path.chmod(mode)
             listener.listen(32)
             yield listener
         finally:
@@ -147,10 +150,13 @@ def serve_native_mcp_supervisor(
     *, image: Path, private_origin: Path, manifest_digest: str, uid: int,
     native_codex: tuple[Path, str] | None = None,
     hold_release: Callable[[], AbstractContextManager[object]] | None = None,
+    worker_project_owner: Callable[[socket.socket], None] | None = None,
 ) -> int:
     """Serve the fixed Linux endpoints for one root-approved existing owner."""
     if os.geteuid() != 0 or not sys.flags.isolated:
         raise NativeBindingError("native_mcp_service_root")
+    if worker_project_owner is not None and (hold_release is None or not callable(worker_project_owner)):
+        raise NativeBindingError("native_worker_project_owner_unverified")
     scope = _managed_g5_slice(uid)
     require_native_mcp_peer_pidfd()
     account = pwd.getpwuid(uid)
@@ -181,6 +187,15 @@ def serve_native_mcp_supervisor(
         supervisor = held.enter_context(NativeWitnessSupervisor(witness))
         supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
                                     launch=launch)
+        if worker_project_owner is not None:
+            from the_hive.fleet_worker_project_handoff import require_worker_project_broker
+
+            projects = held.enter_context(_root_service_listener(
+                ROOT_WORKER_PROJECT_SOCKET, gid=0, witness=True, socket_type=socket.SOCK_SEQPACKET, mode=0o600,
+            ))
+            supervisor.add_worker_project_listener(
+                projects, authorize=require_worker_project_broker, serve=worker_project_owner,
+            )
         stop = False
 
         def request_stop(*_) -> None:

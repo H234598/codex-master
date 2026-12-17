@@ -18,6 +18,55 @@ from the_hive.native_owner_witness import (
 )
 
 
+def test_worker_project_preparation_does_not_block_the_native_witness():
+    with ExitStack() as held:
+        witness = held.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
+        projects = held.enter_context(socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET))
+        projects.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        for listener in (witness, projects):
+            listener.bind(b"")
+            listener.listen(2)
+        supervisor = held.enter_context(supervised.NativeWitnessSupervisor(witness))
+        started = threading.Event()
+        finish = threading.Event()
+        held.callback(finish.set)
+        authorization = []
+
+        def authorize(connection):
+            authorization.append(connection)
+            if len(authorization) > 1:
+                raise ValueError("unapproved broker")
+
+        def prepare(connection):
+            started.set()
+            if finish.wait(5):
+                connection.sendall(b"prepared")
+
+        def connect(listener):
+            channel = held.enter_context(socket.socket(socket.AF_UNIX, listener.type))
+            channel.settimeout(2)
+            channel.connect(listener.getsockname())
+            return channel
+
+        supervisor.add_worker_project_listener(projects, authorize=authorize, serve=prepare)
+        project = connect(projects)
+        supervisor.step(2)
+        assert started.wait(2)
+        busy = connect(projects)
+        witness_client = connect(witness)
+        supervisor.step(2)
+        assert busy.recv(1) == b""
+        assert witness_client.recv(1) == b""
+        assert len(authorization) == 1
+        finish.set()
+        assert project.recv(64) == b"prepared"
+        supervisor._worker_projects.active.result(timeout=2)
+        denied = connect(projects)
+        supervisor.step(2)
+        assert denied.recv(1) == b""
+        assert len(authorization) == 2
+
+
 @pytest.mark.parametrize("watch_failure", [False, True])
 def test_supervisor_installs_both_watches_before_ack(tmp_path, monkeypatch, watch_failure):
     monkeypatch.chdir(tmp_path)

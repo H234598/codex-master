@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass, replace
 import errno
@@ -63,6 +64,15 @@ class _McpIngress:
     held: ExitStack
 
 
+@dataclass
+class _WorkerProjectIngress:
+    listener: socket.socket
+    authorize: Callable[[socket.socket], None]
+    serve: Callable[[socket.socket], None]
+    executor: ThreadPoolExecutor
+    active: Future[None] | None = None
+
+
 class NativeWitnessSupervisor:
     """Serve witness and registrar channels until the original owners finish.
 
@@ -82,6 +92,7 @@ class NativeWitnessSupervisor:
         self._registrations: dict[int, _Registration] = {}
         self._witnesses: dict[socket.socket, _Witness] = {}
         self._mcp_ingress: _McpIngress | None = None
+        self._worker_projects: _WorkerProjectIngress | None = None
 
     def __enter__(self) -> NativeWitnessSupervisor:
         return self
@@ -96,6 +107,10 @@ class NativeWitnessSupervisor:
                 self._mcp_ingress.held.close()
                 self._mcp_ingress = None
         finally:
+            if self._worker_projects is not None:
+                self._worker_projects.listener.close()
+                self._worker_projects.executor.shutdown()
+                self._worker_projects = None
             self._selector.close()
             self._listener.close()
 
@@ -146,6 +161,47 @@ class NativeWitnessSupervisor:
             held.callback(self._selector.unregister, listener)
             self._mcp_ingress = _McpIngress(listener, replace(authority, directory=directory),
                                              launch, held.pop_all())
+
+    def add_worker_project_listener(
+        self, listener: socket.socket, *, authorize: Callable[[socket.socket], None],
+        serve: Callable[[socket.socket], None],
+    ) -> None:
+        """Serve privileged Worker preparation off the Native witness event loop."""
+        if (
+            self._worker_projects is not None
+            or listener.family != socket.AF_UNIX
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
+            or listener.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+            or not listener.getsockopt(socket.SOL_SOCKET, socket.SO_ACCEPTCONN)
+            or not callable(authorize)
+            or not callable(serve)
+        ):
+            raise NativeBindingError("native_worker_project_ingress")
+        listener.setblocking(False)
+        self._selector.register(listener, selectors.EVENT_READ, ("worker_project", None))
+        self._worker_projects = _WorkerProjectIngress(
+            listener, authorize, serve, ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-project"),
+        )
+
+    def _accept_worker_project(self, ingress: _WorkerProjectIngress) -> None:
+        connection = self._accept(ingress.listener)
+        if connection is None:
+            return
+        with ExitStack() as held:
+            held.callback(connection.close)
+            if ingress.active is not None and not ingress.active.done():
+                return
+            try:
+                ingress.authorize(connection)
+            except (OSError, ValueError):
+                return
+
+            def serve_once() -> None:
+                with connection:
+                    ingress.serve(connection)
+
+            ingress.active = ingress.executor.submit(serve_once)
+            held.pop_all()
 
     @staticmethod
     def _accept(listener: socket.socket) -> socket.socket | None:
@@ -433,6 +489,8 @@ class NativeWitnessSupervisor:
             self._accept_witness()
         elif kind == "mcp_ingress" and self._mcp_ingress is not None:
             self._accept_mcp(self._mcp_ingress)
+        elif kind == "worker_project" and self._worker_projects is not None:
+            self._accept_worker_project(self._worker_projects)
         elif kind == "verify" and self._registrations.get(target.scope.requester.pid) is target:
             self._verify(target)
         elif kind == "witness" and target in self._witnesses:

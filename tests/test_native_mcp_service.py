@@ -46,7 +46,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     self.fail("owner accepted a directory that clients cannot traverse")
             self.assertEqual(stat.S_IMODE(inaccessible.stat().st_mode), 0o700)
 
-    def test_pins_release_until_both_listeners_are_ready(self):
+    def test_pins_release_until_configured_listeners_are_ready(self):
         from contextlib import contextmanager, nullcontext
         from types import SimpleNamespace
         from unittest.mock import Mock, patch
@@ -62,6 +62,7 @@ class NativeMcpServiceTests(unittest.TestCase):
 
         supervisor = Mock()
         supervisor.add_mcp_listener.side_effect = lambda *_, **__: calls.append("ingress_watched")
+        supervisor.add_worker_project_listener.side_effect = lambda *_, **__: calls.append("project_owner_watched")
         handlers = {}
 
         def step(_timeout):
@@ -69,6 +70,17 @@ class NativeMcpServiceTests(unittest.TestCase):
             handlers[service.signal.SIGTERM]()
 
         supervisor.step.side_effect = step
+
+        def listen(path, *, gid, witness, **options):
+            if path == service.ROOT_WORKER_PROJECT_SOCKET:
+                self.assertEqual((gid, witness, options), (
+                    0, True, {"socket_type": service.socket.SOCK_SEQPACKET, "mode": 0o600},
+                ))
+                calls.append("project_owner_bound")
+            else:
+                calls.append("witness_bound" if witness else "ingress_bound")
+            return nullcontext(Mock())
+
         with (
             patch.object(service.os, "geteuid", return_value=0),
             patch.object(service, "sys", SimpleNamespace(flags=SimpleNamespace(isolated=True))),
@@ -80,9 +92,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             patch.object(service, "_read_kernel_membership", return_value=b" ".join(service._G5_CONTROLLERS)),
             patch.object(service, "prepare_protected_mcp_launcher", return_value=nullcontext(Mock())),
             patch.object(service, "_hold_native_listener_owner", return_value=nullcontext()),
-            patch.object(service, "_root_service_listener", side_effect=lambda *_, witness, **__: (
-                calls.append("witness_bound" if witness else "ingress_bound") or nullcontext(Mock())
-            )),
+            patch.object(service, "_root_service_listener", side_effect=listen),
             patch.object(service, "NativeWitnessSupervisor", return_value=nullcontext(supervisor)),
             patch.object(service.signal, "signal", side_effect=lambda signum, callback: handlers.update({
                 signum: callback,
@@ -91,14 +101,18 @@ class NativeMcpServiceTests(unittest.TestCase):
                 calls.append("ready" if managed else "unmanaged_ready")
             )),
         ):
-            self.assertEqual(service.serve_native_mcp_supervisor(
-                image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
-                manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
-            ), 0)
-        self.assertEqual(calls, [
-            "release_held", "witness_bound", "ingress_bound", "ingress_watched",
-            "ready", "release_closed", "serve",
-        ])
+            for worker_project_owner in (None, Mock()):
+                calls.clear()
+                self.assertEqual(service.serve_native_mcp_supervisor(
+                    image=Path("/fixture-image"), private_origin=Path("/fixture-origin"),
+                    manifest_digest="sha256:" + "a" * 64, uid=1000, hold_release=release,
+                    worker_project_owner=worker_project_owner,
+                ), 0)
+                expected = ["release_held", "witness_bound", "ingress_bound", "ingress_watched"]
+                if worker_project_owner is not None:
+                    expected.extend(("project_owner_bound", "project_owner_watched"))
+                    self.assertIs(supervisor.add_worker_project_listener.call_args.kwargs["serve"], worker_project_owner)
+                self.assertEqual(calls, [*expected, "ready", "release_closed", "serve"])
 
     @unittest.skipIf(os.geteuid() == 0, "needs a nonroot service candidate")
     def test_service_rejects_an_unprivileged_start_before_binding_an_endpoint(self):

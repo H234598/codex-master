@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass
 import json
 import os
+from pathlib import Path
 import select
 import socket
 from struct import Struct, iter_unpack
@@ -129,6 +130,24 @@ def lease_worker_project_handoff(
 ) -> Iterator[tuple[WorkerProjectHandoff, int]]:
     """Accept an order from the confined Root broker over its original connection."""
     options = _ConnectedSeqpacketSocketOptions(connection, enforcement)
+    credentials = _require_worker_project_broker(connection, options)
+    with options.acquire_peer_pidfd() as broker_pidfd:
+        with _lease_project_packet(connection, broker_pidfd, credentials, deadline_ns=deadline_ns) as packet:
+            yield packet
+
+
+class _NativeEnforcement:
+    def selinux_enforcing(self) -> bool:
+        return Path("/sys/fs/selinux/enforce").read_bytes() == b"1"
+
+
+def require_worker_project_broker(connection: socket.socket) -> None:
+    _require_worker_project_broker(connection, _ConnectedSeqpacketSocketOptions(connection, _NativeEnforcement()))
+
+
+def _require_worker_project_broker(
+    connection: socket.socket, options: _ConnectedSeqpacketSocketOptions,
+) -> tuple[int, int, int]:
     if (
         options.socket_family() != socket.AF_UNIX
         or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
@@ -140,6 +159,4 @@ def lease_worker_project_handoff(
     credentials = options.peer_credentials()
     if credentials[0] <= 0 or credentials[1:] != (0, 0):
         raise WorkerProjectHandoffError("worker_project_broker_unverified")
-    with options.acquire_peer_pidfd() as broker_pidfd:
-        with _lease_project_packet(connection, broker_pidfd, credentials, deadline_ns=deadline_ns) as packet:
-            yield packet
+    return credentials
