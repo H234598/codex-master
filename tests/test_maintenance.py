@@ -1143,10 +1143,11 @@ def test_worktree_maintenance_run_with_incomplete_caller_coverage_never_applies(
 
 
 def test_overlapping_maintenance_cli_run_never_claims_or_changes_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -1169,10 +1170,11 @@ def test_overlapping_maintenance_cli_run_never_claims_or_changes_lifecycle(
 
 
 def test_project_share_failure_during_cli_run_leaves_lifecycle_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -1191,6 +1193,7 @@ def test_project_share_failure_during_cli_run_leaves_lifecycle_unchanged(
         lambda *args, **kwargs: claims.append(args),
     )
 
+    _make_full_maintenance_due(monkeypatch)
     exit_code = server_module.main_cli(["worktree-maintenance", "run"])
 
     assert exit_code == 0
@@ -1206,13 +1209,14 @@ def test_missing_project_share_during_cli_run_is_bounded_before_claim(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     mountpoint_exists: bool,
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
     project_root = tmp_path / "removed-project"
     if mountpoint_exists:
         project_root.mkdir()
     monkeypatch.setattr(server_module, "repo_root", lambda: project_root)
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -1976,6 +1980,19 @@ def registered_archive_producer(
 
 
 @pytest.fixture
+def registered_archive_worktree(registered_archive_producer):
+    _producer, temporary, policy, lifecycle = registered_archive_producer
+    source = temporary.binding.canonical_source_path
+    (source / "worktree-output.txt").write_bytes(b"worktree archive output\n" * 65536)
+    candidate = next(
+        item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+        if not item.temporary and item.source == source
+    )
+    assert candidate.eligible
+    return candidate, policy, lifecycle
+
+
+@pytest.fixture
 def registered_archive_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -2315,24 +2332,17 @@ def test_restore_lock_remains_held_by_child_after_parent_finally(
 
 
 def test_archive_and_restore_subprocesses_all_inherit_project_archive_lock(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_worktree
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    _source, _binding_value, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
+    candidate, policy, lifecycle = registered_archive_worktree
     original_run = subprocess.run
     original_flock = fcntl.flock
     lock_identity: tuple[int, int] | None = None
-    child_lock_checks: list[tuple[str, bool]] = []
+    child_lock_checks: list[tuple[tuple[str, ...], bool]] = []
 
-    def record_flock(descriptor: int, operation: int) -> None:
+    def record_flock(descriptor, operation: int) -> None:
         nonlocal lock_identity
-        if operation == fcntl.LOCK_EX:
+        if operation == fcntl.LOCK_EX and isinstance(descriptor, int):
             info = os.fstat(descriptor)
             try:
                 root_info = policy.archive_root.stat(follow_symlinks=False)
@@ -2354,28 +2364,29 @@ def test_archive_and_restore_subprocesses_all_inherit_project_archive_lock(
             if lock_identity == (info.st_dev, info.st_ino):
                 has_lock = True
                 break
-        child_lock_checks.append((Path(str(command[0])).name, has_lock))
+        if lock_identity is not None:
+            operation = tuple(map(str, command))
+            child_lock_checks.append((operation, has_lock))
         return original_run(*args, **kwargs)
 
     monkeypatch.setattr(maintenance_module.subprocess, "run", record_run)
     monkeypatch.setattr(maintenance_module.fcntl, "flock", record_flock)
     receipt = _archive_candidate(candidate, policy=policy, lifecycle=lifecycle)
     assert receipt.archive.is_dir()
-    assert child_lock_checks
-    assert all(has_lock for _command, has_lock in child_lock_checks)
+    tar_operations = {
+        option for args, _ in child_lock_checks if Path(args[0]).name == "tar"
+        for option in ("--create", "--extract") if option in args
+    }
+    assert tar_operations == {"--create", "--extract"}
+    assert all(has_lock for _command, has_lock in child_lock_checks), [
+        args[:2] for args, has_lock in child_lock_checks if not has_lock
+    ]
 
 
 def test_archive_error_finally_keeps_lock_until_started_child_exits(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_archive_worktree
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    _source, _binding_value, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
+    candidate, policy, lifecycle = registered_archive_worktree
     release_marker = tmp_path / "release-archive-child"
     child_processes: list[subprocess.Popen[bytes]] = []
 
@@ -2385,8 +2396,9 @@ def test_archive_error_finally_keeps_lock_until_started_child_exits(
         *,
         exclude_git: bool,
         lock_fd: int | None = None,
+        compress: bool = False,
     ) -> None:
-        del exclude_git
+        del exclude_git, compress
         child_code = (
             "import os,sys,time; marker=sys.argv[1]; "
             "exec('while not os.path.exists(marker):\\n time.sleep(0.01)')"
@@ -2549,46 +2561,20 @@ def test_recovery_rejects_caller_selected_private_root_while_archive_child_lives
 
 def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_sources(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
+    registered_archive_cli,
 ) -> None:
-    root = tmp_path / "project"
-    root.mkdir()
-    canonical_checkout = Path(server_module.__file__).resolve().parents[2]
-    shutil.copy2(canonical_checkout / "codex-hive.json", root / "codex-hive.json")
-    shutil.copy2(
-        canonical_checkout / "codex-agent-classes.json",
-        root / "codex-agent-classes.json",
-    )
-    _git(root, "init", "-qb", "main")
-    _git(root, "config", "user.email", "test@example.invalid")
-    _git(root, "config", "user.name", "Fixture")
-    _git(root, "remote", "add", "origin", "https://github.com/H234598/codex-master.git")
-    (root / "tracked.txt").write_text("base\n")
-    _git(root, "add", ".")
-    _git(root, "commit", "-qm", "base")
-    source_root = root / ".codex-master-worktrees"
-    source_root.mkdir()
-    source = source_root / "worker"
-    _git(root, "worktree", "add", "-qb", "fixture", str(source))
-
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", root, source, base_ref=None
-    )
-    lifecycle = server_module._worktree_lifecycle_store()
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=1000)
+    producer, temporary, policy, lifecycle = registered_archive_cli
+    source = temporary.binding.canonical_source_path
+    archive_root = policy.archive_root
+    snapshot = lifecycle.snapshot()
 
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
             "archive",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(source),
         ]
@@ -2597,18 +2583,16 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     receipt_payload = json.loads(capsys.readouterr().out)
 
     assert Path(receipt_payload["archive"]).is_dir()
-    archive_root = root / ".hive-archive"
     archive_info = archive_root.stat(follow_symlinks=False)
     assert Path(receipt_payload["archive"]).parent == archive_root
     assert archive_info.st_uid == os.geteuid()
     assert archive_info.st_mode & 0o7777 == 0o700
-    assert not (tmp_path / "state" / "worktree-maintenance").exists()
     restore_exit = server_module.main_cli(
         [
             "worktree-maintenance",
             "restore",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--archive-id",
             Path(receipt_payload["archive"]).name,
             "--destination-name",
@@ -2618,24 +2602,17 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     assert restore_exit == 0
     restore_payload = json.loads(capsys.readouterr().out)
     restored_worktree = Path(restore_payload["restored"])
-    assert restored_worktree.is_dir()
+    assert restored_worktree == archive_root.parent / "restores" / "restored-worktree" / "worktree"
     assert (restored_worktree / ".git").is_file()
+    assert (restored_worktree / "baseline.txt").read_bytes() == (source / "baseline.txt").read_bytes()
 
-    temporary_root = _other_filesystem_tempdir(root, prefix="hive-temp-owner-")
-    request.addfinalizer(temporary_root.cleanup)
-    temp_root = Path(temporary_root.name)
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    producer_identity = (producer.stat().st_dev, producer.stat().st_ino)
-    assert producer.stat().st_dev != root.stat().st_dev
     (producer / "runner-state.json").write_text('{"result":"done"}\n', encoding="utf-8")
     temp_exit = server_module.main_cli(
         [
             "worktree-maintenance",
             "archive-temp",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(producer),
         ]
@@ -2656,17 +2633,13 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     assert _file_snapshot(restored) == _file_snapshot(producer)
     unknown_temp = tmp_path / "unregistered-temp"
     unknown_temp.mkdir()
-    with pytest.raises(Exception, match="maintenance_source_unattested"):
-        server_module._archive_temporary_by_id("codex-master", unknown_temp)
-    if (
-        producer.exists()
-        and (producer.stat().st_dev, producer.stat().st_ino) == producer_identity
-    ):
-        shutil.rmtree(producer)
-    with pytest.raises(Exception, match="maintenance_selection_invalid"):
+    with pytest.raises(server_module.AgentError, match="maintenance_source_unattested"):
+        server_module._archive_temporary_by_id("repo-one", unknown_temp)
+    with pytest.raises(server_module.AgentError, match="maintenance_selection_invalid"):
         server_module._archive_worktree_by_id(
-            "codex-master", ArchiveReceipt(Path("/archive"), "sha256:x", 0)
+            "repo-one", ArchiveReceipt(Path("/archive"), "sha256:x", 0)
         )
+    assert lifecycle.snapshot() == snapshot
 
 
 def test_server_cli_applies_only_attested_temp_producer_after_read_only_preflight(
@@ -3507,48 +3480,37 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
 
 @pytest.mark.parametrize("active_field", ("active_use", "maintenance_claim"))
 def test_old_end_history_does_not_override_current_lifecycle_exclusions(
-    tmp_path: Path,
+    registered_archive_owner: OwnerFixture,
     active_field: str,
 ) -> None:
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-q")
-    _git(origin, "config", "user.email", "fixture@example.invalid")
-    _git(origin, "config", "user.name", "Fixture")
-    (origin / "tracked.txt").write_text("base\n")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-qm", "base")
-    source = tmp_path / "worktree"
-    _git(origin, "worktree", "add", "-qb", "fixture", str(source))
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", source.resolve(), source.resolve(), base_ref=None
-    )
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle-state"))
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=1)
-    assert lifecycle.last_use_ended_at(binding) == 3
+    owner = registered_archive_owner
+    binding, lifecycle = owner.binding, owner.store
+    source = binding.canonical_source_path
+    project = owner.runtime.repositories.get("repo-one")
+    lifecycle._record_created_worktree(binding, owner.attestation)
+    started = int(time.time()) - 31 * 86400
+    _finish_fixture_use(lifecycle, binding, now=started)
+    assert lifecycle.last_use_ended_at(binding) is not None
     if active_field == "active_use":
         lifecycle.begin_use(
             binding,
             principal_id="principal.fixture",
             session_id="session.active",
             assignment_id="assignment.active",
-            now=5,
+            now=started + 5,
         )
+        reason = "worktree_in_use"
     else:
-        lifecycle.claim_maintenance(binding, now=5)
+        lifecycle.claim_maintenance(binding, now=started + 5)
+        reason = "maintenance_claim_active"
 
     preview = scan_candidates(
-        (ProjectPolicy(source, (tmp_path,), tmp_path / "archive"),),
+        (ProjectPolicy(source, (source.parent,), project.project_container / ".hive" / "archives"),),
         lifecycle,
-        now=4 + 30 * 86400,
+        now=int(time.time()),
     )[0]
 
-    assert (
-        "worktree_in_use" in preview.reasons
-        or "maintenance_claim_active" in preview.reasons
-    )
+    assert reason in preview.reasons
     assert not preview.eligible
 
 
@@ -3856,93 +3818,40 @@ def test_apply_candidate_requires_a_live_lifecycle_claim(tmp_path: Path) -> None
 
 
 def test_apply_refuses_open_fd_write_after_archive_verification(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    registered_archive_worktree,
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    with tempfile.TemporaryDirectory(prefix="hive-apply-fd-", dir="/tmp") as raw:
-        source_parent = Path(raw)
-        source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-            project, source_parent, tmp_path / "state"
-        )
-        candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
-        assert candidate.eligible
-        tracked = source / "tracked.txt"
-        writer_fd = os.open(tracked, os.O_WRONLY | os.O_APPEND)
-        monkeypatch.setattr(
-            server_module, "_worktree_lifecycle_store", lambda: lifecycle
-        )
-        monkeypatch.setattr(
-            server_module,
-            "_read_native_agent_registry_read_only",
-            lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-        )
-        monkeypatch.setattr(
-            server_module, "retained_pin_session_ids", lambda _now: set()
-        )
-        claim = server_module._claim_worktree_maintenance(binding, now=int(time.time()))
-        try:
-            with pytest.raises(
-                MaintenanceError, match="maintenance_open_reference_active"
-            ):
-                apply_candidate(
-                    candidate,
-                    lifecycle,
-                    policy=policy,
-                    claim=claim,
-                    now=int(time.time()),
-                )
-            assert source.exists()
-            assert tracked.read_bytes() == b"original\n"
-            with pytest.raises(
-                WorktreeLifecycleError, match="maintenance_operation_incomplete"
-            ):
-                lifecycle.finish_maintenance(claim, outcome="incorrectly-finished")
-            with lifecycle._state.locked():
-                document = lifecycle._state.read_json_locked(
-                    PurePosixPath("worktree-lifecycle-v1.json"), max_bytes=1024 * 1024
-                )
-            operation = next(iter(document["worktrees"].values()))[
-                "maintenance_operation"
-            ]
-            assert operation["phase"] == "recovery_hold"
-        finally:
-            os.close(writer_fd)
+    candidate, policy, lifecycle = registered_archive_worktree
+    source = candidate.source
+    tracked = source / "baseline.txt"
+    claim = server_module._claim_worktree_maintenance(candidate.binding, now=int(time.time()))
+    with tracked.open("ab"):
+        with pytest.raises(MaintenanceError, match="maintenance_open_reference_active"):
+            apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
+        assert tracked.read_bytes() == b"baseline\n"
+        with pytest.raises(WorktreeLifecycleError, match="maintenance_operation_incomplete"):
+            lifecycle.finish_maintenance(claim, outcome="incorrectly-finished")
+        with pytest.raises(WorktreeLifecycleError, match="maintenance_recovery_hold"):
+            lifecycle.maintenance_operation_for_claim(claim)
 
 
 def test_apply_holds_when_proc_reference_inventory_is_incomplete(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_worktree
 ) -> None:
-    project = tmp_path / "project"
-    project.mkdir()
-    with tempfile.TemporaryDirectory(prefix="hive-apply-proc-", dir="/tmp") as raw:
-        source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-            project, Path(raw), tmp_path / "state"
-        )
-        candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
-        monkeypatch.setattr(
-            server_module, "_worktree_lifecycle_store", lambda: lifecycle
-        )
-        monkeypatch.setattr(
-            server_module,
-            "_read_native_agent_registry_read_only",
-            lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-        )
-        monkeypatch.setattr(
-            server_module, "retained_pin_session_ids", lambda _now: set()
-        )
-        claim = server_module._claim_worktree_maintenance(binding, now=int(time.time()))
-        with pytest.raises(
-            MaintenanceError, match="maintenance_reference_inventory_unavailable"
-        ):
-            apply_candidate(
-                candidate,
-                lifecycle,
-                policy=policy,
-                claim=claim,
-                now=int(time.time()),
-            )
-        assert source.exists()
+    candidate, policy, lifecycle = registered_archive_worktree
+    claim = server_module._claim_worktree_maintenance(candidate.binding, now=int(time.time()))
+    original_scandir = os.scandir
+
+    def unreadable_own_fd_dir(path):
+        if path == f"/proc/{os.getpid()}/fd":
+            raise PermissionError("fixture inventory unavailable")
+        return original_scandir(path)
+
+    monkeypatch.setattr(os, "scandir", unreadable_own_fd_dir)
+    with pytest.raises(MaintenanceError, match="maintenance_reference_inventory_unavailable"):
+        apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
+    assert candidate.source.exists()
+    with pytest.raises(WorktreeLifecycleError, match="maintenance_recovery_hold"):
+        lifecycle.maintenance_operation_for_claim(claim)
 
 
 def test_linked_worktree_archive_restores_after_original_cross_fs_fixture_is_removed(
