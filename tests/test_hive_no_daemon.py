@@ -333,13 +333,22 @@ def test_direct_wrapper_enforces_retired_model_policy(
     wrapper.chmod(0o700)
     env = dict(os.environ)
     env.pop("CODEX_AGENT_BIN", None)
+    blocked_profile = home / "blocked.config.toml"
+    blocked_profile.write_text('model = "gpt-6-terra"\n')
+    blocked_profile.chmod(0o600)
+    allowed_profile = home / "allowed.config.toml"
+    allowed_profile.write_text('model = "gpt-6.2-sol"\n')
+    allowed_profile.chmod(0o644)
     for args in (
         ("--model", "gpt-6.1-terra"),
         ("resume", "--model=gpt-6.2-terra", "--last"),
         ("exec", "-mgpt-6-terra", "OK"),
         ("--config", 'model="openai/gpt-6-terra"'),
         ("-cmodel=gpt-6-terra",),
+        ("-c", 'model="gpt-6-terra'),
         ("-c", 'model="gpt-5.4-mini"'),
+        ("--profile", "blocked"),
+        ("-c", 'profile="blocked"'),
     ):
         denied = subprocess.run(
             [str(wrapper), *args], env=env, capture_output=True, text=True, timeout=5
@@ -347,7 +356,6 @@ def test_direct_wrapper_enforces_retired_model_policy(
         assert denied.returncode == 76
         assert denied.stdout == ""
         assert denied.stderr == "retired_model_unavailable\n"
-    allowed_args = ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra")
     config.write_text('model = "gpt-6-terra"\n[features]\ndaemon_auto_start = false\n')
     denied = subprocess.run(
         [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
@@ -355,15 +363,20 @@ def test_direct_wrapper_enforces_retired_model_policy(
     assert denied.returncode == 76
     assert denied.stdout == ""
     assert denied.stderr == "retired_model_unavailable\n"
-    allowed = subprocess.run(
-        [str(wrapper), *allowed_args],
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=5,
-        check=True,
-    )
-    assert allowed.stdout.splitlines() == ["--no-daemon", *allowed_args]
+    for args in (
+        ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"),
+        ("--profile=allowed",),
+        ("-c", 'model="gpt-6.2-sol"'),
+    ):
+        allowed = subprocess.run(
+            [str(wrapper), *args],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=True,
+        )
+        assert allowed.stdout.splitlines() == ["--no-daemon", *args]
 
 
 @pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))

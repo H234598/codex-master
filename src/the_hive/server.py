@@ -10350,35 +10350,75 @@ def _managed_codex_daemon_artifact_snapshot(
     return snapshot
 
 
+def _direct_codex_profile(
+    home_fd: int, config: Mapping[str, Any], name: object
+) -> Mapping[str, Any]:
+    error = "managed_codex_model_config_invalid"
+    if not isinstance(name, str) or re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9_.-]{0,62}", name
+    ) is None:
+        raise AgentError(error)
+    filename = f"{name}.config.toml"
+    try:
+        info = os.stat(filename, dir_fd=home_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        profiles = config.get("profiles", {})
+        profile = profiles.get(name) if isinstance(profiles, Mapping) else None
+        if not isinstance(profile, Mapping):
+            raise AgentError(error) from None
+        return profile
+    mode = stat_module.S_IMODE(info.st_mode)
+    if mode not in {0o600, 0o644}:
+        raise AgentError(error)
+    try:
+        data, _ = _fleet_read_private_file_at(home_fd, filename, mode, error)
+        if len(data) > MAX_CODEX_CONFIG_BYTES:
+            raise AgentError(error)
+        return tomllib.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
+        raise AgentError(error) from exc
+
+
 def _require_direct_codex_model_allowed(
-    config: Mapping[str, Any], args: Sequence[str]
+    home_fd: int, config: Mapping[str, Any], args: Sequence[str]
 ) -> None:
     """Reject retired selectors before executing a directly invoked Hive wrapper."""
-    overrides: list[str] = []
+    overrides: list[str | None] = []
+    profile = config.get("profile")
     arguments = iter(args)
     for argument in arguments:
         if argument == "--":
             break
         flag, equals, attached = argument.partition("=")
-        if flag in {"-m", "--model", "-c", "--config"}:
+        if flag in {"-m", "--model", "-c", "--config", "-p", "--profile"}:
             value = attached if equals else next(arguments, "")
-        elif argument.startswith(("-m", "-c")) and not argument.startswith("--"):
+        elif argument.startswith(("-m", "-c", "-p")) and not argument.startswith("--"):
             flag, value = argument[:2], argument[2:]
         else:
             continue
         if flag in {"-c", "--config"}:
             key, equals, raw = value.partition("=")
-            if not equals or key.strip() != "model":
+            key = key.strip()
+            if not equals or key not in {"model", "profile"}:
                 continue
             try:
                 value = tomllib.loads("model=" + raw)["model"]
             except tomllib.TOMLDecodeError:
-                value = raw
+                # Codex also accepts unquoted strings in configuration overrides.
+                value = raw.strip().strip("\"'")
             if not isinstance(value, str):
                 raise AgentError("managed_codex_model_config_invalid")
-        overrides.append(value)
-    selectors = overrides if overrides else [config.get("model")]
-    for selector in selectors:
+            flag = key
+        if flag in {"-p", "--profile", "profile"}:
+            profile = value
+        else:
+            overrides.append(value)
+    if not overrides:
+        model = config.get("model")
+        if profile is not None:
+            model = _direct_codex_profile(home_fd, config, profile).get("model", model)
+        overrides.append(model)
+    for selector in overrides:
         if selector is not None and not isinstance(selector, str):
             raise AgentError("managed_codex_model_config_invalid")
         if is_disallowed_model(selector):
@@ -10452,7 +10492,7 @@ def _require_managed_codex_daemon_free(
         ) or not executable_directory_chain_is_trusted(home.parent):
             raise AgentError("managed_codex_daemon_home_unknown")
         if launch_args is not None:
-            _require_direct_codex_model_allowed(config, launch_args)
+            _require_direct_codex_model_allowed(home_fd, config, launch_args)
     except AgentError:
         raise
     except OSError as exc:
