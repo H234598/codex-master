@@ -10379,37 +10379,54 @@ def _direct_codex_profile(
         raise AgentError(error) from exc
 
 
+def _direct_codex_model_options(args: Sequence[str]) -> Iterator[tuple[str, str]]:
+    flags = {
+        "-m": "model",
+        "--model": "model",
+        "-c": "config",
+        "--config": "config",
+        "-p": "profile",
+        "--profile": "profile",
+    }
+    arguments = iter(args)
+    for argument in arguments:
+        if argument == "--":
+            break
+        flag, equals, attached = argument.partition("=")
+        if flag in flags:
+            yield flags[flag], attached if equals else next(arguments, "")
+        elif flag[:2] in flags:
+            yield flags[flag[:2]], argument[2:]
+
+
+def _direct_codex_config_option(option: str) -> tuple[str, str] | None:
+    key, equals, raw = option.partition("=")
+    key = key.strip()
+    if not equals or key not in {"model", "profile"}:
+        return None
+    try:
+        value = tomllib.loads("value=" + raw)["value"]
+    except tomllib.TOMLDecodeError:
+        # Codex also accepts unquoted strings in configuration overrides.
+        value = raw.strip().strip("\"'")
+    if not isinstance(value, str):
+        raise AgentError("managed_codex_model_config_invalid")
+    return key, value
+
+
 def _require_direct_codex_model_allowed(
     home_fd: int, config: Mapping[str, Any], args: Sequence[str]
 ) -> None:
     """Reject retired selectors before executing a directly invoked Hive wrapper."""
     overrides: list[str | None] = []
     profile = config.get("profile")
-    arguments = iter(args)
-    for argument in arguments:
-        if argument == "--":
-            break
-        flag, equals, attached = argument.partition("=")
-        if flag in {"-m", "--model", "-c", "--config", "-p", "--profile"}:
-            value = attached if equals else next(arguments, "")
-        elif argument.startswith(("-m", "-c", "-p")) and not argument.startswith("--"):
-            flag, value = argument[:2], argument[2:]
-        else:
-            continue
-        if flag in {"-c", "--config"}:
-            key, equals, raw = value.partition("=")
-            key = key.strip()
-            if not equals or key not in {"model", "profile"}:
+    for key, value in _direct_codex_model_options(args):
+        if key == "config":
+            parsed = _direct_codex_config_option(value)
+            if parsed is None:
                 continue
-            try:
-                value = tomllib.loads("model=" + raw)["model"]
-            except tomllib.TOMLDecodeError:
-                # Codex also accepts unquoted strings in configuration overrides.
-                value = raw.strip().strip("\"'")
-            if not isinstance(value, str):
-                raise AgentError("managed_codex_model_config_invalid")
-            flag = key
-        if flag in {"-p", "--profile", "profile"}:
+            key, value = parsed
+        if key == "profile":
             profile = value
         else:
             overrides.append(value)
