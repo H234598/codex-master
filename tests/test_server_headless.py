@@ -4611,7 +4611,7 @@ def test_headless_runner_preflight_releases_pending_registered_use(
     release_inflight = Mock()
     monkeypatch.setattr(server, "require_resource_capacity_preflight", preflight)
     monkeypatch.setattr(server, "release_headless_inflight", release_inflight)
-    monkeypatch.setattr(server.subprocess, "Popen", process)
+    monkeypatch.setattr(server, "subprocess", SimpleNamespace(Popen=process))
 
     with pytest.raises(server.AgentError, match="headless_preflight_denied"):
         server._run_headless_process(
