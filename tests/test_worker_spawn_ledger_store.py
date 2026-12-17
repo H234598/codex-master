@@ -469,11 +469,14 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         assert forwarded == []
 
 
-def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
+@pytest.mark.parametrize("renewed", (False, True))
+def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch, renewed):
     from test_fleet_control_release_v2 import SPEC
 
     boot = fleet_v1_boot_owner
     binding_id = "hmac-sha256:" + "a" * 64
+    renewed_binding_id = "hmac-sha256:" + "e" * 64 if renewed else None
+    profile_id = "GPT1" if renewed else "GPT2"
     account = FleetAccountV2(
         "account-worker", "Worker", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
         SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
@@ -493,14 +496,16 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         )
         order = boot._WorkerHomeCommitOrder(
             SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
-            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), "GPT2", "BH_Privat",
+            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), profile_id, "BH_Privat",
+            renewed_binding_id,
         )
         ledger = _encode_state(state)
         assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
         read_ticket, account_ref, profile = boot._read_worker_home_commit(snapshot, ledger, order)
         assert read_ticket.request_id == ticket.request_id
         assert account_ref == account.account_id
-        assert profile == boot.ProfileCredentialBinding("GPT2", binding_id)
+        assert profile == boot.ProfileCredentialBinding(profile_id, binding_id)
+        effective_profile = replace(profile, binding_id=renewed_binding_id or binding_id)
         for stale in (
             replace(order, ledger_revision=order.ledger_revision + 1),
             replace(order, snapshot_generation=snapshot.generation + 1),
@@ -527,7 +532,11 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             assert (allocator, lease, receipt) == (harness.allocator, account_lease.lease, account_lease.receipt)
             held = True
             try:
-                yield SimpleNamespace(profile=boot.ProfileBinding(profile.profile_id, binding_id, "BH_Privat")), current.lease_binding_reference
+                registered = boot.ProfileBinding(profile.profile_id, binding_id, "BH_Privat")
+                yield SimpleNamespace(
+                    profile=replace(registered, credential_binding_id=effective_profile.binding_id),
+                    registered_profile=registered,
+                ), current.lease_binding_reference
             finally:
                 held = False
 
@@ -540,7 +549,10 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
         monkeypatch.setattr(boot.root, "send_worker_owner_request", send)
         home = boot.root.DirectoryIdentity(2, 3, 0o40700)
-        auth = boot._StagedV1CanaryAuth(profile, home, identity.mcs_pair, "c" * 64, "d" * 64)
+        backend = "backend-worker"
+        auth = boot._StagedV1CanaryAuth(
+            effective_profile, home, identity.mcs_pair, "c" * 64, sha256(backend.encode("ascii")).hexdigest(),
+        )
         fid = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
         boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         receipt = boot._CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot_id, fid, auth)
@@ -553,7 +565,9 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 _lease_current_snapshot=lambda: nullcontext(snapshot),
                 _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: ledger),
             )
-            authority = boot._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", None, (1000, 1000))
+            authority = boot._InstalledWorkerProjectAuthority(
+                1, 2, 3, registry, b"release", None, (1000, 1000), replace(auth, profile=profile),
+            )
             native.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
             native.setattr(boot, "worker_service_unit_snapshot", lambda _unit: ("", "", "not-found"))
             native.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
@@ -567,20 +581,20 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
             native.setattr(boot.root, "_openat2", open_authority)
             def read_profile(usage, name, uid):
-                assert (name, uid) == ("GPT2", 1000)
+                assert (name, uid) == (profile_id, 1000)
                 return "BH_Privat"
 
             def read_usage(usage, name, uid):
                 assert (name, uid) == ("BH_Privat", 1000)
-                return {"backend_account_id": "backend-worker"}
+                return {"backend_account_id": backend}
 
             native.setattr(queen_launch, "_usage_account_for_profile", read_profile)
             native.setattr(queen_launch, "_queen_usage_account", read_usage)
 
             def materialize(qualification, selected_profile, fd, seen_home, *, mcs_pair):
                 assert qualification.fleet_account_ref == account.account_id
-                assert qualification.expected_backend_account_id == "backend-worker"
-                assert (selected_profile, fd, seen_home, mcs_pair) == (profile, 17, home, identity.mcs_pair)
+                assert qualification.expected_backend_account_id == backend
+                assert (selected_profile, fd, seen_home, mcs_pair) == (effective_profile, 17, home, identity.mcs_pair)
                 return auth
 
             native.setattr(boot, "CodexUsageCredentialAuthority", lambda *_args, **_kw: SimpleNamespace(
@@ -594,6 +608,16 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 return receipt
 
             native.setattr(boot, "_publish_worker_home", publish)
+            if renewed:
+                native.setattr(queen_launch, "_queen_usage_account", lambda *_args: {
+                    "backend_account_id": "different-backend",
+                })
+                with pytest.raises(boot.root.RootSystemBusError, match="root_worker_gpt1_backend_unverified"):
+                    boot.commit_worker_home_once(
+                        order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                        require_broker=lambda: None, deadline_ns=100,
+                    )
+                native.setattr(queen_launch, "_queen_usage_account", read_usage)
             with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
                 boot.commit_worker_home_once(
                     replace(order, usage_account_id="Another_Account").encode(), operator_home=Path("/home/operator"),

@@ -2125,7 +2125,8 @@ def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_pa
 
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
-                 "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded", "guard_release_failed"],
+                 "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded",
+                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable"],
 )
 def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(scenario, tmp_path, monkeypatch):
     from test_runtime_account_allocator import _central_ticket, _unselected_capacity_evidence
@@ -2174,7 +2175,8 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
         provider = system_bus._RootWorkerUsageProvider(
             registry, sessions, lambda: evidence, profiles, "dw-" + "7" * 32,
         )
-        guarded = scenario in {"guarded", "guard_release_failed"}
+        guarded = scenario in {"guarded", "guard_release_failed", "gpt1_renewed", "gpt1_unavailable"}
+        renewed = "hmac-sha256:" + "e" * 64
         if guarded:
             provider._capacity_deadline_ns = monotonic_ns() + 30_000_000_000
             capacity = provider._issue_worker_capacity(ticket)
@@ -2184,7 +2186,10 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             def guard(deadline):
                 assert deadline == provider._capacity_deadline_ns
                 assert not sessions._reservations
-                yield
+                yield {"gpt1_renewed": renewed, "gpt1_unavailable": ""}.get(scenario)
+                if scenario == "gpt1_unavailable":
+                    assert not sessions._reservations
+                    return
                 assert old.account_id in sessions._reservations
                 if scenario == "guard_release_failed":
                     raise system_bus.RootSystemBusError("root_worker_capacity_release_unconfirmed")
@@ -2206,7 +2211,7 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
         if scenario == "highest":
             with pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"):
                 provider.bind_allocation_ticket(ticket)
-        if scenario == "no_capability":
+        if scenario in {"no_capability", "gpt1_unavailable"}:
             with pytest.raises(allocation.AllocationDenied):
                 allocator.allocate(ticket, capacity)
             assert sessions._reservations == {}
@@ -2218,6 +2223,10 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             assert binding.account_id == expected.account_id
             assert binding.profile.profile_id == ("GPT2" if scenario == "highest" else "GPT1")
             assert sessions.claim(expected.account_id) is None
+            if scenario == "gpt1_renewed":
+                assert binding.registered_profile.credential_binding_id == old.credential_binding_id
+                assert binding.profile.credential_binding_id == renewed
+                assert lease.profile_binding_digest == provider._digest("profile", "GPT1", renewed)
         if scenario == "highest":
             from test_dynamic_worker_coordinator import _build_harness
 

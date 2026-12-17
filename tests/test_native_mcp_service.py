@@ -19,6 +19,11 @@ class NativeMcpServiceTests(unittest.TestCase):
             }), expected)
 
     def test_worker_capacity_guard_stays_held_until_the_broker_acknowledges(self):
+        for result in (None, "hmac-sha256:" + "e" * 64, ""):
+            with self.subTest(gpt1_binding=result):
+                self._check_worker_capacity_guard(result)
+
+    def _check_worker_capacity_guard(self, result):
         import socket
         from concurrent.futures import ThreadPoolExecutor
         from contextlib import contextmanager, nullcontext
@@ -28,10 +33,21 @@ class NativeMcpServiceTests(unittest.TestCase):
 
         from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
         from the_hive import fleet_root_system_bus as broker, fleet_worker_project_handoff as wire
-        from the_hive import native_mcp_service, native_worker_project_owner
+        from the_hive import fleet_v1_boot_owner, native_mcp_service, native_worker_project_owner
+        from test_fleet_control_release_v2 import SPEC
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
         observed = []
+        requests = []
+
+        def qualify(release, *, operator_home, operator_uid, operator_gid, require_broker, deadline_ns):
+            self.assertEqual((release, operator_home, operator_uid, operator_gid), (SPEC, Path("/home/operator"), 1000, 1000))
+            self.assertGreater(deadline_ns, monotonic_ns())
+            require_broker()
+            requests.append(release)
+            if not result:
+                raise broker.RootSystemBusError("root_worker_gpt1_backend_unverified")
+            return broker.ProfileCredentialBinding("GPT1", result)
 
         @contextmanager
         def hold(deadline, **_operator):
@@ -50,6 +66,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(wire, "_require_project_owner_peer"),
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(fleet_v1_boot_owner, "qualify_worker_gpt1", side_effect=qualify),
                 patch.object(native_worker_project_owner, "hold_operator_worker_capacity", side_effect=hold),
                 patch.object(native_worker_project_owner, "lease_worker_operator_image",
                              return_value=nullcontext(Path("/host-image"))),
@@ -61,10 +78,14 @@ class NativeMcpServiceTests(unittest.TestCase):
                 )
                 pending = pool.submit(handler, receiver)
                 provider = object.__new__(broker._RootWorkerUsageProvider)
-                with provider._lease_worker_capacity(monotonic_ns() + 2_000_000_000):
+                provider._release = None if result is None else SPEC
+                provider._profiles = (("native-c", broker.ProfileBinding("GPT1", "hmac-sha256:" + "a" * 64)),)
+                with provider._lease_worker_capacity(monotonic_ns() + 2_000_000_000) as binding:
+                    self.assertEqual(binding, result)
                     self.assertEqual(observed, ["locked"])
                 pending.result(timeout=2)
                 self.assertEqual(observed, ["locked", "released"])
+                self.assertEqual(requests, [] if result is None else [SPEC])
         finally:
             os.close(pidfd)
 

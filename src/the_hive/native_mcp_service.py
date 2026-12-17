@@ -189,10 +189,12 @@ def _managed_worker_project_owner(
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
         from the_hive.fleet_v1_boot_owner import (
             bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
-            prepare_worker_project_handoff_once, return_worker_project_once,
+            prepare_worker_project_handoff_once, qualify_worker_gpt1, return_worker_project_once,
         )
+        from the_hive.fleet_root_system_bus import RootSystemBusError
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
+    from the_hive.fleet_control_release_v2 import decode_control_release_v2
     from the_hive.native_worker_project_owner import (
         bind_operator_worker_runtime, borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
         lease_worker_operator_image, plan_operator_worker_project, return_operator_worker_project,
@@ -221,11 +223,25 @@ def _managed_worker_project_owner(
             order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)
             if operation == WORKER_CAPACITY_FRAME:
-                if order != WORKER_CAPACITY_REQUEST:
+                request, separator, manifest = order.partition(b"\n")
+                if request != WORKER_CAPACITY_REQUEST or (separator and not manifest):
                     raise NativeBindingError("native_worker_capacity_request_invalid")
+                ready = WORKER_CAPACITY_READY
+                if separator:
+                    release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
+                    ready += b"\n"
+                    try:
+                        binding = qualify_worker_gpt1(
+                            release, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid,
+                            operator_gid=account.pw_gid, require_broker=require_broker, deadline_ns=deadline,
+                        )
+                    except (KeyError, OSError, RootSystemBusError, RuntimeError, ValueError):
+                        require_broker()
+                    else:
+                        ready += binding.binding_id.encode("ascii")
                 with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
                     require_operator()
-                    send_worker_project_prepared(connection, WORKER_CAPACITY_READY, deadline_ns=deadline)
+                    send_worker_project_prepared(connection, ready, deadline_ns=deadline)
                     if _receive_peer_packet(
                         connection, credentials, broker_pidfd, deadline, limit=len(WORKER_CAPACITY_RELEASE),
                     ) != WORKER_CAPACITY_RELEASE:

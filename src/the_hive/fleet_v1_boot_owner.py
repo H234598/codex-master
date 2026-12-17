@@ -36,6 +36,7 @@ from the_hive.codex_usage_credential_authority import (
     _OpenAIProfileQualificationInput,
     _STATE_DIRECTORY_BACKING_ID,
     _StagedV1CanaryAuth,
+    _binding_id as _valid_worker_binding_id,
 )
 from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
 from the_hive.fleet_control_release_v2 import (
@@ -69,7 +70,9 @@ from the_hive.fleet_home_broker_selection_v2 import (
     read_worker_project_start,
     require_worker_project_start,
 )
-from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetSnapshot, FleetSnapshotV2
+from the_hive.fleet_registry import (
+    MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetRuntimePrincipalV2, FleetSnapshot, FleetSnapshotV2,
+)
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _unit_is_quiescent,
@@ -771,9 +774,10 @@ class _WorkerHomeCommitOrder:
     lease_reference: str
     profile_id: str
     usage_account_id: str | None = None
+    renewed_binding_id: str | None = None
 
     def encode(self) -> bytes:
-        return json.dumps({
+        document = {
             "release": encode_control_release_v2(self.release).decode("utf-8"),
             "snapshot_generation": self.snapshot_generation,
             "identity": asdict(self.identity),
@@ -782,7 +786,10 @@ class _WorkerHomeCommitOrder:
             "lease_reference": self.lease_reference,
             "profile_id": self.profile_id,
             "usage_account_id": self.usage_account_id,
-        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        }
+        if self.renewed_binding_id is not None:
+            document["renewed_binding_id"] = self.renewed_binding_id
+        return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def decode(cls, raw: bytes) -> "_WorkerHomeCommitOrder":
@@ -794,8 +801,11 @@ class _WorkerHomeCommitOrder:
             _valid_profile_id(order.profile_id)
             if order.usage_account_id is not None:
                 _valid_profile_id(order.usage_account_id)
+            if order.renewed_binding_id is not None:
+                _valid_worker_binding_id(order.renewed_binding_id)
             if (
                 not order.identity.agent_id.startswith("dw-")
+                or (order.renewed_binding_id is not None and order.profile_id != "GPT1")
                 or type(order.request_id) is not str
                 or not 1 <= len(order.request_id) <= 256
                 or type(order.snapshot_generation) is not int
@@ -1076,6 +1086,7 @@ class _InstalledWorkerProjectAuthority:
     systemd_archive: bytes
     inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]
     operator_owner: tuple[int, int]
+    gpt1_auth: _StagedV1CanaryAuth | None = None
 
 
 @contextmanager
@@ -1161,7 +1172,7 @@ def _lease_installed_worker_project_authority(
             root._fail("root_worker_unit_scope_unverified")
         inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
         yield _InstalledWorkerProjectAuthority(
-            pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner,
+            pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner, auth,
         )
 
 
@@ -1466,6 +1477,75 @@ def plan_worker_project_once(
             return pair.encode("ascii") + b"\n" + response
 
 
+@contextmanager
+def _lease_worker_credentials(
+    authority: _InstalledWorkerProjectAuthority, operator_home: Path, operator_uid: int, operator_gid: int,
+) -> Iterator[tuple[Path, CodexUsageCredentialAuthority]]:
+    if authority.operator_owner != (operator_uid, operator_gid) or not operator_home.is_absolute():
+        root._fail("root_worker_home_scope_unverified")
+    usage = operator_home / ".local/share/codex-usage"
+    with ExitStack() as held:
+        profiles = root._openat2(authority.pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
+        held.callback(os.close, profiles)
+        key = root._openat2(
+            authority.pid1_root, "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
+            os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+        )
+        held.callback(os.close, key)
+        credentials = CodexUsageCredentialAuthority(
+            profiles, key, expected_uid=operator_uid, expected_gid=operator_gid,
+        )
+        held.callback(credentials.close)
+        yield usage, credentials
+
+
+def _require_gpt1_backend(
+    registered: ProfileCredentialBinding, backend_account_id: str, installed: _StagedV1CanaryAuth | None,
+) -> None:
+    if (
+        installed is None or registered.profile_id != "GPT1"
+        or registered != installed.profile
+        or sha256(backend_account_id.encode("ascii")).hexdigest() != installed.account_sha256
+    ):
+        root._fail("root_worker_gpt1_backend_unverified")
+
+
+def qualify_worker_gpt1(
+    release: ControlReleaseSpecV2, *, operator_home: Path, operator_uid: int, operator_gid: int,
+    require_broker: Callable[[], None], deadline_ns: int,
+) -> ProfileCredentialBinding:
+    """Requalify the fixed GPT1 account before the broker creates a new lease."""
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
+
+    require_broker()
+    with (
+        _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority,
+        authority.registry._lease_current_snapshot() as snapshot,
+        _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
+    ):
+        routes = {
+            (row.account_id, row.credential_binding_id)
+            for row in snapshot.runtime_principals
+            if type(row) is FleetRuntimePrincipalV2 and row.enabled
+            and row.provider == "openai_chatgpt" and row.profile_id == "GPT1"
+        }
+        if len(routes) != 1:
+            root._fail("root_worker_gpt1_backend_unverified")
+        (account_ref, registered_binding), = routes
+        account = next((row for row in snapshot.accounts if row.account_id == account_ref), None)
+        if account is None or _eligible_account(account).credential_binding_id != registered_binding:
+            root._fail("root_worker_gpt1_backend_unverified")
+        account_id = _usage_account_for_profile(usage, "GPT1", operator_uid)
+        backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
+        _require_gpt1_backend(ProfileCredentialBinding("GPT1", registered_binding), backend, authority.gpt1_auth)
+        ((_, qualified),) = credentials._qualify_openai_profile_batch((
+            _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False),
+        ))
+        require_broker()
+        root._pid1_now(deadline_ns)
+        return qualified
+
+
 def commit_worker_home_once(
     raw: bytes, *, operator_home: Path, operator_uid: int, operator_gid: int,
     require_broker: Callable[[], None], deadline_ns: int,
@@ -1475,12 +1555,12 @@ def commit_worker_home_once(
 
     order = _WorkerHomeCommitOrder.decode(raw)
     mcs_pair = order.identity.mcs_pair
-    usage = operator_home / ".local/share/codex-usage"
-    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
-        if authority.operator_owner != (operator_uid, operator_gid) or not operator_home.is_absolute():
-            root._fail("root_worker_home_scope_unverified")
+    with (
+        _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority,
+        _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
+    ):
         registry = authority.registry
-        with registry._lease_current_snapshot() as snapshot, ExitStack() as held:
+        with registry._lease_current_snapshot() as snapshot:
             ledger_bytes = registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
             ticket, account_ref, profile = _read_worker_home_commit(snapshot, ledger_bytes, order)
             unit = root.agent_unit_name_for_mcs(mcs_pair)
@@ -1494,23 +1574,15 @@ def commit_worker_home_once(
                 root._pid1_now(deadline_ns)
 
             require_current()
-            profiles = root._openat2(authority.pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
-            held.callback(os.close, profiles)
-            key = root._openat2(
-                authority.pid1_root, "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
-                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
-            )
-            held.callback(os.close, key)
-            credentials = CodexUsageCredentialAuthority(
-                profiles, key, expected_uid=operator_uid, expected_gid=operator_gid,
-            )
-            held.callback(credentials.close)
             account_id = profile.profile_id
             if order.usage_account_id is not None:
                 account_id = _usage_account_for_profile(usage, profile.profile_id, operator_uid)
                 if account_id != order.usage_account_id:
                     root._fail("root_worker_home_scope_unverified")
             record = _queen_usage_account(usage, account_id, operator_uid)
+            if order.renewed_binding_id is not None:
+                _require_gpt1_backend(profile, record["backend_account_id"], authority.gpt1_auth)
+                profile = ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id)
             qualification = _OpenAIProfileQualificationInput(
                 account_ref, profile.profile_id, record["backend_account_id"], False,
             )
@@ -1656,6 +1728,7 @@ def remote_worker_home_port(
             order = _WorkerHomeCommitOrder(
                 release, generation, projection, ticket.request_id, ticket.ledger_revision.value,
                 _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
+                profile.binding_id if profile.binding_id != selected.registered_profile.credential_binding_id else None,
             )
             with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
