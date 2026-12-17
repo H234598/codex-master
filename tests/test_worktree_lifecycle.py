@@ -1734,11 +1734,12 @@ def test_native_reference_blocks_maintenance_for_any_project_source(
         store.claim_maintenance(second, now=2)
 
 
-def test_maintenance_claim_blocks_new_native_reference(tmp_path: Path) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    binding = _binding(tmp_path)
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
+def test_maintenance_claim_blocks_new_native_reference(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    store = owner.store
     claim = store.claim_maintenance(binding, now=2)
 
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_active"):
@@ -1747,12 +1748,11 @@ def test_maintenance_claim_blocks_new_native_reference(tmp_path: Path) -> None:
 
 
 def test_unbound_native_reference_stays_protected_without_ttl_or_retire_api(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    binding = _binding(tmp_path)
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    store = owner.store
     store.reserve_native_reference(reference_id="native.opaque", now=1)
 
     with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
@@ -1760,17 +1760,14 @@ def test_unbound_native_reference_stays_protected_without_ttl_or_retire_api(
 
 
 def test_repeated_native_admissions_share_one_bounded_pending_reference(
-    tmp_path: Path,
+    worker_project_owner: OwnerFixture,
 ) -> None:
-    state = HiveStateStore(tmp_path / "state")
-    store = WorktreeLifecycleStore(state)
+    store = worker_project_owner.store
     for index in range(3):
         store.reserve_native_reference(reference_id=f"native.resume.{index}", now=index)
 
-    with state.locked():
-        document = state.read_json_locked(
-            PurePosixPath("worktree-lifecycle-v1.json"), max_bytes=1024 * 1024
-        )
+    with store._owner_entry(read_only=True):
+        document = store._read_locked()
     assert document["native_references"] == [
         {"reference_id": "native-opaque-pending", "created_at": 0}
     ]
