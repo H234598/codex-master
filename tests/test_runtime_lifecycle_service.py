@@ -1963,6 +1963,43 @@ def test_canary_accepts_a_valid_fail_closed_live_usage_state(tmp_path: Path) -> 
     )
 
 
+@pytest.mark.parametrize(
+    ("reason", "additional_failure", "accepted"),
+    [
+        ("model_capability_missing", False, True),
+        ("model_capability_stale", False, True),
+        ("model_capability_missing", True, False),
+        ("usage_stale", False, False),
+    ],
+)
+def test_canary_success_exit_for_deferred_model_evidence(
+    tmp_path: Path, reason: str, additional_failure: bool, accepted: bool,
+) -> None:
+    image = _fake_canary_image(tmp_path, _CANARY_STAGE_CODES[0])
+    payload = json.loads(_canary_isolated_health())
+    payload["global_pilot_readiness"].update(
+        generation_id="1" * 32,
+        freshness="fresh" if reason == "model_capability_missing" else "stale",
+        reason_codes=[reason],
+    )
+    if additional_failure:
+        payload["service_checks"]["configuration"] = False
+        payload["service_alarm"]["reason_codes"] = ["configuration", "usage"]
+    manager_state = {"ActiveState": "active", "Result": "success", "ExecMainStatus": "0"}
+    assert runtime_lifecycle._canary_runtime_qualification_status(
+        image=image, manager_state=manager_state, payload=payload,
+    ) == ("pass" if accepted else "fail")
+    if accepted:
+        diagnostic = runtime_lifecycle._canary_qualification_diagnostic(
+            payload=payload,
+            manager_state=manager_state,
+            evidence_status="runtime_canary_green",
+            runtime_status="pass",
+        )
+        assert diagnostic["evidence_case"] == "pilot_blocked_green"
+        assert diagnostic["unit_state_class"] == "active_success_0"
+
+
 def test_strict_canary_runtime_execution_qualifies_its_runtime_criterion(
     tmp_path: Path,
 ) -> None:

@@ -1640,8 +1640,9 @@ def test_hourly_probe_direct_entrypoint_uses_a_fixed_protected_home_marker(
     }
 
 
+@pytest.mark.parametrize("arguments", ((), ("--protected-home-runtime", "--json")))
 def test_hourly_probe_direct_entrypoint_explains_a_red_result(
-    monkeypatch, capsys
+    monkeypatch, capsys, arguments,
 ) -> None:
     payload = service_probe(NOW.isoformat())
     payload["service_checks"]["configuration"] = False
@@ -1653,10 +1654,10 @@ def test_hourly_probe_direct_entrypoint_explains_a_red_result(
     monkeypatch.setattr(
         hourly_probe_module,
         "run_probe",
-        lambda: payload,
+        lambda **_kwargs: payload,
     )
 
-    assert hourly_probe_module.main([]) == 1
+    assert hourly_probe_module.main(arguments) == 1
     captured = capsys.readouterr()
     assert json.loads(captured.out) == {
         "checks": payload["checks"],
@@ -1666,9 +1667,15 @@ def test_hourly_probe_direct_entrypoint_explains_a_red_result(
     assert captured.err == "hive_hourly_probe_red failed_service_checks=configuration\n"
 
 
+@pytest.mark.parametrize(
+    ("arguments", "exit_code"),
+    [((), 1), (("--json",), 1), (("--protected-home-runtime", "--json"), 0)],
+)
 def test_hourly_probe_reports_deferred_model_evidence_without_opening_the_spawn_gate(
     monkeypatch,
     capsys,
+    arguments,
+    exit_code,
 ) -> None:
     record = service_probe(NOW.isoformat())
     record["global_pilot_readiness"].update(
@@ -1678,9 +1685,9 @@ def test_hourly_probe_reports_deferred_model_evidence_without_opening_the_spawn_
     )
     record["service_checks"]["usage"] = False
     record["service_alarm"].update(status="active", reason_codes=["usage"])
-    monkeypatch.setattr(hourly_probe_module, "run_probe", lambda: record)
+    monkeypatch.setattr(hourly_probe_module, "run_probe", lambda **_kwargs: record)
 
-    assert hourly_probe_module.main([]) == 1
+    assert hourly_probe_module.main(arguments) == exit_code
     captured = capsys.readouterr()
     assert captured.err == "hive_hourly_probe_waiting_for_model_evidence\n"
     assert json.loads(captured.out)["service_checks"]["usage"] is False

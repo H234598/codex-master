@@ -8018,6 +8018,18 @@ def _canary_health_payload(image: _CanaryImage) -> Mapping[str, object]:
     return payload
 
 
+def _canary_pilot_blocked_exit_matches(
+    payload: Mapping[str, object], manager_state: Mapping[str, str],
+) -> bool:
+    from the_hive.hive.hourly_probe import _service_spawn_readiness
+
+    outcome = tuple(manager_state.get(name) for name in ("ActiveState", "Result", "ExecMainStatus"))
+    return outcome == ("failed", "exit-code", "1") or (
+        outcome == ("active", "success", "0")
+        and _service_spawn_readiness(payload) == "probe_model_evidence_required"
+    )
+
+
 def _canary_evidence_result(
     *,
     image: _CanaryImage,
@@ -8077,9 +8089,7 @@ def _canary_evidence_result(
         and positive_owner
         and all(value is True for value in commands.values())
         and codes == {"ok"}
-        and manager_state.get("ActiveState") == "failed"
-        and manager_state.get("Result") == "exit-code"
-        and manager_state.get("ExecMainStatus") == "1"
+        and _canary_pilot_blocked_exit_matches(payload, manager_state)
     )
     if pilot_blocked:
         return "runtime_canary_green", None
@@ -8108,43 +8118,7 @@ def _canary_runtime_qualification_status(
         )
     except (RuntimeLifecycleError, D320CutoverJournalError):
         return "fail"
-    if status != "runtime_canary_green" or not isinstance(payload, Mapping):
-        return "fail"
-    checks = payload.get("checks")
-    service_checks = payload.get("service_checks")
-    commands = payload.get("commands")
-    pilot = payload.get("global_pilot_readiness")
-    if not all(
-        isinstance(value, Mapping)
-        for value in (checks, service_checks, commands, pilot)
-    ):
-        return "unknown"
-    expected_checks = {
-        "runtime_layout": True,
-        "hive_runtime": False,
-        "hive_doctor": False,
-    }
-    if (
-        checks == expected_checks
-        and all(value is True for value in service_checks.values())
-        and pilot.get("pilot") == "ready"
-        and all(value is True for value in commands.values())
-        and manager_state.get("ActiveState") == "active"
-        and manager_state.get("Result") == "success"
-        and manager_state.get("ExecMainStatus") == "0"
-    ):
-        return "pass"
-    if (
-        checks == expected_checks
-        and not all(value is True for value in service_checks.values())
-        and pilot.get("pilot") == "blocked"
-        and all(value is True for value in commands.values())
-        and manager_state.get("ActiveState") == "failed"
-        and manager_state.get("Result") == "exit-code"
-        and manager_state.get("ExecMainStatus") == "1"
-    ):
-        return "pass"
-    return "unknown"
+    return "pass" if status == "runtime_canary_green" else "fail"
 
 
 def _canary_runtime_features_qualification_status(
@@ -8251,7 +8225,7 @@ def _canary_qualification_diagnostic(
         and not all(value is True for value in service_checks.values())
         and pilot.get("pilot") == "blocked"
         and commands_all_true
-        and failed_exit_code
+        and _canary_pilot_blocked_exit_matches(payload, manager_state)
     ):
         evidence_case = "pilot_blocked_green"
     elif checks_all_true and commands_all_true and strict_unit_success:
