@@ -4210,7 +4210,7 @@ def master_tool_access_status() -> dict[str, Any]:
             and _queen_process_role_for_mcp(home, requester)
             else None
         )
-        return _master_role_status(role)
+        return _master_role_status(role, worker_order_visible=role is not None and requester is not None)
 
     inventory = effective_observation_inventory()[0] if requester else None
     bound = (
@@ -4255,13 +4255,15 @@ def master_tool_access_status() -> dict[str, Any]:
     return _master_role_status(principal_class)
 
 
-def _master_role_status(principal_class: str | None) -> dict[str, Any]:
+def _master_role_status(
+    principal_class: str | None, *, worker_order_visible: bool = False,
+) -> dict[str, Any]:
     authorized = principal_class is not None
     visible_tool_count = (
         len(
             {
                 tool["name"]
-                for tool in _masterjet_visible_tools(TOOLS)
+                for tool in _masterjet_visible_tools(TOOLS, worker_order_visible=worker_order_visible)
                 if tool["name"]
                 in allowed_tool_names_for_principal_class(principal_class)
             }
@@ -42710,6 +42712,7 @@ def _disconnect_masterjet_admin_socket(created: bool) -> None:
 
 def _masterjet_visible_tools(
     tools: Iterable[dict[str, Any]],
+    *, worker_order_visible: bool | None = None,
 ) -> list[dict[str, Any]]:
     binding = _MASTERJET_ADMIN_BINDING
     if binding is None:
@@ -42728,12 +42731,15 @@ def _masterjet_visible_tools(
         or _MASTERJET_ADMIN_TOOL_ROUTES[tool["name"]][0] in allowed_operations
     ]
     if any(tool["name"] == "worker_order_prepare" for tool in visible):
-        requester = _SUPERVISED_MCP_REQUESTER.get()
-        if requester:
-            home = active_codex_home_path()
-            if _is_isolated_queen_home(home) and _queen_process_role_for_mcp(home, requester):
-                return visible
-        visible = [tool for tool in visible if tool["name"] != "worker_order_prepare"]
+        if worker_order_visible is None:
+            requester = _SUPERVISED_MCP_REQUESTER.get()
+            if requester:
+                home = active_codex_home_path()
+                worker_order_visible = bool(
+                    _is_isolated_queen_home(home) and _queen_process_role_for_mcp(home, requester)
+                )
+        if not worker_order_visible:
+            visible = [tool for tool in visible if tool["name"] != "worker_order_prepare"]
     return visible
 
 
