@@ -74,7 +74,9 @@ def _matches_node(value: object, path: Path) -> bool:
     )
 
 
-def project(root: Path, *, name: str = "primary"):
+def project(
+    root: Path, *, name: str = "primary", remote: str = "https://github.com/example/repo.git",
+):
     """Create a real, registered-style project and retain its one attestation."""
     container = root / name
     repository = container / "repo"
@@ -85,7 +87,7 @@ def project(root: Path, *, name: str = "primary"):
     _git("init", "--quiet", "-b", "main", str(repository))
     _git("config", "user.email", "test@example.invalid", cwd=repository)
     _git("config", "user.name", "Lifecycle Test", cwd=repository)
-    _git("config", "remote.origin.url", "https://github.com/example/repo.git", cwd=repository)
+    _git("config", "remote.origin.url", remote, cwd=repository)
     (repository / "baseline.txt").write_text("baseline\n", encoding="utf-8")
     _git("add", "baseline.txt", cwd=repository)
     _git("-c", "commit.gpgsign=false", "commit", "--quiet", "-m", "baseline", cwd=repository)
@@ -405,12 +407,16 @@ class OwnerFixture:
 def create_owner_fixture(
     root: Path, *, protected: bool = False, open_initial: bool = True,
     repositories: list[dict] | None = None,
+    baseline_path: Path = ROOT / "tests/fixtures/hive/hive-enforced-valid.json",
+    catalog_path: Path = ROOT / "tests/fixtures/hive/classes-valid.json",
 ) -> OwnerFixture:
     root.mkdir(mode=0o700, parents=True, exist_ok=True)
-    base = json.loads((ROOT / "tests/fixtures/hive/hive-enforced-valid.json").read_text(encoding="utf-8"))
+    base = json.loads(baseline_path.read_text(encoding="utf-8"))
     binding = attestation = None
     if repositories is None:
-        container, binding, attestation = project(root)
+        container, binding, attestation = project(
+            root, remote=base["repositories"][0]["remote_identity"],
+        )
         repositories = [{**base["repositories"][0], "project_container": str(container)}]
     else:
         base["principals"] = []
@@ -455,8 +461,13 @@ def create_owner_fixture(
     )
     raw = json.dumps(config.canonical_payload(), sort_keys=True, separators=(",", ":")).encode()
     (root / "config.json").write_bytes(raw)
-    classes = load_agent_class_catalog(ROOT / "tests/fixtures/hive/classes-valid.json")
-    checkpoint_record = {"config_bytes_base64": base64.b64encode(raw).decode()}
+    classes = load_agent_class_catalog(catalog_path)
+    checkpoint_record = {
+        "config_bytes_base64": base64.b64encode(raw).decode(),
+        "config_generation": config.digest,
+        "source_raw_digest": hashlib.sha256(raw).hexdigest(),
+        "source_config_path": str(root / "config.json"),
+    }
     witness = root / "witness"
     witness.mkdir(mode=0o700)
     owner = root / "owner"
