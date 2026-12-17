@@ -643,6 +643,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 held = False
 
         monkeypatch.setattr(provider, "lease_account_binding", reserve)
+        installed_receiver = boot.root._lease_worker_project_receiver
         monkeypatch.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
         def send(channel, owner_pidfd, operation, payload, *, deadline_ns):
             assert held and (channel, owner_pidfd) == ("channel", 7)
@@ -851,6 +852,26 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             )
             with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
                 remote.commit(current, identity, reservation)
+
+        for transport_error in (boot.DBusException("timed out"), TimeoutError()):
+            def unavailable_receiver(*_args, **_kwargs):
+                raise transport_error
+
+            with monkeypatch.context() as unavailable:
+                if isinstance(transport_error, boot.DBusException):
+                    unavailable.setattr(boot.root, "_lease_worker_project_receiver", installed_receiver)
+                    unavailable.setattr(boot.root, "_pid1_now", lambda _deadline: 0)
+                    unavailable.setattr(
+                        boot.root._RootAgentStartAttempt, "_lease_native_system_bus",
+                        lambda: nullcontext(SimpleNamespace(call_blocking=unavailable_receiver)),
+                    )
+                else:
+                    unavailable.setattr(boot.root, "_lease_worker_project_receiver", unavailable_receiver)
+                unavailable.setattr(
+                    boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+                )
+                with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                    remote.commit(current, identity, reservation)
 
         with monkeypatch.context() as expired:
             expired.setattr(boot.root, "send_worker_owner_request", expired_transport)

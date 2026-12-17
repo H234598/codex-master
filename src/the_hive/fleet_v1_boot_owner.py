@@ -16,6 +16,8 @@ import socket
 import stat
 from zipfile import ZipFile
 
+from dbus import DBusException
+
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
 from the_hive.dynamic_teamlead import (
@@ -1801,22 +1803,21 @@ def remote_worker_home_port(
                 lease_expires_at_utc=account.lease.expires_at_utc.astimezone(UTC).isoformat(),
             )
             encoded = order.encode()
-            send_attempted = False
-            try:
-                with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
-                    verify(known_unpublished=True)
-                    if datetime.now(UTC) >= account.lease.expires_at_utc:
-                        raise _WorkerHomeNotPublished("Worker Home request was not sent")
-                    send_attempted = True
-                    root.send_worker_owner_request(
-                        connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
+            with ExitStack() as transport:
+                try:
+                    connection, owner_pidfd = transport.enter_context(
+                        root._lease_worker_project_receiver(deadline_ns=deadline_ns),
                     )
-                    raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
-            except root.RootSystemBusError as error:
-                if send_attempted or error.code != "pid1_read_deadline":
-                    raise
+                except (DBusException, OSError) as error:
+                    verify(known_unpublished=True)
+                    raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
                 verify(known_unpublished=True)
-                raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
+                if datetime.now(UTC) >= account.lease.expires_at_utc:
+                    raise _WorkerHomeNotPublished("Worker Home request was not sent")
+                root.send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
+                )
+                raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
             if raw == _worker_home_credential_rejection(encoded):
                 verify(known_unpublished=True)
                 raise _WorkerHomeNotPublished("Worker credential changed")
