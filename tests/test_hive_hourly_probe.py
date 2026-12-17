@@ -1210,7 +1210,7 @@ def test_bounded_hive_diagnostic_publishes_only_fixed_preexec_stage_codes(
     monkeypatch.setattr(hourly_probe_module, "run_bounded", unavailable)
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == (
         {},
         False,
@@ -1239,7 +1239,7 @@ def test_bounded_hive_diagnostic_rejects_an_unlisted_failure_detail(
     monkeypatch.setattr(hourly_probe_module, "run_bounded", unavailable)
 
     _value, ready, diagnostic = hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     )
 
     assert ready is False
@@ -1295,7 +1295,7 @@ def test_bounded_hive_diagnostic_persists_a_safe_command_cause(
     )
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == ({}, False, expected)
 
 
@@ -1316,7 +1316,7 @@ def test_successful_hive_json_with_stderr_is_redacted_and_fails_closed(
     )
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == (
         {},
         False,
