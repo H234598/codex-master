@@ -768,6 +768,7 @@ class _WorkerHomeCommitOrder:
     ledger_revision: int
     lease_reference: str
     profile_id: str
+    usage_account_id: str | None = None
 
     def encode(self) -> bytes:
         return json.dumps({
@@ -778,6 +779,7 @@ class _WorkerHomeCommitOrder:
             "ledger_revision": self.ledger_revision,
             "lease_reference": self.lease_reference,
             "profile_id": self.profile_id,
+            "usage_account_id": self.usage_account_id,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -788,6 +790,8 @@ class _WorkerHomeCommitOrder:
             fields["identity"] = root.BrokerIdentity(**fields["identity"])
             order = cls(decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]), **fields)
             _valid_profile_id(order.profile_id)
+            if order.usage_account_id is not None:
+                _valid_profile_id(order.usage_account_id)
             if (
                 not order.identity.agent_id.startswith("dw-")
                 or type(order.request_id) is not str
@@ -1431,7 +1435,7 @@ def commit_worker_home_once(
     require_broker: Callable[[], None], deadline_ns: int,
 ) -> bytes:
     """Publish a Home using the installed journal and profile credential authority."""
-    from the_hive.queen_launch import _queen_usage_account
+    from the_hive.queen_launch import _queen_usage_account, _usage_account_for_profile
 
     order = _WorkerHomeCommitOrder.decode(raw)
     mcs_pair = order.identity.mcs_pair
@@ -1465,7 +1469,12 @@ def commit_worker_home_once(
                 profiles, key, expected_uid=operator_uid, expected_gid=operator_gid,
             )
             held.callback(credentials.close)
-            record = _queen_usage_account(usage, profile.profile_id, operator_uid)
+            account_id = profile.profile_id
+            if order.usage_account_id is not None:
+                account_id = _usage_account_for_profile(usage, profile.profile_id, operator_uid)
+                if account_id != order.usage_account_id:
+                    root._fail("root_worker_home_scope_unverified")
+            record = _queen_usage_account(usage, account_id, operator_uid)
             qualification = _OpenAIProfileQualificationInput(
                 account_ref, profile.profile_id, record["backend_account_id"], False,
             )

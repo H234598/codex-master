@@ -417,7 +417,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         )
         order = boot._WorkerHomeCommitOrder(
             SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
-            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), "GPT2",
+            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), "GPT2", "BH_Privat",
         )
         ledger = _encode_state(state)
         assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
@@ -451,7 +451,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             assert (allocator, lease, receipt) == (harness.allocator, account_lease.lease, account_lease.receipt)
             held = True
             try:
-                yield SimpleNamespace(profile=boot.ProfileBinding(profile.profile_id, binding_id)), current.lease_binding_reference
+                yield SimpleNamespace(profile=boot.ProfileBinding(profile.profile_id, binding_id, "BH_Privat")), current.lease_binding_reference
             finally:
                 held = False
 
@@ -490,8 +490,16 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 return fd
 
             native.setattr(boot.root, "_openat2", open_authority)
-            native.setattr(queen_launch, "_queen_usage_account",
-                           lambda *_args: {"backend_account_id": "backend-worker"})
+            def read_profile(usage, name, uid):
+                assert (name, uid) == ("GPT2", 1000)
+                return "BH_Privat"
+
+            def read_usage(usage, name, uid):
+                assert (name, uid) == ("BH_Privat", 1000)
+                return {"backend_account_id": "backend-worker"}
+
+            native.setattr(queen_launch, "_usage_account_for_profile", read_profile)
+            native.setattr(queen_launch, "_queen_usage_account", read_usage)
 
             def materialize(qualification, selected_profile, fd, seen_home, *, mcs_pair):
                 assert qualification.fleet_account_ref == account.account_id
@@ -510,6 +518,12 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 return receipt
 
             native.setattr(boot, "_publish_worker_home", publish)
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                boot.commit_worker_home_once(
+                    replace(order, usage_account_id="Another_Account").encode(), operator_home=Path("/home/operator"),
+                    operator_uid=1000, operator_gid=1000, require_broker=lambda: None, deadline_ns=100,
+                )
+            opened.clear()
             assert boot.commit_worker_home_once(
                 order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
                 require_broker=lambda: None, deadline_ns=100,

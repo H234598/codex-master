@@ -10,18 +10,22 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.hive.work_dispatcher import _digest, _workpackage_from_payload, _workpackage_payload
 from the_hive.worker_spawn_ledger import PrincipalRole, TeamleadWorkerOrder, VerifiedPrincipalV2
 
+PROFILE_ACCOUNT_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", re.ASCII)
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class WorkerAssignmentQuery:
     order: TeamleadWorkerOrder
     runtime_teamlead_id: str
     queen_id: str
+    profile_ids: tuple[str, ...] = ()
 
     def encode(self) -> bytes:
         return json.dumps({
             "order": self.order.encode().decode("utf-8"),
             "runtime_teamlead_id": self.runtime_teamlead_id,
             "queen_id": self.queen_id,
+            "profile_ids": self.profile_ids,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -30,12 +34,14 @@ class WorkerAssignmentQuery:
             data = json.loads(raw.decode("utf-8"))
             query = cls(
                 TeamleadWorkerOrder.decode(data["order"].encode("utf-8")),
-                data["runtime_teamlead_id"], data["queen_id"],
+                data["runtime_teamlead_id"], data["queen_id"], tuple(data["profile_ids"]),
             )
             if (
                 re.fullmatch(r"tl-[0-9a-f]{32}", query.runtime_teamlead_id) is None
                 or not isinstance(query.queen_id, str)
                 or not 1 <= len(query.queen_id) <= 128
+                or len(query.profile_ids) != len(set(query.profile_ids))
+                or any(PROFILE_ACCOUNT_ID.fullmatch(item) is None for item in query.profile_ids)
                 or query.encode() != raw
             ):
                 raise ValueError
@@ -65,6 +71,7 @@ class WorkerAssignmentAuthorization:
     teamlead: VerifiedPrincipalV2
     worker_id: str
     selection_policy: WorkerSelectionPolicy | None = None
+    profile_usage_accounts: tuple[tuple[str, str], ...] = ()
 
     def encode(self, query: WorkerAssignmentQuery) -> bytes:
         return json.dumps({
@@ -74,6 +81,7 @@ class WorkerAssignmentAuthorization:
             "teamlead_authority_digest": self.teamlead.authority_digest,
             "worker_id": self.worker_id,
             "selection_policy": asdict(self.selection_policy) if self.selection_policy is not None else None,
+            "profile_usage_accounts": self.profile_usage_accounts,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -89,6 +97,7 @@ class WorkerAssignmentAuthorization:
                                     data["teamlead_authority_digest"]),
                 data["worker_id"],
                 WorkerSelectionPolicy(**data["selection_policy"]) if data["selection_policy"] is not None else None,
+                tuple(tuple(item) for item in data["profile_usage_accounts"]),
             )
             if (
                 package.workpackage_id != query.order.work_package_id
@@ -97,6 +106,11 @@ class WorkerAssignmentAuthorization:
                 or binding.topic_digest != _digest({
                     "repo_id": query.order.repo_id, "workpackage": _workpackage_payload(package),
                 })
+                or len({profile for profile, _ in binding.profile_usage_accounts}) != len(binding.profile_usage_accounts)
+                or any(
+                    profile not in query.profile_ids or PROFILE_ACCOUNT_ID.fullmatch(account) is None
+                    for profile, account in binding.profile_usage_accounts
+                )
                 or binding.encode(query) != raw
             ):
                 raise ValueError

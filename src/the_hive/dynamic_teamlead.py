@@ -79,10 +79,15 @@ class DynamicTeamleadRequest:
 
 @dataclass(frozen=True, slots=True)
 class ProfileBinding:
-    """Opaque registered credential binding plus canonical Codex-Usage id."""
+    """Bind the profile directory and its quota account to a registered credential."""
 
     profile_id: str
     credential_binding_id: str
+    usage_account_id: str | None = None
+
+    @property
+    def metered_account_id(self) -> str:
+        return self.usage_account_id if self.usage_account_id is not None else self.profile_id
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +131,7 @@ def _valid_profile_binding(value: object) -> ProfileBinding:
     if type(value) is not ProfileBinding:
         _fail(DynamicTeamleadCode.PROFILE_BINDING_INVALID)
     _valid_profile_id(value.profile_id)
+    _valid_profile_id(value.metered_account_id)
     _valid_binding(value.credential_binding_id)
     return value
 
@@ -348,6 +354,7 @@ def rank_worker_account_profiles(
     if (
         len({account for account, _ in profiles}) != len(profiles)
         or len({binding.profile_id for _, binding in profiles}) != len(profiles)
+        or len({binding.metered_account_id for _, binding in profiles}) != len(profiles)
         or len({binding.credential_binding_id for _, binding in profiles}) != len(profiles)
     ):
         return ()
@@ -360,8 +367,8 @@ def rank_worker_account_profiles(
             continue
         if account.credential_binding_id != profile.credential_binding_id:
             continue
-        quota = current_account_quota(evidence, account_id=profile.profile_id, now=now)
-        authorities = tuple(item for item in evidence.pool_authorities if item.account_id == profile.profile_id)
+        quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
+        authorities = tuple(item for item in evidence.pool_authorities if item.account_id == profile.metered_account_id)
         if quota is None or len(authorities) != 1:
             continue
         authority = authorities[0]
@@ -377,7 +384,7 @@ def rank_worker_account_profiles(
         ):
             continue
         capability = find_model_invocability(
-            evidence, account_id=profile.profile_id, model_id=selected.model, runner_id="codex_cli", now=now,
+            evidence, account_id=profile.metered_account_id, model_id=selected.model, runner_id="codex_cli", now=now,
         )
         if capability is not None and _usable_model_capability(capability):
             ranked.append((quota.weekly_remaining, account_id, profile))

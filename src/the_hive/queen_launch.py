@@ -609,6 +609,26 @@ def _read_operator_home(
     return runtime, resume_source
 
 
+def _usage_account_for_profile(usage: Path, profile_id: str, uid: int) -> str:
+    from the_hive.fleet_worker_assignment_handoff import PROFILE_ACCOUNT_ID
+
+    if PROFILE_ACCOUNT_ID.fullmatch(profile_id) is None:
+        raise QueenRuntimeError("usage_profile_binding_unverified")
+    profile = usage / "profiles" / profile_id
+    before = profile.lstat()
+    if (before.st_uid, before.st_mode) != (uid, stat.S_IFDIR | 0o700):
+        raise QueenRuntimeError("usage_profile_binding_unverified")
+    metadata = _read_private_json(profile / "profile.json", owner_uid=uid)
+    if (
+        type(metadata) is not dict or metadata.get("schema_version") != 1
+        or type(metadata.get("account_id")) is not str
+        or PROFILE_ACCOUNT_ID.fullmatch(metadata["account_id"]) is None
+        or not os.path.samestat(before, profile.lstat())
+    ):
+        raise QueenRuntimeError("usage_profile_binding_unverified")
+    return metadata["account_id"]
+
+
 def _queen_usage_account(usage: Path, profile_id: str, uid: int) -> dict[str, Any]:
     record = _read_private_json(usage / "current" / f"{profile_id}.json", owner_uid=uid)
     now = datetime.now(UTC)

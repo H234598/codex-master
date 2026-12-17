@@ -285,6 +285,8 @@ def _authorize_worker_assignment(runtime: "HiveRuntime", query: WorkerAssignment
 
 def serve_authorization_child() -> int:
     """Run the existing WorkPackage and authority readers as the registered operator."""
+    from the_hive.queen_launch import _usage_account_for_profile
+    from the_hive.queen_runtime import QueenRuntimeError
     from the_hive.server import _runtime_layout, build_current_hive_runtime
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 1:
@@ -293,10 +295,21 @@ def serve_authorization_child() -> int:
     with build_current_hive_runtime(repository_roots=None, materialize_principals=False, read_only=True) as runtime:
         assignment = _authorize_worker_assignment(runtime, query)
         policies = _runtime_layout().read_attested_files(("codex-agent-classes.json", "codex-model-policy.json"))
-        raw = replace(assignment, selection_policy=WorkerSelectionPolicy(
-            policies["codex-agent-classes.json"].decode("utf-8"),
-            policies["codex-model-policy.json"].decode("utf-8"),
-        )).encode(query)
+        usage_root = Path.home() / ".local/share/codex-usage"
+        aliases = []
+        for profile in query.profile_ids:
+            try:
+                account = _usage_account_for_profile(usage_root, profile, os.geteuid())
+            except (OSError, QueenRuntimeError, ValueError):
+                continue
+            aliases.append((profile, account))
+        raw = replace(
+            assignment, profile_usage_accounts=tuple(aliases),
+            selection_policy=WorkerSelectionPolicy(
+                policies["codex-agent-classes.json"].decode("utf-8"),
+                policies["codex-model-policy.json"].decode("utf-8"),
+            ),
+        ).encode(query)
     if not 1 <= len(raw) <= MAX_HIVE_STATE_BYTES:
         raise WorkerProjectHandoffError("worker_authorization_size_invalid")
     sys.stdout.buffer.write(raw)

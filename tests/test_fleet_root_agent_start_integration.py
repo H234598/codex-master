@@ -1993,6 +1993,10 @@ def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_pat
 
     def fstat(fd):
         found = original_fstat(fd)
+        if "target" in mount and os.path.samestat(found, original_stat(mount["target"].parent)):
+            fields = list(found)
+            fields[4:6] = [0, gid]
+            return os.stat_result(fields)
         if os.getuid() == 0 and found.st_uid == 0:
             fields = list(found)
             fields[4] = uid

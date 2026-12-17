@@ -35,8 +35,10 @@ def test_worker_resolution_uses_the_central_policy_and_qualified_pool_tuples(mod
         True, None, None, None, credential_binding_id="hmac-sha256:" + digit * 64,
     ) for name, digit in (("GPT1", "a"), ("GPT2", "b")))
     snapshot = FleetSnapshotV2(2, 7, accounts, (), ())
-    profiles = tuple((account.account_id, ProfileBinding(account.account_id, account.credential_binding_id))
-                     for account in accounts)
+    profiles = (
+        ("GPT1", ProfileBinding("GPT1", accounts[0].credential_binding_id)),
+        ("GPT2", ProfileBinding("Birthe_Privat", accounts[1].credential_binding_id, "GPT2")),
+    )
     now = datetime.now(UTC)
     usage = UsageEvidenceV2(
         tuple(AccountUsageEvidenceV2(

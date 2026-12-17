@@ -4264,15 +4264,16 @@ class _RootManagedPoolSessions:
             return session.teamlead_scope
 
     def read_worker_assignment(
-        self, request: _AcceptedWorkerOrder, *, deadline_ns: int,
+        self, request: _AcceptedWorkerOrder, *, deadline_ns: int, profile_ids: tuple[str, ...] = (),
     ) -> WorkerAssignmentAuthorization:
-        query = self._worker_assignment_query(request)
+        scope = self._worker_assignment_query(request)
+        query = replace(scope, profile_ids=profile_ids)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
             )
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        if self._worker_assignment_query(request) != query:
+        if self._worker_assignment_query(request) != scope:
             _fail("root_worker_requester_unverified")
         return WorkerAssignmentAuthorization.decode(raw, query)
 
@@ -4518,7 +4519,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             ranked = rank_worker_account_profiles(
                 snapshot, evidence, available, ticket.resolution_decision, principal_id=self._principal_id, now=now,
             )
-            quotas = tuple(current_account_quota(evidence, account_id=profile.profile_id, now=now) for _, profile in ranked)
+            quotas = tuple(current_account_quota(evidence, account_id=profile.metered_account_id, now=now) for _, profile in ranked)
             if not quotas or any(quota is None for quota in quotas):
                 _fail("root_worker_pool_capacity_unavailable")
             expires = min(now + timedelta(microseconds=remaining // 1_000), *(quota.expires_at for quota in quotas))
@@ -4645,7 +4646,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                         principal_id=self._principal_id, now=now,
                     )
                     for account_id, profile in ranked:
-                        quota = current_account_quota(evidence, account_id=profile.profile_id, now=now)
+                        quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
                         if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
                             continue
                         reservation = AccountReservation(
@@ -4772,7 +4773,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 generation = snapshot.generation
             order = _WorkerHomeCommitOrder(
                 release, generation, identity, ticket.request_id, ticket.ledger_revision.value,
-                _lease_binding_reference_to_document(reference), profile.profile_id,
+                _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
             )
             with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
@@ -4888,8 +4889,17 @@ class _RootWorkerUsageProvider(_NonTransferable):
             source_id, order = request.runtime_teamlead_id, request.order
             origin, origin_pidfd = request.peer, request.pidfd
             if native_assignment:
-                approval = self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns)
-                if approval.worker_id != self._principal_id:
+                configured_aliases = {
+                    profile.profile_id: profile.metered_account_id for _, profile in self._profiles
+                    if profile.usage_account_id is not None
+                }
+
+                def read_approval() -> WorkerAssignmentAuthorization:
+                    options = {"profile_ids": tuple(sorted(configured_aliases))} if configured_aliases else {}
+                    return self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns, **options)
+
+                approval = read_approval()
+                if approval.worker_id != self._principal_id or dict(approval.profile_usage_accounts) != configured_aliases:
                     _fail("root_worker_requester_unverified")
                 teamlead = approval.teamlead
                 if resolve is None:
@@ -4948,7 +4958,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
             if native_assignment:
                 evidence, resume = resolve_current(approval.package)
-                if self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns) != approval:
+                if read_approval() != approval:
                     _fail("root_worker_requester_unverified")
                 ticket, resolution = coordinator.ledger._insert_teamlead_assignment(
                     order.request_id, order.work_package_id, approval.topic_digest,
@@ -4976,7 +4986,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 require_requester()
                 if native_assignment:
                     coordinator.ledger._require_reserved_teamlead_assignment(reserved._attempt.ticket, coordinator.teamlead)
-                    if self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns) != approval:
+                    if read_approval() != approval:
                         _fail("root_worker_requester_unverified")
                 else:
                     coordinator.ledger.require_current_teamlead_assignment(
@@ -9564,7 +9574,6 @@ def _serve_installed_regular_v1(
             ExitStack() as ingress,
         ):
             def dispatch_worker(request: _AcceptedWorkerOrder, expires: int) -> dict[str, str]:
-                approval = sessions.read_worker_assignment(request, deadline_ns=expires)
                 with registry._lease_current_snapshot() as snapshot:
                     accounts = {row.account_id: row.credential_binding_id for row in snapshot.accounts if row.enabled}
                     profiles = tuple(sorted({
@@ -9574,9 +9583,16 @@ def _serve_installed_regular_v1(
                         and row.provider == "openai_chatgpt"
                         and accounts.get(row.account_id) == row.credential_binding_id
                     }))
+                approval = sessions.read_worker_assignment(
+                    request, deadline_ns=expires, profile_ids=tuple(sorted({name for _, name, _ in profiles})),
+                )
+                aliases = dict(approval.profile_usage_accounts)
                 provider = _RootWorkerUsageProvider(
                     registry, sessions, read_usage,
-                    tuple((account, ProfileBinding(name, binding)) for account, name, binding in profiles),
+                    tuple(
+                        (account, ProfileBinding(name, binding, aliases[name]))
+                        for account, name, binding in profiles if name in aliases
+                    ),
                     approval.worker_id,
                 )
                 projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None

@@ -67,7 +67,7 @@ def resolve_worker_assignment(
     binding = json.dumps([
         snapshot.generation, usage.generation_id, policy_digest, offer.generation,
         package.workpackage_id, package.version, decision.class_id, decision.lifecycle, decision.model, decision.reasoning,
-        [(account, profile.profile_id, profile.credential_binding_id) for account, profile in accounts],
+        [(account, profile.profile_id, profile.credential_binding_id, profile.metered_account_id) for account, profile in accounts],
     ], separators=(",", ":"), ensure_ascii=False).encode("utf-8")
     generation = Generation(snapshot.generation)
     return WorkerResolutionEvidenceV2(
