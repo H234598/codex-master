@@ -18,7 +18,9 @@ from zipfile import ZipFile
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
-from the_hive.dynamic_teamlead import ProfileBinding, _eligible_account, _valid_profile_id
+from the_hive.dynamic_teamlead import (
+    ProfileBinding, _eligible_account, _valid_profile_id, registered_worker_account_profiles,
+)
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
     require_gateway_socket_peer,
@@ -71,7 +73,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     require_worker_project_start,
 )
 from the_hive.fleet_registry import (
-    MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetRuntimePrincipalV2, FleetSnapshot, FleetSnapshotV2,
+    MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetSnapshot, FleetSnapshotV2,
 )
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
@@ -1523,12 +1525,11 @@ def qualify_worker_gpt1(
         authority.registry._lease_current_snapshot() as snapshot,
         _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
     ):
-        routes = {
-            (row.account_id, row.credential_binding_id)
-            for row in snapshot.runtime_principals
-            if type(row) is FleetRuntimePrincipalV2 and row.enabled
-            and row.provider == "openai_chatgpt" and row.profile_id == "GPT1"
-        }
+        routes = [
+            (account_ref, binding)
+            for account_ref, profile_id, binding in registered_worker_account_profiles(snapshot)
+            if profile_id == "GPT1"
+        ]
         if len(routes) != 1:
             root._fail("root_worker_gpt1_backend_unverified")
         (account_ref, registered_binding), = routes

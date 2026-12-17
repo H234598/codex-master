@@ -65,6 +65,7 @@ from the_hive.dynamic_teamlead import (
     prepare_dynamic_teamlead,
     rank_registered_teamleads,
     rank_worker_account_profiles,
+    registered_worker_account_profiles,
     require_committed_home_attestation,
 )
 from the_hive.dynamic_teamlead_gateway_mcp import GatewayMCPBinding, RegularGatewayMCPBinding
@@ -9608,14 +9609,7 @@ def _serve_installed_regular_v1(
         ):
             def dispatch_worker(request: _AcceptedWorkerOrder, expires: int) -> dict[str, str]:
                 with registry._lease_current_snapshot() as snapshot:
-                    accounts = {row.account_id: row.credential_binding_id for row in snapshot.accounts if row.enabled}
-                    profiles = tuple(sorted({
-                        (row.account_id, row.profile_id, row.credential_binding_id)
-                        for row in snapshot.runtime_principals
-                        if type(row) is FleetRuntimePrincipalV2 and row.enabled
-                        and row.provider == "openai_chatgpt"
-                        and accounts.get(row.account_id) == row.credential_binding_id
-                    }))
+                    profiles = registered_worker_account_profiles(snapshot)
                 approval = sessions.read_worker_assignment(
                     request, deadline_ns=expires, profile_ids=tuple(sorted({name for _, name, _ in profiles})),
                 )
