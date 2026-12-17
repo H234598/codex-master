@@ -103,7 +103,8 @@ class HiveControlPlaneStore:
                 normalized = dict(document)
                 normalized["pool_dispatches"] = []
                 document = _validate_document(normalized)
-                self._state.replace_json_locked(_TASK9_PATH, document)
+                if not self._state._read_only:
+                    self._state.replace_json_locked(_TASK9_PATH, document)
             return _validate_document(document)
         except HiveStateError as exc:
             raise HiveStateError("control_plane_state_unavailable") from exc

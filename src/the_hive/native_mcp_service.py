@@ -160,11 +160,13 @@ def _notify_ready(*, managed: bool = False) -> None:
 
 def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
+        WORKER_AUTHORIZATION_FRAME,
         WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
         _NativeEnforcement,
         lease_worker_owner_peer,
-        receive_worker_home_request,
+        receive_worker_owner_request,
+        send_worker_authorization,
         send_worker_project_prepared,
         worker_project_socket_policy_loaded,
     )
@@ -180,24 +182,26 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
         )
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _require_live
-    from the_hive.native_worker_project_owner import borrow_operator_worktree
+    from the_hive.native_worker_project_owner import borrow_operator_worktree, read_operator_worker_assignment
 
-    borrow = partial(
-        borrow_operator_worktree, image=image, uid=account.pw_uid, gid=account.pw_gid,
-        home=account.pw_dir, user=account.pw_name,
-    )
+    operator = dict(image=image, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
+    borrow = partial(borrow_operator_worktree, **operator)
 
     def serve(connection: socket.socket) -> None:
         deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
         with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
             broker_pidfd, credentials, operation,
         ):
-            if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME):
+            if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME):
                 prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
                 return
-            order = receive_worker_home_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
+            order = receive_worker_owner_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
             require_broker = partial(_require_live, broker_pidfd)
-            if operation == WORKER_HOME_COMMIT_FRAME:
+            if operation == WORKER_AUTHORIZATION_FRAME:
+                reply = read_operator_worker_assignment(order, deadline, **operator)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_HOME_COMMIT_FRAME:
                 reply = commit_worker_home_once(
                     order, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid, operator_gid=account.pw_gid,
                     require_broker=require_broker, deadline_ns=deadline,

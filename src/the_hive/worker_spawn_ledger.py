@@ -820,10 +820,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         """Claim a direct order after binding its WorkPackage and resolver evidence."""
         from the_hive.hive.authority import AuthorityEngine
         from the_hive.hive.work_dispatcher import HiveWorkDispatcher
-        from the_hive.worker_resolution_carrier import (
-            WorkerResolutionEvidenceV2,
-            build_worker_resolution_carrier,
-        )
+        from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2
 
         if (
             type(dispatcher) is not HiveWorkDispatcher
@@ -835,7 +832,6 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         request_id = _require_text(request_id, "request_id")
         if re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
             raise SpawnDenied("invalid assignment request_id")
-        request_id = _TEAMLEAD_ASSIGNMENT_PREFIX + request_id
         package, topic_digest = dispatcher.authorize_worker_workpackage(
             authority=authority,
             teamlead_id=teamlead.principal_id,
@@ -845,6 +841,22 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         )
         if resolved_topic_digest is not None and topic_digest != resolved_topic_digest:
             raise SpawnDenied("teamlead assignment scope changed during resolution")
+        return self._insert_teamlead_assignment(
+            request_id, package.workpackage_id, topic_digest, teamlead, evidence, resume_requirement,
+        )
+
+    def _insert_teamlead_assignment(
+        self, request_id: str, work_package_id: str, topic_digest: str, teamlead: VerifiedPrincipalV2,
+        evidence: WorkerResolutionEvidenceV2, resume_requirement: bool,
+    ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
+        from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2, build_worker_resolution_carrier
+
+        if type(evidence) is not WorkerResolutionEvidenceV2:
+            raise SpawnDenied("invalid teamlead assignment authority")
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        if type(request_id) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
+            raise SpawnDenied("invalid assignment request_id")
+        request_id = _TEAMLEAD_ASSIGNMENT_PREFIX + request_id
         decision = evidence.decision
         decision_digest = canonical_resolution_decision_digest(decision)
         ticket = WorkerSpawnTicketV2(
@@ -852,7 +864,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             request_id=request_id,
             requester_principal_id=teamlead.principal_id,
             requester_authority_digest=teamlead.authority_digest,
-            work_package_id=package.workpackage_id,
+            work_package_id=work_package_id,
             topic_digest=topic_digest,
             target_class_id=decision.class_id,
             authorized_teamlead_id=teamlead.principal_id,
@@ -888,15 +900,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
 
         if type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine:
             raise SpawnDenied("invalid teamlead assignment authority")
-        ticket = self._require_ticket_value(ticket)
-        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
-        self._require_teamlead(ticket, teamlead)
-        if (
-            not ticket.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
-            or ticket.phase not in {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
-            or self.read(ticket.request_id) is not ticket
-        ):
-            raise SpawnDenied("teamlead assignment not reserved")
+        self._require_reserved_teamlead_assignment(ticket, teamlead)
         _, topic_digest = dispatcher.authorize_worker_workpackage(
             authority=authority,
             teamlead_id=teamlead.principal_id,
@@ -906,6 +910,17 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         )
         if topic_digest != ticket.topic_digest:
             raise SpawnDenied("teamlead assignment scope changed")
+
+    def _require_reserved_teamlead_assignment(self, ticket: WorkerSpawnTicketV2, teamlead: VerifiedPrincipalV2) -> None:
+        ticket = self._require_ticket_value(ticket)
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        self._require_teamlead(ticket, teamlead)
+        if (
+            not ticket.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
+            or ticket.phase not in {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
+            or self.read(ticket.request_id) is not ticket
+        ):
+            raise SpawnDenied("teamlead assignment not reserved")
 
     def _insert_initial(self, ticket: WorkerSpawnTicketV2) -> None:
         if ticket.target_class_id not in self._delegable_class_ids:

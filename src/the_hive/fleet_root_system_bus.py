@@ -277,14 +277,17 @@ from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_P
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2, WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
+    WORKER_AUTHORIZATION_FRAME,
     WORKER_HOME_CLEANUP_FRAME,
     WORKER_HOME_COMMIT_FRAME,
     WorkerProjectHandoff,
     _require_project_owner_peer,
     receive_worker_project_prepared,
-    send_worker_home_request,
+    receive_worker_authorization,
+    send_worker_owner_request,
     send_worker_project_handoff,
 )
+from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization, WorkerAssignmentQuery
 from the_hive.fleet_worker_order_ingress import (
     WORKER_ORDER_SOCKET, WORKER_ORDER_SOCKET_CONTEXT, send_worker_order_result,
 )
@@ -4153,6 +4156,25 @@ class _RootManagedPoolSessions:
                 _fail("root_worker_requester_unverified")
             return session.teamlead_scope
 
+    def read_worker_assignment(
+        self, request: _AcceptedWorkerOrder, *, deadline_ns: int,
+    ) -> WorkerAssignmentAuthorization:
+        if type(request) is not _AcceptedWorkerOrder or request.owner is not self:
+            _fail("root_worker_requester_unverified")
+        source_id, order = request.runtime_teamlead_id, request.order
+        scope = self.require_teamlead_origin(source_id, request.peer, request.pidfd)
+        if scope is None or scope[0] != order.repo_id:
+            _fail("root_worker_requester_unverified")
+        query = WorkerAssignmentQuery(order, source_id, scope[1])
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_AUTHORIZATION_FRAME, query.encode(), deadline_ns=deadline_ns,
+            )
+            raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        if self.require_teamlead_origin(source_id, request.peer, request.pidfd) != scope:
+            _fail("root_worker_requester_unverified")
+        return WorkerAssignmentAuthorization.decode(raw, query)
+
     def adopt(
         self,
         account_id: str,
@@ -4536,7 +4558,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
             with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
-                send_worker_home_request(
+                send_worker_owner_request(
                     connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, order.encode(), deadline_ns=deadline_ns,
                 )
                 raw = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
@@ -4577,7 +4599,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             raw = _WorkerHomeCleanupOrder(release, ticket.ledger_revision.value, committed).encode()
             cleanup_deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
             with _lease_worker_project_receiver(deadline_ns=cleanup_deadline) as (connection, owner_pidfd):
-                send_worker_home_request(
+                send_worker_owner_request(
                     connection, owner_pidfd, WORKER_HOME_CLEANUP_FRAME, raw, deadline_ns=cleanup_deadline,
                 )
                 reply = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=cleanup_deadline)
@@ -4599,7 +4621,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         self, teamlead: VerifiedPrincipalV2 | None = None, *,
         request_socket: socket.socket | None = None, accepted_order: _AcceptedWorkerOrder | None = None,
         deadline_ns: int,
-        dispatcher: HiveWorkDispatcher, authority: AuthorityEngine,
+        dispatcher: HiveWorkDispatcher | None = None, authority: AuthorityEngine | None = None,
         resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
         delegable_classes: frozenset[str],
         issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
@@ -4615,6 +4637,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         runtime_teamlead_id: str | None = None,
     ) -> dict[str, str]:
         """Check the order's socket before claiming or reserving any Worker resources."""
+        native_assignment = teamlead is None and dispatcher is None and authority is None
         if (
             not all(map(callable, (resolve, prepare, launch, bind_use, finish_use)))
             or (request_socket is None) == (accepted_order is None)
@@ -4623,7 +4646,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             ))
             or (teamlead is None and (
                 (runtime_teamlead_id is not None and not isinstance(runtime_teamlead_id, str))
-                or type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine
+                or (not native_assignment and (type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine))
             ))
         ):
             _fail("root_worker_project_start_unverified")
@@ -4641,7 +4664,12 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 _fail("root_worker_requester_unverified")
             source_id, order = request.runtime_teamlead_id, request.order
             origin, origin_pidfd = request.peer, request.pidfd
-            if dispatched:
+            if native_assignment:
+                approval = self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns)
+                if approval.worker_id != self._principal_id:
+                    _fail("root_worker_requester_unverified")
+                teamlead = approval.teamlead
+            elif dispatched:
                 scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
                 workpackage = dispatcher.leadership_workpackage(
                     workpackage_id=order.work_package_id, expected_version=order.expected_version,
@@ -4653,6 +4681,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if not dispatched:
                     if current_scope is not None:
                         _fail("root_worker_requester_unverified")
+                elif native_assignment:
+                    self._require_worker_teamlead_enabled(source_id)
                 elif (
                     self._worker_dispatch_teamlead(source_id, authority, order, workpackage, current_scope) != teamlead
                 ):
@@ -4669,10 +4699,19 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 require_requester()
                 return result
 
-            ticket, resolution = coordinator.ledger.claim_teamlead_order(
-                order, dispatcher=dispatcher, authority=authority, teamlead=coordinator.teamlead,
-                resolve=resolve_current,
-            )
+            if native_assignment:
+                evidence, resume = resolve_current(approval.package)
+                if self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns) != approval:
+                    _fail("root_worker_requester_unverified")
+                ticket, resolution = coordinator.ledger._insert_teamlead_assignment(
+                    order.request_id, order.work_package_id, approval.topic_digest,
+                    coordinator.teamlead, evidence, resume,
+                )
+            else:
+                ticket, resolution = coordinator.ledger.claim_teamlead_order(
+                    order, dispatcher=dispatcher, authority=authority, teamlead=coordinator.teamlead,
+                    resolve=resolve_current,
+                )
             try:
                 require_requester()
             except (RootSystemBusError, OSError, ValueError) as exc:
@@ -4688,20 +4727,22 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
             def require_current_order() -> None:
                 require_requester()
-                coordinator.ledger.require_current_teamlead_assignment(
-                    reserved._attempt.ticket, dispatcher=dispatcher, authority=authority,
-                    repo_id=order.repo_id, expected_version=order.expected_version, teamlead=coordinator.teamlead,
-                )
+                if native_assignment:
+                    coordinator.ledger._require_reserved_teamlead_assignment(reserved._attempt.ticket, coordinator.teamlead)
+                    if self._sessions.read_worker_assignment(request, deadline_ns=deadline_ns) != approval:
+                        _fail("root_worker_requester_unverified")
+                else:
+                    coordinator.ledger.require_current_teamlead_assignment(
+                        reserved._attempt.ticket, dispatcher=dispatcher, authority=authority,
+                        repo_id=order.repo_id, expected_version=order.expected_version, teamlead=coordinator.teamlead,
+                    )
 
             return self._start_reserved_worker(
                 coordinator, reserved, origin, origin_pidfd, require_requester=require_current_order,
                 prepare=prepare, launch=launch, bind_use=bind_use, finish_use=finish_use,
             )
 
-    def _worker_dispatch_teamlead(
-        self, runtime_teamlead_id: str, authority: AuthorityEngine,
-        order: TeamleadWorkerOrder, workpackage: WorkPackage, scope: tuple[str, str] | None,
-    ) -> VerifiedPrincipalV2:
+    def _require_worker_teamlead_enabled(self, runtime_teamlead_id: str) -> None:
         with self._registry._lease_current_snapshot() as snapshot:
             row = next(
                 (item for item in snapshot.runtime_principals if type(item) is FleetRuntimePrincipalV2
@@ -4710,8 +4751,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
             if row is None or row.enabled is not True or row.class_id != "teamleiterin":
                 _fail("root_worker_requester_unverified")
+
+    def _worker_dispatch_teamlead(
+        self, runtime_teamlead_id: str, authority: AuthorityEngine,
+        order: TeamleadWorkerOrder, workpackage: WorkPackage, scope: tuple[str, str] | None,
+    ) -> VerifiedPrincipalV2:
+        self._require_worker_teamlead_enabled(runtime_teamlead_id)
         try:
-            principal, authority_digest = authority.context.principals.require_native_worker_teamlead(
+            principal, authority_digest, _ = authority.context.principals.require_native_worker_teamlead(
                 principal_id=workpackage.owner_teamlead_principal_id, runtime_teamlead_id=runtime_teamlead_id,
                 repo_id=order.repo_id, dispatch_id=workpackage.dispatch_id, worker_id=self._principal_id,
             )

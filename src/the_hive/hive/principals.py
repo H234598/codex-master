@@ -371,8 +371,8 @@ class PrincipalRegistry:
             return record.principals()
 
     def require_native_worker_teamlead(
-        self, *, principal_id: str, runtime_teamlead_id: str, repo_id: str, dispatch_id: str, worker_id: str,
-    ) -> tuple[Principal, str]:
+        self, *, principal_id: str, runtime_teamlead_id: str, repo_id: str, dispatch_id: str, worker_id: str | None = None,
+    ) -> tuple[Principal, str, str]:
         """Resolve the scoped lead that can issue an order from this existing Pool principal."""
         with self._transaction():
             record = self._native_assignments.get(dispatch_id)
@@ -381,13 +381,13 @@ class PrincipalRegistry:
                 or record.runtime_teamlead_id is None
                 or record.runtime_teamlead_id != runtime_teamlead_id
                 or record.repo_id != repo_id
-                or record.agent_id != worker_id
+                or (worker_id is not None and record.agent_id != worker_id)
                 or record.ids[0] != principal_id
             ):
                 raise PrincipalError("native_worker_teamlead_unbound")
             principal = self._resolve_principal(principal_id)
             payload = json.dumps(asdict(record), sort_keys=True, separators=(",", ":")).encode("utf-8")
-            return principal, "sha256:" + sha256(payload).hexdigest()
+            return principal, "sha256:" + sha256(payload).hexdigest(), record.agent_id
 
     def assignment_dispatch(self, principal_id: str) -> str | None:
         with self._transaction():

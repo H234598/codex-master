@@ -15,6 +15,7 @@ from struct import Struct, iter_unpack
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live, _send, _wait
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.fleet_home_broker_seqpacket import _ConnectedSeqpacketSocketOptions, _SeqpacketEnforcementOperations
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
 from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore, _required_text
@@ -26,6 +27,9 @@ _MAX_HOME_BYTES = 8192
 _HOME_FRAME = b"H"
 WORKER_HOME_COMMIT_FRAME = b"C"
 WORKER_HOME_CLEANUP_FRAME = b"D"
+WORKER_AUTHORIZATION_FRAME = b"A"
+_OWNER_REQUEST_FRAMES = (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME)
+_AUTHORIZATION_SIZE = Struct("!I")
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
 ROOT_WORKER_PROJECT_SOCKET = Path("/run/the-hive/worker-project-owner.sock")
@@ -210,20 +214,20 @@ def lease_worker_owner_peer(
         yield broker_pidfd, credentials, operation
 
 
-def receive_worker_home_request(
+def receive_worker_owner_request(
     connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], operation: bytes, *,
     deadline_ns: int,
 ) -> bytes:
     raw = _receive_peer_packet(connection, credentials, broker_pidfd, deadline_ns, limit=_MAX_HOME_BYTES + 1)
-    if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME) or not raw.startswith(operation):
+    if operation not in _OWNER_REQUEST_FRAMES or not raw.startswith(operation):
         raise WorkerProjectHandoffError("worker_project_handoff_invalid")
     return raw[1:]
 
 
-def send_worker_home_request(
+def send_worker_owner_request(
     connection: socket.socket, receiver_pidfd: int, operation: bytes, payload: bytes, *, deadline_ns: int,
 ) -> None:
-    if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME) or not 1 <= len(payload) <= _MAX_HOME_BYTES:
+    if operation not in _OWNER_REQUEST_FRAMES or not 1 <= len(payload) <= _MAX_HOME_BYTES:
         raise WorkerProjectHandoffError("worker_project_handoff_invalid")
     _require_project_owner_peer(connection)
     with _hold_socket_peer_pidfd(connection) as owner_pidfd:
@@ -231,6 +235,38 @@ def send_worker_home_request(
             raise WorkerProjectHandoffError("worker_project_owner_unverified")
         _send(connection, owner_pidfd, operation + payload, deadline_ns)
 
+
+def send_worker_authorization(
+    connection: socket.socket, broker_pidfd: int, payload: bytes, *, deadline_ns: int,
+) -> None:
+    if not 1 <= len(payload) <= MAX_HIVE_STATE_BYTES:
+        raise WorkerProjectHandoffError("worker_authorization_size_invalid")
+    _send(connection, broker_pidfd, _AUTHORIZATION_SIZE.pack(len(payload)), deadline_ns)
+    for offset in range(0, len(payload), _PERMISSION_CHUNK_BYTES):
+        _send(connection, broker_pidfd, payload[offset:offset + _PERMISSION_CHUNK_BYTES], deadline_ns)
+
+
+def receive_worker_authorization(connection: socket.socket, receiver_pidfd: int, *, deadline_ns: int) -> bytes:
+    _require_project_owner_peer(connection)
+    with _hold_socket_peer_pidfd(connection) as owner_pidfd:
+        if pidfs_identity(owner_pidfd) != pidfs_identity(receiver_pidfd):
+            raise WorkerProjectHandoffError("worker_project_owner_unverified")
+
+        def receive(size: int) -> bytes:
+            _wait(connection, owner_pidfd, select.POLLIN, deadline_ns)
+            raw, controls, flags, _ = connection.recvmsg(size, 0, socket.MSG_DONTWAIT)
+            if len(raw) != size or controls or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+                raise WorkerProjectHandoffError("worker_authorization_invalid")
+            return raw
+
+        (size,) = _AUTHORIZATION_SIZE.unpack(receive(_AUTHORIZATION_SIZE.size))
+        if not 1 <= size <= MAX_HIVE_STATE_BYTES:
+            raise WorkerProjectHandoffError("worker_authorization_size_invalid")
+        raw = bytearray()
+        while len(raw) < size:
+            raw.extend(receive(min(size - len(raw), _PERMISSION_CHUNK_BYTES)))
+        _require_live(owner_pidfd)
+        return bytes(raw)
 
 @contextmanager
 def _lease_project_packet(

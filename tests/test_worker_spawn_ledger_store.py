@@ -89,6 +89,28 @@ def _next(state, **changes):
     )
 
 
+def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from the_hive import fleet_worker_project_handoff as wire
+
+    left, right = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+    owner = os.pidfd_open(os.getpid())
+    deadline = monotonic_ns() + 2_000_000_000
+    body = b"workpackage authorization" * 8000
+    monkeypatch.setattr(wire, "_require_project_owner_peer", lambda _: None)
+    try:
+        with left, right, ThreadPoolExecutor(max_workers=1) as pool:
+            transfer = pool.submit(wire.send_worker_authorization, left, owner, body, deadline_ns=deadline)
+            assert wire.receive_worker_authorization(right, owner, deadline_ns=deadline) == body
+            transfer.result(timeout=1)
+            left.send(wire._AUTHORIZATION_SIZE.pack(4))
+            left.send(b"wrong packet size")
+            with pytest.raises(wire.WorkerProjectHandoffError, match="worker_authorization_invalid"):
+                wire.receive_worker_authorization(right, owner, deadline_ns=deadline)
+    finally:
+        os.close(owner)
+
+
 def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
     from test_fleet_control_release_v2 import SPEC
 
@@ -158,7 +180,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             assert operation == boot.root.WORKER_HOME_COMMIT_FRAME
             assert boot._WorkerHomeCommitOrder.decode(payload) == order
 
-        monkeypatch.setattr(boot.root, "send_worker_home_request", send)
+        monkeypatch.setattr(boot.root, "send_worker_owner_request", send)
         home = boot.root.DirectoryIdentity(2, 3, 0o40700)
         auth = boot._StagedV1CanaryAuth(profile, home, identity.mcs_pair, "c" * 64, "d" * 64)
         fid = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
@@ -705,12 +727,14 @@ def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch)
 @pytest.mark.parametrize("capacity_mode", (
     "verified", "stale", "replayed_fence", "missing_ledger",
     "runtime_mapped", "runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping",
+    "runtime_native_owner", "runtime_native_changed",
 ))
 def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
     from datetime import timedelta
 
     from test_hive_work_dispatcher import _task9_dispatcher, _worker_assignment_authority, _workpackage
     from the_hive import fleet_root_system_bus as root
+    from the_hive import native_worker_project_owner as native_owner
     from the_hive.fleet_registry import FleetRuntimePrincipalV2, RunnerKind
     from the_hive.hive.work_dispatcher import _workpackage_payload
     from the_hive.runtime_account_allocator import CapacityEvidence
@@ -782,6 +806,22 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         yield root._AcceptedWorkerOrder(order, principal, peer, 12, sessions)
 
     sessions = SimpleNamespace(lease_worker_order=lease_order, require_teamlead_origin=require_teamlead)
+    if capacity_mode in ("runtime_native_owner", "runtime_native_changed"):
+        runtime = SimpleNamespace(state=control._state, principals=authority.context.principals, authority=authority)
+        responses = []
+
+        def send_owner_query(_channel, _pidfd, operation, payload, *, deadline_ns):
+            assert operation == root.WORKER_AUTHORIZATION_FRAME
+            query = root.WorkerAssignmentQuery.decode(payload)
+            response = native_owner._authorize_worker_assignment(runtime, query)
+            if capacity_mode == "runtime_native_changed" and responses:
+                response = replace(response, worker_id="dw-" + "8" * 32)
+            responses.append(response.encode(query))
+
+        monkeypatch.setattr(root, "_lease_worker_project_receiver", lambda **_: nullcontext(("native-channel", 17)))
+        monkeypatch.setattr(root, "send_worker_owner_request", send_owner_query)
+        monkeypatch.setattr(root, "receive_worker_authorization", lambda *_args, **_kw: responses[-1])
+        sessions.read_worker_assignment = root._RootManagedPoolSessions.read_worker_assignment.__get__(sessions)
     provider = root._RootWorkerUsageProvider(
         registry, sessions, lambda: pytest.fail("unexpected Usage read"), (), harness.port.principal_id,
     )
@@ -829,7 +869,9 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             authority=authority, resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
         )
-        if capacity_mode == "runtime_mapped":
+        if capacity_mode in ("runtime_mapped", "runtime_native_owner", "runtime_native_changed"):
+            if capacity_mode != "runtime_mapped":
+                del options["dispatcher"], options["authority"]
             with sessions.lease_worker_order(request_socket, source, deadline_ns=500) as accepted:
                 return provider.start_worker(accepted_order=accepted, **options)
         return provider.start_worker(actor, request_socket=request_socket, runtime_teamlead_id=source, **options)
@@ -840,7 +882,9 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             start()
         assert not (state_root / _LEDGER).exists()
         return
-    if capacity_mode in ("runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping"):
+    if capacity_mode in (
+        "runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping", "runtime_native_changed",
+    ):
         with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
             start()
         assert not _store(state_root).read().tickets
@@ -852,7 +896,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     assert ticket.phase is SpawnPhase.DENIED
     assert ticket.claimed_by_principal_id == package.owner_teamlead_principal_id
     assert registry.load() == initial
-    reached_pool = capacity_mode in ("verified", "runtime_mapped")
+    reached_pool = capacity_mode in ("verified", "runtime_mapped", "runtime_native_owner")
     assert len(reservations) == (1 if reached_pool else 0)
     assert (provider._ticket is not None) == reached_pool
 

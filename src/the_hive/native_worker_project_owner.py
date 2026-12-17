@@ -10,12 +10,19 @@ from struct import pack
 import subprocess
 import sys
 from time import monotonic_ns
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from the_hive.hive.runtime import HiveRuntime
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live
+from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization, WorkerAssignmentQuery
 from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, WorkerProjectHandoffError, lease_project_peer_fd,
 )
 from the_hive.native_mcp_child_launcher import _stop_worker
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
+from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2
 from the_hive.worktree_lifecycle import (
     UseLease, WorktreeLifecycleStore, _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload,
 )
@@ -26,6 +33,79 @@ _CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from the_hive.native_worker_project_owner import serve_child; raise SystemExit(serve_child())"
 )
+_AUTHORIZATION_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "from the_hive.native_worker_project_owner import serve_authorization_child; "
+    "raise SystemExit(serve_authorization_child())"
+)
+
+
+def _authorize_worker_assignment(runtime: "HiveRuntime", query: WorkerAssignmentQuery) -> WorkerAssignmentAuthorization:
+    from the_hive.hive.control_plane_store import HiveControlPlaneStore
+    from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+
+    order = query.order
+    with runtime.state.locked():
+        dispatcher = HiveWorkDispatcher(HiveControlPlaneStore(runtime.state))
+        package = dispatcher.leadership_workpackage(
+            workpackage_id=order.work_package_id, expected_version=order.expected_version,
+        )
+        principal, authority_digest, worker_id = runtime.principals.require_native_worker_teamlead(
+            principal_id=package.owner_teamlead_principal_id, runtime_teamlead_id=query.runtime_teamlead_id,
+            repo_id=order.repo_id, dispatch_id=package.dispatch_id,
+        )
+        if principal.parent_principal_id != query.queen_id:
+            raise WorkerProjectHandoffError("worker_assignment_queen_unverified")
+        approved, topic_digest = dispatcher.authorize_worker_workpackage(
+            authority=runtime.authority, teamlead_id=principal.principal_id, repo_id=order.repo_id,
+            workpackage_id=order.work_package_id, expected_version=order.expected_version,
+        )
+        if approved != package:
+            raise WorkerProjectHandoffError("worker_assignment_changed")
+        return WorkerAssignmentAuthorization(
+            approved, topic_digest,
+            VerifiedPrincipalV2(principal.principal_id, PrincipalRole.TEAMLEADER, authority_digest), worker_id,
+        )
+
+
+def serve_authorization_child() -> int:
+    """Run the existing WorkPackage and authority readers as the registered operator."""
+    from the_hive.server import build_current_hive_runtime
+
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 1:
+        raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
+    query = WorkerAssignmentQuery.decode(sys.stdin.buffer.read(8193))
+    with build_current_hive_runtime(repository_roots=None, materialize_principals=False, read_only=True) as runtime:
+        raw = _authorize_worker_assignment(runtime, query).encode(query)
+    if not 1 <= len(raw) <= MAX_HIVE_STATE_BYTES:
+        raise WorkerProjectHandoffError("worker_authorization_size_invalid")
+    sys.stdout.buffer.write(raw)
+    return 0
+
+
+def read_operator_worker_assignment(
+    payload: bytes, deadline_ns: int, *, image: Path, uid: int, gid: int, home: str, user: str,
+) -> bytes:
+    if (
+        os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute()
+        or type(uid) is not int or uid <= 0 or type(gid) is not int or gid <= 0
+    ):
+        raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
+    query = WorkerAssignmentQuery.decode(payload)
+    remaining = deadline_ns - monotonic_ns()
+    if remaining <= 0:
+        raise WorkerProjectHandoffError("worker_assignment_owner_deadline")
+    child = subprocess.run(
+        [sys.executable, "-I", "-B", "-c", _AUTHORIZATION_CHILD, str(image / "src")],
+        user=uid, group=gid, extra_groups=(), cwd="/",
+        env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        timeout=remaining / 1e9, check=False,
+    )
+    if child.returncode != 0:
+        raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
+    WorkerAssignmentAuthorization.decode(child.stdout, query)
+    return child.stdout
 
 
 def _encode_lease(lease: UseLease) -> bytes:

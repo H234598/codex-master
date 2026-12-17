@@ -1167,7 +1167,7 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
             scoped.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
             scoped.setattr(boot.root, "_pid1_now", lambda _deadline: 1)
             scoped.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
-            scoped.setattr(boot.root, "send_worker_home_request", send)
+            scoped.setattr(boot.root, "send_worker_owner_request", send)
             scoped.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: observed_reply)
             remote = provider.worker_home_port(
                 harness.ledger, release=SPEC, require_current_slot=require_slot, deadline_ns=100,

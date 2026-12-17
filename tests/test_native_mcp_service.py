@@ -52,7 +52,8 @@ class NativeMcpServiceTests(unittest.TestCase):
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
         for operation, with_descriptor in product(
-            (wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME), (False, True),
+            (wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME, wire.WORKER_AUTHORIZATION_FRAME),
+            (False, True),
         ):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with (
@@ -64,6 +65,8 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_v1_boot_owner, "commit_worker_home_once", return_value=b"committed") as commit,
                 patch.object(fleet_v1_boot_owner, "cleanup_worker_home_once", return_value=b"discarded") as cleanup,
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
+                patch("the_hive.native_worker_project_owner.read_operator_worker_assignment",
+                      return_value=b"authorized") as authorize,
             ):
                 receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
@@ -74,6 +77,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                         handler(receiver)
                     commit.assert_not_called()
                     cleanup.assert_not_called()
+                    authorize.assert_not_called()
                 else:
                     sender.send(frame)
                     handler(receiver)
@@ -83,10 +87,17 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(commit.call_args.kwargs["operator_home"], Path(account.pw_dir))
                         self.assertEqual(commit.call_args.kwargs["operator_uid"], account.pw_uid)
                         cleanup.assert_not_called()
-                    else:
+                    elif operation == wire.WORKER_HOME_CLEANUP_FRAME:
                         self.assertEqual(sender.recv(32), b"discarded")
                         self.assertEqual(cleanup.call_args.args, (b"order",))
                         commit.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(10))
+                        self.assertEqual(sender.recv(32), b"authorized")
+                        self.assertEqual(authorize.call_args.args[0], b"order")
+                        self.assertEqual(authorize.call_args.kwargs["uid"], account.pw_uid)
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
                 project.assert_not_called()
 
     def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):

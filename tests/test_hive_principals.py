@@ -220,9 +220,9 @@ def test_native_worker_teamlead_is_bound_to_the_registered_pool_and_dispatch(tmp
         "dispatch_id": "dispatch-worker", "worker_id": worker,
     }
     reopened = PrincipalRegistry(state)
-    resolved, digest = reopened.require_native_worker_teamlead(**args)
-    assert resolved == lead
-    assert owner.require_native_worker_teamlead(**args) == (lead, digest)
+    resolved, digest, worker_id = reopened.require_native_worker_teamlead(**args)
+    assert (resolved, worker_id) == (lead, worker)
+    assert owner.require_native_worker_teamlead(**args) == (lead, digest, worker)
     assert reopened.list() == owner.list()
     assert lead not in owner.list()
     for drift in (
