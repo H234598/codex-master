@@ -4062,6 +4062,17 @@ class _RootManagedPoolSessions:
         with self._lock:
             return not self._closing and self._reservations.get(account_id) is reservation
 
+    def free_worker_profiles(
+        self, profiles: tuple[tuple[str, ProfileBinding], ...],
+    ) -> tuple[tuple[str, ProfileBinding], ...]:
+        with self._lock:
+            if self._closing:
+                return ()
+            return tuple(
+                (account_id, profile) for account_id, profile in profiles
+                if account_id not in self._reservations and account_id not in self._watchers
+            )
+
     @contextmanager
     def lease_worker_order(
         self, connection: socket.socket, teamlead_id: str | None, *, deadline_ns: int,
@@ -4622,8 +4633,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
         request_socket: socket.socket | None = None, accepted_order: _AcceptedWorkerOrder | None = None,
         deadline_ns: int,
         dispatcher: HiveWorkDispatcher | None = None, authority: AuthorityEngine | None = None,
-        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
-        delegable_classes: frozenset[str],
+        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]] | None = None,
+        delegable_classes: frozenset[str] | None = None,
         issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
         projection: _DynamicWorkerProjectionPortV1,
         home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
@@ -4639,7 +4650,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
         """Check the order's socket before claiming or reserving any Worker resources."""
         native_assignment = teamlead is None and dispatcher is None and authority is None
         if (
-            not all(map(callable, (resolve, prepare, launch, bind_use, finish_use)))
+            not all(map(callable, (prepare, launch, bind_use, finish_use)))
+            or (not callable(resolve) and not (native_assignment and resolve is None))
+            or (type(delegable_classes) is not frozenset and not (native_assignment and resolve is None and delegable_classes is None))
             or (request_socket is None) == (accepted_order is None)
             or (teamlead is not None and (
                 type(teamlead) is not VerifiedPrincipalV2 or runtime_teamlead_id is not None
@@ -4669,6 +4682,24 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if approval.worker_id != self._principal_id:
                     _fail("root_worker_requester_unverified")
                 teamlead = approval.teamlead
+                if resolve is None:
+                    from the_hive.worker_model_resolution import load_worker_selection_policy, resolve_worker_assignment
+
+                    policy = approval.selection_policy
+                    if policy is None:
+                        _fail("root_worker_selection_policy_unavailable")
+                    classes, models = load_worker_selection_policy(policy)
+                    if delegable_classes is not None:
+                        classes = tuple(item for item in classes if item.class_id in delegable_classes)
+                    delegable_classes = frozenset(item.class_id for item in classes)
+
+                    def resolve(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
+                        with self._registry._lease_current_snapshot() as snapshot:
+                            return resolve_worker_assignment(
+                                package, policy, classes, models, snapshot, self._read_usage(),
+                                self._sessions.free_worker_profiles(self._profiles),
+                                principal_id=self._principal_id, now=datetime.now(UTC),
+                            ), False
             elif dispatched:
                 scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
                 workpackage = dispatcher.leadership_workpackage(
@@ -4916,6 +4947,13 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 or type(permissions) is not WorkerPermissionReceipt
             ):
                 raise RootSystemBusError("root_worker_account_binding_unverified")
+            with self._registry._lease_current_snapshot() as snapshot:
+                eligible = rank_worker_account_profiles(
+                    snapshot, self._read_usage(), self._profiles, worker.resolution_evidence.decision,
+                    principal_id=self._principal_id, now=datetime.now(UTC),
+                )
+                if (binding.account_id, binding.profile) not in eligible:
+                    _fail("root_worker_model_evidence_changed")
             yield _PreparedRootWorkerSelection(
                 worker, registry_generation, permissions, binding.profile, reference,
             ), binding

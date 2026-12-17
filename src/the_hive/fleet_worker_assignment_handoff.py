@@ -1,6 +1,6 @@
 """Read a scoped Worker assignment through the registered Native owner."""
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 import re
@@ -45,11 +45,26 @@ class WorkerAssignmentQuery:
 
 
 @dataclass(frozen=True, slots=True, repr=False)
+class WorkerSelectionPolicy:
+    classes_json: str
+    models_json: str
+
+    def __post_init__(self) -> None:
+        if not all(type(raw) is str and raw for raw in (self.classes_json, self.models_json)):
+            raise ValueError("invalid Worker selection policy")
+
+    def digest(self) -> str:
+        raw = json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        return "sha256:" + sha256(raw).hexdigest()
+
+
+@dataclass(frozen=True, slots=True, repr=False)
 class WorkerAssignmentAuthorization:
     package: WorkPackage
     topic_digest: str
     teamlead: VerifiedPrincipalV2
     worker_id: str
+    selection_policy: WorkerSelectionPolicy | None = None
 
     def encode(self, query: WorkerAssignmentQuery) -> bytes:
         return json.dumps({
@@ -58,6 +73,7 @@ class WorkerAssignmentAuthorization:
             "topic_digest": self.topic_digest,
             "teamlead_authority_digest": self.teamlead.authority_digest,
             "worker_id": self.worker_id,
+            "selection_policy": asdict(self.selection_policy) if self.selection_policy is not None else None,
         }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -72,6 +88,7 @@ class WorkerAssignmentAuthorization:
                 VerifiedPrincipalV2(package.owner_teamlead_principal_id, PrincipalRole.TEAMLEADER,
                                     data["teamlead_authority_digest"]),
                 data["worker_id"],
+                WorkerSelectionPolicy(**data["selection_policy"]) if data["selection_policy"] is not None else None,
             )
             if (
                 package.workpackage_id != query.order.work_package_id

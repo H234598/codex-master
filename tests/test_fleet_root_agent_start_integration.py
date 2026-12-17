@@ -2081,6 +2081,15 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                 assert root_selection.permissions == pin
                 assert root_selection.profile == owner.profile
                 assert root_selection.profile.profile_id == "GPT2"
+            with monkeypatch.context() as scoped:
+                scoped.setattr(provider, "_read_usage", lambda: replace(
+                    evidence, model_invocability=replace(evidence.model_invocability, status="stale"),
+                ))
+                with (
+                    pytest.raises(system_bus.RootSystemBusError, match="root_worker_model_evidence_changed"),
+                    provider.lease_worker_selection(allocator, lease, receipt, worker, snapshot.generation, pin),
+                ):
+                    pytest.fail("stale model evidence reached Root launch")
             with (
                 pytest.raises(system_bus.RootSystemBusError, match="root_worker_account_binding_unverified"),
                 provider.lease_worker_selection(allocator, lease, receipt, older_binding, snapshot.generation, pin),

@@ -372,8 +372,9 @@ def _clamp_reasoning(
     class_policy: AgentClassPolicy,
     default_reasoning: str,
     reasons: list[str],
+    admitted_reasoning: tuple[str, ...] | None = None,
 ) -> str:
-    allowed = _allowed_reasoning_levels(model, class_policy)
+    allowed = _allowed_reasoning_levels(model, class_policy) if admitted_reasoning is None else admitted_reasoning
     if not allowed:
         raise ValueError("no_compatible_reasoning_level")
     if requested not in REASONING_RANK:
@@ -425,10 +426,23 @@ def resolve_agent_selection(
     classes: Iterable[AgentClassPolicy],
     models: Iterable[ModelPolicy],
     available_models: set[str] | frozenset[str],
+    admitted_options: frozenset[SelectionOption] | None = None,
 ) -> ResolutionDecision:
     """Resolve one valid selection. Callers must not reapply defaults."""
 
     class_values = tuple(classes)
+    if admitted_options is not None:
+        requested = LIFECYCLE_ALIASES.get(request.requested_lifecycle, request.requested_lifecycle)
+        class_values = tuple(
+            item for item in class_values
+            if any(
+                option.class_id == item.class_id
+                and option.lifecycle == (
+                    requested if requested in item.allowed_lifecycles else item.default_lifecycle
+                )
+                for option in admitted_options
+            )
+        )
     source_models = tuple(models)
     if is_disallowed_model(request.requested_model) or any(
         item.model_id == request.requested_model and item.family in {"spark", "terra"}
@@ -471,6 +485,15 @@ def resolve_agent_selection(
         lifecycle = class_policy.default_lifecycle
         reasons.append("requested_lifecycle_outside_class")
 
+    def eligible_efforts(model: ModelPolicy) -> tuple[str, ...]:
+        supported = _allowed_reasoning_levels(model, class_policy)
+        if admitted_options is None:
+            return supported
+        return tuple(
+            effort for effort in supported
+            if SelectionOption(class_policy.class_id, lifecycle, model.model_id, effort) in admitted_options
+        )
+
     by_id = {item.model_id: item for item in model_values}
     requested_model = by_id.get(request.requested_model or "")
     if (
@@ -481,6 +504,7 @@ def resolve_agent_selection(
             or not _model_allowed_for_class(requested_model, class_policy)
             or requested_model.model_id not in available_models
             or not _model_supports_task(requested_model, request)
+            or (admitted_options is not None and not eligible_efforts(requested_model))
         )
     ):
         raise ValueError("leadership_explicit_tuple_required")
@@ -496,7 +520,8 @@ def resolve_agent_selection(
     if (
         not is_explicit_leadership
         and requested_model is not None
-        and requested_model.model_id not in available_models
+        and (requested_model.model_id not in available_models
+             or (admitted_options is not None and not eligible_efforts(requested_model)))
     ):
         reasons.append("requested_model_unavailable")
         requested_model = None
@@ -535,6 +560,7 @@ def resolve_agent_selection(
             and item.rank >= minimum_rank
             and gpt_model_family(item.model_id) != "astra"
             and _model_supports_task(item, request)
+            and (admitted_options is None or eligible_efforts(item))
         ),
         key=lambda item: item.rank,
     )
@@ -554,7 +580,7 @@ def resolve_agent_selection(
             (
                 candidate
                 for candidate in candidates
-                if _allowed_reasoning_levels(candidate, class_policy)
+                if eligible_efforts(candidate)
             ),
             candidates[0],
         )
@@ -573,12 +599,12 @@ def resolve_agent_selection(
             (
                 candidate for candidate in candidates
                 if candidate.family == model.family
-                and _allowed_reasoning_levels(candidate, class_policy)
+                and eligible_efforts(candidate)
             ),
             key=lambda candidate: (
                 any(
                     REASONING_RANK[level] == target_reasoning_rank
-                    for level in _allowed_reasoning_levels(candidate, class_policy)
+                    for level in eligible_efforts(candidate)
                 ),
                 gpt_model_version(candidate.model_id),
             ),
@@ -599,7 +625,7 @@ def resolve_agent_selection(
         except ValueError as exc:
             raise ValueError("leadership_explicit_tuple_required") from exc
     if class_policy.min_reasoning == class_policy.max_reasoning:
-        if class_policy.min_reasoning not in _allowed_reasoning_levels(model, class_policy):
+        if class_policy.min_reasoning not in eligible_efforts(model):
             if class_policy.allowed_model_ids:
                 raise ValueError(
                     f"required_model_effort_unavailable:{model.model_id}:{class_policy.min_reasoning}"
@@ -618,9 +644,14 @@ def resolve_agent_selection(
             class_policy=class_policy,
             default_reasoning=default_reasoning,
             reasons=reasons,
+            admitted_reasoning=eligible_efforts(model),
         )
 
     validate_canonical_agent_tuple(class_policy, model, lifecycle, reasoning)
+    if admitted_options is not None and SelectionOption(
+        class_policy.class_id, lifecycle, model.model_id, reasoning,
+    ) not in admitted_options:
+        raise ValueError("resolution_decision_not_admitted")
 
     if gpt_model_family(model.model_id) == "astra":
         # A higher caller preference does not establish a higher task requirement.
@@ -631,7 +662,7 @@ def resolve_agent_selection(
             gpt_model_family(alternative.model_id) in {"luna", "sol"}
             and any(
                 REASONING_RANK[level] >= alternative_reasoning_rank
-                for level in _allowed_reasoning_levels(alternative, class_policy)
+                for level in eligible_efforts(alternative)
             )
             for alternative in candidates
         ):
@@ -669,6 +700,7 @@ def build_selection_offer(
     classes: Iterable[AgentClassPolicy],
     models: Iterable[ModelPolicy],
     available_models: set[str] | frozenset[str],
+    admitted_options: frozenset[SelectionOption] | None = None,
 ) -> SelectionOffer:
     """Return only valid public class/lifecycle/model/reasoning tuples."""
 
@@ -702,11 +734,9 @@ def build_selection_offer(
                     validate_canonical_agent_tuple(
                         class_policy, model, lifecycle, reasoning
                     )
-                    options.append(
-                        SelectionOption(
-                            class_policy.class_id, lifecycle, model.model_id, reasoning
-                        )
-                    )
+                    option = SelectionOption(class_policy.class_id, lifecycle, model.model_id, reasoning)
+                    if admitted_options is None or option in admitted_options:
+                        options.append(option)
     encoded = json.dumps(
         [
             (item.class_id, item.lifecycle, item.model, item.reasoning)
@@ -761,6 +791,28 @@ def policies_from_catalogs(
         and item["family"] not in {"spark", "terra"}
     )
     return classes, models
+
+
+def delegable_nonleadership_classes(authority_class: str, class_catalog: Mapping[str, Any]) -> frozenset[str]:
+    authority = class_catalog.get(authority_class)
+    if authority is None:
+        raise ValueError("verified principal class is unknown")
+    allowed: set[str] = set()
+    pending = list(authority.delegation_targets)
+    while pending:
+        class_id = pending.pop()
+        if class_id in allowed:
+            continue
+        profile = class_catalog.get(class_id)
+        if profile is not None:
+            allowed.add(class_id)
+            pending.extend(profile.delegation_targets)
+    allowed -= LEADERSHIP_CLASS_IDS
+    if not allowed and authority_class not in LEADERSHIP_CLASS_IDS:
+        allowed.add(authority_class)
+    if not allowed:
+        raise ValueError("verified principal cannot delegate to a non-leading class")
+    return frozenset(allowed)
 
 
 __all__ = [

@@ -727,7 +727,7 @@ def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch)
 @pytest.mark.parametrize("capacity_mode", (
     "verified", "stale", "replayed_fence", "missing_ledger",
     "runtime_mapped", "runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping",
-    "runtime_native_owner", "runtime_native_changed",
+    "runtime_native_owner", "runtime_native_changed", "runtime_native_auto",
 ))
 def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
     from datetime import timedelta
@@ -738,6 +738,10 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     from the_hive.fleet_registry import FleetRuntimePrincipalV2, RunnerKind
     from the_hive.hive.work_dispatcher import _workpackage_payload
     from the_hive.runtime_account_allocator import CapacityEvidence
+    from the_hive.usage_snapshot import (
+        AccountUsageEvidenceV2, CurrentQuotaV2, ModelInvocabilityProjectionV1, ModelInvocabilityV1,
+        PoolAuthorityV2, UsageEvidenceV2,
+    )
 
     package = _workpackage()
     control, dispatcher = _task9_dispatcher(tmp_path)
@@ -751,6 +755,8 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             runtime_teamlead_id=runtime_id,
         )
         package = replace(package, owner_teamlead_principal_id=lead.principal_id, state="ready", version=1)
+        if capacity_mode == "runtime_native_auto":
+            package = replace(package, resource_profile={"complexity": "simple"})
         dispatcher.publish_worker_workpackage(
             authority=authority, queen_id="queen-codex-master", repo_id="codex-master",
             workpackage=package, now=datetime.now(UTC),
@@ -806,14 +812,23 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         yield root._AcceptedWorkerOrder(order, principal, peer, 12, sessions)
 
     sessions = SimpleNamespace(lease_worker_order=lease_order, require_teamlead_origin=require_teamlead)
-    if capacity_mode in ("runtime_native_owner", "runtime_native_changed"):
+    native_modes = ("runtime_native_owner", "runtime_native_changed", "runtime_native_auto")
+    if capacity_mode in native_modes:
         runtime = SimpleNamespace(state=control._state, principals=authority.context.principals, authority=authority)
         responses = []
+        from the_hive.fleet_worker_assignment_handoff import WorkerSelectionPolicy
+
+        repo = Path(__file__).resolve().parents[1]
+        policy = WorkerSelectionPolicy(
+            (repo / "codex-agent-classes.json").read_text(), (repo / "codex-model-policy.json").read_text(),
+        )
 
         def send_owner_query(_channel, _pidfd, operation, payload, *, deadline_ns):
             assert operation == root.WORKER_AUTHORIZATION_FRAME
             query = root.WorkerAssignmentQuery.decode(payload)
             response = native_owner._authorize_worker_assignment(runtime, query)
+            if capacity_mode == "runtime_native_auto":
+                response = replace(response, selection_policy=policy)
             if capacity_mode == "runtime_native_changed" and responses:
                 response = replace(response, worker_id="dw-" + "8" * 32)
             responses.append(response.encode(query))
@@ -822,13 +837,37 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         monkeypatch.setattr(root, "send_worker_owner_request", send_owner_query)
         monkeypatch.setattr(root, "receive_worker_authorization", lambda *_args, **_kw: responses[-1])
         sessions.read_worker_assignment = root._RootManagedPoolSessions.read_worker_assignment.__get__(sessions)
+    if capacity_mode == "runtime_native_auto":
+        def current_usage():
+            now = datetime.now(UTC)
+            return UsageEvidenceV2(
+                (AccountUsageEvidenceV2("GPT1", (), (), (), CurrentQuotaV2(now, now + timedelta(minutes=5), 80.0)),),
+                "complete", now, now,
+                (PoolAuthorityV2("GPT1", "GPT1", "openai", ("ephemeral",), ("sol",), True, False, False, "low", "xhigh"),),
+                ModelInvocabilityProjectionV1("complete", "fixture", (
+                    ModelInvocabilityV1("GPT1", "gpt-6-sol", "codex_cli", True, True, True, True),
+                    ModelInvocabilityV1("GPT1", "gpt-6.2-sol", "codex_cli", True, True, True, True),
+                )), generation_id="current-usage",
+            )
+
+        profiles = ((account.account_id, root.ProfileBinding("GPT1", account.credential_binding_id)),)
+        sessions.free_worker_profiles = lambda configured: configured
+    else:
+        profiles = ()
+
+        def current_usage():
+            pytest.fail("unexpected Usage read")
+
     provider = root._RootWorkerUsageProvider(
-        registry, sessions, lambda: pytest.fail("unexpected Usage read"), (), harness.port.principal_id,
+        registry, sessions, current_usage, profiles, harness.port.principal_id,
     )
     reservations = []
 
     def issue_capacity(offer):
         assert offer.phase == "OFFER_VALIDATED"
+        if capacity_mode == "runtime_native_auto":
+            selection = offer.resolution_decision
+            assert (selection.class_id, selection.model, selection.reasoning) == ("arbeitsbiene", "gpt-6.2-sol", "low")
         now = datetime.now(UTC)
         return CapacityEvidence(
             ticket_id=offer.ticket_id, resolver_offer_generation=offer.resolver_offer_generation,
@@ -869,9 +908,11 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             authority=authority, resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
         )
-        if capacity_mode in ("runtime_mapped", "runtime_native_owner", "runtime_native_changed"):
+        if capacity_mode in ("runtime_mapped", *native_modes):
             if capacity_mode != "runtime_mapped":
                 del options["dispatcher"], options["authority"]
+            if capacity_mode == "runtime_native_auto":
+                del options["resolve"], options["delegable_classes"]
             with sessions.lease_worker_order(request_socket, source, deadline_ns=500) as accepted:
                 return provider.start_worker(accepted_order=accepted, **options)
         return provider.start_worker(actor, request_socket=request_socket, runtime_teamlead_id=source, **options)
@@ -896,7 +937,7 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     assert ticket.phase is SpawnPhase.DENIED
     assert ticket.claimed_by_principal_id == package.owner_teamlead_principal_id
     assert registry.load() == initial
-    reached_pool = capacity_mode in ("verified", "runtime_mapped", "runtime_native_owner")
+    reached_pool = capacity_mode in ("verified", "runtime_mapped", "runtime_native_owner", "runtime_native_auto")
     assert len(reservations) == (1 if reached_pool else 0)
     assert (provider._ticket is not None) == reached_pool
 

@@ -340,6 +340,7 @@ from the_hive.agent_resolver import (
     ResolutionDecision,
     ResolutionRequest,
     build_selection_offer,
+    delegable_nonleadership_classes,
     policies_from_catalogs,
     resolve_agent_selection,
     validate_canonical_agent_tuple,
@@ -13321,26 +13322,10 @@ def delegable_nonleadership_class_ids(
 ) -> frozenset[str]:
     """Return the non-leading classes available to one bound principal."""
 
-    authority = class_catalog.get(authority_class)
-    if authority is None:
-        raise AgentError("verified principal class is unknown")
-    allowed: set[str] = set()
-    pending = list(authority.delegation_targets)
-    while pending:
-        class_id = pending.pop()
-        if class_id in allowed:
-            continue
-        profile = class_catalog.get(class_id)
-        if profile is None:
-            continue
-        allowed.add(class_id)
-        pending.extend(profile.delegation_targets)
-    allowed -= LEADERSHIP_CLASS_IDS
-    if not allowed and authority_class not in LEADERSHIP_CLASS_IDS:
-        allowed.add(authority_class)
-    if not allowed:
-        raise AgentError("verified principal cannot delegate to a non-leading class")
-    return frozenset(allowed)
+    try:
+        return delegable_nonleadership_classes(authority_class, class_catalog)
+    except ValueError as exc:
+        raise AgentError(str(exc)) from exc
 
 
 def agent_selection_options(

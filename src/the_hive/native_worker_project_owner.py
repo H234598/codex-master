@@ -2,6 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack
+from dataclasses import replace
 import json
 import os
 from pathlib import Path
@@ -16,7 +17,9 @@ if TYPE_CHECKING:
     from the_hive.hive.runtime import HiveRuntime
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live
-from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization, WorkerAssignmentQuery
+from the_hive.fleet_worker_assignment_handoff import (
+    WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerSelectionPolicy,
+)
 from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, WorkerProjectHandoffError, lease_project_peer_fd,
 )
@@ -70,13 +73,18 @@ def _authorize_worker_assignment(runtime: "HiveRuntime", query: WorkerAssignment
 
 def serve_authorization_child() -> int:
     """Run the existing WorkPackage and authority readers as the registered operator."""
-    from the_hive.server import build_current_hive_runtime
+    from the_hive.server import _runtime_layout, build_current_hive_runtime
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 1:
         raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
     query = WorkerAssignmentQuery.decode(sys.stdin.buffer.read(8193))
     with build_current_hive_runtime(repository_roots=None, materialize_principals=False, read_only=True) as runtime:
-        raw = _authorize_worker_assignment(runtime, query).encode(query)
+        assignment = _authorize_worker_assignment(runtime, query)
+        policies = _runtime_layout().read_attested_files(("codex-agent-classes.json", "codex-model-policy.json"))
+        raw = replace(assignment, selection_policy=WorkerSelectionPolicy(
+            policies["codex-agent-classes.json"].decode("utf-8"),
+            policies["codex-model-policy.json"].decode("utf-8"),
+        )).encode(query)
     if not 1 <= len(raw) <= MAX_HIVE_STATE_BYTES:
         raise WorkerProjectHandoffError("worker_authorization_size_invalid")
     sys.stdout.buffer.write(raw)
