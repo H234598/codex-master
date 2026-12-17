@@ -129,7 +129,7 @@ class _OpenAIAccessTokenVerifier:
                 if public.key_size < 2048:
                     raise ValueError
                 keys[kid] = public
-        except (KeyError, OSError, TypeError, ValueError):
+        except (KeyError, OSError, RecursionError, TypeError, ValueError):
             _fail("credential_openai_signing_keys_unverified")
         self._keys = keys
 

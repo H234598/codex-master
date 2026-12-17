@@ -719,6 +719,24 @@ def _batch_entry(fleet_ref, profile_id, backend_id, canary):
     )
 
 
+def test_nested_signing_keys_fail_as_unverified(tmp_path, monkeypatch):
+    import sys
+
+    depth = sys.getrecursionlimit() + 10
+    keys = tmp_path / "openai-signing-keys.json"
+    _private_file(keys, b'{"keys":' + b"[" * depth + b"0" + b"]" * depth + b"}")
+    file_metadata = authority_module._file_metadata
+    monkeypatch.setattr(
+        authority_module,
+        "_file_metadata",
+        lambda info, uid, gid, maximum: file_metadata(info, os.getuid(), os.getgid(), maximum),
+    )
+
+    with keys.open("rb") as descriptor:
+        with pytest.raises(CredentialAuthorityError, match="credential_openai_signing_keys_unverified"):
+            authority_module._OpenAIAccessTokenVerifier(descriptor.fileno())
+
+
 def test_renewal_uses_the_signed_access_token_account(tmp_path, monkeypatch):
     from dataclasses import replace
     from time import time
