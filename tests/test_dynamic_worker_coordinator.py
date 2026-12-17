@@ -1093,7 +1093,8 @@ def test_worker_project_projection_rejects_another_ticket_before_home_commit():
 @pytest.mark.parametrize(
     "collision", (
         "none", "present", "during_stage", "wrong_profile", "slot_changed", "lease_expired",
-        "rollback", "rollback_active", "rollback_replaced", "rollback_wrong_owner",
+        "rollback", "rollback_legacy_home", "rollback_changed_instructions",
+        "rollback_active", "rollback_replaced", "rollback_wrong_owner",
     ),
 )
 def test_worker_home_commit_preserves_existing_homes_and_publishes_only_completed_stage(
@@ -1252,12 +1253,14 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
         ("/system.slice/active", "a" * 32, "loaded") if collision == "rollback_active" else ("", "", "retired")
     ))
     try:
-        if collision in ("none", "rollback", "rollback_active", "rollback_replaced", "rollback_wrong_owner"):
+        if collision == "none" or collision.startswith("rollback"):
             receipt = _coordinate_success(harness)
             registry_before_rollback = harness.registry.snapshot
             assert len(observed) == 1
             assert target.stat().st_ino == observed[0].ino
             assert (target / "auth.json").read_bytes() == auth_bytes
+            instructions = target / "AGENTS.md"
+            assert instructions.read_bytes() == boot.load_common_policy().common_bytes
             if collision != "none":
                 if collision == "rollback_replaced":
                     target.rename(tmp_path / "previous")
@@ -1266,16 +1269,22 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
                 elif collision == "rollback_wrong_owner":
                     info = target.stat()
                     labels[info.st_dev, info.st_ino, boot._WORKER_HOME_OWNER_XATTR] = b"another ticket"
+                elif collision == "rollback_legacy_home":
+                    instructions.unlink()
+                elif collision == "rollback_changed_instructions":
+                    instructions.write_bytes(b"modified instructions")
                 harness.port.compensate_not_started(receipt)
-                if collision == "rollback":
+                if collision in {"rollback", "rollback_legacy_home"}:
                     assert not target.exists()
                     assert _current_ticket(harness).phase is SpawnPhase.ROLLED_BACK
                     assert harness.adapter.releases == 1
                 else:
                     assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
                     assert harness.adapter.releases == 0
-                    if collision in ("rollback_active", "rollback_wrong_owner"):
+                    if collision != "rollback_replaced":
                         assert (target / "auth.json").read_bytes() == auth_bytes
+                        if collision == "rollback_changed_instructions":
+                            assert instructions.read_bytes() == b"modified instructions"
                     else:
                         assert (target / "existing").read_bytes() == original
                         assert (tmp_path / "previous" / "auth.json").read_bytes() == auth_bytes

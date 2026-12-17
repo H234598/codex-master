@@ -2016,6 +2016,26 @@ def _worker_home_owner(
     return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
 
 
+def _check_unstarted_worker_instructions(
+    home_fd: int, owner: tuple[int, int], mcs_pair: str,
+) -> None:
+    """Verify the optional instructions before discarding an unlaunched Home."""
+    data = load_common_policy().common_bytes
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+    with _open_at(home_fd, "AGENTS.md", flags) as instructions:
+        info = os.fstat(instructions)
+        if (
+            info.st_mode != (stat.S_IFREG | 0o600)
+            or (info.st_uid, info.st_gid) != owner
+            or info.st_nlink != 1
+            or info.st_size != len(data)
+            or os.getxattr(instructions, "security.selinux").rstrip(b"\0") != label
+            or os.pread(instructions, len(data) + 1, 0) != data
+        ):
+            root._fail("root_worker_home_scope_unverified")
+
+
 def _discard_worker_home(
     parent_fd: int, ticket: WorkerSpawnTicketV2, committed: _CommittedWorkerHome,
     *, require_current: Callable[[], None],
@@ -2065,9 +2085,13 @@ def _discard_worker_home(
     if not absent:
         with _open_at(parent_fd, target, flags) as home_fd:
             require_owned(home_fd)
-            if not grave_absent or os.listdir(home_fd) != ["auth.json"]:
+            names = set(os.listdir(home_fd))
+            if not grave_absent or names not in ({"auth.json"}, {"auth.json", "AGENTS.md"}):
                 root._fail("root_worker_home_scope_unverified")
-            _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=(expected.uid, expected.gid))
+            owner = (expected.uid, expected.gid)
+            _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=owner)
+            if "AGENTS.md" in names:
+                _check_unstarted_worker_instructions(home_fd, owner, mcs_pair)
     else:
         with _open_at(parent_fd, grave, flags) as grave_fd:
             if not filesystem._lstat_absent(grave_fd, "root"):
