@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import multiprocessing
 import os
@@ -9,7 +10,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
@@ -469,11 +470,111 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         assert forwarded == []
 
 
-def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
+@pytest.mark.parametrize("renewed", (False, True))
+def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_binding(monkeypatch, renewed):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+
+    boot = fleet_v1_boot_owner
+    backend = "fixture-backend"
+    registered = boot.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64)
+    observed = replace(registered, binding_id="hmac-sha256:" + "b" * 64) if renewed else registered
+    account = FleetAccountV2(
+        "native-c", "GPT1", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+        credential_binding_id=registered.binding_id,
+    )
+    installed = SimpleNamespace(
+        profile=registered, account_sha256=sha256(backend.encode("ascii")).hexdigest(),
+    )
+    authority = SimpleNamespace(
+        pid1_root=1, gpt1_auth=installed,
+        registry=SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(SimpleNamespace(accounts=(account,)))),
+    )
+    calls = []
+    verifier = object()
+
+    def qualify(entries):
+        (entry,) = entries
+        assert (entry.fleet_account_ref, entry.profile_id, entry.expected_backend_account_id) == (
+            "native-c", "GPT1", backend,
+        )
+        calls.append(entry.access_verifier)
+        return (("native-c", observed),)
+
+    def validate_managed_auth(entry, binding_id):
+        assert binding_id == observed.binding_id
+        calls.append(entry.access_verifier)
+
+    credentials = SimpleNamespace(
+        _qualify_openai_profile_batch=qualify, _managed_access_only_auth=validate_managed_auth,
+        _lock=nullcontext(), _require_open=lambda: None,
+    )
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+    monkeypatch.setattr(boot, "_lease_worker_credentials", lambda *_args: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(boot, "registered_worker_account_profiles", lambda _snapshot: (("native-c", "GPT1", registered.binding_id),))
+    monkeypatch.setattr(boot, "_worker_openai_access_verifier", lambda _pid1: verifier)
+    monkeypatch.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *_args: "GPT1")
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *_args: {"backend_account_id": backend})
+
+    def qualify_capacity():
+        return boot.qualify_worker_gpt1(
+            SPEC, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+            require_broker=lambda: None, deadline_ns=100,
+        )
+
+    assert qualify_capacity() == observed
+    assert calls == [None, verifier if renewed else None]
+
+    def incomplete_auth(_entry, _binding_id):
+        raise boot.CredentialAuthorityError("credential_canary_managed_auth_incomplete")
+
+    credentials._managed_access_only_auth = incomplete_auth
+    with pytest.raises(boot.CredentialAuthorityError, match="credential_canary_managed_auth_incomplete"):
+        qualify_capacity()
+
+
+@pytest.mark.parametrize(("gateway_live", "slot_current", "reason"), (
+    (False, True, "control2_ingress_unavailable"),
+    (True, False, "root_worker_project_start_unverified"),
+    (True, True, "pid1_read_deadline"),
+))
+def test_expired_start_budget_reports_lost_home_slot_authority_first(gateway_live, slot_current, reason):
+    root = fleet_v1_boot_owner.root
+    source = Path(root.__file__)
+    (guard,) = (
+        node for node in ast.walk(ast.parse(source.read_bytes()))
+        if isinstance(node, ast.FunctionDef) and node.name == "require_slot"
+    )
+    ticket = SimpleNamespace(ticket_id=object(), fence_epoch=object())
+    projection = object()
+
+    def require_gateway_owner():
+        if not gateway_live:
+            root._fail("control2_ingress_unavailable")
+
+    namespace = {
+        "WorkerSpawnTicketV2": object,
+        "expires": 0,
+        "_pid1_now": root._pid1_now,
+        "_fail": root._fail,
+        "projected": (None, SimpleNamespace(ticket=ticket, home_projection=projection)) if slot_current else None,
+        "require_gateway_owner": require_gateway_owner,
+    }
+    exec(compile(ast.Module(body=[guard], type_ignores=[]), str(source), "exec"), namespace)
+    with pytest.raises(root.RootSystemBusError, match=reason):
+        namespace["require_slot"](ticket, projection)
+
+
+@pytest.mark.parametrize("renewed", (False, True))
+def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch, renewed):
     from test_fleet_control_release_v2 import SPEC
 
     boot = fleet_v1_boot_owner
     binding_id = "hmac-sha256:" + "a" * 64
+    renewed_binding_id = "hmac-sha256:" + "e" * 64 if renewed else None
+    profile_id = "GPT1" if renewed else "GPT2"
     account = FleetAccountV2(
         "account-worker", "Worker", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
         SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
@@ -493,14 +594,20 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         )
         order = boot._WorkerHomeCommitOrder(
             SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
-            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), "GPT2", "BH_Privat",
+            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), profile_id, "BH_Privat",
+            renewed_binding_id=renewed_binding_id,
+            lease_expires_at_utc=reservation._binding_input().lease.expires_at_utc.astimezone(UTC).isoformat(),
         )
         ledger = _encode_state(state)
         assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
+        if renewed:
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                boot._WorkerHomeCommitOrder.decode(replace(order, lease_expires_at_utc=None).encode())
         read_ticket, account_ref, profile = boot._read_worker_home_commit(snapshot, ledger, order)
         assert read_ticket.request_id == ticket.request_id
         assert account_ref == account.account_id
-        assert profile == boot.ProfileCredentialBinding("GPT2", binding_id)
+        assert profile == boot.ProfileCredentialBinding(profile_id, binding_id)
+        effective_profile = replace(profile, binding_id=renewed_binding_id or binding_id)
         for stale in (
             replace(order, ledger_revision=order.ledger_revision + 1),
             replace(order, snapshot_generation=snapshot.generation + 1),
@@ -527,11 +634,16 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             assert (allocator, lease, receipt) == (harness.allocator, account_lease.lease, account_lease.receipt)
             held = True
             try:
-                yield SimpleNamespace(profile=boot.ProfileBinding(profile.profile_id, binding_id, "BH_Privat")), current.lease_binding_reference
+                registered = boot.ProfileBinding(profile.profile_id, binding_id, "BH_Privat")
+                yield SimpleNamespace(
+                    profile=replace(registered, credential_binding_id=effective_profile.binding_id),
+                    registered_profile=registered,
+                ), current.lease_binding_reference
             finally:
                 held = False
 
         monkeypatch.setattr(provider, "lease_account_binding", reserve)
+        installed_receiver = boot.root._lease_worker_project_receiver
         monkeypatch.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
         def send(channel, owner_pidfd, operation, payload, *, deadline_ns):
             assert held and (channel, owner_pidfd) == ("channel", 7)
@@ -540,7 +652,10 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
         monkeypatch.setattr(boot.root, "send_worker_owner_request", send)
         home = boot.root.DirectoryIdentity(2, 3, 0o40700)
-        auth = boot._StagedV1CanaryAuth(profile, home, identity.mcs_pair, "c" * 64, "d" * 64)
+        backend = "backend-worker"
+        auth = boot._StagedV1CanaryAuth(
+            effective_profile, home, identity.mcs_pair, "c" * 64, sha256(backend.encode("ascii")).hexdigest(),
+        )
         fid = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
         boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
         receipt = boot._CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot_id, fid, auth)
@@ -553,8 +668,12 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 _lease_current_snapshot=lambda: nullcontext(snapshot),
                 _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: ledger),
             )
-            authority = boot._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", None, (1000, 1000))
+            authority = boot._InstalledWorkerProjectAuthority(
+                1, 2, 3, registry, b"release", None, (1000, 1000), replace(auth, profile=profile),
+            )
             native.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+            verifier = object()
+            native.setattr(boot, "_worker_openai_access_verifier", lambda root_fd: verifier)
             native.setattr(boot, "worker_service_unit_snapshot", lambda _unit: ("", "", "not-found"))
             native.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
             opened = []
@@ -567,20 +686,21 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
             native.setattr(boot.root, "_openat2", open_authority)
             def read_profile(usage, name, uid):
-                assert (name, uid) == ("GPT2", 1000)
+                assert (name, uid) == (profile_id, 1000)
                 return "BH_Privat"
 
             def read_usage(usage, name, uid):
                 assert (name, uid) == ("BH_Privat", 1000)
-                return {"backend_account_id": "backend-worker"}
+                return {"backend_account_id": backend}
 
             native.setattr(queen_launch, "_usage_account_for_profile", read_profile)
             native.setattr(queen_launch, "_queen_usage_account", read_usage)
 
             def materialize(qualification, selected_profile, fd, seen_home, *, mcs_pair):
                 assert qualification.fleet_account_ref == account.account_id
-                assert qualification.expected_backend_account_id == "backend-worker"
-                assert (selected_profile, fd, seen_home, mcs_pair) == (profile, 17, home, identity.mcs_pair)
+                assert qualification.expected_backend_account_id == backend
+                assert qualification.access_verifier is (verifier if renewed else None)
+                assert (selected_profile, fd, seen_home, mcs_pair) == (effective_profile, 17, home, identity.mcs_pair)
                 return auth
 
             native.setattr(boot, "CodexUsageCredentialAuthority", lambda *_args, **_kw: SimpleNamespace(
@@ -594,6 +714,16 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 return receipt
 
             native.setattr(boot, "_publish_worker_home", publish)
+            if renewed:
+                native.setattr(queen_launch, "_queen_usage_account", lambda *_args: {
+                    "backend_account_id": "different-backend",
+                })
+                with pytest.raises(boot.root.RootSystemBusError, match="root_worker_gpt1_backend_unverified"):
+                    boot.commit_worker_home_once(
+                        order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                        require_broker=lambda: None, deadline_ns=100,
+                    )
+                native.setattr(queen_launch, "_queen_usage_account", read_usage)
             with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
                 boot.commit_worker_home_once(
                     replace(order, usage_account_id="Another_Account").encode(), operator_home=Path("/home/operator"),
@@ -612,6 +742,47 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 with pytest.raises(OSError):
                     os.fstat(fd)
 
+            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+            native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: True)
+            if renewed:
+                for failure in (FileNotFoundError(), boot.CredentialAuthorityError("credential_openai_signing_keys_unverified")):
+                    def keys_unavailable(_root_fd):
+                        raise failure
+
+                    native.setattr(boot, "_worker_openai_access_verifier", keys_unavailable)
+                    native.setattr(boot, "_publish_worker_home", lambda *_args, **_kw: pytest.fail("Home staging attempted"))
+                    assert boot.commit_worker_home_once(
+                        order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                        require_broker=lambda: None, deadline_ns=100,
+                    ) == boot._worker_home_credential_rejection(order.encode())
+                native.setattr(boot, "_worker_openai_access_verifier", lambda _root_fd: verifier)
+                native.setattr(boot, "_publish_worker_home", publish)
+            stale = replace(order, lease_expires_at_utc=(datetime.now(UTC) - timedelta(seconds=1)).isoformat()).encode()
+            assert boot.commit_worker_home_once(
+                stale, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                require_broker=lambda: None, deadline_ns=100,
+            ) == boot._worker_home_credential_rejection(stale)
+
+            def changed_credential(*_args, **_kwargs):
+                raise boot.CredentialAuthorityError("credential_binding_mismatch")
+
+            native.setattr(boot, "CodexUsageCredentialAuthority", lambda *_args, **_kwargs: SimpleNamespace(
+                _materialize_worker_auth=changed_credential, close=lambda: None,
+            ))
+            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+            for target_absent in (True, False):
+                native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: target_absent)
+                arguments = {
+                    "operator_home": Path("/home/operator"), "operator_uid": 1000, "operator_gid": 1000,
+                    "require_broker": lambda: None, "deadline_ns": 100,
+                }
+                if target_absent:
+                    refusal = boot.commit_worker_home_once(order.encode(), **arguments)
+                    assert refusal == boot._worker_home_credential_rejection(order.encode())
+                else:
+                    with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                        boot.commit_worker_home_once(order.encode(), **arguments)
+
         def verify_slot(ticket, projection):
             assert ticket is current and projection is identity
             assert harness.ledger.read(current.request_id) is current
@@ -625,9 +796,141 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             remote.commit(current, identity, reservation)
         assert not held
 
+        monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: refusal)
+        with pytest.raises(boot._WorkerHomeNotPublished, match="Worker credential changed"):
+            remote.commit(current, identity, reservation)
+        assert not held
+
+        def expired_before_send(*_args):
+            raise boot.AllocationDenied("runtime account allocation denied")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(provider, "lease_account_binding", expired_before_send)
+            expired.setattr(boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"))
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
+        for check_number, reason, expected in (
+            (2, "pid1_read_deadline", boot._WorkerHomeNotPublished),
+            (3, "pid1_read_deadline", boot._WorkerHomeNotPublished),
+            (3, "control2_ingress_unavailable", boot.root.RootSystemBusError),
+        ):
+            checks = 0
+
+            def verify_unpublished_slot(ticket, projection):
+                nonlocal checks
+                verify_slot(ticket, projection)
+                checks += 1
+                if checks == check_number:
+                    raise boot.root.RootSystemBusError(reason)
+
+            unpublished_remote = boot.remote_worker_home_port(
+                harness.ledger, provider=provider, release=SPEC,
+                require_current_slot=verify_unpublished_slot, deadline_ns=100,
+            )
+            with monkeypatch.context() as unpublished:
+                if check_number == 2:
+                    unpublished.setattr(provider, "lease_account_binding", expired_before_send)
+                    unpublished.setattr(
+                        boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+                    )
+                else:
+                    unpublished.setattr(
+                        boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: refusal,
+                    )
+                with pytest.raises(expected):
+                    unpublished_remote.commit(current, identity, reservation)
+            assert checks == check_number and not held
+
+        def expired_transport(*_args, **_kwargs):
+            raise boot.root.RootSystemBusError("pid1_read_deadline")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot.root, "_lease_worker_project_receiver", expired_transport)
+            expired.setattr(
+                boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+            )
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
+        for transport_error in (boot.DBusException("timed out"), TimeoutError()):
+            def unavailable_receiver(*_args, **_kwargs):
+                raise transport_error
+
+            with monkeypatch.context() as unavailable:
+                if isinstance(transport_error, boot.DBusException):
+                    unavailable.setattr(boot.root, "_lease_worker_project_receiver", installed_receiver)
+                    unavailable.setattr(boot.root, "_pid1_now", lambda _deadline: 0)
+                    unavailable.setattr(
+                        boot.root._RootAgentStartAttempt, "_lease_native_system_bus",
+                        lambda: nullcontext(SimpleNamespace(call_blocking=unavailable_receiver)),
+                    )
+                else:
+                    unavailable.setattr(boot.root, "_lease_worker_project_receiver", unavailable_receiver)
+                unavailable.setattr(
+                    boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+                )
+                with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                    remote.commit(current, identity, reservation)
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot.root, "send_worker_owner_request", expired_transport)
+            with pytest.raises(boot.root.RootSystemBusError, match="pid1_read_deadline"):
+                remote.commit(current, identity, reservation)
+        assert not held
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return account_lease.lease.expires_at_utc + timedelta(seconds=1)
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot, "datetime", ExpiredClock)
+            expired.setattr(boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"))
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: receipt.encode())
         assert remote.commit(current, identity, reservation) == receipt
         assert not held
+
+        @contextmanager
+        def reserve_until_publication(*args):
+            with reserve(*args) as binding:
+                yield binding
+                raise boot.AllocationDenied("runtime account allocation denied")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(provider, "lease_account_binding", reserve_until_publication)
+            with pytest.raises(boot._WorkerHomeLeaseEnded) as rejected:
+                remote.commit(current, identity, reservation)
+            assert rejected.value.home_receipt == receipt
+        assert not held
+
+        for reason in ("pid1_read_deadline", "root_worker_project_start_unverified"):
+            calls = 0
+
+            def verify_after_publication(ticket, projection):
+                nonlocal calls
+                verify_slot(ticket, projection)
+                calls += 1
+                if calls == 3:
+                    raise boot.root.RootSystemBusError(reason)
+
+            checked_remote = boot.remote_worker_home_port(
+                harness.ledger, provider=provider, release=SPEC,
+                require_current_slot=verify_after_publication, deadline_ns=100,
+            )
+            if reason == "pid1_read_deadline":
+                with monkeypatch.context() as expired:
+                    expired.setattr(provider, "lease_account_binding", reserve_until_publication)
+                    with pytest.raises(boot._WorkerHomeLeaseEnded) as rejected:
+                        checked_remote.commit(current, identity, reservation)
+                assert rejected.value.home_receipt == receipt
+            else:
+                with pytest.raises(boot.root.RootSystemBusError, match=reason):
+                    checked_remote.commit(current, identity, reservation)
+            assert calls == 3 and not held
         return original(current, projection, reservation)
 
     object.__setattr__(harness.home_port, "commit", check_home_order)

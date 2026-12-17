@@ -86,6 +86,7 @@ from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
     WorkerStartProjection,
+    _WorkerHomeNotPublished,
     _DynamicWorkerAllocationPortV1,
     _DynamicWorkerHomePortV1,
     _DynamicWorkerProjectionPortV1,
@@ -4472,6 +4473,7 @@ class _RootManagedPoolSessions:
 class _WorkerPoolReservation:
     account_id: str
     profile: ProfileBinding
+    registered_profile: ProfileBinding
     claim: object
     reservation: AccountReservation
 
@@ -4531,12 +4533,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
         read_usage: Callable[[], UsageEvidenceV2],
         profiles: tuple[tuple[str, ProfileBinding], ...],
         principal_id: str,
+        *, release: ControlReleaseSpecV2 | None = None,
     ) -> None:
         self._registry = registry
         self._sessions = sessions
         self._read_usage = read_usage
         self._profiles = profiles
         self._principal_id = principal_id
+        self._release = release
         self._ticket: ValidatedAllocationTicket | None = None
         self._lock = Lock()
         self._attempted = False
@@ -4569,15 +4573,28 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
 
     @contextmanager
-    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[None]:
+    def _lease_worker_capacity(self, deadline_ns: int) -> Iterator[str | None]:
+        """Return the qualified GPT1 binding, or an empty string when GPT1 is unavailable."""
+        request = WORKER_CAPACITY_REQUEST
+        if self._release is not None and any(profile.profile_id == "GPT1" for _, profile in self._profiles):
+            request += b"\n" + encode_control_release_v2(self._release)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
-                connection, owner_pidfd, WORKER_CAPACITY_FRAME, WORKER_CAPACITY_REQUEST, deadline_ns=deadline_ns,
+                connection, owner_pidfd, WORKER_CAPACITY_FRAME, request, deadline_ns=deadline_ns,
             )
-            if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_READY:
+            ready = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            binding_id = None
+            if request != WORKER_CAPACITY_REQUEST:
+                status, separator, raw_binding = ready.partition(b"\n")
+                if status != WORKER_CAPACITY_READY or not separator or (
+                    raw_binding and re.fullmatch(rb"hmac-sha256:[0-9a-f]{64}", raw_binding) is None
+                ):
+                    _fail("root_worker_capacity_unavailable")
+                binding_id = raw_binding.decode("ascii")
+            elif ready != WORKER_CAPACITY_READY:
                 _fail("root_worker_capacity_unavailable")
             try:
-                yield
+                yield binding_id
             finally:
                 _send_gateway_peer_packet(connection, owner_pidfd, WORKER_CAPACITY_RELEASE, deadline_ns)
                 if receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns) != WORKER_CAPACITY_RELEASED:
@@ -4671,7 +4688,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             selected = None
             try:
                 with (
-                    self._lease_worker_capacity(deadline) if deadline is not None else nullcontext(),
+                    (self._lease_worker_capacity(deadline) if deadline is not None else nullcontext()) as gpt1_binding,
                     self._registry._lease_current_snapshot() as snapshot,
                 ):
                     evidence, now = self._read_usage(), datetime.now(UTC)
@@ -4682,13 +4699,20 @@ class _RootWorkerUsageProvider(_NonTransferable):
                         principal_id=self._principal_id, now=now,
                     )
                     for account_id, profile in ranked:
+                        effective_profile = profile
+                        if profile.profile_id == "GPT1" and gpt1_binding is not None:
+                            if not gpt1_binding:
+                                continue
+                            effective_profile = replace(profile, credential_binding_id=gpt1_binding)
                         quota = current_account_quota(evidence, account_id=profile.metered_account_id, now=now)
                         if quota is None or capacity_evidence.expires_at_utc > quota.expires_at:
                             continue
                         reservation = AccountReservation(
                             reservation_id=token_hex(16),
                             account_binding_digest=self._digest("account", account_id),
-                            profile_binding_digest=self._digest("profile", profile.profile_id, profile.credential_binding_id),
+                            profile_binding_digest=self._digest(
+                                "profile", effective_profile.profile_id, effective_profile.credential_binding_id,
+                            ),
                             provider_adapter_id=self.adapter_id,
                             capacity_evidence=capacity_evidence,
                             lease_revision=capacity_evidence.evidence_revision,
@@ -4699,7 +4723,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                         )
                         claim = self._sessions.claim(account_id)
                         if claim is not None:
-                            selected = _WorkerPoolReservation(account_id, profile, claim, reservation)
+                            selected = _WorkerPoolReservation(account_id, effective_profile, profile, claim, reservation)
                             break
             except BaseException as error:
                 released = selected is None or self._sessions.release(selected.account_id, selected.claim)
@@ -4748,10 +4772,16 @@ class _RootWorkerUsageProvider(_NonTransferable):
             receipt, expected_lease=lease, expected_ticket=ticket,
             expected_capacity_evidence=binding.reservation.capacity_evidence,
         )
+        require_live = True
         try:
             yield binding, allocator.lease_binding_reference_for(verification)
+        except _WorkerHomeNotPublished:
+            require_live = False
+            raise
         finally:
-            allocator.close_lease_binding_verification(verification, require_live=True)
+            allocator.close_lease_binding_verification(
+                verification, require_live=require_live, allow_expired_evidence=not require_live,
+            )
 
     def stage_worker_auth(
         self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
@@ -5165,7 +5195,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     snapshot, self._read_usage(), self._profiles, worker.resolution_evidence.decision,
                     principal_id=self._principal_id, now=datetime.now(UTC),
                 )
-                if (binding.account_id, binding.profile) not in eligible:
+                if (binding.account_id, binding.registered_profile) not in eligible:
                     _fail("root_worker_model_evidence_changed")
             yield _PreparedRootWorkerSelection(
                 worker, registry_generation, permissions, binding.profile, reference,
@@ -9598,6 +9628,7 @@ def _serve_installed_regular_v1(
                         for account, name, binding in profiles if name in aliases
                     ),
                     approval.worker_id,
+                    release=release,
                 )
                 projected: tuple[UseLease, WorkerStartProjection, bytes] | None = None
 
@@ -9618,7 +9649,6 @@ def _serve_installed_regular_v1(
                     return projected[1]
 
                 def require_slot(ticket: WorkerSpawnTicketV2, selected: object) -> None:
-                    _pid1_now(expires)
                     require_gateway_owner()
                     if (
                         projected is None or selected != projected[1].home_projection
@@ -9626,6 +9656,7 @@ def _serve_installed_regular_v1(
                         or ticket.fence_epoch != projected[1].ticket.fence_epoch
                     ):
                         _fail("root_worker_project_start_unverified")
+                    _pid1_now(expires)
 
                 def prepare(receipt: PreStartReceiptV1) -> bool:
                     attempt = receipt._attempt
