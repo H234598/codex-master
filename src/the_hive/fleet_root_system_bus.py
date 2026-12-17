@@ -4756,7 +4756,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
             require_live = False
             raise
         finally:
-            allocator.close_lease_binding_verification(verification, require_live=require_live)
+            allocator.close_lease_binding_verification(
+                verification, require_live=require_live, allow_expired_evidence=not require_live,
+            )
 
     def stage_worker_auth(
         self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,
