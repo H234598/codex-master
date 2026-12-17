@@ -1390,10 +1390,10 @@ def test_parent_exit_does_not_release_use_while_bound_runtime_is_active(
 
 
 def test_unverified_or_incomplete_end_evidence_keeps_worktree_protected(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    owner, binding = enrolled_worktree
+    store = owner.store
     lease = store.begin_use(
         binding,
         principal_id="principal.test",
@@ -1478,34 +1478,32 @@ def test_maintenance_claim_blocks_new_use_and_resume_after_store_reopen(
             )
 
 
-def test_claim_exclusion_holds_in_both_deterministic_orders(tmp_path: Path) -> None:
-    start_first_root = tmp_path / "start-first"
-    start_first_root.mkdir()
-    start_first_binding = _binding(start_first_root)
-    start_first_store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state-a"))
-    _register_origin(start_first_store, start_first_binding, start_first_root)
-    start_first_store.begin_use(
-        start_first_binding,
+def test_active_use_excludes_maintenance_claim(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
+    store = owner.store
+    store.begin_use(
+        binding,
         principal_id="principal.start",
         session_id="session.start",
         assignment_id="assignment.start",
         now=1,
     )
     with pytest.raises(WorktreeLifecycleError, match="worktree_in_use"):
-        start_first_store.claim_maintenance(start_first_binding, now=2)
+        store.claim_maintenance(binding, now=2)
 
-    claim_first_root = tmp_path / "claim-first"
-    claim_first_root.mkdir()
-    claim_first_binding = _binding(claim_first_root)
-    claim_first_store = WorktreeLifecycleStore(
-        HiveStateStore(claim_first_root / "state")
-    )
-    _register_origin(claim_first_store, claim_first_binding, claim_first_root)
-    _complete_use(claim_first_store, claim_first_binding)
-    claim_first_store.claim_maintenance(claim_first_binding, now=5)
+
+def test_active_maintenance_claim_excludes_use(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    store = owner.store
+    store.claim_maintenance(binding, now=5)
     with pytest.raises(WorktreeLifecycleError, match="maintenance_claim_active"):
-        claim_first_store.begin_use(
-            claim_first_binding,
+        store.begin_use(
+            binding,
             principal_id="principal.start",
             session_id="session.start",
             assignment_id="assignment.start",
