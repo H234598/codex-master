@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, contextmanager, ExitStack
+from contextlib import AbstractContextManager, contextmanager, ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass
 import errno
@@ -106,24 +106,34 @@ def _root_service_listener(
     path: Path, *, gid: int, witness: bool, socket_type: int = socket.SOCK_STREAM, mode: int = 0o660,
 ) -> Iterator[socket.socket]:
     _reclaim_stale_native_listener(path, socket_type=socket_type)
-    with socket.socket(socket.AF_UNIX, socket_type) as listener:
-        if witness:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        listener.bind(str(path))
-        original = path.lstat()
+    project = path == ROOT_WORKER_PROJECT_SOCKET
+    labels = nullcontext()
+    if project:
+        from the_hive.fleet_worker_project_handoff import require_worker_project_socket_file, worker_project_socket_labels
+
+        labels = worker_project_socket_labels()
+
+    def unlink_owned(original: os.stat_result) -> None:
         try:
-            os.chown(path, 0, gid, follow_symlinks=False)
-            path.chmod(mode)
-            listener.listen(32)
-            yield listener
-        finally:
-            try:
-                observed = path.lstat()
-            except FileNotFoundError:
-                pass
-            else:
-                if os.path.samestat(original, observed):
-                    path.unlink()
+            observed = path.lstat()
+        except FileNotFoundError:
+            return
+        if os.path.samestat(original, observed):
+            path.unlink()
+
+    with ExitStack() as held:
+        with labels:
+            listener = held.enter_context(socket.socket(socket.AF_UNIX, socket_type))
+            if witness:
+                listener.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            listener.bind(str(path))
+            held.callback(unlink_owned, path.lstat())
+        if project:
+            require_worker_project_socket_file(path)
+        os.chown(path, 0, gid, follow_symlinks=False)
+        path.chmod(mode)
+        listener.listen(32)
+        yield listener
 
 
 def _notify_ready(*, managed: bool = False) -> None:

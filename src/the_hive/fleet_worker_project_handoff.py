@@ -2,6 +2,7 @@
 
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
+import ctypes
 from dataclasses import asdict, dataclass
 import json
 import os
@@ -20,10 +21,47 @@ from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore, _requi
 _FD = Struct("=i")
 _MAX_REQUEST_BYTES = 4096
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
+_OWNER_FILE_CONTEXT = b"system_u:object_r:the_hive_worker_owner_socket_t:s0"
+_OWNER_PEER_CONTEXT = b"system_u:object_r:the_hive_worker_owner_peer_t:s0"
+_PEERSEC_LIMIT = 255
 
 
 class WorkerProjectHandoffError(ValueError):
     """The privileged owner could not verify the project handoff."""
+
+
+@contextmanager
+def worker_project_socket_labels() -> Iterator[None]:
+    """Apply the two endpoint labels only during socket creation and bind."""
+    api = ctypes.CDLL("libselinux.so.1", use_errno=True)
+    if api.security_getenforce() != 1:
+        raise WorkerProjectHandoffError("worker_project_socket_label_unverified")
+    api.freecon.argtypes = (ctypes.c_void_p,)
+    api.freecon.restype = None
+
+    def restore(set_context, previous: ctypes.c_void_p) -> None:
+        try:
+            if set_context(ctypes.cast(previous, ctypes.c_char_p)) != 0:
+                raise WorkerProjectHandoffError("worker_project_socket_label_restore_failed")
+        finally:
+            if previous.value is not None:
+                api.freecon(previous)
+
+    with ExitStack() as held:
+        for kind, label in (("sock", _OWNER_PEER_CONTEXT), ("fs", _OWNER_FILE_CONTEXT)):
+            get_context = getattr(api, f"get{kind}createcon_raw")
+            get_context.argtypes = (ctypes.POINTER(ctypes.c_void_p),)
+            get_context.restype = ctypes.c_int
+            set_context = getattr(api, f"set{kind}createcon_raw")
+            set_context.argtypes = (ctypes.c_char_p,)
+            set_context.restype = ctypes.c_int
+            previous = ctypes.c_void_p()
+            if get_context(ctypes.byref(previous)) != 0:
+                raise WorkerProjectHandoffError("worker_project_socket_label_unverified")
+            held.callback(restore, set_context, previous)
+            if set_context(label) != 0:
+                raise WorkerProjectHandoffError("worker_project_socket_label_unverified")
+        yield
 
 
 @dataclass(frozen=True, slots=True)
@@ -84,6 +122,7 @@ def send_worker_project_handoff(
     ):
         raise WorkerProjectHandoffError("worker_project_handoff_invalid")
     connection.getpeername()
+    _require_project_owner_peer(connection)
     with _hold_socket_peer_pidfd(connection) as peer_pidfd:
         if pidfs_identity(peer_pidfd) != pidfs_identity(receiver_pidfd):
             raise WorkerProjectHandoffError("worker_project_owner_unverified")
@@ -91,6 +130,17 @@ def send_worker_project_handoff(
         rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, _FD.pack(owner_pidfd))]
         if connection.sendmsg([request], rights, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(request):
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+
+
+def _require_project_owner_peer(connection: socket.socket) -> None:
+    context = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, _PEERSEC_LIMIT)
+    if context.rstrip(b"\0") != _OWNER_PEER_CONTEXT:
+        raise WorkerProjectHandoffError("worker_project_owner_unverified")
+
+
+def require_worker_project_socket_file(path: Path) -> None:
+    if os.getxattr(path, "security.selinux", follow_symlinks=False).rstrip(b"\0") != _OWNER_FILE_CONTEXT:
+        raise WorkerProjectHandoffError("worker_project_socket_label_unverified")
 
 
 @contextmanager

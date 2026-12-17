@@ -89,11 +89,12 @@ def _next(state, **changes):
     )
 
 
-@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "missing_pidfd", "extra_pidfd"))
-def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root, mode):
+@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "missing_pidfd", "extra_pidfd", "unlabelled_owner"))
+def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root, monkeypatch, mode):
     from struct import pack
 
     from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+    from the_hive import fleet_worker_project_handoff as wire
     from the_hive.fleet_worker_project_handoff import (
         WorkerProjectHandoff, WorkerProjectHandoffError, _lease_project_packet, send_worker_project_handoff,
     )
@@ -114,7 +115,15 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
         with sender, receiver:
             receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
             if mode == "authorized":
+                monkeypatch.setattr(wire, "_require_project_owner_peer", lambda channel: channel is sender)
                 send_worker_project_handoff(sender, lease, owner_fd, owner_fd, deadline_ns=deadline)
+            elif mode == "unlabelled_owner":
+                with pytest.raises((WorkerProjectHandoffError, OSError)):
+                    send_worker_project_handoff(sender, lease, owner_fd, owner_fd, deadline_ns=deadline)
+                receiver.setblocking(False)
+                with pytest.raises(BlockingIOError):
+                    receiver.recv(1)
+                return
             elif mode == "foreign_sender":
                 subprocess.run([
                     sys.executable, "-c",

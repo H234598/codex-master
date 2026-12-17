@@ -4,6 +4,70 @@ from pathlib import Path
 
 
 class NativeMcpServiceTests(unittest.TestCase):
+    def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, patch
+        from the_hive import fleet_worker_project_handoff as handoff
+
+        calls = []
+
+        def remember(kind):
+            return Mock(side_effect=lambda label: calls.append((kind, getattr(label, "value", label))) or 0)
+
+        api = SimpleNamespace(
+            security_getenforce=Mock(return_value=1), freecon=Mock(),
+            getsockcreatecon_raw=Mock(return_value=0), getfscreatecon_raw=Mock(return_value=0),
+            setsockcreatecon_raw=remember("peer"), setfscreatecon_raw=remember("file"),
+        )
+        with patch.object(handoff.ctypes, "CDLL", return_value=api):
+            with self.assertRaisesRegex(RuntimeError, "bind failed"), handoff.worker_project_socket_labels():
+                self.assertEqual(calls, [
+                    ("peer", handoff._OWNER_PEER_CONTEXT), ("file", handoff._OWNER_FILE_CONTEXT),
+                ])
+                raise RuntimeError("bind failed")
+        self.assertEqual(calls, [
+            ("peer", handoff._OWNER_PEER_CONTEXT), ("file", handoff._OWNER_FILE_CONTEXT),
+            ("file", None), ("peer", None),
+        ])
+
+    def test_native_worker_owner_socket_checks_label_before_listening(self):
+        import socket
+        from contextlib import contextmanager
+        from unittest.mock import MagicMock, patch
+
+        from the_hive import fleet_worker_project_handoff as handoff
+        from the_hive import native_mcp_service as service
+
+        calls = []
+        endpoint = service.ROOT_WORKER_PROJECT_SOCKET
+        listener = MagicMock()
+        listener.__enter__.return_value = listener
+        listener.bind.side_effect = lambda _: calls.append("bind")
+
+        @contextmanager
+        def socket_labels():
+            calls.append("set")
+            yield
+            calls.append("restore")
+
+        with (
+            patch.object(service, "_reclaim_stale_native_listener"),
+            patch.object(service.socket, "socket", return_value=listener) as create,
+            patch.object(Path, "lstat", side_effect=FileNotFoundError) as lstat,
+            patch.object(handoff, "worker_project_socket_labels", socket_labels),
+            patch.object(handoff, "require_worker_project_socket_file") as verify,
+        ):
+            lstat.side_effect = [os.stat("."), FileNotFoundError]
+            verify.side_effect = lambda _: calls.append("verify")
+            listener.listen.side_effect = lambda _: calls.append("listen")
+            with patch.object(service.os, "chown"), patch.object(Path, "chmod"):
+                with service._root_service_listener(
+                    endpoint, gid=0, witness=True, socket_type=socket.SOCK_SEQPACKET, mode=0o600,
+                ) as bound:
+                    self.assertIs(bound, listener)
+            create.assert_called_once_with(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.assertEqual(calls, ["set", "bind", "restore", "verify", "listen"])
+
     def test_listener_owner_creates_missing_runtime_directory(self):
         import stat
         import tempfile

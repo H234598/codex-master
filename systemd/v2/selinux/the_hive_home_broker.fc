@@ -31,6 +31,7 @@
 /run/credentials/the-hive-worker-openai-relay@c[0-9]{1,4}\\x2cc[0-9]{1,4}\.service/v1-openai-binding -- system_u:object_r:the_hive_v1_openai_binding_t:s0
 /usr/libexec/the-hive-control-gateway -- system_u:object_r:the_hive_control_gateway_exec_t:s0
 /run/the-hive-home-broker/control-gateway\.sock -s system_u:object_r:the_hive_control_gateway_socket_t:s0
+/run/the-hive/worker-project-owner\.sock -s system_u:object_r:the_hive_worker_owner_socket_t:s0
 /run/the-hive-home-broker/v1-control-gateway\.json -- system_u:object_r:the_hive_control_gateway_binding_source_t:s0
 /run/the-hive-home-broker/v1-control-client\.json -- system_u:object_r:the_hive_control_gateway_client_t:s0
 /run/credentials/the-hive-control-gateway\.service/v1-control-gateway -- system_u:object_r:the_hive_control_gateway_binding_t:s0
