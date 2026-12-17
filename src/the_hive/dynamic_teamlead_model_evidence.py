@@ -26,6 +26,7 @@ from the_hive.usage_snapshot import (
 _CLI_RELEASE = ".local/share/codex-usage/hive-start-cli-3d8863ea"
 _CLI_PACKAGE_SHA256 = "3d8863eabe95b99ad3f4048b69c2aa3938d5693a1626441e7686a9569941b3c7"
 _PUBLISHER = "codex-usage.service"
+_PUBLISHER_WAIT_SECONDS = 270
 _HOURLY_PROBE = "the-hive-hive-hourly-probe.service"
 _CODEX_CLI = "/usr/local/bin/codex"
 _GATEWAY_PATH = "/usr/local/bin:/usr/bin:/bin"
@@ -131,7 +132,19 @@ def _run(
 
 
 def _start_user_unit(unit: str, home: Path, deadline_ns: int) -> None:
-    _run(["/usr/bin/systemctl", "--user", "start", unit], home, deadline_ns, 75)
+    maximum_seconds = _PUBLISHER_WAIT_SECONDS
+    if unit == _HOURLY_PROBE:
+        from the_hive.hive.hourly_probe import (
+            RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS,
+        )
+
+        maximum_seconds = RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS + 2
+    _run(
+        ["/usr/bin/systemctl", "--user", "start", unit],
+        home,
+        deadline_ns,
+        maximum_seconds,
+    )
 
 
 def _check_usage_evidence(
@@ -195,7 +208,8 @@ def prepare_start_model_evidence(
     verify_only: bool = False,
 ) -> None:
     if not is_dynamic_teamlead_sol_model(model_id) or (
-        backend_account_sha256 is None and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
+        backend_account_sha256 is None
+        and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
     ):
         raise GatewaySocketError("start_model_unavailable")
     home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
@@ -203,14 +217,19 @@ def prepare_start_model_evidence(
         if backend_account_sha256 is None:
             raise GatewaySocketError("start_model_unavailable")
         _check_usage_evidence(
-            home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True,
+            home,
+            deadline_ns,
+            request_id,
+            model_id,
+            backend_account_sha256,
+            verify_only=True,
         )
         return
     gate = read_probe_gate()
     if gate["reason_code"] in {"probe_stale", "probe_red"}:
         # A release transition can leave an older failed sample. Recheck once
         # for this request before deciding whether it may use model evidence.
-        # The unit can publish a fresh record while returning a blocked status.
+        # A failed check can still publish the current blocking reason.
         with suppress(subprocess.CalledProcessError):
             _start_user_unit(_HOURLY_PROBE, home, deadline_ns - 15 * 10**9)
         gate = read_probe_gate()
@@ -225,7 +244,9 @@ def prepare_start_model_evidence(
             raise GatewaySocketError("start_usage_producer_unavailable")
         if deadline_ns - monotonic_ns() <= 65 * 10**9:
             raise GatewaySocketError("start_evidence_deadline")
-        _probe_and_publish(home, deadline_ns, request_id, model_id, backend_account_sha256)
+        _probe_and_publish(
+            home, deadline_ns, request_id, model_id, backend_account_sha256
+        )
     if not ready or gate["allowed"] is not True:
         verify_reserve_ns = (
             (_VERIFY_SECONDS + 1) * 10**9 if backend_account_sha256 is not None else 0
@@ -235,5 +256,10 @@ def prepare_start_model_evidence(
             raise GatewaySocketError("start_probe_unavailable")
     if backend_account_sha256 is not None:
         _check_usage_evidence(
-            home, deadline_ns, request_id, model_id, backend_account_sha256, verify_only=True
+            home,
+            deadline_ns,
+            request_id,
+            model_id,
+            backend_account_sha256,
+            verify_only=True,
         )

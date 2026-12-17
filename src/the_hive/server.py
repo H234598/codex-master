@@ -13,7 +13,12 @@ import contextlib
 import contextvars
 import ctypes
 import datetime as _dt
-from dataclasses import asdict, dataclass, field as dataclass_field, replace as dataclass_replace
+from dataclasses import (
+    asdict,
+    dataclass,
+    field as dataclass_field,
+    replace as dataclass_replace,
+)
 import errno
 import functools
 import fcntl
@@ -340,7 +345,11 @@ from the_hive.agent_resolver import (
     validate_canonical_agent_tuple,
 )
 from the_hive.hive.admission import create_assignment_admission
-from the_hive.hive.authority import SPECIALIST_EXECUTION_CAPABILITY, AuthorityEngine, DelegationGrant
+from the_hive.hive.authority import (
+    SPECIALIST_EXECUTION_CAPABILITY,
+    AuthorityEngine,
+    DelegationGrant,
+)
 from the_hive.hive.cli import add_hive_cli_parsers, run_hive_cli
 from the_hive.hive.dispatch import (
     AssignmentIntent,
@@ -601,8 +610,11 @@ def _service_tier_for_agent(agent: str) -> str:
 
 
 def _native_assignment_write_roots(
-    cwd: Path, declared_paths: tuple[str, ...], *,
-    project_fd: int | None = None, project_identity: tuple[int, int] | None = None,
+    cwd: Path,
+    declared_paths: tuple[str, ...],
+    *,
+    project_fd: int | None = None,
+    project_identity: tuple[int, int] | None = None,
 ) -> tuple[tuple[str, int, int, str], ...]:
     """Resolve exact write roots relative to one opened, verified worktree."""
     import errno
@@ -615,21 +627,31 @@ def _native_assignment_write_roots(
         fd = os.open(cwd, flags) if project_fd is None else os.dup(project_fd)
         try:
             base = os.fstat(fd)
-            if project_identity is not None and (base.st_dev, base.st_ino) != project_identity:
+            if (
+                project_identity is not None
+                and (base.st_dev, base.st_ino) != project_identity
+            ):
                 raise AgentError("native_assignment_worktree_changed")
             for raw in declared_paths:
                 relative = PurePosixPath(raw)
                 path = cwd / relative
                 if (
-                    not raw or not raw.isprintable() or relative.is_absolute()
-                    or ".." in relative.parts or relative.as_posix() != raw
+                    not raw
+                    or not raw.isprintable()
+                    or relative.is_absolute()
+                    or ".." in relative.parts
+                    or relative.as_posix() != raw
                     or any(character in str(path) for character in "*?[]")
                 ):
                     raise AgentError("native_assignment_filesystem_path_invalid")
                 current = os.dup(fd)
                 try:
                     for index, part in enumerate(relative.parts):
-                        component_flags = flags if index + 1 < len(relative.parts) else flags & ~os.O_DIRECTORY
+                        component_flags = (
+                            flags
+                            if index + 1 < len(relative.parts)
+                            else flags & ~os.O_DIRECTORY
+                        )
                         child = os.open(part, component_flags, dir_fd=current)
                         os.close(current)
                         current = child
@@ -653,26 +675,37 @@ def _native_assignment_write_roots(
 
 
 def _native_assignment_scope_args(
-    cwd: Path, declared_paths: tuple[str, ...], legacy_args: list[str], *,
+    cwd: Path,
+    declared_paths: tuple[str, ...],
+    legacy_args: list[str],
+    *,
     roots: tuple[tuple[str, int, int, str], ...] | None = None,
 ) -> list[str]:
     """Translate the admitted write scope without widening a filesystem grant."""
     observed = _native_assignment_write_roots(cwd, declared_paths)
     if roots is not None and roots != observed:
         raise AgentError("native_assignment_write_roots_changed")
-    grants = [f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed]
+    grants = [
+        f'{json.dumps(path, ensure_ascii=False)}="write"' for path, _, _, _ in observed
+    ]
     suffix = ["--yolo", "-s", "danger-full-access", "--search"]
-    if legacy_args[-len(suffix):] != suffix:
+    if legacy_args[-len(suffix) :] != suffix:
         raise AgentError("native_assignment_filesystem_argv_unrecognized")
     permissions = 'permissions={hive-assignment={extends=":read-only",filesystem={'
     permissions += ",".join(dict.fromkeys(grants)) + "}}}"
     return [
-        *legacy_args[:-len(suffix)], "--search",
-        "-c", 'approval_policy="never"',
-        "-c", 'cli_auth_credentials_store="file"',
-        "-c", 'default_permissions="hive-assignment"',
-        "-c", permissions,
-        "-c", "features.use_legacy_landlock=false",
+        *legacy_args[: -len(suffix)],
+        "--search",
+        "-c",
+        'approval_policy="never"',
+        "-c",
+        'cli_auth_credentials_store="file"',
+        "-c",
+        'default_permissions="hive-assignment"',
+        "-c",
+        permissions,
+        "-c",
+        "features.use_legacy_landlock=false",
     ]
 
 
@@ -1352,12 +1385,24 @@ class ResourceGateRuntime:
     cgroup_adapter: SystemdUserCgroupAdapter | None
     h2_ready: bool = False
     hive_runtime: HiveRuntime | None = None
-    _native_lock: object = dataclass_field(default_factory=threading.RLock, repr=False, compare=False)
-    _native_holds: list[int] = dataclass_field(default_factory=lambda: [0], repr=False, compare=False)
-    _native_close_pending: list[bool] = dataclass_field(default_factory=lambda: [False], repr=False, compare=False)
-    _native_loans: list[object] = dataclass_field(default_factory=list, repr=False, compare=False)
-    _native_originals: dict[int, object] = dataclass_field(default_factory=dict, repr=False, compare=False)
-    _native_collection_failed: list[object] = dataclass_field(default_factory=list, repr=False, compare=False)
+    _native_lock: object = dataclass_field(
+        default_factory=threading.RLock, repr=False, compare=False
+    )
+    _native_holds: list[int] = dataclass_field(
+        default_factory=lambda: [0], repr=False, compare=False
+    )
+    _native_close_pending: list[bool] = dataclass_field(
+        default_factory=lambda: [False], repr=False, compare=False
+    )
+    _native_loans: list[object] = dataclass_field(
+        default_factory=list, repr=False, compare=False
+    )
+    _native_originals: dict[int, object] = dataclass_field(
+        default_factory=dict, repr=False, compare=False
+    )
+    _native_collection_failed: list[object] = dataclass_field(
+        default_factory=list, repr=False, compare=False
+    )
 
     def _native_launch_access(self, repo_id: str):
         lifecycle = _worktree_lifecycle_store()
@@ -1379,12 +1424,20 @@ class ResourceGateRuntime:
         if prepared is None or prepared[0] is not self:
             raise AgentError("native_original_inputs_not_prepared")
         loan = prepared[1]
-        if (loan.coordinator is not coordinator or loan.prefix is not prefix
-                or loan.collected or loan.started or loan.worker_thread is not None):
+        if (
+            loan.coordinator is not coordinator
+            or loan.prefix is not prefix
+            or loan.collected
+            or loan.started
+            or loan.worker_thread is not None
+        ):
             raise AgentError("native_original_inputs_already_bound")
-        accesses = [access for access in loan.accesses
-                    if access._registry is self.hive_runtime.repositories
-                    and access._binding.repo_id == repo_id]
+        accesses = [
+            access
+            for access in loan.accesses
+            if access._registry is self.hive_runtime.repositories
+            and access._binding.repo_id == repo_id
+        ]
         if len(accesses) != 1:
             raise AgentError("native_original_project_access_unavailable")
         return lifecycle, loan, accesses[0]
@@ -1430,7 +1483,11 @@ class ResourceGateRuntime:
                 raise AgentError("native_original_collection_held")
             for loan in tuple(self._native_loans):
                 original = self._native_originals.get(id(loan))
-                if original is not None and original._closed and (loan.finished or not loan.started):
+                if (
+                    original is not None
+                    and original._closed
+                    and (loan.finished or not loan.started)
+                ):
                     try:
                         loan.collect()
                     except BaseException:
@@ -1487,13 +1544,29 @@ class ResourceEvidenceOperatorViewV2:
     measurements: ResourceMeasurementsV2 | None
 
 
-def _adopt_original_native_source(original, native_owner, admission, *, lease, resources,
-                                 lifecycle, reference_id, producer=None, auth_sha256=None, write_roots=None):
+def _adopt_original_native_source(
+    original,
+    native_owner,
+    admission,
+    *,
+    lease,
+    resources,
+    lifecycle,
+    reference_id,
+    producer=None,
+    auth_sha256=None,
+    write_roots=None,
+):
     """Return a rejected handoff on its caller; adopted inputs use the dispatcher."""
     try:
         native_owner.adopt_native_original(
-            original, admission, lease=lease, resources=resources,
-            lifecycle=lifecycle, reference_id=reference_id, producer=producer,
+            original,
+            admission,
+            lease=lease,
+            resources=resources,
+            lifecycle=lifecycle,
+            reference_id=reference_id,
+            producer=producer,
             **({"auth_sha256": auth_sha256} if auth_sha256 is not None else {}),
             **({"write_roots": write_roots} if write_roots is not None else {}),
         )
@@ -1511,12 +1584,19 @@ def _adopt_original_native_source(original, native_owner, admission, *, lease, r
             try:
                 family_ended = getattr(original, "family_ended", None)
                 close_after_end = getattr(original, "close_after_end", None)
-                if callable(family_ended) and family_ended() and callable(close_after_end):
+                if (
+                    callable(family_ended)
+                    and family_ended()
+                    and callable(close_after_end)
+                ):
                     close_after_end()
             except Exception:
                 pass
             try:
-                from the_hive.admission_runtime import collect_native_originals_on_owner_thread
+                from the_hive.admission_runtime import (
+                    collect_native_originals_on_owner_thread,
+                )
+
                 collect_native_originals_on_owner_thread()
             except Exception:
                 pass
@@ -1571,16 +1651,24 @@ def _native_launch_input_scope():
         return
     coordinator = _worktree_lifecycle_store()._coordinator()
     prefix = coordinator._prefix.get()
-    if (prefix is None or coordinator.runtime is not runtime.hive_runtime
-            or coordinator._active.get() is not None):
+    if (
+        prefix is None
+        or coordinator.runtime is not runtime.hive_runtime
+        or coordinator._active.get() is not None
+    ):
         yield
         return
-    accesses = [access for group in prefix[4].values() for access in group.values()
-                if access._registry is runtime.hive_runtime.repositories]
+    accesses = [
+        access
+        for group in prefix[4].values()
+        for access in group.values()
+        if access._registry is runtime.hive_runtime.repositories
+    ]
     if not accesses:
         yield
         return
     from the_hive.hive.lifecycle_owner import _ExecutionInputBorrow
+
     loan = _ExecutionInputBorrow(coordinator, accesses[0])
     token = _NATIVE_LAUNCH_INPUTS.set((runtime, loan))
     try:
@@ -1602,8 +1690,10 @@ def _resource_gate_runtime_scope(runtime: ResourceGateRuntime) -> Iterator[None]
     if not isinstance(runtime, ResourceGateRuntime):
         raise AgentError("resource_snapshot_invalid")
     from the_hive.admission_runtime import collect_native_originals_on_owner_thread
+
     collect_native_originals_on_owner_thread()
     from the_hive.native_owner_dispatch import native_owner_scope
+
     with native_owner_scope():
         token = _RESOURCE_GATE_RUNTIME.set(runtime)
         try:
@@ -1684,7 +1774,9 @@ def _compose_resource_gate_runtime(
             result = (
                 _resource_gate_inputs(state, hive_runtime=hive_runtime)
                 if probe_cgroup
-                else _resource_gate_inputs(state, hive_runtime=hive_runtime, probe_cgroup=False)
+                else _resource_gate_inputs(
+                    state, hive_runtime=hive_runtime, probe_cgroup=False
+                )
             )
             owner.pop_all()
             return result
@@ -3030,8 +3122,11 @@ def normalized_compare_path(path: Path) -> Path:
 
 def codex_home_context(*, inventory: InventorySnapshot | None = None) -> dict[str, Any]:
     raw_codex_home = os.environ.get("CODEX_HOME")
-    classification = (classify_codex_home(raw_codex_home, inventory=inventory)
-                      if inventory is not None else classify_codex_home(raw_codex_home))
+    classification = (
+        classify_codex_home(raw_codex_home, inventory=inventory)
+        if inventory is not None
+        else classify_codex_home(raw_codex_home)
+    )
 
     return {
         "name": "codex_home_context",
@@ -3046,7 +3141,9 @@ def codex_home_context(*, inventory: InventorySnapshot | None = None) -> dict[st
 
 
 def classify_codex_home(
-    raw_codex_home: str | None, *, inventory: InventorySnapshot | None = None,
+    raw_codex_home: str | None,
+    *,
+    inventory: InventorySnapshot | None = None,
 ) -> dict[str, Any]:
     active_home = (
         Path(raw_codex_home).expanduser() if raw_codex_home else Path.home() / ".codex"
@@ -3727,9 +3824,15 @@ def active_codex_home_path() -> Path:
 def _is_codex_usage_profile_home(codex_home: Path) -> bool:
     raw = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
     declared = Path(os.path.abspath(raw))
-    roots = (CODEX_USAGE_PROFILES_ROOT, Path.home() / ".local/share/codex-usage/profiles")
-    return any(declared.is_relative_to(Path(os.path.abspath(root)))
-               or codex_home.is_relative_to(normalized_compare_path(root)) for root in roots)
+    roots = (
+        CODEX_USAGE_PROFILES_ROOT,
+        Path.home() / ".local/share/codex-usage/profiles",
+    )
+    return any(
+        declared.is_relative_to(Path(os.path.abspath(root)))
+        or codex_home.is_relative_to(normalized_compare_path(root))
+        for root in roots
+    )
 
 
 def _is_isolated_queen_home(codex_home: Path) -> bool:
@@ -4022,7 +4125,8 @@ def managed_home_in_process_ancestry(
         if configured_home:
             classification = (
                 classify_codex_home(configured_home, inventory=inventory)
-                if inventory is not None else classify_codex_home(configured_home)
+                if inventory is not None
+                else classify_codex_home(configured_home)
             )
             if classification["home_kind"] == "managed_agent_home":
                 return True
@@ -4033,7 +4137,8 @@ def managed_home_in_process_ancestry(
 
 
 def read_supervised_mcp_requester_home(
-    proof: NativeMcpRequester, connection: Socket,
+    proof: NativeMcpRequester,
+    connection: Socket,
 ) -> Path | None:
     """Resolve the live peer's effective Codex home, without granting a role."""
     from the_hive.native_original import NativeBindingError
@@ -4061,7 +4166,10 @@ def read_supervised_mcp_requester_home(
 
 
 def _supervised_mcp_home(
-    proof: NativeMcpRequester, connection: Socket, *, inventory: InventorySnapshot,
+    proof: NativeMcpRequester,
+    connection: Socket,
+    *,
+    inventory: InventorySnapshot,
 ) -> tuple[Path, bool] | None:
     from the_hive.native_original import NativeBindingError
 
@@ -4072,7 +4180,9 @@ def _supervised_mcp_home(
         active_home = active_codex_home_path()
         if normalized_compare_path(peer_home) != active_home:
             return None
-        ancestry = managed_home_in_process_ancestry(start_pid=proof.process.pid, inventory=inventory)
+        ancestry = managed_home_in_process_ancestry(
+            start_pid=proof.process.pid, inventory=inventory
+        )
         proof.revalidate(connection)
         if ancestry is not None and active_codex_home_path() == active_home:
             return active_home, ancestry
@@ -4082,11 +4192,16 @@ def _supervised_mcp_home(
 
 
 def _queen_process_role_for_mcp(
-    home: Path, requester: tuple[NativeMcpRequester, Socket] | None,
+    home: Path,
+    requester: tuple[NativeMcpRequester, Socket] | None,
 ) -> QueenProcessBinding | None:
     from the_hive.native_original import NativeBindingError
     from the_hive.native_owner_dispatch import current_native_owner
-    from the_hive.queen_role import queen_binding_token, read_published_queen_binding, read_queen_process_role
+    from the_hive.queen_role import (
+        queen_binding_token,
+        read_published_queen_binding,
+        read_queen_process_role,
+    )
 
     if requester is None:
         return read_queen_process_role(home)
@@ -4096,8 +4211,14 @@ def _queen_process_role_for_mcp(
         relay = proof.process.pid
         parent = int(read_proc_status(Path("/proc") / str(relay)).get("PPid", "0"))
         registrar = current_native_owner().registrar
-        binding = read_published_queen_binding(home, pid=parent) if parent > 1 and registrar else None
-        if binding is None or not registrar.observe_queen_binding(relay, queen_binding_token(home, binding)):
+        binding = (
+            read_published_queen_binding(home, pid=parent)
+            if parent > 1 and registrar
+            else None
+        )
+        if binding is None or not registrar.observe_queen_binding(
+            relay, queen_binding_token(home, binding)
+        ):
             return None
         proof.revalidate(connection)
         return binding
@@ -4109,23 +4230,39 @@ def master_tool_access_status() -> dict[str, Any]:
     requester = _SUPERVISED_MCP_REQUESTER.get()
     home = active_codex_home_path()
     if _is_isolated_queen_home(home):
-        peer_home = read_supervised_mcp_requester_home(*requester) if requester else home
+        peer_home = (
+            read_supervised_mcp_requester_home(*requester) if requester else home
+        )
         role = (
-            "koenigin" if peer_home is not None and normalized_compare_path(peer_home) == home
-            and not _is_codex_usage_profile_home(home) and not _is_codex_usage_profile_home(peer_home)
-            and _queen_process_role_for_mcp(home, requester) else None
+            "koenigin"
+            if peer_home is not None
+            and normalized_compare_path(peer_home) == home
+            and not _is_codex_usage_profile_home(home)
+            and not _is_codex_usage_profile_home(peer_home)
+            and _queen_process_role_for_mcp(home, requester)
+            else None
         )
         return _master_role_status(role)
 
     inventory = effective_observation_inventory()[0] if requester else None
-    bound = _supervised_mcp_home(*requester, inventory=inventory) if requester and inventory is not None else None
+    bound = (
+        _supervised_mcp_home(*requester, inventory=inventory)
+        if requester and inventory is not None
+        else None
+    )
     if requester is not None and bound is None:
         # The registrar attests new native processes, not the MCP caller.
         return _master_role_status(None)
-    context = codex_home_context(inventory=inventory) if inventory is not None else codex_home_context()
+    context = (
+        codex_home_context(inventory=inventory)
+        if inventory is not None
+        else codex_home_context()
+    )
     principal_class: str | None = None
     active_home, ancestry_managed = (
-        bound if bound is not None else (active_codex_home_path(), managed_home_in_process_ancestry())
+        bound
+        if bound is not None
+        else (active_codex_home_path(), managed_home_in_process_ancestry())
     )
     if active_home != home:
         return _master_role_status(None)
@@ -5601,21 +5738,30 @@ def _tmux_args_for_session(
     if socket_name is not None:
         if snapshot is None:
             snapshot, _registry_backed = effective_observation_inventory()
-        agent = next(agent for agent in snapshot.agent_ids
-                     if snapshot.agents[agent].session == session)
+        agent = next(
+            agent
+            for agent in snapshot.agent_ids
+            if snapshot.agents[agent].session == session
+        )
         meta = read_meta(agent, snapshot=snapshot)
         if G5_NATIVE_RUNNER_META_KEY in meta:
-            return [*_native_tmux_prefix(socket_name, meta.get("tmux_directory")), *args]
+            return [
+                *_native_tmux_prefix(socket_name, meta.get("tmux_directory")),
+                *args,
+            ]
     return ["-L", socket_name, *args] if socket_name is not None else args
 
 
 def _native_tmux_prefix(socket_name: str, temporary_directory: object) -> list[str]:
     """Route presentation to the exact TMPDIR already assigned by the owner."""
-    if (not isinstance(temporary_directory, str) or not temporary_directory
-            or "\0" in temporary_directory
-            or not Path(temporary_directory).is_absolute()
-            or ".." in Path(temporary_directory).parts
-            or G5_TMUX_SOCKET_RE.fullmatch(socket_name) is None):
+    if (
+        not isinstance(temporary_directory, str)
+        or not temporary_directory
+        or "\0" in temporary_directory
+        or not Path(temporary_directory).is_absolute()
+        or ".." in Path(temporary_directory).parts
+        or G5_TMUX_SOCKET_RE.fullmatch(socket_name) is None
+    ):
         raise AgentError("private tmux routing metadata is invalid")
     return ["-S", str(Path(temporary_directory) / socket_name)]
 
@@ -6610,20 +6756,19 @@ def _hold_server_lifecycle_inputs() -> Iterator[WorktreeLifecycleStore]:
     lifecycle = _worktree_lifecycle_store()
     coordinator = lifecycle._coordinator()
     if (
-        (
-            _LIFECYCLE_LOCK_STACK.get()
-            or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
-            or _SPAWN_ADMISSION_LOCK_STACK.get()
-        )
-        and coordinator._prefix.get() is None
-    ):
+        _LIFECYCLE_LOCK_STACK.get()
+        or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
+        or _SPAWN_ADMISSION_LOCK_STACK.get()
+    ) and coordinator._prefix.get() is None:
         raise WorktreeLifecycleError("lifecycle_input_order_violation")
     with lifecycle.hold_owner_inputs():
         yield lifecycle
 
 
 @contextlib.contextmanager
-def _optional_agent_owner_prefix(*, tolerate_unavailable: bool = False) -> Iterator[bool]:
+def _optional_agent_owner_prefix(
+    *, tolerate_unavailable: bool = False
+) -> Iterator[bool]:
     """Borrow an already-bound owner before agent locks when one exists."""
     from the_hive.hive.repositories import RepositoryError
     from the_hive.hive.runtime import HiveRuntimeError
@@ -6631,15 +6776,22 @@ def _optional_agent_owner_prefix(*, tolerate_unavailable: bool = False) -> Itera
 
     gate = _RESOURCE_GATE_RUNTIME.get()
     state = gate.state if isinstance(gate, ResourceGateRuntime) else None
-    if not isinstance(state, HiveStateStore) or getattr(
-        state, "_lifecycle_coordinator", None
-    ) is None:
+    if (
+        not isinstance(state, HiveStateStore)
+        or getattr(state, "_lifecycle_coordinator", None) is None
+    ):
         yield False
         return
     with contextlib.ExitStack() as stack:
         try:
             stack.enter_context(_hold_server_lifecycle_inputs())
-        except (HiveStateError, WorktreeLifecycleError, HiveRuntimeError, RepositoryError, OSError):
+        except (
+            HiveStateError,
+            WorktreeLifecycleError,
+            HiveRuntimeError,
+            RepositoryError,
+            OSError,
+        ):
             if not tolerate_unavailable:
                 raise
             yield False
@@ -6685,13 +6837,10 @@ def _write_native_agent_registry(
         lifecycle = _worktree_lifecycle_store()
         coordinator = lifecycle._coordinator()
         if (
-            (
-                _LIFECYCLE_LOCK_STACK.get()
-                or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
-                or _SPAWN_ADMISSION_LOCK_STACK.get()
-            )
-            and coordinator._prefix.get() is None
-        ):
+            _LIFECYCLE_LOCK_STACK.get()
+            or _NATIVE_AGENT_REGISTRY_LOCK_STACK.get()
+            or _SPAWN_ADMISSION_LOCK_STACK.get()
+        ) and coordinator._prefix.get() is None:
             raise WorktreeLifecycleError("lifecycle_input_order_violation")
         with lifecycle.hold_owner_inputs():
             return _write_native_agent_registry_guarded(
@@ -6719,23 +6868,36 @@ def _write_native_agent_registry_guarded(
                     stopped_managed_sessions=stopped_managed_sessions,
                     max_bytes=MAX_NATIVE_AGENT_REGISTRY_BYTES,
                 ) as encoded:
-                    transaction = lifecycle.native_writer_transaction() if lifecycle is not None else contextlib.nullcontext()
+                    transaction = (
+                        lifecycle.native_writer_transaction()
+                        if lifecycle is not None
+                        else contextlib.nullcontext()
+                    )
                     with transaction:
                         if lifecycle is not None:
                             try:
                                 lifecycle.reserve_native_reference(
-                                    reference_id="native-registry-cleanup", now=int(timestamp)
+                                    reference_id="native-registry-cleanup",
+                                    now=int(timestamp),
                                 )
                             except Exception as exc:
-                                raise AgentError("native lifecycle protection unavailable") from exc
+                                raise AgentError(
+                                    "native lifecycle protection unavailable"
+                                ) from exc
                         replace_private_text(
                             NATIVE_AGENT_REGISTRY_FILE, encoded.decode("utf-8")
                         )
                         if lifecycle is not None:
-                            from the_hive.hive.lifecycle_owner import HostLifecycleSource, LifecycleSourceLifetime
+                            from the_hive.hive.lifecycle_owner import (
+                                HostLifecycleSource,
+                                LifecycleSourceLifetime,
+                            )
 
                             source = lifecycle._coordinator().source
-                            if type(source) is LifecycleSourceLifetime and type(source.source) is HostLifecycleSource:
+                            if (
+                                type(source) is LifecycleSourceLifetime
+                                and type(source.source) is HostLifecycleSource
+                            ):
                                 source.source.refresh_native_after_owner_write()
             except (RegistryByteBudgetError, ValueError) as exc:
                 raise AgentError(str(exc)) from exc
@@ -7093,21 +7255,39 @@ def _verify_original_native_project(original, effect: dict) -> None:
 
 
 def _native_effect_target_binding(target: dict) -> str:
-    return hashlib.sha256(json.dumps(
-        {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
-        sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return hashlib.sha256(
+        json.dumps(
+            {"thread_id": target["thread_id"], "agent_path": target["agent_path"]},
+            sort_keys=True,
+            separators=(",", ":"),
+        ).encode()
+    ).hexdigest()
 
 
-def _validate_original_native_effect_environment(original, target: dict, view: dict) -> None:
+def _validate_original_native_effect_environment(
+    original, target: dict, view: dict
+) -> None:
     effect = target["effective_environment"]
-    if (type(effect) is not dict
-            or set(effect) != {"model", "reasoning_effort", "project", "executor", "routes", "provider_id", "provider_base_url"}
-            or effect["executor"] != "local" or effect["model"] != view["model"]
-            or effect["provider_id"] != "openai"
-            or effect["provider_base_url"] not in {None, "https://api.openai.com/v1"}
-            or effect["provider_base_url"] != view["provider_base_url"]
-            or type(effect["reasoning_effort"]) is not str
-            or type(effect["routes"]) is not dict):
+    if (
+        type(effect) is not dict
+        or set(effect)
+        != {
+            "model",
+            "reasoning_effort",
+            "project",
+            "executor",
+            "routes",
+            "provider_id",
+            "provider_base_url",
+        }
+        or effect["executor"] != "local"
+        or effect["model"] != view["model"]
+        or effect["provider_id"] != "openai"
+        or effect["provider_base_url"] not in {None, "https://api.openai.com/v1"}
+        or effect["provider_base_url"] != view["provider_base_url"]
+        or type(effect["reasoning_effort"]) is not str
+        or type(effect["routes"]) is not dict
+    ):
         raise AgentError("native_effect_environment_unresolved")
     # Reuse the actual model/effort policy, rather than trusting a hook's model
     # string or inventing an exception to its reasoning guard.
@@ -7115,28 +7295,43 @@ def _validate_original_native_effect_environment(original, target: dict, view: d
         raise AgentError("astra_exception_unattested")
     agent_base_args(effect["model"], effect["reasoning_effort"])
     executors = target.get("executor_view")
-    if (type(executors) is not dict or not executors
-            or set(executors) != set(effect["routes"])
-            or any(type(item) is not dict or item.get("cwd") != effect["routes"][key]
-                   or type(item.get("shell")) is not dict
-                   for key, item in executors.items())):
+    if (
+        type(executors) is not dict
+        or not executors
+        or set(executors) != set(effect["routes"])
+        or any(
+            type(item) is not dict
+            or item.get("cwd") != effect["routes"][key]
+            or type(item.get("shell")) is not dict
+            for key, item in executors.items()
+        )
+    ):
         raise AgentError("native_effect_executor_view_unresolved")
     _verify_original_native_project(original, effect)
 
 
 def _native_early_effect_is_load(tool: str) -> bool:
-    return tool in NATIVE_AGENT_LOAD_TARGET_FIELDS or _native_tool_name_matches(tool, "send_input")
+    return tool in NATIVE_AGENT_LOAD_TARGET_FIELDS or _native_tool_name_matches(
+        tool, "send_input"
+    )
 
 
-def _committed_original_effect_child(rows, thread_id: str, *, instance: str,
-                                     lease_session: str) -> dict | None:
-    matches = [row for row in rows if row.get("kind") == "native_original"
-               and row.get("thread_id") == thread_id]
+def _committed_original_effect_child(
+    rows, thread_id: str, *, instance: str, lease_session: str
+) -> dict | None:
+    matches = [
+        row
+        for row in rows
+        if row.get("kind") == "native_original" and row.get("thread_id") == thread_id
+    ]
     if len(matches) != 1:
         return None
     row = matches[0]
-    if (row.get("instance") == instance and row.get("parent_session_id") == lease_session
-            and row.get("phase") == "committed"):
+    if (
+        row.get("instance") == instance
+        and row.get("parent_session_id") == lease_session
+        and row.get("phase") == "committed"
+    ):
         return row
     return None
 
@@ -7148,14 +7343,22 @@ def _native_early_effect_requests_checkpoint(tool: str, arguments: dict) -> bool
     mode = (turns.strip().lower() or "all") if isinstance(turns, str) else "all"
     number = mode.removeprefix("+")
     digits = number.lstrip("0")
-    legacy_nonzero = (number.isascii() and number.isdecimal() and 0 < len(digits) <= 20
-                      and int(digits) <= 2**64 - 1)
-    return (arguments.get("fork_context") is None and (turns is None or isinstance(turns, str))
-            and (mode == "all" or legacy_nonzero))
+    legacy_nonzero = (
+        number.isascii()
+        and number.isdecimal()
+        and 0 < len(digits) <= 20
+        and int(digits) <= 2**64 - 1
+    )
+    return (
+        arguments.get("fork_context") is None
+        and (turns is None or isinstance(turns, str))
+        and (mode == "all" or legacy_nonzero)
+    )
 
 
-def _validate_native_early_effect_checkpoint(target: dict, tool: str, arguments: dict, *,
-                                             root_thread: str, invoking_thread: str) -> bool:
+def _validate_native_early_effect_checkpoint(
+    target: dict, tool: str, arguments: dict, *, root_thread: str, invoking_thread: str
+) -> bool:
     thread = target["thread_id"]
     if tool not in NATIVE_SPAWN_TOOL_NAMES or thread != invoking_thread:
         raise AgentError("native_early_effect_checkpoint_unbound")
@@ -7168,15 +7371,19 @@ def _validate_native_early_effect_checkpoint(target: dict, tool: str, arguments:
     return True
 
 
-def _native_early_effect_delivery_matches(reference: str, target: dict, invoking_thread: str,
-                                          caller: dict | None) -> bool:
+def _native_early_effect_delivery_matches(
+    reference: str, target: dict, invoking_thread: str, caller: dict | None
+) -> bool:
     try:
         return str(uuid.UUID(reference)) == target["thread_id"]
     except ValueError:
         path = target["agent_path"]
         if reference.startswith("/"):
             return path == reference
-        if type(path) is not str or (prefix := path.removesuffix("/" + reference)) == path:
+        if (
+            type(path) is not str
+            or (prefix := path.removesuffix("/" + reference)) == path
+        ):
             return False
         # The child's bound path must resolve relative to the bound caller path.
         if caller is None:
@@ -7186,30 +7393,59 @@ def _native_early_effect_delivery_matches(reference: str, target: dict, invoking
         )
 
 
-def _validate_native_early_effect_recipient(target: dict, tool: str, arguments: dict, *,
-                                            root_thread: str, invoking_thread: str,
-                                            caller: dict | None) -> bool:
+def _validate_native_early_effect_recipient(
+    target: dict,
+    tool: str,
+    arguments: dict,
+    *,
+    root_thread: str,
+    invoking_thread: str,
+    caller: dict | None,
+) -> bool:
     reference = arguments.get("target")
-    if type(reference) is not str or not reference.strip() or not reference.isprintable():
+    if (
+        type(reference) is not str
+        or not reference.strip()
+        or not reference.isprintable()
+    ):
         raise AgentError("native_early_effect_recipient_unbound")
     if _native_tool_name_matches(tool, "send_input"):
         try:
             matches = str(uuid.UUID(reference)) == target["thread_id"]
         except ValueError:
             matches = False
-        if not matches or (target["operation"] == "interrupt" and arguments.get("interrupt") is not True):
+        if not matches or (
+            target["operation"] == "interrupt"
+            and arguments.get("interrupt") is not True
+        ):
             raise AgentError("native_early_effect_recipient_unbound")
         return False
-    if (target["operation"] != "deliver" or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) != "target"
-            or not _native_early_effect_delivery_matches(reference, target, invoking_thread, caller)):
+    if (
+        target["operation"] != "deliver"
+        or NATIVE_AGENT_LOAD_TARGET_FIELDS.get(tool) != "target"
+        or not _native_early_effect_delivery_matches(
+            reference, target, invoking_thread, caller
+        )
+    ):
         raise AgentError("native_early_effect_recipient_unbound")
-    return (target["thread_id"] == root_thread and target["agent_path"] == "/root"
-            and tool in {"send_message", "collaborationsend_message", "collaboration__send_message"})
+    return (
+        target["thread_id"] == root_thread
+        and target["agent_path"] == "/root"
+        and tool
+        in {"send_message", "collaborationsend_message", "collaboration__send_message"}
+    )
 
 
-def _validate_original_early_effect_target(target: dict, view: dict, *, root_thread: str,
-                                          lease_session: str, invoking_thread: str,
-                                          instance: str, rows) -> None:
+def _validate_original_early_effect_target(
+    target: dict,
+    view: dict,
+    *,
+    root_thread: str,
+    lease_session: str,
+    invoking_thread: str,
+    instance: str,
+    rows,
+) -> None:
     """Bind every preliminary mutation to the live original and its own thread."""
     operation, thread = target["operation"], target["thread_id"]
     tool, arguments = view.get("original_tool"), view.get("original_input")
@@ -7218,13 +7454,20 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
     caller = None
     if invoking_thread != root_thread:
         caller = _committed_original_effect_child(
-            rows, invoking_thread, instance=instance, lease_session=lease_session,
+            rows,
+            invoking_thread,
+            instance=instance,
+            lease_session=lease_session,
         )
         if caller is None:
             raise AgentError("native_early_effect_caller_unbound")
     if operation == "checkpoint":
         if _validate_native_early_effect_checkpoint(
-            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+            target,
+            tool,
+            arguments,
+            root_thread=root_thread,
+            invoking_thread=invoking_thread,
         ):
             return
     elif operation == "evict":
@@ -7234,20 +7477,35 @@ def _validate_original_early_effect_target(target: dict, view: dict, *, root_thr
             raise AgentError("native_early_effect_eviction_unbound")
     elif operation in {"deliver", "interrupt"}:
         if _validate_native_early_effect_recipient(
-            target, tool, arguments, root_thread=root_thread, invoking_thread=invoking_thread,
+            target,
+            tool,
+            arguments,
+            root_thread=root_thread,
+            invoking_thread=invoking_thread,
             caller=caller,
         ):
             return
     else:
         raise AgentError("native_early_effect_operation")
-    row = _committed_original_effect_child(rows, thread, instance=instance, lease_session=lease_session)
-    if row is None or row.get("target_binding") != _native_effect_target_binding(target):
+    row = _committed_original_effect_child(
+        rows, thread, instance=instance, lease_session=lease_session
+    )
+    if row is None or row.get("target_binding") != _native_effect_target_binding(
+        target
+    ):
         raise AgentError("native_early_effect_target_unbound")
 
 
-def _authorize_original_early_effect(original, lease: UseLease, target: dict, view: dict,
-                                     instance: str, root_thread: str, invoking_thread: str,
-                                     revalidate_resume: Callable[[], None] | None) -> None:
+def _authorize_original_early_effect(
+    original,
+    lease: UseLease,
+    target: dict,
+    view: dict,
+    instance: str,
+    root_thread: str,
+    invoking_thread: str,
+    revalidate_resume: Callable[[], None] | None,
+) -> None:
     """Revalidate ancillary effects without minting agent-capacity reservations."""
     from the_hive.native_original import NativeOriginal
 
@@ -7263,23 +7521,34 @@ def _authorize_original_early_effect(original, lease: UseLease, target: dict, vi
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
             _validate_original_early_effect_target(
-                target, view, root_thread=root_thread, lease_session=lease.session_id,
+                target,
+                view,
+                root_thread=root_thread,
+                lease_session=lease.session_id,
                 invoking_thread=invoking_thread,
-                instance=instance, rows=registry["reservations"],
+                instance=instance,
+                rows=registry["reservations"],
             )
-        if (_native_early_effect_is_load(view["original_tool"])
-                or (target["operation"] == "evict"
-                    and _native_tool_name_matches(view["original_tool"], "send_input"))):
+        if _native_early_effect_is_load(view["original_tool"]) or (
+            target["operation"] == "evict"
+            and _native_tool_name_matches(view["original_tool"], "send_input")
+        ):
             if revalidate_resume is None:
                 raise AgentError("native_resume_temporary_producer_unavailable")
             revalidate_resume()
 
 
-def _reserve_original_native_effect(original, lease: UseLease, target: dict,
-                                    view: dict, instance: str,
-                                    revalidate_resume: Callable[[], None] | None = None, *,
-                                    root_thread: str | None = None,
-                                    invoking_thread: str | None = None) -> str:
+def _reserve_original_native_effect(
+    original,
+    lease: UseLease,
+    target: dict,
+    view: dict,
+    instance: str,
+    revalidate_resume: Callable[[], None] | None = None,
+    *,
+    root_thread: str | None = None,
+    invoking_thread: str | None = None,
+) -> str:
     """Capacity reservation by the existing owner after original-source checks.
 
     This is not an alternate hook ABI. It is called only by the executing
@@ -7310,28 +7579,45 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                 raise AgentError("native_original_registry_unavailable")
             if target["operation"] == "reload":
                 original_tool = view.get("original_tool")
-                if (root_thread is None or invoking_thread is None
-                        or target["thread_id"] in {root_thread, invoking_thread}
-                        or type(original_tool) is not str
-                        or (NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"
-                            and not _native_tool_name_matches(original_tool, "send_input"))):
+                if (
+                    root_thread is None
+                    or invoking_thread is None
+                    or target["thread_id"] in {root_thread, invoking_thread}
+                    or type(original_tool) is not str
+                    or (
+                        NATIVE_AGENT_LOAD_TARGET_FIELDS.get(original_tool) != "target"
+                        and not _native_tool_name_matches(original_tool, "send_input")
+                    )
+                ):
                     raise AgentError("native_reload_original_unbound")
                 # Reload can only prepare the same registered recipient as the
                 # following delivery. Reuse its absolute/relative target proof.
                 _validate_original_early_effect_target(
-                    target | {"operation": "deliver"}, view, root_thread=root_thread,
-                    invoking_thread=invoking_thread, lease_session=lease.session_id,
-                    instance=instance, rows=registry["reservations"],
+                    target | {"operation": "deliver"},
+                    view,
+                    root_thread=root_thread,
+                    invoking_thread=invoking_thread,
+                    lease_session=lease.session_id,
+                    instance=instance,
+                    rows=registry["reservations"],
                 )
             for row in registry["reservations"]:
-                if (row.get("kind") == "native_original"
-                        and row.get("thread_id") == target["thread_id"]):
-                    if (row.get("instance") != instance or row.get("phase") != "committed"
-                            or target["operation"] == "spawn"
-                            or row.get("target_binding") != target_binding):
+                if (
+                    row.get("kind") == "native_original"
+                    and row.get("thread_id") == target["thread_id"]
+                ):
+                    if (
+                        row.get("instance") != instance
+                        or row.get("phase") != "committed"
+                        or target["operation"] == "spawn"
+                        or row.get("target_binding") != target_binding
+                    ):
                         raise AgentError("native_original_target_reserved")
-                    row.update(reservation_id=secrets.token_hex(32), phase="reserved",
-                               operation=target["operation"])
+                    row.update(
+                        reservation_id=secrets.token_hex(32),
+                        phase="reserved",
+                        operation=target["operation"],
+                    )
                     _write_native_agent_registry(registry)
                     return row["reservation_id"]
             if target["operation"] in {"resume", "reload"}:
@@ -7340,20 +7626,26 @@ def _reserve_original_native_effect(original, lease: UseLease, target: dict,
                 # originate from a different, ended execution.
                 raise AgentError("native_resume_target_unbound")
             reservation = secrets.token_hex(32)
-            registry["reservations"].append({
-                "kind": "native_original", "reservation_id": reservation,
-                "created_at": time.time(), "parent_session_id": lease.session_id,
-                "instance": instance, "thread_id": target["thread_id"],
-                "operation": target["operation"],
-                "phase": "reserved",
-                "target_binding": target_binding,
-            })
+            registry["reservations"].append(
+                {
+                    "kind": "native_original",
+                    "reservation_id": reservation,
+                    "created_at": time.time(),
+                    "parent_session_id": lease.session_id,
+                    "instance": instance,
+                    "thread_id": target["thread_id"],
+                    "operation": target["operation"],
+                    "phase": "reserved",
+                    "target_binding": target_binding,
+                }
+            )
             _write_native_agent_registry(registry)
             return reservation
 
 
-def _commit_original_native_effect(original, lease: UseLease, target: dict,
-                                   instance: str, reservation: str) -> None:
+def _commit_original_native_effect(
+    original, lease: UseLease, target: dict, instance: str, reservation: str
+) -> None:
     original.verify_running()
     with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
         if lease not in lifecycle.snapshot().active_uses:
@@ -7363,12 +7655,17 @@ def _commit_original_native_effect(original, lease: UseLease, target: dict,
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
             for row in registry["reservations"]:
-                if (row.get("kind") == "native_original" and row.get("instance") == instance
-                        and row.get("reservation_id") == reservation
-                        and row.get("thread_id") == target["thread_id"]
-                        and row.get("operation") == target["operation"]
-                        and row.get("phase") == "reserved"):
-                    _verify_original_native_project(original, target["effective_environment"])
+                if (
+                    row.get("kind") == "native_original"
+                    and row.get("instance") == instance
+                    and row.get("reservation_id") == reservation
+                    and row.get("thread_id") == target["thread_id"]
+                    and row.get("operation") == target["operation"]
+                    and row.get("phase") == "reserved"
+                ):
+                    _verify_original_native_project(
+                        original, target["effective_environment"]
+                    )
                     row["phase"] = "committed"
                     _write_native_agent_registry(registry)
                     return
@@ -7383,12 +7680,17 @@ def _end_original_native_family(original, lease: UseLease, instance: str) -> Non
         raise AgentError("native_original_family_end_unproven")
     with _hold_server_lifecycle_inputs() as lifecycle, spawn_admission_lock():
         snapshot = lifecycle.snapshot()
-        if any(row.lease_id == lease.lease_id and row != lease for row in snapshot.active_uses):
+        if any(
+            row.lease_id == lease.lease_id and row != lease
+            for row in snapshot.active_uses
+        ):
             raise AgentError("native_original_end_lease_fenced")
         evidence = RuntimeEndEvidence.observe(lease, now=int(time.time()))
         resources = _RESOURCE_GATE_RUNTIME.get()
-        if (type(resources) is not ResourceGateRuntime
-                or type(resources.cgroup_adapter) is not SystemdUserCgroupAdapter):
+        if (
+            type(resources) is not ResourceGateRuntime
+            or type(resources.cgroup_adapter) is not SystemdUserCgroupAdapter
+        ):
             raise AgentError("native_original_scope_owner_unavailable")
         try:
             resources.cgroup_adapter.retire_native_original(original)
@@ -7400,10 +7702,15 @@ def _end_original_native_family(original, lease: UseLease, instance: str) -> Non
             registry, state = _read_native_agent_registry()
             if state != "ready":
                 raise AgentError("native_original_registry_unavailable")
-            registry["reservations"] = [row for row in registry["reservations"]
-                if not (row.get("kind") == "native_original"
-                        and row.get("instance") == instance
-                        and row.get("parent_session_id") == lease.session_id)]
+            registry["reservations"] = [
+                row
+                for row in registry["reservations"]
+                if not (
+                    row.get("kind") == "native_original"
+                    and row.get("instance") == instance
+                    and row.get("parent_session_id") == lease.session_id
+                )
+            ]
             _write_native_agent_registry(registry)
 
 
@@ -7449,7 +7756,11 @@ def activate_native_agent_resume(
     if timestamp is None:
         timestamp = time.time()
 
-    with _hold_server_lifecycle_inputs(), spawn_admission_lock(), native_agent_registry_lock():
+    with (
+        _hold_server_lifecycle_inputs(),
+        spawn_admission_lock(),
+        native_agent_registry_lock(),
+    ):
         registry, state = _read_native_agent_registry()
         if state != "ready":
             return {
@@ -8198,9 +8509,7 @@ def _managed_tmux_session_ids() -> frozenset[str] | None:
             if completed.returncode != 0 and not _tmux_reports_no_sessions(completed):
                 return None
             listed_sessions.update(
-                line.strip()
-                for line in completed.stdout.splitlines()
-                if line.strip()
+                line.strip() for line in completed.stdout.splitlines() if line.strip()
             )
         for session in private_sessions:
             if tmux_alive(session, snapshot=snapshot):
@@ -8251,7 +8560,9 @@ def _fresh_native_reservation_count(
         return None
 
 
-def reserve_native_agent_spawn(payload: Any, *, copilot: bool = False) -> dict[str, Any]:
+def reserve_native_agent_spawn(
+    payload: Any, *, copilot: bool = False
+) -> dict[str, Any]:
     if not isinstance(payload, dict) or payload.get("hook_event_name") != "PreToolUse":
         return {"allowed": False, "reason_codes": ["invalid_input"]}
     if payload.get("tool_name") not in NATIVE_SPAWN_TOOL_NAMES:
@@ -9120,7 +9431,9 @@ def spawn_admission_decision(
     legacy_admission = _legacy_v2_admission_reason()
     if legacy_admission is not None:
         return _admission_result(
-            required_slots=required_slots, allowed=False, reason_codes=[legacy_admission]
+            required_slots=required_slots,
+            allowed=False,
+            reason_codes=[legacy_admission],
         )
     scope = (
         _resource_gate_composer_scope()
@@ -10169,7 +10482,10 @@ def _managed_codex_daemon_guard_command(home: Path) -> str:
 
 def _fleet_codex_daemon_guard_command(home: Path, configured: Path) -> str:
     root = repo_root()
-    if root.parent.name != "generations" or re.fullmatch(r"[0-9a-f]{40}", root.name) is None:
+    if (
+        root.parent.name != "generations"
+        or re.fullmatch(r"[0-9a-f]{40}", root.name) is None
+    ):
         return _managed_codex_daemon_guard_command(home)
     stable = root.parent.parent / "the-hive-mcp"
     return (
@@ -10483,7 +10799,9 @@ def _managed_codex_configured_binary(
         if len(words) != 4 or words[0] != "exec" or words[2:] != ["--no-daemon", "$@"]:
             raise AgentError("managed_codex_runner_metadata_invalid")
         configured = Path(words[1])
-        if not configured.is_absolute() or wrapper_text != fleet_wrapper_text(fleet_descriptor, configured):
+        if not configured.is_absolute() or wrapper_text != fleet_wrapper_text(
+            fleet_descriptor, configured
+        ):
             raise AgentError("managed_codex_runner_metadata_invalid")
         return configured
     if len(candidates) != 1:
@@ -10511,8 +10829,15 @@ def _managed_codex_native_path(
     fleet_descriptor: AgentDescriptor | None = None,
 ) -> tuple[Path, os.stat_result]:
     configured = _managed_codex_configured_binary(
-        agent, home, wrapper, wrapper_snapshot,
-        **({"fleet_descriptor": fleet_descriptor} if fleet_descriptor is not None else {}),
+        agent,
+        home,
+        wrapper,
+        wrapper_snapshot,
+        **(
+            {"fleet_descriptor": fleet_descriptor}
+            if fleet_descriptor is not None
+            else {}
+        ),
     )
     try:
         configured_stat = configured.lstat()
@@ -10526,7 +10851,9 @@ def _managed_codex_native_path(
     return native, _managed_codex_native_snapshot(native)
 
 
-def _require_managed_codex_replacement_source(configured: Path, protected_path: Path) -> None:
+def _require_managed_codex_replacement_source(
+    configured: Path, protected_path: Path
+) -> None:
     """A Root-selected runner may replace only the known stock configuration."""
     if configured == protected_path:
         return  # The protected handle is checked separately before execution.
@@ -10535,7 +10862,8 @@ def _require_managed_codex_replacement_source(configured: Path, protected_path: 
         configured_snapshot = configured.lstat()
         native = (
             _managed_codex_native_from_launcher(configured)
-            if stat_module.S_ISLNK(configured_snapshot.st_mode) or configured.name == "codex.js"
+            if stat_module.S_ISLNK(configured_snapshot.st_mode)
+            or configured.name == "codex.js"
             else configured
         )
         expected = _managed_codex_native_snapshot(native)
@@ -10544,8 +10872,11 @@ def _require_managed_codex_replacement_source(configured: Path, protected_path: 
             if not source_identity_with_snapshot_matches(os.fstat(fd), expected):
                 raise AgentError(error)
             require_vendor_codex_payload(fd)
-            if (not source_identity_with_snapshot_matches(native.lstat(), expected)
-                    or not source_identity_with_snapshot_matches(configured.lstat(), configured_snapshot)):
+            if not source_identity_with_snapshot_matches(
+                native.lstat(), expected
+            ) or not source_identity_with_snapshot_matches(
+                configured.lstat(), configured_snapshot
+            ):
                 raise AgentError(error)
         finally:
             os.close(fd)
@@ -12688,7 +13019,8 @@ def _model_runner_admission(
     if evidence_status != "complete" and not (
         evidence_status == "partial"
         and isinstance(account_id, str)
-        and current_account_quota(attested, account_id=account_id, now=observed_now) is not None
+        and current_account_quota(attested, account_id=account_id, now=observed_now)
+        is not None
     ):
         return _ModelRunnerAdmission(
             False,
@@ -12983,8 +13315,11 @@ def _reuse_bound_agent_reasoning(
         selection,
         reasoning=active_effort,
         reason_codes=tuple(
-            reason for reason in selection.reason_codes if reason != "reasoning_defaulted"
-        ) + ("existing_session_reasoning_reused",),
+            reason
+            for reason in selection.reason_codes
+            if reason != "reasoning_defaulted"
+        )
+        + ("existing_session_reasoning_reused",),
     )
 
 
@@ -13689,14 +14024,21 @@ def raw_log_writer_command(raw_log: Path) -> str:
             raise AgentError("runtime_mcp_entrypoint_unavailable")
         release_root = home / ".local/lib/the-hive-runtime"
         paired = RuntimeLayout.from_current_release(
-            release_root, layout.root.name, layout.manifest_digest,
+            release_root,
+            layout.root.name,
+            layout.manifest_digest,
         )
     except (KeyError, LayoutError, OSError, RuntimeError) as exc:
         raise AgentError("runtime_mcp_entrypoint_unavailable") from exc
-    return shlex.join([
-        str(paired.mcp_entrypoint), str(release_root), layout.root.name,
-        layout.manifest_digest, *arguments,
-    ])
+    return shlex.join(
+        [
+            str(paired.mcp_entrypoint),
+            str(release_root),
+            layout.root.name,
+            layout.manifest_digest,
+            *arguments,
+        ]
+    )
 
 
 def read_proc_environ(pid_dir: Path) -> dict[str, str] | None:
@@ -14082,14 +14424,17 @@ def _observe_protected_codex_home(pid: int, home: Path) -> bool | None:
     observer = _protected_process_observer()
     try:
         if observer is not None:
-            return observer.observe_codex_home(pid, home.expanduser().resolve(strict=False))
+            return observer.observe_codex_home(
+                pid, home.expanduser().resolve(strict=False)
+            )
     except (OSError, RuntimeError):
         pass
     return None
 
 
 def _observe_protected_fleet_home(
-    pid_dir: Path, homes: tuple[str, ...],
+    pid_dir: Path,
+    homes: tuple[str, ...],
 ) -> tuple[bool, str | None]:
     if pid_dir.parent != Path("/proc"):
         return False, None
@@ -14292,7 +14637,10 @@ def agent_home_process_summary(
 
 
 def pool_home_processes(
-    home: Path, proc_root: Path = Path("/proc"), *, require_legacy_exec_visible: bool = False,
+    home: Path,
+    proc_root: Path = Path("/proc"),
+    *,
+    require_legacy_exec_visible: bool = False,
 ) -> list[dict[str, Any]] | None:
     if not proc_root.exists():
         return None
@@ -14318,7 +14666,15 @@ def pool_home_processes(
             # idle for an executable in the qualified Q wrapper chain.
             comm = status.get("Name", "").lower()
             argv = read_proc_cmdline(pid_dir)
-            if comm in {"bash", "sh", "taskset", "env", "node", "nodejs", "codex.js"} or proc_is_codex_like(status, argv):
+            if comm in {
+                "bash",
+                "sh",
+                "taskset",
+                "env",
+                "node",
+                "nodejs",
+                "codex.js",
+            } or proc_is_codex_like(status, argv):
                 current_status = read_proc_status(pid_dir)
                 if current_status.get("State", "").startswith(("Z", "X")):
                     continue
@@ -14402,24 +14758,35 @@ def _observe_protected_codex_pane(original_pid: int, pane_pid: int, agent: str) 
 
 
 def _match_managed_pane_process(
-    process_summary: dict[str, Any], process_count: int, managed_process_count: int,
-    pane_process_id: int | None, protected_agent: str | None,
+    process_summary: dict[str, Any],
+    process_count: int,
+    managed_process_count: int,
+    pane_process_id: int | None,
+    protected_agent: str | None,
 ) -> bool:
     managed_process_ids = process_summary.get("managed_process_ids")
     if not (
         isinstance(managed_process_ids, list)
         and managed_process_count <= len(managed_process_ids) <= process_count
-        and all(isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
-                for pid in managed_process_ids)
+        and all(
+            isinstance(pid, int) and not isinstance(pid, bool) and pid > 0
+            for pid in managed_process_ids
+        )
         and len(managed_process_ids) == len(set(managed_process_ids))
-        and type(pane_process_id) is int and pane_process_id > 0
+        and type(pane_process_id) is int
+        and pane_process_id > 0
     ):
         return False
     if pane_process_id in managed_process_ids:
         return True
     roots = process_summary.get("managed_root_process_ids")
-    if (protected_agent is not None and managed_process_count == 1
-            and type(roots) is list and len(roots) == 1 and roots[0] in managed_process_ids):
+    if (
+        protected_agent is not None
+        and managed_process_count == 1
+        and type(roots) is list
+        and len(roots) == 1
+        and roots[0] in managed_process_ids
+    ):
         return _observe_protected_codex_pane(roots[0], pane_process_id, protected_agent)
     return False
 
@@ -14447,8 +14814,11 @@ def agent_identity_guard(
     pane_process_identity_match: bool | None = None
     if pane_process_identity_checked:
         pane_process_identity_match = counts_available and _match_managed_pane_process(
-            process_summary, process_count, managed_process_count,
-            pane_process_id, protected_agent,
+            process_summary,
+            process_count,
+            managed_process_count,
+            pane_process_id,
+            protected_agent,
         )
     if not counts_available:
         state = "blocked_process_scan_unavailable"
@@ -14507,7 +14877,9 @@ def require_managed_tmux_session(
         if "managed_process_ids" in summary
         else None
     )
-    guard = agent_identity_guard(True, summary, pane_process_id=pane_process_id, protected_agent=agent)
+    guard = agent_identity_guard(
+        True, summary, pane_process_id=pane_process_id, protected_agent=agent
+    )
     if (
         not guard.get("ok")
         and summary.get("process_count") == 1
@@ -14718,13 +15090,22 @@ class _G5StartNotStarted(AgentCapacityError):
 
 
 def _release_timed_native_scope(
-    adapter: Any, scope: PreparedAgentScope, *,
-    executable: int, project: int, argv: tuple[str, ...], environment: dict[str, str],
+    adapter: Any,
+    scope: PreparedAgentScope,
+    *,
+    executable: int,
+    project: int,
+    argv: tuple[str, ...],
+    environment: dict[str, str],
 ) -> tuple[Any, str]:
     # A short assignment can write before the launcher returns to record it.
     started_at = _dt.datetime.now(_dt.timezone.utc).isoformat()
     original = adapter.release_native_scope(
-        scope, executable=executable, project=project, argv=argv, environment=environment,
+        scope,
+        executable=executable,
+        project=project,
+        argv=argv,
+        environment=environment,
     )
     return original, started_at
 
@@ -14763,14 +15144,21 @@ def _g5_start_scope(
         if held_native:
             require_cgroup_preflight(cgroup_runtime[1], cgroup_runtime[0])
             scope = cgroup_runtime[1].start_held_scope(
-                profile=cgroup_runtime[0], socket_name=f"g5-{uuid.uuid4().hex[:20]}",
-                session_name=session, runner_target=runner_target, held_native=True)
+                profile=cgroup_runtime[0],
+                socket_name=f"g5-{uuid.uuid4().hex[:20]}",
+                session_name=session,
+                runner_target=runner_target,
+                held_native=True,
+            )
             cgroup_runtime[1].verify_scope(scope, cgroup_runtime[0])
         else:
             scope = start_released_scope(
-                cgroup_runtime[1], profile=cgroup_runtime[0],
-                socket_name=f"g5-{uuid.uuid4().hex[:20]}", session_name=session,
-                runner_target=runner_target)
+                cgroup_runtime[1],
+                profile=cgroup_runtime[0],
+                socket_name=f"g5-{uuid.uuid4().hex[:20]}",
+                session_name=session,
+                runner_target=runner_target,
+            )
     except CgroupPreflightError as exc:
         if held_native and scope is not None:
             with contextlib.suppress(Exception):
@@ -14831,15 +15219,25 @@ def _g5_confirm_scope(runtime: ResourceGateRuntime, scope: PreparedAgentScope) -
 
 
 def _cleanup_g5_scope(
-    runtime: ResourceGateRuntime | None, scope: PreparedAgentScope | None,
-    *, tmux_prefix: list[str] | None = None,
+    runtime: ResourceGateRuntime | None,
+    scope: PreparedAgentScope | None,
+    *,
+    tmux_prefix: list[str] | None = None,
 ) -> None:
     if runtime is None or scope is None:
         return
     with contextlib.suppress(Exception):
         run_tmux(
-            [*(tmux_prefix if tmux_prefix is not None else ["-L", scope.socket_name]),
-             "kill-session", "-t", scope.session_name],
+            [
+                *(
+                    tmux_prefix
+                    if tmux_prefix is not None
+                    else ["-L", scope.socket_name]
+                ),
+                "kill-session",
+                "-t",
+                scope.session_name,
+            ],
             check=False,
         )
     with contextlib.suppress(Exception):
@@ -14852,7 +15250,8 @@ def _cleanup_failed_g5_start(
     runtime: ResourceGateRuntime | None,
     scope: PreparedAgentScope | None,
     raw_log: Path,
-    *, tmux_prefix: list[str] | None = None,
+    *,
+    tmux_prefix: list[str] | None = None,
 ) -> None:
     """Best-effort cleanup bound to one newly created private G5 session."""
 
@@ -15045,7 +15444,10 @@ def _start_agent_unlocked(
         _require_managed_codex_daemon_free(managed_home)
         managed_wrapper_snapshot = _managed_codex_wrapper_snapshot(runner)
         _managed_codex_configured_binary(
-            agent, managed_home, runner, managed_wrapper_snapshot,
+            agent,
+            managed_home,
+            runner,
+            managed_wrapper_snapshot,
             **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
         )
         if managed_fleet_home and descriptor is not None:
@@ -15103,7 +15505,10 @@ def _start_agent_unlocked(
 
     expected_worktree_binding: WorktreeBinding | None = None
     if managed_codex:
-        from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+        from the_hive.admission_runtime import (
+            AdmissionRuntimeError,
+            current_native_execution,
+        )
 
         try:
             native_owner, native_admission = current_native_execution()
@@ -15130,7 +15535,10 @@ def _start_agent_unlocked(
         expected_worktree_binding = resources.native_start_binding(
             native_admission.repo_id, start_cwd
         )
-        if native_target is not None and expected_worktree_binding != native_target.worktree:
+        if (
+            native_target is not None
+            and expected_worktree_binding != native_target.worktree
+        ):
             raise AgentError("native_assignment_worktree_changed")
         if (
             not isinstance(lease, Mapping)
@@ -15147,10 +15555,13 @@ def _start_agent_unlocked(
             raise AgentError("native_assignment_filesystem_scope_missing")
         native_target.require_matching_write_roots(native_admission.scope.paths)
         scoped_native_args = _native_assignment_scope_args(
-            start_cwd, native_admission.scope.paths,
+            start_cwd,
+            native_admission.scope.paths,
             agent_base_args(
-                model, model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
-                agent_class=agent_class, service_tier=service_tier,
+                model,
+                model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT,
+                agent_class=agent_class,
+                service_tier=service_tier,
             ),
             roots=native_target.write_roots,
         )
@@ -15212,7 +15623,9 @@ def _start_agent_unlocked(
 
         if managed_fleet_home and descriptor is not None:
             _home_stat, existing_runtime_profile = _fleet_managed_home_details(
-                AGENT_POOL_ROOT, descriptor, strict_contents=agent_class is None,
+                AGENT_POOL_ROOT,
+                descriptor,
+                strict_contents=agent_class is None,
                 protected_payload=protected_payload,
             )
 
@@ -15220,10 +15633,15 @@ def _start_agent_unlocked(
             raise AgentError("native_codex_payload_unavailable")
         if protected_payload is not None:
             qualified_configured_runner = _managed_codex_configured_binary(
-                agent, managed_home, runner, managed_wrapper_snapshot,
+                agent,
+                managed_home,
+                runner,
+                managed_wrapper_snapshot,
                 **({"fleet_descriptor": descriptor} if managed_fleet_home else {}),
             )
-            _require_managed_codex_replacement_source(qualified_configured_runner, protected_payload.path)
+            _require_managed_codex_replacement_source(
+                qualified_configured_runner, protected_payload.path
+            )
 
         if managed_fleet_home and descriptor is not None:
             refresh_reasoning_effort = (
@@ -15275,14 +15693,18 @@ def _start_agent_unlocked(
             if ollama_descriptor is not None
             else model_reasoning_effort or DEFAULT_AGENT_MODEL_EFFORT
         )
-        routed_args = scoped_native_args if scoped_native_args is not None else (
-            ["--no-daemon", "--yolo", "-s", "danger-full-access"]
-            if ollama_descriptor is not None
-            else agent_base_args(
-                model,
-                reasoning_effort,
-                agent_class=agent_class,
-                service_tier=service_tier,
+        routed_args = (
+            scoped_native_args
+            if scoped_native_args is not None
+            else (
+                ["--no-daemon", "--yolo", "-s", "danger-full-access"]
+                if ollama_descriptor is not None
+                else agent_base_args(
+                    model,
+                    reasoning_effort,
+                    agent_class=agent_class,
+                    service_tier=service_tier,
+                )
             )
         )
 
@@ -15307,14 +15729,19 @@ def _start_agent_unlocked(
             close_runner_execution_fd(agent)
             RUNNER_EXECUTION_FDS[agent] = execution_fd
             runner_target = RunnerExecutionTargetV1(
-                owner_pid=os.getpid(), fd=execution_fd,
-                device=execution_stat.st_dev, inode=execution_stat.st_ino,
+                owner_pid=os.getpid(),
+                fd=execution_fd,
+                device=execution_stat.st_dev,
+                inode=execution_stat.st_ino,
             )
             if managed_fleet_home and descriptor is not None:
                 try:
                     _fleet_revalidate_start_codex_cache(
-                        descriptor, managed_home_stat, protected_payload.reader,
-                        proof=protected_payload.cache_proof)
+                        descriptor,
+                        managed_home_stat,
+                        protected_payload.reader,
+                        proof=protected_payload.cache_proof,
+                    )
                 except BaseException:
                     close_runner_execution_fd(agent)
                     raise
@@ -15384,10 +15811,13 @@ def _start_agent_unlocked(
             if argv:
                 command += " " + shlex.join(argv)
             try:
-                if managed_codex and (tracked_worktree_use is None or producer_tmpdir is None):
+                if managed_codex and (
+                    tracked_worktree_use is None or producer_tmpdir is None
+                ):
                     raise AgentError("native_original_project_lease_unavailable")
                 g5_runtime, g5_scope = _g5_start_scope(
-                    session, runner_target, held_native=managed_codex)
+                    session, runner_target, held_native=managed_codex
+                )
             except _G5StartNotStarted:
                 with contextlib.suppress(Exception):
                     cleanup_failed_start(session, raw_log, kill_session=False)
@@ -15406,8 +15836,11 @@ def _start_agent_unlocked(
             native_started_at_utc = None
             if not managed_codex:
                 close_runner_execution_fd(agent)
-            tmux_prefix = (_native_tmux_prefix(g5_scope.socket_name, str(producer_tmpdir))
-                           if managed_codex else ["-L", g5_scope.socket_name])
+            tmux_prefix = (
+                _native_tmux_prefix(g5_scope.socket_name, str(producer_tmpdir))
+                if managed_codex
+                else ["-L", g5_scope.socket_name]
+            )
             try:
                 _require_model_runner_admission(
                     agent,
@@ -15419,7 +15852,9 @@ def _start_agent_unlocked(
                 if native_target is not None:
                     native_target.require_matching_auth(managed_home)
             except Exception:
-                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                _cleanup_failed_g5_start(
+                    g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+                )
                 _abort_tracked_worktree_use_before_spawn(
                     tracked_worktree_use, producer_tmpdir
                 )
@@ -15431,8 +15866,10 @@ def _start_agent_unlocked(
                 if producer_revalidate is not None:
                     producer_revalidate()
                 if managed_codex:
-                    project_fd = os.open(start_cwd, os.O_RDONLY | os.O_DIRECTORY
-                                         | os.O_CLOEXEC | os.O_NOFOLLOW)
+                    project_fd = os.open(
+                        start_cwd,
+                        os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC | os.O_NOFOLLOW,
+                    )
                     try:
                         project = os.fstat(project_fd)
                         if (project.st_dev, project.st_ino) != (
@@ -15441,62 +15878,101 @@ def _start_agent_unlocked(
                         ):
                             raise AgentError("native_start_worktree_changed")
                         import pwd
+
                         identity = pwd.getpwuid(os.getuid())
                         # Preserve the existing G5's minimal launch environment.
                         # In particular no caller routing/proxy/API override is
                         # silently inherited from the server environment.
-                        environment = {"LANG": "C", "LC_ALL": "C", "PATH": "/usr/bin:/bin",
-                                       "HOME": identity.pw_dir, "USER": identity.pw_name}
-                        environment.update(CODEX_HOME=str(managed_home),
-                                           THE_HIVE_MCP="1", CODEX_AGENT_MCP="1",
-                                           TERM=environment.get("TERM", "xterm-256color"))
+                        environment = {
+                            "LANG": "C",
+                            "LC_ALL": "C",
+                            "PATH": "/usr/bin:/bin",
+                            "HOME": identity.pw_dir,
+                            "USER": identity.pw_name,
+                        }
+                        environment.update(
+                            CODEX_HOME=str(managed_home),
+                            THE_HIVE_MCP="1",
+                            CODEX_AGENT_MCP="1",
+                            TERM=environment.get("TERM", "xterm-256color"),
+                        )
                         if producer_tmpdir is not None:
                             directory = str(producer_tmpdir)
-                            environment.update(TMPDIR=directory, TMP=directory, TEMP=directory)
+                            environment.update(
+                                TMPDIR=directory, TMP=directory, TEMP=directory
+                            )
                         if native_target is not None:
                             native_target.require_matching_write_roots(
-                                native_admission.scope.paths, project_fd=project_fd,
+                                native_admission.scope.paths,
+                                project_fd=project_fd,
                             )
-                        tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                        tracked_worktree_use = _bind_tracked_g5_start(
+                            tracked_worktree_use, g5_scope
+                        )
                         if native_enter_effect is not None:
                             native_enter_effect()
                         effect_started = True
                         original, native_started_at_utc = _release_timed_native_scope(
-                            g5_runtime.cgroup_adapter, g5_scope,
-                            executable=runner_target.fd, project=project_fd,
-                            argv=(str(execution_path), *argv), environment=environment,
+                            g5_runtime.cgroup_adapter,
+                            g5_scope,
+                            executable=runner_target.fd,
+                            project=project_fd,
+                            argv=(str(execution_path), *argv),
+                            environment=environment,
                         )
                         _adopt_original_native_source(
-                            original, native_owner, native_admission,
-                            lease=tracked_worktree_use[1], resources=g5_runtime,
+                            original,
+                            native_owner,
+                            native_admission,
+                            lease=tracked_worktree_use[1],
+                            resources=g5_runtime,
                             lifecycle=tracked_worktree_use[0],
                             producer=(run_id, producer_tmpdir),
                             reference_id=f"native-tracked-use:{tracked_worktree_use[1].lease_id}",
-                            **({
-                                "auth_sha256": native_target.auth_sha256,
-                                "write_roots": native_target.write_roots,
-                            } if native_target is not None else {}),
+                            **(
+                                {
+                                    "auth_sha256": native_target.auth_sha256,
+                                    "write_roots": native_target.write_roots,
+                                }
+                                if native_target is not None
+                                else {}
+                            ),
                         )
                     finally:
                         os.close(project_fd)
                         close_runner_execution_fd(agent)
                     cp = subprocess.CompletedProcess(args=(), returncode=0)
                 else:
-                    tracked_worktree_use = _bind_tracked_g5_start(tracked_worktree_use, g5_scope)
+                    tracked_worktree_use = _bind_tracked_g5_start(
+                        tracked_worktree_use, g5_scope
+                    )
                     effect_started = True
                     cp = run_tmux(
-                        [*tmux_prefix, "send-keys", "-t", session,
-                         f"cd {shlex.quote(str(start_cwd))} && exec {command}", "Enter"],
-                        check=False)
+                        [
+                            *tmux_prefix,
+                            "send-keys",
+                            "-t",
+                            session,
+                            f"cd {shlex.quote(str(start_cwd))} && exec {command}",
+                            "Enter",
+                        ],
+                        check=False,
+                    )
             except Exception:
-                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                _cleanup_failed_g5_start(
+                    g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+                )
                 if not effect_started:
-                    _abort_tracked_worktree_use_before_spawn(tracked_worktree_use, producer_tmpdir)
+                    _abort_tracked_worktree_use_before_spawn(
+                        tracked_worktree_use, producer_tmpdir
+                    )
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
             if cp.returncode != 0:
-                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                _cleanup_failed_g5_start(
+                    g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+                )
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise AgentError(f"tmux start failed for agent {agent}")
@@ -15505,7 +15981,9 @@ def _start_agent_unlocked(
                 if not managed_codex:
                     _g5_confirm_scope(g5_runtime, g5_scope)
             except Exception:
-                _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+                _cleanup_failed_g5_start(
+                    g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+                )
                 close_runner_execution_fd(agent)
                 release_start_lease_if_safe(agent, lease, release_lease_on_failure)
                 raise
@@ -15515,12 +15993,16 @@ def _start_agent_unlocked(
                 check=False,
             )
         except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+            _cleanup_failed_g5_start(
+                g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+            )
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
         if pipe.returncode != 0:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+            _cleanup_failed_g5_start(
+                g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+            )
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise AgentError(f"tmux pipe-pane failed for agent {agent}")
@@ -15537,7 +16019,8 @@ def _start_agent_unlocked(
             "model": effective_model,
             "model_reasoning_effort": reasoning_effort,
             "agent_class": agent_class,
-            "started_at_utc": native_started_at_utc or _dt.datetime.now(_dt.timezone.utc).isoformat(),
+            "started_at_utc": native_started_at_utc
+            or _dt.datetime.now(_dt.timezone.utc).isoformat(),
             "run_id": run_id,
             "raw_log": str(raw_log),
             "raw_log_policy": "local_only_bounded_not_returned_by_default",
@@ -15562,7 +16045,9 @@ def _start_agent_unlocked(
             write_meta(agent, data)
             _start_g5_warmup(g5_runtime)
         except Exception:
-            _cleanup_failed_g5_start(g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix)
+            _cleanup_failed_g5_start(
+                g5_runtime, g5_scope, raw_log, tmux_prefix=tmux_prefix
+            )
             close_runner_execution_fd(agent)
             release_start_lease_if_safe(agent, lease, release_lease_on_failure)
             raise
@@ -15582,13 +16067,15 @@ def _start_agent_unlocked(
             "raw_output": "not_returned",
         }
         if native_target is not None and not _record_started_native_assignment(
-            agent, data, effective_model, reasoning_effort,
+            agent,
+            data,
+            effective_model,
+            reasoning_effort,
         ):
             result["assignment_audit"] = "unconfirmed"
         if managed_fleet_home:
             result["codegraph_status"] = codegraph_state
         return result
-
 
 
 def _headless_descriptor(
@@ -15610,7 +16097,9 @@ def _headless_write_scope_store() -> HeadlessWriteScopeStore:
     return HeadlessWriteScopeStore(
         STATE_ROOT / "headless-write-scope",
         git_runner=run_command,
-        storage_registry=runtime.repositories if isinstance(runtime, HiveRuntime) else None,
+        storage_registry=runtime.repositories
+        if isinstance(runtime, HiveRuntime)
+        else None,
     )
 
 
@@ -15637,9 +16126,7 @@ _WORKTREE_MAINTENANCE_PROTOCOL = 1
 _WORKTREE_MAINTENANCE_APPROVAL_PATH = PurePosixPath(
     "worktree-maintenance/approval.json"
 )
-_WORKTREE_MAINTENANCE_CADENCE_PATH = PurePosixPath(
-    "worktree-maintenance/cadence.json"
-)
+_WORKTREE_MAINTENANCE_CADENCE_PATH = PurePosixPath("worktree-maintenance/cadence.json")
 _WORKTREE_MAINTENANCE_RUN_SCOPE = contextvars.ContextVar(
     "worktree-maintenance-run-scope", default=None
 )
@@ -15712,13 +16199,17 @@ def _load_runtime_maintenance_declarations(root, classes):
     declarations = root / MAINTENANCE_CONFIG_NAME
     if manifest.exists() or manifest.is_symlink():
         return load_maintenance_declarations(
-            declarations, classes, read=lambda path: _runtime_layout().read_attested_file(path.name)
+            declarations,
+            classes,
+            read=lambda path: _runtime_layout().read_attested_file(path.name),
         )
     return load_maintenance_declarations(declarations, classes)
 
 
 def _maintenance_repository_registry(
-    *, config=None, config_root: Path | None = None,
+    *,
+    config=None,
+    config_root: Path | None = None,
 ) -> tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]]:
     from the_hive.runtime_layout import LayoutError
 
@@ -15734,23 +16225,32 @@ def _maintenance_repository_registry(
             if config is None:
                 config = load_hive_config(config_root / "codex-hive.json", classes)
         except (OSError, AgentError, HiveConfigError, LayoutError) as exc:
-            raise AgentError("maintenance_repository_configuration_unavailable") from exc
+            raise AgentError(
+                "maintenance_repository_configuration_unavailable"
+            ) from exc
 
     bindings = []
     for item in config.repositories:
         location = item.get("project_container")
         container = Path(location) if isinstance(location, str) else None
-        bindings.append(RepositoryBinding(
-            repo_id=item["repo_id"],
-            remote_identity=item["remote_identity"],
-            local_root=container / "repo" if container is not None else config_root,
-            default_branch=item["default_branch"],
-            config_digest=item["config_digest"],
-            project_container=container,
-        ))
-    roots = tuple(binding.project_container or binding.local_root for binding in bindings)
+        bindings.append(
+            RepositoryBinding(
+                repo_id=item["repo_id"],
+                remote_identity=item["remote_identity"],
+                local_root=container / "repo" if container is not None else config_root,
+                default_branch=item["default_branch"],
+                config_digest=item["config_digest"],
+                project_container=container,
+            )
+        )
+    roots = tuple(
+        binding.project_container or binding.local_root for binding in bindings
+    )
     for index, root in enumerate(roots):
-        if any(root.is_relative_to(other) or other.is_relative_to(root) for other in roots[:index]):
+        if any(
+            root.is_relative_to(other) or other.is_relative_to(root)
+            for other in roots[:index]
+        ):
             raise AgentError("maintenance_project_containers_overlap")
     # These declarations supply Git identity checks and path hints only.
     # Storage owners obtain their registry from the protected Hive runtime.
@@ -15765,7 +16265,8 @@ def _maintenance_foreign_containers(
 ) -> tuple[Path, ...]:
     return tuple(
         binding.project_container or binding.local_root
-        for binding in bindings if binding.repo_id != repository_id
+        for binding in bindings
+        if binding.repo_id != repository_id
     )
 
 
@@ -15780,25 +16281,37 @@ def _maintenance_project_scope(
     with identity_registry:
         for declaration in declarations:
             if runtime is None:
-                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+                scope.append(
+                    (declaration, None, "maintenance_project_owner_unavailable")
+                )
                 continue
             try:
                 owned = runtime.repositories.get(declaration.repo_id)
             except RepositoryError as exc:
                 if str(exc) != "unknown_repository":
                     raise
-                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+                scope.append(
+                    (declaration, None, "maintenance_project_owner_unavailable")
+                )
                 continue
             if (
                 owned.local_root != declaration.local_root
                 or owned.project_container != declaration.project_container
                 or owned.default_branch != declaration.default_branch
-                or _normalize_remote(_runtime_repository_remote_identity(owned.remote_identity))
-                != _normalize_remote(_runtime_repository_remote_identity(declaration.remote_identity))
+                or _normalize_remote(
+                    _runtime_repository_remote_identity(owned.remote_identity)
+                )
+                != _normalize_remote(
+                    _runtime_repository_remote_identity(declaration.remote_identity)
+                )
             ):
-                scope.append((declaration, None, "maintenance_project_binding_mismatch"))
+                scope.append(
+                    (declaration, None, "maintenance_project_binding_mismatch")
+                )
             elif owned.common_git_identity is None:
-                scope.append((declaration, None, "maintenance_project_owner_unavailable"))
+                scope.append(
+                    (declaration, None, "maintenance_project_owner_unavailable")
+                )
             else:
                 validation = runtime.repositories.validate(owned.repo_id)
                 if validation.allowed:
@@ -15814,7 +16327,9 @@ def _maintenance_project(
     *,
     configured: tuple[RepositoryRegistry, tuple[RepositoryBinding, ...]] | None = None,
 ) -> RepositoryBinding:
-    registry, bindings = configured if configured is not None else _maintenance_repository_registry()
+    registry, bindings = (
+        configured if configured is not None else _maintenance_repository_registry()
+    )
     binding = next((item for item in bindings if item.repo_id == repository_id), None)
     if binding is None:
         raise AgentError("repository_unknown")
@@ -15831,14 +16346,21 @@ def _maintenance_project(
     return binding
 
 
-def _maintenance_project_paths(binding: RepositoryBinding) -> tuple[Path, Path, Path, Path]:
+def _maintenance_project_paths(
+    binding: RepositoryBinding,
+) -> tuple[Path, Path, Path, Path]:
     if binding.project_container is None:
         # Keep the existing layout for configurations loaded from a verified checkout.
         root = binding.local_root
         worktrees = root / ".codex-master-worktrees"
         return worktrees, worktrees, root / ".hive-archive", root / ".hive-restores"
     hive = binding.project_container / ".hive"
-    directories = (hive / "worktrees", hive / "tmp", hive / "archives", hive / "restores")
+    directories = (
+        hive / "worktrees",
+        hive / "tmp",
+        hive / "archives",
+        hive / "restores",
+    )
     try:
         if any(path.resolve(strict=False) != path for path in directories):
             raise AgentError("maintenance_project_storage_untrusted")
@@ -15848,10 +16370,15 @@ def _maintenance_project_paths(binding: RepositoryBinding) -> tuple[Path, Path, 
 
 
 def _agent_worktree_location(
-    path: Any = None, *, repository_id: str | None = None,
+    path: Any = None,
+    *,
+    repository_id: str | None = None,
 ) -> tuple[Path, Path | None]:
     root = repo_root().resolve(strict=False)
-    if repository_id is None and not (root / ".the-hive-runtime-manifest.json").is_file():
+    if (
+        repository_id is None
+        and not (root / ".the-hive-runtime-manifest.json").is_file()
+    ):
         return root, None
 
     configured = _maintenance_repository_registry()
@@ -15897,7 +16424,10 @@ def _managed_worktree_temporary_root(binding: WorktreeBinding) -> Path | None:
             raise AgentError(validation.reason_code)
         info = project.local_root.stat(follow_symlinks=False)
         common = RepositoryRegistry._git(
-            project.local_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+            project.local_root,
+            "rev-parse",
+            "--path-format=absolute",
+            "--git-common-dir",
         )
         if (
             binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
@@ -15971,25 +16501,36 @@ class _MaintenanceStatusObservation:
 
 def _maintenance_status_time(gate: ResourceGateRuntime) -> str:
     moment = gate.now_utc()
-    if (not isinstance(moment, _dt.datetime) or moment.tzinfo is None
-            or moment.utcoffset() != _dt.timedelta(0)):
+    if (
+        not isinstance(moment, _dt.datetime)
+        or moment.tzinfo is None
+        or moment.utcoffset() != _dt.timedelta(0)
+    ):
         raise AgentError("maintenance_status_clock_unavailable")
     return moment.isoformat().replace("+00:00", "Z")
 
 
 def _maintenance_status_project(
-    runtime: HiveRuntime, repository_id: str, gate: ResourceGateRuntime,
+    runtime: HiveRuntime,
+    repository_id: str,
+    gate: ResourceGateRuntime,
 ) -> tuple[dict[str, object], list[Path]]:
     from the_hive.maintenance import bounded_directory_usage, _mount_id
 
     def observation(value, reason=None):
         return _MaintenanceStatusObservation(
-            value, "held_storage_access_metadata", _maintenance_status_time(gate), reason,
+            value,
+            "held_storage_access_metadata",
+            _maintenance_status_time(gate),
+            reason,
         ).document()
 
     binding = runtime.repositories.get(repository_id)
     names = ("cache", "worktrees", "archives", "restores")
-    row = {"repository_id": repository_id, "registry_generation": runtime.repositories.storage_generation}
+    row = {
+        "repository_id": repository_id,
+        "registry_generation": runtime.repositories.storage_generation,
+    }
     paths = []
     failure_reason = "storage_access_or_release_failed"
     try:
@@ -15998,30 +16539,47 @@ def _maintenance_status_project(
             failure_reason = validation.reason_code
             raise RepositoryError(failure_reason)
         with runtime.repositories.storage_access(
-            repository_id, common_git_identity=binding.common_git_identity.key,
+            repository_id,
+            common_git_identity=binding.common_git_identity.key,
             expected_generation=runtime.repositories.storage_generation,
         ) as access:
             repo = access.location("repo")
             try:
                 info = os.fstatvfs(repo.dir_fd)
-                if min(info.f_frsize, info.f_blocks) <= 0 or not 0 <= info.f_bavail <= info.f_blocks:
+                if (
+                    min(info.f_frsize, info.f_blocks) <= 0
+                    or not 0 <= info.f_bavail <= info.f_blocks
+                ):
                     raise ValueError("filesystem_observation_invalid")
                 fixed_valid = info.f_files > 0 and 0 <= info.f_favail <= info.f_files
-                row["filesystem"] = observation({
-                    "scope": "shared_held_filesystem", "mount_id": _mount_id(repo.dir_fd),
-                    "available_bytes": info.f_bavail * info.f_frsize,
-                    "total_bytes": info.f_blocks * info.f_frsize,
-                    "fixed_inode_available": info.f_favail if fixed_valid else None,
-                    "fixed_inode_reason": None if fixed_valid else "fixed_inode_supply_not_reported" if info.f_files == info.f_favail == 0 else "fixed_inode_observation_invalid",
-                })
+                row["filesystem"] = observation(
+                    {
+                        "scope": "shared_held_filesystem",
+                        "mount_id": _mount_id(repo.dir_fd),
+                        "available_bytes": info.f_bavail * info.f_frsize,
+                        "total_bytes": info.f_blocks * info.f_frsize,
+                        "fixed_inode_available": info.f_favail if fixed_valid else None,
+                        "fixed_inode_reason": None
+                        if fixed_valid
+                        else "fixed_inode_supply_not_reported"
+                        if info.f_files == info.f_favail == 0
+                        else "fixed_inode_observation_invalid",
+                    }
+                )
                 repo.revalidate()
             except (OSError, ValueError):
-                row["filesystem"] = observation(None, "held_filesystem_observation_unavailable")
+                row["filesystem"] = observation(
+                    None, "held_filesystem_observation_unavailable"
+                )
             occupancy = {}
             inventory_reason = None
             for name in names:
                 try:
-                    location = access.location("cache") if name == "cache" else access.collection(name)
+                    location = (
+                        access.location("cache")
+                        if name == "cache"
+                        else access.collection(name)
+                    )
                     if location.relative_parts:
                         occupancy[name] = observation(None, "directory_absent")
                         if name == "worktrees":
@@ -16030,7 +16588,10 @@ def _maintenance_status_project(
                     location.revalidate()
                     measured = bounded_directory_usage(location.dir_fd)
                     occupancy[name] = observation(
-                        measured, None if measured["complete_at_observation"] else "incomplete_metadata_observation",
+                        measured,
+                        None
+                        if measured["complete_at_observation"]
+                        else "incomplete_metadata_observation",
                     )
                     if name == "worktrees":
                         # Reuse the existing observer's bound; inspect metadata only.
@@ -16044,12 +16605,15 @@ def _maintenance_status_project(
                                     paths.append(location.canonical_path / child.name)
                     location.revalidate()
                 except (OSError, ValueError):
-                    occupancy[name] = observation(None, "storage_observation_unavailable")
+                    occupancy[name] = observation(
+                        None, "storage_observation_unavailable"
+                    )
                     if name == "worktrees":
                         inventory_reason = "worktree_inventory_unavailable"
             row["occupancy"] = occupancy
             row["candidate_inventory"] = observation(
-                [str(path) for path in sorted(paths)], inventory_reason,
+                [str(path) for path in sorted(paths)],
+                inventory_reason,
             )
             access.revalidate()
             runtime.config.revalidate_digest()
@@ -16062,14 +16626,19 @@ def _maintenance_status_project(
 
 
 def _maintenance_status_lifecycle(
-    runtime: HiveRuntime, projects: list[dict[str, object]],
-    paths: Mapping[str, list[Path]], gate: ResourceGateRuntime,
+    runtime: HiveRuntime,
+    projects: list[dict[str, object]],
+    paths: Mapping[str, list[Path]],
+    gate: ResourceGateRuntime,
 ) -> None:
     from the_hive.worktree_lifecycle import WorktreeLifecycleError
 
     def observation(value, reason=None):
         return _MaintenanceStatusObservation(
-            value, "held_r20_lifecycle_projection", _maintenance_status_time(gate), reason,
+            value,
+            "held_r20_lifecycle_projection",
+            _maintenance_status_time(gate),
+            reason,
         ).document()
 
     def unavailable():
@@ -16078,17 +16647,28 @@ def _maintenance_status_lifecycle(
             row["claims"] = observation(None, "lifecycle_owner_unavailable")
             row["reservations"] = observation(None, "lifecycle_owner_unavailable")
             row["protected_candidates"] = observation(
-                [{"source": str(path), "reasons": ["lifecycle_evidence_unavailable"]}
-                 for path in paths[row["repository_id"]]], "lifecycle_owner_unavailable",
+                [
+                    {"source": str(path), "reasons": ["lifecycle_evidence_unavailable"]}
+                    for path in paths[row["repository_id"]]
+                ],
+                "lifecycle_owner_unavailable",
             )
-            row["causes"] = {"lifecycle_evidence_unavailable": {"count": len(paths[row["repository_id"]])}}
+            row["causes"] = {
+                "lifecycle_evidence_unavailable": {
+                    "count": len(paths[row["repository_id"]])
+                }
+            }
+
     try:
         lifecycle = _worktree_lifecycle_store(read_only=True)
         # Existing transaction guards provide a coherent read, never a new claim.
         with lifecycle.hold_owner_inputs(), lifecycle._owner_entry(read_only=True):
             snapshot = lifecycle.snapshot()
             global_reasons = lifecycle.maintenance_global_reference_reasons()
-            producers = [(run, lifecycle.producer_state(run)) for run in lifecycle.producer_runs()]
+            producers = [
+                (run, lifecycle.producer_state(run))
+                for run in lifecycle.producer_runs()
+            ]
             ram = lifecycle.ram_runs()
             staged = []
             for row in projects:
@@ -16098,42 +16678,75 @@ def _maintenance_status_lifecycle(
                 repository_identity = f"repo:{root_info.st_dev:x}:{root_info.st_ino:x}"
 
                 def belongs(binding):
-                    return (binding.repository_id == repository_identity
-                            and binding.git_common_directory == registered.common_git_identity.path)
+                    return (
+                        binding.repository_id == repository_identity
+                        and binding.git_common_directory
+                        == registered.common_git_identity.path
+                    )
 
-                claims = [claim for claim in snapshot.maintenance_claims if belongs(claim.candidate)]
+                claims = [
+                    claim
+                    for claim in snapshot.maintenance_claims
+                    if belongs(claim.candidate)
+                ]
                 bindings = {
                     item.binding.canonical_source_path: item.binding
-                    for item in snapshot.active_uses if belongs(item.binding)
+                    for item in snapshot.active_uses
+                    if belongs(item.binding)
                 }
-                bindings.update({item.candidate.canonical_source_path: item.candidate for item in claims})
-                bindings.update({run.binding.canonical_source_path: run.binding for run, state in producers if run.project_id == project})
+                bindings.update(
+                    {
+                        item.candidate.canonical_source_path: item.candidate
+                        for item in claims
+                    }
+                )
+                bindings.update(
+                    {
+                        run.binding.canonical_source_path: run.binding
+                        for run, state in producers
+                        if run.project_id == project
+                    }
+                )
                 candidates = []
                 causes = {}
                 for path in sorted(set(paths[project]) | set(bindings)):
                     reasons = []
                     ended = None
                     try:
-                        binding = bindings.get(path) or lifecycle.binding_for_source(path)
+                        binding = bindings.get(path) or lifecycle.binding_for_source(
+                            path
+                        )
                         if binding is None:
                             reasons.append("worktree_origin_unattested")
                         elif not belongs(binding):
                             reasons.append("project_binding_mismatch")
                         else:
-                            if any(use.binding == binding for use in snapshot.active_uses):
+                            if any(
+                                use.binding == binding for use in snapshot.active_uses
+                            ):
                                 reasons.append("worktree_in_use")
                             if any(claim.candidate == binding for claim in claims):
                                 reasons.append("maintenance_claim_active")
-                            if any(run.binding == binding and state.phase != "ended" for run, state in producers):
+                            if any(
+                                run.binding == binding and state.phase != "ended"
+                                for run, state in producers
+                            ):
                                 reasons.append("producer_reference_active")
                             try:
                                 lifecycle.assert_maintenance_references_clear(binding)
                             except WorktreeLifecycleError as error:
                                 reason = str(error)
-                                reasons.append(reason if reason in {
-                                    "native_reference_active", "ram_reference_active",
-                                    "producer_reference_active", "quality_reference_active",
-                                } else "lifecycle_reference_unavailable")
+                                reasons.append(
+                                    reason
+                                    if reason
+                                    in {
+                                        "native_reference_active",
+                                        "ram_reference_active",
+                                        "producer_reference_active",
+                                        "quality_reference_active",
+                                    }
+                                    else "lifecycle_reference_unavailable"
+                                )
                             ended = lifecycle.last_use_ended_at(binding)
                             if ended is None:
                                 reasons.append("runtime_end_evidence_unavailable")
@@ -16145,23 +16758,60 @@ def _maintenance_status_lifecycle(
                         causes.setdefault(reason, {"count": 0, "sources": []})
                         causes[reason]["count"] += 1
                         causes[reason]["sources"].append(str(path))
-                    candidates.append({"source": str(path), "reasons": reasons, "last_use_ended_at": ended,
-                                       "cleanup_eligibility": "not_evaluated"})
+                    candidates.append(
+                        {
+                            "source": str(path),
+                            "reasons": reasons,
+                            "last_use_ended_at": ended,
+                            "cleanup_eligibility": "not_evaluated",
+                        }
+                    )
                 for reason in global_reasons:
                     causes[reason] = {"scope": "global", "count": 1, "sources": []}
-                staged.append((
-                    observation({"revision": snapshot.revision, "claims": [
-                        {"source": str(claim.candidate.canonical_source_path), "claimed_at": claim.claimed_at}
-                        for claim in claims]}),
-                    observation({"local_ram_intents": sum(run.project_id == project for run in ram),
-                                 "promised_bytes": None}, "host_ram_totals_require_writable_owner"),
-                    observation({"revision": snapshot.revision, "candidates": candidates},
-                                None if row["candidate_inventory"]["state"] == "known" else "candidate_inventory_incomplete"),
-                    causes,
-                ))
+                staged.append(
+                    (
+                        observation(
+                            {
+                                "revision": snapshot.revision,
+                                "claims": [
+                                    {
+                                        "source": str(
+                                            claim.candidate.canonical_source_path
+                                        ),
+                                        "claimed_at": claim.claimed_at,
+                                    }
+                                    for claim in claims
+                                ],
+                            }
+                        ),
+                        observation(
+                            {
+                                "local_ram_intents": sum(
+                                    run.project_id == project for run in ram
+                                ),
+                                "promised_bytes": None,
+                            },
+                            "host_ram_totals_require_writable_owner",
+                        ),
+                        observation(
+                            {"revision": snapshot.revision, "candidates": candidates},
+                            None
+                            if row["candidate_inventory"]["state"] == "known"
+                            else "candidate_inventory_incomplete",
+                        ),
+                        causes,
+                    )
+                )
         # Publish only after the original freshness and owner contexts exit.
-        for row, (claims, reservations, candidates, causes) in zip(projects, staged, strict=True):
-            row.update(claims=claims, reservations=reservations, protected_candidates=candidates, causes=causes)
+        for row, (claims, reservations, candidates, causes) in zip(
+            projects, staged, strict=True
+        ):
+            row.update(
+                claims=claims,
+                reservations=reservations,
+                protected_candidates=candidates,
+                causes=causes,
+            )
             row["global_protection"] = observation(
                 {"scope": "all_projects", "reasons": list(global_reasons)}
             )
@@ -16172,17 +16822,23 @@ def _maintenance_status_lifecycle(
 def _maintenance_status_resources(gate: ResourceGateRuntime) -> dict[str, object]:
     try:
         # This is a read view of the SAME bound root, not a new authority.
-        state = HiveStateStore(gate.state._root, read_only=True, shared_gid=gate.state._shared_gid)
+        state = HiveStateStore(
+            gate.state._root, read_only=True, shared_gid=gate.state._shared_gid
+        )
         if state.physical_identity != gate.state.physical_identity:
             raise AgentError("resource_status_unavailable")
         with _resource_gate_runtime_scope(dataclass_replace(gate, state=state)):
             value = _resource_operator_document(_read_resource_operator_status())
         return _MaintenanceStatusObservation(
-            value, "resource_evidence_v2_operator", _maintenance_status_time(gate),
+            value,
+            "resource_evidence_v2_operator",
+            _maintenance_status_time(gate),
         ).document()
     except (OSError, ValueError, AgentError):
         return _MaintenanceStatusObservation(
-            None, "resource_evidence_v2_operator", _maintenance_status_time(gate),
+            None,
+            "resource_evidence_v2_operator",
+            _maintenance_status_time(gate),
             "resource_evidence_missing_invalid_or_stale",
         ).document()
 
@@ -16204,13 +16860,19 @@ def _worktree_maintenance_status() -> dict[str, object]:
         for declaration, owned, reason in _maintenance_project_scope(runtime):
             if owned is None:
                 unavailable = _MaintenanceStatusObservation(
-                    None, "maintenance_registry", checked_at, reason,
+                    None,
+                    "maintenance_registry",
+                    checked_at,
+                    reason,
                 ).document()
                 row = {
                     "repository_id": declaration.repo_id,
                     "registry_generation": None,
                     "filesystem": unavailable,
-                    "occupancy": {name: unavailable for name in ("cache", "worktrees", "archives", "restores")},
+                    "occupancy": {
+                        name: unavailable
+                        for name in ("cache", "worktrees", "archives", "restores")
+                    },
                     "candidate_inventory": unavailable,
                     "global_protection": unavailable,
                     "claims": unavailable,
@@ -16225,7 +16887,9 @@ def _worktree_maintenance_status() -> dict[str, object]:
                 sources[owned.repo_id] = paths
             row["maintenance_declaration_digest"] = declaration.config_digest
             row["maintenance_activity"] = _MaintenanceStatusObservation(
-                None, "maintenance_run_owner", checked_at,
+                None,
+                "maintenance_run_owner",
+                checked_at,
                 "no_qualified_read_only_run_evidence",
             ).document()
             projects.append(row)
@@ -16236,12 +16900,19 @@ def _worktree_maintenance_status() -> dict[str, object]:
             runtime.config.revalidate_digest()
         else:
             resources = _MaintenanceStatusObservation(
-                None, "resource_evidence_v2_operator", checked_at,
+                None,
+                "resource_evidence_v2_operator",
+                checked_at,
                 "maintenance_owner_unavailable",
             ).document()
-        return {"operation": "status", "schema_version": 1, "read_only": True,
-                "projects": projects, "resources": resources,
-                "caller_coverage": _maintenance_caller_coverage()}
+        return {
+            "operation": "status",
+            "schema_version": 1,
+            "read_only": True,
+            "projects": projects,
+            "resources": resources,
+            "caller_coverage": _maintenance_caller_coverage(),
+        }
 
     gate = _RESOURCE_GATE_RUNTIME.get()
     if isinstance(gate, ResourceGateRuntime):
@@ -16257,7 +16928,10 @@ def _worktree_maintenance_status() -> dict[str, object]:
             raise
         finally:
             try:
-                if registry._release_owner_context(close=False) and registry._close_requested:
+                if (
+                    registry._release_owner_context(close=False)
+                    and registry._close_requested
+                ):
                     gate.hive_runtime.close()
             except BaseException:
                 if not failed:
@@ -16265,15 +16939,27 @@ def _worktree_maintenance_status() -> dict[str, object]:
     # Build only the existing read-only Hive owner; no G5 startup or adapter bind.
     try:
         read_owner = build_current_hive_runtime(
-            repository_roots=None, materialize_principals=False, read_only=True,
+            repository_roots=None,
+            materialize_principals=False,
+            read_only=True,
         )
-    except (AgentError, HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError):
+    except (
+        AgentError,
+        HiveRuntimeError,
+        HiveStateError,
+        RepositoryError,
+        HiveConfigError,
+        OSError,
+    ):
         return current(None, None)
     with read_owner as runtime:
         gate = ResourceGateRuntime(
-            state=runtime.state, expected_boot_id=read_current_resource_boot_id(),
+            state=runtime.state,
+            expected_boot_id=read_current_resource_boot_id(),
             now_utc=lambda: _dt.datetime.now(_dt.timezone.utc),
-            monotonic_ns=time.monotonic_ns, cgroup_profile=None, cgroup_adapter=None,
+            monotonic_ns=time.monotonic_ns,
+            cgroup_profile=None,
+            cgroup_adapter=None,
             hive_runtime=runtime,
         )
         with _resource_gate_runtime_scope(gate):
@@ -16289,25 +16975,39 @@ def _worktree_maintenance_plan() -> dict[str, object]:
     try:
         with _resource_gate_composer_scope():
             gate = _RESOURCE_GATE_RUNTIME.get()
-            runtime = gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+            runtime = (
+                gate.hive_runtime if isinstance(gate, ResourceGateRuntime) else None
+            )
             if not isinstance(runtime, HiveRuntime):
                 raise AgentError("maintenance_owner_unavailable")
-            context = (_worktree_lifecycle_store(read_only=True).hold_owner_inputs()
-                       if getattr(runtime.state, "_lifecycle_coordinator", None) is not None
-                       else contextlib.nullcontext())
+            context = (
+                _worktree_lifecycle_store(read_only=True).hold_owner_inputs()
+                if getattr(runtime.state, "_lifecycle_coordinator", None) is not None
+                else contextlib.nullcontext()
+            )
             with context:
                 result = _worktree_maintenance_plan_current(runtime)
-    except (HiveRuntimeError, HiveStateError, RepositoryError, HiveConfigError, OSError):
+    except (
+        HiveRuntimeError,
+        HiveStateError,
+        RepositoryError,
+        HiveConfigError,
+        OSError,
+    ):
         if result is None:
             raise
         # Actual owner teardown failed after observation; report no valid cache.
         for project in result["projects"]:
-            project["cache_observation"] = {"status": "storage_unavailable", "allocated_bytes": None}
+            project["cache_observation"] = {
+                "status": "storage_unavailable",
+                "allocated_bytes": None,
+            }
     return result
 
 
 def _protected_maintenance_project(
-    declaration: RepositoryBinding, reason: str | None,
+    declaration: RepositoryBinding,
+    reason: str | None,
 ) -> dict[str, object]:
     return {
         "repository_id": declaration.repo_id,
@@ -16357,7 +17057,9 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
     registry = runtime.repositories
     scope = _maintenance_project_scope(runtime)
     declarations = tuple(declaration for declaration, _owned, _reason in scope)
-    owned = tuple(binding for _declaration, binding, _reason in scope if binding is not None)
+    owned = tuple(
+        binding for _declaration, binding, _reason in scope if binding is not None
+    )
     configured = []
     candidates = []
     lifecycle = None
@@ -16366,7 +17068,13 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
         try:
             lifecycle = _worktree_lifecycle_store(read_only=True)
             source_origins = lifecycle.source_origin_snapshot()
-        except (AgentError, HiveStateError, WorktreeLifecycleError, RepositoryError, OSError):
+        except (
+            AgentError,
+            HiveStateError,
+            WorktreeLifecycleError,
+            RepositoryError,
+            OSError,
+        ):
             # An unavailable proof must remain distinguishable from a verified miss.
             lifecycle = None
     root_fd = _open_tree(owned[0].local_root)[0] if owned else None
@@ -16386,13 +17094,15 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                 raise AgentError("repository_not_eligible")
             root = binding.local_root
             with registry.storage_access(
-                binding.repo_id, common_git_identity=binding.common_git_identity.key,
+                binding.repo_id,
+                common_git_identity=binding.common_git_identity.key,
                 expected_generation=registry.storage_generation,
             ) as access:
                 location = access.location("repo")
                 repository_fd = location.dir_fd
                 root_info = os.fstat(repository_fd)
                 from the_hive.maintenance import _mount_id
+
                 root_mount_id = _mount_id(repository_fd)
                 worktree_root = access.collection("worktrees").canonical_path
                 temporary_location = access.collection("tmp")
@@ -16403,7 +17113,9 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                 archive_identity = None
                 archive_mount_id = None
                 try:
-                    archive_fd, archive_info, archive_mount_id = _open_tree(archive_root)
+                    archive_fd, archive_info, archive_mount_id = _open_tree(
+                        archive_root
+                    )
                 except MaintenanceError as exc:
                     if str(exc) not in {"source_unavailable", "foreign_source_owner"}:
                         raise
@@ -16417,7 +17129,9 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                         os.close(archive_fd)
                 worktree_mount_id = None
                 try:
-                    worktree_fd, worktree_info, _worktree_mount = _open_tree(worktree_root)
+                    worktree_fd, worktree_info, _worktree_mount = _open_tree(
+                        worktree_root
+                    )
                 except MaintenanceError:
                     worktree_identity = None
                 else:
@@ -16505,12 +17219,16 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                     },
                 }
                 project_row["cache_observation"] = _maintenance_cache_observation(
-                    binding.repo_id, root, binding.config_digest,
+                    binding.repo_id,
+                    root,
+                    binding.config_digest,
                     (common_info.st_dev, common_info.st_ino),
                 )
                 configured.append(project_row)
                 try:
-                    children = sorted(worktree_root.iterdir(), key=lambda path: path.name)
+                    children = sorted(
+                        worktree_root.iterdir(), key=lambda path: path.name
+                    )
                 except FileNotFoundError:
                     children = []
                 except OSError as exc:
@@ -16551,7 +17269,9 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                         ),
                     )
                     for candidate in scan_candidates(
-                        (policy,), lifecycle, now=int(time.time()),
+                        (policy,),
+                        lifecycle,
+                        now=int(time.time()),
                         source_origins=source_origins,
                     ):
                         reasons = list(candidate.reasons)
@@ -16581,8 +17301,10 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                         )
                 if temporary_root != worktree_root:
                     reported = {
-                        row["source"] for row in candidates
-                        if row.get("repository_id") == binding.repo_id and row.get("temporary")
+                        row["source"]
+                        for row in candidates
+                        if row.get("repository_id") == binding.repo_id
+                        and row.get("temporary")
                     }
                     try:
                         temporary_location.revalidate()
@@ -16590,16 +17312,25 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
                     except FileNotFoundError:
                         temporary_children = []
                     except OSError as exc:
-                        raise AgentError("maintenance_project_scan_unavailable") from exc
+                        raise AgentError(
+                            "maintenance_project_scan_unavailable"
+                        ) from exc
                     for source in temporary_children:
-                        if not source.name.startswith(".") and str(source) not in reported:
-                            candidates.append({
-                                "repository_id": binding.repo_id,
-                                "source": str(source),
-                                "temporary": True,
-                                "eligible": False,
-                                "reasons": ["temporary_producer_not_eligible_for_review"],
-                            })
+                        if (
+                            not source.name.startswith(".")
+                            and str(source) not in reported
+                        ):
+                            candidates.append(
+                                {
+                                    "repository_id": binding.repo_id,
+                                    "source": str(source),
+                                    "temporary": True,
+                                    "eligible": False,
+                                    "reasons": [
+                                        "temporary_producer_not_eligible_for_review"
+                                    ],
+                                }
+                            )
     finally:
         if root_fd is not None:
             os.close(root_fd)
@@ -16619,7 +17350,6 @@ def _worktree_maintenance_plan_current(runtime: HiveRuntime) -> dict[str, object
         "candidates": candidates,
         "read_only": True,
     }
-
 
 
 def _read_worktree_maintenance_approval() -> dict[str, object] | None:
@@ -16770,9 +17500,17 @@ def _restore_worktree_archive_by_id(
         return _restore_worktree_archive_held(access, archive_id, destination_name)
 
 
-def _restore_worktree_archive_held(access, archive_id: str, destination_name: str) -> Path:
+def _restore_worktree_archive_held(
+    access, archive_id: str, destination_name: str
+) -> Path:
     """Keep the original project capability alive through verified restore."""
-    from the_hive.maintenance import ArchiveReceipt, MaintenanceError, _mount_id, _open_tree, restore_archive
+    from the_hive.maintenance import (
+        ArchiveReceipt,
+        MaintenanceError,
+        _mount_id,
+        _open_tree,
+        restore_archive,
+    )
     from the_hive.runtime_process import _close_scratch_fds
 
     archives = access.collection("archives")
@@ -16786,7 +17524,8 @@ def _restore_worktree_archive_held(access, archive_id: str, destination_name: st
         archive_root_fd, archive_root_info, archive_mount = _open_tree(archive_root)
         held = os.fstat(archives.dir_fd)
         if (held.st_dev, held.st_ino) != (
-            archive_root_info.st_dev, archive_root_info.st_ino
+            archive_root_info.st_dev,
+            archive_root_info.st_ino,
         ):
             raise MaintenanceError("archive_identity_invalid")
         archive_fd, archive_info, entry_mount = _open_tree(archive_root / archive_id)
@@ -16812,10 +17551,16 @@ def _restore_worktree_archive_held(access, archive_id: str, destination_name: st
             named = os.stat(archive_id, dir_fd=archive_root_fd, follow_symlinks=False)
             opened = os.fstat(archive_fd)
             if (
-                (held.st_dev, held.st_ino) != (archive_root_info.st_dev, archive_root_info.st_ino)
-                or (named.st_dev, named.st_ino) != (archive_info.st_dev, archive_info.st_ino)
-                or (opened.st_dev, opened.st_ino) != (archive_info.st_dev, archive_info.st_ino)
-                or any(_mount_id(fd) != archive_mount for fd in (archives.dir_fd, archive_root_fd, archive_fd))
+                (held.st_dev, held.st_ino)
+                != (archive_root_info.st_dev, archive_root_info.st_ino)
+                or (named.st_dev, named.st_ino)
+                != (archive_info.st_dev, archive_info.st_ino)
+                or (opened.st_dev, opened.st_ino)
+                != (archive_info.st_dev, archive_info.st_ino)
+                or any(
+                    _mount_id(fd) != archive_mount
+                    for fd in (archives.dir_fd, archive_root_fd, archive_fd)
+                )
             ):
                 raise MaintenanceError("archive_identity_invalid")
 
@@ -16848,8 +17593,18 @@ def _restore_worktree_archive_held(access, archive_id: str, destination_name: st
                 if len(data) > limit:
                     raise MaintenanceError("archive_receipt_invalid")
                 after = os.fstat(descriptor)
-                if (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns) != (
-                    after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns
+                if (
+                    info.st_dev,
+                    info.st_ino,
+                    info.st_size,
+                    info.st_mtime_ns,
+                    info.st_ctime_ns,
+                ) != (
+                    after.st_dev,
+                    after.st_ino,
+                    after.st_size,
+                    after.st_mtime_ns,
+                    after.st_ctime_ns,
                 ):
                     raise MaintenanceError("archive_receipt_invalid")
                 revalidate_archive()
@@ -16918,9 +17673,14 @@ def _restore_worktree_archive_held(access, archive_id: str, destination_name: st
         _close_scratch_fds(*owned, suppress_errors=failed)
 
 
-def _recover_worktree_maintenance_by_id(repository_id: str, source: Path) -> dict[str, object]:
+def _recover_worktree_maintenance_by_id(
+    repository_id: str, source: Path
+) -> dict[str, object]:
     """Fence only an existing recorded claim under its original project owner."""
-    from the_hive.maintenance import _recover_maintenance_claim_under_archive_lock, recover_temporary_source_after_hold
+    from the_hive.maintenance import (
+        _recover_maintenance_claim_under_archive_lock,
+        recover_temporary_source_after_hold,
+    )
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
@@ -16929,25 +17689,42 @@ def _recover_worktree_maintenance_by_id(repository_id: str, source: Path) -> dic
         temporary = lifecycle.binding_for_temporary_source(canonical)
         binding = temporary or lifecycle.binding_for_source(canonical)
         if binding is None:
-            matches = [claim.candidate for claim in lifecycle.snapshot().maintenance_claims
-                       if claim.candidate.canonical_source_path == canonical]
+            matches = [
+                claim.candidate
+                for claim in lifecycle.snapshot().maintenance_claims
+                if claim.candidate.canonical_source_path == canonical
+            ]
             if len(matches) == 1:
                 binding = matches[0]
         source_root = access.collection("worktrees").canonical_path
         info = os.fstat(access.location("repo").dir_fd)
-        if (binding is None or binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
+        if (
+            binding is None
+            or binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
             or binding.git_common_directory != registered.common_git_identity.path
             or binding.canonical_source_path == source_root
-            or not binding.canonical_source_path.is_relative_to(source_root)):
+            or not binding.canonical_source_path.is_relative_to(source_root)
+        ):
             raise AgentError("maintenance_source_unattested")
-        claim = _recover_maintenance_claim_under_archive_lock(lifecycle, binding, now=int(time.time()))
+        claim = _recover_maintenance_claim_under_archive_lock(
+            lifecycle, binding, now=int(time.time())
+        )
         if temporary is not None:
             restored = recover_temporary_source_after_hold(lifecycle, claim)
-            return {"operation": "recover", "recovered": True, "phase": "source_restored",
-                    "claim_id": claim.claim_id, "source": str(restored)}
-        return {"operation": "recover", "recovered": True, "phase": "recovery_hold",
-                "claim_id": claim.claim_id, "source": str(canonical)}
-
+            return {
+                "operation": "recover",
+                "recovered": True,
+                "phase": "source_restored",
+                "claim_id": claim.claim_id,
+                "source": str(restored),
+            }
+        return {
+            "operation": "recover",
+            "recovered": True,
+            "phase": "recovery_hold",
+            "claim_id": claim.claim_id,
+            "source": str(canonical),
+        }
 
 
 def _maintenance_cadence_run_owner():
@@ -17315,13 +18092,15 @@ def _run_worktree_maintenance() -> dict[str, object]:
 
 
 def _worktree_repository_for_path(
-    bindings: tuple[RepositoryBinding, ...], path: Any,
+    bindings: tuple[RepositoryBinding, ...],
+    path: Any,
 ) -> str:
     worktree_path = bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
     requested = Path(worktree_path or ".").expanduser()
     origin = requested if requested.is_absolute() else Path.cwd()
     matches = tuple(
-        binding.repo_id for binding in bindings
+        binding.repo_id
+        for binding in bindings
         if origin.is_relative_to(binding.project_container or binding.local_root)
     )
     if len(matches) == 1:
@@ -17352,17 +18131,22 @@ def _maintenance_project_owner(repository_id: str | None, *, worktree_path: Any 
             registry = runtime.repositories
             if repository_id is None:
                 bindings = tuple(
-                    registry.get(item["repo_id"]) for item in runtime.config.repositories
+                    registry.get(item["repo_id"])
+                    for item in runtime.config.repositories
                 )
                 repository_id = _worktree_repository_for_path(bindings, worktree_path)
             try:
                 registered = registry.get(repository_id)
             except RepositoryError as error:
                 raise AgentError("repository_unknown") from error
-            if registered.common_git_identity is None or not registry.validate(repository_id).allowed:
+            if (
+                registered.common_git_identity is None
+                or not registry.validate(repository_id).allowed
+            ):
                 raise AgentError("repository_not_eligible")
             with registry.storage_access(
-                repository_id, common_git_identity=registered.common_git_identity.key,
+                repository_id,
+                common_git_identity=registered.common_git_identity.key,
                 expected_generation=registry.storage_generation,
             ) as access:
                 yield lifecycle, registered, access
@@ -17370,26 +18154,36 @@ def _maintenance_project_owner(repository_id: str | None, *, worktree_path: Any 
                 runtime.config.revalidate_digest()
 
 
-def _maintenance_selection_policy(lifecycle, registered, access, source: Path, *, temporary: bool = False):
+def _maintenance_selection_policy(
+    lifecycle, registered, access, source: Path, *, temporary: bool = False
+):
     from the_hive.maintenance import ProjectPolicy
 
     canonical = source.resolve(strict=True)
     source_root = access.collection("worktrees").canonical_path
     if not temporary and not canonical.is_relative_to(source_root):
         raise AgentError("maintenance_source_outside_project")
-    binding = (lifecycle.binding_for_temporary_source(canonical) if temporary
-               else lifecycle.binding_for_source(canonical))
+    binding = (
+        lifecycle.binding_for_temporary_source(canonical)
+        if temporary
+        else lifecycle.binding_for_source(canonical)
+    )
     info = os.fstat(access.location("repo").dir_fd)
     common = registered.common_git_identity
-    if (binding is None or common is None
+    if (
+        binding is None
+        or common is None
         or binding.repository_id != f"repo:{info.st_dev:x}:{info.st_ino:x}"
         or binding.git_common_directory != common.path
         or binding.canonical_source_path == source_root
         or not binding.canonical_source_path.is_relative_to(source_root)
-        or not temporary and binding.canonical_source_path != canonical):
+        or not temporary
+        and binding.canonical_source_path != canonical
+    ):
         raise AgentError("maintenance_source_unattested")
     return binding, ProjectPolicy(
-        source_root=binding.canonical_source_path, allowed_source_roots=(source_root,),
+        source_root=binding.canonical_source_path,
+        allowed_source_roots=(source_root,),
         archive_root=access.collection("archives").canonical_path,
     )
 
@@ -17405,21 +18199,31 @@ def _maintenance_archive_volume(access, registered) -> None:
     archive_fd = access.collection("archives").dir_fd
     common_fd = access._registry._root_pins[registered.repo_id][2].fd
     archive, common = os.fstat(archive_fd), os.fstat(common_fd)
-    if (archive.st_uid != os.geteuid() or archive.st_gid != os.getegid()
+    if (
+        archive.st_uid != os.geteuid()
+        or archive.st_gid != os.getegid()
         or stat_module.S_IMODE(archive.st_mode) != 0o700
-        or archive.st_dev != common.st_dev or _mount_id(archive_fd) != _mount_id(common_fd)):
+        or archive.st_dev != common.st_dev
+        or _mount_id(archive_fd) != _mount_id(common_fd)
+    ):
         raise AgentError("maintenance_archive_filesystem_mismatch")
     access.revalidate()
 
 
 def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
     """Archive only a fresh owner-derived candidate in its project collection."""
-    from the_hive.maintenance import MaintenanceError, _archive_candidate, scan_candidates
+    from the_hive.maintenance import (
+        MaintenanceError,
+        _archive_candidate,
+        scan_candidates,
+    )
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
     with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
-        _binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source)
+        _binding, policy = _maintenance_selection_policy(
+            lifecycle, registered, access, source
+        )
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         if not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
@@ -17427,57 +18231,85 @@ def _archive_worktree_by_id(repository_id: str, source: Path) -> Any:
         return _archive_candidate(candidate, policy=policy, lifecycle=lifecycle)
 
 
-
 def _archive_temporary_by_id(repository_id: str, source: Path) -> Any:
     """Archive an exact ended producer while retaining its original owners."""
-    from the_hive.maintenance import MaintenanceError, archive_temporary_candidate, scan_candidates
+    from the_hive.maintenance import (
+        MaintenanceError,
+        archive_temporary_candidate,
+        scan_candidates,
+    )
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
     with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
-        _binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source, temporary=True)
+        _binding, policy = _maintenance_selection_policy(
+            lifecycle, registered, access, source, temporary=True
+        )
         canonical = source.resolve(strict=True)
-        candidate = next((item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-                          if item.temporary and item.source == canonical), None)
+        candidate = next(
+            (
+                item
+                for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+                if item.temporary and item.source == canonical
+            ),
+            None,
+        )
         if candidate is None or not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
         _maintenance_archive_volume(access, registered)
-        return archive_temporary_candidate(candidate, policy=policy, lifecycle=lifecycle)
-
+        return archive_temporary_candidate(
+            candidate, policy=policy, lifecycle=lifecycle
+        )
 
 
 def _apply_worktree_by_id(
     repository_id: str, source: Path, *, _run_preview=None
 ) -> Any:
     """Apply through the current Registry, approval and strict Native claim owner."""
-    from the_hive.maintenance import MaintenanceError, apply_candidate, scan_candidates, _assert_no_open_tree_references
+    from the_hive.maintenance import (
+        MaintenanceError,
+        apply_candidate,
+        scan_candidates,
+        _assert_no_open_tree_references,
+    )
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
     with _maintenance_project_owner(repository_id) as (lifecycle, registered, access):
-        if lifecycle.binding_for_temporary_source(source.resolve(strict=True)) is not None:
+        if (
+            lifecycle.binding_for_temporary_source(source.resolve(strict=True))
+            is not None
+        ):
             return _apply_temporary_by_id(
                 repository_id, source, _run_preview=_run_preview
             )
         _require_worktree_maintenance_approval(
             repository_id, source, _run_preview=_run_preview
         )
-        binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source)
+        binding, policy = _maintenance_selection_policy(
+            lifecycle, registered, access, source
+        )
         candidate = scan_candidates((policy,), lifecycle, now=int(time.time()))[0]
         if not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
         _assert_no_open_tree_references((candidate.source,))
         _maintenance_archive_volume(access, registered)
         claim = _claim_worktree_maintenance(binding, now=int(time.time()))
-        return apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
-
+        return apply_candidate(
+            candidate, lifecycle, policy=policy, claim=claim, now=int(time.time())
+        )
 
 
 def _apply_temporary_by_id(
     repository_id: str, source: Path, *, _run_preview=None
 ) -> Any:
     """Apply an ended registered temp source without a free caller root."""
-    from the_hive.maintenance import MaintenanceError, apply_candidate, scan_candidates, _assert_no_open_tree_references
+    from the_hive.maintenance import (
+        MaintenanceError,
+        apply_candidate,
+        scan_candidates,
+        _assert_no_open_tree_references,
+    )
 
     if type(repository_id) is not str or not isinstance(source, Path):
         raise AgentError("maintenance_selection_invalid")
@@ -17485,17 +18317,26 @@ def _apply_temporary_by_id(
         _require_worktree_maintenance_approval(
             repository_id, source, _run_preview=_run_preview
         )
-        binding, policy = _maintenance_selection_policy(lifecycle, registered, access, source, temporary=True)
+        binding, policy = _maintenance_selection_policy(
+            lifecycle, registered, access, source, temporary=True
+        )
         canonical = source.resolve(strict=True)
-        candidate = next((item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-                          if item.temporary and item.source == canonical), None)
+        candidate = next(
+            (
+                item
+                for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
+                if item.temporary and item.source == canonical
+            ),
+            None,
+        )
         if candidate is None or not candidate.eligible:
             raise MaintenanceError("candidate_not_eligible")
         _assert_no_open_tree_references((canonical,))
         _maintenance_archive_volume(access, registered)
         claim = _claim_worktree_maintenance(binding, now=int(time.time()))
-        return apply_candidate(candidate, lifecycle, policy=policy, claim=claim, now=int(time.time()))
-
+        return apply_candidate(
+            candidate, lifecycle, policy=policy, claim=claim, now=int(time.time())
+        )
 
 
 def _claim_worktree_maintenance(binding: WorktreeBinding, *, now: int) -> Any:
@@ -17629,7 +18470,6 @@ def _tracked_temporary_producer(
             yield producer, revalidate
 
 
-
 def _begin_tracked_worktree_use(
     source: Path,
     *,
@@ -17651,7 +18491,8 @@ def _begin_tracked_worktree_use(
                 if registered.common_git_identity is None:
                     continue
                 with runtime.repositories.storage_access(
-                    registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                    registered.repo_id,
+                    common_git_identity=registered.common_git_identity.key,
                     expected_generation=runtime.repositories.storage_generation,
                 ) as access:
                     collection = access.collection("worktrees").canonical_path
@@ -17673,14 +18514,21 @@ def _begin_tracked_worktree_use(
                 lifecycle.abort_temporary_producer_before_spawn(
                     lease, producer, now=int(time.time())
                 )
-        except (AgentError, WorktreeLifecycleError, OSError, TypeError, ValueError) as exc:
+        except (
+            AgentError,
+            WorktreeLifecycleError,
+            OSError,
+            TypeError,
+            ValueError,
+        ) as exc:
             raise AgentError("codegraph_binding_cleanup_unverified") from exc
         raise AgentError("codegraph_binding_changed")
     return lifecycle, lease
 
 
-def _bind_tracked_g5_start(tracked: tuple[WorktreeLifecycleStore, UseLease] | None,
-                           scope: PreparedAgentScope):
+def _bind_tracked_g5_start(
+    tracked: tuple[WorktreeLifecycleStore, UseLease] | None, scope: PreparedAgentScope
+):
     """Bind the actual G5 scope before Exec; native identity needs held handles."""
     if tracked is None:
         return None
@@ -17710,7 +18558,9 @@ def _g5_runner_env_prefix(
             ]
         )
     if producer_tmpdir is not None:
-        arguments.extend(f"{name}={producer_tmpdir}" for name in ("TMPDIR", "TMP", "TEMP"))
+        arguments.extend(
+            f"{name}={producer_tmpdir}" for name in ("TMPDIR", "TMP", "TEMP")
+        )
     arguments.extend(["THE_HIVE_MCP=1", "CODEX_AGENT_MCP=1"])
     return "env " + shlex.join(arguments)
 
@@ -18517,7 +19367,9 @@ def _run_headless_process(
                 try:
                     verified_attestation = active_write_scope_store.revalidate(
                         write_scope_binding,
-                        _headless_attested_repository(write_scope_binding.repository_root),
+                        _headless_attested_repository(
+                            write_scope_binding.repository_root
+                        ),
                         provider_generation=gate.generation,
                     )
                 except HeadlessWriteScopeFailure as exc:
@@ -18836,8 +19688,14 @@ def _run_headless_process(
         if popen_env is not None:
             popen_env.clear()
         secret = ""
-        retain_scope = write_scope_binding is not None and process is not None and (
-            result.readers_alive if result is not None else lifecycle_use is not None
+        retain_scope = (
+            write_scope_binding is not None
+            and process is not None
+            and (
+                result.readers_alive
+                if result is not None
+                else lifecycle_use is not None
+            )
         )
         if retain_scope:
             # A leader exit is insufficient while the bound write scope might
@@ -18909,7 +19767,11 @@ def _run_headless_process(
                     ),
                 },
             )
-        if write_scope_binding is not None and scope_result is None and not retain_scope:
+        if (
+            write_scope_binding is not None
+            and scope_result is None
+            and not retain_scope
+        ):
             try:
                 scope_result = consume_write_scope()
             except Exception:
@@ -19175,7 +20037,9 @@ def _assign_headless_agent(
             _raise_headless_scope_failure(exc)
         if available_attestation is None:
             raise HeadlessWriteScopeError()
-        write_repository = _headless_attested_repository(available_attestation.repository_root)
+        write_repository = _headless_attested_repository(
+            available_attestation.repository_root
+        )
         scope_result = scope_check(scope, write_paths, cwd=write_repository)
         if (
             not isinstance(scope_result, Mapping)
@@ -19199,7 +20063,8 @@ def _assign_headless_agent(
     headless_inflight_reservation: dict[str, Any] | None = None
     lifecycle_use: tuple[WorktreeLifecycleStore, object] | None = None
     scope_journal = (
-        write_scope_store._locked() if write_scope_store is not None
+        write_scope_store._locked()
+        if write_scope_store is not None
         else contextlib.nullcontext()
     )
     try:
@@ -19208,7 +20073,10 @@ def _assign_headless_agent(
             if role == "arbeitsbiene":
                 assert write_scope_store is not None
                 try:
-                    if write_scope_store.available_worktree(agent) != available_attestation:
+                    if (
+                        write_scope_store.available_worktree(agent)
+                        != available_attestation
+                    ):
                         raise AgentError("headless_lifecycle_binding_changed")
                     lifecycle_use = _begin_tracked_worktree_use(
                         available_attestation.worktree_path,
@@ -19227,34 +20095,31 @@ def _assign_headless_agent(
                         assignment_id=assignment_id,
                         provider_generation=current_generation,
                     )
-                    if (
-                        lifecycle_use is not None
-                        and (
-                            write_scope_binding.attestation_id
-                            != available_attestation.attestation_id
-                            or write_scope_binding.agent_id
-                            != available_attestation.agent_id
-                            or write_scope_binding.repository_root
-                            != available_attestation.repository_root
-                            or write_scope_binding.repository_device
-                            != available_attestation.repository_device
-                            or write_scope_binding.repository_inode
-                            != available_attestation.repository_inode
-                            or write_scope_binding.worktree_path
-                            != available_attestation.worktree_path
-                            or write_scope_binding.worktree_device
-                            != available_attestation.worktree_device
-                            or write_scope_binding.worktree_inode
-                            != available_attestation.worktree_inode
-                            or write_scope_binding.common_git_dir
-                            != available_attestation.common_git_dir
-                            or write_scope_binding.common_git_device
-                            != available_attestation.common_git_device
-                            or write_scope_binding.common_git_inode
-                            != available_attestation.common_git_inode
-                            or write_scope_binding.creation_generation
-                            != available_attestation.creation_generation
-                        )
+                    if lifecycle_use is not None and (
+                        write_scope_binding.attestation_id
+                        != available_attestation.attestation_id
+                        or write_scope_binding.agent_id
+                        != available_attestation.agent_id
+                        or write_scope_binding.repository_root
+                        != available_attestation.repository_root
+                        or write_scope_binding.repository_device
+                        != available_attestation.repository_device
+                        or write_scope_binding.repository_inode
+                        != available_attestation.repository_inode
+                        or write_scope_binding.worktree_path
+                        != available_attestation.worktree_path
+                        or write_scope_binding.worktree_device
+                        != available_attestation.worktree_device
+                        or write_scope_binding.worktree_inode
+                        != available_attestation.worktree_inode
+                        or write_scope_binding.common_git_dir
+                        != available_attestation.common_git_dir
+                        or write_scope_binding.common_git_device
+                        != available_attestation.common_git_device
+                        or write_scope_binding.common_git_inode
+                        != available_attestation.common_git_inode
+                        or write_scope_binding.creation_generation
+                        != available_attestation.creation_generation
                     ):
                         raise AgentError("headless_lifecycle_binding_changed")
                 except HeadlessWriteScopeFailure as exc:
@@ -19825,10 +20690,15 @@ def _stop_agent_unlocked(
                 "lease": current_lease,
                 "raw_output": "not_returned",
             }
-    if not preserve_lifecycle_references and home_confirmed_empty and release.get("lease", {}).get("state") in {
-        "unclaimed",
-        "expired",
-    }:
+    if (
+        not preserve_lifecycle_references
+        and home_confirmed_empty
+        and release.get("lease", {}).get("state")
+        in {
+            "unclaimed",
+            "expired",
+        }
+    ):
         _native_registry_after_confirmed_managed_stop(session)
     close_runner_execution_fd(agent)
     return {
@@ -20399,7 +21269,8 @@ def wait_agent(
 
 
 def _assignment_for_native_session(
-    meta: Mapping[str, object], latest: dict[str, Any] | None,
+    meta: Mapping[str, object],
+    latest: dict[str, Any] | None,
 ) -> dict[str, Any] | None:
     native_id = meta.get("native_assignment_id")
     if not isinstance(native_id, str) or not native_id or latest is None:
@@ -20548,7 +21419,9 @@ def status_agent(
     session = cfg["session"]
     # Native start publishes metadata before the assignment journal entry.
     # Sample the journal first so a new entry cannot pair with older metadata.
-    latest_assignment = latest_assignment_summary(agent, initialize_state=initialize_state)
+    latest_assignment = latest_assignment_summary(
+        agent, initialize_state=initialize_state
+    )
     meta = read_meta(agent)
     raw_log = meta.get("raw_log")
     raw_log_identity = allowed_agent_raw_log_identity(agent, raw_log)
@@ -20581,7 +21454,10 @@ def status_agent(
         else None
     )
     identity_guard = agent_identity_guard(
-        running, process_summary, pane_process_id=session_pid, protected_agent=agent,
+        running,
+        process_summary,
+        pane_process_id=session_pid,
+        protected_agent=agent,
     )
     if tmux_routing_unavailable:
         identity_guard = {
@@ -23590,21 +24466,26 @@ def sanitize_assignment_record(record: dict[str, Any]) -> dict[str, Any]:
 
 
 def _record_started_native_assignment(
-    agent: str, meta: Mapping[str, object], model: str, reasoning: str | None,
+    agent: str,
+    meta: Mapping[str, object],
+    model: str,
+    reasoning: str | None,
 ) -> bool:
     try:
-        record_assignment({
-            "assignment_id": meta["native_assignment_id"],
-            "created_at_utc": meta["started_at_utc"],
-            "agent": agent,
-            "role": "arbeitsbiene",
-            "model": model,
-            "model_reasoning_effort": reasoning,
-            "write_policy": "explicit_paths_only",
-            "submitted": True,
-            "prompt_output": "not_returned",
-            "response_output": "not_returned",
-        })
+        record_assignment(
+            {
+                "assignment_id": meta["native_assignment_id"],
+                "created_at_utc": meta["started_at_utc"],
+                "agent": agent,
+                "role": "arbeitsbiene",
+                "model": model,
+                "model_reasoning_effort": reasoning,
+                "write_policy": "explicit_paths_only",
+                "submitted": True,
+                "prompt_output": "not_returned",
+                "response_output": "not_returned",
+            }
+        )
     except (AgentError, OSError):
         # The owner already released the process and published its run metadata.
         return False
@@ -24528,12 +25409,23 @@ def worktree_create_for_agent(
         access,
     ):
         return _worktree_create_for_agent_owned(
-            agent, path, base_ref, registered=registered, access=access, lifecycle=lifecycle,
+            agent,
+            path,
+            base_ref,
+            registered=registered,
+            access=access,
+            lifecycle=lifecycle,
         )
 
 
 def _worktree_create_for_agent_owned(
-    agent: str, path: Any, base_ref: Any, *, registered: RepositoryBinding, access: Any, lifecycle: WorktreeLifecycleStore
+    agent: str,
+    path: Any,
+    base_ref: Any,
+    *,
+    registered: RepositoryBinding,
+    access: Any,
+    lifecycle: WorktreeLifecycleStore,
 ) -> dict[str, Any]:
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
@@ -24548,9 +25440,7 @@ def _worktree_create_for_agent_owned(
     collection = access.collection("worktrees").canonical_path
     source_fd = access.location("repo").dir_fd
     target = (
-        Path(path).expanduser()
-        if path
-        else collection / f"agent-{agent}-{now_id()}"
+        Path(path).expanduser() if path else collection / f"agent-{agent}-{now_id()}"
     )
     if not target.is_absolute():
         project_prefix = Path(".hive/worktrees")
@@ -24702,7 +25592,8 @@ def _worktree_create_for_agent_owned(
         else:
             branch_check = run_command(
                 ["git", "show-ref", "--verify", "--quiet", f"refs/heads/{branch_name}"],
-                cwd=operation_cwd, pass_fds=(source_fd,),
+                cwd=operation_cwd,
+                pass_fds=(source_fd,),
             )
             args = (
                 ["worktree", "add", str(target), branch_name]
@@ -24750,7 +25641,9 @@ def _worktree_create_for_agent_owned(
         resolved_target = target.resolve(strict=False)
         if resolved_target != target or resolved_target.parent != collection:
             raise AgentError("headless_attestation_invalid")
-        public_path = repo_relative_public_path(resolved_target, registered.project_container)
+        public_path = repo_relative_public_path(
+            resolved_target, registered.project_container
+        )
         write_scope: dict[str, Any] = {
             "state": "unavailable",
             "raw_output": "not_returned",
@@ -24842,10 +25735,10 @@ def _worktree_create_for_agent_owned(
                 raise
 
 
-
-
 def worktree_status(
-    path: Any = None, *, repository_id: str | None = None,
+    path: Any = None,
+    *,
+    repository_id: str | None = None,
 ) -> dict[str, Any]:
     path = (
         bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
@@ -24855,8 +25748,9 @@ def worktree_status(
     repo, managed_root = _agent_worktree_location(path, repository_id=repository_id)
     target = Path(path).expanduser() if path else repo
     if not target.is_absolute():
-        project_relative = (
-            managed_root is not None and target.parts[:2] == (".hive", "worktrees")
+        project_relative = managed_root is not None and target.parts[:2] == (
+            ".hive",
+            "worktrees",
         )
         target = (repo.parent if project_relative else repo) / target
     target = target.absolute()
@@ -29539,9 +30433,11 @@ def _require_send_effect_binding(
 def _require_astra_assignment_report(
     agent: str, assignment_id: str | None, model: str, started_at_utc: object
 ) -> None:
-    if assignment_id is None or re.fullmatch(
-        r"[0-9]{8}T[0-9]{12}Z-" + re.escape(agent), assignment_id
-    ) is None:
+    if (
+        assignment_id is None
+        or re.fullmatch(r"[0-9]{8}T[0-9]{12}Z-" + re.escape(agent), assignment_id)
+        is None
+    ):
         raise AgentError("astra_exception_unattested")
     records = list_assignments(agent, 1, initialize_state=False)["records"]
     record = records[0] if records else {}
@@ -30718,7 +31614,9 @@ def call_tool(
             repository_id=args.get("repository_id"),
         )
     if name == "worktree_status":
-        return worktree_status(args.get("path"), repository_id=args.get("repository_id"))
+        return worktree_status(
+            args.get("path"), repository_id=args.get("repository_id")
+        )
     if name == "integration_status":
         return integration_status()
     if name == "commit_ready_check":
@@ -31589,14 +32487,18 @@ def _fleet_series_plan_with_service(
     materialization = _fleet_materialization_sets(existing, normalized, present_ids)
     retire_q = q_cache_binding_sha256 is not None
     if retire_q and (
-        existing != normalized or not _fleet_codex_common_series(normalized)
-        or normalized.prefix != "q" or normalized.count != 3
-        or materialization["create_ids"] or materialization["remove_ids"]
+        existing != normalized
+        or not _fleet_codex_common_series(normalized)
+        or normalized.prefix != "q"
+        or normalized.count != 3
+        or materialization["create_ids"]
+        or materialization["remove_ids"]
         or set(materialization["keep_ids"]) != _FLEET_Q_CACHE_HOMES
     ):
         raise AgentError("fleet_q_cache_scope_invalid")
     if existing == normalized and (
-        _fleet_codex_common_series(normalized) or _fleet_gemini_common_series(normalized)
+        _fleet_codex_common_series(normalized)
+        or _fleet_gemini_common_series(normalized)
     ):
         inventory = build_inventory(current, AGENT_POOL_ROOT)
         gemini = normalized.runner is RunnerKind.GEMINI_CLI
@@ -31606,17 +32508,23 @@ def _fleet_series_plan_with_service(
                 _fleet_q_cache_plan(
                     access, inventory, uuid.uuid4().hex, q_cache_binding_sha256
                 )
-            prepare = functools.partial(_fleet_codex_common_update, retire_q_caches=True)
+            prepare = functools.partial(
+                _fleet_codex_common_update, retire_q_caches=True
+            )
         update_ids = tuple(
             agent_id
             for agent_id in materialization["keep_ids"]
             if prepare(inventory.agents[agent_id]) is not None
         )
-        if update_ids and (materialization["create_ids"] or materialization["remove_ids"]):
+        if update_ids and (
+            materialization["create_ids"] or materialization["remove_ids"]
+        ):
             raise AgentError(
-                "fleet_gemini_common_mixed_materialization" if gemini else
-                "fleet_ollama_common_mixed_materialization" if normalized.provider is Provider.OLLAMA_LOCAL else
-                "fleet_codex_common_mixed_materialization"
+                "fleet_gemini_common_mixed_materialization"
+                if gemini
+                else "fleet_ollama_common_mixed_materialization"
+                if normalized.provider is Provider.OLLAMA_LOCAL
+                else "fleet_codex_common_mixed_materialization"
             )
         materialization["update_ids"] = update_ids
         materialization["keep_ids"] = tuple(
@@ -32172,7 +33080,11 @@ def _fleet_home_policy_observation_at(
             or set(actual_symlinks) - set(codex_runtime_symlinks)
             or (
                 not _fleet_gemini_tree_matches(
-                    descriptor.agent_id, actual_files, actual_directories, actual_symlinks, marker_names
+                    descriptor.agent_id,
+                    actual_files,
+                    actual_directories,
+                    actual_symlinks,
+                    marker_names,
                 )
                 if descriptor.runner is RunnerKind.GEMINI_CLI
                 else actual_directories != expected_directories | runtime_directories
@@ -33826,20 +34738,22 @@ def _fleet_tmux_state(session: str) -> str:
 # are not skill inputs. Only the exact observed names may persist, with no
 # files, links or unrecognized subdirectories under them.
 _FLEET_GEMINI_INERT_LEGACY_HOMES = frozenset({"h1", "j1", "k1", "l1", "m1", "n1", "p1"})
-_FLEET_GEMINI_INERT_LEGACY_DIRS = frozenset({
-    "skills/.portable/agents/autofix",
-    "skills/.portable/agents/hf-cli",
-    "skills/.portable/plugins/github/gh-address-comments",
-    "skills/.portable/plugins/github/gh-fix-ci",
-    "skills/.portable/plugins/github/yeet",
-    "skills/.portable/plugins/workspace-agents",
-    "skills/.portable/plugins/workspace-agents/workspace-agents-api-triggers",
-    "skills/.portable/plugins/workspace-agents/workspace-agents-build-agent",
-    "skills/.portable/plugins/workspace-agents/workspace-agents-manage-agent",
-    "skills/.portable/system/openai-docs",
-    "skills/.portable/system/plugin-creator",
-    "skills/.portable/system/skill-installer",
-})
+_FLEET_GEMINI_INERT_LEGACY_DIRS = frozenset(
+    {
+        "skills/.portable/agents/autofix",
+        "skills/.portable/agents/hf-cli",
+        "skills/.portable/plugins/github/gh-address-comments",
+        "skills/.portable/plugins/github/gh-fix-ci",
+        "skills/.portable/plugins/github/yeet",
+        "skills/.portable/plugins/workspace-agents",
+        "skills/.portable/plugins/workspace-agents/workspace-agents-api-triggers",
+        "skills/.portable/plugins/workspace-agents/workspace-agents-build-agent",
+        "skills/.portable/plugins/workspace-agents/workspace-agents-manage-agent",
+        "skills/.portable/system/openai-docs",
+        "skills/.portable/system/plugin-creator",
+        "skills/.portable/system/skill-installer",
+    }
+)
 
 
 def _fleet_gemini_runtime_path(name: str) -> bool:
@@ -33855,13 +34769,24 @@ def _fleet_gemini_tree_matches(
 ) -> bool:
     runtime_files = {name for name in files if _fleet_gemini_runtime_path(name)}
     runtime_dirs = {
-        name for name in directories
-        if name in {".gemini/history", ".gemini/tmp"} or _fleet_gemini_runtime_path(name)
+        name
+        for name in directories
+        if name in {".gemini/history", ".gemini/tmp"}
+        or _fleet_gemini_runtime_path(name)
     }
-    allowed_files = expected_files | {
-        FLEET_AGENT_MARKER_FILE, "auth.json", ".gemini/projects.json", "settings.json"
-    } | runtime_files
-    expected_dirs = _fleet_artifact_directories(dict.fromkeys(expected_files)) | runtime_dirs
+    allowed_files = (
+        expected_files
+        | {
+            FLEET_AGENT_MARKER_FILE,
+            "auth.json",
+            ".gemini/projects.json",
+            "settings.json",
+        }
+        | runtime_files
+    )
+    expected_dirs = (
+        _fleet_artifact_directories(dict.fromkeys(expected_files)) | runtime_dirs
+    )
     extra_dirs = directories - expected_dirs
     if (
         not files <= allowed_files
@@ -33869,16 +34794,24 @@ def _fleet_gemini_tree_matches(
         or not expected_dirs <= directories
         or (
             extra_dirs
-            and (agent_id not in _FLEET_GEMINI_INERT_LEGACY_HOMES or not extra_dirs <= _FLEET_GEMINI_INERT_LEGACY_DIRS)
+            and (
+                agent_id not in _FLEET_GEMINI_INERT_LEGACY_HOMES
+                or not extra_dirs <= _FLEET_GEMINI_INERT_LEGACY_DIRS
+            )
         )
     ):
         return False
-    return not any(name.startswith(f"{directory}/") for directory in extra_dirs for name in files)
+    return not any(
+        name.startswith(f"{directory}/") for directory in extra_dirs for name in files
+    )
 
 
 @contextlib.contextmanager
 def _fleet_attested_codex_cache(
-    home_fd: int, agent: AgentDescriptor, *, verified_native: Path | None = None,
+    home_fd: int,
+    agent: AgentDescriptor,
+    *,
+    verified_native: Path | None = None,
     protected_payload: NativeCodexPayload | None = None,
 ) -> Iterator[frozenset[str]]:
     from the_hive.native_original import NativeBindingError
@@ -33892,7 +34825,9 @@ def _fleet_attested_codex_cache(
         elif protected_payload is not None:
             protected_payload.checked_stat()
             codex_system_cache_state(
-                agent.agent_id, cache_digest, protected_payload.sha256,
+                agent.agent_id,
+                cache_digest,
+                protected_payload.sha256,
                 proof=protected_payload.cache_proof,
             )
             yield frozenset({"skills/.system"})
@@ -33901,21 +34836,30 @@ def _fleet_attested_codex_cache(
             if verified_native is None:
                 wrapper = agent.home / "codex"
                 native, native_stat = _managed_codex_native_path(
-                    agent.agent_id, agent.home, wrapper,
-                    _managed_codex_wrapper_snapshot(wrapper), fleet_descriptor=agent,
+                    agent.agent_id,
+                    agent.home,
+                    wrapper,
+                    _managed_codex_wrapper_snapshot(wrapper),
+                    fleet_descriptor=agent,
                 )
             else:
                 native = verified_native
                 native_stat = _managed_codex_native_snapshot(native)
-            native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
+            native_fd = os.open(
+                native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            )
+            if not source_identity_with_snapshot_matches(
+                os.fstat(native_fd), native_stat
+            ):
                 raise AgentError(error)
             if is_known_replacement_cache_tree(cache_digest):
                 # Classify the measured files for Home inspection. Execution
                 # paths still require the selected binary and its own proof.
                 require_vendor_codex_payload(native_fd)
             else:
-                codex_system_cache_state(agent.agent_id, cache_digest, native_codex_payload_digest(native_fd))
+                codex_system_cache_state(
+                    agent.agent_id, cache_digest, native_codex_payload_digest(native_fd)
+                )
             yield frozenset({"skills/.system"})
             if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
                 raise AgentError(error)
@@ -33933,7 +34877,10 @@ def _fleet_q_cache_owner_paths() -> tuple[Path, Path]:
     # per-invocation process settings cannot select an empty alternative WAL.
     try:
         owner_home = Path(pwd.getpwuid(os.geteuid()).pw_dir)
-        if not owner_home.is_absolute() or owner_home.resolve(strict=True) != owner_home:
+        if (
+            not owner_home.is_absolute()
+            or owner_home.resolve(strict=True) != owner_home
+        ):
             raise OSError
     except (KeyError, OSError, RuntimeError):
         raise AgentError("fleet_q_cache_owner_paths_unavailable") from None
@@ -33965,23 +34912,34 @@ def _fleet_direct_codex_cache_guard(home: Path, configured: Path) -> None:
     if not configured.is_absolute():
         raise AgentError(error)
     pinned = home.lstat()
-    home_fd = open_directory_no_follow_matching(home, pinned, error_text=error, changed_text=error)
+    home_fd = open_directory_no_follow_matching(
+        home, pinned, error_text=error, changed_text=error
+    )
     native_fd = -1
     try:
         cache_digest = codex_system_cache_digest(home_fd)
         if cache_digest is not None:
             native = (
                 _managed_codex_native_from_launcher(configured)
-                if configured.is_symlink() or configured.name == "codex.js" else configured
+                if configured.is_symlink() or configured.name == "codex.js"
+                else configured
             )
             native_stat = _managed_codex_native_snapshot(native)
-            native_fd = os.open(native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
-            if not source_identity_with_snapshot_matches(os.fstat(native_fd), native_stat):
+            native_fd = os.open(
+                native, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+            )
+            if not source_identity_with_snapshot_matches(
+                os.fstat(native_fd), native_stat
+            ):
                 raise AgentError(error)
-            codex_system_cache_state(home.name, cache_digest, native_codex_payload_digest(native_fd))
+            codex_system_cache_state(
+                home.name, cache_digest, native_codex_payload_digest(native_fd)
+            )
             if not source_identity_with_snapshot_matches(native.lstat(), native_stat):
                 raise AgentError(error)
-        if codex_system_cache_digest(home_fd) != cache_digest or not source_identity_matches(home.lstat(), pinned):
+        if codex_system_cache_digest(
+            home_fd
+        ) != cache_digest or not source_identity_matches(home.lstat(), pinned):
             raise AgentError(error)
     except (CodexSystemCacheError, OSError) as exc:
         raise AgentError(error) from exc
@@ -33992,8 +34950,11 @@ def _fleet_direct_codex_cache_guard(home: Path, configured: Path) -> None:
 
 
 def _fleet_revalidate_start_codex_cache(
-    agent: AgentDescriptor, expected_home: os.stat_result, native_fd: int,
-    *, proof: CodexSystemCacheProof | None = None,
+    agent: AgentDescriptor,
+    expected_home: os.stat_result,
+    native_fd: int,
+    *,
+    proof: CodexSystemCacheProof | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     home_fd = open_directory_no_follow_matching(
@@ -34001,7 +34962,9 @@ def _fleet_revalidate_start_codex_cache(
     )
     try:
         digest = codex_system_cache_digest(home_fd)
-        native_digest = native_codex_payload_digest(native_fd) if digest is not None else None
+        native_digest = (
+            native_codex_payload_digest(native_fd) if digest is not None else None
+        )
         codex_system_cache_state(agent.agent_id, digest, native_digest, proof=proof)
         if codex_system_cache_digest(home_fd) != digest or not source_identity_matches(
             agent.home.lstat(), expected_home
@@ -34014,52 +34977,86 @@ def _fleet_revalidate_start_codex_cache(
 
 
 def _fleet_validate_codex_home_tree(
-    home_fd: int, root: Path, agent: AgentDescriptor, expected_files: set[str], *,
-    strict_contents: bool, verified_native: Path | None = None,
+    home_fd: int,
+    root: Path,
+    agent: AgentDescriptor,
+    expected_files: set[str],
+    *,
+    strict_contents: bool,
+    verified_native: Path | None = None,
     retire_q_caches: bool = False,
     protected_payload: NativeCodexPayload | None = None,
 ) -> None:
     error = "fleet_home_content_invalid"
     if retire_q_caches and (
-        not strict_contents or agent.agent_id not in _FLEET_Q_CACHE_HOMES
-        or agent.runner is not RunnerKind.CODEX_CLI or agent.provider is not Provider.OPENAI_CHATGPT
+        not strict_contents
+        or agent.agent_id not in _FLEET_Q_CACHE_HOMES
+        or agent.runner is not RunnerKind.CODEX_CLI
+        or agent.provider is not Provider.OPENAI_CHATGPT
         or agent.series_prefix != "q"
-        or any(name == root_name or name.startswith(root_name + "/")
-               for root_name in _FLEET_Q_CACHE_ROOTS for name in expected_files)
+        or any(
+            name == root_name or name.startswith(root_name + "/")
+            for root_name in _FLEET_Q_CACHE_ROOTS
+            for name in expected_files
+        )
     ):
         raise AgentError(error)
     retiring = _FLEET_Q_CACHE_ROOTS if retire_q_caches else frozenset()
     shared_runtime = (
         _fleet_pinned_shared_runtime_symlinks(root, agent, error)
-        if agent.agent_id != f"{agent.series_prefix}1" else contextlib.nullcontext({})
+        if agent.agent_id != f"{agent.series_prefix}1"
+        else contextlib.nullcontext({})
     )
-    with shared_runtime as symlinks, _fleet_attested_codex_cache(
-        home_fd, agent, verified_native=verified_native, protected_payload=protected_payload,
-    ) as system_cache:
+    with (
+        shared_runtime as symlinks,
+        _fleet_attested_codex_cache(
+            home_fd,
+            agent,
+            verified_native=verified_native,
+            protected_payload=protected_payload,
+        ) as system_cache,
+    ):
         runtime_roots = _FLEET_CODEX_RUNTIME_DIRECTORIES | system_cache
         actual_files, actual_directories, actual_symlinks = _fleet_tree_entries(
-            home_fd, error, allow_gemini_runtime=True,
-            opaque_runtime_directories=runtime_roots | retiring, allowed_runtime_symlinks=symlinks,
+            home_fd,
+            error,
+            allow_gemini_runtime=True,
+            opaque_runtime_directories=runtime_roots | retiring,
+            allowed_runtime_symlinks=symlinks,
         )
         if not retiring <= actual_directories:
             raise AgentError(error)
         actual_directories -= retiring
         if strict_contents:
             runtime_files = {
-                name for name in actual_files
-                if name in _FLEET_CODEX_RUNTIME_FILES or _FLEET_CODEX_RUNTIME_DATABASE_RE.fullmatch(name) is not None
+                name
+                for name in actual_files
+                if name in _FLEET_CODEX_RUNTIME_FILES
+                or _FLEET_CODEX_RUNTIME_DATABASE_RE.fullmatch(name) is not None
             }
             for name in runtime_files:
                 _fleet_codex_runtime_regular_file_stat(home_fd, name, error)
-            allowed_files = expected_files | {
-                FLEET_AGENT_MARKER_FILE, "auth.json", ".gemini/projects.json", "settings.json"
-            } | runtime_files
+            allowed_files = (
+                expected_files
+                | {
+                    FLEET_AGENT_MARKER_FILE,
+                    "auth.json",
+                    ".gemini/projects.json",
+                    "settings.json",
+                }
+                | runtime_files
+            )
             present_runtime_roots = actual_directories & runtime_roots
             allowed_directories = (
-                _fleet_artifact_directories(dict.fromkeys(expected_files | present_runtime_roots))
+                _fleet_artifact_directories(
+                    dict.fromkeys(expected_files | present_runtime_roots)
+                )
                 | present_runtime_roots
             )
-            if not actual_files <= allowed_files or actual_directories != allowed_directories:
+            if (
+                not actual_files <= allowed_files
+                or actual_directories != allowed_directories
+            ):
                 raise AgentError(error)
         _fleet_revalidate_symlink_snapshots(home_fd, actual_symlinks, error)
         if "auth.json" in actual_files:
@@ -34183,7 +35180,11 @@ def _fleet_managed_home_details(
             raise AgentError("common_policy_generation_stale")
         if agent.runner is RunnerKind.CODEX_CLI:
             _fleet_validate_codex_home_tree(
-                home_fd, root, agent, expected_files, strict_contents=strict_contents,
+                home_fd,
+                root,
+                agent,
+                expected_files,
+                strict_contents=strict_contents,
                 protected_payload=protected_payload,
             )
         else:
@@ -34192,7 +35193,11 @@ def _fleet_managed_home_details(
                 home_fd, error, allow_gemini_runtime=True
             )
             if strict_contents and not _fleet_gemini_tree_matches(
-                agent.agent_id, actual_files, actual_directories, actual_symlinks, expected_files
+                agent.agent_id,
+                actual_files,
+                actual_directories,
+                actual_symlinks,
+                expected_files,
             ):
                 raise AgentError(error)
             _fleet_revalidate_symlink_snapshots(home_fd, actual_symlinks, error)
@@ -36394,7 +37399,8 @@ def _fleet_q_inplace_failure(
                 "duerfen unter genau einem Registry-CAS geaendert werden. "
                 + (
                     "Die sechs bestaetigten Alt-Caches werden vom gleichen Journal archiviert."
-                    if q_archive else ""
+                    if q_archive
+                    else ""
                 )
             ).rstrip(),
             "action": (
@@ -36489,25 +37495,41 @@ def _fleet_q_cache_archive_access():
 
     try:
         with contextlib.ExitStack() as stack:
-            runtime = stack.enter_context(build_current_hive_runtime(repository_roots=None, read_only=True))
+            runtime = stack.enter_context(
+                build_current_hive_runtime(repository_roots=None, read_only=True)
+            )
             registry = runtime.repositories
             project = registry.get("codex-master")
             common = project.common_git_identity
             if common is None or not registry.validate(project.repo_id).allowed:
                 raise AgentError("fleet_q_cache_archive_owner_unavailable")
-            access = stack.enter_context(registry.storage_access(
-                project.repo_id, common_git_identity=common.key,
-                expected_generation=registry.storage_generation,
-            ))
+            access = stack.enter_context(
+                registry.storage_access(
+                    project.repo_id,
+                    common_git_identity=common.key,
+                    expected_generation=registry.storage_generation,
+                )
+            )
             access.revalidate()
             yield access
-    except (HiveConfigError, HiveRuntimeError, HiveStateError, RepositoryError, OSError):
+    except (
+        HiveConfigError,
+        HiveRuntimeError,
+        HiveStateError,
+        RepositoryError,
+        OSError,
+    ):
         raise AgentError("fleet_q_cache_archive_owner_unavailable") from None
 
 
-def _fleet_q_cache_plan(access, inventory, transaction_id: str, expected_digest: str) -> dict[str, Any]:
+def _fleet_q_cache_plan(
+    access, inventory, transaction_id: str, expected_digest: str
+) -> dict[str, Any]:
     _fleet_require_q_cache_owner_paths()
-    if not isinstance(expected_digest, str) or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None:
+    if (
+        not isinstance(expected_digest, str)
+        or re.fullmatch(r"[0-9a-f]{64}", expected_digest) is None
+    ):
         raise AgentError("fleet_q_cache_binding_invalid")
     access.revalidate()
     archive = access.collection("archives").canonical_path
@@ -36517,7 +37539,9 @@ def _fleet_q_cache_plan(access, inventory, transaction_id: str, expected_digest:
     except QCacheRetirementError:
         raise AgentError("fleet_q_cache_binding_invalid") from None
     stable = {key: value for key, value in plan.items() if key != "transaction_id"}
-    digest = hashlib.sha256(json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    digest = hashlib.sha256(
+        json.dumps(stable, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
     if not hmac.compare_digest(digest, expected_digest):
         raise AgentError("fleet_q_cache_binding_changed")
     access.revalidate()
@@ -36525,10 +37549,14 @@ def _fleet_q_cache_plan(access, inventory, transaction_id: str, expected_digest:
 
 
 def _fleet_q_cache_references(
-    access, homes: Mapping[str, Path], identities: set[tuple[int, int]],
+    access,
+    homes: Mapping[str, Path],
+    identities: set[tuple[int, int]],
 ) -> None:
     from the_hive.maintenance_reference_scan import (
-        CLEAR, REFERENCE_OBSERVER_SOCKET, inspect_remotely,
+        CLEAR,
+        REFERENCE_OBSERVER_SOCKET,
+        inspect_remotely,
     )
 
     access.revalidate()
@@ -36573,7 +37601,9 @@ def _fleet_recover_pending_q_inplace(
         authoritative = service.load()
         inventory = build_inventory(authoritative, AGENT_POOL_ROOT)
         pending = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
-        retire_q = codex_common and fleet_inplace_pending_q_archive(transaction_root, transaction_id)
+        retire_q = codex_common and fleet_inplace_pending_q_archive(
+            transaction_root, transaction_id
+        )
         if retire_q:
             _fleet_require_q_cache_owner_paths()
         if not codex_common and (pending == {"v1"}) != legacy_v1:
@@ -36591,7 +37621,8 @@ def _fleet_recover_pending_q_inplace(
             raise InplaceError("invalid_journal")
         if codex_common and not any(
             _fleet_codex_common_series(series)
-            and pending <= {f"{series.prefix}{index}" for index in range(1, series.count + 1)}
+            and pending
+            <= {f"{series.prefix}{index}" for index in range(1, series.count + 1)}
             for series in authoritative.series
         ):
             raise InplaceError("invalid_journal")
@@ -36601,24 +37632,34 @@ def _fleet_recover_pending_q_inplace(
             if agent_id in pending
         }
         with (
-            _fleet_idle_agent_locks(inventory, sorted(pending))
-            if legacy_v1 or ollama_common or gemini_common or codex_common
-            else contextlib.nullcontext()
-        ) as pinned, contextlib.ExitStack() as stack:
+            (
+                _fleet_idle_agent_locks(inventory, sorted(pending))
+                if legacy_v1 or ollama_common or gemini_common or codex_common
+                else contextlib.nullcontext()
+            ) as pinned,
+            contextlib.ExitStack() as stack,
+        ):
             archive_args = {}
             if retire_q:
                 access = stack.enter_context(_fleet_q_cache_archive_access())
                 archive_args = {
                     "_q_archive_root": access.collection("archives").canonical_path,
-                    "_q_verify_references": functools.partial(_fleet_q_cache_references, access, homes),
+                    "_q_verify_references": functools.partial(
+                        _fleet_q_cache_references, access, homes
+                    ),
                 }
             prepare = (
-                _fleet_codex_common_update if codex_common else
-                _fleet_gemini_common_update if gemini_common else _fleet_ollama_common_update
+                _fleet_codex_common_update
+                if codex_common
+                else _fleet_gemini_common_update
+                if gemini_common
+                else _fleet_ollama_common_update
             )
 
             if retire_q:
-                prepare = functools.partial(_fleet_codex_common_update, retire_q_caches=True)
+                prepare = functools.partial(
+                    _fleet_codex_common_update, retire_q_caches=True
+                )
 
             def verify_common(committed: bool) -> None:
                 for agent_id in sorted(pending):
@@ -36661,7 +37702,8 @@ def _fleet_recover_pending_q_inplace(
         )
         raise _fleet_q_inplace_failure(
             "q_cache_recovery_pending" if retire_q else exc.code,
-            server_code=server_code, q_archive=retire_q,
+            server_code=server_code,
+            q_archive=retire_q,
         ) from None
     except FleetInplaceUpdateError:
         raise
@@ -36729,7 +37771,10 @@ def _fleet_ollama_common_update(
             raise AgentError(error)
         config_digest = files["config.toml"]
         for name, digest in files.items():
-            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            if (
+                not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            ):
                 raise AgentError(error)
             contents, _ = _fleet_read_private_file_at(
                 home_fd, name, 0o700 if name == "codex" else 0o600, error
@@ -36742,11 +37787,18 @@ def _fleet_ollama_common_update(
                 catalog_path = str(agent.home / "model.json")
                 catalog_reference = config.get("model_catalog_json")
                 providers = config.get("model_providers")
-                provider = providers.get("ollama-launch") if isinstance(providers, dict) else None
+                provider = (
+                    providers.get("ollama-launch")
+                    if isinstance(providers, dict)
+                    else None
+                )
                 if (
                     config.get("model") != agent.model
                     or config.get("model_provider") != "ollama-launch"
-                    or (catalog_reference is not None and catalog_reference != catalog_path)
+                    or (
+                        catalog_reference is not None
+                        and catalog_reference != catalog_path
+                    )
                     or not isinstance(provider, dict)
                     or provider.get("base_url") != "http://127.0.0.1:11434/v1/"
                     or provider.get("wire_api") != "responses"
@@ -36769,7 +37821,10 @@ def _fleet_ollama_common_update(
                         "tui": {"animations": False},
                         "projects": {str(agent.home): {"trust_level": "trusted"}},
                     }
-                    if config != legacy_config or config["tui"]["animations"] is not False:
+                    if (
+                        config != legacy_config
+                        or config["tui"]["animations"] is not False
+                    ):
                         raise AgentError(error)
                 config_digest = observed_digest
                 new_config = contents
@@ -36829,7 +37884,9 @@ def _fleet_codex_common_series(series: FleetSeries) -> bool:
     )
 
 
-def _fleet_codex_common_wrapper(agent: AgentDescriptor, old: bytes, launcher: Path) -> bytes:
+def _fleet_codex_common_wrapper(
+    agent: AgentDescriptor, old: bytes, launcher: Path
+) -> bytes:
     error = "fleet_home_content_invalid"
     desired = fleet_wrapper_text(agent, launcher)
     observed = old.decode("utf-8")
@@ -36837,20 +37894,28 @@ def _fleet_codex_common_wrapper(agent: AgentDescriptor, old: bytes, launcher: Pa
         return old
     guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
     if agent.provider is Provider.OLLAMA_LOCAL:
-        legacy = desired.replace(guard + "\n", "", 1).replace(' --no-daemon "$@"', ' "$@"')
+        legacy = desired.replace(guard + "\n", "", 1).replace(
+            ' --no-daemon "$@"', ' "$@"'
+        )
         if observed == legacy:
             return desired.encode()
     runtime = agent.home.parent.parent / ".local/lib/the-hive-runtime/generations"
-    candidates = re.findall(rf"{re.escape(str(runtime))}/[0-9a-f]{{40}}/src(?= )", observed)
+    candidates = re.findall(
+        rf"{re.escape(str(runtime))}/[0-9a-f]{{40}}/src(?= )", observed
+    )
     if len(candidates) == 1:
         source = shlex.quote(str(Path(__file__).resolve().parents[1]))
-        legacy_guard = _managed_codex_daemon_guard_command(agent.home).replace(source, shlex.quote(candidates[0]), 1)
+        legacy_guard = _managed_codex_daemon_guard_command(agent.home).replace(
+            source, shlex.quote(candidates[0]), 1
+        )
         if observed == desired.replace(guard, legacy_guard, 1):
             return desired.encode()
     raise AgentError(error)
 
 
-def _fleet_q_cache_config_allowed(agent: AgentDescriptor, settings: Mapping[str, Any]) -> bool:
+def _fleet_q_cache_config_allowed(
+    agent: AgentDescriptor, settings: Mapping[str, Any]
+) -> bool:
     # Qualify the exact generated Q configuration, not arbitrary plugin or
     # marketplace settings that merely happen not to have an open reference.
     _, current = fleet_minimal_config(agent)
@@ -36862,8 +37927,10 @@ def _fleet_q_cache_config_allowed(agent: AgentDescriptor, settings: Mapping[str,
 
 
 def _fleet_codex_common_update(
-    agent: AgentDescriptor, pinned_home: os.stat_result | None = None,
-    *, retire_q_caches: bool = False
+    agent: AgentDescriptor,
+    pinned_home: os.stat_result | None = None,
+    *,
+    retire_q_caches: bool = False,
 ) -> CodexCommonUpdate | None:
     """Prepare only the five owned files of a present supported Codex Home."""
 
@@ -36874,48 +37941,76 @@ def _fleet_codex_common_update(
     )
     try:
         _fleet_private_directory_stat(os.fstat(home_fd), error)
-        marker_bytes, _ = _fleet_read_private_file_at(home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error)
+        marker_bytes, _ = _fleet_read_private_file_at(
+            home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error
+        )
         payload = json.loads(marker_bytes)
         legacy = isinstance(payload, dict) and payload.get("schema_version") == 1
         ollama = agent.provider is Provider.OLLAMA_LOCAL
-        if agent.runner is not RunnerKind.CODEX_CLI or (not ollama and (legacy or agent.provider is not Provider.OPENAI_CHATGPT)):
+        if agent.runner is not RunnerKind.CODEX_CLI or (
+            not ollama and (legacy or agent.provider is not Provider.OPENAI_CHATGPT)
+        ):
             raise AgentError(error)
         marker = _fleet_validate_agent_marker_shape(
             payload, marker_error=error, policy_error=error, legacy_version=legacy
         )
         if (
-            marker["agent_id"] != agent.agent_id or marker["prefix"] != agent.series_prefix
-            or marker["runner"] != agent.runner.value or marker["provider"] != agent.provider.value
-            or marker["model"] != agent.model or marker.get(_FLEET_RUNTIME_SKILL_PROFILE_FIELD) is not None
+            marker["agent_id"] != agent.agent_id
+            or marker["prefix"] != agent.series_prefix
+            or marker["runner"] != agent.runner.value
+            or marker["provider"] != agent.provider.value
+            or marker["model"] != agent.model
+            or marker.get(_FLEET_RUNTIME_SKILL_PROFILE_FIELD) is not None
         ):
             raise AgentError(error)
         if not legacy:
             _fleet_marker_common_policy_value(marker, error)
         projection = fleet_markdown_projection(agent)
         class_name = projection.metadata.class_artifact_name
-        candidate_class = "AGENTS.class-worker.md" if ollama else "AGENTS.class-teamleiterin.md"
+        candidate_class = (
+            "AGENTS.class-worker.md" if ollama else "AGENTS.class-teamleiterin.md"
+        )
         if class_name != candidate_class:
             raise AgentError(error)
-        core = {"codex", "config.toml", *projection.artifacts} | ({"model.json"} if ollama else set())
+        core = {"codex", "config.toml", *projection.artifacts} | (
+            {"model.json"} if ollama else set()
+        )
         files = dict(marker["files"])
-        if not core <= files.keys() or any(not _portable_skill_projection_name(name) for name in files.keys() - core):
+        if not core <= files.keys() or any(
+            not _portable_skill_projection_name(name) for name in files.keys() - core
+        ):
             raise AgentError(error)
-        legacy_update = _fleet_ollama_common_update(agent, pinned_home) if legacy else None
+        legacy_update = (
+            _fleet_ollama_common_update(agent, pinned_home) if legacy else None
+        )
         if legacy and legacy_update is None:
             raise AgentError(error)
         before = {FLEET_AGENT_MARKER_FILE: hashlib.sha256(marker_bytes).hexdigest()}
         bound_leaves: dict[str, bytes] = {}
         for name, old_digest in files.items():
-            if not isinstance(old_digest, str) or re.fullmatch(r"[0-9a-f]{64}", old_digest) is None:
+            if (
+                not isinstance(old_digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", old_digest) is None
+            ):
                 raise AgentError(error)
-            data, _ = _fleet_read_private_file_at(home_fd, name, 0o700 if name == "codex" else 0o600, error)
+            data, _ = _fleet_read_private_file_at(
+                home_fd, name, 0o700 if name == "codex" else 0o600, error
+            )
             observed_digest = hashlib.sha256(data).hexdigest()
             if observed_digest != old_digest:
                 tier = b'service_tier = "default"\n'
                 known_config = name == "config.toml" and (
-                    (legacy_update is not None and dict(legacy_update.expected_source_digests).get(name) == observed_digest)
-                    or (agent.series_prefix == "q" and data.splitlines(keepends=True).count(tier) == 1
-                        and hashlib.sha256(data.replace(tier, b"", 1)).hexdigest() == old_digest)
+                    (
+                        legacy_update is not None
+                        and dict(legacy_update.expected_source_digests).get(name)
+                        == observed_digest
+                    )
+                    or (
+                        agent.series_prefix == "q"
+                        and data.splitlines(keepends=True).count(tier) == 1
+                        and hashlib.sha256(data.replace(tier, b"", 1)).hexdigest()
+                        == old_digest
+                    )
                 )
                 if not known_config:
                     raise AgentError(error)
@@ -36925,46 +38020,92 @@ def _fleet_codex_common_update(
             if name == "model.json":
                 catalog = json.loads(data)
                 models = catalog.get("models") if isinstance(catalog, dict) else None
-                if not isinstance(models, list) or len(models) != 1 or not isinstance(models[0], dict) or models[0].get("slug") != agent.model:
+                if (
+                    not isinstance(models, list)
+                    or len(models) != 1
+                    or not isinstance(models[0], dict)
+                    or models[0].get("slug") != agent.model
+                ):
                     raise AgentError(error)
-        config = legacy_update.config if legacy_update is not None else bound_leaves["config.toml"]
+        config = (
+            legacy_update.config
+            if legacy_update is not None
+            else bound_leaves["config.toml"]
+        )
         settings = tomllib.loads(config.decode("utf-8"))
         if settings.get("model") != agent.model:
             raise AgentError(error)
         if retire_q_caches and not _fleet_q_cache_config_allowed(agent, settings):
             raise AgentError("fleet_q_cache_config_unqualified")
         if ollama:
-            if settings.get("model_provider") != "ollama-launch" or settings.get("model_catalog_json") != str(agent.home / "model.json"):
+            if settings.get("model_provider") != "ollama-launch" or settings.get(
+                "model_catalog_json"
+            ) != str(agent.home / "model.json"):
                 raise AgentError(error)
         features = settings.get("features")
         if "features" not in settings and ollama:
-            config += (b"\n" if config.endswith(b"\n") else b"\n\n") + b"[features]\ndaemon_auto_start = false\n"
-        elif not isinstance(features, dict) or features.get("daemon_auto_start") is not False:
+            config += (
+                b"\n" if config.endswith(b"\n") else b"\n\n"
+            ) + b"[features]\ndaemon_auto_start = false\n"
+        elif (
+            not isinstance(features, dict)
+            or features.get("daemon_auto_start") is not False
+        ):
             raise AgentError(error)
         launcher = _canonical_codex_wrapper_path()
         wrapper = _fleet_codex_common_wrapper(agent, bound_leaves["codex"], launcher)
         if retire_q_caches:
             guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
-            if " _guard-codex-daemon-free " not in guard or guard.encode() not in wrapper.splitlines():
+            if (
+                " _guard-codex-daemon-free " not in guard
+                or guard.encode() not in wrapper.splitlines()
+            ):
                 raise AgentError("fleet_q_cache_direct_guard_unavailable")
-        native = _attested_native_codex_payload_path(_native_codex_cli_path_from_wrapper(launcher))
+        native = _attested_native_codex_payload_path(
+            _native_codex_cli_path_from_wrapper(launcher)
+        )
         _fleet_validate_codex_home_tree(
-            home_fd, agent.home.parent, agent, set(files), strict_contents=True, verified_native=native,
-            retire_q_caches=retire_q_caches
+            home_fd,
+            agent.home.parent,
+            agent,
+            set(files),
+            strict_contents=True,
+            verified_native=native,
+            retire_q_caches=retire_q_caches,
         )
         if not source_identity_matches(agent.home.lstat(), pinned_home):
             raise AgentError("fleet_home_changed")
         desired = {"codex": wrapper, "config.toml": config, **projection.artifacts}
-        target_hashes = {name: hashlib.sha256(data).hexdigest() for name, data in desired.items()}
+        target_hashes = {
+            name: hashlib.sha256(data).hexdigest() for name, data in desired.items()
+        }
         common_policy = _fleet_marker_common_policy(projection)
-        if not retire_q_caches and not legacy and marker["common_policy"] == common_policy and all(files[name] == value for name, value in target_hashes.items()):
+        if (
+            not retire_q_caches
+            and not legacy
+            and marker["common_policy"] == common_policy
+            and all(files[name] == value for name, value in target_hashes.items())
+        ):
             return None
-        target_marker = {**marker, "schema_version": 2, "common_policy": common_policy, "files": files | target_hashes}
+        target_marker = {
+            **marker,
+            "schema_version": 2,
+            "common_policy": common_policy,
+            "files": files | target_hashes,
+        }
         return CodexCommonUpdate(
-            home_id=agent.agent_id, home=agent.home, wrapper=wrapper, config=config,
-            instructions=projection.artifacts["AGENTS.md"], class_instructions=projection.artifacts[class_name],
-            class_name=class_name, marker=(json.dumps(target_marker, indent=2, sort_keys=True) + "\n").encode(),
-            expected_source_digests=tuple(sorted(before.items())), expected_home=pinned_home,
+            home_id=agent.agent_id,
+            home=agent.home,
+            wrapper=wrapper,
+            config=config,
+            instructions=projection.artifacts["AGENTS.md"],
+            class_instructions=projection.artifacts[class_name],
+            class_name=class_name,
+            marker=(
+                json.dumps(target_marker, indent=2, sort_keys=True) + "\n"
+            ).encode(),
+            expected_source_digests=tuple(sorted(before.items())),
+            expected_home=pinned_home,
         )
     except (UnicodeDecodeError, ValueError, OSError) as exc:
         raise AgentError(error) from exc
@@ -36988,7 +38129,10 @@ def _fleet_gemini_common_update(
     """Bind the old Gemini artifacts without changing unrelated Home state."""
 
     error = "fleet_home_content_invalid"
-    if agent.runner is not RunnerKind.GEMINI_CLI or agent.provider is not Provider.GEMINI_API:
+    if (
+        agent.runner is not RunnerKind.GEMINI_CLI
+        or agent.provider is not Provider.GEMINI_API
+    ):
         raise AgentError(error)
     try:
         pinned_home = pinned_home if pinned_home is not None else agent.home.lstat()
@@ -37001,7 +38145,9 @@ def _fleet_gemini_common_update(
         _fleet_private_directory_stat(os.fstat(home_fd), error)
         provider_directory = os.stat(".gemini", dir_fd=home_fd, follow_symlinks=False)
         _fleet_private_directory_stat(provider_directory, error)
-        marker_bytes, _ = _fleet_read_private_file_at(home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error)
+        marker_bytes, _ = _fleet_read_private_file_at(
+            home_fd, FLEET_AGENT_MARKER_FILE, 0o600, error
+        )
         payload = json.loads(marker_bytes)
         legacy = isinstance(payload, dict) and payload.get("schema_version") == 1
         marker = _fleet_validate_agent_marker_shape(
@@ -37022,17 +38168,29 @@ def _fleet_gemini_common_update(
             _fleet_marker_common_policy_value(marker, error)
         primary = projection.metadata.provider_artifact_name
         class_name = projection.metadata.class_artifact_name
-        if class_name not in {".gemini/AGENTS.class-worker.md", ".gemini/AGENTS.class-teamlead.md"}:
+        if class_name not in {
+            ".gemini/AGENTS.class-worker.md",
+            ".gemini/AGENTS.class-teamlead.md",
+        }:
             raise AgentError(error)
         files = dict(marker["files"])
-        core = {"gemini", ".gemini/settings.json", ".gemini/policies/codex-master.toml", primary, class_name}
+        core = {
+            "gemini",
+            ".gemini/settings.json",
+            ".gemini/policies/codex-master.toml",
+            primary,
+            class_name,
+        }
         if not core <= files.keys() or any(
             not _portable_skill_projection_name(name)
             for name in files.keys() - core - {"settings.json"}
         ):
             raise AgentError(error)
         for name, digest in files.items():
-            if not isinstance(digest, str) or re.fullmatch(r"[0-9a-f]{64}", digest) is None:
+            if (
+                not isinstance(digest, str)
+                or re.fullmatch(r"[0-9a-f]{64}", digest) is None
+            ):
                 raise AgentError(error)
             content, _ = _fleet_read_private_file_at(
                 home_fd, name, 0o700 if name == "gemini" else 0o600, error
@@ -37042,15 +38200,23 @@ def _fleet_gemini_common_update(
         actual_files, actual_dirs, actual_links = _fleet_tree_entries(
             home_fd, error, allow_gemini_runtime=True
         )
-        if not _fleet_gemini_tree_matches(agent.agent_id, actual_files, actual_dirs, actual_links, set(files)):
+        if not _fleet_gemini_tree_matches(
+            agent.agent_id, actual_files, actual_dirs, actual_links, set(files)
+        ):
             raise AgentError(error)
         if not source_identity_matches(
-            os.stat(".gemini", dir_fd=home_fd, follow_symlinks=False), provider_directory
+            os.stat(".gemini", dir_fd=home_fd, follow_symlinks=False),
+            provider_directory,
         ) or not source_identity_matches(agent.home.lstat(), pinned_home):
             raise AgentError("fleet_home_changed")
-        projected = {name: hashlib.sha256(data).hexdigest() for name, data in projection.artifacts.items()}
-        if not legacy and marker["common_policy"] == common_policy and all(
-            files[name] == digest for name, digest in projected.items()
+        projected = {
+            name: hashlib.sha256(data).hexdigest()
+            for name, data in projection.artifacts.items()
+        }
+        if (
+            not legacy
+            and marker["common_policy"] == common_policy
+            and all(files[name] == digest for name, digest in projected.items())
         ):
             return None
         before = {
@@ -37058,7 +38224,12 @@ def _fleet_gemini_common_update(
             primary: files[primary],
             class_name: files[class_name],
         }
-        new_marker = {**marker, "schema_version": 2, "common_policy": common_policy, "files": files | projected}
+        new_marker = {
+            **marker,
+            "schema_version": 2,
+            "common_policy": common_policy,
+            "files": files | projected,
+        }
         return GeminiCommonUpdate(
             home_id=agent.agent_id,
             home=agent.home,
@@ -37091,14 +38262,24 @@ def _fleet_apply_common_updates(
     paths = FleetPaths.from_state_root(STATE_ROOT)
     transaction_root = (
         _fleet_gemini_common_transaction_root(paths)
-        if gemini else _fleet_codex_common_transaction_root(paths)
+        if gemini
+        else _fleet_codex_common_transaction_root(paths)
     )
-    if not gemini and _fleet_q_inplace_pending_transaction(_fleet_q_inplace_transaction_root(paths)) is not None:
+    if (
+        not gemini
+        and _fleet_q_inplace_pending_transaction(
+            _fleet_q_inplace_transaction_root(paths)
+        )
+        is not None
+    ):
         raise AgentError("fleet_recovery_incomplete")
     prepare = _fleet_gemini_common_update if gemini else _fleet_codex_common_update
     stored: FleetSnapshot | None = None
     validation_error: AgentError | None = None
-    with _fleet_idle_agent_locks(inventory, list(update_ids)) as pinned, contextlib.ExitStack() as stack:
+    with (
+        _fleet_idle_agent_locks(inventory, list(update_ids)) as pinned,
+        contextlib.ExitStack() as stack,
+    ):
         transaction_id = uuid.uuid4().hex
         archive_args = {}
         if q_cache_binding_sha256 is not None:
@@ -37107,19 +38288,27 @@ def _fleet_apply_common_updates(
             access = stack.enter_context(_fleet_q_cache_archive_access())
             archive_args = {
                 "_q_archive_root": access.collection("archives").canonical_path,
-                "_q_archive_plan": _fleet_q_cache_plan(access, inventory, transaction_id, q_cache_binding_sha256),
+                "_q_archive_plan": _fleet_q_cache_plan(
+                    access, inventory, transaction_id, q_cache_binding_sha256
+                ),
                 "_q_verify_references": functools.partial(
-                    _fleet_q_cache_references, access,
+                    _fleet_q_cache_references,
+                    access,
                     {id_: inventory.agents[id_].home for id_ in update_ids},
                 ),
             }
-            prepare = functools.partial(_fleet_codex_common_update, retire_q_caches=True)
-        with pool_root_lock(AGENT_POOL_ROOT), pool_root_operation(
-            AGENT_POOL_ROOT,
-            ensure=False,
-            error_text="fleet_pool_root_invalid",
-            require_private=True,
-        ) as root:
+            prepare = functools.partial(
+                _fleet_codex_common_update, retire_q_caches=True
+            )
+        with (
+            pool_root_lock(AGENT_POOL_ROOT),
+            pool_root_operation(
+                AGENT_POOL_ROOT,
+                ensure=False,
+                error_text="fleet_pool_root_invalid",
+                require_private=True,
+            ) as root,
+        ):
             if not _fleet_root_marker_state(root):
                 raise AgentError("fleet_pool_marker_required")
         updates: list[CodexCommonUpdate | GeminiCommonUpdate] = []
@@ -37131,13 +38320,18 @@ def _fleet_apply_common_updates(
 
         def registry_cas(old_generation: int, new_generation: int) -> bool:
             nonlocal stored, validation_error
-            if (old_generation, new_generation) != (current.generation, planned.generation):
+            if (old_generation, new_generation) != (
+                current.generation,
+                planned.generation,
+            ):
                 raise RuntimeError("generation mismatch")
             try:
                 for update in updates:
                     agent_id = update.home_id
                     observed, _ = _fleet_managed_home_details(
-                        AGENT_POOL_ROOT, inventory.agents[agent_id], strict_contents=True
+                        AGENT_POOL_ROOT,
+                        inventory.agents[agent_id],
+                        strict_contents=True,
                     )
                     if not source_identity_matches(observed, pinned[agent_id]):
                         raise AgentError("fleet_home_changed")
@@ -37146,13 +38340,17 @@ def _fleet_apply_common_updates(
                             observed_provider = (update.home / ".gemini").lstat()
                         except OSError as exc:
                             raise AgentError("fleet_home_changed") from exc
-                        if not source_identity_matches(observed_provider, update.expected_provider_directory):
+                        if not source_identity_matches(
+                            observed_provider, update.expected_provider_directory
+                        ):
                             raise AgentError("fleet_home_changed")
             except AgentError as exc:
                 validation_error = exc
                 return False
             try:
-                stored = service.commit_snapshot(planned, expected_generation=old_generation)
+                stored = service.commit_snapshot(
+                    planned, expected_generation=old_generation
+                )
             except FleetConflictError:
                 return False
             if stored.generation != new_generation:
@@ -37173,7 +38371,9 @@ def _fleet_apply_common_updates(
         except InplaceError as exc:
             if exc.code == "registry_conflict" and validation_error is not None:
                 raise validation_error from None
-            retained_q = bool(archive_args) and (transaction_root / transaction_id).exists()
+            retained_q = (
+                bool(archive_args) and (transaction_root / transaction_id).exists()
+            )
             raise _fleet_q_inplace_failure(
                 "q_cache_recovery_pending" if retained_q else exc.code,
                 q_archive=bool(archive_args),
@@ -37353,7 +38553,10 @@ def _fleet_apply_q_inplace_update(
                 old_inventory = build_inventory(current, AGENT_POOL_ROOT)
                 updates.append(
                     _fleet_v1_migration_update(
-                        old_inventory.agents[agent_id], descriptor, legacy_v1_home, files
+                        old_inventory.agents[agent_id],
+                        descriptor,
+                        legacy_v1_home,
+                        files,
                     )
                 )
                 continue
@@ -37418,7 +38621,9 @@ def _fleet_apply_q_inplace_update(
                             "_allow_v1": True,
                             "_authoritative_model": build_inventory(
                                 authoritative, AGENT_POOL_ROOT
-                            ).agents["v1"].model,
+                            )
+                            .agents["v1"]
+                            .model,
                         }
                         if legacy_v1_home is not None
                         else {}
@@ -37523,11 +38728,17 @@ def fleet_series_apply(
             _fleet_recover_pending_q_inplace(service, fleet_paths)
         if (
             existing == candidate
-            and (_fleet_codex_common_series(candidate) or _fleet_gemini_common_series(candidate))
+            and (
+                _fleet_codex_common_series(candidate)
+                or _fleet_gemini_common_series(candidate)
+            )
             and materialization["update_ids"]
         ):
             stored = _fleet_apply_common_updates(
-                service, current, planned, materialization["update_ids"],
+                service,
+                current,
+                planned,
+                materialization["update_ids"],
                 gemini=candidate.runner is RunnerKind.GEMINI_CLI,
                 q_cache_binding_sha256=q_cache_binding_sha256,
             )
@@ -40880,8 +42091,12 @@ def applet_action(action: Any, agent: Any, context_token: Any) -> dict[str, Any]
     if action == "start":
         require_fleet_recovery_ready("agent_start")
     with (
-        _resource_gate_composer_scope() if action == "start" else contextlib.nullcontext(),
-        _optional_agent_owner_prefix(tolerate_unavailable=action == "stop") as owner_held,
+        _resource_gate_composer_scope()
+        if action == "start"
+        else contextlib.nullcontext(),
+        _optional_agent_owner_prefix(
+            tolerate_unavailable=action == "stop"
+        ) as owner_held,
         agent_lifecycle_lock(agent, timeout_seconds=APPLET_TMUX_TIMEOUT_SECONDS),
     ):
         key = read_applet_action_key()
@@ -41607,9 +42822,16 @@ _MASTERJET_ADMIN_TOOLS = [
 ]
 
 
-NATIVE_WRITE_ARGUMENTS = frozenset({
-    "agent", "task", "scope", "write_paths", "reasoning_effort", "native_assignment",
-})
+NATIVE_WRITE_ARGUMENTS = frozenset(
+    {
+        "agent",
+        "task",
+        "scope",
+        "write_paths",
+        "reasoning_effort",
+        "native_assignment",
+    }
+)
 
 
 TOOLS: list[dict[str, Any]] = [
@@ -42711,7 +43933,11 @@ TOOLS: list[dict[str, Any]] = [
                 "task_profile": text_schema(64, default="standard"),
                 "expected_generation": {"type": "integer", "minimum": 0},
                 "confirmed_remove_ids": text_array_schema(max_items=1000),
-                "q_cache_binding_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+                "q_cache_binding_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "maxLength": 64,
+                },
             },
             "additionalProperties": False,
         },
@@ -42745,7 +43971,11 @@ TOOLS: list[dict[str, Any]] = [
                 "task_profile": text_schema(64, default="standard"),
                 "expected_generation": {"type": "integer", "minimum": 0},
                 "confirmed_remove_ids": text_array_schema(max_items=1000),
-                "q_cache_binding_sha256": {"type": "string", "pattern": "^[0-9a-f]{64}$", "maxLength": 64},
+                "q_cache_binding_sha256": {
+                    "type": "string",
+                    "pattern": "^[0-9a-f]{64}$",
+                    "maxLength": 64,
+                },
             },
             "additionalProperties": False,
         },
@@ -43159,7 +44389,9 @@ def handle_rpc(
                     raise AgentError("invalid native thread ID")
                 review = args.get("review_assignment_id")
                 if "review_assignment_id" in args and (
-                    type(review) is not str or str(uuid.UUID(review)) != review or resume is not None
+                    type(review) is not str
+                    or str(uuid.UUID(review)) != review
+                    or resume is not None
                 ):
                     raise AgentError("invalid prepared review ID")
                 if runtime is None:
@@ -43178,7 +44410,9 @@ def handle_rpc(
                             {},
                             principal_class=principal_class,
                             runtime=(
-                                MasterjetRuntime(gateway) if gateway is not None else None
+                                MasterjetRuntime(gateway)
+                                if gateway is not None
+                                else None
                             ),
                         )
                 else:
@@ -43222,7 +44456,9 @@ def read_message() -> dict[str, Any] | None:
     from the_hive.native_owner_dispatch import owner_input
 
     try:
-        return read_mcp_message(owner_input(sys.stdin.buffer), max_bytes=MAX_RPC_MESSAGE_BYTES)
+        return read_mcp_message(
+            owner_input(sys.stdin.buffer), max_bytes=MAX_RPC_MESSAGE_BYTES
+        )
     except MCPFrameError as exc:
         raise AgentError(str(exc)) from exc
 
@@ -43605,7 +44841,9 @@ def serve_mcp(
     if native_registrar is not None and autonomous_runtime_surface:
         raise RuntimeError("native_witness_registration_requires_regular_mcp")
     inherited_requester = _SUPERVISED_MCP_REQUESTER.get()
-    if native_requester is not None and (native_registrar is None or inherited_requester is not None):
+    if native_requester is not None and (
+        native_registrar is None or inherited_requester is not None
+    ):
         raise RuntimeError("native_mcp_requester_context")
     requester = inherited_requester
     if native_registrar is not None and requester is None:
@@ -43627,6 +44865,7 @@ def serve_mcp(
             connect_regular_admin()
         begin_regular = connect_regular_admin if requester else None
         from the_hive.native_owner_dispatch import native_owner_scope
+
         with native_owner_scope(registrar=native_registrar):
             if autonomous_runtime_surface or dynamic_teamlead_control_lease is None:
                 return _serve_mcp_impl(
@@ -43634,7 +44873,9 @@ def serve_mcp(
                     begin_regular=begin_regular,
                 )
             with dynamic_teamlead_control_lease as control:
-                return _serve_mcp_impl(runtime=MasterjetRuntime(control), begin_regular=begin_regular)
+                return _serve_mcp_impl(
+                    runtime=MasterjetRuntime(control), begin_regular=begin_regular
+                )
     finally:
         _SUPERVISED_MCP_REQUESTER.reset(requester_context)
         _disconnect_masterjet_admin_socket(admin_socket_created)
@@ -43652,8 +44893,11 @@ def _serve_native_observation(first: dict[str, Any]) -> int:
         return 1
     proof, connection = requester
     return serve_observation_stream(
-        first, registrar=registrar, revalidate=lambda: proof.revalidate(connection),
-        read=read_message, write=write_message,
+        first,
+        registrar=registrar,
+        revalidate=lambda: proof.revalidate(connection),
+        read=read_message,
+        write=write_message,
     )
 
 
@@ -43673,7 +44917,10 @@ def _serve_mcp_impl(
                 return 0
             if first:
                 first = False
-                if isinstance(msg, dict) and msg.get("method") == NATIVE_OBSERVATION_METHOD:
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("method") == NATIVE_OBSERVATION_METHOD
+                ):
                     return _serve_native_observation(msg)
                 if begin_regular is not None:
                     begin_regular()
@@ -43777,7 +45024,8 @@ def _fleet_overview_local_admin(
 
 
 def _hive_metrics_agent_context(
-    agent_id: str, observation: FleetWatchdogSnapshot,
+    agent_id: str,
+    observation: FleetWatchdogSnapshot,
 ) -> FleetOverviewAgentContext:
     status = status_agent(agent_id, initialize_state=False, snapshot=observation)
     identity = status.get("identity_guard")
@@ -44485,11 +45733,14 @@ def _goddess_report_cli(argv: list[str]) -> int:
         return 1
 
 
-def _queen_starter_profile(cwd: Path, codex_home: Path, selected_profile: str | None = None) -> str | None:
+def _queen_starter_profile(
+    cwd: Path, codex_home: Path, selected_profile: str | None = None
+) -> str | None:
     """Verify a Codex Usage profile, preferring the operator's profile context."""
     root = CODEX_USAGE_PROFILES_ROOT
     if selected_profile is not None and (
-        selected_profile in {".", ".."} or not CODEX_USAGE_ACCOUNT_RE.fullmatch(selected_profile)
+        selected_profile in {".", ".."}
+        or not CODEX_USAGE_ACCOUNT_RE.fullmatch(selected_profile)
     ):
         raise AgentError("queen_starter_profile_context_invalid")
     origins = (cwd, codex_home)
@@ -44521,16 +45772,23 @@ def _queen_starter_profile(cwd: Path, codex_home: Path, selected_profile: str | 
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.DEVNULL,
-                timeout=5,
+                timeout=15,
                 check=True,
             )
             accounts = json.loads(result.stdout)["accounts"]
             if not isinstance(accounts, list):
                 raise ValueError("unexpected account configuration")
-        except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as exc:
+        except (
+            OSError,
+            ValueError,
+            KeyError,
+            TypeError,
+            subprocess.SubprocessError,
+        ) as exc:
             raise AgentError("queen_starter_profile_catalog_unavailable") from exc
         matches = [
-            item for item in accounts
+            item
+            for item in accounts
             if isinstance(item, dict) and item.get("id") == account
         ]
         if len(matches) != 1 or matches[0].get("profile_dir") != str(profile):
@@ -44554,28 +45812,257 @@ def _queen_starter_principal(principal_id: str) -> Principal:
         return principal
 
 
+def _queen_operator_scope(
+    release_root: Path,
+    generation: str,
+    manifest: str,
+    principal_id: str,
+    repository_id: str,
+    profile_id: str,
+    model_id: str,
+    reasoning: str,
+    fresh_start_id: str,
+    resume_session: str,
+    allocate_home: str,
+) -> dict[str, object]:
+    """Read the exact Queen, project and profile bindings as their local owner."""
+    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, RuntimeLayout
+    from the_hive.selection.model_policy import gpt_model_family
+    from the_hive.usage_snapshot import current_account_quota
+
+    layout = RuntimeLayout.from_current_release(release_root, generation, manifest)
+    identity = _queen_starter_principal(principal_id)
+    if (
+        identity.repo_id != repository_id
+        or identity.state != "active"
+        or identity.class_id not in {"queen", "koenigin"}
+    ):
+        raise AgentError("queen_starter_principal_scope_denied")
+    config_name, classes_name = "codex-hive.json", "codex-agent-classes.json"
+    contents = layout.read_attested_files(
+        (config_name, classes_name), optional=(MAINTENANCE_CONFIG_NAME,)
+    )
+    classes = load_agent_class_catalog_snapshot_bytes(contents[classes_name]).classes
+    baseline = load_hive_config_bytes(contents[config_name], classes)
+    maintenance = (
+        load_maintenance_declarations(
+            layout.root / MAINTENANCE_CONFIG_NAME,
+            classes,
+            read=lambda path: contents[path.name],
+        )
+        if MAINTENANCE_CONFIG_NAME in contents
+        else None
+    )
+    config, _ = select_protected_runtime_config(
+        baseline, classes, maintenance=maintenance
+    )
+    if config.digest != identity.config_digest:
+        raise AgentError("queen_starter_principal_unavailable")
+    registry, _ = _maintenance_repository_registry(
+        config=config, config_root=layout.root
+    )
+    with registry:
+        if not registry.validate(repository_id).allowed:
+            raise AgentError("queen_starter_repository_unavailable")
+        working_root = registry.get(repository_id).local_root
+    now = _dt.datetime.now(_dt.timezone.utc)
+    evidence = read_usage_evidence_v2(clock=lambda: now)
+    routes = [
+        route for route in evidence.pool_authorities if route.account_id == profile_id
+    ]
+    quota = current_account_quota(evidence, account_id=profile_id, now=now)
+    if quota is None or len(routes) != 1:
+        raise AgentError("queen_starter_profile_selection_required")
+    route = routes[0]
+    effort = REASONING_RANK[reasoning]
+    if (
+        route.provider != "openai"
+        or not route.hive_available
+        or not route.persistent_leadership_eligible
+        or not route.long_running_leadership_eligible
+        or "persistent" not in route.allowed_lifecycles
+        or gpt_model_family(model_id) not in route.allowed_model_families
+        or not REASONING_RANK[route.reasoning_minimum]
+        <= effort
+        <= REASONING_RANK[route.reasoning_maximum]
+    ):
+        raise AgentError("queen_starter_profile_scope_denied")
+    scope = {
+        "working_root": str(working_root),
+        "account_ref": route.pool_id,
+        "config_digest": identity.config_digest,
+        "principal_version": identity.version,
+    }
+    from the_hive.queen_runtime import (
+        QueenRuntimeHomeManager,
+        find_queen_resume_source,
+        queen_runtime_fence,
+    )
+
+    manager = QueenRuntimeHomeManager()
+    resume = None
+    owned_home = None
+    if resume_session:
+        owned = manager.find_owned_resume(
+            principal_id=principal_id,
+            repository_id=repository_id,
+            profile_id=profile_id,
+            session_id=resume_session,
+        )
+        if owned is not None:
+            owned_home, resume = owned
+            scope["owned_start_id"] = owned_home.lease_id.removeprefix("start-")
+        else:
+            resume = find_queen_resume_source(
+                CODEX_USAGE_PROFILES_ROOT / profile_id / "codex-home",
+                Path.home() / ".codex/sessions",
+                resume_session,
+            )
+        scope["resume_source"] = {
+            "session_id": resume.session_id,
+            "path": str(resume.path),
+            "relative_path": str(resume.relative_path),
+            "device": resume.device,
+            "inode": resume.inode,
+            "volume": resume.volume,
+        }
+    if allocate_home == "yes":
+        request_binding = (
+            resume.session_id if resume is not None else f"start-{fresh_start_id}"
+        )
+        fence = queen_runtime_fence(
+            identity.config_digest,
+            identity.version,
+            principal_id,
+            repository_id,
+            profile_id,
+            request_binding,
+        )
+        if owned_home is not None:
+            home = owned_home
+        elif resume is not None:
+            home = manager.prepare_resume(
+                principal_id=principal_id,
+                repository_id=repository_id,
+                fence=fence,
+                generation=identity.version,
+                resume_source=resume,
+                profile_id=profile_id,
+            )
+        else:
+            home = manager.materialize(
+                principal_id=principal_id,
+                repository_id=repository_id,
+                lease_id=request_binding,
+                fence=fence,
+                generation=identity.version,
+                profile_id=profile_id,
+            )
+        scope["prepared_home"] = home.path.name
+    return scope
+
+
 def _queen_starter_cli(argv: list[str]) -> int:
-    from the_hive.queen_runtime import QueenRuntimeError, QueenRuntimeHomeManager, find_queen_resume_source
+    from the_hive.queen_runtime import (
+        QueenRuntimeError,
+        QueenRuntimeHomeManager,
+        find_queen_resume_source,
+        queen_runtime_fence,
+    )
 
     parser = argparse.ArgumentParser(prog="the-hive-mcp queen-starter")
-    parser.add_argument("action", choices=("preflight", "prepare", "inspect-role"))
-    parser.add_argument("--resume-session")
+    parser.add_argument(
+        "action", choices=("preflight", "prepare", "inspect-role", "launch")
+    )
+    binding = parser.add_mutually_exclusive_group()
+    binding.add_argument("--resume-session")
+    binding.add_argument(
+        "--start-id", type=uuid.UUID, help="identifier of the requested first start"
+    )
     parser.add_argument("--principal")
     parser.add_argument("--repo")
-    parser.add_argument("--profile", help="Hive-selected profile or exact profile to inspect")
+    parser.add_argument(
+        "--profile", help="Hive-selected profile or exact profile to inspect"
+    )
     parser.add_argument("--execution-home", type=Path)
+    parser.add_argument("--model")
+    parser.add_argument("--reasoning")
     process = parser.add_mutually_exclusive_group()
     process.add_argument("--codex-pid", type=int)
     process.add_argument("--relay-pid", type=int)
-    parser.add_argument("--gateway-peer", action="store_true", help="inspect the Root-supervised Gateway client")
+    parser.add_argument(
+        "--gateway-peer",
+        action="store_true",
+        help="inspect the Root-supervised Gateway client",
+    )
     args = parser.parse_args(argv)
+    if args.action == "launch":
+        from the_hive.queen_launch import launch_registered_queen
+
+        if not all(
+            (
+                args.start_id or args.resume_session,
+                args.principal,
+                args.repo,
+                args.profile,
+                args.model,
+                args.reasoning,
+            )
+        ) or any((args.codex_pid, args.relay_pid, args.gateway_peer)):
+            parser.error(
+                "launch requires a start or resume binding, principal, repository, profile, model and reasoning"
+            )
+        try:
+            return launch_registered_queen(
+                start_id=str(args.start_id) if args.start_id is not None else None,
+                resume_session=args.resume_session,
+                principal_id=args.principal,
+                repository_id=args.repo,
+                profile_id=args.profile,
+                execution_home=args.execution_home,
+                model_id=args.model,
+                reasoning=args.reasoning,
+                terminal=sys.stdin.fileno(),
+            )
+        except (
+            KeyError,
+            OSError,
+            TypeError,
+            ValueError,
+            RuntimeError,
+            subprocess.SubprocessError,
+        ) as exc:
+            code = (
+                str(exc)
+                if isinstance(exc, QueenRuntimeError)
+                else "queen_launch_owner_unconfirmed"
+            )
+            print_json({"error": code})
+            return 1
+    if args.model is not None or args.reasoning is not None:
+        parser.error("--model and --reasoning require launch")
     if args.action == "inspect-role":
-        from the_hive.queen_role import hold_queen_gateway_peer, hold_queen_relay_role, inspect_queen_process_role
+        from the_hive.queen_role import (
+            hold_queen_gateway_peer,
+            hold_queen_relay_role,
+            inspect_queen_process_role,
+        )
 
         pid = args.relay_pid if args.relay_pid is not None else args.codex_pid
-        if not (args.principal and args.repo and args.profile and args.resume_session
-                and args.execution_home and args.execution_home.is_absolute() and pid and pid > 0):
-            parser.error("inspect-role requires the principal, repository, profile, session, absolute Home, and a process PID")
+        start_id = str(args.start_id) if args.start_id is not None else None
+        if not (
+            args.principal
+            and args.repo
+            and args.profile
+            and (args.resume_session or start_id)
+            and args.execution_home
+            and args.execution_home.is_absolute()
+            and pid
+            and pid > 0
+        ):
+            parser.error(
+                "inspect-role requires a principal, repository, profile, start or resume binding, absolute Home, and process PID"
+            )
         if args.gateway_peer and args.relay_pid is None:
             parser.error("--gateway-peer requires --relay-pid")
         proof = None
@@ -44585,56 +46072,102 @@ def _queen_starter_cli(argv: list[str]) -> int:
                 if args.relay_pid is None:
                     proof = inspect_queen_process_role(args.execution_home, pid)
                 elif args.gateway_peer:
-                    with hold_queen_gateway_peer(args.execution_home, pid) as (proof, peer, _):
+                    with hold_queen_gateway_peer(args.execution_home, pid) as (
+                        proof,
+                        peer,
+                        _,
+                    ):
                         gateway_peer = asdict(peer)
                 else:
                     with hold_queen_relay_role(args.execution_home, pid) as (proof, _):
                         pass
         except (OSError, KeyError, ValueError, QueenRuntimeError):
             proof = None
-        if proof is None or (proof.principal_id, proof.repository_id, proof.profile_id, proof.session_id) != (
-            args.principal, args.repo, args.profile, args.resume_session,
+        if proof is None or (
+            proof.principal_id,
+            proof.repository_id,
+            proof.profile_id,
+            proof.session_id,
+            proof.start_id,
+        ) != (
+            args.principal,
+            args.repo,
+            args.profile,
+            args.resume_session,
+            start_id,
         ):
             print_json({"error": "queen_process_role_unconfirmed"})
             return 1
-        scope = {"verified": True, "principal_id": proof.principal_id,
-                 "repo_id": proof.repository_id, "profile_id": proof.profile_id,
-                 "resume_session": proof.session_id}
+        scope = {
+            "verified": True,
+            "principal_id": proof.principal_id,
+            "repo_id": proof.repository_id,
+            "profile_id": proof.profile_id,
+        }
+        if start_id is not None:
+            scope["start_id"] = start_id
+        else:
+            scope["resume_session"] = proof.session_id
         if gateway_peer is not None:
             scope["gateway_peer"] = gateway_peer
         return print_json(scope)
     if args.gateway_peer:
         parser.error("--gateway-peer requires inspect-role")
-    if any(value is not None for value in (args.execution_home, args.codex_pid, args.relay_pid)):
-        parser.error("--execution-home, --codex-pid, and --relay-pid require inspect-role")
+    if any(
+        value is not None
+        for value in (args.execution_home, args.codex_pid, args.relay_pid)
+    ):
+        parser.error(
+            "--execution-home, --codex-pid, and --relay-pid require inspect-role"
+        )
     if (args.principal is None) != (args.repo is None):
         parser.error("--principal and --repo must be provided together")
-    if args.action == "prepare" and (args.principal is None or args.resume_session is None):
-        parser.error("prepare requires --principal, --repo, and --resume-session")
+    if args.start_id is not None and args.principal is None:
+        parser.error("--start-id requires --principal and --repo")
+    if args.action == "prepare" and (
+        args.principal is None
+        or (args.resume_session is None and args.start_id is None)
+    ):
+        parser.error(
+            "prepare requires --principal, --repo, and --resume-session or --start-id"
+        )
     try:
-        requested = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex").expanduser()
+        requested = Path(
+            os.environ.get("CODEX_HOME") or Path.home() / ".codex"
+        ).expanduser()
         account = _queen_starter_profile(Path.cwd(), requested)
-        account_selection = "explicit_profile" if account is not None else "hive_default"
-        manager = QueenRuntimeHomeManager() if args.principal and args.resume_session else None
+        account_selection = (
+            "explicit_profile" if account is not None else "hive_default"
+        )
+        lease_id = None
+        if args.start_id is not None:
+            lease_id = f"start-{args.start_id}"
+        elif args.resume_session is not None:
+            lease_id = f"resume-{args.resume_session}"
+        manager = QueenRuntimeHomeManager() if args.principal and lease_id else None
         if account is None and (args.profile is not None or manager is not None):
             bound_profile = (
-                manager.prepared_resume_profile(
-                    principal_id=args.principal, repository_id=args.repo, session_id=args.resume_session,
+                manager.prepared_home_profile(
+                    principal_id=args.principal,
+                    repository_id=args.repo,
+                    lease_id=lease_id,
                 )
-                if manager is not None else None
+                if manager is not None
+                else None
             )
-            account = _queen_starter_profile(Path.cwd(), requested, bound_profile or args.profile)
+            account = _queen_starter_profile(
+                Path.cwd(), requested, bound_profile or args.profile
+            )
             if bound_profile is not None:
-                account_selection = "registered_resume"
+                account_selection = (
+                    "registered_start"
+                    if args.start_id is not None
+                    else "registered_resume"
+                )
             elif account is not None:
                 account_selection = "hive_selected"
         if args.action == "prepare" and account is None:
             raise QueenRuntimeError("queen_starter_profile_selection_required")
-        resume = None
-        if args.resume_session is not None:
-            personal = Path.home() / ".codex"
-            source_home = CODEX_USAGE_PROFILES_ROOT / account / "codex-home" if account else personal
-            resume = find_queen_resume_source(source_home, personal / "sessions", args.resume_session)
         identity = None
         if args.principal is not None:
             try:
@@ -44642,27 +46175,82 @@ def _queen_starter_cli(argv: list[str]) -> int:
             except (OSError, RuntimeError, ValueError) as exc:
                 raise QueenRuntimeError("queen_starter_principal_unavailable") from exc
             if (
-                identity.repo_id != args.repo or identity.state != "active"
+                identity.repo_id != args.repo
+                or identity.state != "active"
                 or identity.class_id not in {"koenigin", "queen"}
             ):
                 raise QueenRuntimeError("queen_starter_principal_scope_denied")
+        resume = None
+        owned_home = None
+        if args.resume_session is not None:
+            owned = (
+                manager.find_owned_resume(
+                    principal_id=args.principal,
+                    repository_id=args.repo,
+                    profile_id=account,
+                    session_id=args.resume_session,
+                )
+                if manager is not None and account is not None
+                else None
+            )
+            if owned is not None:
+                owned_home, resume = owned
+            else:
+                personal = Path.home() / ".codex"
+                source_home = (
+                    CODEX_USAGE_PROFILES_ROOT / account / "codex-home"
+                    if account
+                    else personal
+                )
+                resume = find_queen_resume_source(
+                    source_home, personal / "sessions", args.resume_session
+                )
         prepared = None
         if args.action == "prepare":
-            assert resume is not None and identity is not None and account is not None and manager is not None
-            fence = hashlib.sha256(json.dumps(
-                [identity.config_digest, identity.version, args.principal, args.repo, account, resume.session_id],
-                separators=(",", ":"),
-            ).encode()).hexdigest()
-            prepared = manager.prepare_resume(
-                principal_id=args.principal, repository_id=args.repo,
-                fence=fence, generation=identity.version,
-                resume_source=resume, profile_id=account,
+            assert (
+                identity is not None
+                and account is not None
+                and manager is not None
+                and lease_id is not None
             )
+            fence_binding = resume.session_id if resume is not None else lease_id
+            fence = queen_runtime_fence(
+                identity.config_digest,
+                identity.version,
+                args.principal,
+                args.repo,
+                account,
+                fence_binding,
+            )
+            if owned_home is not None:
+                prepared = owned_home
+            elif resume is not None:
+                prepared = manager.prepare_resume(
+                    principal_id=args.principal,
+                    repository_id=args.repo,
+                    fence=fence,
+                    generation=identity.version,
+                    resume_source=resume,
+                    profile_id=account,
+                )
+            else:
+                prepared = manager.materialize(
+                    principal_id=args.principal,
+                    repository_id=args.repo,
+                    lease_id=lease_id,
+                    fence=fence,
+                    generation=identity.version,
+                    profile_id=account,
+                )
     except QueenRuntimeError as exc:
         print_json({"error": str(exc)})
         return 1
     except (AgentError, OSError, RuntimeError) as exc:
-        code = str(exc) if isinstance(exc, AgentError) else "queen_starter_profile_context_invalid"
+        code = (
+            str(exc)
+            if isinstance(exc, AgentError)
+            else "queen_starter_profile_context_invalid"
+        )
         print_json({"error": code})
         return 1
     return print_json(
@@ -44671,12 +46259,28 @@ def _queen_starter_cli(argv: list[str]) -> int:
             "account_selection": account_selection,
             "requested_profile": account,
             "execution_home": "isolated_queen_home",
-            **({"resume_session": resume.session_id, "transcript": "matched"} if resume else {}),
-            **({"principal_id": identity.principal_id, "repo_id": identity.repo_id} if identity else {}),
-            **({"home_name": prepared.path.name, "execution_lease": prepared.lease_id,
-                "fence": prepared.fence, "home_generation": prepared.generation,
-                "principal_version": identity.version}
-               if prepared else {}),
+            **({"start_id": str(args.start_id)} if args.start_id is not None else {}),
+            **(
+                {"resume_session": resume.session_id, "transcript": "matched"}
+                if resume
+                else {}
+            ),
+            **(
+                {"principal_id": identity.principal_id, "repo_id": identity.repo_id}
+                if identity
+                else {}
+            ),
+            **(
+                {
+                    "home_name": prepared.path.name,
+                    "execution_lease": prepared.lease_id,
+                    "fence": prepared.fence,
+                    "home_generation": prepared.generation,
+                    "principal_version": identity.version,
+                }
+                if prepared
+                else {}
+            ),
         }
     )
 
@@ -44692,10 +46296,13 @@ def main_cli(argv: list[str]) -> int:
         parser.add_argument("--broker-gid", required=True, type=int)
         args = parser.parse_args(argv[1:])
         if not args.directory.is_absolute() or args.broker_gid <= 0:
-            parser.error("an absolute handoff directory and a positive broker group are required")
+            parser.error(
+                "an absolute handoff directory and a positive broker group are required"
+            )
         try:
             fd = os.open(
-                args.directory, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+                args.directory,
+                os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
             )
             try:
                 publish_pool_start_usage(fd, broker_gid=args.broker_gid)
@@ -44707,7 +46314,9 @@ def main_cli(argv: list[str]) -> int:
         return 0
 
     if argv[:1] == ["_guard-codex-daemon-free"]:
-        if len(argv) != 3 or not all(Path(argument).is_absolute() for argument in argv[1:]):
+        if len(argv) != 3 or not all(
+            Path(argument).is_absolute() for argument in argv[1:]
+        ):
             return 64
         home, configured = map(Path, argv[1:])
         try:
@@ -44716,7 +46325,12 @@ def main_cli(argv: list[str]) -> int:
             _fleet_direct_codex_cache_guard(home, configured)
             _fleet_direct_q_cache_fence(home)
         except (AgentError, OSError) as exc:
-            print(str(exc) if isinstance(exc, AgentError) else "fleet_home_content_invalid", file=sys.stderr)
+            print(
+                str(exc)
+                if isinstance(exc, AgentError)
+                else "fleet_home_content_invalid",
+                file=sys.stderr,
+            )
             return 76
         return 0
     if argv[:1] == ["worktree-maintenance"]:
@@ -45375,7 +46989,9 @@ def _main_cli_impl(argv: list[str]) -> int:
         dest="worktree_maintenance_command", required=False
     )
     worktree_maintenance_sub.add_parser("plan")
-    worktree_maintenance_sub.add_parser("status", help="Read qualified storage and lifecycle observations")
+    worktree_maintenance_sub.add_parser(
+        "status", help="Read qualified storage and lifecycle observations"
+    )
     p_approve_worktree = worktree_maintenance_sub.add_parser("approve")
     p_approve_worktree.add_argument("--preview-digest", required=True)
     worktree_maintenance_sub.add_parser("run")
@@ -45403,8 +47019,16 @@ def _main_cli_impl(argv: list[str]) -> int:
         "continue-committed-boot",
         help="Reattach the confirmed lifecycle after an accepted boot-only protection refresh",
     )
-    for field in ("host-anchor", "host-payload", "local-anchor", "witness", "checkpoint"):
-        boot_continuation.add_argument("--" + field, required=True, help="Reviewed SHA-256 (hex)")
+    for field in (
+        "host-anchor",
+        "host-payload",
+        "local-anchor",
+        "witness",
+        "checkpoint",
+    ):
+        boot_continuation.add_argument(
+            "--" + field, required=True, help="Reviewed SHA-256 (hex)"
+        )
     boot_continuation.add_argument("--filesystem-uuid", required=True)
     p_worktree_maintenance.set_defaults(worktree_maintenance_command="plan")
 
@@ -45425,7 +47049,8 @@ def _main_cli_impl(argv: list[str]) -> int:
                 result = _run_worktree_maintenance()
                 return print_json(result)
             if args.worktree_maintenance_command in {
-                "continue-protected-registration", "continue-committed-boot",
+                "continue-protected-registration",
+                "continue-committed-boot",
             }:
                 from the_hive.hive.lifecycle_owner import HostLifecycleSource
                 from the_hive.hive.state import HiveStateError
@@ -45441,17 +47066,28 @@ def _main_cli_impl(argv: list[str]) -> int:
                     if args.worktree_maintenance_command == "continue-committed-boot":
                         from the_hive.hive.lifecycle_boot import BootContinuation
 
-                        receipt = source.continue_committed_boot(BootContinuation(
-                            args.host_anchor, args.host_payload, args.local_anchor,
-                            args.witness, args.checkpoint, args.filesystem_uuid,
-                        ))
+                        receipt = source.continue_committed_boot(
+                            BootContinuation(
+                                args.host_anchor,
+                                args.host_payload,
+                                args.local_anchor,
+                                args.witness,
+                                args.checkpoint,
+                                args.filesystem_uuid,
+                            )
+                        )
                         # The complete path and mount binding is private Host evidence.
-                        receipt = {"witness": receipt["witness"], "request": receipt["request"]}
+                        receipt = {
+                            "witness": receipt["witness"],
+                            "request": receipt["request"],
+                        }
                     else:
                         receipt = source.continue_protected_registration()
                 except HiveStateError as exc:
                     raise AgentError(str(exc)) from exc
-                return print_json({"operation": args.worktree_maintenance_command, "receipt": receipt})
+                return print_json(
+                    {"operation": args.worktree_maintenance_command, "receipt": receipt}
+                )
             if args.worktree_maintenance_command == "restore":
                 restored = _restore_worktree_archive_by_id(
                     args.repository_id, args.archive_id, args.destination_name
@@ -46257,7 +47893,10 @@ def build_current_hive_runtime(
     The configured principal set is still validated before exposing the runtime.
     """
 
-    from the_hive.runtime_layout import MAINTENANCE_CONFIG_NAME, _PLUGIN_BUNDLE_DIRECTORY
+    from the_hive.runtime_layout import (
+        MAINTENANCE_CONFIG_NAME,
+        _PLUGIN_BUNDLE_DIRECTORY,
+    )
 
     root = repo_root()
     runtime_inputs = None
@@ -46271,7 +47910,9 @@ def build_current_hive_runtime(
             (config_path.name, classes_path.name), optional=(maintenance_path.name,)
         )
         runtime_inputs = {root / name: raw for name, raw in contents.items()}
-        classes = load_agent_class_catalog_snapshot_bytes(contents[classes_path.name]).classes
+        classes = load_agent_class_catalog_snapshot_bytes(
+            contents[classes_path.name]
+        ).classes
         baseline = load_hive_config_bytes(contents[config_path.name], classes)
         maintenance = None
         if maintenance_path in runtime_inputs:
@@ -46296,7 +47937,9 @@ def build_current_hive_runtime(
         registry, _ = (
             _maintenance_repository_registry()
             if runtime_inputs is None
-            else _maintenance_repository_registry(config=maintenance or baseline, config_root=root)
+            else _maintenance_repository_registry(
+                config=maintenance or baseline, config_root=root
+            )
         )
         local_roots = {}
         for repository in config.repositories:
@@ -46317,10 +47960,14 @@ def build_current_hive_runtime(
             classes_path=root / "codex-agent-classes.json",
             state_root=STATE_ROOT / "hive",
             native_registry_path=NATIVE_AGENT_REGISTRY_FILE,
-            **({"runtime_inputs": runtime_inputs} if runtime_inputs is not None else {}),
+            **(
+                {"runtime_inputs": runtime_inputs} if runtime_inputs is not None else {}
+            ),
         )
     clock = now if callable(now) else None
-    options = {"lifecycle_source": lifecycle_source} if lifecycle_source is not None else {}
+    options = (
+        {"lifecycle_source": lifecycle_source} if lifecycle_source is not None else {}
+    )
     return build_hive_runtime(
         config,
         classes,
@@ -46385,7 +48032,11 @@ def require_hive_probe_for_spawn(*, operation: str) -> Mapping[str, object]:
 
     legacy_admission = _legacy_v2_admission_reason()
     if legacy_admission is not None:
-        gate = {"allowed": False, "reason_code": legacy_admission, "raw_output": PATH_NOT_RETURNED}
+        gate = {
+            "allowed": False,
+            "reason_code": legacy_admission,
+            "raw_output": PATH_NOT_RETURNED,
+        }
     else:
         try:
             gate = read_probe_gate()
@@ -46545,7 +48196,9 @@ def _server_lease_binding_matches(
     return lease.get("state") == expected
 
 
-_POOL_PRODUCER_START = contextvars.ContextVar("pool-producer-admitted-start", default=None)
+_POOL_PRODUCER_START = contextvars.ContextVar(
+    "pool-producer-admitted-start", default=None
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -46575,11 +48228,16 @@ class _NativeCodexAssignmentTarget:
             raise AgentError("native_assignment_auth_changed")
 
     def require_matching_write_roots(
-        self, paths: tuple[str, ...], *, project_fd: int | None = None,
+        self,
+        paths: tuple[str, ...],
+        *,
+        project_fd: int | None = None,
     ) -> None:
         observed = _native_assignment_write_roots(
-            self.worktree.canonical_source_path, paths,
-            project_fd=project_fd, project_identity=(self.worktree.device, self.worktree.inode),
+            self.worktree.canonical_source_path,
+            paths,
+            project_fd=project_fd,
+            project_identity=(self.worktree.device, self.worktree.inode),
         )
         if not self.write_roots or self.write_roots != observed:
             raise AgentError("native_assignment_write_roots_changed")
@@ -46589,12 +48247,16 @@ def _native_codex_auth_sha256(home: Path, account_key: str) -> str:
     """Bind the on-disk credential to the registered Usage profile, without exposing it."""
     try:
         source = pool_codex_usage_auth_source(
-            {"codex_usage_profiles_root": CODEX_USAGE_PROFILES_ROOT}, account_key,
+            {"codex_usage_profiles_root": CODEX_USAGE_PROFILES_ROOT},
+            account_key,
         )
         approved, active = (
             pool_read_private_bytes(
-                path, MAX_CODEX_CONFIG_BYTES, "native_assignment_auth_unavailable",
-                expected_mode=0o600, expected_uid=os.geteuid(),
+                path,
+                MAX_CODEX_CONFIG_BYTES,
+                "native_assignment_auth_unavailable",
+                expected_mode=0o600,
+                expected_uid=os.geteuid(),
             )
             for path in (source, home / "auth.json")
         )
@@ -46616,7 +48278,10 @@ def _start_admitted_native_codex_assignment(
     enter_effect: Callable[[], None] | None = None,
 ) -> Mapping[str, object]:
     """Execute a prepared assignment without resolving a different start target."""
-    from the_hive.admission_runtime import AdmissionRuntimeError, current_native_execution
+    from the_hive.admission_runtime import (
+        AdmissionRuntimeError,
+        current_native_execution,
+    )
 
     try:
         _, executing = current_native_execution()
@@ -46629,9 +48294,12 @@ def _start_admitted_native_codex_assignment(
         or admission.lease_context.lease_id is None
         or not _server_lease_binding_matches(admission, fresh_lease)
         or type(target) is not _NativeCodexAssignmentTarget
-        or (
-            target.agent_id, target.account_key, target.model_id
-        ) != (admission.resource.agent_id, admission.resource.account_key, admission.resource.model_id)
+        or (target.agent_id, target.account_key, target.model_id)
+        != (
+            admission.resource.agent_id,
+            admission.resource.account_key,
+            admission.resource.model_id,
+        )
     ):
         raise AgentError("native_assignment_not_admitted")
     agent = admission.resource.agent_id
@@ -46647,7 +48315,8 @@ def _start_admitted_native_codex_assignment(
         raise AgentError("native_assignment_target_unavailable")
     pool = admission.resource.account_pool_binding
     if (
-        pool is None or pool.account_id != target.account_key
+        pool is None
+        or pool.account_id != target.account_key
         or pool.authority_provider != "openai"
         or pool.runtime_provider != descriptor.provider.value
     ):
@@ -46657,10 +48326,15 @@ def _start_admitted_native_codex_assignment(
         raise AgentError("native_assignment_home_changed")
     target.require_matching_auth(home)
     return _start_agent_unlocked(
-        agent, str(target.worktree.canonical_source_path), prompt, lease=dict(fresh_lease),
+        agent,
+        str(target.worktree.canonical_source_path),
+        prompt,
+        lease=dict(fresh_lease),
         model=admission.resource.model_id,
-        model_reasoning_effort=reasoning_effort, agent_class=agent_class,
-        native_target=target, native_enter_effect=enter_effect,
+        model_reasoning_effort=reasoning_effort,
+        agent_class=agent_class,
+        native_target=target,
+        native_enter_effect=enter_effect,
     )
 
 
@@ -46686,19 +48360,26 @@ def _start_admitted_pool_project_run(
     if start is None or start[0] is not admission or start[1] is not fresh_lease:
         raise AgentError("pool_producer_start_not_admitted")
     admission_owner, executing = current_native_execution()
-    if (executing is not admission or admission.scope.mode != "write"
+    if (
+        executing is not admission
+        or admission.scope.mode != "write"
         or admission.lease_context.expected_state != "claimed"
         or admission.lease_context.lease_id is None
-        or not _server_lease_binding_matches(admission, fresh_lease)):
+        or not _server_lease_binding_matches(admission, fresh_lease)
+    ):
         raise AgentError("pool_producer_start_not_admitted")
     assignment = admission.assignment_intent_id
-    if (type(use_lease) is not UseLease or type(write_scope) is not ScopeBinding
+    if (
+        type(use_lease) is not UseLease
+        or type(write_scope) is not ScopeBinding
         or use_lease.principal_id != admission.principal_id
-        or use_lease.assignment_id != assignment or write_scope.assignment_id != assignment
+        or use_lease.assignment_id != assignment
+        or write_scope.assignment_id != assignment
         or write_scope.agent_id != admission.resource.agent_id
         or write_scope.worktree_path != use_lease.binding.canonical_source_path
         or tuple(sorted(path for path, _ in write_scope.declared_write_paths))
-        != tuple(sorted(admission.scope.paths))):
+        != tuple(sorted(admission.scope.paths))
+    ):
         raise AgentError("pool_producer_worktree_binding_invalid")
     gate, owner = _g5_direct_child_scope_owner()
     lifecycle, loan, access = gate._native_launch_access(admission.repo_id)
@@ -46707,15 +48388,27 @@ def _start_admitted_pool_project_run(
     assert runtime is not None  # _native_launch_access checks the actual runtime.
     admission_owner.bind_native_principal_owner(runtime)
     producer = ProjectProducer.prepare(
-        lifecycle, runtime.repositories, access, runtime.principals,
-        scope_owner=owner, runtime_layout=_runtime_layout(), project_id=admission.repo_id,
-        principal_id=admission.principal_id, assignment_id=assignment,
-        session_id=use_lease.session_id, run_id=secrets.token_hex(24), use_lease=use_lease,
-        write_scope_store=write_scope_store, write_scope=write_scope,
+        lifecycle,
+        runtime.repositories,
+        access,
+        runtime.principals,
+        scope_owner=owner,
+        runtime_layout=_runtime_layout(),
+        project_id=admission.repo_id,
+        principal_id=admission.principal_id,
+        assignment_id=assignment,
+        session_id=use_lease.session_id,
+        run_id=secrets.token_hex(24),
+        use_lease=use_lease,
+        write_scope_store=write_scope_store,
+        write_scope=write_scope,
     )
     try:
         handle = producer.start(
-            argv, environment, stdin=prompt, timeout_seconds=timeout_seconds,
+            argv,
+            environment,
+            stdin=prompt,
+            timeout_seconds=timeout_seconds,
             _execution_borrow=loan,
         )
         handle.close_stdin()
@@ -46796,7 +48489,9 @@ def build_server_lease_executor(
             with hive_capacity_probe_guard(operation):
                 snapshot = MappingProxyType(dict(fresh_lease))
                 token = _POOL_PRODUCER_START.set(
-                    (admission, snapshot) if operation == "hive_assignment_callback" else None
+                    (admission, snapshot)
+                    if operation == "hive_assignment_callback"
+                    else None
                 )
                 try:
                     result = callback(admission, snapshot)
@@ -46828,8 +48523,12 @@ def _server_runtime_process_gate(admission: Any) -> RuntimeGateDecision:
         summary = agent_home_process_summary(descriptor.agent_id)
         running = tmux_alive(descriptor.session)
         pane_process_id = pane_pid(descriptor.session) if running else None
-        guard = agent_identity_guard(running, summary, pane_process_id=pane_process_id,
-                                     protected_agent=descriptor.agent_id)
+        guard = agent_identity_guard(
+            running,
+            summary,
+            pane_process_id=pane_process_id,
+            protected_agent=descriptor.agent_id,
+        )
     except (AgentError, OSError, RuntimeError, ValueError):
         return _runtime_decision(False, "process_gate_unavailable")
     return _runtime_decision(
@@ -47234,8 +48933,12 @@ class _NativeCodexAssignmentStart:
         if self.agent_class is None:
             raise AgentError("native_assignment_class_unbound")
         return _start_admitted_native_codex_assignment(
-            admission, fresh_lease, target=self.target, prompt=self.prompt,
-            reasoning_effort=self.reasoning_effort, agent_class=self.agent_class,
+            admission,
+            fresh_lease,
+            target=self.target,
+            prompt=self.prompt,
+            reasoning_effort=self.reasoning_effort,
+            agent_class=self.agent_class,
             enter_effect=self.enter_effect,
         )
 
@@ -47264,18 +48967,26 @@ def _native_assignment_queen(repo_id: str) -> tuple[str, ResourceGateRuntime]:
     if not isinstance(resources, ResourceGateRuntime) or resources.hive_runtime is None:
         raise AgentError("native_start_project_owner_unavailable")
     queens = tuple(
-        p.principal_id for p in resources.hive_runtime.principals.list()
+        p.principal_id
+        for p in resources.hive_runtime.principals.list()
         if p.class_id == "koenigin" and p.state == "active" and p.repo_id == repo_id
     )
-    if (repo_id not in _PILOT_REPOSITORIES or len(queens) != 1 or queens[0] not in _PILOT_QUEENS
-            or (binding is not None and binding.principal_id != queens[0])):
+    if (
+        repo_id not in _PILOT_REPOSITORIES
+        or len(queens) != 1
+        or queens[0] not in _PILOT_QUEENS
+        or (binding is not None and binding.principal_id != queens[0])
+    ):
         raise AgentError("native_assignment_queen_project_unbound")
     return queens[0], resources
 
 
 def _native_assignment_pool_authority(
-    evidence: UsageEvidenceV2, account_id: str, model_family: str,
-    reasoning_effort: str, now: _dt.datetime,
+    evidence: UsageEvidenceV2,
+    account_id: str,
+    model_family: str,
+    reasoning_effort: str,
+    now: _dt.datetime,
 ) -> PoolAuthorityV2:
     if current_account_quota(evidence, account_id=account_id, now=now) is None:
         raise AgentError("native_assignment_quota_unavailable")
@@ -47286,7 +48997,8 @@ def _native_assignment_pool_authority(
         raise AgentError("native_assignment_pool_binding_mismatch")
     authority = authorities[0]
     if (
-        authority.provider != "openai" or not authority.hive_available
+        authority.provider != "openai"
+        or not authority.hive_available
         or model_family not in authority.allowed_model_families
         or "binding" not in authority.allowed_lifecycles
         or not (
@@ -47300,28 +49012,45 @@ def _native_assignment_pool_authority(
 
 
 def _prepare_native_codex_assignment_start(
-    *, repo_id: str, agent: str, cwd: Path, prompt: str, reasoning_effort: str,
+    *,
+    repo_id: str,
+    agent: str,
+    cwd: Path,
+    prompt: str,
+    reasoning_effort: str,
 ) -> tuple[str, _NativeCodexAssignmentStart, DynamicPoolInventoryV1]:
     """Resolve the existing enforced-pilot target before any assignment write."""
-    from the_hive.dynamic_pool import DynamicPoolInventoryEntryV1, DynamicPoolInventoryV1
+    from the_hive.dynamic_pool import (
+        DynamicPoolInventoryEntryV1,
+        DynamicPoolInventoryV1,
+    )
 
     queen, resources = _native_assignment_queen(repo_id)
-    if not isinstance(cwd, Path) or not cwd.is_absolute() or cwd.resolve(strict=True) != cwd:
+    if (
+        not isinstance(cwd, Path)
+        or not cwd.is_absolute()
+        or cwd.resolve(strict=True) != cwd
+    ):
         raise AgentError("native_assignment_worktree_changed")
     inventory = current_agent_inventory()
     descriptor = inventory.agents.get(agent)
     if (
-        descriptor is None or not descriptor.enabled or descriptor.agent_id != agent
+        descriptor is None
+        or not descriptor.enabled
+        or descriptor.agent_id != agent
         or descriptor.runner is not RunnerKind.CODEX_CLI
         or descriptor.provider is not Provider.OPENAI_CHATGPT
-        or not descriptor.account_id or descriptor.home != AGENT_POOL_ROOT / agent
+        or not descriptor.account_id
+        or descriptor.home != AGENT_POOL_ROOT / agent
     ):
         raise AgentError("native_assignment_target_unavailable")
     model_family = gpt_model_family(descriptor.model)
     if model_family not in {"luna", "sol"}:
         raise AgentError("native_assignment_model_unavailable")
     agent_base_args(descriptor.model, reasoning_effort, agent_class="spezialistin")
-    normalized_prompt = bounded_text(prompt, field="prompt", max_chars=MAX_SEND_TEXT, required=True)
+    normalized_prompt = bounded_text(
+        prompt, field="prompt", max_chars=MAX_SEND_TEXT, required=True
+    )
     if normalized_prompt is None:
         raise AgentError("native_assignment_start_invalid")
     home = _managed_codex_home(descriptor.home)
@@ -47334,21 +49063,42 @@ def _prepare_native_codex_assignment_start(
     now = _dt.datetime.now(_dt.timezone.utc)
     evidence = read_usage_evidence_v2(clock=lambda: now)
     authority = _native_assignment_pool_authority(
-        evidence, descriptor.account_id, model_family, reasoning_effort, now,
+        evidence,
+        descriptor.account_id,
+        model_family,
+        reasoning_effort,
+        now,
     )
-    _require_model_runner_admission(agent, descriptor.model, descriptor=descriptor, evidence=evidence)
+    _require_model_runner_admission(
+        agent, descriptor.model, descriptor=descriptor, evidence=evidence
+    )
     worktree = resources.native_start_binding(repo_id, cwd)
     target = _NativeCodexAssignmentTarget(
-        agent, descriptor.account_id, descriptor.model,
-        (observed.st_dev, observed.st_ino), worktree, auth_sha256,
+        agent,
+        descriptor.account_id,
+        descriptor.model,
+        (observed.st_dev, observed.st_ino),
+        worktree,
+        auth_sha256,
     )
-    return queen, _NativeCodexAssignmentStart(
-        target=target, prompt=normalized_prompt, reasoning_effort=reasoning_effort,
-    ), DynamicPoolInventoryV1({
-        agent: DynamicPoolInventoryEntryV1(
-            descriptor.account_id, authority.pool_id, authority.provider, descriptor.provider.value,
-        )
-    })
+    return (
+        queen,
+        _NativeCodexAssignmentStart(
+            target=target,
+            prompt=normalized_prompt,
+            reasoning_effort=reasoning_effort,
+        ),
+        DynamicPoolInventoryV1(
+            {
+                agent: DynamicPoolInventoryEntryV1(
+                    descriptor.account_id,
+                    authority.pool_id,
+                    authority.provider,
+                    descriptor.provider.value,
+                )
+            }
+        ),
+    )
 
 
 @contextlib.contextmanager
@@ -47370,9 +49120,11 @@ def _native_assignment_claim(agent: str):
     finally:
         if not effect_entered:
             current = agent_lease_status(agent, initialize_state=False)
-            if (current.get("state") == "held"
-                    and current.get("held_by_this_server") is True
-                    and current.get("lease_id") == lease_id):
+            if (
+                current.get("state") == "held"
+                and current.get("held_by_this_server") is True
+                and current.get("lease_id") == lease_id
+            ):
                 _release_agent_unlocked(agent)
 
 
@@ -47382,24 +49134,39 @@ def _native_write_assignment_request(
     details = args.get("native_assignment")
     if (
         set(args) - NATIVE_WRITE_ARGUMENTS
-        or not isinstance(details, Mapping) or set(details) != {"repo_id", "cwd"}
+        or not isinstance(details, Mapping)
+        or set(details) != {"repo_id", "cwd"}
     ):
         raise AgentError("native_assignment_request_invalid")
-    repo_id = bounded_text(details["repo_id"], field="repo_id", max_chars=128, required=True)
-    cwd_text = bounded_text(details["cwd"], field="cwd", max_chars=MAX_PATH_TEXT, required=True)
-    task = bounded_text(args.get("task"), field="task", max_chars=MAX_TASK_TEXT, required=True)
+    repo_id = bounded_text(
+        details["repo_id"], field="repo_id", max_chars=128, required=True
+    )
+    cwd_text = bounded_text(
+        details["cwd"], field="cwd", max_chars=MAX_PATH_TEXT, required=True
+    )
+    task = bounded_text(
+        args.get("task"), field="task", max_chars=MAX_TASK_TEXT, required=True
+    )
     if repo_id is None or cwd_text is None or task is None:
         raise AgentError("native_assignment_request_invalid")
     cwd = Path(cwd_text)
-    scope = tuple(as_string_list(args.get("scope"), field="scope", max_chars=MAX_PATH_TEXT))
-    paths = tuple(as_string_list(args.get("write_paths"), field="write_paths", max_chars=MAX_PATH_TEXT))
+    scope = tuple(
+        as_string_list(args.get("scope"), field="scope", max_chars=MAX_PATH_TEXT)
+    )
+    paths = tuple(
+        as_string_list(
+            args.get("write_paths"), field="write_paths", max_chars=MAX_PATH_TEXT
+        )
+    )
     reasoning = args.get("reasoning_effort", "low")
     if not isinstance(reasoning, str) or not scope or not paths:
         raise AgentError("native_assignment_request_invalid")
     return repo_id, cwd, task, scope, paths, reasoning
 
 
-def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> dict[str, Any]:
+def _execute_native_write_assignment(
+    agent: str, args: Mapping[str, object]
+) -> dict[str, Any]:
     """Join one supervised write request to the existing native admission owner."""
     from the_hive.admission_journal import FileCompletionJournal
     from the_hive.hive.control_plane_store import HiveControlPlaneStore
@@ -47415,7 +49182,11 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
             raise AgentError("native_start_project_owner_unavailable")
         with agent_lifecycle_lock(agent):
             queen, start, inventory = _prepare_native_codex_assignment_start(
-                repo_id=repo_id, agent=agent, cwd=cwd, prompt=task, reasoning_effort=reasoning,
+                repo_id=repo_id,
+                agent=agent,
+                cwd=cwd,
+                prompt=task,
+                reasoning_effort=reasoning,
             )
             target = start.target
             resources = _RESOURCE_GATE_RUNTIME.get()
@@ -47424,16 +49195,22 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
             if not scope_check(list(scope), list(paths), cwd)["allowed"]:
                 raise AgentError("native_assignment_scope_denied")
             roots = _native_assignment_write_roots(
-                cwd, paths, project_identity=(target.worktree.device, target.worktree.inode),
+                cwd,
+                paths,
+                project_identity=(target.worktree.device, target.worktree.inode),
             )
             try:
                 native_write_roots_payload(roots)
             except NativeBindingError as exc:
-                raise AgentError("native_assignment_write_roots_unrepresentable") from exc
+                raise AgentError(
+                    "native_assignment_write_roots_unrepresentable"
+                ) from exc
             target = dataclass_replace(target, write_roots=roots)
             start = dataclass_replace(start, target=target)
             _native_assignment_scope_args(
-                cwd, paths, agent_base_args(target.model_id, reasoning, agent_class="spezialistin"),
+                cwd,
+                paths,
+                agent_base_args(target.model_id, reasoning, agent_class="spezialistin"),
                 roots=roots,
             )
             hive.repositories.scope_digest(repo_id, "write", paths)
@@ -47450,7 +49227,9 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
             require_fleet_recovery_ready("agent_start")
             require_fleet_recovery_ready("agent_claim")
             require_resource_capacity_preflight(operation="agent_claim")
-            completion = FileCompletionJournal(hive.state._root, event_store=hive.events)
+            completion = FileCompletionJournal(
+                hive.state._root, event_store=hive.events
+            )
 
             now = _dt.datetime.now(_dt.timezone.utc)
             token = secrets.token_hex(16)
@@ -47462,65 +49241,130 @@ def _execute_native_write_assignment(agent: str, args: Mapping[str, object]) -> 
                     control.load_task9()
                 except HiveStateError as exc:
                     cause = exc.__cause__
-                    if not isinstance(cause, HiveStateError) or str(cause) != "state_not_found":
+                    if (
+                        not isinstance(cause, HiveStateError)
+                        or str(cause) != "state_not_found"
+                    ):
                         raise
                     control.initialize_task9(now=now)
             lead, specialist = hive.principals.register_native_assignment_roles(
-                queen_id=queen, repo_id=repo_id, dispatch_id=dispatch_id, agent_id=agent,
+                queen_id=queen,
+                repo_id=repo_id,
+                dispatch_id=dispatch_id,
+                agent_id=agent,
             )
-            context_digest = "sha256:" + hashlib.sha256(
-                json.dumps([request_id, repo_id, agent, scope, paths, task]).encode()
-            ).hexdigest()
+            context_digest = (
+                "sha256:"
+                + hashlib.sha256(
+                    json.dumps(
+                        [request_id, repo_id, agent, scope, paths, task]
+                    ).encode()
+                ).hexdigest()
+            )
             grant = hive.authority.issue_grant(
-                grant_id=f"grant-{token}", issuer_principal_id=lead.principal_id,
-                subject_principal_id=specialist.principal_id, repo_id=repo_id,
-                dispatch_id=dispatch_id, capabilities=(SPECIALIST_EXECUTION_CAPABILITY,),
-                scope=scope, write_paths=paths, max_delegation_depth=0,
-                issued_at_utc=now, expires_at_utc=now + _dt.timedelta(seconds=DEFAULT_AGENT_LEASE_SECONDS),
-                nonce=secrets.token_hex(32), request_digest=context_digest,
+                grant_id=f"grant-{token}",
+                issuer_principal_id=lead.principal_id,
+                subject_principal_id=specialist.principal_id,
+                repo_id=repo_id,
+                dispatch_id=dispatch_id,
+                capabilities=(SPECIALIST_EXECUTION_CAPABILITY,),
+                scope=scope,
+                write_paths=paths,
+                max_delegation_depth=0,
+                issued_at_utc=now,
+                expires_at_utc=now + _dt.timedelta(seconds=DEFAULT_AGENT_LEASE_SECONDS),
+                nonce=secrets.token_hex(32),
+                request_digest=context_digest,
             )
             priority = DispatchPriority.DP1
             complexity = TaskComplexity.UNKNOWN
             workpackage = WorkPackage(
-                workpackage_id, dispatch_id, lead.principal_id, task, scope, paths,
+                workpackage_id,
+                dispatch_id,
+                lead.principal_id,
+                task,
+                scope,
+                paths,
                 ("Complete the requested task within the declared scope.",),
-                (), "teamlead_commit", (), {}, "ready", now,
+                (),
+                "teamlead_commit",
+                (),
+                {},
+                "ready",
+                now,
             )
             intent = AssignmentIntent(
-                f"intent-{token}", request_id, dispatch_id, workpackage_id, repo_id,
-                lead.principal_id, grant.grant_id, specialist.class_id, priority, complexity,
+                f"intent-{token}",
+                request_id,
+                dispatch_id,
+                workpackage_id,
+                repo_id,
+                lead.principal_id,
+                grant.grant_id,
+                specialist.class_id,
+                priority,
+                complexity,
                 {"primary_only": True, "reasoning_effort": reasoning},
-                {"mode": "write", "path_count": len(paths)}, "standard", (request_id,), context_digest,
+                {"mode": "write", "path_count": len(paths)},
+                "standard",
+                (request_id,),
+                context_digest,
             )
             selection = SelectionResult(agent, target.model_id, SelectionBand.SP0, 0)
             planner = {
-                "workpackage_id": workpackage_id, "repo_id": repo_id,
+                "workpackage_id": workpackage_id,
+                "repo_id": repo_id,
                 "teamlead_principal_id": lead.principal_id,
                 "specialist_principal_id": specialist.principal_id,
                 "writer_class_id": specialist.class_id,
-                "agent_id": agent, "account_key": target.account_key, "model_id": target.model_id,
-                "model_role": "primary", "task_complexity": complexity.value, "scope": scope,
-                "write_paths": paths, "mode": "enforced", "pilot_enabled": True, "account_confirmed": True,
-                "authority_verified": True, "repository_verified": True, "scope_verified": True,
-                "lease_available": True, "selection_band": "none",
+                "agent_id": agent,
+                "account_key": target.account_key,
+                "model_id": target.model_id,
+                "model_role": "primary",
+                "task_complexity": complexity.value,
+                "scope": scope,
+                "write_paths": paths,
+                "mode": "enforced",
+                "pilot_enabled": True,
+                "account_confirmed": True,
+                "authority_verified": True,
+                "repository_verified": True,
+                "scope_verified": True,
+                "lease_available": True,
+                "selection_band": "none",
             }
             with _native_assignment_claim(agent) as (binding, enter_effect):
                 result = dispatch_server_hive_assignment(
-                    control_plane=control, queen_id=queen, workpackage=workpackage,
-                    intent=intent, grant=grant, selection=selection, dynamic_inventory=inventory,
-                    planner_input=planner, authority_engine=hive.authority,
-                    repository_registry=hive.repositories, admission_id=f"admission-{token}",
-                    lease_context=binding, budget_key="standard",
-                    expected_usage_micro=0, priority=AdmissionPriority(priority.value, "explicit-native-assignment"),
-                    pool_authority_reader=read_usage_evidence_v2, now=now,
+                    control_plane=control,
+                    queen_id=queen,
+                    workpackage=workpackage,
+                    intent=intent,
+                    grant=grant,
+                    selection=selection,
+                    dynamic_inventory=inventory,
+                    planner_input=planner,
+                    authority_engine=hive.authority,
+                    repository_registry=hive.repositories,
+                    admission_id=f"admission-{token}",
+                    lease_context=binding,
+                    budget_key="standard",
+                    expected_usage_micro=0,
+                    priority=AdmissionPriority(
+                        priority.value, "explicit-native-assignment"
+                    ),
+                    pool_authority_reader=read_usage_evidence_v2,
+                    now=now,
                     completion_journal=completion,
                     native_start=dataclass_replace(start, enter_effect=enter_effect),
                 )
     effect = result.get("result")
     response = {
         "status": "not_started",
-        "agent": agent, "dispatch_id": dispatch_id, "model": target.model_id,
-        "reasoning_effort": reasoning, "raw_output": "not_returned",
+        "agent": agent,
+        "dispatch_id": dispatch_id,
+        "model": target.model_id,
+        "reasoning_effort": reasoning,
+        "raw_output": "not_returned",
     }
     if isinstance(effect, Mapping) and effect.get("status") == "started":
         response["status"] = "started"
@@ -50588,9 +52432,24 @@ def fleet_recovery_status() -> dict[str, Any]:
             home_ids = fleet_inplace_pending_home_ids(transaction_root, transaction_id)
             if not (
                 (kind == "v1" and home_ids == {"v1"})
-                or (kind == "ollama" and all(re.fullmatch(r"o-[a-e][12]", home_id) for home_id in home_ids))
-                or (kind == "gemini" and len(home_ids) == 1 and all(re.fullmatch(r"[g-pr-t]1", home_id) for home_id in home_ids))
-                or (kind == "codex" and all(re.fullmatch(r"(?:q[123]|v1|o-[a-e][12])", home_id) for home_id in home_ids))
+                or (
+                    kind == "ollama"
+                    and all(
+                        re.fullmatch(r"o-[a-e][12]", home_id) for home_id in home_ids
+                    )
+                )
+                or (
+                    kind == "gemini"
+                    and len(home_ids) == 1
+                    and all(re.fullmatch(r"[g-pr-t]1", home_id) for home_id in home_ids)
+                )
+                or (
+                    kind == "codex"
+                    and all(
+                        re.fullmatch(r"(?:q[123]|v1|o-[a-e][12])", home_id)
+                        for home_id in home_ids
+                    )
+                )
             ):
                 raise AgentError("fleet_recovery_state_invalid")
             return {

@@ -7,6 +7,7 @@ import contextlib
 from datetime import UTC, datetime
 import fcntl
 import json
+from math import ceil
 import os
 import re
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import Any
 from the_hive.runtime_layout import LayoutError, RuntimeLayout
 from the_hive.runtime_process import (
     BOUNDED_PROCESS_CLEANUP_SECONDS,
+    PAIRED_HIVE_DIAGNOSTIC_CLEANUP_SECONDS,
     BoundedProcessError,
     DEFAULT_STDERR_LIMIT,
     DEFAULT_STDOUT_LIMIT,
@@ -116,22 +118,23 @@ _HIVE_STATUS_KEYS = frozenset(
     }
 )
 HIVE_DIAGNOSTIC_TIMEOUT_SECONDS = 45.0
-_PROBE_STARTUP_AND_PUBLISH_SLACK_SECONDS = 5.0
-# Each bounded child owns the shared cleanup allowance from runtime_process.
+_PROBE_STARTUP_AND_PUBLISH_SLACK_SECONDS = 25.0
+# A single bounded child returns both status and doctor.
 # The remaining slack covers only the image wrapper's Python bootstrap, layout
 # validation, lock acquisition and atomic record publication; all diagnostic
 # subprocess time is named separately below.
 RUNTIME_IMAGE_PROBE_PHASE_TIMEOUTS = (
     ("direct_mcp", RUNTIME_STATUS_MCP_TIMEOUT_SECONDS),
     ("direct_mcp_cleanup", BOUNDED_PROCESS_CLEANUP_SECONDS),
-    ("hive_status", HIVE_DIAGNOSTIC_TIMEOUT_SECONDS),
-    ("hive_status_cleanup", BOUNDED_PROCESS_CLEANUP_SECONDS),
-    ("hive_doctor", HIVE_DIAGNOSTIC_TIMEOUT_SECONDS),
-    ("hive_doctor_cleanup", BOUNDED_PROCESS_CLEANUP_SECONDS),
+    ("hive_status", 2 * HIVE_DIAGNOSTIC_TIMEOUT_SECONDS),
+    ("hive_status_cleanup", PAIRED_HIVE_DIAGNOSTIC_CLEANUP_SECONDS),
     ("startup_and_publish", _PROBE_STARTUP_AND_PUBLISH_SLACK_SECONDS),
 )
 RUNTIME_IMAGE_PROBE_TOTAL_TIMEOUT_SECONDS = sum(
     seconds for _phase, seconds in RUNTIME_IMAGE_PROBE_PHASE_TIMEOUTS
+)
+RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS = ceil(
+    RUNTIME_IMAGE_PROBE_TOTAL_TIMEOUT_SECONDS
 )
 _RUNTIME_IMAGE_PROBE_PHASE_LIMITS = dict(RUNTIME_IMAGE_PROBE_PHASE_TIMEOUTS)
 _PROTECTED_HOME_RUNTIME_ARGUMENT = "--protected-home-runtime"
@@ -353,14 +356,23 @@ _SERVICE_CHECK_KEYS = frozenset(
     {"runtime_surface", "configuration", "repository", "principals", "state", "usage"}
 )
 _PROBE_RECORD_V4_KEYS = _PROBE_RECORD_KEYS | {"service_checks", "service_alarm"}
-_HIVE_DOCTOR_KEYS = (_HIVE_STATUS_KEYS - {"schema_version", "counts", "authority"}) | {"healthy"}
+_HIVE_DOCTOR_KEYS = (_HIVE_STATUS_KEYS - {"schema_version", "counts", "authority"}) | {
+    "healthy"
+}
 _RUNTIME_STATUS_KEYS = frozenset({"ok", "metadata", "mcp_surface", "raw_output"})
 _RUNTIME_METADATA_KEYS = frozenset({"ok", "reason_code"})
 _RUNTIME_SURFACE_KEYS = frozenset(
     {"ok", "initialize", "tools_list", "tool_count", "reason_code"}
 )
 _RUNTIME_SURFACE_REASONS = frozenset(
-    {"ok", "metadata_invalid", "mcp_timeout", "mcp_cleanup_timeout", "mcp_unavailable", "mcp_surface_invalid"}
+    {
+        "ok",
+        "metadata_invalid",
+        "mcp_timeout",
+        "mcp_cleanup_timeout",
+        "mcp_unavailable",
+        "mcp_surface_invalid",
+    }
 )
 _RUNTIME_METADATA_REASONS = frozenset({"ok", "metadata_invalid"})
 
@@ -421,7 +433,10 @@ def _valid_runtime_status_shape(value: object) -> bool:
         or metadata["reason_code"] not in _RUNTIME_METADATA_REASONS
         or type(surface) is not dict
         or frozenset(surface) != _RUNTIME_SURFACE_KEYS
-        or any(type(surface.get(key)) is not bool for key in ("ok", "initialize", "tools_list"))
+        or any(
+            type(surface.get(key)) is not bool
+            for key in ("ok", "initialize", "tools_list")
+        )
         or type(surface.get("tool_count")) is not int
         or surface["tool_count"] < 0
         or type(surface.get("reason_code")) is not str
@@ -465,14 +480,23 @@ def _valid_hive_status_shape(value: object) -> bool:
         or frozenset(checks) != {"authority", "repository", "state"}
         or type(checks["authority"]) is not str
         or checks["authority"] not in {"ready", "fail_closed"}
-        or any(type(checks[key]) is not str or checks[key] not in _RUNTIME_STATES for key in ("repository", "state"))
+        or any(
+            type(checks[key]) is not str or checks[key] not in _RUNTIME_STATES
+            for key in ("repository", "state")
+        )
         or type(value.get("authority")) is not str
         or value["authority"] not in {"ready", "fail_closed"}
-        or any(type(value.get(key)) is not str or value[key] not in _RUNTIME_STATES for key in ("repository", "principal", "state"))
+        or any(
+            type(value.get(key)) is not str or value[key] not in _RUNTIME_STATES
+            for key in ("repository", "principal", "state")
+        )
         or type(value.get("pilot")) is not str
         or value["pilot"] not in {"ready", "blocked"}
         or not _valid_reason_codes(reasons)
-        or any(value.get(key) is not None and not _digest(value.get(key)) for key in ("config_digest", "catalog_digest"))
+        or any(
+            value.get(key) is not None and not _digest(value.get(key))
+            for key in ("config_digest", "catalog_digest")
+        )
         or type(value.get("mutation_performed")) is not bool
         or value.get("raw_output") != "not_returned"
         or not _valid_global_pilot_readiness(value.get("global_pilot_readiness"))
@@ -498,12 +522,21 @@ def _valid_hive_doctor_shape(value: object) -> bool:
         or frozenset(checks) != {"authority", "repository", "state"}
         or type(checks["authority"]) is not str
         or checks["authority"] not in {"ready", "fail_closed"}
-        or any(type(checks[key]) is not str or checks[key] not in _RUNTIME_STATES for key in ("repository", "state"))
-        or any(type(value.get(key)) is not str or value[key] not in _RUNTIME_STATES for key in ("repository", "principal", "state"))
+        or any(
+            type(checks[key]) is not str or checks[key] not in _RUNTIME_STATES
+            for key in ("repository", "state")
+        )
+        or any(
+            type(value.get(key)) is not str or value[key] not in _RUNTIME_STATES
+            for key in ("repository", "principal", "state")
+        )
         or type(value.get("pilot")) is not str
         or value["pilot"] not in {"ready", "blocked"}
         or not _valid_reason_codes(reasons)
-        or any(value.get(key) is not None and not _digest(value.get(key)) for key in ("config_digest", "catalog_digest"))
+        or any(
+            value.get(key) is not None and not _digest(value.get(key))
+            for key in ("config_digest", "catalog_digest")
+        )
         or type(value.get("mutation_performed")) is not bool
         or value.get("raw_output") != "not_returned"
         or not _valid_global_pilot_readiness(value.get("global_pilot_readiness"))
@@ -514,7 +547,12 @@ def _valid_hive_doctor_shape(value: object) -> bool:
         for key in ("authority", "pilot", "state", "repository", "principal")
     )
     return (
-        checks == {"authority": checks["authority"], "repository": value["repository"], "state": value["state"]}
+        checks
+        == {
+            "authority": checks["authority"],
+            "repository": value["repository"],
+            "state": value["state"],
+        }
         and value["healthy"] is expected_healthy
     )
 
@@ -650,7 +688,6 @@ def _valid_probe_record_v3(payload: object) -> bool:
     return observed.tzinfo is not None and observed.utcoffset() is not None
 
 
-
 def _valid_probe_record_v4(payload: object) -> bool:
     if not isinstance(payload, Mapping) or frozenset(payload) != _PROBE_RECORD_V4_KEYS:
         return False
@@ -718,7 +755,9 @@ def _service_spawn_readiness(payload: Mapping[str, Any]) -> str:
     failed_checks = {
         name for name, ready in payload["service_checks"].items() if ready is not True
     }
-    if failed_checks == {"usage"} and payload["global_pilot_readiness"]["reason_codes"] in (
+    if failed_checks == {"usage"} and payload["global_pilot_readiness"][
+        "reason_codes"
+    ] in (
         ["model_capability_missing"],
         ["model_capability_stale"],
     ):
@@ -734,15 +773,34 @@ def probe_spawn_gate(
     now: datetime | Callable[[], datetime] | None = None,
 ) -> dict[str, object]:
     """Accept only fresh, complete service-green v4; keep v3 as legacy HOLD."""
-    if not isinstance(payload, Mapping) or type(payload.get("schema_version")) is not int:
-        return {"allowed": False, "reason_code": "probe_ambiguous", "raw_output": "not_returned"}
+    if (
+        not isinstance(payload, Mapping)
+        or type(payload.get("schema_version")) is not int
+    ):
+        return {
+            "allowed": False,
+            "reason_code": "probe_ambiguous",
+            "raw_output": "not_returned",
+        }
     if payload.get("schema_version") == 3:
-        return {"allowed": False, "reason_code": "probe_schema_legacy", "raw_output": "not_returned"}
+        return {
+            "allowed": False,
+            "reason_code": "probe_schema_legacy",
+            "raw_output": "not_returned",
+        }
     if payload.get("schema_version") != 4 or not _valid_probe_record_v4(payload):
-        return {"allowed": False, "reason_code": "probe_red", "raw_output": "not_returned"}
+        return {
+            "allowed": False,
+            "reason_code": "probe_red",
+            "raw_output": "not_returned",
+        }
     readiness = _service_spawn_readiness(payload)
     if readiness == "probe_red":
-        return {"allowed": False, "reason_code": "probe_red", "raw_output": "not_returned"}
+        return {
+            "allowed": False,
+            "reason_code": "probe_red",
+            "raw_output": "not_returned",
+        }
     checked_at = payload.get("checked_at")
     if not isinstance(checked_at, str) or not 1 <= len(checked_at) <= 40:
         return {
@@ -824,7 +882,12 @@ def _read_private_probe_state(path: Path) -> Mapping[str, Any]:
         raise ValueError("probe_state_invalid")
     try:
         payload = _strict_json_loads(raw.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, ValueError) as exc:
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        RecursionError,
+        ValueError,
+    ) as exc:
         raise ValueError("probe_state_invalid") from exc
     if not isinstance(payload, Mapping):
         raise ValueError("probe_state_invalid")
@@ -1083,9 +1146,10 @@ def _probe_alarm_owner(layout: RuntimeLayout) -> dict[str, str] | None:
     return candidates[0] if len(candidates) == 1 else None
 
 
-
 def _shape_command_result(
-    value: dict[str, Any], command_ready: bool, diagnostic: dict[str, object],
+    value: dict[str, Any],
+    command_ready: bool,
+    diagnostic: dict[str, object],
     validator: Callable[[object], bool],
 ) -> tuple[dict[str, Any], bool, dict[str, object]]:
     try:
@@ -1094,11 +1158,15 @@ def _shape_command_result(
         shape_valid = False
     if not command_ready or shape_valid:
         return value, command_ready, diagnostic
-    return (value, False, {
-        "code": "command_output_invalid",
-        "exit_code": diagnostic.get("exit_code"),
-        "stderr": diagnostic.get("stderr", _not_returned_stderr()),
-    })
+    return (
+        value,
+        False,
+        {
+            "code": "command_output_invalid",
+            "exit_code": diagnostic.get("exit_code"),
+            "stderr": diagnostic.get("stderr", _not_returned_stderr()),
+        },
+    )
 
 
 def _probe_alarm_for_checks(
@@ -1114,13 +1182,19 @@ def _probe_alarm_for_checks(
         "owner": owner,
     }
 
+
 def _probe_alarm_payload(
     result: Mapping[str, object], *, owner: dict[str, str] | None
 ) -> dict[str, object]:
     """Embed the durable Hive-wide alarm in the spawn-gated health record."""
     checks = result.get("checks")
     if not isinstance(checks, Mapping):
-        return {"scope": "hive", "status": "active", "reason_codes": ["probe_result_invalid"], "owner": owner}
+        return {
+            "scope": "hive",
+            "status": "active",
+            "reason_codes": ["probe_result_invalid"],
+            "owner": owner,
+        }
     return _probe_alarm_for_checks(checks, owner=owner)
 
 
@@ -1176,7 +1250,9 @@ def publish_lifecycle_failure(
     }
     owner = _probe_alarm_owner(layout) if layout is not None else None
     result["alarm"] = _probe_alarm_payload(result, owner=owner)
-    result["service_alarm"] = _probe_alarm_for_checks(result["service_checks"], owner=owner)
+    result["service_alarm"] = _probe_alarm_for_checks(
+        result["service_checks"], owner=owner
+    )
     state_file = state_directory / STATE_FILE_NAME
     with _probe_gate_lock(state_file, exclusive=True, create=True):
         _atomic_write(state_file, result)
@@ -1252,7 +1328,7 @@ def _run_json(
             [os.fspath(command), *arguments],
             cwd=command.parent.parent,
             home=Path.home(),
-            timeout_seconds=HIVE_DIAGNOSTIC_TIMEOUT_SECONDS,
+            timeout_seconds=_RUNTIME_IMAGE_PROBE_PHASE_LIMITS[phase],
             stdout_limit=DEFAULT_STDOUT_LIMIT,
             stderr_limit=DEFAULT_STDERR_LIMIT,
             runtime_layout=layout,
@@ -1506,9 +1582,15 @@ def run_probe(
             hive, doctor = pair["status"], pair["doctor"]
         else:
             hive, doctor = {}, {}
-    runtime, runtime_command, runtime_diagnostic = _shape_command_result(runtime, runtime_command, runtime_diagnostic, _valid_runtime_status_shape)
-    hive, hive_command, hive_diagnostic = _shape_command_result(hive, hive_command, hive_diagnostic, _valid_hive_status_shape)
-    doctor, doctor_command, doctor_diagnostic = _shape_command_result(doctor, doctor_command, doctor_diagnostic, _valid_hive_doctor_shape)
+    runtime, runtime_command, runtime_diagnostic = _shape_command_result(
+        runtime, runtime_command, runtime_diagnostic, _valid_runtime_status_shape
+    )
+    hive, hive_command, hive_diagnostic = _shape_command_result(
+        hive, hive_command, hive_diagnostic, _valid_hive_status_shape
+    )
+    doctor, doctor_command, doctor_diagnostic = _shape_command_result(
+        doctor, doctor_command, doctor_diagnostic, _valid_hive_doctor_shape
+    )
     result = evaluate(runtime, hive, doctor)
     result["service_checks"] = _service_check_values(
         runtime, hive, doctor, result["global_pilot_readiness"]
@@ -1540,7 +1622,9 @@ def run_probe(
         }
     )
     result["alarm"] = _probe_alarm_payload(result, owner=owner)
-    result["service_alarm"] = _probe_alarm_for_checks(result["service_checks"], owner=owner)
+    result["service_alarm"] = _probe_alarm_for_checks(
+        result["service_checks"], owner=owner
+    )
     state_file = state_directory / STATE_FILE_NAME
     with _probe_gate_lock(state_file, exclusive=True, create=True):
         _atomic_write(state_file, result)
@@ -1589,24 +1673,30 @@ def main(arguments: Sequence[str] | None = None) -> int:
             sort_keys=True,
         )
     )
-    service_checks = result.get("service_checks")
-    commands = result.get("commands")
-    diagnostics = result.get("diagnostics")
-    service_alarm = result.get("service_alarm")
-    if (
-        not isinstance(service_checks, Mapping)
-        or frozenset(service_checks) != _SERVICE_CHECK_KEYS
-        or any(value is not True for value in service_checks.values())
-        or not isinstance(commands, Mapping)
-        or frozenset(commands) != _PROBE_COMMAND_KEYS
-        or any(value is not True for value in commands.values())
-        or not isinstance(diagnostics, Mapping)
-        or any(not _valid_diagnostic(diagnostics[name], command_ready=True) for name in _PROBE_COMMAND_KEYS)
-        or not isinstance(service_alarm, Mapping)
-        or service_alarm.get("status") != "cleared"
-    ):
-        failed = sorted(name for name, ready in (service_checks.items() if isinstance(service_checks, Mapping) else ()) if ready is not True)
-        print("hive_hourly_probe_red failed_service_checks=" + ",".join(failed), file=sys.stderr, flush=True)
+    readiness = (
+        _service_spawn_readiness(result)
+        if result.get("schema_version") == 4 and valid_probe_record(result)
+        else "probe_red"
+    )
+    if readiness == "probe_model_evidence_required":
+        print(
+            "hive_hourly_probe_waiting_for_model_evidence", file=sys.stderr, flush=True
+        )
+        return 1
+    elif readiness != "probe_ready":
+        service_checks = result.get("service_checks")
+        failed = sorted(
+            name
+            for name, ready in (
+                service_checks.items() if isinstance(service_checks, Mapping) else ()
+            )
+            if ready is not True
+        )
+        print(
+            "hive_hourly_probe_red failed_service_checks=" + ",".join(failed),
+            file=sys.stderr,
+            flush=True,
+        )
         return 1
     return 0
 

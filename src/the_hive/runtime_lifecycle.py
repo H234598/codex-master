@@ -35,6 +35,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from typing import cast
 
+from the_hive.hive.hourly_probe import RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS
 from the_hive.runtime_process import BoundedProcessError, run_bounded
 
 
@@ -78,7 +79,7 @@ _PLUGIN_EFFECT_RECEIPT = "plugin-release-effect-receipt-v1.json"
 _OWNER_RECEIPT_FRESHNESS_NS = 3_600 * 1_000_000_000
 _OBSERVATION_NAME = "runtime-lifecycle-probe-observation.json"
 _MAX_OBSERVATION_BYTES = 4096
-_PROBE_OBSERVATION_SECONDS = 120.0
+_PROBE_OBSERVATION_SECONDS = RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS + 20
 _PROBE_OUTPUT_BYTES = 16 * 1024
 _CANARY_UNIT_PREFIX = "the-hive-runtime-canary-"
 _CANARY_RUNTIME_ROOT_NAME = "the-hive-runtime-canary"
@@ -99,7 +100,7 @@ _CANARY_QUALIFICATION_CRITERIA = frozenset(
 _CANONICAL_CODEX_WRAPPER = Path("/usr/local/bin/codex")
 _CANARY_RUN_PREFIX = "run-"
 _CANARY_MANAGER_START_SECONDS = 15.0
-_CANARY_RESULT_SECONDS = 112.0
+_CANARY_RESULT_SECONDS = RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS + 5
 _CANARY_CLEANUP_SECONDS = 5.0
 _CANARY_CLIENT_COMMAND_SECONDS = 10.0
 _CANARY_CLIENT_OUTPUT_BYTES = 16 * 1024
@@ -192,7 +193,9 @@ _PRODUCER_CONSUMER_CONTRACT = {
     "_PRODUCER_SOURCE_MANIFEST_SHA256": "6484bbb4b53aebeb0cf7f20bb55568197cec051fc7ce24920149b43873b3b320",
     "_PRODUCER_RELEASE_ID": "0.6.542-6484bbb4b53aebeb",
 }
-_PREVIOUS_CONSUMER_SHA256 = "42e59259b6314f346109ed7e52d59538a7640d3970fb0d3209d1128b706de605"
+_PREVIOUS_CONSUMER_SHA256 = (
+    "42e59259b6314f346109ed7e52d59538a7640d3970fb0d3209d1128b706de605"
+)
 
 Systemctl = Callable[[tuple[str, ...]], Mapping[str, str]]
 SystemdRun = Callable[[tuple[str, ...]], Mapping[str, str]]
@@ -9548,7 +9551,10 @@ def _d296_and_v2_accepted() -> bool:
     """Verify coverage and policy in the producer's bound V2 owner records."""
 
     try:
-        from the_hive.selection.model_policy import GPT_MODEL_FAMILIES, is_disallowed_model
+        from the_hive.selection.model_policy import (
+            GPT_MODEL_FAMILIES,
+            is_disallowed_model,
+        )
         from the_hive.usage_snapshot import read_usage_evidence_v2
 
         evidence = read_usage_evidence_v2()

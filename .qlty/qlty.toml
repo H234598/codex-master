@@ -231,6 +231,27 @@ config_files = [".bandit", ".bandit.yaml"]
 [plugins.definitions.bandit.drivers.lint]
 script = "bandit --exit-zero --ini .bandit --configfile .bandit.yaml --format json --output ${tmpfile} ${target}"
 
+# Under load large Python batches can exceed the upstream ten-minute limit.
+# Keep the upstream result formats, batching, and exit codes for both versions.
+[[plugins.definitions.radarlint-python.drivers.lint.version]]
+version_matcher = "<2.0.0"
+script = "java -jar ${linter}/radarlint.jar python ${target}"
+output_format = "radarlint"
+output_missing = "parse"
+batch = true
+cache_results = true
+success_codes = [0]
+timeout = 1200
+
+[[plugins.definitions.radarlint-python.drivers.lint.version]]
+version_matcher = ">=2.0.0"
+script = "java -jar ${linter}/radarlint.jar python ${target}"
+output_format = "sarif"
+batch = true
+cache_results = true
+success_codes = [0, 1]
+timeout = 1200
+
 # This root-target driver walks beyond Qlty's selected files. MyPy writes
 # temporary cache files concurrently; they are generated, ignored inputs.
 [plugins.definitions.trivy.drivers.config]

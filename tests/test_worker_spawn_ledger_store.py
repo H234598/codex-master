@@ -17,8 +17,14 @@ from the_hive import fleet_v1_boot_owner, worker_spawn_ledger
 from the_hive.dynamic_teamlead_a3_registry import RootFleetV2RegistryStore
 from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.fleet_registry import (
-    AuthKind, FleetAccountV2, FleetSnapshot, LimitState, Provider, SecretState,
-    fleet_document, worker_registry_row_digest,
+    AuthKind,
+    FleetAccountV2,
+    FleetSnapshot,
+    LimitState,
+    Provider,
+    SecretState,
+    fleet_document,
+    worker_registry_row_digest,
 )
 from the_hive.fleet_registry_v2_migration import _canonical_bytes
 from the_hive.hive.state import HiveStateStore
@@ -41,6 +47,7 @@ from the_hive.worker_spawn_ledger_store import (
 
 _LOCK = ".hive-state.lock"
 _LEDGER = "worker-spawn-ledger.json"
+_SPAWN_READY_TIMEOUT_SECONDS = 90
 
 
 def _write_private(path: Path, payload: bytes) -> None:
@@ -221,7 +228,7 @@ def _race_process(root, name, barrier, results):
     store = _store(root)
     state = store.read()
     ticket = _requested(_build_harness().ticket, name)
-    barrier.wait(timeout=10)
+    barrier.wait(timeout=_SPAWN_READY_TIMEOUT_SECONDS)
     committed = store.compare_and_swap(
         state.state_revision, _next(state, tickets=(ticket,))
     )
@@ -230,7 +237,7 @@ def _race_process(root, name, barrier, results):
 
 def test_two_separate_processes_race_one_exact_cas(state_root):
     context = multiprocessing.get_context("spawn")
-    barrier = context.Barrier(2)
+    barrier = context.Barrier(3)
     results = context.Queue()
     children = [
         context.Process(target=_race_process, args=(state_root, name, barrier, results))
@@ -239,6 +246,8 @@ def test_two_separate_processes_race_one_exact_cas(state_root):
     try:
         for child in children:
             child.start()
+        # Both interpreters must read the same revision before the CAS result timeout starts.
+        barrier.wait(timeout=_SPAWN_READY_TIMEOUT_SECONDS)
         observed = [results.get(timeout=15), results.get(timeout=15)]
         for child in children:
             child.join(timeout=10)
@@ -469,13 +478,19 @@ def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_ro
     tickets = tuple(worker.ticket for worker in workers)
     initial = replace(
         first.backend.read(),
-        state_revision=LedgerRevision(sum(ticket.ledger_revision.value for ticket in tickets)),
+        state_revision=LedgerRevision(
+            sum(ticket.ledger_revision.value for ticket in tickets)
+        ),
         tickets=tickets,
     )
     _write_private(state_root / _LEDGER, _encode_state(initial))
-    _write_private(state_root / "registry.json", _canonical_bytes(first.registry.snapshot))
+    _write_private(
+        state_root / "registry.json", _canonical_bytes(first.registry.snapshot)
+    )
     state = _store(state_root)
-    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    registry = RootFleetV2RegistryStore(
+        state_root, expected_lock_identity=_identity(state_root / _LOCK)
+    )
 
     def coordinate(worker):
         ticket = worker.ledger.read(worker.ticket.request_id)
@@ -493,19 +508,25 @@ def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_ro
         worker.ledger = _ledger_on(state, worker)
         worker.registry_port = worker.module._DynamicWorkerRegistryPortV1(
             read_snapshot=registry.load,
-            compare_and_swap=commit_then_lose_ack if worker is first else registry.commit_snapshot,
+            compare_and_swap=commit_then_lose_ack
+            if worker is first
+            else registry.commit_snapshot,
         )
         worker.port = worker.restart_port()
 
     receipt = coordinate(first)
     assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
-        first.port.principal_id, second.port.principal_id,
+        first.port.principal_id,
+        second.port.principal_id,
     )
     assert first.port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
     assert tuple(row.principal_id for row in registry.load().runtime_principals) == (
-        second.port.principal_id, third.port.principal_id,
+        second.port.principal_id,
+        third.port.principal_id,
     )
-    assert {ticket.request_id: ticket.phase for ticket in _store(state_root).read().tickets} == {
+    assert {
+        ticket.request_id: ticket.phase for ticket in _store(state_root).read().tickets
+    } == {
         first.ticket.request_id: SpawnPhase.ROLLED_BACK,
         second.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
         third.ticket.request_id: SpawnPhase.REGISTRY_RESERVED,
@@ -513,20 +534,32 @@ def test_durable_worker_registry_recovers_lost_acks_across_pool_updates(state_ro
 
 
 @pytest.mark.parametrize(
-    "grant_outcome", [
-        "confirmed", "lost_acknowledgement", "store_error_before_write", "registry_drift",
-        "revoked_lease", "expired_lease", "revoked_during_grant", "prepare_denied",
+    "grant_outcome",
+    [
+        "confirmed",
+        "lost_acknowledgement",
+        "store_error_before_write",
+        "registry_drift",
+        "revoked_lease",
+        "expired_lease",
+        "revoked_during_grant",
+        "prepare_denied",
     ],
 )
 def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
-    state_root, monkeypatch, grant_outcome,
+    state_root,
+    monkeypatch,
+    grant_outcome,
 ):
     harness = _durable_harness(state_root)
     original = harness.registry.snapshot
     _write_private(
-        state_root / "registry.json", json.dumps(fleet_document(harness.registry.snapshot)).encode(),
+        state_root / "registry.json",
+        json.dumps(fleet_document(harness.registry.snapshot)).encode(),
     )
-    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    registry = RootFleetV2RegistryStore(
+        state_root, expected_lock_identity=_identity(state_root / _LOCK)
+    )
     harness.registry_port = harness.module._DynamicWorkerRegistryPortV1(
         read_snapshot=registry.load,
         compare_and_swap=registry.commit_snapshot,
@@ -545,24 +578,39 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         selected_sha256 = sha256(_canonical_bytes(original)).hexdigest()
 
         def verify_regular_pool(snapshot):
-            with registry._state.existing_pinned_locked(registry._lock_identity, nonblocking=True):
+            with registry._state.existing_pinned_locked(
+                registry._lock_identity, nonblocking=True
+            ):
                 return fleet_v1_boot_owner._regular_pool_snapshot(
-                    registry, _canonical_bytes(snapshot), selected_sha256,
+                    registry,
+                    _canonical_bytes(snapshot),
+                    selected_sha256,
                     lambda: FleetSnapshot(1, original.generation - 1, (), ()),
                     error_code="root_review_assignment_unavailable",
                 )
 
         assert verify_regular_pool(reserved) == reserved
         unselected_account = FleetAccountV2(
-            "new-account", "New account", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
-            SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+            "new-account",
+            "New account",
+            Provider.OPENAI_CHATGPT,
+            AuthKind.CHATGPT_SESSION,
+            SecretState.CONFIGURED,
+            LimitState.READY,
+            True,
+            None,
+            None,
+            None,
             credential_binding_id="hmac-sha256:" + "f" * 64,
         )
         for unauthorized in (
             replace(reserved, runtime_principals=(replace(worker, enabled=False),)),
             replace(reserved, accounts=(unselected_account,)),
         ):
-            with pytest.raises(fleet_v1_boot_owner.root.RootSystemBusError, match="root_review_assignment_unavailable"):
+            with pytest.raises(
+                fleet_v1_boot_owner.root.RootSystemBusError,
+                match="root_review_assignment_unavailable",
+            ):
                 verify_regular_pool(unauthorized)
 
     calls = []
@@ -577,24 +625,45 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
         def fail_before_grant_write(relative_path, raw):
             candidate = json.loads(raw)
-            if candidate["tickets"][0]["phase"] == "START_GRANTED" and not candidate["failure_journals"]:
+            if (
+                candidate["tickets"][0]["phase"] == "START_GRANTED"
+                and not candidate["failure_journals"]
+            ):
                 raise OSError("the store failed before publishing the durable grant")
             return replace_private_bytes(relative_path, raw)
 
-        monkeypatch.setattr(harness.backend._state, "replace_private_bytes", fail_before_grant_write)
-    elif grant_outcome in {"lost_acknowledgement", "registry_drift", "revoked_during_grant"}:
+        monkeypatch.setattr(
+            harness.backend._state, "replace_private_bytes", fail_before_grant_write
+        )
+    elif grant_outcome in {
+        "lost_acknowledgement",
+        "registry_drift",
+        "revoked_during_grant",
+    }:
         compare_and_swap = harness.backend.compare_and_swap
 
         def intervene_at_grant(revision, replacement):
             committed = compare_and_swap(revision, replacement)
-            if committed and replacement.tickets[0].phase is SpawnPhase.START_GRANTED and not replacement.failure_journals:
+            if (
+                committed
+                and replacement.tickets[0].phase is SpawnPhase.START_GRANTED
+                and not replacement.failure_journals
+            ):
                 if grant_outcome == "lost_acknowledgement":
-                    raise OSError("the acknowledgement was lost after the durable write")
+                    raise OSError(
+                        "the acknowledgement was lost after the durable write"
+                    )
                 if grant_outcome == "revoked_during_grant":
-                    harness.allocator.revoke(receipt._attempt.lease_binding.lease, "revoked during grant")
+                    harness.allocator.revoke(
+                        receipt._attempt.lease_binding.lease, "revoked during grant"
+                    )
                 else:
                     registry.commit_snapshot(
-                        replace(reserved, generation=reserved.generation + 1, runtime_principals=()),
+                        replace(
+                            reserved,
+                            generation=reserved.generation + 1,
+                            runtime_principals=(),
+                        ),
                         expected_generation=reserved.generation,
                     )
             return committed
@@ -609,7 +678,10 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
 
     def replay():
         return start_reserved_worker(
-            port, receipt, prepare=unexpected_prepare, execute=unexpected_start,
+            port,
+            receipt,
+            prepare=unexpected_prepare,
+            execute=unexpected_start,
         )
 
     def prepare(bound):
@@ -621,6 +693,7 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         if grant_outcome == "revoked_lease":
             harness.allocator.revoke(lease, "test revocation during preparation")
         if grant_outcome == "expired_lease":
+
             class ExpiredClock(datetime):
                 @classmethod
                 def now(cls, tz=None):
@@ -648,10 +721,15 @@ def test_durable_worker_start_binds_the_grant_and_running_to_the_receipt(
         port.compensate_not_started(receipt)
     expected_registry = (
         replace(reserved, generation=reserved.generation + 1, runtime_principals=())
-        if grant_outcome in {"registry_drift", "prepare_denied"} else reserved
+        if grant_outcome in {"registry_drift", "prepare_denied"}
+        else reserved
     )
     assert registry.load() == expected_registry
-    released = grant_outcome in {"revoked_lease", "revoked_during_grant", "prepare_denied"}
+    released = grant_outcome in {
+        "revoked_lease",
+        "revoked_during_grant",
+        "prepare_denied",
+    }
     assert harness.adapter.releases == int(released)
 
 

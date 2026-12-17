@@ -1,8 +1,10 @@
-"""Run one prepared Queen resume under the Root operator's lifetime."""
+"""Run one prepared Queen under the Root operator's lifetime."""
 
 from __future__ import annotations
 
-from contextlib import ExitStack
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, nullcontext
+from datetime import UTC, datetime, timedelta
 import grp
 import json
 import os
@@ -13,21 +15,31 @@ import secrets
 import signal
 import stat
 import subprocess
+import sys
 import time
 import tomllib
+from uuid import UUID
 
 from the_hive.codex_usage_credential_authority import (
     CodexUsageCredentialAuthority,
     _OpenAIProfileQualificationInput,
 )
+from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity
 from the_hive.native_mcp_relay import ROOT_MCP_SOCKET
-from the_hive.queen_role import grant_queen_process_role
+from the_hive.queen_role import (
+    QUEEN_START_ENV,
+    grant_queen_process_role,
+    hold_queen_principal,
+)
 from the_hive.queen_runtime import (
     DEFAULT_QUEEN_HOME_ROOT,
     QueenRuntimeError,
     QueenRuntimeHome,
     QueenRuntimeHomeManager,
+    QueenResumeSource,
+    _read_private_json,
+    queen_runtime_fence,
 )
 from the_hive.selection.model_policy import ModelDefinition, gpt_model_family
 
@@ -44,7 +56,8 @@ if ctypes.CDLL(None).prctl(1, signal.SIGTERM, 0, 0, 0) != 0 or os.getppid() != o
 os.kill(os.getpid(), signal.SIGSTOP)
 executable = int(sys.argv[2])
 os.set_inheritable(executable, False)
-os.execve(executable, sys.argv[3:], os.environ)
+os.chdir(sys.argv[3])
+os.execve(executable, sys.argv[4:], os.environ)
 """
 
 
@@ -52,22 +65,36 @@ _QUEEN_HOME_CONFIG = b'cli_auth_credentials_store = "file"\n'
 
 
 def _queen_relay_overrides(
-    release_root: Path, generation: str, manifest: str, execution_home: Path,
+    release_root: Path,
+    generation: str,
+    manifest: str,
+    execution_home: Path,
 ) -> list[str]:
-    if (not release_root.is_absolute() or not execution_home.is_absolute()
-            or re.fullmatch(r"[0-9a-f]{40}", generation) is None
-            or re.fullmatch(r"sha256:[0-9a-f]{64}", manifest) is None):
+    if (
+        not release_root.is_absolute()
+        or not execution_home.is_absolute()
+        or re.fullmatch(r"[0-9a-f]{40}", generation) is None
+        or re.fullmatch(r"sha256:[0-9a-f]{64}", manifest) is None
+    ):
         raise QueenRuntimeError("queen_runtime_release_invalid")
     wrapper = release_root / "generations" / generation / "bin/the-hive-mcp"
     arguments = [str(release_root), generation, manifest, "--native-supervised-mcp"]
+    tool_timeout_seconds = _REGULAR_REQUEST_BUDGET_NS // 10**9 + 15
     return [
-        "-c", f"mcp_servers.the_hive.command={json.dumps(str(wrapper), ensure_ascii=False)}",
-        "-c", f"mcp_servers.the_hive.args={json.dumps(arguments, ensure_ascii=False)}",
-        "-c", f"mcp_servers.the_hive.env.CODEX_HOME={json.dumps(str(execution_home), ensure_ascii=False)}",
+        "-c",
+        f"mcp_servers.the_hive.command={json.dumps(str(wrapper), ensure_ascii=False)}",
+        "-c",
+        f"mcp_servers.the_hive.args={json.dumps(arguments, ensure_ascii=False)}",
+        "-c",
+        f"mcp_servers.the_hive.env.CODEX_HOME={json.dumps(str(execution_home), ensure_ascii=False)}",
+        "-c",
+        f"mcp_servers.the_hive.tool_timeout_sec={tool_timeout_seconds}",
     ]
 
 
-def _queen_working_root_arguments(cwd: Path, registered_root: Path, *, trust: bool) -> list[str]:
+def _queen_working_root_arguments(
+    cwd: Path, registered_root: Path, *, trust: bool
+) -> list[str]:
     arguments = ["--cd", str(cwd)]
     if trust:
         if cwd != registered_root or cwd.resolve(strict=True) != cwd:
@@ -78,14 +105,25 @@ def _queen_working_root_arguments(cwd: Path, registered_root: Path, *, trust: bo
 
 
 def _ensure_configuration(
-    home_fd: int, config: bytes, uid: int, gid: int, *, trusted_project: Path | None = None,
+    home_fd: int,
+    config: bytes,
+    uid: int,
+    gid: int,
+    *,
+    trusted_project: Path | None = None,
 ) -> None:
     try:
-        _verify_configuration(home_fd, config, uid, gid, trusted_project=trusted_project)
+        _verify_configuration(
+            home_fd, config, uid, gid, trusted_project=trusted_project
+        )
     except FileNotFoundError:
         temporary = f".queen-config-{secrets.token_hex(16)}.tmp"
-        descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-                             0o600, dir_fd=home_fd)
+        descriptor = os.open(
+            temporary,
+            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+            0o600,
+            dir_fd=home_fd,
+        )
         try:
             os.fchown(descriptor, uid, gid)
             os.fchmod(descriptor, 0o600)
@@ -93,8 +131,13 @@ def _ensure_configuration(
                 raise QueenRuntimeError("queen_runtime_configuration_unavailable")
             os.fsync(descriptor)
             try:
-                os.link(temporary, "config.toml", src_dir_fd=home_fd, dst_dir_fd=home_fd,
-                        follow_symlinks=False)
+                os.link(
+                    temporary,
+                    "config.toml",
+                    src_dir_fd=home_fd,
+                    dst_dir_fd=home_fd,
+                    follow_symlinks=False,
+                )
             except FileExistsError:
                 pass
         finally:
@@ -103,18 +146,31 @@ def _ensure_configuration(
                 os.fsync(home_fd)
             finally:
                 os.close(descriptor)
-        _verify_configuration(home_fd, config, uid, gid, trusted_project=trusted_project)
+        _verify_configuration(
+            home_fd, config, uid, gid, trusted_project=trusted_project
+        )
 
 
 def _verify_configuration(
-    home_fd: int, config: bytes, uid: int, gid: int, *, trusted_project: Path | None,
+    home_fd: int,
+    config: bytes,
+    uid: int,
+    gid: int,
+    *,
+    trusted_project: Path | None,
 ) -> None:
-    descriptor = os.open("config.toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd)
+    descriptor = os.open(
+        "config.toml", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=home_fd
+    )
     try:
         info = os.fstat(descriptor)
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) != (uid, gid, 0o600)
-                or not 0 < info.st_size <= 4096):
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_nlink != 1
+            or (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode))
+            != (uid, gid, 0o600)
+            or not 0 < info.st_size <= 4096
+        ):
             raise QueenRuntimeError("queen_runtime_configuration_changed")
         observed = os.read(descriptor, 4097)
         if observed == config:
@@ -129,13 +185,20 @@ def _verify_configuration(
         if parsed.get("service_tier") == "default":
             del parsed["service_tier"]
         valid_tui = tui is None or (
-            isinstance(tui, dict) and tui.keys() == {"screen_reader_detection_done"}
+            isinstance(tui, dict)
+            and tui.keys() == {"screen_reader_detection_done"}
             and type(tui["screen_reader_detection_done"]) is bool
         )
         valid_projects = projects is None or (
-            trusted_project is not None and projects == {str(trusted_project): {"trust_level": "trusted"}}
+            trusted_project is not None
+            and projects == {str(trusted_project): {"trust_level": "trusted"}}
         )
-        if len(observed) != info.st_size or parsed != expected or not valid_tui or not valid_projects:
+        if (
+            len(observed) != info.st_size
+            or parsed != expected
+            or not valid_tui
+            or not valid_projects
+        ):
             raise QueenRuntimeError("queen_runtime_configuration_changed")
     finally:
         os.close(descriptor)
@@ -160,7 +223,9 @@ def _retire_child(child: subprocess.Popen[bytes]) -> None:
         child.wait()
 
 
-def _await_executable(child: subprocess.Popen[bytes], executable: os.stat_result) -> None:
+def _await_executable(
+    child: subprocess.Popen[bytes], executable: os.stat_result
+) -> None:
     process_executable = Path(f"/proc/{child.pid}/exe")
     deadline = time.monotonic() + 5.0
     while child.poll() is None and time.monotonic() < deadline:
@@ -184,7 +249,38 @@ def _await_terminal_waiter(child: subprocess.Popen[bytes]) -> None:
     raise QueenRuntimeError("queen_resume_terminal_unconfirmed")
 
 
-def supervise_queen_resume(
+def _require_resume_quiescent(source: QueenResumeSource, uid: int) -> None:
+    """Reject an existing CLI using the same session or transcript, including aliases."""
+    source.revalidate(owner_uid=uid)
+    identity = (source.path.stat().st_dev, source.inode)
+    for process in Path("/proc").iterdir():
+        if not process.name.isdecimal():
+            continue
+        try:
+            if process.stat().st_uid != uid or not (
+                process / "comm"
+            ).read_text().lower().startswith("codex"):
+                continue
+            with (process / "cmdline").open("rb") as command:
+                argv = command.read(1024 * 1024 + 1)
+            if len(argv) > 1024 * 1024 or source.session_id.encode() in argv.split(
+                b"\0"
+            ):
+                raise QueenRuntimeError("queen_launch_session_already_active")
+            for descriptor in (process / "fd").iterdir():
+                try:
+                    info = descriptor.stat()
+                except FileNotFoundError:
+                    continue
+                if (info.st_dev, info.st_ino) == identity:
+                    raise QueenRuntimeError("queen_launch_session_already_active")
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+        except PermissionError as error:
+            raise QueenRuntimeError("queen_resume_process_scope_unconfirmed") from error
+
+
+def supervise_prepared_queen(
     runtime: QueenRuntimeHome,
     authority: CodexUsageCredentialAuthority,
     qualification: _OpenAIProfileQualificationInput,
@@ -200,84 +296,446 @@ def supervise_queen_resume(
     reasoning: str,
     home_manager: QueenRuntimeHomeManager | None = None,
     trust_working_root: bool = False,
+    owned_resume: QueenResumeSource | None = None,
+    release_guard: Callable[[], AbstractContextManager[object]] = nullcontext,
 ) -> int:
     """Keep the chosen credential and role alive until the exact Codex process exits."""
-    if (os.geteuid() != 0 or runtime.resume_source is None or runtime.profile_id != qualification.profile_id
-            or runtime.path != DEFAULT_QUEEN_HOME_ROOT / f"Queen{runtime.ordinal}"):
+    if (
+        os.geteuid() != 0
+        or runtime.profile_id != qualification.profile_id
+        or runtime.path != DEFAULT_QUEEN_HOME_ROOT / f"Queen{runtime.ordinal}"
+    ):
         raise QueenRuntimeError("queen_resume_owner_unconfirmed")
-    if (not model.enabled or model.provider != "openai"
-            or gpt_model_family(model.model_id) not in {"luna", "sol"}
-            or reasoning not in model.reasoning_levels
-            or (model.model_id == "gpt-6.1-sol" and reasoning == "max")):
+    if (
+        not model.enabled
+        or model.provider != "openai"
+        or gpt_model_family(model.model_id) not in {"luna", "sol"}
+        or reasoning not in model.reasoning_levels
+        or (model.model_id == "gpt-6.1-sol" and reasoning == "max")
+    ):
         raise QueenRuntimeError("queen_resume_model_policy_denied")
     endpoint = ROOT_MCP_SOCKET.lstat()
     if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0:
         raise QueenRuntimeError("queen_resume_native_mcp_unavailable")
     relay_overrides = _queen_relay_overrides(
-        release_root, release_generation, release_manifest, runtime.codex_home,
+        release_root,
+        release_generation,
+        release_manifest,
+        runtime.codex_home,
     )
     broker_gid = grp.getgrnam("the-hive-broker").gr_gid
     with ExitStack() as owner:
-        home_fd = os.open(runtime.codex_home, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+        home_fd = os.open(
+            runtime.codex_home,
+            os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC,
+        )
         owner.callback(os.close, home_fd)
         info = os.fstat(home_fd)
         identity = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
         account = pwd.getpwuid(info.st_uid)
-        if (info.st_uid == 0 or info.st_gid != account.pw_gid or stat.S_IMODE(info.st_mode) != 0o700
-                or runtime.codex_home.resolve(strict=True) != runtime.codex_home
-                or not cwd.is_absolute() or not cwd.is_dir()
-                or not os.isatty(terminal) or os.fstat(terminal).st_uid != info.st_uid
-                or os.tcgetpgrp(terminal) != os.getpgrp()):
+        if (
+            info.st_uid == 0
+            or info.st_gid != account.pw_gid
+            or stat.S_IMODE(info.st_mode) != 0o700
+            or runtime.codex_home.resolve(strict=True) != runtime.codex_home
+            or not cwd.is_absolute()
+            or not cwd.is_dir()
+            or not os.isatty(terminal)
+            or os.fstat(terminal).st_uid != info.st_uid
+            or os.tcgetpgrp(terminal) != os.getpgrp()
+        ):
             raise QueenRuntimeError("queen_resume_scope_unconfirmed")
         manager = home_manager or QueenRuntimeHomeManager(
             state_root=Path(account.pw_dir) / ".local/state/codex-master-mcp",
         )
-        observed = manager.read_prepared_resume(
-            runtime.path.name, principal_id=runtime.principal_id, repository_id=runtime.repository_id,
-            resume_source=runtime.resume_source, profile_id=runtime.profile_id, owner_uid=account.pw_uid,
-        )
+        resume_source = runtime.resume_source
+        start_id = None
+        if resume_source is None:
+            if not runtime.lease_id.startswith("start-"):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            start_id = runtime.lease_id.removeprefix("start-")
+            observed = manager.read_prepared_start(
+                runtime.path.name,
+                principal_id=runtime.principal_id,
+                repository_id=runtime.repository_id,
+                start_id=start_id,
+                profile_id=runtime.profile_id,
+                owner_uid=account.pw_uid,
+            )
+        else:
+            observed = manager.read_prepared_resume(
+                runtime.path.name,
+                principal_id=runtime.principal_id,
+                repository_id=runtime.repository_id,
+                resume_source=resume_source,
+                profile_id=runtime.profile_id,
+                owner_uid=account.pw_uid,
+            )
         if observed != runtime:
             raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        if owned_resume is not None:
+            if (
+                resume_source is not None
+                or owned_resume.path
+                != (runtime.codex_home / "sessions" / owned_resume.relative_path)
+                or not owned_resume.path.is_relative_to(runtime.codex_home / "sessions")
+            ):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            owned_resume.revalidate(owner_uid=account.pw_uid)
+            resume_source = owned_resume
+            start_id = None
+        owner.enter_context(hold_queen_principal(runtime.principal_id))
         working_root = _queen_working_root_arguments(
-            cwd, Path(account.pw_dir) / "Projekte" / runtime.repository_id / "repo",
+            cwd,
+            Path(account.pw_dir) / "Projekte" / runtime.repository_id / "repo",
             trust=trust_working_root,
         )
         exe_fd = os.open(executable, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC)
         owner.callback(os.close, exe_fd)
         exe = os.fstat(exe_fd)
-        if not stat.S_ISREG(exe.st_mode) or exe.st_mode & 0o022 or not exe.st_mode & 0o111:
+        if (
+            not stat.S_ISREG(exe.st_mode)
+            or exe.st_mode & 0o022
+            or not exe.st_mode & 0o111
+        ):
             raise QueenRuntimeError("queen_resume_executable_unconfirmed")
         pinned = Path(f"/proc/self/fd/{exe_fd}")
-        QueenRuntimeHomeManager._resume_link(
-            runtime.codex_home, runtime.resume_source, create=False, owner_uid=account.pw_uid,
-        )
+        if runtime.resume_source is not None:
+            QueenRuntimeHomeManager._resume_link(
+                runtime.codex_home,
+                runtime.resume_source,
+                create=False,
+                owner_uid=account.pw_uid,
+            )
         _ensure_configuration(
-            home_fd, _QUEEN_HOME_CONFIG, account.pw_uid, account.pw_gid,
+            home_fd,
+            _QUEEN_HOME_CONFIG,
+            account.pw_uid,
+            account.pw_gid,
             trusted_project=cwd if trust_working_root else None,
         )
-        lease = owner.enter_context(authority.lease_queen_access(qualification, expected_binding, home_fd, identity))
+        lease = owner.enter_context(
+            authority.lease_queen_access(
+                qualification, expected_binding, home_fd, identity
+            )
+        )
+        if resume_source is not None:
+            _require_resume_quiescent(resume_source, account.pw_uid)
         command = [
-            "/usr/bin/setpriv", f"--reuid={account.pw_uid}", f"--regid={account.pw_gid}",
-            f"--groups={account.pw_gid},{broker_gid}", "--no-new-privs", "--",
-            "/usr/bin/python3", "-ISB", "-c", _TERMINAL_WAITER, str(os.getpid()),
-            str(exe_fd), str(executable),
-            "--no-daemon", "resume", *working_root, "--model", model.model_id, "-c",
-            f"model_reasoning_effort={json.dumps(reasoning)}", *relay_overrides,
-            runtime.resume_source.session_id,
+            "/usr/bin/setpriv",
+            f"--reuid={account.pw_uid}",
+            f"--regid={account.pw_gid}",
+            f"--groups={account.pw_gid},{broker_gid}",
+            "--no-new-privs",
+            "--",
+            "/usr/bin/python3",
+            "-ISB",
+            "-c",
+            _TERMINAL_WAITER,
+            str(os.getpid()),
+            str(exe_fd),
+            str(cwd),
+            str(executable),
+            "--no-daemon",
+            *(("resume",) if resume_source is not None else ()),
+            *working_root,
+            "--model",
+            model.model_id,
+            "-c",
+            f"model_reasoning_effort={json.dumps(reasoning)}",
+            *relay_overrides,
         ]
+        if resume_source is not None:
+            command.append(resume_source.session_id)
         environment = {
-            "PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "TERM": os.environ.get("TERM", "xterm-256color"),
-            "HOME": account.pw_dir, "USER": account.pw_name, "LOGNAME": account.pw_name,
-            "CODEX_HOME": str(runtime.codex_home), "XDG_RUNTIME_DIR": f"/run/user/{account.pw_uid}",
+            "PATH": "/usr/bin:/bin",
+            "LANG": "C.UTF-8",
+            "TERM": os.environ.get("TERM", "xterm-256color"),
+            "HOME": account.pw_dir,
+            "USER": account.pw_name,
+            "LOGNAME": account.pw_name,
+            "CODEX_HOME": str(runtime.codex_home),
+            "XDG_RUNTIME_DIR": f"/run/user/{account.pw_uid}",
         }
+        if start_id is not None:
+            environment[QUEEN_START_ENV] = start_id
+        startup = owner.enter_context(ExitStack())
+        startup.enter_context(release_guard())
         previous_group = os.tcgetpgrp(terminal)
-        child = subprocess.Popen(command, cwd=cwd, env=environment, stdin=terminal, stdout=terminal,
-                                 stderr=terminal, pass_fds=(exe_fd,), process_group=0, umask=0o077)
+        child = subprocess.Popen(
+            command,
+            cwd="/",
+            env=environment,
+            stdin=terminal,
+            stdout=terminal,
+            stderr=terminal,
+            pass_fds=(exe_fd,),
+            process_group=0,
+            umask=0o077,
+        )
         owner.callback(_terminal_foreground, terminal, previous_group)
         owner.callback(_retire_child, child)
         _await_terminal_waiter(child)
         _terminal_foreground(terminal, child.pid)
         child.send_signal(signal.SIGCONT)
         _await_executable(child, exe)
-        with grant_queen_process_role(runtime, lease, child.pid, pinned):
-            return child.wait()
+        owner.enter_context(
+            grant_queen_process_role(
+                runtime,
+                lease,
+                child.pid,
+                pinned,
+                owned_resume_session=owned_resume.session_id if owned_resume else None,
+            )
+        )
+        startup.close()
+        return child.wait()
+
+
+supervise_queen_resume = supervise_prepared_queen
+
+
+_OPERATOR_SCOPE = """
+import json
+import sys
+from pathlib import Path
+root, generation, manifest, *selection = sys.argv[1:]
+sys.path.insert(0, str(Path(root) / 'generations' / generation / 'src'))
+from the_hive.server import _queen_operator_scope
+print(json.dumps(_queen_operator_scope(Path(root), generation, manifest, *selection)))
+"""
+
+
+def launch_registered_queen(
+    *,
+    start_id: str | None,
+    resume_session: str | None,
+    principal_id: str,
+    repository_id: str,
+    profile_id: str,
+    execution_home: Path | None,
+    model_id: str,
+    reasoning: str,
+    terminal: int,
+) -> int:
+    """Run an approved start or resume from the installed Root operator."""
+    from the_hive.native_codex_payload import (
+        hold_root_native_codex,
+        verify_root_code_mode_host,
+    )
+    from the_hive.native_mcp_bootstrap import attest_supervised_mcp_release
+    from the_hive.native_mcp_service import (
+        _current_release_guard,
+        _parse_service_config,
+        _read_service_credential,
+    )
+    from the_hive.selection.model_policy import load_model_policy_bytes
+
+    stage = Path(sys.prefix).parent
+    request_id = start_id if start_id is not None else resume_session
+    if (
+        os.geteuid() != 0
+        or not sys.flags.isolated
+        or (start_id is None) == (resume_session is None)
+        or request_id is None
+        or str(UUID(request_id)) != request_id
+        or stage.parent != Path("/var/lib/the-hive-native-runtime")
+        or re.fullmatch(r"[0-9a-f]{40}", stage.name) is None
+        or (
+            execution_home is not None
+            and (
+                execution_home.name != "codex-home"
+                or execution_home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
+            )
+        )
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile_id) is None
+    ):
+        raise QueenRuntimeError("queen_launch_owner_unconfirmed")
+    generation = _parse_service_config(_read_service_credential(stage / "credentials"))
+    account = pwd.getpwuid(generation.uid)
+    home = Path(account.pw_dir)
+    release_root = home / ".local/lib/the-hive-runtime"
+    manager = QueenRuntimeHomeManager(state_root=home / ".local/state/codex-master-mcp")
+    if (
+        not os.isatty(terminal)
+        or os.fstat(terminal).st_uid != account.pw_uid
+        or os.tcgetpgrp(terminal) != os.getpgrp()
+    ):
+        raise QueenRuntimeError("queen_operator_terminal_unavailable")
+    active_release = _current_release_guard(generation)
+    with active_release():
+        layout = attest_supervised_mcp_release(
+            stage / "loader", generation.manifest_digest
+        )
+        policy = load_model_policy_bytes(
+            layout.read_attested_file("codex-model-policy.json")
+        )
+        model = policy.get_exact(model_id)
+        if (
+            model is None
+            or not model.enabled
+            or model.provider != "openai"
+            or gpt_model_family(model_id) not in {"luna", "sol"}
+            or reasoning not in model.reasoning_levels
+            or reasoning == "ultra"
+            or (model_id == "gpt-6.1-sol" and reasoning == "max")
+        ):
+            raise QueenRuntimeError("queen_resume_model_policy_denied")
+        result = subprocess.run(
+            [
+                "/usr/bin/setpriv",
+                f"--reuid={account.pw_uid}",
+                f"--regid={account.pw_gid}",
+                "--clear-groups",
+                "--no-new-privs",
+                "--",
+                "/usr/bin/python3",
+                "-I",
+                "-B",
+                "-c",
+                _OPERATOR_SCOPE,
+                str(release_root),
+                stage.name,
+                generation.manifest_digest,
+                principal_id,
+                repository_id,
+                profile_id,
+                model_id,
+                reasoning,
+                start_id or "",
+                resume_session or "",
+                "yes" if execution_home is None else "no",
+            ],
+            env={"HOME": str(home), "PATH": "/usr/bin:/bin", "LC_ALL": "C.UTF-8"},
+            cwd=home,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            # This helper imports the runtime and attests the live Vault and Usage bindings.
+            timeout=180,
+            check=False,
+        )
+        if result.returncode or len(result.stdout) > 4096:
+            raise QueenRuntimeError("queen_current_principal_unconfirmed")
+        scope = json.loads(result.stdout)
+        home_name = (
+            execution_home.parent.name
+            if execution_home is not None
+            else scope["prepared_home"]
+        )
+        owned_resume = None
+        if resume_session is not None:
+            source = scope["resume_source"]
+            if source["session_id"] != resume_session:
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+            volume = source["volume"]
+            resume_source = QueenResumeSource(
+                resume_session,
+                Path(source["path"]),
+                Path(source["relative_path"]),
+                source["device"],
+                source["inode"],
+                tuple(volume) if volume is not None else None,
+            )
+            if (prior_start := scope.get("owned_start_id")) is not None:
+                runtime = manager.read_prepared_start(
+                    home_name,
+                    principal_id=principal_id,
+                    repository_id=repository_id,
+                    start_id=prior_start,
+                    profile_id=profile_id,
+                    owner_uid=account.pw_uid,
+                )
+                owned_resume = resume_source
+            else:
+                runtime = manager.read_prepared_resume(
+                    home_name,
+                    principal_id=principal_id,
+                    repository_id=repository_id,
+                    resume_source=resume_source,
+                    profile_id=profile_id,
+                    owner_uid=account.pw_uid,
+                )
+        else:
+            assert start_id is not None
+            runtime = manager.read_prepared_start(
+                home_name,
+                principal_id=principal_id,
+                repository_id=repository_id,
+                start_id=start_id,
+                profile_id=profile_id,
+                owner_uid=account.pw_uid,
+            )
+            if runtime.generation != scope[
+                "principal_version"
+            ] or runtime.fence != queen_runtime_fence(
+                scope["config_digest"],
+                runtime.generation,
+                principal_id,
+                repository_id,
+                profile_id,
+                runtime.lease_id,
+            ):
+                raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        executable, digest = generation.native_codex
+        if generation.code_mode_host_sha256 is not None:
+            verify_root_code_mode_host(executable, generation.code_mode_host_sha256)
+    usage = home / ".local/share/codex-usage"
+    record = _read_private_json(
+        usage / "current" / f"{profile_id}.json", owner_uid=account.pw_uid
+    )
+    now = datetime.now(UTC)
+    if not (
+        type(record) is dict
+        and record.get("account") == profile_id
+        and record.get("backend_used") == "app-server"
+        and record.get("status") == "ok"
+        and record.get("stale") is False
+        and record.get("cache_invalidated") is False
+        and now - timedelta(minutes=15)
+        < datetime.fromisoformat(record["captured_at"])
+        <= now
+        and now
+        < datetime.fromisoformat(record["auth_access_expires_at"])
+        - timedelta(minutes=20)
+    ):
+        raise QueenRuntimeError("queen_launch_profile_evidence_unavailable")
+    qualification = _OpenAIProfileQualificationInput(
+        scope["account_ref"], profile_id, record["backend_account_id"], False
+    )
+    flags = os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW
+    with ExitStack() as held:
+        profiles_fd = os.open(usage / "profiles", flags | os.O_DIRECTORY)
+        held.callback(os.close, profiles_fd)
+        key_fd = os.open(
+            Path(
+                "/var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key"
+            ),
+            flags,
+        )
+        held.callback(os.close, key_fd)
+        authority = CodexUsageCredentialAuthority(
+            profiles_fd,
+            key_fd,
+            expected_uid=account.pw_uid,
+            expected_gid=account.pw_gid,
+        )
+        held.callback(authority.close)
+        binding = authority.attest(profile_id)
+        held.enter_context(hold_root_native_codex(executable, digest))
+        return supervise_prepared_queen(
+            runtime,
+            authority,
+            qualification,
+            binding.binding_id,
+            executable=executable,
+            release_root=release_root,
+            release_generation=stage.name,
+            release_manifest=generation.manifest_digest,
+            cwd=Path(scope["working_root"]),
+            terminal=terminal,
+            model=model,
+            reasoning=reasoning,
+            home_manager=manager,
+            owned_resume=owned_resume,
+            release_guard=active_release,
+        )

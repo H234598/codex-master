@@ -914,7 +914,7 @@ def test_canary_unit_preserves_sandbox_and_substitutes_only_private_sources(
     assert "RemainAfterExit=yes" in properties
     assert "StandardOutput=null" in properties
     assert "StandardError=null" in properties
-    assert "TimeoutStartSec=107s" in properties
+    assert "TimeoutStartSec=150s" in properties
     assert all("codex-master-openai-pricing" not in value for value in properties)
     assert unit.command == (
         "/usr/bin/bash",
@@ -1208,6 +1208,16 @@ def test_canary_start_error_still_quiesces_its_attested_transient_unit(
 def test_canary_manager_wait_is_bounded(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from the_hive.hive.hourly_probe import RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS
+
+    assert (
+        runtime_lifecycle._CANARY_RESULT_SECONDS
+        == RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS + 5
+    )
+    assert (
+        runtime_lifecycle._PROBE_OBSERVATION_SECONDS
+        == RUNTIME_IMAGE_PROBE_SERVICE_TIMEOUT_SECONDS + 20
+    )
     home = tmp_path / "home"
     home.mkdir(mode=0o700)
     invocation = tmp_path / "invocation"
@@ -4627,7 +4637,9 @@ def test_d296_accepts_attested_mixed_availability_without_granting_authority(
         replace(
             evidence,
             pool_authorities=(
-                replace(authorities[0], allowed_model_families=("luna", "sol", "terra")),
+                replace(
+                    authorities[0], allowed_model_families=("luna", "sol", "terra")
+                ),
                 authorities[1],
             ),
         ),
@@ -4655,7 +4667,9 @@ def test_d296_accepts_attested_mixed_availability_without_granting_authority(
     )
     for candidate in rejected:
         monkeypatch.setattr(
-            usage_snapshot, "read_usage_evidence_v2", lambda candidate=candidate: candidate
+            usage_snapshot,
+            "read_usage_evidence_v2",
+            lambda candidate=candidate: candidate,
         )
         assert runtime_lifecycle._d296_and_v2_accepted() is False
 

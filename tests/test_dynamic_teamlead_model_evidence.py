@@ -5,7 +5,11 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive import dynamic_teamlead_model_evidence as model
-from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+from the_hive.dynamic_teamlead_gateway_socket import (
+    GatewaySocketError,
+    _REGULAR_REQUEST_BUDGET_NS,
+    _ROOT_START_RESERVE_NS,
+)
 
 
 @pytest.mark.parametrize(
@@ -47,6 +51,7 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
     )
     evidence = SimpleNamespace(producer_release_id=release)
     snapshots = iter(observations)
+
     def snapshot(model_id):
         assert model_id == "gpt-6.2-sol"
         return evidence, next(snapshots)
@@ -62,9 +67,14 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
     monkeypatch.setattr(
         model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
-    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: model._CODEX_CLI)
+    monkeypatch.setattr(
+        model.shutil, "which", lambda *_args, **_kwargs: model._CODEX_CLI
+    )
+    clock = monotonic_ns()
+    monkeypatch.setattr(model, "monotonic_ns", lambda: clock)
 
-    def run(arguments, _home, _deadline, _maximum):
+    def run(arguments, _home, deadline, maximum):
+        nonlocal clock
         if arguments[0] == "/private/cli/bin/python":
             assert arguments[-5:] == [
                 "prepare-hive-start-evidence",
@@ -74,20 +84,30 @@ def test_prepare_uses_one_request_and_only_allows_a_published_proof(
                 "gpt-6.2-sol",
             ]
             operations.append("probe")
+            duration_seconds = 20
         elif arguments[-1] == "codex-usage.service":
+            assert maximum == 270
             operations.append("publish")
+            duration_seconds = 129
         elif arguments[-1] == "the-hive-hive-hourly-probe.service":
+            assert maximum == 152
             operations.append("health")
+            duration_seconds = 46
         else:
             pytest.fail(f"unexpected subprocess {arguments}")
+        assert duration_seconds < maximum
+        clock += duration_seconds * 10**9
+        assert clock < deadline
 
     monkeypatch.setattr(model, "_run", run)
-    deadline = monotonic_ns() + 240 * 10**9
+    deadline = clock + _REGULAR_REQUEST_BUDGET_NS - _ROOT_START_RESERVE_NS
     if before == "ready" or expected[-1:] == ["health"]:
         model.prepare_start_model_evidence(request_id, deadline, model_id="gpt-6.2-sol")
     else:
         with pytest.raises(GatewaySocketError):
-            model.prepare_start_model_evidence(request_id, deadline, model_id="gpt-6.2-sol")
+            model.prepare_start_model_evidence(
+                request_id, deadline, model_id="gpt-6.2-sol"
+            )
     assert operations == expected
 
 
@@ -125,7 +145,9 @@ def test_snapshot_rejects_an_explicit_negative_result_for_the_exact_runner(monke
 @pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
 @pytest.mark.parametrize("refreshed", ("probe_ready", "probe_red", "probe_stale"))
 def test_requested_start_rechecks_health_before_using_model_evidence(
-    monkeypatch, previous, refreshed,
+    monkeypatch,
+    previous,
+    refreshed,
 ):
     results = iter((previous, refreshed))
     operations = []
@@ -142,7 +164,9 @@ def test_requested_start_rechecks_health_before_using_model_evidence(
     monkeypatch.setattr(model, "read_probe_gate", gate)
     monkeypatch.setattr(model, "_snapshot", snapshot)
     monkeypatch.setattr(
-        model, "_run", lambda args, *_: operations.append(("unit", args[-1])),
+        model,
+        "_run",
+        lambda args, *_: operations.append(("unit", args[-1])),
     )
     deadline = monotonic_ns() + 240 * 10**9
     expected = [
@@ -152,20 +176,25 @@ def test_requested_start_rechecks_health_before_using_model_evidence(
     ]
     if refreshed == "probe_ready":
         model.prepare_start_model_evidence(
-            "1" * 32, deadline, model_id="gpt-6.2-sol",
+            "1" * 32,
+            deadline,
+            model_id="gpt-6.2-sol",
         )
         expected.append(("snapshot", "gpt-6.2-sol"))
     else:
         with pytest.raises(GatewaySocketError, match="start_probe_unavailable"):
             model.prepare_start_model_evidence(
-                "1" * 32, deadline, model_id="gpt-6.2-sol",
+                "1" * 32,
+                deadline,
+                model_id="gpt-6.2-sol",
             )
     assert operations == expected
 
 
 @pytest.mark.parametrize("previous", ("probe_stale", "probe_red"))
 def test_health_refresh_can_publish_a_model_only_block_before_one_probe(
-    monkeypatch, previous,
+    monkeypatch,
+    previous,
 ):
     results = iter((previous, "probe_model_evidence_required", "probe_ready"))
     observations = iter((False, True))
@@ -189,13 +218,17 @@ def test_health_refresh_can_publish_a_model_only_block_before_one_probe(
 
     monkeypatch.setattr(model, "read_probe_gate", gate)
     monkeypatch.setattr(
-        model, "_snapshot", lambda _: (evidence, next(observations)),
+        model,
+        "_snapshot",
+        lambda _: (evidence, next(observations)),
     )
     monkeypatch.setattr(model, "_start_user_unit", refresh)
     monkeypatch.setattr(model, "_probe_and_publish", probe)
     request = "1" * 32
     model.prepare_start_model_evidence(
-        request, monotonic_ns() + 240 * 10**9, model_id="gpt-6.2-sol",
+        request,
+        monotonic_ns() + 240 * 10**9,
+        model_id="gpt-6.2-sol",
     )
     assert operations == ["health", (request, "gpt-6.2-sol"), "health"]
 
@@ -230,20 +263,29 @@ def test_missing_expected_codex_cli_does_not_invoke_usage(monkeypatch):
     monkeypatch.setattr(
         model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
-    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex")
-    monkeypatch.setattr(model, "_run", lambda *_args: pytest.fail("unexpected subprocess"))
+    monkeypatch.setattr(
+        model.shutil, "which", lambda *_args, **_kwargs: "/usr/bin/codex"
+    )
+    monkeypatch.setattr(
+        model, "_run", lambda *_args: pytest.fail("unexpected subprocess")
+    )
     with pytest.raises(GatewaySocketError, match="start_codex_cli_unavailable"):
         model.prepare_start_model_evidence("1" * 32, monotonic_ns() + 240 * 10**9)
 
 
 @pytest.mark.parametrize("model_id", ["gpt-6.2-sol", "gpt-6.12-sol"])
 @pytest.mark.parametrize("verify_only", [False, True])
-def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch, model_id, verify_only):
+def test_ready_gateway_verifies_the_approved_account_without_probing(
+    monkeypatch, model_id, verify_only
+):
     import subprocess
 
     account = "c" * 64
+
     def snapshot(_model_id):
-        assert not verify_only, "verification must never enter the probe preparation path"
+        assert not verify_only, (
+            "verification must never enter the probe preparation path"
+        )
         return None, True
 
     monkeypatch.setattr(model, "_snapshot", snapshot)
@@ -253,7 +295,9 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     monkeypatch.setattr(
         model, "_usage_python", lambda _home: Path("/private/cli/bin/python")
     )
-    monkeypatch.setattr(model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe"))
+    monkeypatch.setattr(
+        model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe")
+    )
 
     def reject(arguments, _home, _deadline, _maximum):
         assert arguments[-5:-3] == ["--model", model_id]
@@ -263,6 +307,9 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(monkeypatch
     monkeypatch.setattr(model, "_run", reject)
     with pytest.raises(subprocess.CalledProcessError):
         model.prepare_start_model_evidence(
-            "1" * 32, monotonic_ns() + 30 * 10**9,
-            model_id=model_id, backend_account_sha256=account, verify_only=verify_only,
+            "1" * 32,
+            monotonic_ns() + 30 * 10**9,
+            model_id=model_id,
+            backend_account_sha256=account,
+            verify_only=verify_only,
         )

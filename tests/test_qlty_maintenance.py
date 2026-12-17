@@ -458,17 +458,26 @@ class MaintenanceTests(unittest.TestCase):
                 )
                 self.assertEqual(receipt["invocation_evidence"]["file_targets"], 1)
 
-    def test_other_active_formatter_still_runs_in_unfiltered_check(self):
+    def test_versioned_formatter_still_runs_in_unfiltered_check(self):
         repo, spy = self.precommit_fixture()
         document = yaml.safe_load(self.config)
-        document["plugins"]["definitions"]["black"] = {
+        document["plugins"]["definitions"]["biome"] = {
             "hidden": False,
-            "drivers": {"format": {"driver_type": "formatter"}},
+            "drivers": {
+                "format": {
+                    "script": "",
+                    "driver_type": "linter",
+                    "version": [
+                        {"driver_type": "formatter", "version_matcher": "<2.4.0"},
+                        {"driver_type": "formatter", "version_matcher": ">=2.4.0"},
+                    ],
+                },
+            },
         }
-        document["plugin"] = [{**document["plugin"][0], "name": "black"}]
-        self.catalog += "  black\n"
+        document["plugin"] = [{**document["plugin"][0], "name": "biome"}]
+        self.catalog += "  biome\n"
         self.config = yaml.safe_dump(document)
-        self.records[0].update(pluginName="black", driverName="format")
+        self.records[0].update(pluginName="biome", driverName="format")
 
         def stage(arguments, keywords):
             if arguments[0] == "check":
@@ -481,7 +490,10 @@ class MaintenanceTests(unittest.TestCase):
         with spy:
             self.assertEqual(self.invoke_precommit(repo), 0)
         receipt = self.receipts()[-1]
-        self.assertEqual(receipt["plugins_before"]["formatters"], [["black", "format"]])
+        self.assertEqual(receipt["plugins_before"]["formatters"], [])
+        self.assertEqual(
+            receipt["plugins_before"]["check_formatters"], [["biome", "format"]]
+        )
         self.assertEqual(receipt["formatting"]["status"], "not_applicable")
         self.assertFalse(any(command[0] == "fmt" for command in self.commands))
         self.assertEqual(receipt["invocation_evidence"]["completed"], 1)

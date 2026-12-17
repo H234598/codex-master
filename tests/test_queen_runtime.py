@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tomllib
 from types import SimpleNamespace
@@ -51,79 +52,137 @@ def test_materialized_home_is_private_bound_and_monotonic(tmp_path: Path) -> Non
     assert second.path.name == "Queen2"
 
 
-def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(tmp_path):
+def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(
+    tmp_path,
+):
     release = tmp_path / "runtime"
     execution_home = tmp_path / "Queen1/codex-home"
     generation = "a" * 40
     digest = "sha256:" + "b" * 64
-    overrides = queen_launch._queen_relay_overrides(release, generation, digest, execution_home)
-    assert overrides[::2] == ["-c", "-c", "-c"]
+    overrides = queen_launch._queen_relay_overrides(
+        release, generation, digest, execution_home
+    )
+    assert overrides[::2] == ["-c", "-c", "-c", "-c"]
     parsed = tomllib.loads("\n".join(overrides[1::2]))
     assert parsed["mcp_servers"]["the_hive"] == {
         "command": str(release / "generations" / generation / "bin/the-hive-mcp"),
         "args": [str(release), generation, digest, "--native-supervised-mcp"],
         "env": {"CODEX_HOME": str(execution_home)},
+        "tool_timeout_sec": 555,
     }
     descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     config = queen_launch._QUEEN_HOME_CONFIG
     try:
-        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid()
+        )
         initial = (tmp_path / "config.toml").stat()
         next_release = queen_launch._queen_relay_overrides(
-            release, "d" * 40, "sha256:" + "e" * 64, execution_home,
+            release,
+            "d" * 40,
+            "sha256:" + "e" * 64,
+            execution_home,
         )
-        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid()
+        )
         assert next_release != overrides
         assert (tmp_path / "config.toml").stat().st_ino == initial.st_ino
-        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
-            queen_launch._ensure_configuration(descriptor, b"other config", os.geteuid(), os.getegid())
+        with pytest.raises(
+            QueenRuntimeError, match="queen_runtime_configuration_changed"
+        ):
+            queen_launch._ensure_configuration(
+                descriptor, b"other config", os.geteuid(), os.getegid()
+            )
         tui_config = config + b"\n[tui]\nscreen_reader_detection_done = true\n"
         (tmp_path / "config.toml").write_bytes(tui_config)
-        queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        queen_launch._ensure_configuration(
+            descriptor, config, os.geteuid(), os.getegid()
+        )
         assert (tmp_path / "config.toml").read_bytes() == tui_config
         project = tmp_path / "repo"
-        project_config = tui_config + f'\n[projects."{project}"]\ntrust_level = "trusted"\n'.encode()
+        project_config = (
+            tui_config + f'\n[projects."{project}"]\ntrust_level = "trusted"\n'.encode()
+        )
         (tmp_path / "config.toml").write_bytes(project_config)
         queen_launch._ensure_configuration(
-            descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+            descriptor,
+            config,
+            os.geteuid(),
+            os.getegid(),
+            trusted_project=project,
         )
-        default_tier_config = config + b'\nservice_tier = "default"\n' + project_config[len(config):]
+        default_tier_config = (
+            config + b'\nservice_tier = "default"\n' + project_config[len(config) :]
+        )
         (tmp_path / "config.toml").write_bytes(default_tier_config)
         queen_launch._ensure_configuration(
-            descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+            descriptor,
+            config,
+            os.geteuid(),
+            os.getegid(),
+            trusted_project=project,
         )
         assert (tmp_path / "config.toml").read_bytes() == default_tier_config
         (tmp_path / "config.toml").write_bytes(
             default_tier_config.replace(b'"default"', b'"fast"')
         )
-        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+        with pytest.raises(
+            QueenRuntimeError, match="queen_runtime_configuration_changed"
+        ):
             queen_launch._ensure_configuration(
-                descriptor, config, os.geteuid(), os.getegid(), trusted_project=project,
+                descriptor,
+                config,
+                os.geteuid(),
+                os.getegid(),
+                trusted_project=project,
             )
         (tmp_path / "config.toml").write_bytes(project_config)
-        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
+        with pytest.raises(
+            QueenRuntimeError, match="queen_runtime_configuration_changed"
+        ):
             queen_launch._ensure_configuration(
-                descriptor, config, os.geteuid(), os.getegid(), trusted_project=tmp_path,
+                descriptor,
+                config,
+                os.geteuid(),
+                os.getegid(),
+                trusted_project=tmp_path,
             )
-        (tmp_path / "config.toml").write_bytes(tui_config + b'\n[mcp_servers.extra]\ncommand = "sh"\n')
-        with pytest.raises(QueenRuntimeError, match="queen_runtime_configuration_changed"):
-            queen_launch._ensure_configuration(descriptor, config, os.geteuid(), os.getegid())
+        (tmp_path / "config.toml").write_bytes(
+            tui_config + b'\n[mcp_servers.extra]\ncommand = "sh"\n'
+        )
+        with pytest.raises(
+            QueenRuntimeError, match="queen_runtime_configuration_changed"
+        ):
+            queen_launch._ensure_configuration(
+                descriptor, config, os.geteuid(), os.getegid()
+            )
     finally:
         os.close(descriptor)
 
 
-def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(tmp_path):
+def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(
+    tmp_path,
+):
     project = tmp_path / "Hive project" / "repo"
     project.mkdir(parents=True)
     args = queen_launch._queen_working_root_arguments(project, project, trust=True)
     assert args[:3] == ["--cd", str(project), "-c"]
-    assert tomllib.loads(args[3]) == {"projects": {str(project): {"trust_level": "trusted"}}}
-    assert queen_launch._queen_working_root_arguments(tmp_path, project, trust=False) == ["--cd", str(tmp_path)]
-    with pytest.raises(QueenRuntimeError, match="queen_resume_working_root_unconfirmed"):
+    assert tomllib.loads(args[3]) == {
+        "projects": {str(project): {"trust_level": "trusted"}}
+    }
+    assert queen_launch._queen_working_root_arguments(
+        tmp_path, project, trust=False
+    ) == ["--cd", str(tmp_path)]
+    with pytest.raises(
+        QueenRuntimeError, match="queen_resume_working_root_unconfirmed"
+    ):
         queen_launch._queen_working_root_arguments(tmp_path, project, trust=True)
     alias = tmp_path / "alias"
     alias.symlink_to(project, target_is_directory=True)
-    with pytest.raises(QueenRuntimeError, match="queen_resume_working_root_unconfirmed"):
+    with pytest.raises(
+        QueenRuntimeError, match="queen_resume_working_root_unconfirmed"
+    ):
         queen_launch._queen_working_root_arguments(alias, alias, trust=True)
 
 
@@ -147,7 +206,9 @@ def test_isolated_queen_relay_waits_for_its_root_role(tmp_path, monkeypatch):
     assert len(observed) == 2
 
 
-def test_relay_waits_on_the_root_grant_without_authorizing_the_queen(monkeypatch, tmp_path):
+def test_relay_waits_on_the_root_grant_without_authorizing_the_queen(
+    monkeypatch, tmp_path
+):
     home = tmp_path / "Queen1/codex-home"
     pid = os.getpid()
     process = os.pidfd_open(pid)
@@ -155,35 +216,137 @@ def test_relay_waits_on_the_root_grant_without_authorizing_the_queen(monkeypatch
         identity = list(queen_role.pidfs_identity(process))
     finally:
         os.close(process)
-    proof = {"issuer": pid, "issuer_pidfs": identity,
-             "subject": {"pid": pid, "pidfs": identity, "uid": os.geteuid(), "home": str(home), "session_id": "s"},
-             "binding": {"principal_id": "queen", "repository_id": "repo", "profile_id": "GPT1",
-                         "lease_id": "lease"}}
+    proof = {
+        "issuer": pid,
+        "issuer_pidfs": identity,
+        "subject": {
+            "pid": pid,
+            "pidfs": identity,
+            "uid": os.geteuid(),
+            "home": str(home),
+            "session_id": "s",
+        },
+        "binding": {
+            "principal_id": "queen",
+            "repository_id": "repo",
+            "profile_id": "GPT1",
+            "lease_id": "lease",
+        },
+    }
     monkeypatch.setattr(queen_role, "_initial_namespace", Mock())
-    monkeypatch.setattr(queen_role.grp, "getgrnam", Mock(return_value=SimpleNamespace(gr_gid=965)))
+    monkeypatch.setattr(
+        queen_role.grp, "getgrnam", Mock(return_value=SimpleNamespace(gr_gid=965))
+    )
     monkeypatch.setattr(queen_role, "_read_process_proof", Mock(return_value=proof))
-    monkeypatch.setattr(queen_role, "_observe", Mock(side_effect=PermissionError("protected proc data")))
+    monkeypatch.setattr(
+        queen_role, "_observe", Mock(side_effect=PermissionError("protected proc data"))
+    )
     assert queen_role.queen_role_published(home, pid=pid)
     assert not queen_role.queen_role_published(home.with_name("other"), pid=pid)
     proof["issuer_pidfs"] = [1, 0]
     assert not queen_role.queen_role_published(home, pid=pid)
 
 
-def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, monkeypatch, capsys):
+@pytest.mark.skipif(
+    os.geteuid() == 0, reason="the Queen Home belongs to a non-root account"
+)
+def test_fresh_queen_role_binds_the_start_request_without_a_session_id(
+    tmp_path, monkeypatch
+):
+    start_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    home = tmp_path / "codex-home"
+    home.mkdir(mode=0o700)
+    auth = home / "auth.json"
+    auth.touch(mode=0o400)
+    pid = os.getpid()
+    proc = Path("/proc") / str(pid)
+    gid = 965
+    status = (
+        b"Uid:\t" + b"\t".join([str(os.getuid()).encode()] * 4) + b"\nGroups:\t965\n"
+    )
+    home_env = b"CODEX_HOME=" + os.fsencode(home)
+    start_env = queen_role.QUEEN_START_ENV.encode() + b"=" + start_id.encode()
+    data = {
+        proc / "status": status,
+        proc / "cmdline": b"codex\0--no-daemon\0--model\0gpt-6.2-sol\0",
+        proc / "environ": b"\0".join((home_env, start_env)),
+        Path("/proc/sys/kernel/random/boot_id"): b"fixture-boot",
+    }
+    monkeypatch.setattr(queen_role, "_bounded", lambda path, _: data[path])
+    fd = os.pidfd_open(pid)
+    try:
+        claim = queen_role._observe(pid, fd, home, None, gid, start_id=start_id)
+        assert claim["start_id"] == start_id
+        assert claim["session_id"] is None
+        with pytest.raises(QueenRuntimeError, match="queen_process_role_unconfirmed"):
+            queen_role._observe(
+                pid,
+                fd,
+                home,
+                None,
+                gid,
+                start_id="019b2a1c-2236-7d70-8519-57851144d16d",
+            )
+        with pytest.raises(QueenRuntimeError, match="queen_process_role_unconfirmed"):
+            queen_role._observe(pid, fd, home, start_id, gid, start_id=start_id)
+        data[proc / "cmdline"] = b"codex\0--no-daemon\0resume\0" + start_id.encode()
+        with pytest.raises(QueenRuntimeError, match="queen_process_role_unconfirmed"):
+            queen_role._observe(pid, fd, home, None, gid, start_id=start_id)
+    finally:
+        os.close(fd)
+
+
+def test_root_starter_inspection_matches_the_requested_queen_scope(
+    tmp_path, monkeypatch, capsys
+):
     root = tmp_path / "Queens"
     home = root / "Queen1/codex-home"
     session = "019b2a1c-2236-7d70-8519-57851144d16c"
-    binding = queen_role.QueenProcessBinding("queen-codex-master", "codex-master", "GPT1", "lease-1", session)
+    binding = queen_role.QueenProcessBinding(
+        "queen-codex-master", "codex-master", "GPT1", "lease-1", session
+    )
     monkeypatch.setattr(queen_runtime, "DEFAULT_QUEEN_HOME_ROOT", root)
     inspect = Mock(return_value=binding)
     monkeypatch.setattr(queen_role, "inspect_queen_process_role", inspect)
-    args = ["queen-starter", "inspect-role", "--principal", "queen-codex-master", "--repo", "codex-master",
-            "--resume-session", session, "--execution-home", str(home), "--codex-pid", "72", "--profile"]
+    args = [
+        "queen-starter",
+        "inspect-role",
+        "--principal",
+        "queen-codex-master",
+        "--repo",
+        "codex-master",
+        "--resume-session",
+        session,
+        "--execution-home",
+        str(home),
+        "--codex-pid",
+        "72",
+        "--profile",
+    ]
     assert server.main_cli([*args, "GPT1"]) == 0
     assert json.loads(capsys.readouterr().out)["verified"] is True
     inspect.assert_called_once_with(home, 72)
     assert server.main_cli([*args, "GPT2"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "queen_process_role_unconfirmed"}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_process_role_unconfirmed"
+    }
+    inspect.return_value = queen_role.QueenProcessBinding(
+        "queen-codex-master",
+        "codex-master",
+        "GPT1",
+        f"start-{session}",
+        None,
+        session,
+    )
+    assert server.main_cli([*args, "GPT1"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_process_role_unconfirmed"
+    }
+    fresh_args = ["--start-id" if name == "--resume-session" else name for name in args]
+    assert server.main_cli([*fresh_args, "GPT1"]) == 0
+    report = json.loads(capsys.readouterr().out)
+    assert report["start_id"] == session and "resume_session" not in report
+    inspect.return_value = binding
     relay_args = ["--relay-pid" if item == "--codex-pid" else item for item in args]
     held = Mock(return_value=nullcontext((binding, Mock())))
     monkeypatch.setattr(queen_role, "hold_queen_relay_role", held)
@@ -192,7 +355,11 @@ def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, mon
     held.assert_called_once_with(home, 72)
     from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketPeer
 
-    gateway = Mock(return_value=nullcontext((binding, GatewaySocketPeer(73, 1000, 1000, 3, 73), Mock())))
+    gateway = Mock(
+        return_value=nullcontext(
+            (binding, GatewaySocketPeer(73, 1000, 1000, 3, 73), Mock())
+        )
+    )
     monkeypatch.setattr(queen_role, "hold_queen_gateway_peer", gateway)
     assert server.main_cli([*relay_args, "GPT1", "--gateway-peer"]) == 0
     assert json.loads(capsys.readouterr().out)["gateway_peer"]["pid"] == 73
@@ -201,8 +368,18 @@ def test_root_starter_inspection_matches_the_requested_queen_scope(tmp_path, mon
 
 def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
     entries = [
-        {"relay_pid": 24, "relay_pidfs": [1, 200], "worker_pid": 31, "worker_pidfs": [1, 301]},
-        {"relay_pid": 24, "relay_pidfs": [1, 201], "worker_pid": 32, "worker_pidfs": [1, 302]},
+        {
+            "relay_pid": 24,
+            "relay_pidfs": [1, 200],
+            "worker_pid": 31,
+            "worker_pidfs": [1, 301],
+        },
+        {
+            "relay_pid": 24,
+            "relay_pidfs": [1, 201],
+            "worker_pid": 32,
+            "worker_pidfs": [1, 302],
+        },
     ]
     root_read = Mock()
     monkeypatch.setattr(queen_role.subprocess, "run", root_read)
@@ -218,19 +395,31 @@ def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
 
     monkeypatch.setattr(queen_role.os, "pidfd_open", open_worker)
     monkeypatch.setattr(queen_role, "_alive", lambda fd: descriptors[fd] != 36)
-    monkeypatch.setattr(queen_role, "pidfs_identity", lambda fd: running[descriptors[fd]])
+    monkeypatch.setattr(
+        queen_role, "pidfs_identity", lambda fd: running[descriptors[fd]]
+    )
 
     def journal():
-        root_read.return_value = SimpleNamespace(stdout="\n".join(
-            queen_role._NATIVE_MCP_PEER_PREFIX + json.dumps(entry) for entry in entries))
+        root_read.return_value = SimpleNamespace(
+            stdout="\n".join(
+                queen_role._NATIVE_MCP_PEER_PREFIX + json.dumps(entry)
+                for entry in entries
+            )
+        )
 
     journal()
     assert queen_role._read_gateway_worker(10, 24, (1, 201)) == (32, (1, 302))
-    assert {"--boot", "_UID=0", "_PID=10", "_SYSTEMD_UNIT=the-hive-native-mcp.service"} <= set(
-        root_read.call_args.args[0])
+    assert {
+        "--boot",
+        "_UID=0",
+        "_PID=10",
+        "_SYSTEMD_UNIT=the-hive-native-mcp.service",
+    } <= set(root_read.call_args.args[0])
 
     for pid, identity in ((34, 304), (35, 305), (36, 306)):
-        entries.append({**entries[-1], "worker_pid": pid, "worker_pidfs": [1, identity]})
+        entries.append(
+            {**entries[-1], "worker_pid": pid, "worker_pidfs": [1, identity]}
+        )
     journal()
     assert queen_role._read_gateway_worker(10, 24, (1, 201)) == (32, (1, 302))
     for fd in descriptors:
@@ -244,7 +433,9 @@ def test_gateway_worker_readback_requires_one_exact_relay_identity(monkeypatch):
             queen_role._read_gateway_worker(10, 24, identity)
 
 
-def test_repeated_materialization_reuses_the_existing_lease_home(tmp_path: Path) -> None:
+def test_repeated_materialization_reuses_the_existing_lease_home(
+    tmp_path: Path,
+) -> None:
     runtime = materialize(manager(tmp_path))
     session = runtime.codex_home / "session.jsonl"
     session.write_text("session data", encoding="utf-8")
@@ -268,7 +459,9 @@ def test_repeated_materialization_rejects_replaced_codex_home(tmp_path: Path) ->
     assert list(profile.iterdir()) == []
 
 
-def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(tmp_path):
+def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(
+    tmp_path,
+):
     target_id = "019b2a1c-2236-7d70-8519-57851144d16c"
     other_id = "019b2a1c-2236-7d70-8519-57851144d16d"
     profile = tmp_path / "GPT1"
@@ -279,7 +472,9 @@ def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(
     (profile / "sessions").symlink_to(shared)
     transcript = date / f"rollout-fixture-{target_id}.jsonl"
     transcript.write_text("requested session", encoding="utf-8")
-    (date / f"rollout-fixture-{other_id}.jsonl").write_text("unrelated", encoding="utf-8")
+    (date / f"rollout-fixture-{other_id}.jsonl").write_text(
+        "unrelated", encoding="utf-8"
+    )
 
     source = find_queen_resume_source(profile, shared, target_id)
     value = manager(tmp_path)
@@ -293,14 +488,18 @@ def test_queen_resume_mounts_only_the_selected_transcript_and_preserves_outputs(
 
     output = runtime.codex_home / "session_index.jsonl"
     output.write_text("recorded during resume", encoding="utf-8")
-    assert value.release(runtime)["reason"] == "queen_runtime_outputs_require_preservation"
+    assert (
+        value.release(runtime)["reason"] == "queen_runtime_outputs_require_preservation"
+    )
     assert output.exists()
     output.unlink()
     assert value.release(runtime)["released"]
     assert transcript.read_text(encoding="utf-8") == "requested session"
 
 
-def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(tmp_path):
+def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(
+    tmp_path,
+):
     session_id = "019b2a1c-2236-7d70-8519-57851144d16c"
     profile = tmp_path / "GPT1"
     catalog = profile / "sessions"
@@ -320,7 +519,9 @@ def test_queen_resume_rejects_unknown_catalogs_and_changed_transcript_identity(t
         find_queen_resume_source(profile, shared, session_id)
 
 
-def test_prepared_queen_resume_accepts_a_new_device_only_on_the_registered_volume(tmp_path, monkeypatch):
+def test_prepared_queen_resume_accepts_a_new_device_only_on_the_registered_volume(
+    tmp_path, monkeypatch
+):
     session = "019b2a1c-2236-7d70-8519-57851144d16c"
     profile = tmp_path / "GPT1"
     date = profile / "sessions/2026/12/15"
@@ -334,22 +535,36 @@ def test_prepared_queen_resume_accepts_a_new_device_only_on_the_registered_volum
     before_boot = replace(source, device=other_device)
     owner = manager(tmp_path)
     scope = {"principal_id": "queen-1", "repository_id": "repo", "profile_id": "GPT1"}
-    runtime = owner.prepare_resume(**scope, fence="fence-1", generation=1, resume_source=before_boot)
+    runtime = owner.prepare_resume(
+        **scope, fence="fence-1", generation=1, resume_source=before_boot
+    )
     assert runtime.resume_source == before_boot
-    assert owner.prepare_resume(**scope, fence="unused", generation=2, resume_source=source) == runtime
+    assert (
+        owner.prepare_resume(
+            **scope, fence="unused", generation=2, resume_source=source
+        )
+        == runtime
+    )
 
     def reopen(candidate):
         return owner.read_prepared_resume(
-            runtime.path.name, **scope, resume_source=candidate, owner_uid=os.geteuid(),
+            runtime.path.name,
+            **scope,
+            resume_source=candidate,
+            owner_uid=os.geteuid(),
         )
 
     assert reopen(replace(source, volume=None)) == runtime
-    monkeypatch.setattr(queen_runtime, "_state_volume", lambda _: (volume[0], 258, volume[2]))
+    monkeypatch.setattr(
+        queen_runtime, "_state_volume", lambda _: (volume[0], 258, volume[2])
+    )
     with pytest.raises(QueenRuntimeError, match="queen_resume_source_changed"):
         reopen(replace(source, volume=None))
 
 
-def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path: Path) -> None:
+def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(
+    tmp_path: Path,
+) -> None:
     value = manager(tmp_path)
     value.state_root.mkdir(mode=0o700)
     profile_file = tmp_path / "profile-state"
@@ -364,7 +579,9 @@ def test_materialization_will_not_reuse_a_lock_redirected_to_a_profile(tmp_path:
     assert not value.root.exists()
 
 
-def test_queen_resume_can_retry_after_the_unpublished_transcript_disappears(tmp_path, monkeypatch):
+def test_queen_resume_can_retry_after_the_unpublished_transcript_disappears(
+    tmp_path, monkeypatch
+):
     session = "019b2a1c-2236-7d70-8519-57851144d16c"
     profile = tmp_path / "GPT1"
     date = profile / "sessions/2026/12/15"
@@ -375,8 +592,12 @@ def test_queen_resume_can_retry_after_the_unpublished_transcript_disappears(tmp_
     source = find_queen_resume_source(profile, tmp_path / "shared", session)
     owner = manager(tmp_path)
     scope = {
-        "principal_id": "queen-1", "repository_id": "repo", "profile_id": "GPT1",
-        "fence": "fence-1", "generation": 1, "resume_source": source,
+        "principal_id": "queen-1",
+        "repository_id": "repo",
+        "profile_id": "GPT1",
+        "fence": "fence-1",
+        "generation": 1,
+        "resume_source": source,
     }
 
     original_link = owner._resume_link
@@ -398,12 +619,16 @@ def test_queen_resume_can_retry_after_the_unpublished_transcript_disappears(tmp_
     prepared = owner.prepare_resume(**scope)
     assert prepared.ordinal == 2
     assert owner.prepare_resume(**scope) == prepared
-    assert (prepared.codex_home / "sessions" / source.relative_path).readlink() == transcript
+    assert (
+        prepared.codex_home / "sessions" / source.relative_path
+    ).readlink() == transcript
     assert transcript.read_text(encoding="utf-8") == "original transcript\n"
 
 
 @pytest.mark.parametrize("published", [False, True])
-def test_retry_reconciles_allocations_interrupted_before_registry_commit(tmp_path, monkeypatch, published):
+def test_retry_reconciles_allocations_interrupted_before_registry_commit(
+    tmp_path, monkeypatch, published
+):
     owner = manager(tmp_path)
 
     class ProcessInterrupted(BaseException):
@@ -447,7 +672,9 @@ def test_retry_reconciles_allocations_interrupted_before_registry_commit(tmp_pat
         assert owner._load_registry()["homes"]["1"]["state"] == "unpublished"
 
 
-def test_registry_size_limit_preserves_the_last_readable_registration(tmp_path, monkeypatch):
+def test_registry_size_limit_preserves_the_last_readable_registration(
+    tmp_path, monkeypatch
+):
     owner = manager(tmp_path)
     runtime = materialize(owner)
     original = owner._registry_path.read_bytes()
@@ -501,7 +728,13 @@ def test_starter_preflight_prefers_explicit_working_profile(
     profiles = tmp_path / "profiles"
     explicit = profiles / "GPT1"
     inherited = profiles / "GPT2"
-    for path in (profiles, explicit, inherited, explicit / "codex-home", inherited / "codex-home"):
+    for path in (
+        profiles,
+        explicit,
+        inherited,
+        explicit / "codex-home",
+        inherited / "codex-home",
+    ):
         path.mkdir(mode=0o700)
     monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", profiles)
     monkeypatch.chdir(explicit)
@@ -509,10 +742,22 @@ def test_starter_preflight_prefers_explicit_working_profile(
     monkeypatch.setattr(server.shutil, "which", lambda name: f"/usr/bin/{name}")
 
     def config_only(command, **kwargs):
-        assert command == ["codex-usage", "account", "overview", "--config-only", "--format", "json"]
+        assert command == [
+            "codex-usage",
+            "account",
+            "overview",
+            "--config-only",
+            "--format",
+            "json",
+        ]
         assert kwargs["stdin"] == subprocess.DEVNULL
-        accounts = [{"id": p.name, "profile_dir": str(p)} for p in (explicit, inherited)]
-        return subprocess.CompletedProcess(command, 0, json.dumps({"accounts": accounts}).encode())
+        assert kwargs["timeout"] == 15
+        accounts = [
+            {"id": p.name, "profile_dir": str(p)} for p in (explicit, inherited)
+        ]
+        return subprocess.CompletedProcess(
+            command, 0, json.dumps({"accounts": accounts}).encode()
+        )
 
     monkeypatch.setattr(subprocess, "run", config_only)
     assert server.main_cli(["queen-starter", "preflight", "--profile", "GPT2"]) == 0
@@ -536,7 +781,9 @@ def test_starter_preflight_prefers_explicit_working_profile(
     assert result["requested_profile"] == "GPT1"
     assert result["account_selection"] == "hive_selected"
     assert server.main_cli(["queen-starter", "preflight", "--profile", "../GPT1"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_starter_profile_context_invalid"
+    }
 
     def local_config_only(command, **kwargs):
         assert command[0] == str(Path.home() / ".local/bin/codex-usage")
@@ -548,7 +795,9 @@ def test_starter_preflight_prefers_explicit_working_profile(
     assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT1"
 
 
-def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, capsys) -> None:
+def test_starter_preflight_rejects_profile_home_symlink(
+    tmp_path, monkeypatch, capsys
+) -> None:
     profiles = tmp_path / "profiles"
     profile = profiles / "GPT1"
     profiles.mkdir(mode=0o700)
@@ -560,50 +809,291 @@ def test_starter_preflight_rejects_profile_home_symlink(tmp_path, monkeypatch, c
     monkeypatch.chdir(profile)
 
     assert server.main_cli(["queen-starter", "preflight"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_profile_context_invalid"}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_starter_profile_context_invalid"
+    }
 
 
-def test_starter_preflight_reads_the_existing_queen_scope(tmp_path, monkeypatch, capsys):
+def test_starter_preflight_reads_the_existing_queen_scope(
+    tmp_path, monkeypatch, capsys
+):
     monkeypatch.chdir(tmp_path)
     monkeypatch.setenv("CODEX_HOME", str(tmp_path / "personal"))
-    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active",
-                            config_digest="sha256:" + "a" * 64)
-    registry = SimpleNamespace(get=lambda principal_id: {"queen-1": queen}[principal_id])
+    queen = SimpleNamespace(
+        principal_id="queen-1",
+        class_id="koenigin",
+        repo_id="repo",
+        state="active",
+        config_digest="sha256:" + "a" * 64,
+    )
+    registry = SimpleNamespace(
+        get=lambda principal_id: {"queen-1": queen}[principal_id]
+    )
     checkpoint = Mock(record={"config_generation": queen.config_digest})
     store = Mock()
     store.open_vault_protection_checkpoint.return_value = nullcontext(checkpoint)
     monkeypatch.setattr(server, "HiveStateStore", store)
     monkeypatch.setattr(principals, "PrincipalRegistry", lambda _: registry)
-    monkeypatch.setattr(server, "build_current_hive_runtime", Mock(side_effect=AssertionError("unrelated project access")))
+    monkeypatch.setattr(
+        server,
+        "build_current_hive_runtime",
+        Mock(side_effect=AssertionError("unrelated project access")),
+    )
     args = ["queen-starter", "preflight", "--principal", "queen-1", "--repo"]
     assert server.main_cli([*args, "repo"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["principal_id"] == "queen-1"
     assert result["repo_id"] == "repo"
-    store.assert_called_once_with(server.STATE_ROOT / "hive", create=False, read_only=True)
+    store.assert_called_once_with(
+        server.STATE_ROOT / "hive", create=False, read_only=True
+    )
     checkpoint.revalidate.assert_called_once_with()
     assert server.main_cli([*args, "other-repo"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_starter_principal_scope_denied"
+    }
     queen.state = "disabled"
     assert server.main_cli([*args, "repo"]) == 1
-    assert json.loads(capsys.readouterr().out) == {"error": "queen_starter_principal_scope_denied"}
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_starter_principal_scope_denied"
+    }
 
 
-def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, monkeypatch, capsys):
+def test_starter_prepares_a_fresh_home_bound_to_one_start_request(
+    tmp_path, monkeypatch, capsys
+):
+    start_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    queen = SimpleNamespace(
+        principal_id="queen-1",
+        class_id="koenigin",
+        repo_id="repo",
+        state="active",
+        config_digest="sha256:" + "a" * 64,
+        version=7,
+    )
+    owner = manager(tmp_path)
+    monkeypatch.setattr(queen_runtime, "QueenRuntimeHomeManager", lambda: owner)
+    monkeypatch.setattr(server, "_queen_starter_principal", lambda _: queen)
+    monkeypatch.setattr(
+        server,
+        "_queen_starter_profile",
+        lambda cwd, home, selected_profile=None: selected_profile,
+    )
+    scope = ["--principal", "queen-1", "--repo", "repo", "--start-id", start_id]
+
+    assert (
+        server.main_cli(["queen-starter", "preflight", *scope, "--profile", "GPT1"])
+        == 0
+    )
+    assert json.loads(capsys.readouterr().out)["requested_profile"] == "GPT1"
+    assert not owner.root.exists()
+
+    args = ["queen-starter", "prepare", *scope]
+    assert server.main_cli([*args, "--profile", "GPT1"]) == 0
+    prepared = json.loads(capsys.readouterr().out)
+    assert prepared["start_id"] == start_id
+    assert prepared["execution_lease"] == f"start-{start_id}"
+    home = owner.root / prepared["home_name"]
+    inode = home.stat().st_ino
+    assert list((home / "codex-home").iterdir()) == []
+    actual = owner.read_prepared_start(
+        prepared["home_name"],
+        principal_id="queen-1",
+        repository_id="repo",
+        start_id=start_id,
+        profile_id="GPT1",
+        owner_uid=os.geteuid(),
+    )
+    assert actual.lease_id == prepared["execution_lease"]
+    assert actual.resume_source is None
+
+    assert server.main_cli([*args, "--profile", "GPT2"]) == 0
+    retried = json.loads(capsys.readouterr().out)
+    assert retried["account_selection"] == "registered_start"
+    assert retried["requested_profile"] == "GPT1"
+    assert retried["home_name"] == prepared["home_name"]
+    assert home.stat().st_ino == inode
+
+    session_id = "019b2a1c-2236-7d70-8519-57851144d16d"
+    date = actual.codex_home / "sessions/2026/12/16"
+    date.mkdir(parents=True)
+    transcript = date / f"rollout-fixture-{session_id}.jsonl"
+    transcript.write_text("original Queen session")
+    resume = [
+        "queen-starter",
+        "prepare",
+        "--principal",
+        "queen-1",
+        "--repo",
+        "repo",
+        "--resume-session",
+        session_id,
+        "--profile",
+    ]
+    assert server.main_cli([*resume, "GPT1"]) == 0
+    resumed = json.loads(capsys.readouterr().out)
+    assert resumed["home_name"] == prepared["home_name"]
+    assert resumed["execution_lease"] == prepared["execution_lease"]
+    assert list(owner.root.glob("Queen*")) == [home]
+    saved_home, saved_source = owner.find_owned_resume(
+        principal_id="queen-1",
+        repository_id="repo",
+        profile_id="GPT1",
+        session_id=session_id,
+    )
+    assert saved_home == actual
+    assert saved_source.path == transcript
+    assert (
+        owner.find_owned_resume(
+            principal_id="other-queen",
+            repository_id="repo",
+            profile_id="GPT1",
+            session_id=session_id,
+        )
+        is None
+    )
+    assert server.main_cli([*resume, "GPT2"]) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_runtime_profile_mismatch"
+    }
+
+    monkeypatch.setattr(server, "_queen_starter_profile", lambda *_: "GPT2")
+    assert server.main_cli(args) == 1
+    assert json.loads(capsys.readouterr().out) == {
+        "error": "queen_runtime_binding_mismatch"
+    }
+
+
+def test_starter_launch_can_request_home_preparation_from_the_root_operator(
+    monkeypatch, capsys
+):
+    start_id = "019b2a1c-2236-7d70-8519-57851144d16c"
+    launch = Mock(return_value=0)
+    monkeypatch.setattr(queen_launch, "launch_registered_queen", launch)
+    monkeypatch.setattr(server.sys, "stdin", SimpleNamespace(fileno=lambda: 9))
+    args = [
+        "queen-starter",
+        "launch",
+        "--principal",
+        "queen-1",
+        "--repo",
+        "repo",
+        "--start-id",
+        start_id,
+        "--profile",
+        "GPT1",
+        "--model",
+        "gpt-6.2-sol",
+        "--reasoning",
+        "low",
+    ]
+    assert server.main_cli(args) == 0
+    launch.assert_called_once_with(
+        start_id=start_id,
+        resume_session=None,
+        principal_id="queen-1",
+        repository_id="repo",
+        profile_id="GPT1",
+        execution_home=None,
+        model_id="gpt-6.2-sol",
+        reasoning="low",
+        terminal=9,
+    )
+    assert not capsys.readouterr().out
+    launch.reset_mock()
+    resume_args = [
+        "--resume-session" if name == "--start-id" else name for name in args
+    ]
+    assert server.main_cli(resume_args) == 0
+    launch.assert_called_once_with(
+        start_id=None,
+        resume_session=start_id,
+        principal_id="queen-1",
+        repository_id="repo",
+        profile_id="GPT1",
+        execution_home=None,
+        model_id="gpt-6.2-sol",
+        reasoning="low",
+        terminal=9,
+    )
+
+
+def test_queen_resume_refuses_a_live_codex_holding_a_transcript_alias(
+    tmp_path, monkeypatch
+):
+    session = "019b2a1c-2236-7d70-8519-57851144d16c"
+    transcript = tmp_path / f"rollout-fixture-{session}.jsonl"
+    transcript.write_text("fixture\n", encoding="utf-8")
+    alias = tmp_path / "different-path.jsonl"
+    os.link(transcript, alias)
+    info = transcript.stat()
+    source = queen_runtime.QueenResumeSource(
+        session, transcript, Path(transcript.name), info.st_dev, info.st_ino
+    )
+    executable = tmp_path / "codex-fixture"
+    shutil.copy("/usr/bin/sleep", executable)
+    with (
+        alias.open("rb") as handle,
+        subprocess.Popen(
+            [str(executable), "30"],
+            pass_fds=(handle.fileno(),),
+        ) as process,
+    ):
+        original_iterdir = Path.iterdir
+        proc = Path("/proc")
+        monkeypatch.setattr(
+            Path,
+            "iterdir",
+            lambda path: iter([proc / str(process.pid)])
+            if path == proc
+            else original_iterdir(path),
+        )
+        try:
+            with pytest.raises(
+                QueenRuntimeError, match="queen_launch_session_already_active"
+            ):
+                queen_launch._require_resume_quiescent(source, os.geteuid())
+        finally:
+            process.terminate()
+            process.wait(timeout=5)
+
+
+def test_starter_prepares_one_home_for_the_approved_principal_version(
+    tmp_path, monkeypatch, capsys
+):
     session = "019b2a1c-2236-7d70-8519-57851144d16c"
     profile = tmp_path / "GPT1"
     catalog = profile / "codex-home/sessions/2026/12/15"
     catalog.mkdir(parents=True)
     source = catalog / f"rollout-fixture-{session}.jsonl"
     source.write_text("fixture session", encoding="utf-8")
-    queen = SimpleNamespace(principal_id="queen-1", class_id="koenigin", repo_id="repo", state="active",
-                            config_digest="sha256:" + "a" * 64, version=7)
+    queen = SimpleNamespace(
+        principal_id="queen-1",
+        class_id="koenigin",
+        repo_id="repo",
+        state="active",
+        config_digest="sha256:" + "a" * 64,
+        version=7,
+    )
     monkeypatch.setattr(server, "CODEX_USAGE_PROFILES_ROOT", tmp_path)
     monkeypatch.setattr(server, "_queen_starter_profile", lambda *_: "GPT1")
-    monkeypatch.setattr(server, "_queen_starter_principal", lambda principal_id: {"queen-1": queen}[principal_id])
+    monkeypatch.setattr(
+        server,
+        "_queen_starter_principal",
+        lambda principal_id: {"queen-1": queen}[principal_id],
+    )
     owner = manager(tmp_path)
     monkeypatch.setattr(queen_runtime, "QueenRuntimeHomeManager", lambda: owner)
-    args = ["queen-starter", "prepare", "--principal", "queen-1", "--repo", "repo", "--resume-session", session]
+    args = [
+        "queen-starter",
+        "prepare",
+        "--principal",
+        "queen-1",
+        "--repo",
+        "repo",
+        "--resume-session",
+        session,
+    ]
     assert server.main_cli(args) == 0
     prepared = json.loads(capsys.readouterr().out)
     assert prepared["read_only"] is False
@@ -622,7 +1112,12 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     assert continued["home_generation"] == 7
     assert continued["home_name"] == prepared["home_name"]
     assert continued["fence"] == prepared["fence"]
-    monkeypatch.setattr(server, "_queen_starter_profile", lambda cwd, home, selected_profile=None: selected_profile)
+    monkeypatch.setattr(
+        server,
+        "_queen_starter_profile",
+        lambda cwd, home, selected_profile=None: selected_profile,
+    )
+
     class ProcessInterrupted(BaseException):
         pass
 
@@ -631,6 +1126,7 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     owner._save_registry(registry)
     home_inode = (owner.root / "Queen1").stat().st_ino
     with monkeypatch.context() as patch:
+
         def terminate_before_active(_):
             raise ProcessInterrupted
 
@@ -647,16 +1143,28 @@ def test_starter_prepares_one_home_for_the_approved_principal_version(tmp_path, 
     assert (owner.root / "Queen1").stat().st_ino == home_inode
     assert owner._load_registry()["homes"]["1"]["state"] == "active"
     with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
-        owner.prepared_resume_profile(principal_id="queen-1", repository_id="another-repo", session_id=session)
-    resume = find_queen_resume_source(profile / "codex-home", tmp_path / "shared", session)
+        owner.prepared_resume_profile(
+            principal_id="queen-1", repository_id="another-repo", session_id=session
+        )
+    resume = find_queen_resume_source(
+        profile / "codex-home", tmp_path / "shared", session
+    )
     reopened = owner.read_prepared_resume(
-        prepared["home_name"], principal_id="queen-1", repository_id="repo",
-        resume_source=resume, profile_id="GPT1", owner_uid=os.geteuid(),
+        prepared["home_name"],
+        principal_id="queen-1",
+        repository_id="repo",
+        resume_source=resume,
+        profile_id="GPT1",
+        owner_uid=os.geteuid(),
     )
     assert reopened.codex_home == owner.root / "Queen1/codex-home"
     assert reopened.fence == prepared["fence"]
     with pytest.raises(QueenRuntimeError, match="queen_runtime_binding_mismatch"):
         owner.read_prepared_resume(
-            prepared["home_name"], principal_id="queen-1", repository_id="repo",
-            resume_source=resume, profile_id="GPT2", owner_uid=os.geteuid(),
+            prepared["home_name"],
+            principal_id="queen-1",
+            repository_id="repo",
+            resume_source=resume,
+            profile_id="GPT2",
+            owner_uid=os.geteuid(),
         )
