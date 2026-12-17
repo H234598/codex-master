@@ -24,6 +24,7 @@ _FD = Struct("=i")
 _MAX_REQUEST_BYTES = 4096
 _MAX_HOME_BYTES = 8192
 _HOME_FRAME = b"H"
+WORKER_HOME_COMMIT_FRAME = b"C"
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
 ROOT_WORKER_PROJECT_SOCKET = Path("/run/the-hive/worker-project-owner.sock")
@@ -190,6 +191,43 @@ def receive_worker_project_prepared(
 def require_worker_project_socket_file(path: Path) -> None:
     if os.getxattr(path, "security.selinux", follow_symlinks=False).rstrip(b"\0") != _OWNER_FILE_CONTEXT:
         raise WorkerProjectHandoffError("worker_project_socket_label_unverified")
+
+
+@contextmanager
+def lease_worker_owner_peer(
+    connection: socket.socket, enforcement: _SeqpacketEnforcementOperations, *, deadline_ns: int,
+) -> Iterator[tuple[int, tuple[int, int, int], bytes]]:
+    options = _ConnectedSeqpacketSocketOptions(connection, enforcement)
+    credentials = _require_worker_project_broker(connection, options)
+    with options.acquire_peer_pidfd() as broker_pidfd:
+        _wait(connection, broker_pidfd, select.POLLIN, deadline_ns)
+        # Inspect only the operation byte. The handler consumes and authenticates
+        # the complete packet, including its credentials and descriptor count.
+        operation = connection.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT)
+        if not operation:
+            raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+        yield broker_pidfd, credentials, operation
+
+
+def receive_worker_home_commit(
+    connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], *, deadline_ns: int,
+) -> bytes:
+    raw = _receive_peer_packet(connection, credentials, broker_pidfd, deadline_ns, limit=_MAX_HOME_BYTES + 1)
+    if not raw.startswith(WORKER_HOME_COMMIT_FRAME):
+        raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+    return raw[1:]
+
+
+def send_worker_home_commit(
+    connection: socket.socket, receiver_pidfd: int, payload: bytes, *, deadline_ns: int,
+) -> None:
+    if not 1 <= len(payload) <= _MAX_HOME_BYTES:
+        raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+    _require_project_owner_peer(connection)
+    with _hold_socket_peer_pidfd(connection) as owner_pidfd:
+        if pidfs_identity(owner_pidfd) != pidfs_identity(receiver_pidfd):
+            raise WorkerProjectHandoffError("worker_project_owner_unverified")
+        _send(connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME + payload, deadline_ns)
 
 
 @contextmanager

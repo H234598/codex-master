@@ -22,6 +22,8 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as prepare,
                 patch.object(native_worker_project_owner, "borrow_operator_worktree", Mock()) as borrow,
+                patch.object(fleet_worker_project_handoff, "lease_worker_owner_peer",
+                             return_value=nullcontext((18, (7, 0, 0), b"{"))),
             ):
                 owner = native_mcp_service._managed_worker_project_owner(image, account)
                 if not enabled:
@@ -36,6 +38,45 @@ class NativeMcpServiceTests(unittest.TestCase):
                     "request", 18, 123, image=image, uid=1000, gid=1000, home="/home/operator", user="operator",
                 )
 
+    def test_managed_worker_owner_serves_home_commit_on_its_existing_socket(self):
+        import socket
+        from contextlib import nullcontext
+        from struct import pack
+        from types import SimpleNamespace
+        from unittest.mock import patch
+
+        from the_hive import fleet_home_broker_install_selinux_v2, fleet_home_broker_install_stage_v2
+        from the_hive import fleet_v1_boot_owner, fleet_worker_project_handoff as wire, native_mcp_service
+        from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
+
+        account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
+        for with_descriptor in (False, True):
+            sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+            with (
+                sender, receiver,
+                patch.object(wire, "worker_project_socket_policy_loaded", return_value=True),
+                patch.object(wire, "_require_worker_project_broker", side_effect=lambda _, options: options.peer_credentials()),
+                patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
+                patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
+                patch.object(fleet_v1_boot_owner, "commit_worker_home_once", return_value=b"committed") as commit,
+                patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
+            ):
+                receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+                handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
+                frame = wire.WORKER_HOME_COMMIT_FRAME + b"order"
+                if with_descriptor:
+                    sender.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", sender.fileno()))])
+                    with self.assertRaises(GatewaySocketError):
+                        handler(receiver)
+                    commit.assert_not_called()
+                else:
+                    sender.send(frame)
+                    handler(receiver)
+                    self.assertEqual(sender.recv(32), b"committed")
+                    self.assertEqual(commit.call_args.args, (b"order",))
+                    self.assertEqual(commit.call_args.kwargs["operator_home"], Path(account.pw_dir))
+                    self.assertEqual(commit.call_args.kwargs["operator_uid"], account.pw_uid)
+                project.assert_not_called()
     def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch

@@ -89,6 +89,156 @@ def _next(state, **changes):
     )
 
 
+def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
+    from test_fleet_control_release_v2 import SPEC
+
+    boot = fleet_v1_boot_owner
+    binding_id = "hmac-sha256:" + "a" * 64
+    account = FleetAccountV2(
+        "account-worker", "Worker", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+        credential_binding_id=binding_id,
+    )
+    harness = _build_harness()
+    original = harness.home_port.commit
+
+    def check_home_order(current, projection, reservation):
+        state = harness.backend.read()
+        account_digest = boot.root._RootWorkerUsageProvider._digest("account", account.account_id)
+        ticket = replace(current, account_binding_digest=account_digest)
+        state = replace(state, tickets=(ticket,))
+        snapshot = replace(harness.registry.snapshot, accounts=(account,))
+        identity = boot.root.BrokerIdentity(
+            harness.port.principal_id, 3, "c1,c9", "slot", 7, "a" * 64, "b" * 64, ticket.fence_epoch.value,
+        )
+        order = boot._WorkerHomeCommitOrder(
+            SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
+            boot._lease_binding_reference_to_document(ticket.lease_binding_reference), "GPT2",
+        )
+        ledger = _encode_state(state)
+        assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
+        read_ticket, account_ref, profile = boot._read_worker_home_commit(snapshot, ledger, order)
+        assert read_ticket.request_id == ticket.request_id
+        assert account_ref == account.account_id
+        assert profile == boot.ProfileCredentialBinding("GPT2", binding_id)
+        for stale in (
+            replace(order, ledger_revision=order.ledger_revision + 1),
+            replace(order, snapshot_generation=snapshot.generation + 1),
+            replace(order, request_id="other-request"),
+            replace(order, lease_reference="sha256:" + "a" * 64),
+            replace(order, identity=replace(identity, fencing_epoch=identity.fencing_epoch + 1)),
+        ):
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                boot._read_worker_home_commit(snapshot, ledger, stale)
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            boot._read_worker_home_commit(replace(snapshot, accounts=()), ledger, order)
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            boot._WorkerHomeCommitOrder.decode(replace(order, profile_id="../outside").encode())
+
+        provider = object.__new__(boot.root._RootWorkerUsageProvider)
+        provider._principal_id = identity.agent_id
+        provider._registry = SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(snapshot))
+        account_lease = reservation._binding_input()
+        held = False
+
+        @contextmanager
+        def reserve(allocator, lease, receipt):
+            nonlocal held
+            assert (allocator, lease, receipt) == (harness.allocator, account_lease.lease, account_lease.receipt)
+            held = True
+            try:
+                yield SimpleNamespace(profile=boot.ProfileBinding(profile.profile_id, binding_id)), current.lease_binding_reference
+            finally:
+                held = False
+
+        monkeypatch.setattr(provider, "lease_account_binding", reserve)
+        monkeypatch.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
+        def send(channel, owner_pidfd, payload, *, deadline_ns):
+            assert held and (channel, owner_pidfd) == ("channel", 7)
+            assert boot._WorkerHomeCommitOrder.decode(payload) == order
+
+        monkeypatch.setattr(boot.root, "send_worker_home_commit", send)
+        home = boot.root.DirectoryIdentity(2, 3, 0o40700)
+        auth = boot._StagedV1CanaryAuth(profile, home, identity.mcs_pair, "c" * 64, "d" * 64)
+        fid = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
+        boot_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        receipt = boot._CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot_id, fid, auth)
+        monkeypatch.setattr(boot.root, "_control2_boot_id", lambda: boot_id)
+
+        with monkeypatch.context() as native:
+            from the_hive import queen_launch
+
+            registry = SimpleNamespace(
+                _lease_current_snapshot=lambda: nullcontext(snapshot),
+                _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: ledger),
+            )
+            authority = boot._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", None, (1000, 1000))
+            native.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+            native.setattr(boot, "worker_service_unit_snapshot", lambda _unit: ("", "", "not-found"))
+            native.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
+            opened = []
+
+            def open_authority(root_fd, path, flags):
+                assert root_fd == authority.pid1_root
+                fd = os.open("/dev/null", os.O_RDONLY)
+                opened.append((path, fd))
+                return fd
+
+            native.setattr(boot.root, "_openat2", open_authority)
+            native.setattr(queen_launch, "_queen_usage_account",
+                           lambda *_args: {"backend_account_id": "backend-worker"})
+
+            def materialize(qualification, selected_profile, fd, seen_home, *, mcs_pair):
+                assert qualification.fleet_account_ref == account.account_id
+                assert qualification.expected_backend_account_id == "backend-worker"
+                assert (selected_profile, fd, seen_home, mcs_pair) == (profile, 17, home, identity.mcs_pair)
+                return auth
+
+            native.setattr(boot, "CodexUsageCredentialAuthority", lambda *_args, **_kw: SimpleNamespace(
+                _materialize_worker_auth=materialize, close=lambda: None,
+            ))
+
+            def publish(parent, observed, pair, *, stage_auth, lease_publication, require_current):
+                assert (parent, observed.request_id, pair) == (authority.home_parent, ticket.request_id, identity.mcs_pair)
+                require_current()
+                assert stage_auth(17, home) == auth
+                return receipt
+
+            native.setattr(boot, "_publish_worker_home", publish)
+            assert boot.commit_worker_home_once(
+                order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                require_broker=lambda: None, deadline_ns=100,
+            ) == receipt.encode()
+            assert [path for path, _fd in opened] == [
+                "home/operator/.local/share/codex-usage/profiles",
+                "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
+            ]
+            for _path, fd in opened:
+                with pytest.raises(OSError):
+                    os.fstat(fd)
+
+        def verify_slot():
+            assert harness.ledger.read(current.request_id) is current
+
+        mismatched = replace(receipt, auth=replace(auth, profile=boot.ProfileCredentialBinding("GPT3", binding_id)))
+        monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: mismatched.encode())
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            provider.commit_worker_home(
+                harness.ledger, current, identity, reservation, SPEC, require_current_slot=verify_slot, deadline_ns=100,
+            )
+        assert not held
+
+        monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: receipt.encode())
+        assert provider.commit_worker_home(
+            harness.ledger, current, identity, reservation, SPEC, require_current_slot=verify_slot, deadline_ns=100,
+        ) == receipt
+        assert not held
+        return original(current, projection, reservation)
+
+    object.__setattr__(harness.home_port, "commit", check_home_order)
+    harness.port.coordinate(harness.ticket, harness.carrier)
+
+
 @pytest.mark.parametrize(
     "mode", ("authorized", "changed_plan", "foreign_sender", "missing_pidfd", "extra_pidfd", "unlabelled_owner"),
 )
@@ -244,7 +394,7 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
     @contextmanager
     def installed_authority(release, *, deadline_ns):
         assert release is approval.release and deadline_ns == 100
-        yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", inspect_unit)
+        yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", inspect_unit, (1000, 1000))
 
     monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
     monkeypatch.setattr(fleet_v1_boot_owner._WorkerProjectHomeOrder, "decode", lambda raw: home_order)

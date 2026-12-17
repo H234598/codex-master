@@ -274,12 +274,13 @@ from the_hive.worker_spawn_ledger import (
     WorkerSpawnTicketV2,
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
-from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
+from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2, WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
     WorkerProjectHandoff,
     _require_project_owner_peer,
     receive_worker_project_prepared,
+    send_worker_home_commit,
     send_worker_project_handoff,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
@@ -4447,6 +4448,64 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 ProfileCredentialBinding(binding.profile.profile_id, binding.profile.credential_binding_id),
                 home_fd, home, mcs_pair=mcs_pair,
             )
+
+    def commit_worker_home(
+        self, ledger: WorkerSpawnLedger, ticket: WorkerSpawnTicketV2, identity: BrokerIdentity,
+        reservation: WorkerRegistryReservationV2, release: ControlReleaseSpecV2, *,
+        require_current_slot: Callable[[], None], deadline_ns: int,
+    ) -> object:
+        """Ask the installed Native owner to publish the Home for this live reservation."""
+        from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome, _WorkerHomeCommitOrder
+        from the_hive.runtime_account_allocator import _lease_binding_reference_to_document
+
+        if (
+            type(ledger) is not WorkerSpawnLedger
+            or type(ticket) is not WorkerSpawnTicketV2
+            or type(identity) is not BrokerIdentity
+            or type(reservation) is not WorkerRegistryReservationV2
+            or identity.agent_id != self._principal_id
+            or identity.agent_id != reservation.principal_id
+            or identity.fencing_epoch != ticket.fence_epoch.value
+            or ticket.phase is not SpawnPhase.PROJECTED
+            or ticket.ticket_id != reservation.resolution.ticket_id
+            or ticket.fence_epoch != reservation.ticket_fence_epoch
+            or ticket.ledger_revision.value != reservation.ticket_ledger_revision.value + 1
+            or ticket.lease_binding_reference != reservation._binding_reference()
+        ):
+            _fail("root_worker_home_scope_unverified")
+        account = reservation._binding_input()
+
+        def verify() -> None:
+            if ledger.read(ticket.request_id) is not ticket:
+                _fail("root_worker_home_scope_unverified")
+            require_current_slot()
+
+        verify()
+        with self.lease_account_binding(ledger._allocator, account.lease, account.receipt) as (selected, reference):
+            if reference != ticket.lease_binding_reference:
+                _fail("root_worker_home_scope_unverified")
+            profile = ProfileCredentialBinding(selected.profile.profile_id, selected.profile.credential_binding_id)
+            with self._registry._lease_current_snapshot() as snapshot:
+                generation = snapshot.generation
+            order = _WorkerHomeCommitOrder(
+                release, generation, identity, ticket.request_id, ticket.ledger_revision.value,
+                _lease_binding_reference_to_document(reference), profile.profile_id,
+            )
+            with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+                verify()
+                send_worker_home_commit(connection, owner_pidfd, order.encode(), deadline_ns=deadline_ns)
+                raw = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            committed = _CommittedWorkerHome.decode(raw)
+            if (
+                committed.ticket_id != ticket.ticket_id
+                or committed.fence_epoch != ticket.fence_epoch
+                or committed.boot_id != _control2_boot_id()
+                or committed.auth.mcs_pair != identity.mcs_pair
+                or committed.auth.profile != profile
+            ):
+                _fail("root_worker_home_scope_unverified")
+            verify()
+            return committed
 
     def release_reservation(self, reservation: AccountReservation) -> bool:
         with self._lock:

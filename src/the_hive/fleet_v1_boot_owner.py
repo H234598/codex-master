@@ -9,6 +9,7 @@ from hashlib import sha256
 from io import BytesIO
 import json
 import os
+from pathlib import Path
 from secrets import token_hex
 import socket
 import stat
@@ -16,7 +17,7 @@ from zipfile import ZipFile
 
 from the_hive import fleet_home_broker_install_journal_v2 as journal
 from the_hive import fleet_root_system_bus as root
-from the_hive.dynamic_teamlead import ProfileBinding
+from the_hive.dynamic_teamlead import ProfileBinding, _eligible_account, _valid_profile_id
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketPeer,
     require_gateway_socket_peer,
@@ -101,12 +102,12 @@ from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, lease_worker_project_handoff, send_worker_project_prepared,
 )
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
-from the_hive.runtime_account_allocator import RuntimeAccountAllocator
+from the_hive.runtime_account_allocator import RuntimeAccountAllocator, _lease_binding_reference_to_document
 from the_hive.runtime_process import worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
     FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnLedger, WorkerSpawnTicketV2,
 )
-from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
+from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
 
 
@@ -715,6 +716,112 @@ class _CommittedWorkerHome:
     identity: _FilesystemIdentity
     auth: _StagedV1CanaryAuth
 
+    def encode(self) -> bytes:
+        return json.dumps(asdict(self), ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_CommittedWorkerHome":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            identity = _FilesystemIdentity(**data["identity"])
+            auth = data["auth"]
+            result = cls(
+                data["ticket_id"], FenceEpoch(**data["fence_epoch"]), data["boot_id"], identity,
+                _StagedV1CanaryAuth(
+                    ProfileCredentialBinding(**auth["profile"]), root.DirectoryIdentity(**auth["home"]),
+                    auth["mcs_pair"], auth["auth_sha256"], auth["account_sha256"],
+                ),
+            )
+            if (
+                result.encode() != raw
+                or type(result.ticket_id) is not str
+                or not result.ticket_id
+                or root._UNIT_BOOT_ID.fullmatch(result.boot_id) is None
+                or any(type(value) is not int or value < 0 for value in asdict(identity).values())
+                or identity.inode <= 0
+                or identity.mode != (stat.S_IFDIR | 0o700)
+                or (identity.uid, identity.gid) != (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
+                or result.auth.home != root.DirectoryIdentity(identity.device, identity.inode, identity.mode)
+                or any(root._UNIT_FILE_SHA256.fullmatch(item) is None
+                       for item in (result.auth.auth_sha256, result.auth.account_sha256))
+            ):
+                raise ValueError
+            return result
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _WorkerHomeCommitOrder:
+    release: ControlReleaseSpecV2
+    snapshot_generation: int
+    identity: root.BrokerIdentity
+    request_id: str
+    ledger_revision: int
+    lease_reference: str
+    profile_id: str
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "release": encode_control_release_v2(self.release).decode("utf-8"),
+            "snapshot_generation": self.snapshot_generation,
+            "identity": asdict(self.identity),
+            "request_id": self.request_id,
+            "ledger_revision": self.ledger_revision,
+            "lease_reference": self.lease_reference,
+            "profile_id": self.profile_id,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_WorkerHomeCommitOrder":
+        try:
+            fields = json.loads(raw.decode("utf-8"))
+            manifest = fields.pop("release").encode("utf-8")
+            fields["identity"] = root.BrokerIdentity(**fields["identity"])
+            order = cls(decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]), **fields)
+            _valid_profile_id(order.profile_id)
+            if (
+                not order.identity.agent_id.startswith("dw-")
+                or type(order.request_id) is not str
+                or not 1 <= len(order.request_id) <= 256
+                or type(order.snapshot_generation) is not int
+                or not 1 <= order.snapshot_generation <= root.MAX_CHPB_GENERATION
+                or type(order.ledger_revision) is not int
+                or order.ledger_revision <= 0
+                or not isinstance(order.lease_reference, str)
+                or order.encode() != raw
+            ):
+                raise ValueError
+            return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
+
+
+def _read_worker_home_commit(
+    snapshot: FleetSnapshotV2, ledger_bytes: bytes, order: _WorkerHomeCommitOrder,
+) -> tuple[WorkerSpawnTicketV2, str, ProfileCredentialBinding]:
+    state = _decode_worker_ledger(ledger_bytes)
+    ticket = next((item for item in state.tickets if item.request_id == order.request_id), None)
+    if (
+        snapshot.generation != order.snapshot_generation
+        or ticket is None
+        or ticket.phase is not SpawnPhase.PROJECTED
+        or ticket.fence_epoch.value != order.identity.fencing_epoch
+        or ticket.ledger_revision.value != order.ledger_revision
+        or ticket.lease_binding_reference is None
+        or _lease_binding_reference_to_document(ticket.lease_binding_reference) != order.lease_reference
+        or any(row.principal_id == order.identity.agent_id for row in snapshot.runtime_principals)
+    ):
+        root._fail("root_worker_home_scope_unverified")
+    matches = [
+        row for row in snapshot.accounts
+        if root._RootWorkerUsageProvider._digest("account", row.account_id) == ticket.account_binding_digest
+    ]
+    if len(matches) != 1 or not _eligible_account(matches[0]).credential_binding_id:
+        root._fail("root_worker_home_scope_unverified")
+    account = matches[0]
+    return ticket, account.account_id, ProfileCredentialBinding(order.profile_id, account.credential_binding_id)
+
 
 @dataclass(frozen=True, slots=True, repr=False)
 class _WorkerProjectHomeOrder:
@@ -923,6 +1030,7 @@ class _InstalledWorkerProjectAuthority:
     registry: root.RootFleetV2RegistryStore
     systemd_archive: bytes
     inspect_unit: Callable[[OpenAICanaryInstalledUnit, int], root._BootUnitState]
+    operator_owner: tuple[int, int]
 
 
 @contextmanager
@@ -1007,7 +1115,9 @@ def _lease_installed_worker_project_authority(
         ):
             root._fail("root_worker_unit_scope_unverified")
         inspect_unit = held.enter_context(_lease_worker_unit_inspection(deadline_ns))
-        yield _InstalledWorkerProjectAuthority(pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit)
+        yield _InstalledWorkerProjectAuthority(
+            pid1_root, home_parent, runtime_fd, registry, archive, inspect_unit, legacy.owner,
+        )
 
 
 def prepare_worker_project_handoff_once(
@@ -1048,6 +1158,60 @@ def prepare_worker_project_handoff_once(
             connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
         )
         return prepared
+
+
+def commit_worker_home_once(
+    raw: bytes, *, operator_home: Path, operator_uid: int, operator_gid: int,
+    require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    """Publish a Home using the installed journal and profile credential authority."""
+    from the_hive.queen_launch import _queen_usage_account
+
+    order = _WorkerHomeCommitOrder.decode(raw)
+    mcs_pair = order.identity.mcs_pair
+    usage = operator_home / ".local/share/codex-usage"
+    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        if authority.operator_owner != (operator_uid, operator_gid) or not operator_home.is_absolute():
+            root._fail("root_worker_home_scope_unverified")
+        registry = authority.registry
+        with registry._lease_current_snapshot() as snapshot, ExitStack() as held:
+            ledger_bytes = registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
+            ticket, account_ref, profile = _read_worker_home_commit(snapshot, ledger_bytes, order)
+            unit = root.agent_unit_name_for_mcs(mcs_pair)
+            parent_fd = authority.home_parent
+
+            def require_current() -> None:
+                root._pid1_now(deadline_ns)
+                if worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found")):
+                    root._fail("root_worker_home_scope_unverified")
+                require_broker()
+                root._pid1_now(deadline_ns)
+
+            require_current()
+            profiles = root._openat2(authority.pid1_root, str(usage / "profiles").removeprefix("/"), root._DIRECTORY_FLAGS)
+            held.callback(os.close, profiles)
+            key = root._openat2(
+                authority.pid1_root, "var/lib/codex-master-home-broker/.v1-gpt1-qualification/binding.key",
+                os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+            )
+            held.callback(os.close, key)
+            credentials = CodexUsageCredentialAuthority(
+                profiles, key, expected_uid=operator_uid, expected_gid=operator_gid,
+            )
+            held.callback(credentials.close)
+            record = _queen_usage_account(usage, profile.profile_id, operator_uid)
+            qualification = _OpenAIProfileQualificationInput(
+                account_ref, profile.profile_id, record["backend_account_id"], False,
+            )
+
+            def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
+                return credentials._materialize_worker_auth(qualification, profile, home_fd, home, mcs_pair=mcs_pair)
+
+            committed = _publish_worker_home(
+                parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
+                lease_publication=nullcontext, require_current=require_current,
+            )
+    return committed.encode()
 
 
 def prepare_installed_worker_start(
