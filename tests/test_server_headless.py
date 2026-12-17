@@ -3573,7 +3573,7 @@ def test_worktree_create_registers_public_attestation_without_path_leak(
     assert result["write_scope"]["state"] == "available"
     attestation_id = result["write_scope"]["attestation_id"]
     assert result["path_kind"] == "project_relative"
-    assert str(project.repository) not in repr(result)
+    assert str(project.repository.parent) not in repr(result)
     attestation = project.scope_store.read(attestation_id)
     assert attestation.agent_id == "d1"
     assert attestation.worktree_path.parent == project.worktrees
@@ -4478,15 +4478,10 @@ def test_headless_write_worktree_create_assign_runner_integration(
             )
         assert swapped
         assert not server.subprocess.Popen.called
-        leases = lifecycle_store.snapshot().active_uses
+        assert not lifecycle_store.snapshot().active_uses
         if scenario == "early_attestation_swap":
-            assert not leases
             assert scope_store.read(swapped[0].attestation_id).lifecycle == "available"
         else:
-            assert len(leases) == 1
-            assert leases[0].binding.canonical_source_path == scope_store.read(
-                created["write_scope"]["attestation_id"]
-            ).worktree_path
             assert scope_store.read(swapped[0].attestation_id).lifecycle == "consumed"
         assert (
             scope_store.read(created["write_scope"]["attestation_id"]).lifecycle

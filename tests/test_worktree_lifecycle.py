@@ -71,6 +71,32 @@ def worker_project_owner(tmp_path):
         fixture.close()
 
 
+def test_unstarted_headless_abort_releases_only_the_exact_assignment(
+    worker_project_owner,
+):
+    fixture = worker_project_owner
+    store = fixture.store
+    store._record_created_worktree(fixture.binding, fixture.attestation)
+    assignment = store.begin_use(
+        fixture.binding, principal_id="headless", session_id="assignment-one",
+        assignment_id="assignment-one", now=1,
+    )
+    sibling = store.begin_use(
+        fixture.binding, principal_id="other", session_id="assignment-two",
+        assignment_id="assignment-two", now=2,
+    )
+    with pytest.raises(WorktreeLifecycleError, match="use_lease_stale"):
+        store.abort_unstarted_headless_assignment(
+            replace(assignment, revision=sibling.revision), now=3,
+        )
+    assert store.snapshot().active_uses == (assignment, sibling)
+
+    store.abort_unstarted_headless_assignment(assignment, now=3)
+
+    assert store.snapshot().active_uses == (sibling,)
+    assert store.last_use_ended_at(fixture.binding) is None
+
+
 @pytest.mark.parametrize("drift", [None, "second_use", "other_assignment", "write_type", "no_origin", "old_owner"])
 def test_worker_project_view_joins_current_registered_use_and_write_scope(tmp_path, worker_project_owner, drift):
     binding = worker_project_owner.binding

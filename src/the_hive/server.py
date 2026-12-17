@@ -18492,6 +18492,21 @@ def _bind_tracked_g5_start(
     return lifecycle, bound
 
 
+def _abort_unstarted_headless_worktree_use(
+    tracked: tuple[WorktreeLifecycleStore, UseLease] | None, error: Exception,
+) -> None:
+    if tracked is None:
+        return
+    lifecycle, lease = tracked
+    try:
+        lifecycle.abort_unstarted_headless_assignment(lease, now=int(time.time()))
+    except Exception as cleanup_error:
+        error.add_note(
+            "headless_pre_spawn_worktree_release_unverified: "
+            + type(cleanup_error).__name__
+        )
+
+
 def _g5_runner_env_prefix(
     *,
     managed_codex: bool,
@@ -20096,6 +20111,7 @@ def _assign_headless_agent(
         if write_scope_binding is not None and write_scope_store is not None:
             with contextlib.suppress(Exception):
                 write_scope_store.finalize(write_scope_binding)
+        _abort_unstarted_headless_worktree_use(lifecycle_use, error)
         if isinstance(error, HeadlessWriteScopeFailure):
             _raise_headless_scope_failure(error)
         raise
@@ -20167,10 +20183,11 @@ def _assign_headless_agent(
                 marker = _headless_marker(agent)
                 marker.update({"state": "ready", "assignment_id": assignment_id})
                 _write_headless_marker(agent, marker)
-    except Exception:
+    except Exception as error:
         if write_scope_binding is not None and write_scope_store is not None:
             with contextlib.suppress(Exception):
                 write_scope_store.finalize(write_scope_binding)
+        _abort_unstarted_headless_worktree_use(lifecycle_use, error)
         release_headless_inflight_claim()
         if release_on_completion:
             with contextlib.suppress(Exception):
