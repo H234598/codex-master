@@ -16,6 +16,7 @@ import pytest
 from the_hive import server
 from the_hive import native_mcp_relay, queen_launch, queen_role, queen_runtime
 from the_hive.hive import principals
+from the_hive.hive_policy import load_common_policy
 from the_hive.queen_runtime import (
     QueenRuntimeError,
     QueenRuntimeHomeManager,
@@ -231,6 +232,29 @@ def test_queen_launch_pins_each_release_without_replacing_the_home_configuration
             )
     finally:
         os.close(descriptor)
+
+
+@pytest.mark.parametrize("existing", [None, "AGENTS.md", "AGENTS.override.md"])
+def test_queen_home_publishes_common_policy_only_as_default(tmp_path, existing):
+    instructions = tmp_path / "AGENTS.md"
+    if existing is not None:
+        instructions = tmp_path / existing
+        instructions.write_text("Existing instructions.\n", encoding="utf-8")
+    descriptor = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        queen_launch._ensure_default_instructions(descriptor, os.geteuid(), os.getegid())
+        initial = instructions.stat()
+        queen_launch._ensure_default_instructions(descriptor, os.geteuid(), os.getegid())
+    finally:
+        os.close(descriptor)
+
+    assert instructions.stat().st_ino == initial.st_ino
+    assert set(tmp_path.iterdir()) == {instructions}
+    if existing is None:
+        assert instructions.read_bytes() == load_common_policy().common_bytes
+        assert initial.st_mode & 0o777 == 0o600
+    else:
+        assert instructions.read_text(encoding="utf-8") == "Existing instructions.\n"
 
 
 def test_queen_resume_overrides_the_working_directory_and_only_trusts_the_registered_root(

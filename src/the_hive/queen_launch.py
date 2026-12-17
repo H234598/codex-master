@@ -121,38 +121,58 @@ def _ensure_configuration(
             home_fd, config, uid, gid, trusted_project=trusted_project
         )
     except FileNotFoundError:
-        temporary = f".queen-config-{secrets.token_hex(16)}.tmp"
-        descriptor = os.open(
-            temporary,
-            os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
-            0o600,
-            dir_fd=home_fd,
-        )
-        try:
-            os.fchown(descriptor, uid, gid)
-            os.fchmod(descriptor, 0o600)
-            if os.write(descriptor, config) != len(config):
-                raise QueenRuntimeError("queen_runtime_configuration_unavailable")
-            os.fsync(descriptor)
-            try:
-                os.link(
-                    temporary,
-                    "config.toml",
-                    src_dir_fd=home_fd,
-                    dst_dir_fd=home_fd,
-                    follow_symlinks=False,
-                )
-            except FileExistsError:
-                pass
-        finally:
-            try:
-                os.unlink(temporary, dir_fd=home_fd)
-                os.fsync(home_fd)
-            finally:
-                os.close(descriptor)
+        _publish_default_home_file(home_fd, "config.toml", config, uid, gid)
         _verify_configuration(
             home_fd, config, uid, gid, trusted_project=trusted_project
         )
+
+
+def _publish_default_home_file(
+    home_fd: int, name: str, content: bytes, uid: int, gid: int
+) -> None:
+    temporary = f".queen-config-{secrets.token_hex(16)}.tmp"
+    descriptor = os.open(
+        temporary,
+        os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+        0o600,
+        dir_fd=home_fd,
+    )
+    try:
+        os.fchown(descriptor, uid, gid)
+        os.fchmod(descriptor, 0o600)
+        if os.write(descriptor, content) != len(content):
+            raise QueenRuntimeError("queen_runtime_configuration_unavailable")
+        os.fsync(descriptor)
+        try:
+            os.link(
+                temporary,
+                name,
+                src_dir_fd=home_fd,
+                dst_dir_fd=home_fd,
+                follow_symlinks=False,
+            )
+        except FileExistsError:
+            pass
+    finally:
+        try:
+            os.unlink(temporary, dir_fd=home_fd)
+            os.fsync(home_fd)
+        finally:
+            os.close(descriptor)
+
+
+def _ensure_default_instructions(home_fd: int, uid: int, gid: int) -> None:
+    from the_hive.hive_policy import load_common_policy
+
+    for name in ("AGENTS.override.md", "AGENTS.md"):
+        try:
+            os.stat(name, dir_fd=home_fd, follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        return
+    _publish_default_home_file(
+        home_fd, "AGENTS.md", load_common_policy().common_bytes, uid, gid
+    )
 
 
 def _verify_configuration(
@@ -458,6 +478,7 @@ def supervise_prepared_queen(
         )
         if resume_source is not None:
             _require_resume_quiescent(resume_source, account.pw_uid)
+        _ensure_default_instructions(home_fd, account.pw_uid, account.pw_gid)
         command = [
             "/usr/bin/setpriv",
             f"--reuid={account.pw_uid}",
