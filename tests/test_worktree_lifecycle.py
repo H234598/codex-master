@@ -33,6 +33,7 @@ from the_hive.worktree_lifecycle import (
     WorktreeLifecycleStore,
 )
 from the_hive import worktree_lifecycle as lifecycle_module
+from the_hive.hook_session_pin_store import HookSessionPinStoreV1
 from the_hive.native_original import NativeBindingError, NativeOriginal
 from lifecycle_owner_fixture import OwnerFixture, create_owner_fixture
 
@@ -57,18 +58,6 @@ def _binding(root: Path) -> WorktreeBinding:
         base_ref=None,
     )
     return WorktreeBinding.from_creation_attestation(attestation)
-
-
-def _register_origin(
-    store: WorktreeLifecycleStore, binding: WorktreeBinding, root: Path
-) -> None:
-    attestation = HeadlessWriteScopeStore(root / "origin-state").create(
-        "agent.test",
-        binding.canonical_source_path,
-        binding.canonical_source_path,
-        base_ref=None,
-    )
-    store._record_created_worktree(binding, attestation)
 
 
 @pytest.fixture
@@ -665,6 +654,14 @@ def test_native_reentry_keeps_absent_or_live_rows_protected(
     )
 
 
+def _process_owner(
+    owner_root: Path, checkpoint_record: dict, binding: WorktreeBinding
+) -> OwnerFixture:
+    classes = load_agent_class_catalog(Path(__file__).parent / "fixtures/hive/classes-valid.json")
+    config = load_hive_config(owner_root / "config.json", classes)
+    return OwnerFixture(owner_root, binding, None, config, classes, checkpoint_record)
+
+
 def _run_lifecycle_operation(
     owner_root: Path,
     checkpoint_record: dict,
@@ -673,9 +670,7 @@ def _run_lifecycle_operation(
     barrier: multiprocessing.Barrier,
     output: multiprocessing.Queue,
 ) -> None:
-    classes = load_agent_class_catalog(Path(__file__).parent / "fixtures/hive/classes-valid.json")
-    config = load_hive_config(owner_root / "config.json", classes)
-    owner = OwnerFixture(owner_root, binding, None, config, classes, checkpoint_record)
+    owner = _process_owner(owner_root, checkpoint_record, binding)
     try:
         store = owner.open()
         with owner.bindings():
@@ -728,41 +723,57 @@ def _run_lifecycle_processes(
         output.join_thread()
 
 
-def _native_reference_process(
-    attempt: multiprocessing.Event,
-    held: multiprocessing.Event,
-    release: multiprocessing.Event,
-    output: multiprocessing.Queue,
-) -> None:
-    attempt.set()
-    with server_module.spawn_admission_lock():
-        with server_module.native_agent_registry_lock():
-            result = server_module._native_worktree_lifecycle_denial(
-                reference_id="native.race"
-            )
-            output.put(("native", result))
-            held.set()
-            release.wait()
-
-
-def _native_claim_process(
+def _run_native_operation(
+    owner_root: Path,
+    checkpoint_record: dict,
     binding: WorktreeBinding,
+    operation: str,
     attempt: multiprocessing.Event,
     held: multiprocessing.Event,
     release: multiprocessing.Event,
     output: multiprocessing.Queue,
 ) -> None:
+    owner = _process_owner(owner_root, checkpoint_record, binding)
+    state_root = owner_root / "state"
+    locks = state_root / "locks"
     attempt.set()
-    with server_module.spawn_admission_lock():
-        with server_module.native_agent_registry_lock():
-            try:
-                server_module._claim_worktree_maintenance(binding, now=20)
-            except WorktreeLifecycleError as exc:
-                output.put(("claim_denied", str(exc)))
-            else:
-                output.put(("claim", "claimed"))
-            held.set()
-            release.wait()
+    try:
+        lifecycle = owner.open()
+        pins = HookSessionPinStoreV1.open_at(owner_root / "hook-pins")
+        with (
+            owner.bindings(),
+            patch.object(server_module, "STATE_ROOT", state_root),
+            patch.object(server_module, "LOCK_DIR", locks),
+            patch.object(server_module, "NATIVE_AGENT_REGISTRY_FILE", state_root / "native-agents.json"),
+            patch.object(server_module, "NATIVE_AGENT_REGISTRY_LOCK_FILE", locks / "native-agents.lock"),
+            patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
+            patch.object(server_module, "hold_retained_pin_bindings", pins.hold_bindings),
+        ):
+            with (
+                server_module._hold_server_lifecycle_inputs(),
+                server_module.spawn_admission_lock(),
+                server_module.native_agent_registry_lock(),
+            ):
+                if operation == "native":
+                    result = server_module._native_worktree_lifecycle_denial(
+                        reference_id="native.race"
+                    )
+                    output.put(("native", result))
+                else:
+                    try:
+                        server_module._claim_worktree_maintenance(binding, now=20)
+                    except WorktreeLifecycleError as exc:
+                        output.put(("claim_denied", str(exc)))
+                    else:
+                        output.put(("claim", "claimed"))
+                held.set()
+                assert release.wait(timeout=45)
+    except Exception as exc:
+        output.put(("error", str(exc)))
+        held.set()
+        raise
+    finally:
+        owner.close()
 
 
 def _runtime_process() -> subprocess.Popen[str]:
@@ -1624,19 +1635,20 @@ def test_binding_rejects_unrelated_git_common_directory(tmp_path: Path) -> None:
 
 def test_native_reference_blocks_maintenance_for_any_project_source(
     tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    state = HiveStateStore(tmp_path / "state")
-    store = WorktreeLifecycleStore(state)
-    first = _binding(tmp_path)
+    owner, first = enrolled_worktree
     second = _binding(tmp_path / "second")
-    _register_origin(store, first, tmp_path)
-    _complete_use(store, first)
-    store.reserve_native_reference(reference_id="native.spawn.1", now=1)
+    _complete_use(owner.store, first, owner=owner)
+    store = owner.store
+    with pytest.raises(WorktreeLifecycleError, match="worktree_binding_unknown"):
+        store.claim_maintenance(second, now=5)
+    store.reserve_native_reference(reference_id="native.spawn.1", now=6)
 
     with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
-        store.claim_maintenance(first, now=2)
+        store.claim_maintenance(first, now=7)
     with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
-        store.claim_maintenance(second, now=2)
+        store.claim_maintenance(second, now=7)
 
 
 def test_maintenance_claim_blocks_new_native_reference(
@@ -1679,13 +1691,12 @@ def test_repeated_native_admissions_share_one_bounded_pending_reference(
 
 
 def test_native_writer_persists_reference_before_pruning_expired_reservation(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(lifecycle, binding, tmp_path)
-    _complete_use(lifecycle, binding)
+    owner, binding = enrolled_worktree
+    state_root = owner.root / "state"
+    _complete_use(owner.store, binding, owner=owner)
+    lifecycle = owner.store
     native_file = state_root / "native-agents.json"
     with (
         patch.object(server_module, "STATE_ROOT", state_root),
@@ -1725,15 +1736,16 @@ def test_native_writer_persists_reference_before_pruning_expired_reservation(
             lifecycle.claim_maintenance(binding, now=2_001)
 
 
+@pytest.mark.usefixtures("private_pin_host")
 def test_native_writer_persists_reference_before_pruning_unpinned_history(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(lifecycle, binding, tmp_path)
-    _complete_use(lifecycle, binding)
+    owner, binding = enrolled_worktree
+    state_root = owner.root / "state"
+    _complete_use(owner.store, binding, owner=owner)
+    lifecycle = owner.store
     native_file = state_root / "native-agents.json"
+    pins = HookSessionPinStoreV1.create_at(owner.root / "hook-pins")
     agents = [
         {
             "session_id": f"parent-{index}",
@@ -1757,108 +1769,91 @@ def test_native_writer_persists_reference_before_pruning_unpinned_history(
             server_module, "_worktree_lifecycle_store", return_value=lifecycle
         ),
         patch(
-            "the_hive.native_registry.retained_pin_session_ids",
-            return_value=frozenset(),
+            "the_hive.native_registry.hold_retained_pin_bindings", pins.hold_bindings
         ),
     ):
         server_module._write_native_agent_registry(
             {"schema_version": 2, "agents": agents, "sessions": [], "reservations": []},
             now=2_000,
         )
-        assert (
-            len(json.loads(native_file.read_text(encoding="utf-8"))["agents"]) == 1024
-        )
+        recorded = json.loads(native_file.read_text(encoding="utf-8"))["agents"]
+        assert [row["agent_id"] for row in recorded] == [
+            row["agent_id"] for row in agents[1:]
+        ]
         with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
             lifecycle.claim_maintenance(binding, now=2_001)
 
 
+@pytest.mark.usefixtures("private_pin_host")
+@pytest.mark.parametrize(
+    ("native_first", "expected"),
+    [
+        (True, (("native", None), ("claim_denied", "native_reference_active"))),
+        (
+            False,
+            (
+                ("claim", "claimed"),
+                ("native", {
+                    "allowed": False,
+                    "error_code": "spawn_capacity_unavailable",
+                    "reason_codes": ["maintenance_claim_active"],
+                }),
+            ),
+        ),
+    ],
+)
 def test_native_claim_fence_race_uses_real_hive_state_and_registry_locks(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+    native_first: bool,
+    expected: tuple,
 ) -> None:
-    context = multiprocessing.get_context("fork")
-    for first in ("native", "claim"):
-        case_root = tmp_path / first
-        case_root.mkdir()
-        binding = _binding(case_root)
-        state_root = case_root / "state"
-        lifecycle = WorktreeLifecycleStore(HiveStateStore(state_root))
-        _register_origin(lifecycle, binding, case_root)
-        _complete_use(lifecycle, binding)
-        native_file = state_root / "native-agents.json"
-        lock_file = state_root / "locks" / "native-agents.lock"
-        with (
-            patch.object(server_module, "STATE_ROOT", state_root),
-            patch.object(server_module, "LOCK_DIR", state_root / "locks"),
-            patch.object(server_module, "NATIVE_AGENT_REGISTRY_FILE", native_file),
-            patch.object(server_module, "NATIVE_AGENT_REGISTRY_LOCK_FILE", lock_file),
-            patch.object(
-                server_module, "_worktree_lifecycle_store", return_value=lifecycle
-            ),
-            patch.object(
-                server_module, "retained_pin_session_ids", return_value=frozenset()
-            ),
-        ):
-            server_module._write_native_agent_registry(
-                {"schema_version": 2, "agents": [], "sessions": [], "reservations": []},
-                now=10,
-            )
-            output = context.Queue()
-            if first == "native":
-                native_attempt = context.Event()
-                native_held = context.Event()
-                release_native = context.Event()
-                claim_attempt = context.Event()
-                claim_held = context.Event()
-                release_claim = context.Event()
-                producer = context.Process(
-                    target=_native_reference_process,
-                    args=(native_attempt, native_held, release_native, output),
-                )
-                producer.start()
-                native_held.wait()
-                claimant = context.Process(
-                    target=_native_claim_process,
-                    args=(binding, claim_attempt, claim_held, release_claim, output),
-                )
-                claimant.start()
-                claim_attempt.wait()
-                release_native.set()
-                claim_held.wait()
-                assert output.get() == ("native", None)
-                assert output.get() == ("claim_denied", "native_reference_active")
-                release_claim.set()
-                producer.join()
-                claimant.join()
-            else:
-                claim_attempt = context.Event()
-                claim_held = context.Event()
-                release_claim = context.Event()
-                native_attempt = context.Event()
-                native_held = context.Event()
-                release_native = context.Event()
-                claimant = context.Process(
-                    target=_native_claim_process,
-                    args=(binding, claim_attempt, claim_held, release_claim, output),
-                )
-                claimant.start()
-                claim_held.wait()
-                producer = context.Process(
-                    target=_native_reference_process,
-                    args=(native_attempt, native_held, release_native, output),
-                )
-                producer.start()
-                native_attempt.wait()
-                release_claim.set()
-                native_held.wait()
-                assert output.get() == ("claim", "claimed")
-                assert output.get() == (
-                    "native",
-                    {
-                        "allowed": False,
-                        "error_code": "spawn_capacity_unavailable",
-                        "reason_codes": ["maintenance_claim_active"],
-                    },
-                )
-                release_native.set()
-                claimant.join()
-                producer.join()
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    state_root = owner.root / "state"
+    HookSessionPinStoreV1.create_at(owner.root / "hook-pins")
+    native_file = state_root / "native-agents.json"
+    native_file.write_text(
+        json.dumps({"schema_version": 2, "agents": [], "sessions": [], "reservations": []}),
+        encoding="utf-8",
+    )
+    native_file.chmod(0o600)
+    context = multiprocessing.get_context("spawn")
+    output = context.Queue()
+    native_attempt, native_held, release_native = (context.Event() for _ in range(3))
+    claim_attempt, claim_held, release_claim = (context.Event() for _ in range(3))
+    common = (owner.root, owner.checkpoint_record, binding)
+    producer = context.Process(
+        target=_run_native_operation,
+        args=(*common, "native", native_attempt, native_held, release_native, output),
+    )
+    claimant = context.Process(
+        target=_run_native_operation,
+        args=(*common, "claim", claim_attempt, claim_held, release_claim, output),
+    )
+    native_side = (producer, native_attempt, native_held, release_native)
+    claim_side = (claimant, claim_attempt, claim_held, release_claim)
+    first, second = (native_side, claim_side) if native_first else (claim_side, native_side)
+    first_process, _, first_held, release_first = first
+    second_process, second_attempt, second_held, release_second = second
+    try:
+        first_process.start()
+        assert first_held.wait(timeout=45)
+        assert output.get(timeout=15) == expected[0]
+        second_process.start()
+        assert second_attempt.wait(timeout=30)
+        release_first.set()
+        assert second_held.wait(timeout=45)
+        assert output.get(timeout=15) == expected[1]
+        release_second.set()
+        for process in (producer, claimant):
+            process.join(timeout=15)
+            assert process.exitcode == 0
+    finally:
+        release_native.set()
+        release_claim.set()
+        for process in (producer, claimant):
+            if process.is_alive():
+                process.terminate()
+                process.join()
+        output.close()
+        output.join_thread()
