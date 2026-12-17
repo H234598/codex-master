@@ -13,7 +13,9 @@ import socket
 from struct import Struct, iter_unpack
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live, _send, _wait
+from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+from the_hive.fleet_home_broker_linux import PidfdIdentity
 from the_hive.fleet_home_broker_seqpacket import _ConnectedSeqpacketSocketOptions, _SeqpacketEnforcementOperations
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
@@ -29,6 +31,7 @@ WORKER_HOME_COMMIT_FRAME = b"C"
 WORKER_HOME_CLEANUP_FRAME = b"D"
 WORKER_AUTHORIZATION_FRAME = b"A"
 WORKER_PLAN_PROJECT_FRAME = b"W"
+WORKER_BIND_PROJECT_FRAME = b"B"
 WORKER_CAPACITY_FRAME = b"K"
 WORKER_CAPACITY_REQUEST = b"worker-capacity"
 WORKER_CAPACITY_RELEASE = b"release-capacity"
@@ -37,7 +40,7 @@ WORKER_CAPACITY_READY = b"capacity-ready"
 WORKER_CAPACITY_UNAVAILABLE = b"capacity-unavailable"
 _OWNER_REQUEST_FRAMES = (
     WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME,
-    WORKER_PLAN_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
+    WORKER_PLAN_PROJECT_FRAME, WORKER_BIND_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
 )
 _AUTHORIZATION_SIZE = Struct("!I")
 _PERMISSION_CHUNK_BYTES = 32768
@@ -139,6 +142,50 @@ class WorkerProjectHandoff:
         if len(leases) != 1:
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
         return leases[0]
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkerRuntimeUse:
+    project: WorkerProjectHandoff
+    process: Pid1PostStart
+    pidfs: tuple[int, int]
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "project": self.project.encode().decode("utf-8"),
+            "process": asdict(self.process),
+            "pidfs": self.pidfs,
+        }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "WorkerRuntimeUse":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            fields = data["process"].copy()
+            fields["main_process"] = PidfdIdentity(**fields["main_process"])
+            request = cls(
+                WorkerProjectHandoff.decode(data["project"].encode("utf-8")),
+                Pid1PostStart(**fields), tuple(data["pidfs"]),
+            )
+            post = request.process
+            if (
+                len(request.pidfs) != 2 or not _required_text(post.unit_name, maximum=128)
+                or not _required_text(post.invocation_id, maximum=32)
+                or len(post.invocation_id) != 32
+                or post.invocation_id == "0" * 32
+                or any(c not in "0123456789abcdef" for c in post.invocation_id)
+                or any(type(n) is not int or not 1 <= n < 2**64 for n in (
+                    post.main_process.pid, post.main_process.start_time, post.cgroup_dev,
+                    post.cgroup_ino, post.unit_generation, post.started_at_ns, post.agent_uid,
+                    post.agent_gid, request.pidfs[1],
+                ))
+                or type(request.pidfs[0]) is not int or request.pidfs[0] < 0
+                or request.encode() != raw
+            ):
+                raise ValueError
+            return request
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+            raise WorkerProjectHandoffError("worker_project_runtime_unverified") from error
 
 
 def send_worker_project_handoff(

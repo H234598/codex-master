@@ -127,7 +127,7 @@ class NativeMcpServiceTests(unittest.TestCase):
         for operation, with_descriptor in product(
             (
                 wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
-                wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_PLAN_PROJECT_FRAME,
+                wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_PLAN_PROJECT_FRAME, wire.WORKER_BIND_PROJECT_FRAME,
             ),
             (False, True),
         ):
@@ -143,10 +143,14 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
                 patch.object(fleet_v1_boot_owner, "plan_worker_project_once",
                              side_effect=lambda order, *, plan, **_: plan(order, (42, 3, "c1,c9"))),
+                patch.object(fleet_v1_boot_owner, "bind_worker_project_once",
+                             side_effect=lambda order, *, bind, **_: bind(order, 21, 22, 23)),
                 patch("the_hive.native_worker_project_owner.read_operator_worker_assignment",
                       return_value=b"authorized") as authorize,
                 patch("the_hive.native_worker_project_owner.plan_operator_worker_project",
                       return_value=b"reserved") as reserve,
+                patch("the_hive.native_worker_project_owner.bind_operator_worker_runtime",
+                      return_value=b"bound") as bind,
                 patch("the_hive.native_worker_project_owner.lease_worker_operator_image",
                       return_value=nullcontext(Path("/host-image"))) as mount,
             ):
@@ -163,6 +167,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     cleanup.assert_not_called()
                     authorize.assert_not_called()
                     reserve.assert_not_called()
+                    bind.assert_not_called()
                     mount.assert_not_called()
                 else:
                     sender.send(frame)
@@ -185,13 +190,22 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(authorize.call_args.kwargs["image"], Path("/host-image"))
                         commit.assert_not_called()
                         cleanup.assert_not_called()
-                    else:
+                    elif operation == wire.WORKER_PLAN_PROJECT_FRAME:
                         self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
                         self.assertEqual(sender.recv(32), b"reserved")
                         self.assertEqual(reserve.call_args.args[:2], (b"order", os.getpid()))
                         self.assertEqual(reserve.call_args.kwargs["uid"], account.pw_uid)
                         self.assertEqual(reserve.call_args.kwargs["image"], Path("/host-image"))
                         self.assertEqual(reserve.call_args.kwargs["projection"], (42, 3, "c1,c9"))
+                        authorize.assert_not_called()
+                        commit.assert_not_called()
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(5))
+                        self.assertEqual(sender.recv(32), b"bound")
+                        self.assertEqual(bind.call_args.args[0], b"order")
+                        self.assertEqual(bind.call_args.args[1][1:], (21, 22, 23))
+                        self.assertEqual(bind.call_args.kwargs["image"], Path("/host-image"))
                         authorize.assert_not_called()
                         commit.assert_not_called()
                         cleanup.assert_not_called()

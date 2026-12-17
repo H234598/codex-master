@@ -253,12 +253,14 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
                 broker.terminate()
 
 
+@pytest.mark.parametrize("forwarded_workspace", (False, True))
 def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
-    tmp_path, worker_project_owner, monkeypatch,
+    tmp_path, worker_project_owner, monkeypatch, forwarded_workspace,
 ):
     from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
     from the_hive.fleet_home_broker_linux import PidfdIdentity
     from the_hive.fleet_home_broker_protocol import WORKER_WORKSPACE_PATH, agent_unit_name_for_mcs
+    from the_hive import native_owner_witness
 
     fixture = worker_project_owner
     binding, owner = fixture.binding, fixture.store
@@ -289,18 +291,35 @@ def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
 
     def observe_stat(path, *args, **kwargs):
         if path == f"/proc/{pid}/root{WORKER_WORKSPACE_PATH}":
+            if forwarded_workspace:
+                raise PermissionError("operator cannot read the worker process root")
             path = binding.canonical_source_path
         return physical(path, *args, **kwargs)
 
     monkeypatch.setattr(lifecycle_module.os, "stat", observe_stat)
     group_fd = os.open(group, os.O_RDONLY | os.O_DIRECTORY)
+    owner_fd = os.pidfd_open(os.getpid())
+    workspace_fd = os.open(binding.canonical_source_path, os.O_RDONLY | os.O_DIRECTORY)
+    options = dict(owner_pidfd=owner_fd, workspace_fd=workspace_fd) if forwarded_workspace else {}
     try:
+        if forwarded_workspace:
+            require_live = native_owner_witness._live_identity
+            monkeypatch.setattr(
+                native_owner_witness, "_live_identity",
+                lambda descriptor, expected: (2, 3) if (descriptor, expected) == (8, pid)
+                else require_live(descriptor, expected),
+            )
+            with pytest.raises(WorktreeLifecycleError, match="runtime_binding_evidence_mismatch"):
+                owner.bind_worker_runtime(lease, post, 8, group_fd, now=2, owner_pidfd=owner_fd, workspace_fd=group_fd)
         with pytest.raises(WorktreeLifecycleError, match="runtime_binding_evidence_mismatch"):
-            owner.bind_worker_runtime(lease, replace(post, cgroup_ino=post.cgroup_ino + 1), 8, group_fd, now=2)
+            owner.bind_worker_runtime(lease, replace(post, cgroup_ino=post.cgroup_ino + 1), 8, group_fd, now=2, **options)
         assert owner.active_use_for_assignment(lease.assignment_id) == lease
-        bound = owner.bind_worker_runtime(lease, post, 8, group_fd, now=2)
+        bound = owner.bind_worker_runtime(lease, post, 8, group_fd, now=2, **options)
+        assert owner.bind_worker_runtime(bound, post, 8, group_fd, now=2, **options) == bound
     finally:
         os.close(group_fd)
+        os.close(owner_fd)
+        os.close(workspace_fd)
     reopened = WorktreeLifecycleStore(owner._state)
     assert reopened.active_use_for_assignment(lease.assignment_id) == bound
     assert isinstance(bound.runtime_scope, runtime_process.WorkerServiceScopeIdentity)

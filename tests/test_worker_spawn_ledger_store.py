@@ -175,6 +175,70 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
         os.close(directory)
 
 
+@pytest.mark.parametrize("drift", (None, "pidfd", "main_pid", "invocation", "label"))
+def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, drift):
+    from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
+    from the_hive.fleet_home_broker_linux import PidfdIdentity
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerRuntimeUse
+
+    boot = fleet_v1_boot_owner
+    root = boot.root
+    mcs = "c1,c9"
+    unit = root.agent_unit_name_for_mcs(mcs)
+    group = f"/system.slice/{unit}"
+    ref = WorkerProjectHandoff("use-proof", 3, 5, "dw-" + "7" * 32, "workpackage-one")
+    post = Pid1PostStart(unit, "a" * 32, 7, 8, 1, 120, 10010, 10010, PidfdIdentity(17, 100))
+    expected = WorkerRuntimeUse(ref, post, (2, 3))
+    assert WorkerRuntimeUse.decode(expected.encode()) == expected
+    identity = SimpleNamespace(agent_id=ref.principal_id, mcs_pair=mcs)
+    home = SimpleNamespace(identity=identity, release="released")
+    monkeypatch.setattr(boot._WorkerProjectHomeOrder, "decode", lambda raw: home)
+    process = SimpleNamespace(
+        lease_pidfd=lambda pid: nullcontext(31),
+        lease_proc_root=lambda: nullcontext(32),
+        lease_proc_pid=lambda fd, pid: nullcontext(33),
+        lease_cgroup_root=lambda: nullcontext(34),
+        lease_cgroup=lambda fd, path: nullcontext(35),
+        _lease=lambda callback, *args: nullcontext(37 if args else 36),
+        cgroup_identity=lambda fd: (7, 8),
+        read_pid1_start_proc=lambda fd: root._Pid1StartProcObservation(100, 10010, 10010, group),
+        read_proc_label=lambda fd: f"system_u:system_r:the_hive_agent_t:s0:{mcs}".encode() if drift != "label" else b"other",
+    )
+    registry = SimpleNamespace(
+        _lease_current_snapshot=lambda: nullcontext(SimpleNamespace(generation=7)),
+        _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: b"root-ledger"),
+    )
+    authority = SimpleNamespace(registry=registry, home_parent=42)
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+    monkeypatch.setattr(boot, "read_worker_project_start", lambda *a, **k: ("worker", "receipt"))
+    monkeypatch.setattr(boot, "_reopen_worker_project_home", lambda *a, **k: None)
+    monkeypatch.setattr(root, "_NativePid1ProcessOperations", lambda: process)
+    monkeypatch.setattr(root, "_require_control2_pidfd", lambda *_: None)
+    monkeypatch.setattr(root, "pidfs_identity", lambda _: (2, 3 if drift != "pidfd" else 4))
+    monkeypatch.setattr(boot, "worker_service_unit_snapshot",
+                        lambda _: (group, post.invocation_id if drift != "invocation" else "b" * 32, "loaded"))
+    monkeypatch.setattr(boot, "_systemctl", lambda *a: b"17\n" if drift != "main_pid" else b"18\n")
+    forwarded = []
+
+    def bind(observed, worker_fd, group_fd, workspace_fd):
+        forwarded.append((observed, worker_fd, group_fd, workspace_fd))
+        return b"bound use"
+
+    def execute():
+        return boot.bind_worker_project_once(
+            boot.encode_worker_runtime_order(expected, b"home"), bind=bind, require_broker=lambda: None,
+            deadline_ns=monotonic_ns() + 1_000_000_000,
+        )
+
+    if drift is None:
+        assert execute() == b"bound use"
+        assert forwarded == [(expected, 31, 35, 37)]
+    else:
+        with pytest.raises(root.RootSystemBusError, match="root_worker_runtime_unverified"):
+            execute()
+        assert forwarded == []
+
+
 def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
     from test_fleet_control_release_v2 import SPEC
 

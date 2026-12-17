@@ -163,6 +163,7 @@ def _managed_worker_project_owner(
 ) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
         WORKER_AUTHORIZATION_FRAME,
+        WORKER_BIND_PROJECT_FRAME,
         WORKER_CAPACITY_FRAME,
         WORKER_CAPACITY_READY,
         WORKER_CAPACITY_RELEASE,
@@ -187,13 +188,13 @@ def _managed_worker_project_owner(
 
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
         from the_hive.fleet_v1_boot_owner import (
-            cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
+            bind_worker_project_once, cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
             prepare_worker_project_handoff_once,
         )
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
     from the_hive.native_worker_project_owner import (
-        borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
+        bind_operator_worker_runtime, borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
         lease_worker_operator_image, plan_operator_worker_project,
     )
 
@@ -244,6 +245,16 @@ def _managed_worker_project_owner(
                         )
 
                 reply = plan_worker_project_once(order, plan=plan, require_broker=require_broker, deadline_ns=deadline)
+                send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
+                return
+            elif operation == WORKER_BIND_PROJECT_FRAME:
+                def bind(observed, worker_fd: int, group_fd: int, workspace_fd: int) -> bytes:
+                    with host_operator() as operator:
+                        return bind_operator_worker_runtime(
+                            observed, (broker_pidfd, worker_fd, group_fd, workspace_fd), deadline, **operator,
+                        )
+
+                reply = bind_worker_project_once(order, bind=bind, require_broker=require_broker, deadline_ns=deadline)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
             elif operation == WORKER_HOME_COMMIT_FRAME:

@@ -2985,6 +2985,8 @@ def test_pid1_worker_family_end_requires_a_stable_inactive_unit_without_processe
     ),
 )
 def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeypatch, tmp_path, role):
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
     host = reconciled_host()
     boot = "00000000-0000-0000-0000-000000000001"
     broker = SimpleNamespace(_host=host, _release=SPEC)
@@ -3177,9 +3179,25 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
             broker, source, proof, 9, deadline, lambda: None, activity,
             listener=object(), staged=staging, relay_assets=assets, runtime_directory=directory,
             broker_group=36, native_executable_mode=0o755, worker_project=worker_project,
-            worker_permissions=worker_permissions,
+            worker_permissions=worker_permissions, prepared_worker_use=prepared_use,
         )
 
+    prepared_use = (
+        UseLease(
+            "worker-use", WorktreeBinding("repo:1:2", tmp_path, tmp_path, 9, 10, 1),
+            principal, "worker-request", "workpackage-one", 1, 2, _current_process_identity(), None, None, 1,
+        )
+        if worker_project is not None else None
+    )
+    bound_use = object()
+
+    def bind_worker(self, use, running, *, binding, deadline_ns):
+        assert self is proof and use is prepared_use and running is session
+        assert binding is source._binding and deadline_ns == deadline
+        events.append("worktree bound")
+        return bound_use
+
+    monkeypatch.setattr(system_bus._ManagedWorkerStartAuthorization, "bind_project_runtime", bind_worker)
     denial_reasons = {
         "worker_stale_auth": "root_agent_openai_scope_invalid",
         "worker_queen_proof": "root_worker_project_start_unverified",
@@ -3202,10 +3220,12 @@ def test_managed_v1_start_transfers_the_relay_and_its_manager_connection(monkeyp
     assert verified_assets == expected_assets
     if role == "worker":
         assert session.observe_worker_family_end(deadline) is True
+        assert session.worker_use is bound_use
     else:
         assert session.observe_worker_family_end is None
     assert events == [
         "observe opened", "jobs opened", "relay opened", "relay open", "runner started",
+        *(["worktree bound"] if role == "worker" else []),
         "attempt released", "jobs closed", "observe closed",
     ]
     assert len(runtime_fds) == 1

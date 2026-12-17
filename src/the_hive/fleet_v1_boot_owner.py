@@ -5,6 +5,7 @@ from contextlib import AbstractContextManager, ExitStack, contextmanager, nullco
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 import fcntl
+from functools import partial
 from hashlib import sha256
 from io import BytesIO
 import json
@@ -101,7 +102,7 @@ from the_hive.fleet_worker_project_permissions import (
     restore_worker_project_source,
 )
 from the_hive.fleet_worker_project_handoff import (
-    WorkerProjectHandoff, lease_worker_project_handoff, send_worker_project_prepared,
+    WorkerProjectHandoff, WorkerRuntimeUse, lease_worker_project_handoff, send_worker_project_prepared,
 )
 from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
@@ -1192,6 +1193,77 @@ def prepare_worker_project_handoff_once(
             connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
         )
         return prepared
+
+
+def encode_worker_runtime_order(observed: WorkerRuntimeUse, home: bytes) -> bytes:
+    return json.dumps({
+        "observed": observed.encode().decode("utf-8"), "home": home.decode("utf-8"),
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def bind_worker_project_once(
+    raw: bytes, *,
+    bind: Callable[[WorkerRuntimeUse, int, int, int], bytes],
+    require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    """Witness the actual systemd main process and pass only its verified descriptors."""
+    try:
+        fields = json.loads(raw.decode("utf-8"))
+        observed = WorkerRuntimeUse.decode(fields["observed"].encode("utf-8"))
+        home_bytes = fields["home"].encode("utf-8")
+        order = _WorkerProjectHomeOrder.decode(home_bytes)
+        if encode_worker_runtime_order(observed, home_bytes) != raw:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+        raise root.RootSystemBusError("root_worker_runtime_unverified") from error
+    post, request = observed.process, observed.project
+    mcs_pair = order.identity.mcs_pair
+    unit = root.agent_unit_name_for_mcs(mcs_pair)
+    if post.unit_name != unit or request.principal_id != order.identity.agent_id:
+        root._fail("root_worker_runtime_unverified")
+    group = f"/system.slice/{unit}"
+    pid = post.main_process.pid
+    process = root._NativePid1ProcessOperations()
+    with (
+        _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority,
+        process.lease_pidfd(pid) as worker_fd,
+        process.lease_proc_root() as proc_root,
+        process.lease_proc_pid(proc_root, pid) as proc_fd,
+        process.lease_cgroup_root() as cgroup_root,
+        process.lease_cgroup(cgroup_root, group) as group_fd,
+        process._lease(partial(os.open, "root", os.O_PATH | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=proc_fd)) as worker_root,
+        process._lease(root._openat2, worker_root, root.WORKER_WORKSPACE_PATH.removeprefix("/"),
+                       root._DIRECTORY_FLAGS) as workspace_fd,
+    ):
+        registry = authority.registry
+        with registry._lease_current_snapshot() as snapshot:
+            worker, _ = read_worker_project_start(
+                snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+                request.principal_id, assignment_id=request.assignment_id,
+            )
+            _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation)
+
+            def revalidate() -> None:
+                root._pid1_now(deadline_ns)
+                require_broker()
+                root._require_control2_pidfd(worker_fd, pid)
+                if (
+                    root.pidfs_identity(worker_fd) != observed.pidfs
+                    or process.read_pid1_start_proc(proc_fd) != root._Pid1StartProcObservation(
+                        post.main_process.start_time, post.agent_uid, post.agent_gid, group,
+                    )
+                    or process.cgroup_identity(group_fd) != (post.cgroup_dev, post.cgroup_ino)
+                    or process.read_proc_label(proc_fd) != f"system_u:system_r:the_hive_agent_t:s0:{mcs_pair}".encode()
+                    or worker_service_unit_snapshot(unit) != (group, post.invocation_id, "loaded")
+                    or _systemctl(deadline_ns, "show", "--value", "--property=MainPID", "--", unit)
+                    != f"{pid}\n".encode("ascii")
+                ):
+                    root._fail("root_worker_runtime_unverified")
+
+            revalidate()
+            result = bind(observed, worker_fd, group_fd, workspace_fd)
+            revalidate()
+            return result
 
 
 @dataclass(frozen=True, slots=True, repr=False)

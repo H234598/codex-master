@@ -3625,11 +3625,13 @@ class WorktreeLifecycleStore:
 
     def bind_worker_runtime(
         self, lease: UseLease, post: object, pidfd: int, group_fd: int, *, now: int,
-        owner_pidfd: int | None = None,
+        owner_pidfd: int | None = None, workspace_fd: int | None = None,
     ) -> UseLease:
         """Bind the already authenticated Root Worker to its registered project use."""
         from the_hive.dynamic_teamlead_pending_start import Pid1PostStart
         from the_hive.fleet_home_broker_protocol import WORKER_WORKSPACE_PATH, _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+        from the_hive.native_original import NativeBindingError
+        from the_hive.native_owner_witness import _live_identity
         from the_hive.runtime_process import (
             BoundedProcessError, WorkerServiceScopeIdentity, _CGROUP_ROOT, _scratch_pid_identity, worker_service_unit_snapshot,
         )
@@ -3638,8 +3640,7 @@ class WorktreeLifecycleStore:
             type(lease) is not UseLease
             or type(post) is not Pid1PostStart
             or not _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id)
-            or lease.runtime_process is not None
-            or lease.runtime_scope is not None
+            or (workspace_fd is not None and owner_pidfd is None)
         ):
             raise WorktreeLifecycleError("runtime_binding_evidence_invalid")
         self._require_worker_source_owner(lease, owner_pidfd)
@@ -3654,12 +3655,23 @@ class WorktreeLifecycleStore:
             post.cgroup_dev, post.cgroup_ino, identity.boot_id,
         )
 
+        def verify_pidfd() -> None:
+            if workspace_fd is None:
+                if _scratch_pid_identity(pid, pidfd) != (post.main_process.start_time, scope.boot_id):
+                    raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
+            else:
+                _live_identity(pidfd, pid)
+
         def verify_worker() -> None:
             self._require_worker_source_owner(lease, owner_pidfd)
             try:
                 group = os.fstat(group_fd)
                 selected_group = (_CGROUP_ROOT / scope.control_group.lstrip("/")).lstat()
-                workspace = os.stat(f"/proc/{pid}/root{WORKER_WORKSPACE_PATH}", follow_symlinks=False)
+                verify_pidfd()
+                workspace = (
+                    os.stat(f"/proc/{pid}/root{WORKER_WORKSPACE_PATH}", follow_symlinks=False)
+                    if workspace_fd is None else os.fstat(workspace_fd)
+                )
                 runtime_group = hashlib.sha256(f"0::{scope.control_group}\n".encode("ascii")).hexdigest()
                 if (
                     not stat.S_ISDIR(group.st_mode)
@@ -3667,17 +3679,23 @@ class WorktreeLifecycleStore:
                     or (selected_group.st_dev, selected_group.st_ino) != (scope.device, scope.inode)
                     or not stat.S_ISDIR(workspace.st_mode)
                     or (workspace.st_dev, workspace.st_ino) != (lease.binding.device, lease.binding.inode)
-                    or _scratch_pid_identity(pid, pidfd) != (post.main_process.start_time, scope.boot_id)
                     or identity.start_time_ticks != post.main_process.start_time
                     or identity.cgroup_digest != runtime_group
                     or worker_service_unit_snapshot(scope.unit_name) != (scope.control_group, scope.invocation_id, "loaded")
                     or _runtime_process_identity(pid) != identity
-                    or _scratch_pid_identity(pid, pidfd) != (post.main_process.start_time, scope.boot_id)
                 ):
                     raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
-            except (BoundedProcessError, OSError, ValueError) as error:
+                verify_pidfd()
+            except (NativeBindingError, BoundedProcessError, OSError, ValueError) as error:
                 raise WorktreeLifecycleError("runtime_binding_evidence_mismatch") from error
 
+        if lease.runtime_process is not None or lease.runtime_scope is not None:
+            with self._owner_entry(read_only=True):
+                current = self.active_use_for_assignment(lease.assignment_id, lease_id=lease.lease_id)
+                if current != lease or lease.runtime_process != identity or lease.runtime_scope != scope:
+                    raise WorktreeLifecycleError("runtime_binding_evidence_mismatch")
+                verify_worker()
+                return lease
         return self._persist_runtime_scope(lease, scope, identity, verify_worker=verify_worker)
 
     def _persist_runtime_scope(
