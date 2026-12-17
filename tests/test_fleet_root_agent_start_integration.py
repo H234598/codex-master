@@ -4050,6 +4050,56 @@ def test_root_writes_launcher_pin_from_its_own_manager_invocation(monkeypatch):
     assert observed == ["credential", "removed"]
 
 
+@pytest.mark.parametrize("failure", ("claim", "final_check"))
+def test_worker_attempt_stops_the_verified_invocation_on_abort(monkeypatch, failure):
+    attempt_type = system_bus._RootAgentStartAttempt
+    attempt = object.__new__(attempt_type)
+    observed = object()
+    events = []
+    attempt._lock = Lock()
+    attempt._used = attempt._closed = attempt._managed_ready = False
+    attempt._managed = True
+    attempt._activity = object()
+    attempt._activation_binding = None
+    attempt._resources = SimpleNamespace(_take=lambda: True)
+    attempt._observer = SimpleNamespace(_reference_attempted=True)
+    attempt._job_adapter = object()
+    attempt._deadline_ns = monotonic_ns() + 10**9
+    attempt._stop_failed_worker = lambda post: events.append(("stop", post))
+    attempt._managed_session = None
+    attempt._verified_worker_start = None
+
+    def reject(*args, **kwargs):
+        raise system_bus.RootSystemBusError("worker_start_rejected")
+
+    if failure == "claim":
+        connection = SimpleNamespace(
+            setblocking=lambda _: None, fileno=lambda: 10,
+            close=lambda: events.append(("close claim", None)),
+        )
+        attempt._listener = SimpleNamespace(accept=lambda: (connection, None))
+        attempt._source = SimpleNamespace(read_current_binding=reject)
+        pending = SimpleNamespace(_lease_submitted_accept=lambda **_: nullcontext())
+        reference = SimpleNamespace(read_post_start=lambda: observed)
+        monkeypatch.setattr(attempt_type, "_wait_for_input", lambda *_: None)
+        monkeypatch.setattr(attempt_type, "_require_submission", lambda *_: None)
+        monkeypatch.setattr(attempt_type, "_run", lambda self: self._serve_claim(reference, pending, None))
+        expected = [("close claim", None), ("stop", observed)]
+    else:
+        def finish_native(self):
+            self._verified_worker_start = observed
+            self._managed_session = SimpleNamespace(close=lambda: events.append(("close session", None)))
+
+        monkeypatch.setattr(attempt_type, "_run", finish_native)
+        monkeypatch.setattr(attempt_type, "_effect_guard", reject)
+        expected = [("stop", observed), ("close session", None)]
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        assert executor.submit(attempt.run).result(timeout=3) == system_bus._unavailable_dynamic_teamlead_control2_result()
+    attempt._discard_managed_session()
+    assert events == expected
+
+
 @pytest.mark.parametrize("failure", (None, "job", "agent"))
 @pytest.mark.parametrize("phase", ("turn", "resume"))
 def test_root_sends_only_one_model_turn_after_job_and_agent_validation(

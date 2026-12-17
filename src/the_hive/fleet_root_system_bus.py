@@ -5388,6 +5388,7 @@ class _RootAgentStartAttempt(_NonTransferable):
         self._managed = managed
         self._managed_request = managed_request
         self._stop_failed_worker = stop_failed_worker
+        self._verified_worker_start: Pid1PostStart | None = None
         self._managed_resume_thread_id = managed_resume_thread_id
         self._managed_check = managed_check
         self._managed_ready = False
@@ -5426,16 +5427,26 @@ class _RootAgentStartAttempt(_NonTransferable):
             if self._job_adapter is not None:
                 self._job_adapter.close()
             resume = self._active_resume
+            discard = getattr(self, "_managed_ready", False)
         if resume is not None:
             resume.close()
-        self._discard_managed_session()
+        if discard:
+            self._discard_managed_session()
 
     def _discard_managed_session(self) -> None:
         with self._lock:
             session = getattr(self, "_managed_session", None)
             self._managed_session = None
-        if session is not None:
-            session.close()
+            post = getattr(self, "_verified_worker_start", None)
+            self._verified_worker_start = None
+        try:
+            if post is not None:
+                self._stop_failed_worker(post)
+        except Exception as error:
+            _report_control2_failure(error)
+        finally:
+            if session is not None:
+                session.close()
 
     def take_managed_session(self) -> _RootManagedAgentSession:
         """Transfer ownership once after the whole attempt has committed."""
@@ -5444,6 +5455,7 @@ class _RootAgentStartAttempt(_NonTransferable):
             if self._closed or not self._managed_ready or session is None:
                 _fail("root_agent_managed_session_unavailable")
             self._managed_session = None
+            self._verified_worker_start = None
             return session
 
     def _require_active(self) -> None:
@@ -5559,6 +5571,8 @@ class _RootAgentStartAttempt(_NonTransferable):
                 post, pidfd = reference.read_post_start(), None
             else:
                 post, pidfd = stdio_leases.enter_context(reference.lease_post_start())
+            if getattr(self, "_stop_failed_worker", None) is not None:
+                self._verified_worker_start = post
             current = self._source.read_current_binding(deadline_ns=self._deadline_ns)
             self._require_binding(current, reference.release)
             self._require_submission(pending)
@@ -5932,7 +5946,6 @@ class _RootAgentStartAttempt(_NonTransferable):
         with ExitStack() as handoff, ThreadPoolExecutor(max_workers=1) as jobs:
             managed = None
             worker_cgroup_fd = None
-            post = None
             try:
                 with self._lock:
                     self._job_adapter = adapter
@@ -6028,14 +6041,6 @@ class _RootAgentStartAttempt(_NonTransferable):
                             canary_proof = _RootNativeCanaryProof(
                                 native, post.invocation_id
                             )
-            except BaseException as error:
-                stop_worker = getattr(self, "_stop_failed_worker", None)
-                if post is not None and stop_worker is not None:
-                    try:
-                        stop_worker(post)
-                    except Exception:
-                        error.add_note("Stopping the failed Worker invocation could not be confirmed")
-                raise
             finally:
                 try:
                     closed = adapter.close_and_wait(self._deadline_ns / 10**9)
