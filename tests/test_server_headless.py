@@ -3513,6 +3513,9 @@ def registered_headless_project(tmp_path: Path, monkeypatch):
     lifecycle = owner.store
     project = runtime.repositories.get(owner.config.repositories[0]["repo_id"])
     repository = project.local_root
+    runtime_root = tmp_path / "runtime"
+    runtime_root.mkdir()
+    (runtime_root / ".the-hive-runtime-manifest.json").write_text("{}", encoding="utf-8")
     scope_store = server.HeadlessWriteScopeStore(
         tmp_path / "scope-state", storage_registry=runtime.repositories,
     )
@@ -3527,7 +3530,7 @@ def registered_headless_project(tmp_path: Path, monkeypatch):
     )
     monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
     monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
+    monkeypatch.setattr(server, "repo_root", lambda: runtime_root)
     monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "server-state")
     monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
     monkeypatch.setattr(
