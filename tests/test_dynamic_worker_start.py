@@ -20,6 +20,10 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_worker_spawn_ledger_store.py::"
         "test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_receipt"
     ),
+    "dynamic_worker_start.start_reserved_worker.record_running": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_registered_project_permissions_are_applied_only_after_worker_start_grant"
+    ),
     "dynamic_worker_start._record_quarantine": (
         "tests/test_dynamic_worker_start.py::"
         "test_unconfirmed_quarantine_preserves_unknown_start_and_blocks_repeat"

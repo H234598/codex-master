@@ -235,6 +235,7 @@ def test_function_matrix_matches_parent_ast_diff_and_callable_ports_exactly() ->
     for node_id in matrix.values():
         path, separator, function_name = node_id.partition("::")
         assert path in {
+            "tests/test_dynamic_worker_coordinator.py",
             "tests/test_dynamic_worker_start.py",
             "tests/test_worker_spawn_ledger_store.py",
         }
