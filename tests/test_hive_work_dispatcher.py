@@ -458,7 +458,7 @@ def _inventory() -> DynamicPoolInventoryV1:
 
 
 def _real_assignment_authority(
-    tmp_path: Path, *, capabilities: frozenset[str] = frozenset({"hive.specialist.assign"}),
+    tmp_path: Path, *, role_capabilities: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[AuthorityEngine, RepositoryRegistry]:
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
@@ -469,7 +469,7 @@ def _real_assignment_authority(
             "godbee-main",
             "gottbiene",
             None,
-            "profile",
+            "godbee" if role_capabilities is not None else "profile",
             "global",
             None,
             "active",
@@ -480,7 +480,7 @@ def _real_assignment_authority(
             "queen-codex-master",
             "koenigin",
             "godbee-main",
-            "profile",
+            "queen" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -491,7 +491,7 @@ def _real_assignment_authority(
             "teamlead-one",
             "teamleiterin",
             "queen-codex-master",
-            "profile",
+            "teamlead" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -502,7 +502,7 @@ def _real_assignment_authority(
             "specialist-one",
             "spezialistin",
             "teamlead-one",
-            "profile",
+            "specialist" if role_capabilities is not None else "profile",
             "repository",
             "codex-master",
             "active",
@@ -527,7 +527,7 @@ def _real_assignment_authority(
             AuthorityContext(
                 principals,
                 repositories,
-                {"profile": capabilities},
+                role_capabilities if role_capabilities is not None else {"profile": frozenset({"hive.specialist.assign"})},
             ),
             state=authority_state,
             now=lambda: NOW,
@@ -540,8 +540,8 @@ def _worker_assignment_authority(tmp_path: Path) -> tuple[AuthorityEngine, Repos
     from the_hive.hive.config import load_agent_class_catalog
 
     catalog = load_agent_class_catalog(Path(__file__).resolve().parents[1] / "codex-agent-classes.json")
-    capabilities = frozenset((*catalog["teamleiterin"].capabilities, *catalog["koenigin"].capabilities))
-    return _real_assignment_authority(tmp_path, capabilities=capabilities)
+    capabilities = {entry.authority_profile: frozenset(entry.capabilities) for entry in catalog.values()}
+    return _real_assignment_authority(tmp_path, role_capabilities=capabilities)
 
 
 def test_worker_assignment_requires_the_catalog_workpackage_capability(tmp_path):

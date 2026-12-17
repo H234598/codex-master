@@ -702,23 +702,41 @@ def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch)
     assert calls == ["open", ("checked", deadline), ("worker-unit", deadline), "closed"]
 
 
-@pytest.mark.parametrize("capacity_mode", ("verified", "stale", "replayed_fence", "missing_ledger"))
+@pytest.mark.parametrize("capacity_mode", (
+    "verified", "stale", "replayed_fence", "missing_ledger",
+    "runtime_mapped", "runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping",
+))
 def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
     from datetime import timedelta
 
     from test_hive_work_dispatcher import _task9_dispatcher, _worker_assignment_authority, _workpackage
     from the_hive import fleet_root_system_bus as root
+    from the_hive.fleet_registry import FleetRuntimePrincipalV2, RunnerKind
     from the_hive.hive.work_dispatcher import _workpackage_payload
     from the_hive.runtime_account_allocator import CapacityEvidence
 
     package = _workpackage()
     control, dispatcher = _task9_dispatcher(tmp_path)
     authority, _ = _worker_assignment_authority(tmp_path)
-    document = control.load_task9()
-    control.replace_task9(
-        document | {"workpackages": [_workpackage_payload(package)]},
-        expected_revision=document["revision"], now=datetime.now(UTC),
-    )
+    worker_id = "dw-" + "7" * 32
+    runtime_id = "tl-" + "7" * 32 if capacity_mode.startswith("runtime_") else None
+    if runtime_id is not None:
+        lead, _ = authority.context.principals.register_native_assignment_roles(
+            queen_id="queen-codex-master", repo_id="codex-master", dispatch_id=package.dispatch_id,
+            agent_id="dw-" + "8" * 32 if capacity_mode == "runtime_other_worker" else worker_id,
+            runtime_teamlead_id=runtime_id,
+        )
+        package = replace(package, owner_teamlead_principal_id=lead.principal_id, state="ready", version=1)
+        dispatcher.publish_worker_workpackage(
+            authority=authority, queen_id="queen-codex-master", repo_id="codex-master",
+            workpackage=package, now=datetime.now(UTC),
+        )
+    else:
+        document = control.load_task9()
+        control.replace_task9(
+            document | {"workpackages": [_workpackage_payload(package)]},
+            expected_revision=document["revision"], now=datetime.now(UTC),
+        )
     resolver_evidence = []
 
     def remember_evidence(ledger, teamlead, evidence):
@@ -729,14 +747,32 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             expected_version=package.version, teamlead=teamlead, evidence=evidence, resume_requirement=False,
         )
 
-    harness = _build_harness(teamlead_id=package.owner_teamlead_principal_id, claim_assignment=remember_evidence)
-    _write_private(state_root / "registry.json", _canonical_bytes(harness.registry.snapshot))
+    harness = _build_harness(
+        teamlead_id=package.owner_teamlead_principal_id, principal_id=worker_id, claim_assignment=remember_evidence,
+    )
+    initial = harness.registry.snapshot
+    if runtime_id is not None:
+        binding = "hmac-sha256:" + "a" * 64
+        account = FleetAccountV2(
+            "account-teamlead", "Teamlead", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+            SecretState.CONFIGURED, LimitState.READY, True, None, None, None, credential_binding_id=binding,
+        )
+        principal = FleetRuntimePrincipalV2(
+            runtime_id, account.account_id, "GPT1", binding, "teamleiterin", "persistent",
+            Provider.OPENAI_CHATGPT, RunnerKind.CODEX_CLI, "gpt-6.2-sol", "low", capacity_mode != "runtime_disabled",
+        )
+        initial = replace(initial, accounts=(account,), runtime_principals=(principal,))
+    _write_private(state_root / "registry.json", _canonical_bytes(initial))
     registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
     request_socket = object()
     peer = root.GatewaySocketPeer(17, 1000, 1000, 1, 2)
 
     def require_teamlead(principal, selected_peer, pidfd):
-        assert (principal, selected_peer, pidfd) == (package.owner_teamlead_principal_id, peer, 12)
+        assert (principal, selected_peer, pidfd) == (runtime_id or package.owner_teamlead_principal_id, peer, 12)
+        if runtime_id is None:
+            return None
+        repo = "other-project" if capacity_mode == "runtime_other_project" else "codex-master"
+        return repo, "queen-codex-master"
 
     @contextmanager
     def lease_order(channel, principal, *, deadline_ns):
@@ -784,12 +820,18 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
         return harness.home_port
 
     def start():
+        if capacity_mode == "runtime_without_mapping":
+            actor = replace(harness.teamlead, principal_id=runtime_id)
+            source = None
+        else:
+            actor, source = (harness.teamlead, None) if runtime_id is None else (None, runtime_id)
         return provider.start_worker(
-            harness.teamlead, delegable_classes=frozenset({"worker.research"}),
+            actor, delegable_classes=frozenset({"worker.research"}),
             issue_capacity=issue_capacity, projection=harness.projection_port, home=home,
             request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority,
             resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
+            runtime_teamlead_id=source,
         )
 
     if capacity_mode == "missing_ledger":
@@ -798,12 +840,21 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
             start()
         assert not (state_root / _LEDGER).exists()
         return
+    if capacity_mode in ("runtime_other_project", "runtime_other_worker", "runtime_disabled", "runtime_without_mapping"):
+        with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
+            start()
+        assert not _store(state_root).read().tickets
+        assert not reservations
+        return
     with pytest.raises(root.DynamicWorkerCoordinatorDenied):
         start()
-    assert _store(state_root).read().tickets[0].phase is SpawnPhase.DENIED
-    assert registry.load() == harness.registry.snapshot
-    assert len(reservations) == (1 if capacity_mode == "verified" else 0)
-    assert (provider._ticket is not None) == (capacity_mode == "verified")
+    ticket = _store(state_root).read().tickets[0]
+    assert ticket.phase is SpawnPhase.DENIED
+    assert ticket.claimed_by_principal_id == package.owner_teamlead_principal_id
+    assert registry.load() == initial
+    reached_pool = capacity_mode in ("verified", "runtime_mapped")
+    assert len(reservations) == (1 if reached_pool else 0)
+    assert (provider._ticket is not None) == reached_pool
 
 
 def _requested(ticket, request_id):

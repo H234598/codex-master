@@ -8,6 +8,7 @@ import contextlib
 from dataclasses import asdict, dataclass, replace
 from datetime import datetime
 from hashlib import sha256
+import json
 import re
 from threading import RLock
 from pathlib import PurePosixPath
@@ -243,6 +244,7 @@ class _NativeAssignmentRoles:
     dispatch_id: str
     agent_id: str
     config_digest: str
+    runtime_teamlead_id: str | None = None
 
     def __post_init__(self) -> None:
         try:
@@ -252,6 +254,12 @@ class _NativeAssignmentRoles:
             raise PrincipalError(str(exc)) from exc
         if not isinstance(self.config_digest, str) or not _DIGEST_RE.fullmatch(self.config_digest):
             raise PrincipalError("invalid_native_assignment_config")
+        if self.runtime_teamlead_id is not None and (
+            type(self.runtime_teamlead_id) is not str
+            or re.fullmatch(r"tl-[0-9a-f]{32}", self.runtime_teamlead_id) is None
+            or re.fullmatch(r"dw-[0-9a-f]{32}", self.agent_id) is None
+        ):
+            raise PrincipalError("invalid_native_worker_teamlead_binding")
 
     @property
     def ids(self) -> tuple[str, str]:
@@ -348,18 +356,38 @@ class PrincipalRegistry:
 
     def register_native_assignment_roles(
         self, *, queen_id: str, repo_id: str, dispatch_id: str, agent_id: str,
+        runtime_teamlead_id: str | None = None,
     ) -> tuple[Principal, Principal]:
         """Record one private assignment; never add to the configured principal set."""
         with self._transaction():
             queen = self._assignment_queen(queen_id, repo_id)
             record = _NativeAssignmentRoles(
-                queen_id, repo_id, dispatch_id, agent_id, queen.config_digest,
+                queen_id, repo_id, dispatch_id, agent_id, queen.config_digest, runtime_teamlead_id,
             )
             previous = self._native_assignments.get(dispatch_id)
             if previous != record:
                 self._index_native_assignment(record)
             self._persist()
             return record.principals()
+
+    def require_native_worker_teamlead(
+        self, *, principal_id: str, runtime_teamlead_id: str, repo_id: str, dispatch_id: str, worker_id: str,
+    ) -> tuple[Principal, str]:
+        """Resolve the scoped lead that can issue an order from this existing Pool principal."""
+        with self._transaction():
+            record = self._native_assignments.get(dispatch_id)
+            if (
+                record is None
+                or record.runtime_teamlead_id is None
+                or record.runtime_teamlead_id != runtime_teamlead_id
+                or record.repo_id != repo_id
+                or record.agent_id != worker_id
+                or record.ids[0] != principal_id
+            ):
+                raise PrincipalError("native_worker_teamlead_unbound")
+            principal = self._resolve_principal(principal_id)
+            payload = json.dumps(asdict(record), sort_keys=True, separators=(",", ":")).encode("utf-8")
+            return principal, "sha256:" + sha256(payload).hexdigest()
 
     def assignment_dispatch(self, principal_id: str) -> str | None:
         with self._transaction():
@@ -754,7 +782,8 @@ class PrincipalRegistry:
                 "schema_version": 2 if self._native_assignments else 1,
                 **(
                     {"native_assignments": [
-                        asdict(item) for item in self._native_assignments.values()
+                        {key: value for key, value in asdict(item).items() if value is not None}
+                        for item in self._native_assignments.values()
                     ]}
                     if self._native_assignments else {}
                 ),

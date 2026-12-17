@@ -204,6 +204,35 @@ def test_registry_persists_principals_and_bindings(tmp_path: Path) -> None:
     assert second.public_bindings()[0]["binding_id"] == "bind-one"
 
 
+def test_native_worker_teamlead_is_bound_to_the_registered_pool_and_dispatch(tmp_path):
+    state = HiveStateStore(tmp_path / "hive")
+    owner = PrincipalRegistry(state)
+    owner.create(principal("godbee-main", "gottbiene", None, None))
+    owner.create(principal("queen-repo", "koenigin", "godbee-main", "repo-one"))
+    runtime_teamlead = "tl-" + "7" * 32
+    worker = "dw-" + "a" * 32
+    lead, specialist = owner.register_native_assignment_roles(
+        queen_id="queen-repo", repo_id="repo-one", dispatch_id="dispatch-worker", agent_id=worker,
+        runtime_teamlead_id=runtime_teamlead,
+    )
+    args = {
+        "principal_id": lead.principal_id, "runtime_teamlead_id": runtime_teamlead, "repo_id": "repo-one",
+        "dispatch_id": "dispatch-worker", "worker_id": worker,
+    }
+    reopened = PrincipalRegistry(state)
+    resolved, digest = reopened.require_native_worker_teamlead(**args)
+    assert resolved == lead
+    assert owner.require_native_worker_teamlead(**args) == (lead, digest)
+    assert reopened.list() == owner.list()
+    assert lead not in owner.list()
+    for drift in (
+        {"principal_id": specialist.principal_id}, {"runtime_teamlead_id": "tl-" + "8" * 32},
+        {"repo_id": "other-repo"}, {"dispatch_id": "other-dispatch"}, {"worker_id": "dw-" + "b" * 32},
+    ):
+        with pytest.raises(PrincipalError, match="native_worker_teamlead_unbound"):
+            reopened.require_native_worker_teamlead(**(args | drift))
+
+
 def test_native_assignment_retry_repeats_durable_state_publication(tmp_path, monkeypatch):
     state = HiveStateStore(tmp_path / "hive")
     owner = PrincipalRegistry(state)

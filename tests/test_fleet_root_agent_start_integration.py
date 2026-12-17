@@ -2577,6 +2577,7 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
     )
     session = root._RootManagedAgentSession(
         object(), post, object(), 12, ExitStack(), teamlead_identity=identity,
+        teamlead_scope=("codex-master", "queen-codex-master"),
     )
     sessions._watchers["account"] = (object(), session)
     group = f"/system.slice/{UNIT}"
@@ -2611,7 +2612,7 @@ def test_worker_origin_must_belong_to_the_live_adopted_teamlead_unit(monkeypatch
             with pytest.raises(root.RootSystemBusError):
                 sessions.require_teamlead_origin(requester, peer, 11)
         else:
-            sessions.require_teamlead_origin(requester, peer, 11)
+            assert sessions.require_teamlead_origin(requester, peer, 11) == session.teamlead_scope
             assert pidfd_reads == [(11, peer.pid), (12, post.main_process.pid)] * 2
     finally:
         sessions._watchers.clear()

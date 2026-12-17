@@ -3968,6 +3968,7 @@ class _RootManagedAgentSession(_NonTransferable):
     worker_project_identity: tuple[int, int] | None = None
     worker_permissions: WorkerPermissionReceipt | None = None
     teamlead_identity: BrokerIdentity | None = None
+    teamlead_scope: tuple[str, str] | None = None
     _adopted: bool = False
 
     def retain_launch_resources(self, resources: ExitStack) -> None:
@@ -4074,7 +4075,7 @@ class _RootManagedPoolSessions:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
             yield order, peer, pidfd
 
-    def require_teamlead_origin(self, teamlead_id: str, peer: GatewaySocketPeer, pidfd: int) -> None:
+    def require_teamlead_origin(self, teamlead_id: str, peer: GatewaySocketPeer, pidfd: int) -> tuple[str, str] | None:
         """Bind the origin of a Worker order to the live Teamleader's native unit."""
         require_gateway_socket_peer(peer)
         with self._lock:
@@ -4115,6 +4116,7 @@ class _RootManagedPoolSessions:
         with self._lock:
             if self._closing or self._watchers.get(account_id) != (watcher, session):
                 _fail("root_worker_requester_unverified")
+            return session.teamlead_scope
 
     def adopt(
         self,
@@ -4559,7 +4561,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             return self._released
 
     def start_worker(
-        self, teamlead: VerifiedPrincipalV2, *,
+        self, teamlead: VerifiedPrincipalV2 | None, *,
         request_socket: socket.socket, deadline_ns: int,
         dispatcher: HiveWorkDispatcher, authority: AuthorityEngine,
         resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
@@ -4574,22 +4576,45 @@ class _RootWorkerUsageProvider(_NonTransferable):
         ],
         bind_use: Callable[[Pid1PostStart, int, int], UseLease],
         finish_use: Callable[[UseLease], WorkerUseCompletion],
+        runtime_teamlead_id: str | None = None,
     ) -> dict[str, str]:
         """Check the order's socket before claiming or reserving any Worker resources."""
-        if not all(map(callable, (resolve, prepare, launch, bind_use, finish_use))):
+        if (
+            not all(map(callable, (resolve, prepare, launch, bind_use, finish_use)))
+            or (runtime_teamlead_id is None and type(teamlead) is not VerifiedPrincipalV2)
+            or (runtime_teamlead_id is not None and (
+                teamlead is not None or not isinstance(runtime_teamlead_id, str)
+                or type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine
+            ))
+        ):
             _fail("root_worker_project_start_unverified")
-        coordinator = self.coordinator(
-            teamlead, delegable_classes=delegable_classes, issue_capacity=issue_capacity,
-            projection=projection, home=home,
-        )
-        teamlead_id = teamlead.principal_id
-        with self._sessions.lease_worker_order(request_socket, teamlead_id, deadline_ns=deadline_ns) as (
+        source_id = teamlead.principal_id if runtime_teamlead_id is None else runtime_teamlead_id
+        with self._sessions.lease_worker_order(request_socket, source_id, deadline_ns=deadline_ns) as (
             payload, origin, origin_pidfd,
         ):
-            require_requester = partial(
-                self._sessions.require_teamlead_origin, teamlead_id, origin, origin_pidfd,
-            )
             order = TeamleadWorkerOrder.decode(payload)
+            if runtime_teamlead_id is not None:
+                workpackage = dispatcher.leadership_workpackage(
+                    workpackage_id=order.work_package_id, expected_version=order.expected_version,
+                )
+                scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
+                teamlead = self._worker_dispatch_teamlead(source_id, authority, order, workpackage, scope)
+
+            def require_requester() -> None:
+                current_scope = self._sessions.require_teamlead_origin(source_id, origin, origin_pidfd)
+                if runtime_teamlead_id is None:
+                    if current_scope is not None:
+                        _fail("root_worker_requester_unverified")
+                elif (
+                    self._worker_dispatch_teamlead(source_id, authority, order, workpackage, current_scope) != teamlead
+                ):
+                    _fail("root_worker_requester_unverified")
+
+            require_requester()
+            coordinator = self.coordinator(
+                teamlead, delegable_classes=delegable_classes, issue_capacity=issue_capacity,
+                projection=projection, home=home,
+            )
 
             def resolve_current(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
                 result = resolve(package)
@@ -4624,6 +4649,29 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 coordinator, reserved, origin, origin_pidfd, require_requester=require_current_order,
                 prepare=prepare, launch=launch, bind_use=bind_use, finish_use=finish_use,
             )
+
+    def _worker_dispatch_teamlead(
+        self, runtime_teamlead_id: str, authority: AuthorityEngine,
+        order: TeamleadWorkerOrder, workpackage: WorkPackage, scope: tuple[str, str] | None,
+    ) -> VerifiedPrincipalV2:
+        with self._registry._lease_current_snapshot() as snapshot:
+            row = next(
+                (item for item in snapshot.runtime_principals if type(item) is FleetRuntimePrincipalV2
+                 and item.principal_id == runtime_teamlead_id),
+                None,
+            )
+            if row is None or row.enabled is not True or row.class_id != "teamleiterin":
+                _fail("root_worker_requester_unverified")
+        try:
+            principal, authority_digest = authority.context.principals.require_native_worker_teamlead(
+                principal_id=workpackage.owner_teamlead_principal_id, runtime_teamlead_id=runtime_teamlead_id,
+                repo_id=order.repo_id, dispatch_id=workpackage.dispatch_id, worker_id=self._principal_id,
+            )
+        except ValueError as exc:
+            raise RootSystemBusError("root_worker_requester_unverified") from exc
+        if scope != (order.repo_id, principal.parent_principal_id):
+            _fail("root_worker_requester_unverified")
+        return VerifiedPrincipalV2(principal.principal_id, PrincipalRole.TEAMLEADER, authority_digest)
 
     def _start_reserved_worker(
         self, coordinator: DynamicWorkerPreStartPortV1, reserved: PreStartReceiptV1,
@@ -7978,6 +8026,7 @@ def _start_managed_v1_pool_attempt(
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                     elif review_assignment is None:
                         session.teamlead_identity = prepared.identity
+                        session.teamlead_scope = proof.repository_id, proof.principal_id
                     if review_assignment is not None:
                         session.verify_review_view = partial(
                             _verify_root_review_view, runtime_fd, staged.mcs_pair, review_assignment,
