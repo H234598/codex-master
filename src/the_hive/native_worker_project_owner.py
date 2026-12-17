@@ -143,6 +143,18 @@ def lease_worker_operator_image(
         if not os.path.samestat(stage.lstat(), stage_pin):
             raise WorkerProjectHandoffError("native_worker_image_unverified")
 
+    def set_operator_traversal(enabled: bool) -> None:
+        descriptor = os.open(stage, flags)
+        try:
+            info = os.fstat(descriptor)
+            if not os.path.samestat(info, stage_pin) or (info.st_uid, info.st_gid) != (0, gid):
+                raise WorkerProjectHandoffError("native_worker_image_unverified")
+            # The operator group can traverse this directory to reach the pinned
+            # read-only image. Directory listing remains restricted to root.
+            os.fchmod(descriptor, stat.S_IRWXU | (stat.S_IXGRP if enabled else 0))
+        finally:
+            os.close(descriptor)
+
     def verify_view() -> None:
         require_stage()
         descriptor = os.open(target, flags)
@@ -158,11 +170,10 @@ def lease_worker_operator_image(
 
     def expose() -> None:
         verify_view()
-        os.chmod(stage, 0o710, follow_symlinks=False)
+        set_operator_traversal(True)
 
     def retire() -> None:
-        require_stage()
-        os.chmod(stage, 0o700, follow_symlinks=False)
+        set_operator_traversal(False)
         verify_view()
         _unmount_worker_view(str(target))
         if not os.path.samestat(target.lstat(), placeholder):
@@ -633,9 +644,30 @@ class WorkerProjectReturn:
         return b"F" + WorktreeLifecycleStore._worker_return_digest(self.bound).encode("ascii")
 
 
+def _finalize_worker_write_scope(store: "HeadlessWriteScopeStore", lease: UseLease) -> None:
+    from the_hive.worktree_lifecycle import WorktreeBinding
+
+    matches = [
+        (path, scope) for path, scope in store._load_records_unlocked()
+        if scope.agent_id == lease.principal_id and scope.assignment_id == lease.assignment_id
+        and scope.worktree_path == lease.binding.canonical_source_path
+    ]
+    if len(matches) != 1:
+        raise WorkerProjectHandoffError("worker_project_attribution_unverified")
+    path, scope = matches[0]
+    if WorktreeBinding.from_creation_attestation(scope) != lease.binding:
+        raise WorkerProjectHandoffError("worker_project_attribution_unverified")
+    if scope.lifecycle == "consumed":
+        if store._read_record_path(path).get("terminal_code") != "ok":
+            raise WorkerProjectHandoffError("worker_project_attribution_unverified")
+    elif scope.lifecycle != "bound" or not store.finalize(store._bound_scope(scope)).ok:
+        raise WorkerProjectHandoffError("worker_project_attribution_unverified")
+
+
 def serve_project_return_child() -> int:
     from the_hive.fleet_worker_project_permissions import finish_worker_project_use
-    from the_hive.server import build_current_hive_runtime
+    from the_hive.headless_write_scope import HeadlessWriteScopeStore
+    from the_hive.server import STATE_ROOT, build_current_hive_runtime
 
     if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 4:
         raise WorkerProjectHandoffError("worker_project_return_unverified")
@@ -660,27 +692,39 @@ def serve_project_return_child() -> int:
 
         with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
             lifecycle = WorktreeLifecycleStore(runtime.state)
-            completion = lifecycle.completed_worker_use(request.bound)
-            if completion is None:
-                repositories = [
-                    row for row in runtime.repositories._bindings.values()
-                    if row.common_git_identity is not None
-                    and row.common_git_identity.path == request.bound.binding.git_common_directory
-                ]
-                if len(repositories) != 1:
-                    raise WorkerProjectHandoffError("worker_project_return_unverified")
-                repository = repositories[0]
-                run_id = _worker_artifact_run_id(request.prepared)
-                with runtime.repositories.storage_access(
-                    repository.repo_id, common_git_identity=repository.common_git_identity.key,
-                    expected_generation=runtime.repositories.storage_generation,
-                ) as access:
-                    completion = finish_worker_project_use(
-                        lifecycle, request.prepared, request.bound, access.location("artifacts", object_id=run_id),
-                        request.permissions, mcs_pair=request.mcs_pair, restore_project=restore, now=int(time()),
-                    )
-            if not completion.confirms(request.bound):
+            repositories = [
+                row for row in runtime.repositories._bindings.values()
+                if row.common_git_identity is not None
+                and row.common_git_identity.path == request.bound.binding.git_common_directory
+            ]
+            if len(repositories) != 1:
                 raise WorkerProjectHandoffError("worker_project_return_unverified")
+            repository = repositories[0]
+            scopes = HeadlessWriteScopeStore(STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories)
+
+            def restore_and_finalize(source: int, raw: bytes) -> bool:
+                if not restore(source, raw):
+                    return False
+                _finalize_worker_write_scope(scopes, request.bound)
+                return True
+
+            with scopes._locked(repo_id=repository.repo_id):
+                completion = lifecycle.completed_worker_use(request.bound)
+                if completion is None:
+                    run_id = _worker_artifact_run_id(request.prepared)
+                    with runtime.repositories.storage_access(
+                        repository.repo_id, common_git_identity=repository.common_git_identity.key,
+                        expected_generation=runtime.repositories.storage_generation,
+                    ) as access:
+                        completion = finish_worker_project_use(
+                            lifecycle, request.prepared, request.bound, access.location("artifacts", object_id=run_id),
+                            request.permissions, mcs_pair=request.mcs_pair, restore_project=restore_and_finalize,
+                            now=int(time()),
+                        )
+                else:
+                    _finalize_worker_write_scope(scopes, request.bound)
+                if not completion.confirms(request.bound):
+                    raise WorkerProjectHandoffError("worker_project_return_unverified")
         _send(channel, supervisor_pidfd, request.completion(), deadline)
         _wait(channel, supervisor_pidfd, select.POLLIN, deadline)
         if channel.recv(1, socket.MSG_DONTWAIT):

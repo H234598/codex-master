@@ -452,32 +452,41 @@ class HeadlessWriteScopeStore:
                     declared_write_paths=declarations,
                 )
                 self._write_unlocked(updated)
+        return self._bound_scope(updated)
+
+    def _bound_scope(self, attestation: ScopeAttestation) -> ScopeBinding:
+        if attestation.assignment_id is None or attestation.provider_generation is None:
+            raise self._failure(
+                "headless_attestation_invalid",
+                "scope has no assignment or provider generation",
+                "recover the original assignment and its scope",
+            )
         return ScopeBinding(
-            attestation_id=updated.attestation_id,
-            agent_id=updated.agent_id,
-            assignment_id=assignment_id,
-            repository_root=updated.repository_root,
-            repository_device=updated.repository_device,
-            repository_inode=updated.repository_inode,
-            worktree_path=updated.worktree_path,
-            baseline_commit=updated.baseline_commit,
-            provider_generation=provider_generation,
-            declared_write_paths=declarations,
-            worktree_device=updated.worktree_device,
-            worktree_inode=updated.worktree_inode,
-            common_git_dir=updated.common_git_dir,
-            common_git_device=updated.common_git_device,
-            common_git_inode=updated.common_git_inode,
-            branch=updated.branch,
-            detached=updated.detached,
-            requested_base_ref=updated.requested_base_ref,
-            creation_generation=updated.creation_generation,
-            created_at_utc=updated.created_at_utc,
-            history_reflog_count=updated.history_reflog_count,
-            history_reflog_digest=updated.history_reflog_digest,
-            history_reflog_anchor=updated.history_reflog_anchor,
-            index_flags=updated.index_flags,
-            git_metadata_digest=updated.git_metadata_digest,
+            attestation_id=attestation.attestation_id,
+            agent_id=attestation.agent_id,
+            assignment_id=attestation.assignment_id,
+            repository_root=attestation.repository_root,
+            repository_device=attestation.repository_device,
+            repository_inode=attestation.repository_inode,
+            worktree_path=attestation.worktree_path,
+            baseline_commit=attestation.baseline_commit,
+            provider_generation=attestation.provider_generation,
+            declared_write_paths=attestation.declared_write_paths,
+            worktree_device=attestation.worktree_device,
+            worktree_inode=attestation.worktree_inode,
+            common_git_dir=attestation.common_git_dir,
+            common_git_device=attestation.common_git_device,
+            common_git_inode=attestation.common_git_inode,
+            branch=attestation.branch,
+            detached=attestation.detached,
+            requested_base_ref=attestation.requested_base_ref,
+            creation_generation=attestation.creation_generation,
+            created_at_utc=attestation.created_at_utc,
+            history_reflog_count=attestation.history_reflog_count,
+            history_reflog_digest=attestation.history_reflog_digest,
+            history_reflog_anchor=attestation.history_reflog_anchor,
+            index_flags=attestation.index_flags,
+            git_metadata_digest=attestation.git_metadata_digest,
         )
 
     def revalidate(

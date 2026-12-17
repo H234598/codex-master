@@ -253,12 +253,14 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
                 broker.terminate()
 
 
-def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_project_owner, monkeypatch):
+@pytest.mark.parametrize("out_of_scope", (False, True))
+def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_project_owner, monkeypatch, out_of_scope):
     from the_hive import fleet_worker_project_permissions as permissions
     from the_hive import native_worker_project_owner as native
     from the_hive.fleet_worker_assignment_handoff import (
         WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
     )
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
     from the_hive.hive.dispatch import WorkPackage
     from the_hive.worker_spawn_ledger import PrincipalRole, TeamleadWorkerOrder, VerifiedPrincipalV2
 
@@ -304,6 +306,17 @@ def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_p
         assert fixture.store.binding_for_source(created[0]) == lease.binding
         assert native._plan_worker_worktree(runtime, store, request, **parameters, now=2) == (lease, plan)
         assert created == [lease.binding.canonical_source_path]
+        scope = store.available_worktree(worker, assignment_id=lease.assignment_id)
+        changed = created[0] / ("unexpected.txt" if out_of_scope else "baseline.txt")
+        changed.write_text("changed\n")
+        with store._locked(repo_id=repo_id):
+            for _ in range(2):
+                if out_of_scope:
+                    with pytest.raises(WorkerProjectHandoffError, match="worker_project_attribution_unverified"):
+                        native._finalize_worker_write_scope(store, lease)
+                else:
+                    native._finalize_worker_write_scope(store, lease)
+        assert store.read(scope.attestation_id).lifecycle == "consumed"
     finally:
         os.close(broker_pidfd)
 
