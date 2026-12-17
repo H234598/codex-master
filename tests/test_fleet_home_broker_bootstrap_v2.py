@@ -37,9 +37,10 @@ def _write(path, data, mode=0o644):
 
 
 @contextmanager
-def _generation(tmp_path):
+def _generation(tmp_path, runtime_members=()):
     base = tmp_path / "home-broker"
     entries = _release_sources()
+    entries["python_runtime"] += runtime_members
     release = _offline_build(entries)
     digest = _digest(release.manifest)
     target = base / "generations" / digest
@@ -202,9 +203,22 @@ def test_current_pointer_compares_predecessor_and_rolls_back(tmp_path):
         assert not list(base.glob("current-v2.next-*"))
 
 
-def test_v2_bootstrap_verifies_approved_extracted_tree_without_importing_it(tmp_path):
+@pytest.mark.parametrize("with_policy", (False, True))
+def test_v2_bootstrap_verifies_approved_extracted_tree_without_importing_it(
+    tmp_path, with_policy
+):
     bootstrap = runpy.run_path(str(_BOOTSTRAP))
-    with _generation(tmp_path) as (base, target, descriptor, release):
+    root = _BOOTSTRAP.parents[3]
+    paths = (
+        "src/the_hive/markdown/common.md",
+        "src/the_hive/markdown/runtime-migration-policy-v1.json",
+    )
+    runtime_members = tuple(
+        (path, 0o644, (root / path).read_bytes())
+        for path in paths
+        if with_policy
+    )
+    with _generation(tmp_path, runtime_members) as (base, target, descriptor, release):
         verified = _verify(bootstrap, base, descriptor)
         assert verified.import_root == os.fspath(target / "src")
         assert verified.manifest == release.manifest
@@ -213,6 +227,8 @@ def test_v2_bootstrap_verifies_approved_extracted_tree_without_importing_it(tmp_
         assert verified.python_archive_sha256 == release.spec.payloads[0].sha256
         assert os.fstat(descriptor).st_ino == base.stat().st_ino
         assert (base / "current-v2").is_symlink()
+        for path, _, data in runtime_members:
+            assert (target / path).read_bytes() == data
 
 
 @pytest.mark.parametrize(

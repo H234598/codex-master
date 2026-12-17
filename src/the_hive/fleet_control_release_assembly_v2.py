@@ -14,6 +14,7 @@ from the_hive.fleet_control_release_v2 import (
     ReleasePayloadSourceV2,
     _CANARY_HELPER_MODES,
     _CANARY_SYSTEMD_MODES,
+    _RUNTIME_POLICY_PATHS,
     _WORKER_SYSTEMD_MODES,
     build_control_release_v2,
 )
@@ -121,11 +122,8 @@ def assemble_control_release_v2(
         raise ControlReleaseV2Error("control_v2_source_unavailable")
     files = _read_source_files(repo, commit)
     worker_paths = _WORKER_SYSTEMD_MODES.keys() - _CANARY_SYSTEMD_MODES.keys()
-    unit_modes = (
-        _WORKER_SYSTEMD_MODES
-        if any(_unit_source(path) in files for path in worker_paths)
-        else _CANARY_SYSTEMD_MODES
-    )
+    worker_layout = any(_unit_source(path) in files for path in worker_paths)
+    unit_modes = _WORKER_SYSTEMD_MODES if worker_layout else _CANARY_SYSTEMD_MODES
     try:
         project = tomllib.loads(files["pyproject.toml"][1].decode("utf-8"))["project"]
         if project["name"] != "the-hive":
@@ -136,6 +134,10 @@ def assemble_control_release_v2(
 
     runtime = (
         _select(files, _ENTRYPOINT, "bin/the-hive-home-broker", 0o755),
+        *(
+            _select(files, path, path, 0o644)
+            for path in _RUNTIME_POLICY_PATHS if worker_layout or path in files
+        ),
         *(
             _select(files, path, path, 0o644)
             for path in sorted(files)
