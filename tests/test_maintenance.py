@@ -1242,53 +1242,50 @@ def test_missing_project_share_during_cli_run_is_bounded_before_claim(
 
 
 def test_worktree_maintenance_rejects_archive_root_inode_swap_before_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    registered_archive_cli,
 ) -> None:
-    root, _worktree, _worktree_root, lifecycle, _binding = (
-        _canonical_temp_owner_fixture(tmp_path)
-    )
-    state_root = tmp_path / "state"
-    archive_root = root / ".hive-archive"
-    archive_root.mkdir(mode=0o700)
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", state_root)
-    monkeypatch.setattr(
-        server_module,
-        "_worktree_lifecycle_store",
-        lambda **_kwargs: lifecycle,
-    )
-
+    producer, _candidate, policy, lifecycle = registered_archive_cli
+    archive_root = policy.archive_root
+    archive_root.mkdir(mode=0o700, exist_ok=True)
+    original = archive_root.stat(follow_symlinks=False)
     preview = server_module._worktree_maintenance_plan()
     project = next(
-        item for item in preview["projects"] if item["repository_id"] == "codex-master"
+        item for item in preview["projects"] if item["repository_id"] == "repo-one"
     )
-    original_identity = project["archive_identity"]
-    assert original_identity == {
-        "device": archive_root.stat(follow_symlinks=False).st_dev,
-        "inode": archive_root.stat(follow_symlinks=False).st_ino,
-    }
-    approval = server_module._approve_worktree_maintenance(preview["preview_digest"])
-    assert approval["approval"]["contract_digest"] == preview["contract_digest"]
+    assert project["archive_identity"] == {"device": original.st_dev, "inode": original.st_ino}
+    server_module._approve_worktree_maintenance(preview["preview_digest"])
     before = lifecycle.snapshot()
+    producer_before = _file_snapshot(producer)
+    displaced_root = archive_root.with_name("archives.displaced")
+    check_volume = server_module._maintenance_archive_volume
 
-    displaced_root = root / ".hive-archive.displaced"
-    archive_root.rename(displaced_root)
-    archive_root.mkdir(mode=0o700)
+    def replace_before_volume_check(access, registered):
+        bound = os.fstat(access.collection("archives").dir_fd)
+        assert os.path.samestat(bound, original)
+        archive_root.rename(displaced_root)
+        archive_root.mkdir(mode=0o700)
+        return check_volume(access, registered)
+
+    def unexpected_claim(*args, **kwargs):
+        pytest.fail("the archive storage check must run before the claim")
+
+    monkeypatch.setattr(server_module, "_maintenance_archive_volume", replace_before_volume_check)
+    monkeypatch.setattr(server_module, "_claim_worktree_maintenance", unexpected_claim)
+    exit_code = server_module.main_cli(
+        ["worktree-maintenance", "apply", "--repository-id", "repo-one", "--source", str(producer)]
+    )
+    assert exit_code == 1
+    assert json.loads(capsys.readouterr().out)["error"] == "storage_directory_changed"
     replacement_info = archive_root.stat(follow_symlinks=False)
-    assert (replacement_info.st_dev, replacement_info.st_ino) != (
-        original_identity["device"],
-        original_identity["inode"],
-    )
-
+    assert replacement_info.st_dev == original.st_dev
+    assert replacement_info.st_ino != original.st_ino
     changed_preview = server_module._worktree_maintenance_plan()
-    result = server_module._run_worktree_maintenance()
-
     assert changed_preview["contract_digest"] == preview["contract_digest"]
-    assert result["reason"] == "caller_coverage_unavailable"
     assert lifecycle.snapshot() == before
-    assert (
-        displaced_root.stat(follow_symlinks=False).st_ino == original_identity["inode"]
-    )
+    assert _file_snapshot(producer) == producer_before
+    assert os.path.samestat(displaced_root.stat(follow_symlinks=False), original)
     assert list(displaced_root.iterdir()) == []
     assert list(archive_root.iterdir()) == []
 
