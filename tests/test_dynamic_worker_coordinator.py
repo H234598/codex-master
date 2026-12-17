@@ -1169,7 +1169,7 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
 
         def send(_connection, _owner_pidfd, operation, raw, *, deadline_ns):
             nonlocal registry_snapshot, observed_reply
-            assert operation == boot.root.WORKER_HOME_CLEANUP_FRAME
+            assert operation == boot.WORKER_HOME_CLEANUP_FRAME
             cleanup_order = boot._WorkerHomeCleanupOrder.decode(raw)
             assert cleanup_order.home == committed
             assert cleanup_order.revision == ticket.ledger_revision.value
@@ -1196,8 +1196,8 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
             scoped.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
             scoped.setattr(boot.root, "send_worker_owner_request", send)
             scoped.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: observed_reply)
-            remote = provider.worker_home_port(
-                harness.ledger, release=SPEC, require_current_slot=require_slot, deadline_ns=100,
+            remote = boot.remote_worker_home_port(
+                harness.ledger, provider=provider, release=SPEC, require_current_slot=require_slot, deadline_ns=100,
             )
             remote.cleanup(ticket, committed)
 

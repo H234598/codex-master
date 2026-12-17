@@ -535,7 +535,7 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         monkeypatch.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
         def send(channel, owner_pidfd, operation, payload, *, deadline_ns):
             assert held and (channel, owner_pidfd) == ("channel", 7)
-            assert operation == boot.root.WORKER_HOME_COMMIT_FRAME
+            assert operation == boot.WORKER_HOME_COMMIT_FRAME
             assert boot._WorkerHomeCommitOrder.decode(payload) == order
 
         monkeypatch.setattr(boot.root, "send_worker_owner_request", send)
@@ -612,21 +612,21 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 with pytest.raises(OSError):
                     os.fstat(fd)
 
-        def verify_slot():
+        def verify_slot(ticket, projection):
+            assert ticket is current and projection is identity
             assert harness.ledger.read(current.request_id) is current
 
+        remote = boot.remote_worker_home_port(
+            harness.ledger, provider=provider, release=SPEC, require_current_slot=verify_slot, deadline_ns=100,
+        )
         mismatched = replace(receipt, auth=replace(auth, profile=boot.ProfileCredentialBinding("GPT3", binding_id)))
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: mismatched.encode())
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
-            provider.commit_worker_home(
-                harness.ledger, current, identity, reservation, SPEC, require_current_slot=verify_slot, deadline_ns=100,
-            )
+            remote.commit(current, identity, reservation)
         assert not held
 
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: receipt.encode())
-        assert provider.commit_worker_home(
-            harness.ledger, current, identity, reservation, SPEC, require_current_slot=verify_slot, deadline_ns=100,
-        ) == receipt
+        assert remote.commit(current, identity, reservation) == receipt
         assert not held
         return original(current, projection, reservation)
 

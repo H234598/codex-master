@@ -103,7 +103,8 @@ from the_hive.fleet_worker_project_permissions import (
     restore_worker_project_source,
 )
 from the_hive.fleet_worker_project_handoff import (
-    WorkerProjectHandoff, WorkerRuntimeUse, lease_worker_project_handoff, send_worker_project_prepared,
+    WORKER_HOME_CLEANUP_FRAME, WORKER_HOME_COMMIT_FRAME, WorkerProjectHandoff, WorkerRuntimeUse,
+    lease_worker_project_handoff, send_worker_project_prepared,
 )
 from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
@@ -1609,6 +1610,87 @@ def prepare_installed_worker_start(
         require_owner=require_owner,
     )
     return view, project
+
+
+def remote_worker_home_port(
+    ledger: WorkerSpawnLedger, *, provider: root._RootWorkerUsageProvider, release: ControlReleaseSpecV2,
+    require_current_slot: Callable[[WorkerSpawnTicketV2, root.BrokerIdentity], None], deadline_ns: int,
+) -> _DynamicWorkerHomePortV1:
+    """Bind one Worker reservation to the installed Native Home owner."""
+    if type(ledger) is not WorkerSpawnLedger or type(provider) is not root._RootWorkerUsageProvider:
+        root._fail("root_worker_home_scope_unverified")
+
+    def commit(
+        ticket: WorkerSpawnTicketV2, projection: object, reservation: WorkerRegistryReservationV2,
+    ) -> _CommittedWorkerHome:
+        if (
+            type(ticket) is not WorkerSpawnTicketV2
+            or type(projection) is not root.BrokerIdentity
+            or type(reservation) is not WorkerRegistryReservationV2
+            or projection.agent_id != provider._principal_id
+            or projection.agent_id != reservation.principal_id
+            or projection.fencing_epoch != ticket.fence_epoch.value
+            or ticket.phase is not SpawnPhase.PROJECTED
+            or ticket.ticket_id != reservation.resolution.ticket_id
+            or ticket.fence_epoch != reservation.ticket_fence_epoch
+            or ticket.ledger_revision.value != reservation.ticket_ledger_revision.value + 1
+            or ticket.lease_binding_reference != reservation._binding_reference()
+        ):
+            root._fail("root_worker_home_scope_unverified")
+        account = reservation._binding_input()
+
+        def verify() -> None:
+            if ledger.read(ticket.request_id) is not ticket:
+                root._fail("root_worker_home_scope_unverified")
+            require_current_slot(ticket, projection)
+
+        verify()
+        with provider.lease_account_binding(ledger._allocator, account.lease, account.receipt) as (selected, reference):
+            if reference != ticket.lease_binding_reference:
+                root._fail("root_worker_home_scope_unverified")
+            profile = ProfileCredentialBinding(selected.profile.profile_id, selected.profile.credential_binding_id)
+            with provider._registry._lease_current_snapshot() as snapshot:
+                generation = snapshot.generation
+            order = _WorkerHomeCommitOrder(
+                release, generation, projection, ticket.request_id, ticket.ledger_revision.value,
+                _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
+            )
+            with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+                verify()
+                root.send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, order.encode(), deadline_ns=deadline_ns,
+                )
+                raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            committed = _CommittedWorkerHome.decode(raw)
+            if (
+                committed.ticket_id != ticket.ticket_id
+                or committed.fence_epoch != ticket.fence_epoch
+                or committed.boot_id != root._control2_boot_id()
+                or committed.auth.mcs_pair != projection.mcs_pair
+                or committed.auth.profile != profile
+            ):
+                root._fail("root_worker_home_scope_unverified")
+            verify()
+            return committed
+
+    def cleanup(ticket: WorkerSpawnTicketV2, committed: object) -> None:
+        if type(committed) is not _CommittedWorkerHome or not (
+            committed.ticket_id == ticket.ticket_id
+            and committed.fence_epoch == ticket.fence_epoch
+            and ledger.read(ticket.request_id) is ticket
+        ):
+            root._fail("root_worker_home_scope_unverified")
+        raw = _WorkerHomeCleanupOrder(release, ticket.ledger_revision.value, committed).encode()
+        cleanup_deadline = root.monotonic_ns() + root._REGULAR_REQUEST_BUDGET_NS
+        with root._lease_worker_project_receiver(deadline_ns=cleanup_deadline) as (connection, owner_pidfd):
+            root.send_worker_owner_request(
+                connection, owner_pidfd, WORKER_HOME_CLEANUP_FRAME, raw, deadline_ns=cleanup_deadline,
+            )
+            reply = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=cleanup_deadline)
+        if reply != sha256(raw).hexdigest().encode("ascii") or ledger.read(ticket.request_id) is not ticket:
+            root._fail("root_worker_home_scope_unverified")
+
+    return _DynamicWorkerHomePortV1(commit, cleanup)
 
 
 def worker_home_port(
