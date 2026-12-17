@@ -80,7 +80,7 @@ from the_hive.fleet_legacy_admission_fence import (
 )
 from the_hive.fleet_v1_admission_mount import (
     LegacyAdmissionMountError, publish_admission_mount, publish_worker_project_mount, remove_worker_project_mount,
-    require_worker_project_mounts_detached,
+    require_worker_project_mounts_detached, run_worker_host_mount_operation,
 )
 from the_hive.fleet_v1_boot_preparation import (
     RegularV1Preparation,
@@ -1645,31 +1645,35 @@ def _publish_worker_project_views(
         mcs_pair = binding.identity.mcs_pair
         require_owner()
         _, plan = _verified_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
-        mounts = []
-        try:
-            apply_worker_project_permissions(source_fd, plan)
-            source = require_prepared_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
-            for writable in (False, True):
-                require_owner()
-                mount_id = publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, source, writable=writable)
-                if mount_id is not None:
-                    mounts.append((writable, mount_id))
-            require_owner()
-        except (OSError, ValueError) as exc:
-            for writable, mount_id in reversed(mounts):
-                try:
-                    remove_worker_project_mount(
-                        runtime_fd, mcs_pair, source, writable=writable, expected_mount_id=mount_id,
-                    )
-                except ValueError:
-                    exc.add_note("Worker project mount rollback could not be confirmed")
+
+        def publish() -> root.DirectoryIdentity:
+            mounts = []
             try:
-                require_worker_project_mounts_detached(runtime_fd, mcs_pair)
-                apply_worker_project_permissions(source_fd, plan, restore=True)
-            except (OSError, ValueError):
-                exc.add_note("Worker project permission rollback could not be confirmed")
-            raise
-        return source
+                apply_worker_project_permissions(source_fd, plan)
+                source = require_prepared_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
+                for writable in (False, True):
+                    require_owner()
+                    mount_id = publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, source, writable=writable)
+                    if mount_id is not None:
+                        mounts.append((writable, mount_id))
+                require_owner()
+            except (OSError, ValueError) as exc:
+                for writable, mount_id in reversed(mounts):
+                    try:
+                        remove_worker_project_mount(
+                            runtime_fd, mcs_pair, source, writable=writable, expected_mount_id=mount_id,
+                        )
+                    except ValueError:
+                        exc.add_note("Worker project mount rollback could not be confirmed")
+                try:
+                    require_worker_project_mounts_detached(runtime_fd, mcs_pair)
+                    apply_worker_project_permissions(source_fd, plan, restore=True)
+                except (OSError, ValueError):
+                    exc.add_note("Worker project permission rollback could not be confirmed")
+                raise
+            return source
+
+        return run_worker_host_mount_operation(publish)
 
 
 def _return_worker_project_views(
@@ -1682,8 +1686,11 @@ def _return_worker_project_views(
     RuntimeEndEvidence.observe(bound, now=now)
 
     def retire_views(identity: root.DirectoryIdentity) -> None:
-        remove_worker_project_mount(runtime_fd, mcs_pair, identity, writable=True)
-        remove_worker_project_mount(runtime_fd, mcs_pair, identity)
+        def unmount() -> None:
+            remove_worker_project_mount(runtime_fd, mcs_pair, identity, writable=True)
+            remove_worker_project_mount(runtime_fd, mcs_pair, identity)
+
+        run_worker_host_mount_operation(unmount)
 
     restore_worker_project_source(
         permission_bytes, prepared, mcs_pair, receipt, source_fd,

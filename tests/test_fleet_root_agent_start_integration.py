@@ -1908,6 +1908,64 @@ def test_worker_mount_rollback_refuses_a_replacement_with_the_same_worktree(monk
         os.close(runtime)
 
 
+@pytest.mark.parametrize("outcome", ("already_host", "joined", "denied", "wrong_namespace"))
+def test_worker_mount_changes_only_the_dedicated_threads_namespace(monkeypatch, outcome):
+    from the_hive import fleet_v1_admission_mount as mounts
+    from threading import get_ident
+
+    original_stat = os.stat
+    original_open = os.open
+    pid1 = original_stat("/proc/thread-self/ns/mnt")
+    private = SimpleNamespace(st_dev=pid1.st_dev, st_ino=pid1.st_ino + 1)
+    caller = get_ident()
+    joined = set()
+    events = []
+
+    def stat_namespace(path, *args, **kwargs):
+        if path == "/proc/thread-self/ns/mnt":
+            return pid1 if outcome == "already_host" or get_ident() in joined else private
+        return original_stat(path, *args, **kwargs)
+
+    def unshare(flag):
+        assert get_ident() != caller and flag == 0x00000200
+        events.append("unshare_fs")
+        return 0
+
+    def setns(fd, flag):
+        assert get_ident() != caller and flag == 0x00020000
+        assert os.path.samestat(os.fstat(fd), pid1)
+        events.append("setns")
+        if outcome == "denied":
+            mounts.ctypes.set_errno(errno.EPERM)
+            return -1
+        if outcome == "joined":
+            joined.add(get_ident())
+        return 0
+
+    def publish():
+        assert stat_namespace("/proc/thread-self/ns/mnt") == pid1
+        assert (get_ident() == caller) == (outcome == "already_host")
+        events.append("mount")
+        return 42
+
+    monkeypatch.setattr(mounts.os, "stat", stat_namespace)
+    monkeypatch.setattr(
+        mounts.os, "open",
+        lambda path, *args, **kwargs: original_open(
+            "/proc/thread-self/ns/mnt" if path == "/proc/1/ns/mnt" else path, *args, **kwargs,
+        ),
+    )
+    monkeypatch.setattr(mounts.ctypes, "CDLL", lambda *_args, **_kw: SimpleNamespace(unshare=unshare, setns=setns))
+    if outcome in ("denied", "wrong_namespace"):
+        with pytest.raises(OSError if outcome == "denied" else mounts.LegacyAdmissionMountError):
+            mounts.run_worker_host_mount_operation(publish)
+        assert events == ["unshare_fs", "setns"]
+    else:
+        assert mounts.run_worker_host_mount_operation(publish) == 42
+        assert events == (["mount"] if outcome == "already_host" else ["unshare_fs", "setns", "mount"])
+    assert get_ident() == caller and caller not in joined
+
+
 @pytest.mark.parametrize("writable_available", [True, False])
 def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_available):
     observed_mounts = []

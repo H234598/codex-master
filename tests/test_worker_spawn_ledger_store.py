@@ -1189,6 +1189,7 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
 
         monkeypatch.setattr(fleet_v1_boot_owner, "_verified_worker_source", verify_plan)
         monkeypatch.setattr(fleet_v1_boot_owner, "apply_worker_project_permissions", apply_plan)
+        monkeypatch.setattr(fleet_v1_boot_owner, "run_worker_host_mount_operation", lambda operation: operation())
         monkeypatch.setattr(fleet_v1_boot_owner, "require_prepared_worker_source", verify_source)
         monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
         with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):

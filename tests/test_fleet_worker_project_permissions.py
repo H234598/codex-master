@@ -299,6 +299,7 @@ def test_worker_permission_receipt_survives_retry_and_requires_the_same_scope(tm
                 raise ValueError("unconfirmed unmount")
 
         monkeypatch.setattr(fleet_v1_boot_owner, "remove_worker_project_mount", remove_view)
+        monkeypatch.setattr(fleet_v1_boot_owner, "run_worker_host_mount_operation", lambda operation: operation())
 
         def restore_project(borrowed, permission_bytes):
             assert borrowed == descriptor and permission_bytes == raw

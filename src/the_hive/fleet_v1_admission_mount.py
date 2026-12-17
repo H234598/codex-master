@@ -1,10 +1,12 @@
 """Validate bounded project and legacy lock views in the root-owned boot runtime."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
 import os
 import stat
+from typing import TypeVar
 
 from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity, agent_unit_name_for_mcs
@@ -25,6 +27,7 @@ _UMOUNT_NOFOLLOW = 8
 _PATH_FLAGS = os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC
 _PROTECTED_VIEW_FLAGS = {"nosuid", "nodev", "noexec"}
 _WORKER_PLACEHOLDER_MODE = stat.S_IFDIR | 0o500
+_MOUNT_RESULT = TypeVar("_MOUNT_RESULT")
 
 
 class LegacyAdmissionMountError(ValueError):
@@ -78,7 +81,7 @@ class _MountAttributes(ctypes.Structure):
 
 
 def _pid1_runtime(runtime_fd: int) -> None:
-    own = os.stat("/proc/self/ns/mnt")
+    own = os.stat("/proc/thread-self/ns/mnt")
     pid1 = os.stat("/proc/1/ns/mnt")
     runtime = os.fstat(runtime_fd)
     if (
@@ -88,6 +91,30 @@ def _pid1_runtime(runtime_fd: int) -> None:
         or runtime.st_mode != (stat.S_IFDIR | 0o750)
     ):
         raise LegacyAdmissionMountError("legacy_admission_mount_unverified")
+
+
+def run_worker_host_mount_operation(operation: Callable[[], _MOUNT_RESULT]) -> _MOUNT_RESULT:
+    """Run one verified Worker mount operation in PID 1's namespace."""
+    namespace = os.open("/proc/1/ns/mnt", os.O_RDONLY | os.O_CLOEXEC)
+    try:
+        target = os.fstat(namespace)
+        if os.path.samestat(target, os.stat("/proc/thread-self/ns/mnt")):
+            return operation()
+
+        def in_host_namespace() -> _MOUNT_RESULT:
+            kernel = ctypes.CDLL(None, use_errno=True)
+            # setns(CLONE_NEWNS) requires an unshared fs_struct. The worker
+            # thread exits with that copy, so other service threads keep their view.
+            _require_kernel_success(kernel.unshare(0x00000200))  # CLONE_FS
+            _require_kernel_success(kernel.setns(namespace, 0x00020000))  # CLONE_NEWNS
+            if not os.path.samestat(target, os.stat("/proc/thread-self/ns/mnt")):
+                raise LegacyAdmissionMountError("root_worker_project_mount_unverified")
+            return operation()
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hive-worker-host-mount") as worker:
+            return worker.submit(in_host_namespace).result()
+    finally:
+        os.close(namespace)
 
 
 def _require_worker_runtime(runtime_fd: int) -> None:
