@@ -228,12 +228,18 @@ def _send_regular_authorization(
         return authorization.request_id
 
 
-def _prepare_regular_model(challenge: RegularModelChallenge, deadline_ns: int) -> None:
+def _prepare_regular_model(
+    challenge: RegularModelChallenge, deadline_ns: int, *, resuming: bool = False,
+) -> None:
+    if resuming and not challenge.verify_only:
+        raise GatewaySocketError("start_model_evidence_unavailable")
+    resume_check = {"check_resume_account": True} if resuming else {}
     try:
         prepare_start_model_evidence(
             challenge.request_id, deadline_ns, model_id=challenge.model_id,
             backend_account_sha256=challenge.account_sha256,
             verify_only=challenge.verify_only,
+            **resume_check,
         )
     except SubprocessError:
         raise GatewaySocketError("start_model_evidence_unavailable") from None
@@ -273,7 +279,9 @@ def lease_installed_gateway_start_control(
                     _send_regular_authorization, endpoint, resume_thread_id=resume_thread_id,
                     review_assignment_id=review_assignment_id,
                 )
-                prepare_regular = _prepare_regular_model
+                prepare_regular = partial(
+                    _prepare_regular_model, resuming=resume_thread_id is not None,
+                )
             elif binding.probe_request_id is not None:
                 prepare = partial(
                     prepare_start_model_evidence,

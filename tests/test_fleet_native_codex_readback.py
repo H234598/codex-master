@@ -162,7 +162,7 @@ def test_native_turn_marks_cancellation_after_authorization_as_unsent(kernel_cre
 @pytest.mark.parametrize(
     "drift", [None, "effort", "model", "provider", "workspace", "missing-workspace", "review",
               "ephemeral", "denied", "persist-denied", "persist-error",
-              "resume", "resume-mismatch", "resume-workspace", "worker-luna"],
+              "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden", "worker-luna"],
 )
 def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_credentials, drift):
     agent_id = "dw-" + "a" * 32 if drift == "worker-luna" else "v1"
@@ -170,7 +170,7 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
     channel, peer = socket.socketpair()
     peer.settimeout(3)
     resumed_id = "019de489-f2de-7e78-9aef-9753d389f710" if drift in {
-        "resume", "resume-mismatch", "resume-workspace",
+        "resume", "resume-mismatch", "resume-workspace", "resume-model-hidden",
     } else None
 
     def app_server():
@@ -183,6 +183,17 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
             if drift == "denied":
                 assert raw == b""
                 return
+            if resumed_id:
+                catalog = json.loads(raw)
+                assert catalog["method"] == "model/list"
+                assert catalog["params"]["modelProvider"] == "openai"
+                entry = {"model": selected.model, "hidden": drift == "resume-model-hidden"}
+                reply = {"id": catalog["id"], "result": {"data": [entry]}}
+                peer.sendall(json.dumps(reply).encode() + b"\n")
+                raw = native.readline()
+                if drift == "resume-model-hidden":
+                    assert raw == b""
+                    return
             start = json.loads(raw)
             assert start["method"] == ("thread/resume" if resumed_id else "thread/start")
             model_params = {
@@ -266,7 +277,10 @@ def test_managed_thread_attests_persistent_selection_without_a_turn(kernel_crede
                     managed()
         future.result(3)
     assert authorized == [True] * (
-        2 if drift in (None, "review", "persist-denied", "persist-error", "worker-luna") else 1
+        2 if drift in (
+            None, "review", "persist-denied", "persist-error", "worker-luna",
+            "resume", "resume-mismatch", "resume-workspace",
+        ) else 1
     )
 
 

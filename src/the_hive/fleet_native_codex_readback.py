@@ -474,6 +474,8 @@ def start_managed_thread(
                 method = "thread/start"
                 parameters.update({"ephemeral": False, "allowProviderModelFallback": False})
             else:
+                with authorize():
+                    _require_visible_model(exchange, selection.model)
                 method = "thread/resume"
                 parameters.update({"threadId": resume_thread_id, "excludeTurns": True})
             exchange.send_authorized(

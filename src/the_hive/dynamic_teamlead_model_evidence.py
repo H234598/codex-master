@@ -100,7 +100,8 @@ def _usage_python(home: Path) -> Path:
 
 
 def _run(
-    arguments: list[str], home: Path, deadline_ns: int, maximum_seconds: int
+    arguments: list[str], home: Path, deadline_ns: int, maximum_seconds: int,
+    *, check_resume_account: bool = False,
 ) -> None:
     remaining = (deadline_ns - monotonic_ns()) / 10**9
     if remaining <= 1:
@@ -114,12 +115,24 @@ def _run(
             "XDG_RUNTIME_DIR": f"/run/user/{os.geteuid()}",
         },
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=subprocess.PIPE if check_resume_account else subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,
     ) as process:
         try:
-            status = process.wait(timeout=min(maximum_seconds, remaining - 1))
+            timeout = min(maximum_seconds, remaining - 1)
+            if check_resume_account:
+                # The pinned verify-only command checks the account and quota before
+                # it reports whether a recent model invocation exists.
+                output, _ = process.communicate(timeout=timeout)
+                status = process.returncode
+                if (status, output.strip()) in (
+                    (0, b'{"status": "reused"}'),
+                    (2, b'{"status": "proof_unavailable"}'),
+                ):
+                    return
+                raise subprocess.CalledProcessError(status, arguments)
+            status = process.wait(timeout=timeout)
         except BaseException:
             if process.returncode is None:
                 try:
@@ -155,6 +168,7 @@ def _check_usage_evidence(
     backend_account_sha256: str | None,
     *,
     verify_only: bool = False,
+    check_resume_account: bool = False,
 ) -> None:
     python = _usage_python(home)
     if not verify_only and shutil.which("codex", path=_GATEWAY_PATH) != _CODEX_CLI:
@@ -176,7 +190,12 @@ def _check_usage_evidence(
         arguments.extend(["--backend-account-sha256", backend_account_sha256])
     if verify_only:
         arguments.append("--verify-only")
-    _run(arguments, home, deadline_ns, _VERIFY_SECONDS if verify_only else 90)
+    if check_resume_account:
+        _run(
+            arguments, home, deadline_ns, _VERIFY_SECONDS, check_resume_account=True,
+        )
+    else:
+        _run(arguments, home, deadline_ns, _VERIFY_SECONDS if verify_only else 90)
 
 
 def _probe_and_publish(
@@ -206,7 +225,10 @@ def prepare_start_model_evidence(
     model_id: str = LEGACY_START_SOL_MODEL,
     backend_account_sha256: str | None = None,
     verify_only: bool = False,
+    check_resume_account: bool = False,
 ) -> None:
+    if check_resume_account and not verify_only:
+        raise GatewaySocketError("start_model_unavailable")
     if not is_dynamic_teamlead_sol_model(model_id) or (
         backend_account_sha256 is None
         and model_id not in BOOT_START_EVIDENCE_SOL_MODELS
@@ -223,6 +245,7 @@ def prepare_start_model_evidence(
             model_id,
             backend_account_sha256,
             verify_only=True,
+            check_resume_account=check_resume_account,
         )
         return
     gate = read_probe_gate()
