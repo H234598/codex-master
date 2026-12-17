@@ -938,17 +938,17 @@ def _encode_worker_project_home(binding: PendingStartBinding, home: object) -> b
 
 def _reopen_worker_project_home(
     parent_fd: int, order: _WorkerProjectHomeOrder, worker: FleetDynamicWorkerPrincipalV2, generation: int,
+    ticket: WorkerSpawnTicketV2,
 ) -> tuple[PendingStartBinding, _CommittedWorkerHome]:
-    """Re-attest the selected Home and credentials against the current Worker row."""
+    """Re-attest the selected Home against the durable Worker lease."""
     if (
         order.identity.agent_id != worker.principal_id
         or order.ticket_id != worker.ticket_id
         or order.fence_epoch.value != worker.ticket_fence_epoch
         or order.snapshot_generation != generation
         or order.boot_id != root._control2_boot_id()
-        or worker.reservation_profile_binding_digest != root._RootWorkerUsageProvider._digest(
-            "profile", order.auth.profile.profile_id, order.auth.profile.binding_id,
-        )
+        or ticket.ticket_id != worker.ticket_id
+        or ticket.lease_binding_reference != worker.lease_binding_reference
     ):
         root._fail("root_worker_home_scope_unverified")
     _require_worker_home_parent(parent_fd)
@@ -962,6 +962,8 @@ def _reopen_worker_project_home(
             or (inspected.uid, inspected.gid) != (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
             or os.getxattr(home_fd, "security.selinux").rstrip(b"\0")
             != f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+            or os.getxattr(home_fd, _WORKER_HOME_OWNER_XATTR)
+            != _worker_home_owner(ticket, order.boot_id, order.auth)
         ):
             root._fail("root_worker_home_scope_unverified")
         _check_v2_staged_auth_file(home_fd, order.auth.auth_sha256, mcs_pair, owner=(inspected.uid, inspected.gid))
@@ -1185,11 +1187,11 @@ def prepare_worker_project_handoff_once(
                 root._fail("root_worker_project_start_unverified")
             registry = authority.registry
             with registry._lease_current_snapshot() as snapshot:
-                worker, permissions = read_worker_project_start(
+                worker, permissions, ticket = read_worker_project_start(
                     snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
                     lease.principal_id, assignment_id=lease.assignment_id,
                 )
-                binding, home = _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation)
+                binding, home = _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation, ticket)
             permission_bytes = read_permissions(permissions)
             _decode_worker_permission_plan(permission_bytes, lease, binding.identity.mcs_pair)
             prepared = prepare_installed_worker_start(
@@ -1245,11 +1247,11 @@ def bind_worker_project_once(
     ):
         registry = authority.registry
         with registry._lease_current_snapshot() as snapshot:
-            worker, _ = read_worker_project_start(
+            worker, _, ticket = read_worker_project_start(
                 snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
                 request.principal_id, assignment_id=request.assignment_id,
             )
-            _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation)
+            _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation, ticket)
 
             def revalidate() -> None:
                 root._pid1_now(deadline_ns)
@@ -1803,7 +1805,6 @@ def _publish_worker_home(
         home = root.DirectoryIdentity(original.device, original.inode, original.mode)
         label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
         os.setxattr(home_fd, "security.selinux", label + b"\0")
-        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot))
         auth = stage_auth(home_fd, home)
         if (
             type(auth) is not _StagedV1CanaryAuth
@@ -1814,6 +1815,7 @@ def _publish_worker_home(
         ):
             root._fail("root_worker_home_scope_unverified")
         _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
+        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
         filesystem.fsync_directory(home_fd)
         with lease_publication():
             require_current()
@@ -1829,10 +1831,14 @@ def _publish_worker_home(
             filesystem.remove_tree_at(parent_fd, stage, original, stage + ".retire", uid, gid)
 
 
-def _worker_home_owner(ticket: WorkerSpawnTicketV2, boot_id: str) -> bytes:
+def _worker_home_owner(
+    ticket: WorkerSpawnTicketV2, boot_id: str, auth: _StagedV1CanaryAuth | None = None,
+) -> bytes:
     fields = [ticket.ticket_id, ticket.fence_epoch.value, boot_id,
               _lease_binding_reference_to_document(ticket.lease_binding_reference)]
-    return sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).digest()
+    if auth is not None:
+        fields.extend(("the-hive-worker-home/v2", asdict(auth)))
+    return sha256(json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")).digest()
 
 
 def _discard_worker_home(
@@ -1856,13 +1862,16 @@ def _discard_worker_home(
     expected = committed.identity
     grave = f".hive-worker-home-retire-{mcs_pair}-{expected.device:x}-{expected.inode:x}"
     filesystem = LocalFleetHomeV2Filesystem()
-    owner = _worker_home_owner(ticket, committed.boot_id)
+    owners = (
+        _worker_home_owner(ticket, committed.boot_id, committed.auth),
+        _worker_home_owner(ticket, committed.boot_id),
+    )
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 
     def require_owned(home_fd: int) -> None:
         if (
             not filesystem._same_object(filesystem.parent_identity(home_fd), expected)
-            or os.getxattr(home_fd, _WORKER_HOME_OWNER_XATTR) != owner
+            or os.getxattr(home_fd, _WORKER_HOME_OWNER_XATTR) not in owners
         ):
             root._fail("root_worker_home_scope_unverified")
 

@@ -768,7 +768,7 @@ def require_worker_project_start(
     """Resolve the current Worker row and project receipt at the Root start boundary."""
     if type(project_permissions) is not WorkerPermissionReceipt:
         raise _InstallStageError("root_worker_project_start_unverified")
-    worker, approved_permissions = read_worker_project_start(
+    worker, approved_permissions, _ = read_worker_project_start(
         snapshot, ledger_bytes, principal_id, assignment_id=assignment_id,
     )
     if approved_permissions != project_permissions:
@@ -782,8 +782,8 @@ def read_worker_project_start(
     principal_id: str,
     *,
     assignment_id: str | None,
-) -> tuple[FleetDynamicWorkerPrincipalV2, WorkerPermissionReceipt]:
-    """Read the authorization and exact permission pin together from durable state."""
+) -> tuple[FleetDynamicWorkerPrincipalV2, WorkerPermissionReceipt, WorkerSpawnTicketV2]:
+    """Read the authorization, permission pin and lease-bearing ticket from durable state."""
     worker = next(
         (row for row in snapshot.runtime_principals
          if type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == principal_id),
@@ -803,7 +803,7 @@ def read_worker_project_start(
         or (assignment_id is not None and assignment_id != ticket.work_package_id)
     ):
         raise _InstallStageError("root_worker_project_start_unverified")
-    return worker, intent.project_permissions
+    return worker, intent.project_permissions, ticket
 
 
 def _require_selected_v1_stage(
