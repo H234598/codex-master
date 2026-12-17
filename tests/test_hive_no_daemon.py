@@ -339,7 +339,7 @@ def test_direct_wrapper_enforces_retired_model_policy(
     allowed_profile = home / "allowed.config.toml"
     allowed_profile.write_text('model = "gpt-6.2-sol"\n')
     allowed_profile.chmod(0o644)
-    for args in (
+    retired_model_cases = (
         ("--model", "gpt-6.1-terra"),
         ("resume", "--model=gpt-6.2-terra", "--last"),
         ("exec", "-mgpt-6-terra", "OK"),
@@ -349,13 +349,29 @@ def test_direct_wrapper_enforces_retired_model_policy(
         ("-c", 'model="gpt-5.4-mini"'),
         ("--profile", "blocked"),
         ("-c", 'profile="blocked"'),
+    )
+    astra_profile = home / "astra.config.toml"
+    astra_profile.write_text('model = "gpt-6-astra"\n')
+    astra_profile.chmod(0o600)
+    exception_cases = (
+        (("--model", "gpt-6-astra"), "astra_exception_unattested"),
+        (("--profile", "astra"), "astra_exception_unattested"),
+        (("-c", "model_reasoning_effort=ultra"), "managed_codex_reasoning_policy_denied"),
+        (
+            ("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=max"),
+            "managed_codex_reasoning_policy_denied",
+        ),
+    )
+    for args, error in (
+        *((args, "retired_model_unavailable") for args in retired_model_cases),
+        *exception_cases,
     ):
         denied = subprocess.run(
             [str(wrapper), *args], env=env, capture_output=True, text=True, timeout=5
         )
         assert denied.returncode == 76
         assert denied.stdout == ""
-        assert denied.stderr == "retired_model_unavailable\n"
+        assert denied.stderr == f"{error}\n"
     config.write_text('model = "gpt-6-terra"\n[features]\ndaemon_auto_start = false\n')
     denied = subprocess.run(
         [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
@@ -367,6 +383,7 @@ def test_direct_wrapper_enforces_retired_model_policy(
         ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"),
         ("--profile=allowed",),
         ("-c", 'model="gpt-6.2-sol"'),
+        ("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=xhigh"),
         ("--version",),
     ):
         allowed = subprocess.run(

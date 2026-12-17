@@ -10394,15 +10394,24 @@ def _direct_codex_model_options(args: Sequence[str]) -> Iterator[tuple[str, str]
             break
         flag, equals, attached = argument.partition("=")
         if flag in flags:
-            yield flags[flag], attached if equals else next(arguments, "")
+            value = attached if equals else next(arguments, "")
         elif flag[:2] in flags:
-            yield flags[flag[:2]], argument[2:]
+            flag, value = flag[:2], argument[2:]
+        else:
+            continue
+        key = flags[flag]
+        if key == "config":
+            parsed = _direct_codex_config_option(value)
+            if parsed is not None:
+                yield parsed
+        else:
+            yield key, value
 
 
 def _direct_codex_config_option(option: str) -> tuple[str, str] | None:
     key, equals, raw = option.partition("=")
     key = key.strip()
-    if not equals or key not in {"model", "profile"}:
+    if not equals or key not in {"model", "profile", "model_reasoning_effort"}:
         return None
     try:
         value = tomllib.loads("value=" + raw)["value"]
@@ -10417,31 +10426,51 @@ def _direct_codex_config_option(option: str) -> tuple[str, str] | None:
 def _require_direct_codex_model_allowed(
     home_fd: int, config: Mapping[str, Any], args: Sequence[str]
 ) -> None:
-    """Reject retired selectors before executing a directly invoked Hive wrapper."""
+    """Direct wrappers lack the attested assignment required for exceptions."""
     if len(args) == 1 and args[0] in {"--help", "-h", "--version", "-V"}:
         return
-    overrides: list[str] = []
-    profile = config.get("profile")
+    overrides: dict[str, list[str]] = {}
     for key, value in _direct_codex_model_options(args):
-        if key == "config":
-            parsed = _direct_codex_config_option(value)
-            if parsed is None:
-                continue
-            key, value = parsed
-        if key == "profile":
-            profile = value
-        else:
-            overrides.append(value)
-    default_model = config.get("model")
-    if not overrides and profile is not None:
-        default_model = _direct_codex_profile(home_fd, config, profile).get(
-            "model", default_model
-        )
-    for selector in overrides or [default_model]:
-        if selector is not None and not isinstance(selector, str):
+        overrides.setdefault(key, []).append(value)
+    profile = overrides.get("profile", [config.get("profile")])[-1]
+    profile_config = (
+        _direct_codex_profile(home_fd, config, profile) if profile is not None else {}
+    )
+    models = overrides.get("model", [profile_config.get("model", config.get("model"))])
+    effort_key = "model_reasoning_effort"
+    efforts = overrides.get(
+        effort_key, [profile_config.get(effort_key, config.get(effort_key))]
+    )
+    _require_direct_codex_tuple(models, efforts)
+
+
+def _direct_codex_denied_reasoning(models: Sequence[object]) -> set[str]:
+    denied = {"ultra"}
+    for model in models:
+        if model is None:
+            continue
+        if not isinstance(model, str):
             raise AgentError("managed_codex_model_config_invalid")
-        if is_disallowed_model(selector):
+        if is_disallowed_model(model):
             raise AgentError("retired_model_unavailable")
+        if _is_astra_model_selector(model):
+            raise AgentError("astra_exception_unattested")
+        if model.strip().casefold().rsplit("/", 1)[-1] == "gpt-6.1-sol":
+            denied.add("max")
+    return denied
+
+
+def _require_direct_codex_tuple(
+    models: Sequence[object], efforts: Sequence[object]
+) -> None:
+    denied_efforts = _direct_codex_denied_reasoning(models)
+    for effort in efforts:
+        if effort is None:
+            continue
+        if not isinstance(effort, str):
+            raise AgentError("managed_codex_model_config_invalid")
+        if effort.strip().casefold() in denied_efforts:
+            raise AgentError("managed_codex_reasoning_policy_denied")
 
 
 def _require_managed_codex_daemon_free(
@@ -10534,6 +10563,7 @@ def _managed_codex_daemon_guard_command(
     )
     model_errors = (
         "'managed_codex_model_config_invalid', 'retired_model_unavailable', "
+        "'astra_exception_unattested', 'managed_codex_reasoning_policy_denied', "
         if forward_launch_args
         else ""
     )
