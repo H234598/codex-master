@@ -686,6 +686,26 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 with pytest.raises(OSError):
                     os.fstat(fd)
 
+            def changed_credential(*_args, **_kwargs):
+                raise boot.CredentialAuthorityError("credential_binding_mismatch")
+
+            native.setattr(boot, "CodexUsageCredentialAuthority", lambda *_args, **_kwargs: SimpleNamespace(
+                _materialize_worker_auth=changed_credential, close=lambda: None,
+            ))
+            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+            for target_absent in (True, False):
+                native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: target_absent)
+                arguments = {
+                    "operator_home": Path("/home/operator"), "operator_uid": 1000, "operator_gid": 1000,
+                    "require_broker": lambda: None, "deadline_ns": 100,
+                }
+                if target_absent:
+                    refusal = boot.commit_worker_home_once(order.encode(), **arguments)
+                    assert refusal == boot._worker_home_credential_rejection(order.encode())
+                else:
+                    with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                        boot.commit_worker_home_once(order.encode(), **arguments)
+
         def verify_slot(ticket, projection):
             assert ticket is current and projection is identity
             assert harness.ledger.read(current.request_id) is current
@@ -696,6 +716,11 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         mismatched = replace(receipt, auth=replace(auth, profile=boot.ProfileCredentialBinding("GPT3", binding_id)))
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: mismatched.encode())
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+            remote.commit(current, identity, reservation)
+        assert not held
+
+        monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: refusal)
+        with pytest.raises(boot._WorkerHomeNotPublished, match="Worker credential changed"):
             remote.commit(current, identity, reservation)
         assert not held
 

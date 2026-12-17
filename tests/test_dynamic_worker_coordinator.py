@@ -58,6 +58,10 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_compensate_dynamic_worker_not_started_releases_exact_once_after_failure_intent"
     ),
+    "the_hive.dynamic_worker_coordinator._revoke_pre_start_lease": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_confirmed_home_rejection_releases_fresh_lease_without_terminal_capsule"
+    ),
     "the_hive.dynamic_worker_coordinator.quarantine_dynamic_worker_unknown_or_started": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry"
@@ -762,6 +766,24 @@ def test_compensation_keeps_reservation_when_required_capsule_is_missing() -> No
     assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
     assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
     assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+
+
+def test_confirmed_home_rejection_releases_fresh_lease_without_terminal_capsule() -> None:
+    harness = _build_harness(resume_requirement=True)
+
+    def reject_before_publication(*_args):
+        raise harness.module._WorkerHomeNotPublished("Worker credential changed")
+
+    object.__setattr__(harness.home_port, "commit", reject_before_publication)
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+    assert harness.adapter.releases == 1
+    assert harness.registry.cas_calls == 0
+    assert harness.home_cleanup_calls == 0
 
 
 def test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry() -> (
@@ -1728,7 +1750,7 @@ def test_pre_intent_projection_failure_compensates_without_registry_access() -> 
     assert harness.adapter.releases == 1
 
 
-@pytest.mark.parametrize("outcome", ["timeout_after_effect", "missing_receipt"])
+@pytest.mark.parametrize("outcome", ["timeout_after_effect", "missing_receipt", "confirmed_not_published"])
 def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
     outcome: str,
 ) -> None:
@@ -1738,6 +1760,8 @@ def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
 
     def commit_then_timeout(ticket, projection_receipt, reservation):
         nonlocal persisted_effects
+        if outcome == "confirmed_not_published":
+            raise harness.module._WorkerHomeNotPublished("Worker credential changed")
         original_commit(ticket, projection_receipt, reservation)
         persisted_effects += 1
         if outcome == "timeout_after_effect":
@@ -1763,12 +1787,13 @@ def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
         port.coordinate(harness.ticket, harness.carrier)
 
-    assert persisted_effects == 1
-    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    rolled_back = outcome == "confirmed_not_published"
+    assert persisted_effects == (0 if rolled_back else 1)
+    assert _current_ticket(harness).phase is (SpawnPhase.ROLLED_BACK if rolled_back else SpawnPhase.QUARANTINED)
     assert harness.registry.read_calls == 0
     assert harness.registry.cas_calls == 0
     assert harness.home_cleanup_calls == 0
-    assert harness.adapter.releases == 0
+    assert harness.adapter.releases == (1 if rolled_back else 0)
 
 
 def test_release_drift_quarantines_without_cleanup_or_revoke() -> None:

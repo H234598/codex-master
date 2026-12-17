@@ -86,6 +86,7 @@ from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
     WorkerStartProjection,
+    _WorkerHomeNotPublished,
     _DynamicWorkerAllocationPortV1,
     _DynamicWorkerHomePortV1,
     _DynamicWorkerProjectionPortV1,
@@ -4771,10 +4772,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
             receipt, expected_lease=lease, expected_ticket=ticket,
             expected_capacity_evidence=binding.reservation.capacity_evidence,
         )
+        require_live = True
         try:
             yield binding, allocator.lease_binding_reference_for(verification)
+        except _WorkerHomeNotPublished:
+            require_live = False
+            raise
         finally:
-            allocator.close_lease_binding_verification(verification, require_live=True)
+            allocator.close_lease_binding_verification(verification, require_live=require_live)
 
     def stage_worker_auth(
         self, allocator: RuntimeAccountAllocator, lease: CredentialLease, receipt: LeaseBindingReceiptV1,

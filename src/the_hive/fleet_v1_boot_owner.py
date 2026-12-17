@@ -26,7 +26,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
-from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1
+from the_hive.dynamic_worker_coordinator import _DynamicWorkerHomePortV1, _WorkerHomeNotPublished
 from the_hive.dynamic_teamlead_a3_registry import (
     PreparedRootReviewAssignment,
     _REGISTRY_PATH,
@@ -34,6 +34,7 @@ from the_hive.dynamic_teamlead_a3_registry import (
 )
 from the_hive.codex_usage_credential_authority import (
     CodexUsageCredentialAuthority,
+    CredentialAuthorityError,
     ProfileCredentialBinding,
     _OpenAIAccessTokenVerifier,
     _OpenAIProfileQualificationInput,
@@ -128,6 +129,10 @@ from the_hive.native_worker_project_owner import WorkerProjectReturn
 
 _WORKER_HOME_PARENT = "/var/lib/private"
 _WORKER_HOME_OWNER_XATTR = "trusted.the_hive_worker_owner"
+
+
+def _worker_home_credential_rejection(order: bytes) -> bytes:
+    return b"worker-home-credential-rejected:" + sha256(order).digest()
 
 
 @contextmanager
@@ -1606,12 +1611,25 @@ def commit_worker_home_once(
             )
 
             def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
-                return credentials._materialize_worker_auth(qualification, profile, home_fd, home, mcs_pair=mcs_pair)
+                try:
+                    return credentials._materialize_worker_auth(qualification, profile, home_fd, home, mcs_pair=mcs_pair)
+                except CredentialAuthorityError as error:
+                    if error.code in {"credential_binding_mismatch", "credential_openai_token_account_unverified"}:
+                        raise _WorkerHomeNotPublished("Worker credential changed") from error
+                    raise
 
-            committed = _publish_worker_home(
-                parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
-                lease_publication=nullcontext, require_current=require_current,
-            )
+            try:
+                committed = _publish_worker_home(
+                    parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
+                    lease_publication=nullcontext, require_current=require_current,
+                )
+            except _WorkerHomeNotPublished:
+                require_current()
+                target = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+                _require_worker_home_parent(parent_fd)
+                if not LocalFleetHomeV2Filesystem()._lstat_absent(parent_fd, target):
+                    root._fail("root_worker_home_scope_unverified")
+                return _worker_home_credential_rejection(raw)
     return committed.encode()
 
 
@@ -1748,12 +1766,16 @@ def remote_worker_home_port(
                 _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
                 profile.binding_id if profile.binding_id != selected.registered_profile.credential_binding_id else None,
             )
+            encoded = order.encode()
             with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
                 root.send_worker_owner_request(
-                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, order.encode(), deadline_ns=deadline_ns,
+                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
                 )
                 raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            if raw == _worker_home_credential_rejection(encoded):
+                verify()
+                raise _WorkerHomeNotPublished("Worker credential changed")
             committed = _CommittedWorkerHome.decode(raw)
             if (
                 committed.ticket_id != ticket.ticket_id

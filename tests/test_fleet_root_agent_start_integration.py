@@ -2148,7 +2148,7 @@ def test_worker_pool_uses_enabled_accounts_with_dormant_teamleaders():
 @pytest.mark.parametrize(
     "scenario", ["highest", "occupied", "uncertified", "no_capability", "worker_exit",
                  "worker_cleanup_failed", "worker_cleanup_unconfirmed", "broker_shutdown", "guarded",
-                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable"],
+                 "guard_release_failed", "gpt1_renewed", "gpt1_unavailable", "credential_rejected_at_expiry"],
 )
 def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(scenario, tmp_path, monkeypatch):
     from test_runtime_account_allocator import _central_ticket, _unselected_capacity_evidence
@@ -2249,6 +2249,27 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                 assert binding.registered_profile.credential_binding_id == old.credential_binding_id
                 assert binding.profile.credential_binding_id == renewed
                 assert lease.profile_binding_digest == provider._digest("profile", "GPT1", renewed)
+        if scenario == "credential_rejected_at_expiry":
+            class ExpiredClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return lease.expires_at_utc
+
+            with monkeypatch.context() as expired:
+                with pytest.raises(system_bus._WorkerHomeNotPublished):
+                    with provider.lease_account_binding(allocator, lease, receipt):
+                        expired.setattr(allocation, "datetime", ExpiredClock)
+                        # The runtime check still owns the original record. Only its clock advances.
+                        expired.setattr(
+                            allocation.RuntimeAccountAllocator, "_active_lease_binding_verification_invariant",
+                            lambda _allocator, active: active.lease is lease,
+                        )
+                        raise system_bus._WorkerHomeNotPublished("Worker credential changed")
+            assert not allocator._active_lease_binding_verifications
+            allocator.revoke(lease, "confirmed-pre-start-rejection")
+            assert allocator.revocation_confirmed(lease)
+            assert not sessions._reservations
+            return
         if scenario == "highest":
             from test_dynamic_worker_coordinator import _build_harness
 
