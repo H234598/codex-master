@@ -254,7 +254,8 @@ def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):
         os.close(owner)
 
 
-def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", ("ordinary", "capsule_missing", "registry_changed"))
+def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path, monkeypatch, failure):
     from test_fleet_control_release_v2 import SPEC
     from the_hive.fleet_worker_assignment_handoff import (
         WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
@@ -263,9 +264,12 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
     boot = fleet_v1_boot_owner
     order_id = "plan-request"
-    harness = _build_harness(claim_assignment=lambda ledger, teamlead, evidence: ledger._insert_teamlead_assignment(
-        order_id, "b5-3-package", "sha256:" + "c" * 64, teamlead, evidence, False,
-    ))
+    harness = _build_harness(
+        resume_requirement=failure == "capsule_missing",
+        claim_assignment=lambda ledger, teamlead, evidence: ledger._insert_teamlead_assignment(
+            order_id, "b5-3-package", "sha256:" + "c" * 64, teamlead, evidence, failure == "capsule_missing",
+        ),
+    )
     directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
     original_stat = os.fstat
     monkeypatch.setattr(boot.os, "fstat", lambda fd: SimpleNamespace(st_gid=42) if fd == directory else original_stat(fd))
@@ -370,14 +374,28 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
                 object(), approval, ticket, lambda _: None, release=SPEC,
                 deadline_ns=monotonic_ns() + 1_000_000_000, rollback=rollback,
             )
-        return harness.projection_port.project(ticket, carrier, lease_binding)
+        identity = harness.projection_port.project(ticket, carrier, lease_binding)
+        return harness.module.WorkerStartProjection(
+            ticket, identity, worker_spawn_ledger.WorkerPermissionReceipt("a" * 64, 413),
+        )
 
     try:
         port = replace(harness.port, projection_port=replace(harness.projection_port, project=project))
         receipt = port.coordinate(harness.ticket, harness.carrier)
         with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
             cancellation()
-        assert port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+        if failure == "registry_changed":
+            harness.registry.snapshot = replace(harness.registry.snapshot, runtime_principals=())
+            result = start_reserved_worker(
+                port, receipt,
+                prepare=lambda *_: pytest.fail("unconfirmed registry reached preparation"),
+                execute_project=lambda *_: pytest.fail("unconfirmed registry started a Worker"),
+            )
+            assert result == {"status": "denied", "reason": "dynamic_worker_start_registry_changed"}
+            assert harness.ledger.read(harness.ticket.request_id).phase is SpawnPhase.QUARANTINED
+        else:
+            result = port.compensate_not_started(receipt)
+            assert result["status"] == ("QUARANTINED" if failure == "capsule_missing" else "ROLLED_BACK")
         rollback.close()
         assert [boot._WorkerProjectPlanOrder.decode(payload).cancel for payload in sent] == [False, True]
         assert acknowledged == [b"OK"]

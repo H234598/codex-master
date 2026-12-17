@@ -48,6 +48,7 @@ def test_worker_relay_templates_keep_the_network_and_credentials_per_slot():
         "/usr/libexec/the-hive-v1-openai-relay --worker-slot %I",
     ]
     assert agent["Unit"]["JoinsNamespaceOf"] == [listener]
+    assert agent["Unit"] == {"After": [listener], "JoinsNamespaceOf": [listener]}
     assert agent["Service"]["LoadCredential"][0] == (
         "v1-agent-start:/run/the-hive-home-broker/worker-agent-start-%I.json"
     )

@@ -1402,27 +1402,38 @@ def plan_worker_project_once(
                 or ticket.authorized_teamlead_authority_digest != query.teamlead_authority_digest
                 or ticket.fence_epoch.value != order.fence
                 or ticket.lease_binding_reference is None
-                or any(row.principal_id == query.worker_id for row in snapshot.runtime_principals)
             ):
                 root._fail("root_worker_project_plan_unverified")
+            principal = next((row for row in snapshot.runtime_principals if row.principal_id == query.worker_id), None)
             broker_group = os.fstat(authority.runtime_fd).st_gid
             if broker_group <= 0:
                 root._fail("root_worker_project_plan_unverified")
             if order.cancel:
                 journal = next((row for row in state.failure_journals if row.ticket_id == ticket.ticket_id), None)
+                compensation = {
+                    SpawnPhase.ROLLED_BACK: CompensationStatusV1.COMPENSATED,
+                    SpawnPhase.QUARANTINED: CompensationStatusV1.QUARANTINED,
+                }.get(ticket.phase)
                 if (
-                    ticket.phase is not SpawnPhase.ROLLED_BACK
+                    compensation is None
                     or journal is None or journal.fence_epoch != ticket.fence_epoch
                     or journal.ledger_revision.value + 1 != ticket.ledger_revision.value
                     or journal.ledger_revision.value <= order.revision
                     or journal.primary_failure_origin is not WorkerFailureOriginV1.PRE_A3
-                    or journal.compensation_status is not CompensationStatusV1.COMPENSATED
+                    or journal.compensation_status is not compensation
+                    or principal is not None and (
+                        ticket.phase is not SpawnPhase.QUARANTINED
+                        or type(principal) is not FleetDynamicWorkerPrincipalV2 or principal.ticket_id != ticket.ticket_id
+                    )
                 ):
                     root._fail("root_worker_project_plan_unverified")
                 require_broker()
                 root._pid1_now(deadline_ns)
                 return plan(query.encode(), (broker_group, order.fence, ""))
-            if ticket.phase is not SpawnPhase.LEASE_RESERVED or ticket.ledger_revision.value != order.revision:
+            if (
+                principal is not None or ticket.phase is not SpawnPhase.LEASE_RESERVED
+                or ticket.ledger_revision.value != order.revision
+            ):
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
             filesystem = LocalFleetHomeV2Filesystem()

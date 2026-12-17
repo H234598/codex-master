@@ -251,6 +251,8 @@ def start_reserved_worker(
         return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
     denial = pre_start.claim_start(receipt)
     if denial is not None:
+        if denial == "registry_changed" and receipt._attempt.project_permissions is not None:
+            compensate_dynamic_worker_not_started(pre_start, receipt)
         return _DynamicWorkerStartResult("denied", f"dynamic_worker_start_{denial}").to_public()
 
     project = receipt._attempt.project_permissions
