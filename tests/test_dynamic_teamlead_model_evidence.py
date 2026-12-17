@@ -5,11 +5,13 @@ from types import SimpleNamespace
 import pytest
 
 from the_hive import dynamic_teamlead_model_evidence as model
+from the_hive.dynamic_teamlead_gateway_mcp import _prepare_regular_model
 from the_hive.dynamic_teamlead_gateway_socket import (
     GatewaySocketError,
     _REGULAR_REQUEST_BUDGET_NS,
     _ROOT_START_RESERVE_NS,
 )
+from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge
 
 
 @pytest.mark.parametrize(
@@ -313,3 +315,77 @@ def test_ready_gateway_verifies_the_approved_account_without_probing(
             backend_account_sha256=account,
             verify_only=verify_only,
         )
+
+
+@pytest.mark.parametrize(
+    ("exit_code", "reply", "accepted"),
+    [
+        (0, '{"status": "reused"}', True),
+        (2, '{"status": "proof_unavailable"}', True),
+        (2, '{"status": "account_mismatch"}', False),
+        (2, '{"status": "quota_unavailable"}', False),
+        (1, '{"status": "proof_unavailable"}', False),
+        (0, '{"status": "observed"}', False),
+    ],
+)
+def test_resume_verification_accepts_only_a_confirmed_account(
+    monkeypatch,
+    tmp_path,
+    exit_code,
+    reply,
+    accepted,
+):
+    import subprocess
+    import sys
+
+    def run_usage(arguments, home, deadline, maximum, *, check_resume_account):
+        assert check_resume_account and arguments[-1] == "--verify-only"
+        assert arguments[-3:-1] == ["--backend-account-sha256", "a" * 64]
+        command = [
+            sys.executable,
+            "-c",
+            f"print({reply!r}); raise SystemExit({exit_code})",
+        ]
+        return real_run(command, home, deadline, maximum, check_resume_account=True)
+
+    real_run = model._run
+    monkeypatch.setattr(model, "_usage_python", lambda _home: Path(sys.executable))
+    monkeypatch.setattr(model, "_run", run_usage)
+    monkeypatch.setattr(
+        model, "_snapshot", lambda *_args: pytest.fail("start probe path")
+    )
+    monkeypatch.setattr(
+        model.shutil, "which", lambda *_args, **_kwargs: pytest.fail("paid probe")
+    )
+    monkeypatch.setattr(
+        model.pwd, "getpwuid", lambda _uid: SimpleNamespace(pw_dir=str(tmp_path))
+    )
+
+    def verify():
+        return model.prepare_start_model_evidence(
+            "1" * 32,
+            monotonic_ns() + 10 * 10**9,
+            model_id="gpt-6.2-sol",
+            backend_account_sha256="a" * 64,
+            verify_only=True,
+            check_resume_account=True,
+        )
+
+    if accepted:
+        verify()
+    else:
+        with pytest.raises(subprocess.CalledProcessError):
+            verify()
+
+
+def test_resume_gateway_denies_a_model_probe_challenge(monkeypatch):
+    from the_hive import dynamic_teamlead_gateway_mcp as gateway
+
+    monkeypatch.setattr(
+        gateway,
+        "prepare_start_model_evidence",
+        lambda *_args, **_kwargs: pytest.fail("paid probe"),
+    )
+    challenge = RegularModelChallenge("1" * 32, "gpt-6.2-sol", "a" * 64)
+    with pytest.raises(GatewaySocketError, match="start_model_evidence_unavailable"):
+        _prepare_regular_model(challenge, monotonic_ns() + 10 * 10**9, resuming=True)

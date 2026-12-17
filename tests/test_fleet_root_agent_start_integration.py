@@ -3132,7 +3132,8 @@ def test_prepared_v1_pool_scope_survives_registry_update_without_expansion(drift
     "probe_unpublished", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
     "home_replaced", "home_replaced_during_probe",
     "runner_busy", "runner_busy_during_probe", "record_conflict", "record_conflict_runner_busy", "revoked_before_adoption",
-    "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+    "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding",
+    "resume_missing_evidence", "resume_model_denied", "resume_account_mismatch",
     "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     "review_submitted", "review_accepted_request_lost", "review_submission_uncertain",
     "review_submission_unsent", "review_result_timeout",
@@ -3241,7 +3242,8 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         "unknown_review_assignment", "review_view_not_bound", "review_wrong_repository", "review_wrong_boot",
     }
     resuming = failure in {
-        "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding", "resume_missing_evidence",
+        "resume", "resume_upgraded", "resume_other_project", "resume_missing_binding",
+        "resume_missing_evidence", "resume_model_denied", "resume_account_mismatch",
     }
     upgraded = failure in {"attested_newer_sol", "newer_sol_account_mismatch", "resume_upgraded"}
     selected_model = "gpt-6.20-sol" if upgraded else first.model
@@ -3301,6 +3303,13 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             ),
         ))
 
+    if failure == "resume_model_denied":
+        usage = replace(usage, model_invocability=replace(
+            usage.model_invocability, capabilities=(
+                *usage.model_invocability.capabilities,
+                ModelInvocabilityV1("GPT1", selected_model, "codex_cli", True, True, True, False),
+            ),
+        ))
     if (
         (deliver_review and failure not in {"review_demand_proof", "review_invalid_input"})
         or upgraded
@@ -3453,7 +3462,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
 
     def request_model(challenge):
         assert challenge == system_bus.RegularModelChallenge(
-            proof.request_id, selected_model, "a" * 64, verify_only=upgraded,
+            proof.request_id, selected_model, "a" * 64, verify_only=upgraded or resuming,
         )
         assert host.snapshot().active_leases_or_reservations == 1
         assert not ended
@@ -3461,7 +3470,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             assert failure == "review_demand_proof" and review_input_checks == [thread_id]
         probes.append(challenge.request_id)
         if challenge.verify_only:
-            return failure != "newer_sol_account_mismatch"
+            return failure not in {"newer_sol_account_mismatch", "resume_account_mismatch"}
         if failure == "home_replaced_during_probe":
             replace_home()
         if failure != "probe_unpublished":
@@ -3544,7 +3553,10 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
             with pytest.raises(ValueError, match="fleet_v2_review_assignment_unavailable"):
                 call()
         else:
-            assert call() is (failure in {None, "already_attested", "attested_newer_sol", "resume", "resume_upgraded"})
+            assert call() is (failure in {
+                None, "already_attested", "attested_newer_sol",
+                "resume", "resume_upgraded", "resume_missing_evidence",
+            })
             if failure in {"already_attested", "start_none_runner_busy"}:
                 assert host.snapshot().active_principals_or_agents == int(failure == "already_attested")
                 assert call() is False
@@ -3584,7 +3596,7 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         assert host.snapshot().active_leases_or_reservations == 0
         assert host.snapshot().active_principals_or_agents == 0
         return
-    if failure in {"resume_other_project", "resume_missing_binding", "resume_missing_evidence"}:
+    if failure in {"resume_other_project", "resume_missing_binding", "resume_model_denied"}:
         assert not attempts and not ended and not runner_checks
     elif resuming:
         assert attempts == ended == ["GPT1"]
@@ -3597,23 +3609,24 @@ def test_regular_pool_reserves_the_best_free_bound_principal(
         if upgraded or record_conflict or failure in {
             None, "probe_unpublished", "start_failed", "start_outcome_unknown", "home_replaced_during_probe",
             "runner_busy_during_probe", "start_none_runner_busy", "revoked_before_adoption",
+            "resume", "resume_missing_evidence", "resume_account_mismatch",
         }
         else []
     )
     assert started == (
         ["GPT1"] if record_conflict or failure in {
             None, "already_attested", "attested_newer_sol", "start_failed", "start_outcome_unknown", "start_none_runner_busy",
-            "resume", "resume_upgraded", "revoked_before_adoption",
+            "resume", "resume_upgraded", "resume_missing_evidence", "revoked_before_adoption",
         } else []
     )
     assert host.snapshot().active_leases_or_reservations == int(retains_reservation)
     assert host.snapshot().active_principals_or_agents == 0
     assert runner_checks == (
-        [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_missing_evidence"}
+        [] if failure in {"home_replaced", "resume_other_project", "resume_missing_binding", "resume_model_denied"}
         else [False, True, True] if retains_reservation or record_conflict or failure in {"start_failed", "revoked_before_adoption"}
         else [False, bool(probes)] if failure in {
             None, "already_attested", "attested_newer_sol", "runner_busy_during_probe",
-            "resume", "resume_upgraded",
+            "resume", "resume_upgraded", "resume_missing_evidence",
         }
         else [False]
     )

@@ -304,10 +304,10 @@ def rank_registered_teamleads(
             runner_id="codex_cli", now=now,
         )
         if capability is None:
-            if (
-                profile_id != "GPT1"
-                or not allow_gpt1_sol_probe
-                or evidence.model_invocability.status not in {"unattested", "stale", "complete"}
+            if evidence.model_invocability.status not in {"unattested", "stale", "complete"}:
+                continue
+            if resume_model is None and (
+                profile_id != "GPT1" or not allow_gpt1_sol_probe
             ):
                 continue
         elif not _usable_model_capability(capability):

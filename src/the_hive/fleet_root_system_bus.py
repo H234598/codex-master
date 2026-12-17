@@ -5520,9 +5520,12 @@ class HomeBrokerControlService(dbus.service.Object):
                     snapshot, evidence, now=now, allow_gpt1_sol_probe=resume_model is None,
                     prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
                 )
-                evidenced = candidate is not None and candidate in rank_registered_teamleads(
-                    snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
-                    prefer_latest_sol=prefer_latest_sol, resume_model=resume_model,
+                evidenced = (
+                    resume_model is None and candidate is not None
+                    and candidate in rank_registered_teamleads(
+                        snapshot, evidence, now=now, allow_gpt1_sol_probe=False,
+                        prefer_latest_sol=prefer_latest_sol,
+                    )
                 )
                 return plans, evidenced
 
@@ -5590,10 +5593,15 @@ class HomeBrokerControlService(dbus.service.Object):
                         if plan not in plans:
                             _fail("root_agent_start_selection_invalid")
                         require_current()
-                        if resume is not None and not evidenced:
-                            return False
                         verify_revision = plan.request.model != plan.principal.model
-                        if not evidenced or verify_revision:
+                        if resume is not None:
+                            if not request_model(RegularModelChallenge(
+                                proof.request_id, plan.request.model, model_account_sha256,
+                                verify_only=True,
+                            )):
+                                return False
+                            require_current()
+                        elif not evidenced or verify_revision:
                             if review is not None:
                                 assert verify_review_input is not None
                                 verify_review_input(review, source._binding.codex_selection)
