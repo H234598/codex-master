@@ -385,30 +385,6 @@ def _small_linked_worktree_fixture(
     return source, binding, lifecycle, policy
 
 
-def _temporary_archive_fixture(tmp_path: Path):
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    temp_root = tmp_path / "temp"
-    temp_root.mkdir()
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    (producer / "payload.txt").write_text(
-        "attested producer output\n", encoding="utf-8"
-    )
-    candidate = next(
-        item
-        for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-        if item.temporary and item.source == producer
-    )
-    return producer, candidate, policy, lifecycle
-
-
 def _canonical_temp_owner_fixture(tmp_path: Path):
     root = tmp_path / "project"
     root.mkdir()
@@ -801,9 +777,12 @@ def _control_reference_inventory(
 
 @pytest.mark.parametrize("swap_kind", ["rename", "rewrite"])
 def test_temp_restore_uses_the_tar_file_that_was_validated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_kind: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    swap_kind: str,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     receipt = maintenance_module.archive_temporary_candidate(
         candidate, policy=policy, lifecycle=lifecycle
     )
@@ -840,9 +819,9 @@ def test_temp_restore_uses_the_tar_file_that_was_validated(
 
 
 def test_temp_archive_rechecks_source_after_independent_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     original_restore = maintenance_module._restore_archive_unlocked
 
     def restore_then_change_source(*args, **kwargs):
@@ -2740,18 +2719,11 @@ def test_server_cli_applies_only_attested_temp_producer_after_read_only_prefligh
 
 @pytest.mark.parametrize("reference_kind", ["fd", "cwd", "mapping"])
 def test_temp_apply_holds_when_open_reference_remains(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reference_kind: str,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -2882,17 +2854,9 @@ def test_temp_apply_rejects_identity_swap_after_archive_without_deleting_either_
 
 
 def test_temp_apply_restores_name_swapped_tree_before_holding_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -2938,19 +2902,11 @@ def test_temp_apply_restores_name_swapped_tree_before_holding_claim(
 
 @pytest.mark.parametrize("source_conflict", [False, True])
 def test_temp_handoff_identity_read_failure_restores_or_records_collision_hold(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_conflict: bool,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -3026,17 +2982,9 @@ def test_temp_handoff_identity_read_failure_restores_or_records_collision_hold(
 
 
 def test_temp_apply_failure_after_quarantine_restores_source_and_releases_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -3063,9 +3011,9 @@ def test_temp_apply_failure_after_quarantine_restores_source_and_releases_claim(
 
 
 def test_temp_recovery_restores_quarantined_source_after_writer_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     original = _file_snapshot(producer)
     claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
     lifecycle.advance_maintenance_phase(claim, phase="archiving")
