@@ -978,6 +978,8 @@ def test_complete_canary_profiles_are_bound_to_the_same_systemd_role(tmp_path):
         ("python_runtime", "src/the_hive/writable.py", 0o664),
         ("python_runtime", "src/the_hive/executable.py", 0o755),
         ("python_runtime", "src/the_hive/bytes.so", 0o644),
+        ("python_runtime", "src/the_hive/markdown/common.md", 0o755),
+        ("python_runtime", "src/the_hive/markdown/foreign.md", 0o644),
         ("python_runtime", "src/the_hive_other/other.py", 0o644),
         ("python_runtime", "bin/foreign", 0o755),
         ("python_runtime", "bin/the-hive-demo.py", 0o755),
@@ -993,6 +995,13 @@ def test_builder_rejects_out_of_role_path_or_mode_even_if_input_and_approval_agr
 ):
     sources = _release_sources()
     sources[role] += ((path, mode, b"fixture"),)
+    with pytest.raises(ControlReleaseV2Error):
+        _offline_build(sources)
+
+
+def test_builder_rejects_empty_common_policy_data():
+    sources = _release_sources()
+    sources["python_runtime"] += (("src/the_hive/markdown/common.md", 0o644, b""),)
     with pytest.raises(ControlReleaseV2Error):
         _offline_build(sources)
 
