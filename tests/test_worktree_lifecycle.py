@@ -799,6 +799,7 @@ def _complete_use(
     now: int = 1,
     slice_path: str = "/the-hive.slice",
     runner: subprocess.Popen[bytes] | None = None,
+    owner: OwnerFixture | None = None,
 ) -> UseLease:
     lease = store.begin_use(
         binding,
@@ -845,9 +846,13 @@ def _complete_use(
                     lease, scope, now=now + 1, adapter=adapter
                 )
         lease = store.bind_g5_runtime(lease, evidence, now=now + 1)
-        reopened = WorktreeLifecycleStore(
-            HiveStateStore(binding.canonical_source_path.parent / "state")
-        )
+        if owner is None:
+            reopened = WorktreeLifecycleStore(
+                HiveStateStore(binding.canonical_source_path.parent / "state")
+            )
+        else:
+            owner.close()
+            store = reopened = owner.open()
         lease = next(
             item
             for item in reopened.snapshot().active_uses
@@ -1262,25 +1267,26 @@ def test_binding_does_not_map_nested_git_repository_to_parent_worktree(
 
 
 def test_old_worktree_stays_unclaimable_after_one_observed_use(
-    tmp_path: Path,
+    worker_project_owner: OwnerFixture,
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    owner = worker_project_owner
+    binding = owner.binding
+    assert binding is not None
 
-    _complete_use(store, binding)
+    _complete_use(owner.store, binding, owner=owner)
 
     with pytest.raises(WorktreeLifecycleError, match="worktree_origin_unattested"):
-        store.claim_maintenance(binding, now=10)
+        owner.store.claim_maintenance(binding, now=10)
 
 
-def test_lifecycle_exposes_only_recorded_runtime_end_time(tmp_path: Path) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
-    _register_origin(store, binding, tmp_path)
+def test_lifecycle_exposes_only_recorded_runtime_end_time(
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
+) -> None:
+    owner, binding = enrolled_worktree
 
-    assert store.last_use_ended_at(binding) is None
-    _complete_use(store, binding, now=10)
-    assert store.last_use_ended_at(binding) == 12
+    assert owner.store.last_use_ended_at(binding) is None
+    _complete_use(owner.store, binding, now=10, owner=owner)
+    assert owner.store.last_use_ended_at(binding) == 12
 
 
 def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
@@ -1451,15 +1457,13 @@ def test_one_runtime_process_cannot_be_bound_to_multiple_use_leases(
 
 
 def test_maintenance_claim_blocks_new_use_and_resume_after_store_reopen(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
-    claim = store.claim_maintenance(binding, now=5)
-    reopened = WorktreeLifecycleStore(HiveStateStore(state_root))
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    claim = owner.store.claim_maintenance(binding, now=5)
+    owner.close()
+    reopened = owner.open()
 
     assert reopened.assert_claim(claim) is None
     for session_id in ("new-session", "session.test"):
