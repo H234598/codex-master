@@ -52,6 +52,74 @@ def test_materialized_home_is_private_bound_and_monotonic(tmp_path: Path) -> Non
     assert second.path.name == "Queen2"
 
 
+@pytest.mark.parametrize("route", ("fresh", "linked_resume", "owned_resume"))
+def test_root_starter_reads_the_matching_home_binding(tmp_path, route):
+    start = "019b2a1c-2236-7d70-8519-57851144d16c"
+    session = "019b2a1c-2236-7d70-8519-57851144d16d"
+    principal_id, repository_id, profile_id = (
+        "queen-codex-master",
+        "codex-master",
+        "GPT1",
+    )
+    config = "a" * 64
+    home = Mock(spec=QueenRuntimeHomeManager)
+    lease_id = f"start-{start}"
+    home.read_prepared_start.return_value = SimpleNamespace(
+        generation=3,
+        lease_id=lease_id,
+        fence=queen_runtime.queen_runtime_fence(
+            config, 3, principal_id, repository_id, profile_id, lease_id
+        ),
+    )
+    source = {
+        "session_id": session,
+        "path": str(tmp_path / "session.jsonl"),
+        "relative_path": "session.jsonl",
+        "device": 1,
+        "inode": 2,
+        "volume": None,
+    }
+    scope = {
+        "prepared_home": "Queen1",
+        "principal_version": 3,
+        "config_digest": config,
+        "resume_source": source,
+    }
+    if route == "owned_resume":
+        scope["owned_start_id"] = start
+    options = dict(
+        execution_home=None,
+        start_id=start if route == "fresh" else None,
+        resume_session=None if route == "fresh" else session,
+        principal_id=principal_id,
+        repository_id=repository_id,
+        profile_id=profile_id,
+        uid=os.getuid(),
+    )
+    runtime, owned = queen_launch._read_operator_home(home, scope, **options)
+    if route == "linked_resume":
+        assert runtime is home.read_prepared_resume.return_value and owned is None
+        assert (
+            home.read_prepared_resume.call_args.kwargs["resume_source"].session_id
+            == session
+        )
+        home.read_prepared_start.assert_not_called()
+    else:
+        assert runtime is home.read_prepared_start.return_value
+        assert home.read_prepared_start.call_args.kwargs["start_id"] == start
+        home.read_prepared_resume.assert_not_called()
+        if route == "owned_resume":
+            assert owned.session_id == session
+        else:
+            assert owned is None
+            with pytest.raises(
+                QueenRuntimeError, match="queen_runtime_binding_mismatch"
+            ):
+                queen_launch._read_operator_home(
+                    home, {**scope, "principal_version": 4}, **options
+                )
+
+
 def test_queen_launch_pins_each_release_without_replacing_the_home_configuration(
     tmp_path,
 ):

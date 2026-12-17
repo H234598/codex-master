@@ -117,6 +117,36 @@ def _proof_directory(*, create: bool) -> Iterator[int]:
         os.close(parent)
 
 
+def _queen_command(
+    proc: Path,
+    home: Path,
+    session_id: str | None,
+    start_id: str | None,
+) -> bytes:
+    command = _bounded(proc / "cmdline", 65536)
+    argv = command.split(b"\0")[1:]
+    environment = _bounded(proc / "environ", 262144).split(b"\0")
+    homes = [entry for entry in environment if entry.startswith(b"CODEX_HOME=")]
+    if homes != [b"CODEX_HOME=" + os.fsencode(home)] or any(
+        entry.startswith((b"OPENAI_API_KEY=", b"CODEX_ACCESS_TOKEN="))
+        for entry in environment
+    ):
+        _deny()
+    start_key = QUEEN_START_ENV.encode() + b"="
+    starts = [entry for entry in environment if entry.startswith(start_key)]
+    if start_id is None:
+        assert session_id is not None
+        if starts or b"resume" not in argv or session_id.encode() not in argv:
+            _deny()
+    elif (
+        starts != [start_key + start_id.encode()]
+        or argv[:1] != [b"--no-daemon"]
+        or b"resume" in argv
+    ):
+        _deny()
+    return command
+
+
 def _observe(
     pid: int,
     pidfd: int,
@@ -153,29 +183,7 @@ def _observe(
         or str(gid).encode() not in status[b"Groups"].split()
     ):
         _deny()
-    command = _bounded(proc / "cmdline", 65536)
-    argv = command.split(b"\0")
-    environment = _bounded(proc / "environ", 262144).split(b"\0")
-    homes = [entry for entry in environment if entry.startswith(b"CODEX_HOME=")]
-    if homes != [b"CODEX_HOME=" + os.fsencode(home)]:
-        _deny()
-    start_key = QUEEN_START_ENV.encode() + b"="
-    starts = [entry for entry in environment if entry.startswith(start_key)]
-    if start_id is None:
-        assert session_id is not None
-        if starts or b"resume" not in argv[1:] or session_id.encode() not in argv[1:]:
-            _deny()
-    elif (
-        starts != [start_key + start_id.encode()]
-        or argv[1:2] != [b"--no-daemon"]
-        or b"resume" in argv[1:]
-    ):
-        _deny()
-    if any(
-        entry.startswith((b"OPENAI_API_KEY=", b"CODEX_ACCESS_TOKEN="))
-        for entry in environment
-    ):
-        _deny()
+    command = _queen_command(proc, home, session_id, start_id)
     auth = (home / "auth.json").lstat()
     if (
         not stat.S_ISREG(auth.st_mode)

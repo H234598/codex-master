@@ -46152,7 +46152,7 @@ def _queen_starter_cli(argv: list[str]) -> int:
                     repository_id=args.repo,
                     lease_id=lease_id,
                 )
-                if manager is not None
+                if manager is not None and lease_id is not None
                 else None
             )
             account = _queen_starter_profile(

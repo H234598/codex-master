@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, ExitStack, nullcontext
 from datetime import UTC, datetime, timedelta
 import grp
@@ -18,6 +18,7 @@ import subprocess
 import sys
 import time
 import tomllib
+from typing import Any
 from uuid import UUID
 
 from the_hive.codex_usage_credential_authority import (
@@ -280,6 +281,85 @@ def _require_resume_quiescent(source: QueenResumeSource, uid: int) -> None:
             raise QueenRuntimeError("queen_resume_process_scope_unconfirmed") from error
 
 
+def _require_queen_model(
+    model: ModelDefinition | None, reasoning: str
+) -> ModelDefinition:
+    if (
+        model is None
+        or not model.enabled
+        or model.provider != "openai"
+        or gpt_model_family(model.model_id) not in {"luna", "sol"}
+        or reasoning not in model.reasoning_levels
+        or reasoning == "ultra"
+        or (model.model_id == "gpt-6.1-sol" and reasoning == "max")
+    ):
+        raise QueenRuntimeError("queen_resume_model_policy_denied")
+    return model
+
+
+def _revalidate_prepared_session(
+    manager: QueenRuntimeHomeManager,
+    runtime: QueenRuntimeHome,
+    owned_resume: QueenResumeSource | None,
+    uid: int,
+) -> tuple[str | None, QueenResumeSource | None]:
+    resume_source = runtime.resume_source
+    start_id = None
+    if resume_source is None:
+        if not runtime.lease_id.startswith("start-"):
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        start_id = runtime.lease_id.removeprefix("start-")
+        observed = manager.read_prepared_start(
+            runtime.path.name,
+            start_id=start_id,
+            principal_id=runtime.principal_id,
+            repository_id=runtime.repository_id,
+            profile_id=runtime.profile_id,
+            owner_uid=uid,
+        )
+    else:
+        observed = manager.read_prepared_resume(
+            runtime.path.name,
+            resume_source=resume_source,
+            principal_id=runtime.principal_id,
+            repository_id=runtime.repository_id,
+            profile_id=runtime.profile_id,
+            owner_uid=uid,
+        )
+    if observed != runtime:
+        raise QueenRuntimeError("queen_runtime_binding_mismatch")
+    if owned_resume is None:
+        return start_id, resume_source
+    sessions = runtime.codex_home / "sessions"
+    if (
+        resume_source is not None
+        or owned_resume.path != (sessions / owned_resume.relative_path)
+        or not owned_resume.path.is_relative_to(sessions)
+    ):
+        raise QueenRuntimeError("queen_runtime_binding_mismatch")
+    owned_resume.revalidate(owner_uid=uid)
+    return None, owned_resume
+
+
+def _queen_home_owner(
+    info: os.stat_result, codex_home: Path, cwd: Path, terminal: int
+) -> pwd.struct_passwd:
+    account = pwd.getpwuid(info.st_uid)
+    if (
+        info.st_uid == 0
+        or info.st_gid != account.pw_gid
+        or stat.S_IMODE(info.st_mode) != 0o700
+        or codex_home.resolve(strict=True) != codex_home
+        or not cwd.is_absolute()
+        or not cwd.is_dir()
+        or not os.isatty(terminal)
+        or os.fstat(terminal).st_uid != info.st_uid
+        or os.tcgetpgrp(terminal) != os.getpgrp()
+    ):
+        raise QueenRuntimeError("queen_resume_scope_unconfirmed")
+    return account
+
+
 def supervise_prepared_queen(
     runtime: QueenRuntimeHome,
     authority: CodexUsageCredentialAuthority,
@@ -306,14 +386,7 @@ def supervise_prepared_queen(
         or runtime.path != DEFAULT_QUEEN_HOME_ROOT / f"Queen{runtime.ordinal}"
     ):
         raise QueenRuntimeError("queen_resume_owner_unconfirmed")
-    if (
-        not model.enabled
-        or model.provider != "openai"
-        or gpt_model_family(model.model_id) not in {"luna", "sol"}
-        or reasoning not in model.reasoning_levels
-        or (model.model_id == "gpt-6.1-sol" and reasoning == "max")
-    ):
-        raise QueenRuntimeError("queen_resume_model_policy_denied")
+    _require_queen_model(model, reasoning)
     endpoint = ROOT_MCP_SOCKET.lstat()
     if not stat.S_ISSOCK(endpoint.st_mode) or endpoint.st_uid != 0:
         raise QueenRuntimeError("queen_resume_native_mcp_unavailable")
@@ -332,58 +405,16 @@ def supervise_prepared_queen(
         owner.callback(os.close, home_fd)
         info = os.fstat(home_fd)
         identity = DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode)
-        account = pwd.getpwuid(info.st_uid)
-        if (
-            info.st_uid == 0
-            or info.st_gid != account.pw_gid
-            or stat.S_IMODE(info.st_mode) != 0o700
-            or runtime.codex_home.resolve(strict=True) != runtime.codex_home
-            or not cwd.is_absolute()
-            or not cwd.is_dir()
-            or not os.isatty(terminal)
-            or os.fstat(terminal).st_uid != info.st_uid
-            or os.tcgetpgrp(terminal) != os.getpgrp()
-        ):
-            raise QueenRuntimeError("queen_resume_scope_unconfirmed")
+        account = _queen_home_owner(info, runtime.codex_home, cwd, terminal)
         manager = home_manager or QueenRuntimeHomeManager(
             state_root=Path(account.pw_dir) / ".local/state/codex-master-mcp",
         )
-        resume_source = runtime.resume_source
-        start_id = None
-        if resume_source is None:
-            if not runtime.lease_id.startswith("start-"):
-                raise QueenRuntimeError("queen_runtime_binding_mismatch")
-            start_id = runtime.lease_id.removeprefix("start-")
-            observed = manager.read_prepared_start(
-                runtime.path.name,
-                principal_id=runtime.principal_id,
-                repository_id=runtime.repository_id,
-                start_id=start_id,
-                profile_id=runtime.profile_id,
-                owner_uid=account.pw_uid,
-            )
-        else:
-            observed = manager.read_prepared_resume(
-                runtime.path.name,
-                principal_id=runtime.principal_id,
-                repository_id=runtime.repository_id,
-                resume_source=resume_source,
-                profile_id=runtime.profile_id,
-                owner_uid=account.pw_uid,
-            )
-        if observed != runtime:
-            raise QueenRuntimeError("queen_runtime_binding_mismatch")
-        if owned_resume is not None:
-            if (
-                resume_source is not None
-                or owned_resume.path
-                != (runtime.codex_home / "sessions" / owned_resume.relative_path)
-                or not owned_resume.path.is_relative_to(runtime.codex_home / "sessions")
-            ):
-                raise QueenRuntimeError("queen_runtime_binding_mismatch")
-            owned_resume.revalidate(owner_uid=account.pw_uid)
-            resume_source = owned_resume
-            start_id = None
+        start_id, resume_source = _revalidate_prepared_session(
+            manager,
+            runtime,
+            owned_resume,
+            account.pw_uid,
+        )
         owner.enter_context(hold_queen_principal(runtime.principal_id))
         working_root = _queen_working_root_arguments(
             cwd,
@@ -506,6 +537,121 @@ print(json.dumps(_queen_operator_scope(Path(root), generation, manifest, *select
 """
 
 
+def _read_operator_home(
+    manager: QueenRuntimeHomeManager,
+    scope: Mapping[str, Any],
+    *,
+    execution_home: Path | None,
+    start_id: str | None,
+    resume_session: str | None,
+    principal_id: str,
+    repository_id: str,
+    profile_id: str,
+    uid: int,
+) -> tuple[QueenRuntimeHome, QueenResumeSource | None]:
+    home_name = (
+        execution_home.parent.name
+        if execution_home is not None
+        else scope["prepared_home"]
+    )
+    resume_source = None
+    if resume_session is not None:
+        source = scope["resume_source"]
+        if source["session_id"] != resume_session:
+            raise QueenRuntimeError("queen_runtime_binding_mismatch")
+        volume = source["volume"]
+        resume_source = QueenResumeSource(
+            resume_session,
+            Path(source["path"]),
+            Path(source["relative_path"]),
+            source["device"],
+            source["inode"],
+            tuple(volume) if volume is not None else None,
+        )
+        start_id = scope.get("owned_start_id")
+        if start_id is None:
+            return manager.read_prepared_resume(
+                home_name,
+                principal_id=principal_id,
+                repository_id=repository_id,
+                resume_source=resume_source,
+                profile_id=profile_id,
+                owner_uid=uid,
+            ), None
+    assert start_id is not None
+    runtime = manager.read_prepared_start(
+        home_name,
+        principal_id=principal_id,
+        repository_id=repository_id,
+        start_id=start_id,
+        profile_id=profile_id,
+        owner_uid=uid,
+    )
+    if resume_source is None and (
+        runtime.generation != scope["principal_version"]
+        or runtime.fence
+        != queen_runtime_fence(
+            scope["config_digest"],
+            runtime.generation,
+            principal_id,
+            repository_id,
+            profile_id,
+            runtime.lease_id,
+        )
+    ):
+        raise QueenRuntimeError("queen_runtime_binding_mismatch")
+    return runtime, resume_source
+
+
+def _queen_usage_account(usage: Path, profile_id: str, uid: int) -> dict[str, Any]:
+    record = _read_private_json(usage / "current" / f"{profile_id}.json", owner_uid=uid)
+    now = datetime.now(UTC)
+    if not (
+        type(record) is dict
+        and record.get("account") == profile_id
+        and record.get("backend_used") == "app-server"
+        and record.get("status") == "ok"
+        and record.get("stale") is False
+        and record.get("cache_invalidated") is False
+        and now - timedelta(minutes=15)
+        < datetime.fromisoformat(record["captured_at"])
+        <= now
+        and now
+        < datetime.fromisoformat(record["auth_access_expires_at"])
+        - timedelta(minutes=20)
+    ):
+        raise QueenRuntimeError("queen_launch_profile_evidence_unavailable")
+    return record
+
+
+def _require_operator_invocation(
+    stage: Path,
+    start_id: str | None,
+    resume_session: str | None,
+    execution_home: Path | None,
+    profile_id: str,
+) -> None:
+    request_id = start_id if start_id is not None else resume_session
+    if (
+        os.geteuid() != 0
+        or not sys.flags.isolated
+        or (start_id is None) == (resume_session is None)
+        or request_id is None
+        or str(UUID(request_id)) != request_id
+        or stage.parent != Path("/var/lib/the-hive-native-runtime")
+        or re.fullmatch(r"[0-9a-f]{40}", stage.name) is None
+        or (
+            execution_home is not None
+            and (
+                execution_home.name != "codex-home"
+                or execution_home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
+            )
+        )
+        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile_id) is None
+    ):
+        raise QueenRuntimeError("queen_launch_owner_unconfirmed")
+
+
 def launch_registered_queen(
     *,
     start_id: str | None,
@@ -532,25 +678,9 @@ def launch_registered_queen(
     from the_hive.selection.model_policy import load_model_policy_bytes
 
     stage = Path(sys.prefix).parent
-    request_id = start_id if start_id is not None else resume_session
-    if (
-        os.geteuid() != 0
-        or not sys.flags.isolated
-        or (start_id is None) == (resume_session is None)
-        or request_id is None
-        or str(UUID(request_id)) != request_id
-        or stage.parent != Path("/var/lib/the-hive-native-runtime")
-        or re.fullmatch(r"[0-9a-f]{40}", stage.name) is None
-        or (
-            execution_home is not None
-            and (
-                execution_home.name != "codex-home"
-                or execution_home.parent.parent != DEFAULT_QUEEN_HOME_ROOT
-            )
-        )
-        or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", profile_id) is None
-    ):
-        raise QueenRuntimeError("queen_launch_owner_unconfirmed")
+    _require_operator_invocation(
+        stage, start_id, resume_session, execution_home, profile_id
+    )
     generation = _parse_service_config(_read_service_credential(stage / "credentials"))
     account = pwd.getpwuid(generation.uid)
     home = Path(account.pw_dir)
@@ -570,17 +700,7 @@ def launch_registered_queen(
         policy = load_model_policy_bytes(
             layout.read_attested_file("codex-model-policy.json")
         )
-        model = policy.get_exact(model_id)
-        if (
-            model is None
-            or not model.enabled
-            or model.provider != "openai"
-            or gpt_model_family(model_id) not in {"luna", "sol"}
-            or reasoning not in model.reasoning_levels
-            or reasoning == "ultra"
-            or (model_id == "gpt-6.1-sol" and reasoning == "max")
-        ):
-            raise QueenRuntimeError("queen_resume_model_policy_denied")
+        model = _require_queen_model(policy.get_exact(model_id), reasoning)
         result = subprocess.run(
             [
                 "/usr/bin/setpriv",
@@ -617,88 +737,22 @@ def launch_registered_queen(
         if result.returncode or len(result.stdout) > 4096:
             raise QueenRuntimeError("queen_current_principal_unconfirmed")
         scope = json.loads(result.stdout)
-        home_name = (
-            execution_home.parent.name
-            if execution_home is not None
-            else scope["prepared_home"]
+        runtime, owned_resume = _read_operator_home(
+            manager,
+            scope,
+            execution_home=execution_home,
+            start_id=start_id,
+            resume_session=resume_session,
+            principal_id=principal_id,
+            repository_id=repository_id,
+            profile_id=profile_id,
+            uid=account.pw_uid,
         )
-        owned_resume = None
-        if resume_session is not None:
-            source = scope["resume_source"]
-            if source["session_id"] != resume_session:
-                raise QueenRuntimeError("queen_runtime_binding_mismatch")
-            volume = source["volume"]
-            resume_source = QueenResumeSource(
-                resume_session,
-                Path(source["path"]),
-                Path(source["relative_path"]),
-                source["device"],
-                source["inode"],
-                tuple(volume) if volume is not None else None,
-            )
-            if (prior_start := scope.get("owned_start_id")) is not None:
-                runtime = manager.read_prepared_start(
-                    home_name,
-                    principal_id=principal_id,
-                    repository_id=repository_id,
-                    start_id=prior_start,
-                    profile_id=profile_id,
-                    owner_uid=account.pw_uid,
-                )
-                owned_resume = resume_source
-            else:
-                runtime = manager.read_prepared_resume(
-                    home_name,
-                    principal_id=principal_id,
-                    repository_id=repository_id,
-                    resume_source=resume_source,
-                    profile_id=profile_id,
-                    owner_uid=account.pw_uid,
-                )
-        else:
-            assert start_id is not None
-            runtime = manager.read_prepared_start(
-                home_name,
-                principal_id=principal_id,
-                repository_id=repository_id,
-                start_id=start_id,
-                profile_id=profile_id,
-                owner_uid=account.pw_uid,
-            )
-            if runtime.generation != scope[
-                "principal_version"
-            ] or runtime.fence != queen_runtime_fence(
-                scope["config_digest"],
-                runtime.generation,
-                principal_id,
-                repository_id,
-                profile_id,
-                runtime.lease_id,
-            ):
-                raise QueenRuntimeError("queen_runtime_binding_mismatch")
         executable, digest = generation.native_codex
         if generation.code_mode_host_sha256 is not None:
             verify_root_code_mode_host(executable, generation.code_mode_host_sha256)
     usage = home / ".local/share/codex-usage"
-    record = _read_private_json(
-        usage / "current" / f"{profile_id}.json", owner_uid=account.pw_uid
-    )
-    now = datetime.now(UTC)
-    if not (
-        type(record) is dict
-        and record.get("account") == profile_id
-        and record.get("backend_used") == "app-server"
-        and record.get("status") == "ok"
-        and record.get("stale") is False
-        and record.get("cache_invalidated") is False
-        and now - timedelta(minutes=15)
-        < datetime.fromisoformat(record["captured_at"])
-        <= now
-        and now
-        < datetime.fromisoformat(record["auth_access_expires_at"])
-        - timedelta(minutes=20)
-    ):
-        raise QueenRuntimeError("queen_launch_profile_evidence_unavailable")
+    record = _queen_usage_account(usage, profile_id, account.pw_uid)
     qualification = _OpenAIProfileQualificationInput(
         scope["account_ref"], profile_id, record["backend_account_id"], False
     )
