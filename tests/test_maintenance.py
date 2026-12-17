@@ -385,30 +385,6 @@ def _small_linked_worktree_fixture(
     return source, binding, lifecycle, policy
 
 
-def _temporary_archive_fixture(tmp_path: Path):
-    project = tmp_path / "project"
-    project.mkdir()
-    source_parent = tmp_path / "sources"
-    source_parent.mkdir()
-    source, binding, lifecycle, policy = _small_linked_worktree_fixture(
-        project, source_parent, tmp_path / "state"
-    )
-    temp_root = tmp_path / "temp"
-    temp_root.mkdir()
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    (producer / "payload.txt").write_text(
-        "attested producer output\n", encoding="utf-8"
-    )
-    candidate = next(
-        item
-        for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
-        if item.temporary and item.source == producer
-    )
-    return producer, candidate, policy, lifecycle
-
-
 def _canonical_temp_owner_fixture(tmp_path: Path):
     root = tmp_path / "project"
     root.mkdir()
@@ -801,9 +777,12 @@ def _control_reference_inventory(
 
 @pytest.mark.parametrize("swap_kind", ["rename", "rewrite"])
 def test_temp_restore_uses_the_tar_file_that_was_validated(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, swap_kind: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    swap_kind: str,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     receipt = maintenance_module.archive_temporary_candidate(
         candidate, policy=policy, lifecycle=lifecycle
     )
@@ -840,9 +819,9 @@ def test_temp_restore_uses_the_tar_file_that_was_validated(
 
 
 def test_temp_archive_rechecks_source_after_independent_restore(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     original_restore = maintenance_module._restore_archive_unlocked
 
     def restore_then_change_source(*args, **kwargs):
@@ -1582,54 +1561,13 @@ def test_worktree_maintenance_approval_gate_requires_same_contract_and_coverage(
 
 
 def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str], registered_archive_cli
 ) -> None:
-    root = tmp_path / "project"
-    root.mkdir()
-    checkout = Path(server_module.__file__).resolve().parents[2]
-    shutil.copy2(checkout / "codex-hive.json", root / "codex-hive.json")
-    shutil.copy2(
-        checkout / "codex-agent-classes.json", root / "codex-agent-classes.json"
-    )
-    _git(root, "init", "-qb", "main")
-    _git(root, "config", "user.email", "test@example.invalid")
-    _git(root, "config", "user.name", "Fixture")
-    _git(root, "remote", "add", "origin", "https://github.com/H234598/codex-master.git")
-    (root / "tracked.txt").write_text("base\n", encoding="utf-8")
-    _git(root, "add", ".")
-    _git(root, "commit", "-qm", "base")
-    source_root = root / ".codex-master-worktrees"
-    source_root.mkdir()
-    source = source_root / "worker"
-    _git(root, "worktree", "add", "-qb", "fixture", str(source))
-
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    monkeypatch.setattr(
-        server_module,
-        "_maintenance_caller_coverage",
-        lambda: {"complete": True, "protocol": "fixture-only"},
-    )
-    monkeypatch.setattr(
-        maintenance_module, "_assert_no_open_tree_references", lambda roots: None
-    )
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", root, source, base_ref=None
-    )
-    lifecycle = server_module._worktree_lifecycle_store()
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=int(time.time()) - 31 * 86400)
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-
+    producer, temporary, _policy, lifecycle = registered_archive_cli
+    source = temporary.binding.canonical_source_path
+    (source / "worktree-output.txt").write_bytes(b"worktree archive output\n" * 65536)
+    producer_before = _file_snapshot(producer)
+    before = lifecycle.snapshot()
     preview = server_module._worktree_maintenance_plan()
     assert any(
         candidate.get("source") == str(source) and candidate.get("eligible") is True
@@ -1638,17 +1576,14 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
         (item["source"], item["reasons"], item["host_gate"])
         for item in preview["candidates"]
     ]
-    monkeypatch.setattr(
-        server_module,
-        "_read_worktree_maintenance_approval",
-        lambda: {"contract_digest": preview["contract_digest"]},
-    )
+    assert lifecycle.snapshot() == before
+    server_module._approve_worktree_maintenance(preview["preview_digest"])
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
             "apply",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(source),
         ]
@@ -1658,6 +1593,7 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
     result = json.loads(capsys.readouterr().out)
     assert Path(result["archive"]).is_dir()
     assert not source.exists()
+    assert _file_snapshot(producer) == producer_before
 
 
 def test_worktree_maintenance_restore_dispatch_never_falls_through_to_apply(
@@ -1981,8 +1917,15 @@ def test_g5_resume_revalidates_the_original_producer_and_native_association(
 
 
 @pytest.fixture
-def registered_archive_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, archive_owner):
-    owner = archive_owner()
+def registered_archive_owner(archive_owner) -> OwnerFixture:
+    return archive_owner()
+
+
+@pytest.fixture
+def registered_archive_producer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, registered_archive_owner: OwnerFixture
+):
+    owner = registered_archive_owner
     lifecycle = owner.store
     lifecycle._record_created_worktree(owner.binding, owner.attestation)
     registry = owner.runtime.repositories
@@ -2014,7 +1957,7 @@ def registered_archive_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
         item for item in scan_candidates((policy,), lifecycle, now=int(time.time()))
         if item.temporary and item.source == producer
     )
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
+    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle)
     monkeypatch.setattr(
         server_module,
         "_read_native_agent_registry_read_only",
@@ -2030,6 +1973,46 @@ def registered_archive_producer(tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
     monkeypatch.setattr(maintenance_module, "_REFERENCE_OBSERVER_SOCKET", tmp_path / "observer.sock")
     _control_reference_inventory(monkeypatch)
     return producer, candidate, policy, lifecycle
+
+
+@pytest.fixture
+def registered_archive_cli(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    registered_archive_owner: OwnerFixture,
+    registered_archive_producer,
+):
+    owner = registered_archive_owner
+    runtime = tmp_path / "runtime-image"
+    runtime.mkdir()
+    checkout = Path(server_module.__file__).resolve().parents[2]
+    for name in ("codex-hive.json", "codex-agent-classes.json"):
+        shutil.copy2(checkout / name, runtime / name)
+    maintenance_config = json.loads((runtime / "codex-hive.json").read_bytes())
+    fields = ("repo_id", "remote_identity", "default_branch", "config_digest", "project_container")
+    maintenance_config["repositories"] = [
+        {key: entry[key] for key in fields} for entry in owner.config.repositories
+    ]
+    maintenance_config["principals"] = []
+    (runtime / "codex-maintenance.json").write_text(
+        json.dumps(maintenance_config), encoding="utf-8"
+    )
+    monkeypatch.setattr(server_module, "repo_root", lambda: runtime)
+    monkeypatch.setattr(
+        server_module, "_maintenance_caller_coverage",
+        lambda: {"complete": True, "protocol": "fixture-only"},
+    )
+    gate = server_module.ResourceGateRuntime(
+        state=owner.runtime.state,
+        expected_boot_id=server_module.read_current_resource_boot_id(),
+        now_utc=lambda: datetime.now(timezone.utc),
+        monotonic_ns=time.monotonic_ns,
+        cgroup_profile=None,
+        cgroup_adapter=None,
+        hive_runtime=owner.runtime,
+    )
+    with server_module._resource_gate_runtime_scope(gate):
+        yield registered_archive_producer
 
 
 def test_temp_apply_claims_archives_restores_and_removes_only_bound_producer(
@@ -2687,37 +2670,28 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
 
 
 def test_server_cli_applies_only_attested_temp_producer_after_read_only_preflight(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], registered_archive_cli
 ) -> None:
-    root, worktree, _worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
+    producer, _candidate, _policy, lifecycle = registered_archive_cli
+    expected = _file_snapshot(producer)
+    before = lifecycle.snapshot()
+    preview = server_module._worktree_maintenance_plan()
+    assert any(
+        row["repository_id"] == "repo-one"
+        and row["source"] == str(producer)
+        and row["eligible"] is True
+        for row in preview["candidates"]
     )
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    _control_reference_inventory(monkeypatch)
-    temp_root = tmp_path / "tmpfs-fixture"
-    temp_root.mkdir()
-    with patch.object(tempfile, "gettempdir", lambda: str(temp_root)):
-        producer = _create_ended_temp_producer(
-            lifecycle, binding, temp_root, now=int(time.time())
-        )
-    (producer / "state.json").write_text("verified producer output\n")
-    monkeypatch.setattr(
-        server_module, "_require_worktree_maintenance_approval", lambda *_args: None
-    )
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
+    assert lifecycle.snapshot() == before
+    assert _file_snapshot(producer) == expected
+    server_module._approve_worktree_maintenance(preview["preview_digest"])
 
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
             "apply",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(producer),
         ]
@@ -2734,24 +2708,17 @@ def test_server_cli_applies_only_attested_temp_producer_after_read_only_prefligh
         Path(payload["archive"]).stat().st_ino,
     )
     restored = restore_archive(receipt, tmp_path / "cli-temp-restored")
-    assert _file_snapshot(restored) == {"state.json": b"verified producer output\n"}
+    assert _file_snapshot(restored) == expected
     assert not lifecycle.snapshot().maintenance_claims
 
 
 @pytest.mark.parametrize("reference_kind", ["fd", "cwd", "mapping"])
 def test_temp_apply_holds_when_open_reference_remains(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     reference_kind: str,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -2791,32 +2758,12 @@ def test_temp_apply_holds_when_open_reference_remains(
 
 
 def test_temp_cli_unreadable_reference_inventory_is_no_mutation_before_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_cli
 ) -> None:
-    root, _worktree, _worktree_root, lifecycle, binding = _canonical_temp_owner_fixture(
-        tmp_path
-    )
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    monkeypatch.setattr(
-        server_module, "_require_worktree_maintenance_approval", lambda *_args: None
-    )
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    temp_root = tmp_path / "tmp-source"
-    temp_root.mkdir()
-    with patch.object(tempfile, "gettempdir", lambda: str(temp_root)):
-        producer = _create_ended_temp_producer(
-            lifecycle, binding, temp_root, now=int(time.time())
-        )
+    producer, _candidate, _policy, lifecycle = registered_archive_cli
     (producer / "payload.txt").write_text("keep on unavailable inventory\n")
+    preview = server_module._worktree_maintenance_plan()
+    server_module._approve_worktree_maintenance(preview["preview_digest"])
     original_listdir = os.listdir
     original_scandir = os.scandir
 
@@ -2833,10 +2780,16 @@ def test_temp_cli_unreadable_reference_inventory_is_no_mutation_before_claim(
     monkeypatch.setattr(os, "listdir", fixture_process_inventory)
     monkeypatch.setattr(os, "scandir", unreadable_own_fd_dir)
     before = lifecycle.snapshot()
+    blocked = next(
+        row for row in server_module._worktree_maintenance_plan()["candidates"]
+        if row["repository_id"] == "repo-one" and row["source"] == str(producer)
+    )
+    assert blocked["eligible"] is False
+    assert blocked["host_gate"] == "maintenance_reference_inventory_unavailable"
     with pytest.raises(
-        MaintenanceError, match="maintenance_reference_inventory_unavailable"
+        server_module.AgentError, match="maintenance_candidate_not_approved"
     ):
-        server_module._apply_worktree_by_id("codex-master", producer)
+        server_module._apply_worktree_by_id("repo-one", producer)
     assert lifecycle.snapshot() == before
     assert (producer / "payload.txt").read_text(
         encoding="utf-8"
@@ -2882,17 +2835,9 @@ def test_temp_apply_rejects_identity_swap_after_archive_without_deleting_either_
 
 
 def test_temp_apply_restores_name_swapped_tree_before_holding_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -2938,19 +2883,11 @@ def test_temp_apply_restores_name_swapped_tree_before_holding_claim(
 
 @pytest.mark.parametrize("source_conflict", [False, True])
 def test_temp_handoff_identity_read_failure_restores_or_records_collision_hold(
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     source_conflict: bool,
+    registered_archive_producer,
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -3026,17 +2963,9 @@ def test_temp_handoff_identity_read_failure_restores_or_records_collision_hold(
 
 
 def test_temp_apply_failure_after_quarantine_restores_source_and_releases_claim(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
-    monkeypatch.setattr(server_module, "_worktree_lifecycle_store", lambda: lifecycle)
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-    _control_reference_inventory(monkeypatch)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     claim = server_module._claim_worktree_maintenance(
         candidate.binding, now=int(time.time())
     )
@@ -3063,9 +2992,9 @@ def test_temp_apply_failure_after_quarantine_restores_source_and_releases_claim(
 
 
 def test_temp_recovery_restores_quarantined_source_after_writer_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch, registered_archive_producer
 ) -> None:
-    producer, candidate, policy, lifecycle = _temporary_archive_fixture(tmp_path)
+    producer, candidate, policy, lifecycle = registered_archive_producer
     original = _file_snapshot(producer)
     claim = lifecycle.claim_maintenance(candidate.binding, now=int(time.time()))
     lifecycle.advance_maintenance_phase(claim, phase="archiving")
