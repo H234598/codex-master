@@ -719,6 +719,85 @@ def _batch_entry(fleet_ref, profile_id, backend_id, canary):
     )
 
 
+def test_missing_signing_library_fails_as_unverified(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "cryptography.hazmat.primitives.asymmetric.rsa", None)
+    with pytest.raises(CredentialAuthorityError, match="credential_openai_signing_keys_unverified"):
+        authority_module._OpenAIAccessTokenVerifier(-1)
+
+
+def test_nested_signing_keys_fail_as_unverified(tmp_path, monkeypatch):
+    import sys
+
+    depth = sys.getrecursionlimit() + 10
+    keys = tmp_path / "openai-signing-keys.json"
+    _private_file(keys, b'{"keys":' + b"[" * depth + b"0" + b"]" * depth + b"}")
+    file_metadata = authority_module._file_metadata
+    monkeypatch.setattr(
+        authority_module,
+        "_file_metadata",
+        lambda info, uid, gid, maximum: file_metadata(info, os.getuid(), os.getgid(), maximum),
+    )
+
+    with keys.open("rb") as descriptor:
+        with pytest.raises(CredentialAuthorityError, match="credential_openai_signing_keys_unverified"):
+            authority_module._OpenAIAccessTokenVerifier(descriptor.fileno())
+
+
+def test_renewal_uses_the_signed_access_token_account(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from time import time
+
+    import jwt
+    from cryptography.hazmat.primitives.asymmetric import rsa
+
+    issuer = "https://auth.openai.com"
+    audience = "https://api.openai.com/v1"
+    metadata_claim = "https://api.openai.com/auth"
+    owner_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    foreign_key = rsa.generate_private_key(public_exponent=65537, key_size=2048)
+    jwk = json.loads(jwt.algorithms.RSAAlgorithm.to_jwk(owner_key.public_key()))
+    jwk.update(kid="test-openai-key", use="sig", alg="RS256")
+    keys = tmp_path / "openai-signing-keys.json"
+    _private_file(keys, json.dumps({"keys": [jwk]}).encode())
+    actual_layout = authority_module._file_metadata
+
+    def key_layout(info, uid, gid, maximum):
+        assert (uid, gid, maximum) == (0, 0, 65536)
+        return actual_layout(info, os.getuid(), os.getgid(), maximum)
+
+    monkeypatch.setattr(authority_module, "_file_metadata", key_layout)
+    with keys.open("rb") as descriptor:
+        verifier = authority_module._OpenAIAccessTokenVerifier(descriptor.fileno())
+
+    now = int(time())
+    claims = {
+        "iss": issuer, "aud": audience, "sub": "fixture-user", "iat": now - 1, "exp": now + 60,
+        metadata_claim: {"chatgpt_account_id": "expected-account"},
+    }
+    entry = replace(_batch_entry("fleet-first", PROFILE_ID, "expected-account", False), access_verifier=verifier)
+
+    def qualify(changes, signer=owner_key, **headers):
+        document = json.loads(_openai_fixture("expected-account"))
+        document["tokens"]["access_token"] = jwt.encode(
+            claims | changes, signer, algorithm="RS256", headers={"kid": "test-openai-key", **headers},
+        )
+        return authority_module._qualify_openai_profile_auth(json.dumps(document).encode(), entry)
+
+    assert qualify({})["tokens"]["account_id"] == "expected-account"
+    for changed, signer, headers in (
+        ({metadata_claim: {"chatgpt_account_id": "different-account"}}, owner_key, {}),
+        ({"iss": "https://different-issuer.invalid"}, owner_key, {}),
+        ({"aud": "https://different-audience.invalid"}, owner_key, {}),
+        ({"exp": now - 1}, owner_key, {}),
+        ({}, foreign_key, {}),
+        ({}, owner_key, {"jku": "https://different-key-owner.invalid"}),
+    ):
+        with pytest.raises(CredentialAuthorityError, match="credential_openai_token_account_unverified"):
+            qualify(changed, signer, **headers)
+
+
 def test_queen_access_uses_only_the_bound_profile_and_cleans_up_on_process_failure(tmp_path, monkeypatch):
     profiles_root, key_path, _ = _authority_layout(tmp_path)
     source_document = json.loads(_openai_fixture("fixture-queen-gpt1"))
