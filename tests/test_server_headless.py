@@ -4590,6 +4590,46 @@ def test_headless_pre_spawn_release_failure_stays_visible_to_the_caller():
     }
 
 
+def test_headless_runner_preflight_releases_pending_registered_use(
+    monkeypatch, registered_headless_project,
+):
+    project = registered_headless_project
+    result = server.worktree_create_for_agent("d1")
+    attestation_id = result["write_scope"]["attestation_id"]
+    source = project.scope_store.read(attestation_id).worktree_path
+    binding = project.scope_store.bind(
+        "d1", project.repository, ["baseline.txt"],
+        assignment_id="preflight-denied", provider_generation=4,
+    )
+    worktree = project.lifecycle.binding_for_source(source)
+    lease = project.lifecycle.begin_use(
+        worktree, principal_id="d1", session_id=binding.assignment_id,
+        assignment_id=binding.assignment_id, now=1,
+    )
+    preflight = Mock(side_effect=server.AgentError("headless_preflight_denied"))
+    process = Mock()
+    release_inflight = Mock()
+    monkeypatch.setattr(server, "require_resource_capacity_preflight", preflight)
+    monkeypatch.setattr(server, "release_headless_inflight", release_inflight)
+    monkeypatch.setattr(server.subprocess, "Popen", process)
+
+    with pytest.raises(server.AgentError, match="headless_preflight_denied"):
+        server._run_headless_process(
+            "d1", "task", {"state": "held", "held_by_this_server": True}, 5,
+            assignment_id=binding.assignment_id,
+            write_scope_binding=binding,
+            write_scope_store=project.scope_store,
+            lifecycle_use=(project.lifecycle, lease),
+            headless_inflight_reservation={"reservation_id": "preflight-inflight"},
+            release_lease_on_completion=False,
+        )
+
+    process.assert_not_called()
+    release_inflight.assert_called_once_with("preflight-inflight", "d1", binding.assignment_id)
+    assert project.scope_store.read(attestation_id).lifecycle == "consumed"
+    assert not project.lifecycle.snapshot().active_uses
+
+
 @pytest.mark.parametrize(
     ("runner_error", "readers_alive", "tracked_use"),
     [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],

@@ -19055,32 +19055,35 @@ def _run_headless_process(
     structured_gate: Mapping[str, Any] | None = None,
     write_scope_binding: ScopeBinding | None = None,
     write_scope_store: HeadlessWriteScopeStore | None = None,
-    lifecycle_use: tuple[WorktreeLifecycleStore, object] | None = None,
+    lifecycle_use: tuple[WorktreeLifecycleStore, UseLease] | None = None,
 ) -> dict[str, Any]:
-    require_resource_capacity_preflight(operation="headless_assignment")
     headless_inflight_reservation_id = (
         headless_inflight_reservation.get("reservation_id")
         if isinstance(headless_inflight_reservation, Mapping)
         else None
     )
     release_bound_headless_inflight_called = False
+    runner_attempted = False
+    worktree_release_error: AgentError | None = None
     terminal: str | None = None
     scope_result: ScopeResult | None = None
     normal_return = False
     active_write_scope_store = write_scope_store
-    role = role.strip().lower()
-    if role not in {"exploriererin", "arbeitsbiene"}:
-        raise AgentError("role must be 'exploriererin' or 'arbeitsbiene'")
-    if role == "arbeitsbiene" and write_scope_binding is None:
-        raise HeadlessWriteScopeError()
 
-    def release_bound_headless_inflight() -> None:
-        nonlocal release_bound_headless_inflight_called
+    def release_bound_headless_inflight(failure: Exception | None = None) -> None:
+        nonlocal release_bound_headless_inflight_called, worktree_release_error
         if release_bound_headless_inflight_called:
             return
+        release_bound_headless_inflight_called = True
+        if not runner_attempted:
+            try:
+                _abort_unstarted_headless_worktree_use(
+                    lifecycle_use, failure or AgentError("headless_runner_not_started")
+                )
+            except AgentError as exc:
+                worktree_release_error = exc
         if not isinstance(headless_inflight_reservation_id, str):
             return
-        release_bound_headless_inflight_called = True
         released: dict[str, Any] | None = None
         marker: dict[str, Any] | None = None
         with contextlib.suppress(Exception):
@@ -19114,8 +19117,9 @@ def _run_headless_process(
         if active_write_scope_store is None:
             try:
                 active_write_scope_store = _headless_write_scope_store()
-            except Exception as exc:
-                raise AgentError("headless_write_scope_unenforced") from exc
+            except Exception:
+                scope_result = ScopeResult(False, "headless_write_scope_unenforced", 0, 0, 0)
+                return scope_result
         try:
             scope_result = active_write_scope_store.finalize(write_scope_binding)
         except HeadlessWriteScopeFailure as exc:
@@ -19127,11 +19131,17 @@ def _run_headless_process(
         return scope_result
 
     try:
+        require_resource_capacity_preflight(operation="headless_assignment")
+        role = role.strip().lower()
+        if role not in {"exploriererin", "arbeitsbiene"}:
+            raise AgentError("role must be 'exploriererin' or 'arbeitsbiene'")
+        if role == "arbeitsbiene" and write_scope_binding is None:
+            raise HeadlessWriteScopeError()
         service = current_fleet_service()
-    except Exception:
+    except Exception as failure:
         finished_scope = consume_write_scope()
-        release_bound_headless_inflight()
-        scope_error = _headless_scope_result_error(finished_scope)
+        release_bound_headless_inflight(failure)
+        scope_error = worktree_release_error or _headless_scope_result_error(finished_scope)
         if scope_error is not None:
             raise scope_error from None
         raise
@@ -19151,16 +19161,16 @@ def _run_headless_process(
         marker = _headless_marker(agent)
         if marker.get("state") not in {"ready", "running"}:
             raise AgentError("headless_slot_not_ready")
-    except Exception:
+    except Exception as failure:
         finished_scope = consume_write_scope()
-        release_bound_headless_inflight()
+        release_bound_headless_inflight(failure)
         if reservation is not None:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(reservation, outcome="provider_error")
         if release_lease_on_completion:
             with contextlib.suppress(Exception):
                 release_agent(agent, force=True)
-        scope_error = _headless_scope_result_error(finished_scope)
+        scope_error = worktree_release_error or _headless_scope_result_error(finished_scope)
         if scope_error is not None:
             raise scope_error from None
         raise
@@ -19168,16 +19178,16 @@ def _run_headless_process(
         structured_gate = dict(
             _gemini_headless_gate(agent) if structured_gate is None else structured_gate
         )
-    except Exception:
+    except Exception as failure:
         finished_scope = consume_write_scope()
-        release_bound_headless_inflight()
+        release_bound_headless_inflight(failure)
         if reservation is not None:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(reservation, outcome="provider_error")
         if release_lease_on_completion:
             with contextlib.suppress(Exception):
                 release_agent(agent, force=True)
-        scope_error = _headless_scope_result_error(finished_scope)
+        scope_error = worktree_release_error or _headless_scope_result_error(finished_scope)
         if scope_error is not None:
             raise scope_error from None
         raise
@@ -19212,12 +19222,18 @@ def _run_headless_process(
         if reservation is not None:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(reservation, outcome="provider_error")
-        release_bound_headless_inflight()
+        release_bound_headless_inflight(AgentError("headless_provider_gate_denied"))
         if release_lease_on_completion:
             with contextlib.suppress(Exception):
                 release_agent(agent, force=True)
         scope_error = (
             {
+                "kind": str(worktree_release_error),
+                "retryable": False,
+                **worktree_release_error.payload,
+            }
+            if worktree_release_error is not None
+            else {
                 "kind": finished_scope.code,
                 "retryable": False,
                 "changed_count": finished_scope.changed_count,
@@ -19249,14 +19265,14 @@ def _run_headless_process(
     gate_code = structured_gate.get("diagnostic_code")
     if not isinstance(gate_action, str) or not isinstance(gate_code, str):
         finished_scope = consume_write_scope()
-        release_bound_headless_inflight()
+        release_bound_headless_inflight(AgentError("headless_gate_invalid"))
         if reservation is not None:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(reservation, outcome="provider_error")
         if release_lease_on_completion:
             with contextlib.suppress(Exception):
                 release_agent(agent, force=True)
-        scope_error = _headless_scope_result_error(finished_scope)
+        scope_error = worktree_release_error or _headless_scope_result_error(finished_scope)
         if scope_error is not None:
             raise scope_error from None
         raise AgentError("headless_gate_invalid")
@@ -19297,16 +19313,16 @@ def _run_headless_process(
             else "--approval-mode=auto_edit"
         )
         assignment_id = assignment_id or f"{now_id()}-{agent}"
-    except Exception:
+    except Exception as failure:
         finished_scope = consume_write_scope()
-        release_bound_headless_inflight()
+        release_bound_headless_inflight(failure)
         if reservation is not None:
             with contextlib.suppress(Exception):
                 service.release_gemini_request(reservation, outcome="provider_error")
         if release_lease_on_completion:
             with contextlib.suppress(Exception):
                 release_agent(agent, force=True)
-        scope_error = _headless_scope_result_error(finished_scope)
+        scope_error = worktree_release_error or _headless_scope_result_error(finished_scope)
         if scope_error is not None:
             raise scope_error from None
         raise
@@ -19402,15 +19418,18 @@ def _run_headless_process(
                 popen_kwargs["pass_fds"] = (worktree_fd,)
             try:
                 with hive_capacity_probe_guard("headless_assignment"):
+                    runner_attempted = True
                     process = subprocess.Popen(
                         tuple(argv),
                         **popen_kwargs,
                     )
             except (OSError, ValueError) as exc:
                 raise AgentError("headless_start_failed") from exc
-        except Exception:
+        except Exception as failure:
             consume_write_scope()
-            release_bound_headless_inflight()
+            release_bound_headless_inflight(failure)
+            if worktree_release_error is not None:
+                raise worktree_release_error from failure
             raise
         job = HeadlessJob(
             agent, assignment_id, process, time.monotonic(), gate.generation
@@ -19800,7 +19819,7 @@ def _run_headless_process(
             with contextlib.suppress(OSError):
                 os.close(worktree_fd)
         if scope_failed and not normal_return:
-            scope_error = _headless_scope_result_error(scope_result)
+            scope_error = worktree_release_error or _headless_scope_result_error(scope_result)
             if scope_error is not None:
                 raise scope_error from None
 
