@@ -58,6 +58,10 @@ FUNCTION_TEST_MATRIX_V1: dict[str, str] = {
         "tests/test_dynamic_worker_coordinator.py::"
         "test_compensate_dynamic_worker_not_started_releases_exact_once_after_failure_intent"
     ),
+    "the_hive.dynamic_worker_coordinator._revoke_pre_start_lease": (
+        "tests/test_dynamic_worker_coordinator.py::"
+        "test_confirmed_home_rejection_releases_fresh_lease_without_terminal_capsule"
+    ),
     "the_hive.dynamic_worker_coordinator.quarantine_dynamic_worker_unknown_or_started": (
         "tests/test_dynamic_worker_coordinator.py::"
         "test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry"
@@ -762,6 +766,24 @@ def test_compensation_keeps_reservation_when_required_capsule_is_missing() -> No
     assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
     assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
     assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+
+
+def test_confirmed_home_rejection_releases_fresh_lease_without_terminal_capsule() -> None:
+    harness = _build_harness(resume_requirement=True)
+
+    def reject_before_publication(*_args):
+        raise harness.module._WorkerHomeNotPublished("Worker credential changed")
+
+    object.__setattr__(harness.home_port, "commit", reject_before_publication)
+    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+        harness.port.coordinate(harness.ticket, harness.carrier)
+
+    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    assert _journal(harness).primary_failure_code is WorkerFailureCodeV1.PRE_A3_FAILURE
+    assert _journal(harness).compensation_status is CompensationStatusV1.QUARANTINED
+    assert harness.adapter.releases == 1
+    assert harness.registry.cas_calls == 0
+    assert harness.home_cleanup_calls == 0
 
 
 def test_quarantine_dynamic_worker_unknown_or_started_has_zero_release_cleanup_or_retry() -> (

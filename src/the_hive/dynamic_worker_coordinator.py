@@ -94,6 +94,7 @@ class _PreStartAttemptV1(_RedactedNonSerializable):
     projection_receipt: object | None = None
     project_permissions: WorkerPermissionReceipt | None = None
     home_receipt: object | None = None
+    home_rejected_before_publication: bool = False
     registry_before: FleetSnapshotV2 | None = None
     registry_reserved: FleetSnapshotV2 | None = None
 
@@ -493,6 +494,7 @@ def coordinate_dynamic_worker_pre_start(
                 current, attempt.projection_receipt, reservation
             )
         except _WorkerHomeNotPublished:
+            object.__setattr__(attempt, "home_rejected_before_publication", True)
             raise
         except Exception as exc:
             quarantine_dynamic_worker_unknown_or_started(
@@ -651,6 +653,13 @@ def compensate_dynamic_worker_not_started(
         result = quarantine_dynamic_worker_unknown_or_started(
             port, current, recovery_unknown=True
         )
+        if (
+            attempt.home_rejected_before_publication
+            and current.phase is SpawnPhase.PROJECTED
+            and current.source_resume_capsule_digest is None
+            and not _revoke_pre_start_lease(port, attempt)
+        ):
+            return {**result, "reason": "ROLLBACK_LEASE_RELEASE_UNCONFIRMED"}
         return {**result, "reason": "ROLLBACK_CAPSULE_UNAVAILABLE"}
 
     if attempt.registry_reserved is not None:
@@ -718,13 +727,7 @@ def compensate_dynamic_worker_not_started(
             return quarantine_dynamic_worker_unknown_or_started(
                 port, current, recovery_unknown=True
             )
-    lease = attempt.lease_binding.lease
-    try:
-        port.allocator.revoke(lease, "pre-a3-compensation")
-        lease_revoked = port.allocator.revocation_confirmed(lease)
-    except Exception:
-        lease_revoked = False
-    if not lease_revoked:
+    if not _revoke_pre_start_lease(port, attempt):
         current = port.ledger.advance_compensation_status(
             current,
             compensation_status=CompensationStatusV1.LEASE_RELEASE_FAILED,
@@ -752,6 +755,15 @@ def compensate_dynamic_worker_not_started(
     )
     object.__setattr__(attempt, "ticket", current)
     return {"status": "ROLLED_BACK", "reason": "PRE_A3_COMPENSATED"}
+
+
+def _revoke_pre_start_lease(port: DynamicWorkerPreStartPortV1, attempt: _PreStartAttemptV1) -> bool:
+    lease = attempt.lease_binding.lease
+    try:
+        port.allocator.revoke(lease, "pre-a3-compensation")
+        return port.allocator.revocation_confirmed(lease)
+    except Exception:
+        return False
 
 
 def quarantine_dynamic_worker_unknown_or_started(
