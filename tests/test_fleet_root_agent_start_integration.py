@@ -2355,19 +2355,26 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         assert seen_package is package
         return harness.carrier, False
 
+    def coordinator(teamlead, **_ports):
+        assert teamlead == harness.teamlead
+        return harness.port
+
+    monkeypatch.setattr(provider, "coordinator", coordinator)
     options = dict(
         request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority, resolve=resolve,
+        delegable_classes=frozenset({"worker.research"}), issue_capacity=lambda _offer: None,
+        projection=harness.projection_port, home=harness.home_port,
         prepare=prepare, launch=launch, bind_use=bind, finish_use=finish,
     )
     if outcome in {"foreign_origin", "exited_after_claim"}:
         with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
-            provider.start_worker(harness.port, **options)
+            provider.start_worker(harness.teamlead, **options)
         expected = harness.module.SpawnPhase.DENIED if claimed else harness.module.SpawnPhase.CLAIMED
         assert harness.ledger.read(harness.ticket.request_id).phase is expected
         assert reserved is None
         assert not calls
         return
-    result = provider.start_worker(harness.port, **options)
+    result = provider.start_worker(harness.teamlead, **options)
     if outcome in {"exited_after_reserve", "scope_changed"}:
         assert result == {"status": "not_started", "reason": "dynamic_worker_prepare_failed"}
         assert not calls

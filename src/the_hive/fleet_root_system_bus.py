@@ -82,6 +82,9 @@ from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerCoordinatorDenied,
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
+    _DynamicWorkerAllocationPortV1,
+    _DynamicWorkerHomePortV1,
+    _DynamicWorkerProjectionPortV1,
 )
 from the_hive.dynamic_worker_start import start_reserved_worker
 from the_hive.queen_start_authorization import (
@@ -259,14 +262,18 @@ from the_hive.runtime_account_allocator import (
 from the_hive.worker_spawn_ledger import (
     TEAMLEAD_WORKER_ORDER_MAX_BYTES,
     LedgerRevision,
+    PrincipalRole,
     SpawnDenied,
     SpawnPhase,
     TeamleadWorkerOrder,
+    VerifiedPrincipalV2,
     WorkerPermissionReceipt,
     WorkerProjectStartConfirmation,
+    WorkerSpawnLedger,
+    WorkerSpawnTicketV2,
 )
-from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
-from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2
+from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
+from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
@@ -4103,6 +4110,60 @@ class _RootWorkerUsageProvider(_NonTransferable):
         self._released = False
         self._process_ended = False
 
+    def coordinator(
+        self, teamlead: VerifiedPrincipalV2, *,
+        delegable_classes: frozenset[str],
+        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
+        projection: _DynamicWorkerProjectionPortV1,
+        home: _DynamicWorkerHomePortV1,
+    ) -> DynamicWorkerPreStartPortV1:
+        """Bind the existing Root registry, Worker ledger and account allocator for one request."""
+        if (
+            type(self._registry) is not RootFleetV2RegistryStore
+            or type(teamlead) is not VerifiedPrincipalV2
+            or teamlead.role is not PrincipalRole.TEAMLEADER
+            or not callable(issue_capacity)
+            or type(projection) is not _DynamicWorkerProjectionPortV1
+            or type(home) is not _DynamicWorkerHomePortV1
+        ):
+            _fail("root_worker_project_start_unverified")
+        registry_port = self._registry.worker_port(self._principal_id)
+        state = self._registry._state
+        state_port = WorkerSpawnLedgerStore(state._root, expected_lock_identity=self._registry._lock_identity)
+        if state_port._state._root_identity != state._root_identity:
+            _fail("root_worker_project_start_unverified")
+        state_port.read()
+        allocator = RuntimeAccountAllocator(self)
+        ledger = WorkerSpawnLedger(
+            state_port=state_port, delegable_nonleadership_class_ids=delegable_classes, allocator=allocator,
+        )
+
+        def issue(
+            ticket: WorkerSpawnTicketV2, resolution: WorkerResolutionCarrierV2,
+        ) -> tuple[ValidatedAllocationTicket, CapacityEvidence]:
+            offer = ValidatedAllocationTicket(
+                ticket_id=ticket.ticket_id, resolution_decision=resolution.decision,
+                selection_offer=resolution.offer, resolver_offer_generation=resolution.resolver_offer_generation,
+                policy_generation=ticket.policy_generation.value, policy_digest=ticket.policy_digest,
+                capability_binding_digest=resolution.capability_binding_digest,
+                ledger_revision=ticket.ledger_revision.value, phase=ticket.phase.value,
+                fencing_token=token_hex(16), fence_epoch=ticket.fence_epoch.value,
+            )
+            capacity = issue_capacity(offer)
+            if (
+                not RuntimeAccountAllocator._allocation_binding_invariant(offer, capacity)
+                or capacity.provider_adapter_id != self.adapter_id
+            ):
+                _fail("root_worker_account_binding_unverified")
+            ledger._require_allocation_ticket(ticket, offer, capacity)
+            self.bind_allocation_ticket(offer)
+            return offer, capacity
+
+        return DynamicWorkerPreStartPortV1(
+            ledger, state_port, allocator, _DynamicWorkerAllocationPortV1(issue),
+            projection, home, registry_port, teamlead, self._principal_id,
+        )
+
     def bind_allocation_ticket(self, ticket: ValidatedAllocationTicket) -> None:
         """Bind the offer validated by the Worker ledger before reserving an account."""
         with self._lock:
@@ -4225,10 +4286,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
             return self._released
 
     def start_worker(
-        self, coordinator: DynamicWorkerPreStartPortV1, *,
+        self, teamlead: VerifiedPrincipalV2, *,
         request_socket: socket.socket, deadline_ns: int,
         dispatcher: HiveWorkDispatcher, authority: AuthorityEngine,
         resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
+        delegable_classes: frozenset[str],
+        issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
+        projection: _DynamicWorkerProjectionPortV1,
+        home: _DynamicWorkerHomePortV1,
         prepare: Callable[[PreStartReceiptV1], object],
         launch: Callable[
             [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
@@ -4238,19 +4303,13 @@ class _RootWorkerUsageProvider(_NonTransferable):
         finish_use: Callable[[UseLease], WorkerUseCompletion],
     ) -> dict[str, str]:
         """Check the order's socket before claiming or reserving any Worker resources."""
-        if (
-            type(coordinator) is not DynamicWorkerPreStartPortV1
-            or coordinator.principal_id != self._principal_id
-            or type(coordinator.allocator) is not RuntimeAccountAllocator
-            or coordinator.allocator._provider_adapter is not self
-            or not callable(resolve)
-            or not callable(prepare)
-            or not callable(launch)
-            or not callable(bind_use)
-            or not callable(finish_use)
-        ):
+        if not all(map(callable, (resolve, prepare, launch, bind_use, finish_use))):
             _fail("root_worker_project_start_unverified")
-        teamlead_id = coordinator.teamlead.principal_id
+        coordinator = self.coordinator(
+            teamlead, delegable_classes=delegable_classes, issue_capacity=issue_capacity,
+            projection=projection, home=home,
+        )
+        teamlead_id = teamlead.principal_id
         with self._sessions.lease_worker_order(request_socket, teamlead_id, deadline_ns=deadline_ns) as (
             payload, origin, origin_pidfd,
         ):

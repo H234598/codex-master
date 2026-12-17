@@ -85,6 +85,105 @@ def _next(state, **changes):
     )
 
 
+@pytest.mark.parametrize("capacity_mode", ("verified", "stale", "replayed_fence", "missing_ledger"))
+def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
+    from datetime import timedelta
+
+    from test_hive_work_dispatcher import _real_assignment_authority, _task9_dispatcher, _workpackage
+    from the_hive import fleet_root_system_bus as root
+    from the_hive.hive.work_dispatcher import _workpackage_payload
+    from the_hive.runtime_account_allocator import CapacityEvidence
+
+    package = _workpackage()
+    control, dispatcher = _task9_dispatcher(tmp_path)
+    authority, _ = _real_assignment_authority(tmp_path)
+    document = control.load_task9()
+    control.replace_task9(
+        document | {"workpackages": [_workpackage_payload(package)]},
+        expected_revision=document["revision"], now=datetime.now(UTC),
+    )
+    resolver_evidence = []
+
+    def remember_evidence(ledger, teamlead, evidence):
+        resolver_evidence.append(evidence)
+        return ledger.claim_teamlead_assignment(
+            dispatcher=dispatcher, authority=authority, request_id="reference-worker",
+            repo_id="codex-master", work_package_id=package.workpackage_id,
+            expected_version=package.version, teamlead=teamlead, evidence=evidence, resume_requirement=False,
+        )
+
+    harness = _build_harness(teamlead_id=package.owner_teamlead_principal_id, claim_assignment=remember_evidence)
+    _write_private(state_root / "registry.json", _canonical_bytes(harness.registry.snapshot))
+    registry = RootFleetV2RegistryStore(state_root, expected_lock_identity=_identity(state_root / _LOCK))
+    request_socket = object()
+    peer = root.GatewaySocketPeer(17, 1000, 1000, 1, 2)
+
+    def require_teamlead(principal, selected_peer, pidfd):
+        assert (principal, selected_peer, pidfd) == (package.owner_teamlead_principal_id, peer, 12)
+
+    @contextmanager
+    def lease_order(channel, principal, *, deadline_ns):
+        assert channel is request_socket and deadline_ns == 500
+        require_teamlead(principal, peer, 12)
+        yield json.dumps({
+            "request_id": "root-worker", "repo_id": "codex-master",
+            "work_package_id": package.workpackage_id, "expected_version": package.version,
+        }).encode(), peer, 12
+
+    sessions = SimpleNamespace(lease_worker_order=lease_order, require_teamlead_origin=require_teamlead)
+    provider = root._RootWorkerUsageProvider(
+        registry, sessions, lambda: pytest.fail("unexpected Usage read"), (), harness.port.principal_id,
+    )
+    reservations = []
+
+    def issue_capacity(offer):
+        assert offer.phase == "OFFER_VALIDATED"
+        now = datetime.now(UTC)
+        return CapacityEvidence(
+            ticket_id=offer.ticket_id, resolver_offer_generation=offer.resolver_offer_generation,
+            policy_generation=offer.policy_generation, capability_binding_digest=offer.capability_binding_digest,
+            ledger_revision=offer.ledger_revision,
+            fencing_token="wrong-fence" if capacity_mode == "replayed_fence" else offer.fencing_token,
+            fence_epoch=offer.fence_epoch, provider_adapter_id=provider.adapter_id,
+            capacity_units=1, quota_units=1, cost_units=1, resource_units=1, evidence_revision=1,
+            observed_at_utc=now - timedelta(seconds=2),
+            expires_at_utc=now + timedelta(seconds=-1 if capacity_mode == "stale" else 30),
+        )
+
+    def reserve(digest, evidence):
+        assert provider._ticket.capability_binding_digest == digest
+        assert provider._ticket.fencing_token == evidence.fencing_token
+        reservations.append(evidence)
+        return None
+
+    monkeypatch.setattr(provider, "reserve_capability_atomically", reserve)
+
+    def no_effect(*_args):
+        pytest.fail("unavailable capacity reached the launcher")
+
+    def start():
+        return provider.start_worker(
+            harness.teamlead, delegable_classes=frozenset({"worker.research"}),
+            issue_capacity=issue_capacity, projection=harness.projection_port, home=harness.home_port,
+            request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority,
+            resolve=lambda _package: (resolver_evidence[0], False),
+            prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,
+        )
+
+    if capacity_mode == "missing_ledger":
+        (state_root / _LEDGER).rename(state_root / "unavailable-ledger.json")
+        with pytest.raises(WorkerSpawnLedgerStoreError, match="spawn_ledger_unavailable"):
+            start()
+        assert not (state_root / _LEDGER).exists()
+        return
+    with pytest.raises(root.DynamicWorkerCoordinatorDenied):
+        start()
+    assert _store(state_root).read().tickets[0].phase is SpawnPhase.DENIED
+    assert registry.load() == harness.registry.snapshot
+    assert len(reservations) == (1 if capacity_mode == "verified" else 0)
+    assert (provider._ticket is not None) == (capacity_mode == "verified")
+
+
 def _requested(ticket, request_id):
     return replace(
         ticket,
