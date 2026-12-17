@@ -1143,10 +1143,11 @@ def test_worktree_maintenance_run_with_incomplete_caller_coverage_never_applies(
 
 
 def test_overlapping_maintenance_cli_run_never_claims_or_changes_lifecycle(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -1169,10 +1170,11 @@ def test_overlapping_maintenance_cli_run_never_claims_or_changes_lifecycle(
 
 
 def test_project_share_failure_during_cli_run_leaves_lifecycle_unchanged(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -1191,6 +1193,7 @@ def test_project_share_failure_during_cli_run_leaves_lifecycle_unchanged(
         lambda *args, **kwargs: claims.append(args),
     )
 
+    _make_full_maintenance_due(monkeypatch)
     exit_code = server_module.main_cli(["worktree-maintenance", "run"])
 
     assert exit_code == 0
@@ -1206,13 +1209,14 @@ def test_missing_project_share_during_cli_run_is_bounded_before_claim(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     mountpoint_exists: bool,
+    registered_archive_owner: OwnerFixture,
 ) -> None:
     monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
     project_root = tmp_path / "removed-project"
     if mountpoint_exists:
         project_root.mkdir()
     monkeypatch.setattr(server_module, "repo_root", lambda: project_root)
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle"))
+    lifecycle = registered_archive_owner.store
     before = lifecycle.snapshot()
     claims = []
     monkeypatch.setattr(
@@ -3507,48 +3511,37 @@ def test_preview_uses_exact_age_and_allocated_size_thresholds(
 
 @pytest.mark.parametrize("active_field", ("active_use", "maintenance_claim"))
 def test_old_end_history_does_not_override_current_lifecycle_exclusions(
-    tmp_path: Path,
+    registered_archive_owner: OwnerFixture,
     active_field: str,
 ) -> None:
-    origin = tmp_path / "origin"
-    origin.mkdir()
-    _git(origin, "init", "-q")
-    _git(origin, "config", "user.email", "fixture@example.invalid")
-    _git(origin, "config", "user.name", "Fixture")
-    (origin / "tracked.txt").write_text("base\n")
-    _git(origin, "add", ".")
-    _git(origin, "commit", "-qm", "base")
-    source = tmp_path / "worktree"
-    _git(origin, "worktree", "add", "-qb", "fixture", str(source))
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", source.resolve(), source.resolve(), base_ref=None
-    )
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle = WorktreeLifecycleStore(HiveStateStore(tmp_path / "lifecycle-state"))
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=1)
-    assert lifecycle.last_use_ended_at(binding) == 3
+    owner = registered_archive_owner
+    binding, lifecycle = owner.binding, owner.store
+    source = binding.canonical_source_path
+    project = owner.runtime.repositories.get("repo-one")
+    lifecycle._record_created_worktree(binding, owner.attestation)
+    started = int(time.time()) - 31 * 86400
+    _finish_fixture_use(lifecycle, binding, now=started)
+    assert lifecycle.last_use_ended_at(binding) is not None
     if active_field == "active_use":
         lifecycle.begin_use(
             binding,
             principal_id="principal.fixture",
             session_id="session.active",
             assignment_id="assignment.active",
-            now=5,
+            now=started + 5,
         )
+        reason = "worktree_in_use"
     else:
-        lifecycle.claim_maintenance(binding, now=5)
+        lifecycle.claim_maintenance(binding, now=started + 5)
+        reason = "maintenance_claim_active"
 
     preview = scan_candidates(
-        (ProjectPolicy(source, (tmp_path,), tmp_path / "archive"),),
+        (ProjectPolicy(source, (source.parent,), project.project_container / ".hive" / "archives"),),
         lifecycle,
-        now=4 + 30 * 86400,
+        now=int(time.time()),
     )[0]
 
-    assert (
-        "worktree_in_use" in preview.reasons
-        or "maintenance_claim_active" in preview.reasons
-    )
+    assert reason in preview.reasons
     assert not preview.eligible
 
 
