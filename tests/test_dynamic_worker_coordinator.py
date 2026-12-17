@@ -538,7 +538,7 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
     from the_hive.dynamic_worker_start import start_reserved_worker
     from the_hive.hive.work_dispatcher import HiveWorkDispatcherError, _workpackage_payload
     from the_hive.worker_resolution_carrier import WorkerResolutionCarrierDenied
-    from the_hive.worker_spawn_ledger import SpawnDenied
+    from the_hive.worker_spawn_ledger import SpawnDenied, TeamleadWorkerOrder
 
     control, dispatcher = _task9_dispatcher(tmp_path)
     authority, _ = _real_assignment_authority(tmp_path)
@@ -551,6 +551,10 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
     )
 
     def claim(ledger, teamlead, evidence):
+        decoded = TeamleadWorkerOrder.decode(
+            b'{"request_id":"spawn-order-one","repo_id":"codex-master",'
+            b'"work_package_id":"workpackage-one","expected_version":7}'
+        )
         order = {
             "dispatcher": dispatcher,
             "authority": authority,
@@ -575,9 +579,42 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
                 "evidence": dataclasses.replace(evidence, offer_generation="stale"),
             }))
         assert len(ledger) == 0
-        ticket, carrier = ledger.claim_teamlead_assignment(**order)
+
+        def claim_order(value, resolve):
+            return ledger.claim_teamlead_order(
+                value, dispatcher=dispatcher, authority=authority, teamlead=teamlead, resolve=resolve,
+            )
+
+        def resolve(package):
+            assert package == workpackage
+            return evidence, False
+
+        def never_resolve(_package):
+            pytest.fail("unavailable WorkPackage reached the resolver")
+
+        with pytest.raises(HiveWorkDispatcherError, match="stale_leadership_workpackage"):
+            claim_order(dataclasses.replace(decoded, expected_version=1), never_resolve)
+
+        def replace_scope_during_resolution(package):
+            original = control.load_task9()
+            updated = dataclasses.replace(package, write_paths=())
+            control.replace_task9(
+                original | {"workpackages": [_workpackage_payload(updated)]},
+                expected_revision=original["revision"], now=datetime.now(UTC),
+            )
+            return resolve(package)
+
+        with pytest.raises(SpawnDenied, match="scope changed during resolution"):
+            claim_order(decoded, replace_scope_during_resolution)
+        assert len(ledger) == 0
+        current = control.load_task9()
+        control.replace_task9(
+            current | {"workpackages": [_workpackage_payload(workpackage)]},
+            expected_revision=current["revision"], now=datetime.now(UTC),
+        )
+        ticket, carrier = claim_order(decoded, resolve)
         with pytest.raises(SpawnDenied, match="request replay"):
-            ledger.claim_teamlead_assignment(**order)
+            claim_order(decoded, never_resolve)
         return ticket, carrier
 
     harness = _build_harness(
@@ -595,7 +632,7 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
             now=datetime.now(UTC),
         )
 
-    def prepare(_receipt):
+    def require_scope():
         harness.ledger.require_current_teamlead_assignment(
             _current_ticket(harness),
             dispatcher=dispatcher,
@@ -604,11 +641,15 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
             expected_version=workpackage.version,
             teamlead=harness.teamlead,
         )
+
+    def prepare(_receipt):
+        require_scope()
         return True
 
     launched = []
 
     def execute(_receipt, worker):
+        require_scope()
         launched.append(worker.principal_id)
         return True
 
@@ -625,6 +666,19 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
         assert result["status"] == "started"
         assert launched == [harness.port.principal_id]
         assert _current_ticket(harness).phase is SpawnPhase.RUNNING
+
+
+@pytest.mark.parametrize("payload", [
+    b"[]",
+    b'{"request_id":"r","repo_id":"codex-master","work_package_id":"w","expected_version":true}',
+    b'{"request_id":"r","repo_id":"codex-master","work_package_id":"w","expected_version":1,"expected_version":2}',
+    b'{"request_id":"r","repo_id":"codex-master","work_package_id":"w","expected_version":1,"model":"terra"}',
+])
+def test_worker_order_rejects_malformed_and_caller_selected_policy(payload):
+    from the_hive.worker_spawn_ledger import SpawnDenied, TeamleadWorkerOrder
+
+    with pytest.raises(SpawnDenied, match="invalid worker order"):
+        TeamleadWorkerOrder.decode(payload)
 
 
 def _current_ticket(harness: _Harness):

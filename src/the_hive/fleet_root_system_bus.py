@@ -248,19 +248,25 @@ from the_hive.fleet_v1_boot_preparation import (
     read_v1_boot_preparation,
 )
 from the_hive.fleet_v1_openai_stream_scope import allow_prequalified_v1_proxy
+from the_hive.hive.authority import AuthorityEngine
+from the_hive.hive.dispatch import WorkPackage
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES, _ExistingReadContext
+from the_hive.hive.work_dispatcher import HiveWorkDispatcher
 from the_hive.runtime_account_allocator import (
     AccountReservation, CapacityEvidence, CredentialLease, LeaseBindingReceiptV1, LeaseBindingReferenceV1,
     RuntimeAccountAllocator, ValidatedAllocationTicket,
 )
 from the_hive.worker_spawn_ledger import (
+    TEAMLEAD_WORKER_ORDER_MAX_BYTES,
     LedgerRevision,
     SpawnDenied,
     SpawnPhase,
+    TeamleadWorkerOrder,
     WorkerPermissionReceipt,
     WorkerProjectStartConfirmation,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH
+from the_hive.worker_resolution_carrier import WorkerResolutionEvidenceV2
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
@@ -3881,7 +3887,9 @@ class _RootManagedPoolSessions:
                 peer = GatewaySocketPeer(*credentials, *pidfs_identity(pidfd))
 
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
-                order = _receive_gateway_peer_packet(connection, peer, pidfd, deadline_ns, limit=4096)
+                order = _receive_gateway_peer_packet(
+                    connection, peer, pidfd, deadline_ns, limit=TEAMLEAD_WORKER_ORDER_MAX_BYTES,
+                )
                 self.require_teamlead_origin(teamlead_id, peer, pidfd)
             except (OSError, ValueError) as exc:
                 raise RootSystemBusError("root_worker_requester_unverified") from exc
@@ -4219,7 +4227,8 @@ class _RootWorkerUsageProvider(_NonTransferable):
     def start_worker(
         self, coordinator: DynamicWorkerPreStartPortV1, *,
         request_socket: socket.socket, deadline_ns: int,
-        claim_order: Callable[[bytes], tuple[object, object]],
+        dispatcher: HiveWorkDispatcher, authority: AuthorityEngine,
+        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
         prepare: Callable[[PreStartReceiptV1], object],
         launch: Callable[
             [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
@@ -4234,7 +4243,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             or coordinator.principal_id != self._principal_id
             or type(coordinator.allocator) is not RuntimeAccountAllocator
             or coordinator.allocator._provider_adapter is not self
-            or not callable(claim_order)
+            or not callable(resolve)
             or not callable(prepare)
             or not callable(launch)
             or not callable(bind_use)
@@ -4243,16 +4252,44 @@ class _RootWorkerUsageProvider(_NonTransferable):
             _fail("root_worker_project_start_unverified")
         teamlead_id = coordinator.teamlead.principal_id
         with self._sessions.lease_worker_order(request_socket, teamlead_id, deadline_ns=deadline_ns) as (
-            order, origin, origin_pidfd,
+            payload, origin, origin_pidfd,
         ):
             require_requester = partial(
                 self._sessions.require_teamlead_origin, teamlead_id, origin, origin_pidfd,
             )
-            ticket, resolution = claim_order(order)
-            require_requester()
+            order = TeamleadWorkerOrder.decode(payload)
+
+            def resolve_current(package: WorkPackage) -> tuple[WorkerResolutionEvidenceV2, bool]:
+                result = resolve(package)
+                require_requester()
+                return result
+
+            ticket, resolution = coordinator.ledger.claim_teamlead_order(
+                order, dispatcher=dispatcher, authority=authority, teamlead=coordinator.teamlead,
+                resolve=resolve_current,
+            )
+            try:
+                require_requester()
+            except (RootSystemBusError, OSError, ValueError) as exc:
+                try:
+                    coordinator.ledger.append_phase(
+                        ticket, SpawnPhase.DENIED, expected_revision=ticket.ledger_revision,
+                        expected_fence_epoch=ticket.fence_epoch, teamlead=coordinator.teamlead,
+                    )
+                except SpawnDenied:
+                    exc.add_note("worker order denial could not be confirmed")
+                raise
             reserved = coordinator.coordinate(ticket, resolution)
+
+            def require_current_order() -> None:
+                require_requester()
+                coordinator.ledger.require_current_teamlead_assignment(
+                    reserved._attempt.ticket, dispatcher=dispatcher, authority=authority,
+                    repo_id=order.repo_id, expected_version=order.expected_version, teamlead=coordinator.teamlead,
+                )
+
             return self._start_reserved_worker(
-                coordinator, reserved, origin, origin_pidfd, require_requester=require_requester,
+                coordinator, reserved, origin, origin_pidfd, require_requester=require_current_order,
                 prepare=prepare, launch=launch, bind_use=bind_use, finish_use=finish_use,
             )
 

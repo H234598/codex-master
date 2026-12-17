@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import json
 import re
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -35,6 +37,7 @@ from the_hive.worker_resume import (
 
 if TYPE_CHECKING:
     from the_hive.hive.authority import AuthorityEngine
+    from the_hive.hive.dispatch import WorkPackage
     from the_hive.hive.work_dispatcher import HiveWorkDispatcher
     from the_hive.worker_resolution_carrier import (
         WorkerResolutionCarrierV2,
@@ -43,10 +46,49 @@ if TYPE_CHECKING:
 
 _DIGEST_RE: Final = re.compile(r"^sha256:[0-9a-f]{64}$")
 _TEAMLEAD_ASSIGNMENT_PREFIX: Final = "teamlead-assignment:"
+TEAMLEAD_WORKER_ORDER_MAX_BYTES: Final = 4096
 
 
 class SpawnDenied(ValueError):
     """Raised when a spawn-ledger operation fails closed."""
+
+
+@dataclass(frozen=True, slots=True)
+class TeamleadWorkerOrder:
+    request_id: str
+    repo_id: str
+    work_package_id: str
+    expected_version: int
+
+    @classmethod
+    def decode(cls, raw: bytes) -> TeamleadWorkerOrder:
+        from the_hive.hive.dispatch import _version
+        from the_hive.hive.messages import _id
+
+        def exact_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+            fields = dict(pairs)
+            if len(pairs) != 4 or fields.keys() != {
+                "request_id", "repo_id", "work_package_id", "expected_version",
+            }:
+                raise SpawnDenied("invalid worker order fields")
+            return fields
+
+        if type(raw) is not bytes or not 1 <= len(raw) <= TEAMLEAD_WORKER_ORDER_MAX_BYTES:
+            raise SpawnDenied("invalid worker order size")
+        try:
+            fields = json.loads(raw.decode("utf-8"), object_pairs_hook=exact_fields)
+            if type(fields) is not dict:
+                raise SpawnDenied("invalid worker order fields")
+            request_id = fields["request_id"]
+            if type(request_id) is not str or re.fullmatch(r"[A-Za-z0-9._:-]{1,128}", request_id) is None:
+                raise SpawnDenied("invalid assignment request_id")
+            _version(fields["expected_version"])
+            return cls(
+                request_id, _id(fields["repo_id"], "repo"),
+                _id(fields["work_package_id"], "workpackage"), fields["expected_version"],
+            )
+        except (ValueError, RecursionError) as exc:
+            raise SpawnDenied("invalid worker order") from exc
 
 
 class _RedactedNonSerializable:
@@ -718,6 +760,39 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._insert_initial(ticket)
         return ticket
 
+    def claim_teamlead_order(
+        self, order: TeamleadWorkerOrder, *,
+        dispatcher: HiveWorkDispatcher,
+        authority: AuthorityEngine,
+        teamlead: VerifiedPrincipalV2,
+        resolve: Callable[[WorkPackage], tuple[WorkerResolutionEvidenceV2, bool]],
+    ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
+        """Resolve only a current, authorized WorkPackage, then claim it in the ledger."""
+        from the_hive.hive.authority import AuthorityEngine
+        from the_hive.hive.work_dispatcher import HiveWorkDispatcher
+
+        if (
+            type(order) is not TeamleadWorkerOrder
+            or type(dispatcher) is not HiveWorkDispatcher
+            or type(authority) is not AuthorityEngine
+            or not callable(resolve)
+        ):
+            raise SpawnDenied("invalid teamlead assignment authority")
+        teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
+        if self.read(_TEAMLEAD_ASSIGNMENT_PREFIX + order.request_id) is not None:
+            raise SpawnDenied("request replay")
+        package, topic_digest = dispatcher.authorize_worker_workpackage(
+            authority=authority, teamlead_id=teamlead.principal_id, repo_id=order.repo_id,
+            workpackage_id=order.work_package_id, expected_version=order.expected_version,
+        )
+        evidence, resume_requirement = resolve(package)
+        return self.claim_teamlead_assignment(
+            dispatcher=dispatcher, authority=authority, request_id=order.request_id,
+            repo_id=order.repo_id, work_package_id=order.work_package_id,
+            expected_version=order.expected_version, teamlead=teamlead, evidence=evidence,
+            resume_requirement=resume_requirement, resolved_topic_digest=topic_digest,
+        )
+
     def claim_teamlead_assignment(
         self,
         *,
@@ -730,6 +805,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         teamlead: VerifiedPrincipalV2,
         evidence: WorkerResolutionEvidenceV2,
         resume_requirement: bool,
+        resolved_topic_digest: str | None = None,
     ) -> tuple[WorkerSpawnTicketV2, WorkerResolutionCarrierV2]:
         """Claim a direct order after binding its WorkPackage and resolver evidence."""
         from the_hive.hive.authority import AuthorityEngine
@@ -757,6 +833,8 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             workpackage_id=work_package_id,
             expected_version=expected_version,
         )
+        if resolved_topic_digest is not None and topic_digest != resolved_topic_digest:
+            raise SpawnDenied("teamlead assignment scope changed during resolution")
         decision = evidence.decision
         decision_digest = canonical_resolution_decision_digest(decision)
         ticket = WorkerSpawnTicketV2(
@@ -805,7 +883,7 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         self._require_teamlead(ticket, teamlead)
         if (
             not ticket.request_id.startswith(_TEAMLEAD_ASSIGNMENT_PREFIX)
-            or ticket.phase is not SpawnPhase.REGISTRY_RESERVED
+            or ticket.phase not in {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
             or self.read(ticket.request_id) is not ticket
         ):
             raise SpawnDenied("teamlead assignment not reserved")

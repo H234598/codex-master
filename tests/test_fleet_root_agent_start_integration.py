@@ -2187,7 +2187,10 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
 
 
 @pytest.mark.parametrize(
-    "outcome", ("adopted", "binding_failed", "running_unconfirmed", "foreign_origin", "exited_after_reserve"),
+    "outcome", (
+        "adopted", "binding_failed", "running_unconfirmed", "foreign_origin",
+        "exited_after_claim", "exited_after_reserve", "scope_changed",
+    ),
 )
 def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_path, monkeypatch, outcome):
     from test_dynamic_worker_coordinator import _build_harness
@@ -2211,11 +2214,31 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     calls = []
     handoff = {}
     request_socket = object()
+    dispatcher, authority, package = object(), object(), object()
+    claimed = False
+    order = root.TeamleadWorkerOrder("b5-3-request", "codex-master", harness.ticket.work_package_id, 7)
+    payload = json.dumps(asdict(order)).encode()
 
-    def claim_order(order):
-        assert order == b"worker order"
-        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+    def claim_order(ledger, seen_order, *, dispatcher, authority, teamlead, resolve):
+        nonlocal claimed
+        assert ledger is harness.ledger and seen_order == order and teamlead == harness.teamlead
+        assert (dispatcher, authority) == (options["dispatcher"], options["authority"])
+        assert resolve(package) == (harness.carrier, False)
+        assert ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+        claimed = True
         return harness.ticket, harness.carrier
+
+    def require_scope(ledger, ticket, **binding):
+        assert ledger is harness.ledger and ticket is reserved._attempt.ticket
+        assert binding == dict(
+            dispatcher=dispatcher, authority=authority, repo_id=order.repo_id,
+            expected_version=order.expected_version, teamlead=harness.teamlead,
+        )
+        if outcome == "scope_changed":
+            raise root.SpawnDenied("teamlead assignment scope changed")
+
+    monkeypatch.setattr(type(harness.ledger), "claim_teamlead_order", claim_order)
+    monkeypatch.setattr(type(harness.ledger), "require_current_teamlead_assignment", require_scope)
 
     def reserve(port, ticket, resolution):
         nonlocal reserved
@@ -2229,14 +2252,18 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
 
     def require_origin(teamlead_id, seen_origin, origin_fd):
         assert (teamlead_id, seen_origin, origin_fd) == (harness.teamlead.principal_id, origin, 12)
-        if outcome == "foreign_origin" or (outcome == "exited_after_reserve" and reserved is not None):
+        if (
+            outcome == "foreign_origin"
+            or (outcome == "exited_after_claim" and claimed)
+            or (outcome == "exited_after_reserve" and reserved is not None)
+        ):
             raise root.RootSystemBusError("root_worker_requester_unverified")
 
     @contextmanager
     def lease_order(channel, teamlead_id, *, deadline_ns):
         assert channel is request_socket and deadline_ns == 500
         require_origin(teamlead_id, origin, 12)
-        yield b"worker order", origin, 12
+        yield payload, origin, 12
 
     provider._sessions = SimpleNamespace(
         _host=host, require_teamlead_origin=require_origin, lease_worker_order=lease_order,
@@ -2321,22 +2348,27 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     provider._registry = SimpleNamespace(retire_completed_worker=retire)
 
     def prepare(_receipt):
-        assert outcome != "exited_after_reserve"
+        assert outcome not in {"exited_after_reserve", "scope_changed"}
         return True
 
+    def resolve(seen_package):
+        assert seen_package is package
+        return harness.carrier, False
+
     options = dict(
-        request_socket=request_socket, deadline_ns=500, claim_order=claim_order,
+        request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority, resolve=resolve,
         prepare=prepare, launch=launch, bind_use=bind, finish_use=finish,
     )
-    if outcome == "foreign_origin":
+    if outcome in {"foreign_origin", "exited_after_claim"}:
         with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
             provider.start_worker(harness.port, **options)
-        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+        expected = harness.module.SpawnPhase.DENIED if claimed else harness.module.SpawnPhase.CLAIMED
+        assert harness.ledger.read(harness.ticket.request_id).phase is expected
         assert reserved is None
         assert not calls
         return
     result = provider.start_worker(harness.port, **options)
-    if outcome == "exited_after_reserve":
+    if outcome in {"exited_after_reserve", "scope_changed"}:
         assert result == {"status": "not_started", "reason": "dynamic_worker_prepare_failed"}
         assert not calls
         return
