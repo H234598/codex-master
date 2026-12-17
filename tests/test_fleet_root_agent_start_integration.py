@@ -2186,7 +2186,9 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             assert sessions.release(second.account_id, held)
 
 
-@pytest.mark.parametrize("outcome", ("adopted", "binding_failed", "running_unconfirmed", "foreign_origin"))
+@pytest.mark.parametrize(
+    "outcome", ("adopted", "binding_failed", "running_unconfirmed", "foreign_origin", "exited_after_reserve"),
+)
 def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_path, monkeypatch, outcome):
     from test_dynamic_worker_coordinator import _build_harness
     from the_hive import worktree_lifecycle as lifecycle
@@ -2198,22 +2200,47 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
     object.__setattr__(harness.projection_port, "project", lambda ticket, resolution, credentials: (
         harness.module.WorkerStartProjection(ticket, original(ticket, resolution, credentials), permissions)
     ))
-    reserved = harness.port.coordinate(harness.ticket, harness.carrier)
+    coordinate = type(harness.port).coordinate
+    reserved = None
     provider = object.__new__(root._RootWorkerUsageProvider)
     host = reconciled_host()
     provider._principal_id = harness.port.principal_id
     provider.adapter_id = harness.adapter.adapter_id
     monkeypatch.setattr(harness.allocator, "_provider_adapter", provider)
-    peer = root.GatewaySocketPeer(17, 1000, 1000, 1, 2)
     origin = root.GatewaySocketPeer(18, 65534, 65534, 1, 3)
     calls = []
     handoff = {}
+    request_socket = object()
+
+    def claim_order(order):
+        assert order == b"worker order"
+        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+        return harness.ticket, harness.carrier
+
+    def reserve(port, ticket, resolution):
+        nonlocal reserved
+        assert port is harness.port
+        with monkeypatch.context() as scoped:
+            scoped.setattr(harness.allocator, "_provider_adapter", harness.adapter)
+            reserved = coordinate(port, ticket, resolution)
+        return reserved
+
+    monkeypatch.setattr(type(harness.port), "coordinate", reserve)
+
     def require_origin(teamlead_id, seen_origin, origin_fd):
         assert (teamlead_id, seen_origin, origin_fd) == (harness.teamlead.principal_id, origin, 12)
-        if outcome == "foreign_origin":
+        if outcome == "foreign_origin" or (outcome == "exited_after_reserve" and reserved is not None):
             raise root.RootSystemBusError("root_worker_requester_unverified")
 
-    provider._sessions = SimpleNamespace(_host=host, require_teamlead_origin=require_origin)
+    @contextmanager
+    def lease_order(channel, teamlead_id, *, deadline_ns):
+        assert channel is request_socket and deadline_ns == 500
+        require_origin(teamlead_id, origin, 12)
+        yield b"worker order", origin, 12
+
+    provider._sessions = SimpleNamespace(
+        _host=host, require_teamlead_origin=require_origin, lease_worker_order=lease_order,
+    )
     bound_use = lifecycle.UseLease(
         "worker-use", lifecycle.WorktreeBinding("repo:1:2", tmp_path, tmp_path, 7, 8, 1),
         provider._principal_id, "worker-session", harness.ticket.work_package_id, 2, 2,
@@ -2231,9 +2258,10 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             worker, generation, pin, profile, worker.lease_binding_reference,
         ), None
 
-    def launch(selected, proof, activity):
+    def launch(selected, proof, origin_pidfd, activity):
         proof.require_current()
-        assert proof.selection is selected and proof.worker == peer
+        assert proof.selection is selected and proof.worker == origin
+        assert origin_pidfd == 12
         assert harness.port.granted_worker(reserved) == selected.principal
         calls.append("launch")
         handoff["activity"] = activity
@@ -2292,17 +2320,26 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
 
     provider._registry = SimpleNamespace(retire_completed_worker=retire)
 
-    args = (harness.port, reserved, peer)
+    def prepare(_receipt):
+        assert outcome != "exited_after_reserve"
+        return True
+
     options = dict(
-        origin=origin, origin_pidfd=12, prepare=lambda _receipt: True, launch=launch, bind_use=bind, finish_use=finish,
+        request_socket=request_socket, deadline_ns=500, claim_order=claim_order,
+        prepare=prepare, launch=launch, bind_use=bind, finish_use=finish,
     )
     if outcome == "foreign_origin":
         with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
-            provider.start_worker(*args, **options)
-        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.REGISTRY_RESERVED
+            provider.start_worker(harness.port, **options)
+        assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.CLAIMED
+        assert reserved is None
         assert not calls
         return
-    result = provider.start_worker(*args, **options)
+    result = provider.start_worker(harness.port, **options)
+    if outcome == "exited_after_reserve":
+        assert result == {"status": "not_started", "reason": "dynamic_worker_prepare_failed"}
+        assert not calls
+        return
     if outcome == "binding_failed":
         assert result["status"] == "quarantined"
         assert calls == ["launch", "bind", "closed"]
@@ -2319,6 +2356,55 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
                 assert calls == ["launch", "bind", "adopt"]
         finally:
             host.end_principal_or_agent(handoff["activity"])
+
+
+@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "oversize", "permissive", "no_passcred"))
+def test_worker_order_uses_original_socket_pidfd_and_packet_credentials(monkeypatch, mode):
+    root = system_bus
+    sessions = root._RootManagedPoolSessions(reconciled_host())
+    checked = []
+    principal = "tl-" + "7" * 32
+    real_process = root._NativePid1ProcessOperations()
+
+    def require(teamlead, peer, fd):
+        assert teamlead == principal
+        assert (peer.pid, peer.uid, peer.gid) == (os.getpid(), os.getuid(), os.getgid())
+        assert (peer.pidfs_device, peer.pidfs_inode) == root.pidfs_identity(fd)
+        real_process.require_alive(fd)
+        checked.append(fd)
+
+    monkeypatch.setattr(sessions, "require_teamlead_origin", require)
+    monkeypatch.setattr(
+        root._NativePid1ProcessOperations, "selinux_enforcing", lambda self: mode != "permissive",
+    )
+    tx, rx = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    try:
+        with tx, rx:
+            if mode != "no_passcred":
+                rx.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            if mode == "foreign_sender":
+                subprocess.run(
+                    [sys.executable, "-c", "import os,sys; os.write(int(sys.argv[1]), b'foreign order')", str(tx.fileno())],
+                    pass_fds=(tx.fileno(),), check=True,
+                )
+            else:
+                tx.send(b"x" * 4097 if mode == "oversize" else b"worker order")
+            lease = sessions.lease_worker_order(rx, principal, deadline_ns=monotonic_ns() + 1_000_000_000)
+            if mode == "authorized":
+                with lease as (payload, peer, fd):
+                    assert payload == b"worker order" and peer.pid == os.getpid()
+                    assert checked == [fd, fd]
+                    assert not os.get_inheritable(fd)
+            else:
+                with pytest.raises(root.RootSystemBusError, match="root_worker_requester_unverified"):
+                    with lease:
+                        pytest.fail("unverified Worker order admitted")
+                assert len(checked) == (0 if mode in {"permissive", "no_passcred"} else 1)
+            for fd in set(checked):
+                with pytest.raises(OSError, match="Bad file descriptor"):
+                    os.fstat(fd)
+    finally:
+        sessions.close()
 
 
 @pytest.mark.parametrize("drift", (None, "principal", "pidfd", "cgroup", "inode", "label", "peer_exited"))

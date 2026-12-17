@@ -74,6 +74,7 @@ from the_hive.dynamic_teamlead_gateway_socket import (
     _REGULAR_REQUEST_BUDGET_NS,
     _REQUEST_BUDGET_NS,
     _ROOT_START_RESERVE_NS,
+    _receive as _receive_gateway_peer_packet,
     require_gateway_socket_peer,
 )
 from the_hive.dynamic_teamlead_root_ipc import RegularModelChallenge, _MODEL_CHALLENGE
@@ -3860,6 +3861,32 @@ class _RootManagedPoolSessions:
         with self._lock:
             return not self._closing and self._reservations.get(account_id) is reservation
 
+    @contextmanager
+    def lease_worker_order(
+        self, connection: socket.socket, teamlead_id: str, *, deadline_ns: int,
+    ) -> Iterator[tuple[bytes, GatewaySocketPeer, int]]:
+        """Receive one order from the original kernel peer and hold it through launch."""
+        with ExitStack() as held:
+            try:
+                options = _ConnectedSeqpacketSocketOptions(connection, _NativePid1ProcessOperations())
+                if (
+                    options.socket_family() != socket.AF_UNIX
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
+                    or connection.getsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED) != 1
+                    or not options.selinux_enforcing()
+                ):
+                    _fail("root_worker_requester_unverified")
+                credentials = options.peer_credentials()
+                pidfd = held.enter_context(options.acquire_peer_pidfd())
+                peer = GatewaySocketPeer(*credentials, *pidfs_identity(pidfd))
+
+                self.require_teamlead_origin(teamlead_id, peer, pidfd)
+                order = _receive_gateway_peer_packet(connection, peer, pidfd, deadline_ns, limit=4096)
+                self.require_teamlead_origin(teamlead_id, peer, pidfd)
+            except (OSError, ValueError) as exc:
+                raise RootSystemBusError("root_worker_requester_unverified") from exc
+            yield order, peer, pidfd
+
     def require_teamlead_origin(self, teamlead_id: str, peer: GatewaySocketPeer, pidfd: int) -> None:
         """Bind the origin of a Worker order to the live Teamleader's native unit."""
         require_gateway_socket_peer(peer)
@@ -4190,36 +4217,63 @@ class _RootWorkerUsageProvider(_NonTransferable):
             return self._released
 
     def start_worker(
-        self, coordinator: DynamicWorkerPreStartPortV1, reserved: PreStartReceiptV1,
-        peer: GatewaySocketPeer, *,
-        origin: GatewaySocketPeer, origin_pidfd: int,
+        self, coordinator: DynamicWorkerPreStartPortV1, *,
+        request_socket: socket.socket, deadline_ns: int,
+        claim_order: Callable[[bytes], tuple[object, object]],
         prepare: Callable[[PreStartReceiptV1], object],
         launch: Callable[
-            [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, RootRuntimeActivityOwnership],
+            [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
             _RootManagedAgentSession | None,
         ],
         bind_use: Callable[[Pid1PostStart, int, int], UseLease],
         finish_use: Callable[[UseLease], WorkerUseCompletion],
     ) -> dict[str, str]:
-        """Join the B5 grant, Root launch and current lifecycle owner."""
+        """Check the order's socket before claiming or reserving any Worker resources."""
         if (
             type(coordinator) is not DynamicWorkerPreStartPortV1
             or coordinator.principal_id != self._principal_id
             or type(coordinator.allocator) is not RuntimeAccountAllocator
             or coordinator.allocator._provider_adapter is not self
+            or not callable(claim_order)
             or not callable(prepare)
             or not callable(launch)
             or not callable(bind_use)
             or not callable(finish_use)
         ):
             _fail("root_worker_project_start_unverified")
-        require_gateway_socket_peer(peer)
-        require_requester = partial(
-            self._sessions.require_teamlead_origin, coordinator.teamlead.principal_id, origin, origin_pidfd,
-        )
-        require_requester()
+        teamlead_id = coordinator.teamlead.principal_id
+        with self._sessions.lease_worker_order(request_socket, teamlead_id, deadline_ns=deadline_ns) as (
+            order, origin, origin_pidfd,
+        ):
+            require_requester = partial(
+                self._sessions.require_teamlead_origin, teamlead_id, origin, origin_pidfd,
+            )
+            ticket, resolution = claim_order(order)
+            require_requester()
+            reserved = coordinator.coordinate(ticket, resolution)
+            return self._start_reserved_worker(
+                coordinator, reserved, origin, origin_pidfd, require_requester=require_requester,
+                prepare=prepare, launch=launch, bind_use=bind_use, finish_use=finish_use,
+            )
+
+    def _start_reserved_worker(
+        self, coordinator: DynamicWorkerPreStartPortV1, reserved: PreStartReceiptV1,
+        origin: GatewaySocketPeer, origin_pidfd: int, *,
+        require_requester: Callable[[], None],
+        prepare: Callable[[PreStartReceiptV1], object],
+        launch: Callable[
+            [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],
+            _RootManagedAgentSession | None,
+        ],
+        bind_use: Callable[[Pid1PostStart, int, int], UseLease],
+        finish_use: Callable[[UseLease], WorkerUseCompletion],
+    ) -> dict[str, str]:
         recorded = Event()
         running = False
+
+        def prepare_current(bound: PreStartReceiptV1) -> object:
+            require_requester()
+            return prepare(bound)
 
         def finish_after_start(worker: FleetDynamicWorkerPrincipalV2, use: UseLease) -> WorkerUseCompletion:
             recorded.wait()
@@ -4245,9 +4299,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     worker, registry.generation, permissions,
                 ) as (selection, _):
                     proof = _ManagedWorkerStartAuthorization.from_grant(
-                        coordinator, grant, selection, peer, require_requester=require_requester,
+                        coordinator, grant, selection, origin, require_requester=require_requester,
                     )
-                    session = launch(selection, proof, activity)
+                    session = launch(selection, proof, origin_pidfd, activity)
                 if session is None:
                     return None
                 if (
@@ -4273,7 +4327,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
                         self._sessions._host.end_principal_or_agent(activity)
 
         try:
-            outcome = start_reserved_worker(coordinator, reserved, prepare=prepare, execute_project=execute_project)
+            outcome = start_reserved_worker(coordinator, reserved, prepare=prepare_current, execute_project=execute_project)
             running = outcome["status"] == "started"
             return outcome
         finally:
