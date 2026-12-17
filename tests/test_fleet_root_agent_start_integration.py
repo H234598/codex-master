@@ -2432,6 +2432,7 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         assert binding == dict(
             dispatcher=dispatcher, authority=authority, repo_id=order.repo_id,
             expected_version=order.expected_version, teamlead=harness.teamlead,
+            running=ticket.phase is harness.module.SpawnPhase.RUNNING,
         )
         if outcome == "scope_changed":
             raise root.SpawnDenied("teamlead assignment scope changed")
@@ -2558,9 +2559,15 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         )
         resources = ExitStack()
         resources.callback(calls.append, "closed")
+
+        def submit_task():
+            assert harness.ledger.read(harness.ticket.request_id).phase is harness.module.SpawnPhase.RUNNING
+            proof.require_current(running=True)
+            calls.append("submit")
+
         return root._RootManagedAgentSession(
             thread, object(), object(), 10, resources,
-            worker_cgroup_fd=11, worker_permissions=permissions,
+            worker_cgroup_fd=11, worker_permissions=permissions, submit_worker_task=submit_task,
         )
 
     def bind(_post, pidfd, group_fd):
@@ -2647,7 +2654,7 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             if outcome == "adopted":
                 assert result["status"] == "started"
                 handoff["finish"]()
-                assert calls == ["launch", "bind", "adopt", "finish", "retired"]
+                assert calls == ["launch", "bind", "adopt", "submit", "finish", "retired"]
             else:
                 assert result["status"] == "quarantined"
                 with pytest.raises(root.RootSystemBusError, match="root_agent_managed_cleanup_unconfirmed"):

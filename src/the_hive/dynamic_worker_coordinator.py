@@ -233,8 +233,10 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
             raise DynamicWorkerCoordinatorDenied("worker start registry changed")
         return True
 
-    def granted_worker(self, receipt: PreStartReceiptV1) -> FleetDynamicWorkerPrincipalV2:
-        """Project the exact Worker row from this coordinator's start grant."""
+    def granted_worker(
+        self, receipt: PreStartReceiptV1, *, running: bool = False,
+    ) -> FleetDynamicWorkerPrincipalV2:
+        """Return the exact Worker row authorized for launch or first task delivery."""
         if (
             type(receipt) is not PreStartReceiptV1
             or receipt._port_token is not self._token
@@ -242,8 +244,9 @@ class DynamicWorkerPreStartPortV1(_RedactedNonSerializable):
         ):
             raise DynamicWorkerCoordinatorDenied("worker start receipt denied")
         attempt = receipt._attempt
+        phase = SpawnPhase.RUNNING if running else SpawnPhase.START_GRANTED
         if (
-            attempt.ticket.phase is not SpawnPhase.START_GRANTED
+            attempt.ticket.phase is not phase
             or self.ledger.read(attempt.ticket.request_id) is not attempt.ticket
         ):
             raise DynamicWorkerCoordinatorDenied("worker start receipt denied")

@@ -3676,10 +3676,10 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         request_id = sha256(worker.ticket_id.encode("utf-8")).hexdigest()[:32]
         return cls(request_id, peer, selection, coordinator, start, require_requester)
 
-    def require_current(self) -> None:
+    def require_current(self, *, running: bool = False) -> None:
         self._require_requester()
         try:
-            worker = self._coordinator.granted_worker(self._start)
+            worker = self._coordinator.granted_worker(self._start, running=running)
         except DynamicWorkerCoordinatorDenied as exc:
             raise RootSystemBusError("root_worker_project_start_unverified") from exc
         if worker != self.selection.principal or self._start._attempt.project_permissions != self.selection.permissions:
@@ -4067,6 +4067,7 @@ class _RootManagedAgentSession(_NonTransferable):
     review_input: str | None = dataclass_field(default=None, repr=False)
     collect_review: Callable[[Event], None] | None = None
     collect_worker: Callable[[Event], None] | None = None
+    submit_worker_task: Callable[[], None] | None = None
     stop_failed_worker: Callable[[Pid1PostStart], None] | None = None
     confirm_worker_exit: Callable[[], None] | None = None
     worker_cgroup_fd: int | None = None
@@ -5001,14 +5002,18 @@ class _RootWorkerUsageProvider(_NonTransferable):
 
             def require_current_order() -> None:
                 require_requester()
+                current = reserved._attempt.ticket
+                running = current.phase is SpawnPhase.RUNNING
                 if native_assignment:
-                    coordinator.ledger._require_reserved_teamlead_assignment(reserved._attempt.ticket, coordinator.teamlead)
+                    coordinator.ledger._require_reserved_teamlead_assignment(
+                        current, coordinator.teamlead, running=running,
+                    )
                     if read_approval() != approval:
                         _fail("root_worker_requester_unverified")
                 else:
                     coordinator.ledger.require_current_teamlead_assignment(
-                        reserved._attempt.ticket, dispatcher=dispatcher, authority=authority,
-                        repo_id=order.repo_id, expected_version=order.expected_version, teamlead=coordinator.teamlead,
+                        current, dispatcher=dispatcher, authority=authority, repo_id=order.repo_id,
+                        expected_version=order.expected_version, teamlead=coordinator.teamlead, running=running,
                     )
 
             return self._start_reserved_worker(
@@ -5056,6 +5061,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
     ) -> dict[str, str]:
         recorded = Event()
         running = False
+        submit_task: Callable[[], None] | None = None
 
         def prepare_current(bound: PreStartReceiptV1) -> object:
             require_requester()
@@ -5077,6 +5083,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         def execute_project(
             grant: PreStartReceiptV1, worker: FleetDynamicWorkerPrincipalV2, permissions: WorkerPermissionReceipt,
         ) -> WorkerProjectStartConfirmation | None:
+            nonlocal submit_task
             account = grant._attempt.lease_binding
             registry = grant._attempt.registry_reserved
             activity = self._sessions._host.begin_principal_or_agent()
@@ -5120,10 +5127,13 @@ class _RootWorkerUsageProvider(_NonTransferable):
                         collect(cancelled)
 
                     session.collect_worker = collect_after_recording
-                return self.adopt_worker_session(
+                confirmation = self.adopt_worker_session(
                     coordinator.allocator, account.lease, account.receipt, session, activity,
                     use=use, finish=partial(finish_after_start, worker, use, finish),
                 )
+                if confirmation is not None:
+                    submit_task = session.submit_worker_task
+                return confirmation
             finally:
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
                     try:
@@ -5138,8 +5148,15 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     finally:
                         self._sessions._host.end_principal_or_agent(activity)
 
+        def submit_after_start() -> None:
+            if submit_task is not None:
+                submit_task()
+
         try:
-            outcome = start_reserved_worker(coordinator, reserved, prepare=prepare_current, execute_project=execute_project)
+            outcome = start_reserved_worker(
+                coordinator, reserved, prepare=prepare_current, execute_project=execute_project,
+                submit_project_task=submit_after_start,
+            )
             running = outcome["status"] == "started"
             return outcome
         finally:
@@ -9743,31 +9760,30 @@ def _serve_installed_regular_v1(
                     @contextmanager
                     def authorize_task() -> Iterator[None]:
                         require_gateway_owner()
-                        proof.require_current()
+                        proof.require_current(running=True)
                         _require_control2_pidfd(session.pidfd, session.process.main_process.pid)
                         yield
 
                     credentials = (
                         session.process.main_process.pid, session.process.agent_uid, session.process.agent_gid,
                     )
-                    try:
+                    accepted = None
+
+                    def submit_task() -> None:
+                        nonlocal accepted
                         accepted = submit_managed_worker_turn(
                             session.stream, credentials, session.thread, approval.package.objective,
                             deadline_ns=expires, cancelled=sessions._cancel_reviews, authorize=authorize_task,
                         )
-                    except BaseException as error:
-                        if session.stop_failed_worker is not None:
-                            try:
-                                session.stop_failed_worker(session.process)
-                            except Exception:
-                                error.add_note("Stopping the failed Worker invocation could not be confirmed")
-                        session.close()
-                        raise
+
                     def collect_worker(cancelled: Event) -> None:
+                        if accepted is None:
+                            _fail("root_worker_project_start_unverified")
                         wait_managed_worker_turn(
                             session.stream, credentials, session.thread.thread_id, accepted, cancelled=cancelled,
                         )
 
+                    session.submit_worker_task = submit_task
                     session.collect_worker = collect_worker
                     return session
 

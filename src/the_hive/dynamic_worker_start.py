@@ -234,6 +234,7 @@ def start_reserved_worker(
         [PreStartReceiptV1, FleetDynamicWorkerPrincipalV2, WorkerPermissionReceipt],
         WorkerProjectStartConfirmation | None,
     ] | None = None,
+    submit_project_task: Callable[[], None] | None = None,
 ) -> dict[str, str]:
     """Run the launcher and require confirmation before recording a running Worker.
 
@@ -245,6 +246,7 @@ def start_reserved_worker(
         type(pre_start) is not DynamicWorkerPreStartPortV1
         or not callable(prepare)
         or (execute is not None and not callable(execute))
+        or (submit_project_task is not None and not callable(submit_project_task))
     ):
         return _DynamicWorkerStartResult("denied", "dynamic_worker_start_port_denied").to_public()
     denial = pre_start.claim_start(receipt)
@@ -265,13 +267,20 @@ def start_reserved_worker(
         confirmation = execute_project(bound, worker, project)
         return type(confirmation) is WorkerProjectStartConfirmation
 
+    def record_running(bound: PreStartReceiptV1) -> bool:
+        if not pre_start.advance_start(bound, SpawnPhase.RUNNING, confirmation=confirmation):
+            return False
+        if project is not None and submit_project_task is not None:
+            submit_project_task()
+        return True
+
     return dynamic_worker_start(
         _DynamicWorkerStartB5Port(
             pre_start_port=pre_start,
             receipt=receipt,
             prepare=prepare if has_launcher else (lambda _bound: False),
             record_start_granted=lambda bound: pre_start.advance_start(bound, SpawnPhase.START_GRANTED),
-            record_running=lambda bound: pre_start.advance_start(bound, SpawnPhase.RUNNING, confirmation=confirmation),
+            record_running=record_running,
             compensate_not_started=lambda bound, _error: compensate_dynamic_worker_not_started(
                 pre_start, bound, claimed_start=True,
             ),

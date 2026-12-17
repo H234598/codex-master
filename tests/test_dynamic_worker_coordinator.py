@@ -917,7 +917,8 @@ def test_worker_start_uses_only_the_permission_receipt_persisted_for_its_reserva
         harness.port.granted_project_permissions(receipt)
 
 
-def test_registered_project_permissions_are_applied_only_after_worker_start_grant(tmp_path, monkeypatch):
+@pytest.mark.parametrize("failure", (None, "journal", "submission"))
+def test_registered_project_permissions_are_applied_only_after_worker_start_grant(tmp_path, monkeypatch, failure):
     from lifecycle_owner_fixture import create_owner_fixture
     from the_hive import fleet_worker_project_permissions as permissions
     from the_hive.dynamic_worker_start import start_reserved_worker
@@ -992,12 +993,38 @@ def test_registered_project_permissions_are_applied_only_after_worker_start_gran
                         worker.principal_id, worker.lease_binding_reference, approved,
                     )
 
+                submitted = []
+
+                def send_task():
+                    assert _current_ticket(harness).phase is SpawnPhase.RUNNING
+                    assert harness.port.granted_worker(start, running=True).principal_id == principal
+                    with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
+                        harness.port.granted_worker(start)
+                    submitted.append(True)
+                    if failure == "submission":
+                        raise OSError("Native did not confirm task submission")
+
+                if failure == "journal":
+                    advance = type(harness.port).advance_start
+
+                    def fail_running(port, receipt, phase, **kwargs):
+                        if phase is SpawnPhase.RUNNING:
+                            raise OSError("running journal unavailable")
+                        return advance(port, receipt, phase, **kwargs)
+
+                    monkeypatch.setattr(type(harness.port), "advance_start", fail_running)
+
                 result = start_reserved_worker(
                     harness.port, start, prepare=lambda _receipt: True,
-                    execute_project=execute_project,
+                    execute_project=execute_project, submit_project_task=send_task,
                 )
-                assert result["status"] == "started"
-                assert _current_ticket(harness).phase is SpawnPhase.RUNNING
+                assert submitted == ([] if failure == "journal" else [True])
+                if failure is None:
+                    assert result["status"] == "started"
+                    assert _current_ticket(harness).phase is SpawnPhase.RUNNING
+                else:
+                    assert result["status"] == "quarantined"
+                    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
     finally:
         fixture.close()
 

@@ -889,14 +889,15 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         repo_id: str,
         expected_version: int,
         teamlead: VerifiedPrincipalV2,
+        running: bool = False,
     ) -> None:
-        """Recheck the direct order before granting the reserved Worker a start."""
+        """Recheck the direct order at launch or before sending the running Worker its task."""
         from the_hive.hive.authority import AuthorityEngine
         from the_hive.hive.work_dispatcher import HiveWorkDispatcher
 
         if type(dispatcher) is not HiveWorkDispatcher or type(authority) is not AuthorityEngine:
             raise SpawnDenied("invalid teamlead assignment authority")
-        self._require_reserved_teamlead_assignment(ticket, teamlead)
+        self._require_reserved_teamlead_assignment(ticket, teamlead, running=running)
         _, topic_digest = dispatcher.authorize_worker_workpackage(
             authority=authority,
             teamlead_id=teamlead.principal_id,
@@ -907,7 +908,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
         if topic_digest != ticket.topic_digest:
             raise SpawnDenied("teamlead assignment scope changed")
 
-    def _require_reserved_teamlead_assignment(self, ticket: WorkerSpawnTicketV2, teamlead: VerifiedPrincipalV2) -> None:
+    def _require_reserved_teamlead_assignment(
+        self, ticket: WorkerSpawnTicketV2, teamlead: VerifiedPrincipalV2, *, running: bool = False,
+    ) -> None:
         ticket = self._require_ticket_value(ticket)
         teamlead = self._require_principal(teamlead, PrincipalRole.TEAMLEADER, "teamlead")
         self._require_teamlead(ticket, teamlead)
@@ -917,7 +920,9 @@ class WorkerSpawnLedger(ResumeTransactionPort):
             or ticket.requester_authority_digest != ticket.authorized_teamlead_authority_digest
             or ticket.claimed_by_principal_id != ticket.authorized_teamlead_id
             or ticket.source_resume_capsule_digest is not None
-            or ticket.phase not in {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
+            or ticket.phase not in (
+                {SpawnPhase.RUNNING} if running else {SpawnPhase.REGISTRY_RESERVED, SpawnPhase.START_GRANTED}
+            )
             or self.read(ticket.request_id) is not ticket
         ):
             raise SpawnDenied("teamlead assignment not reserved")
