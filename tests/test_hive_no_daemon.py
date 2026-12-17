@@ -367,6 +367,7 @@ def test_direct_wrapper_enforces_retired_model_policy(
         ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"),
         ("--profile=allowed",),
         ("-c", 'model="gpt-6.2-sol"'),
+        ("--version",),
     ):
         allowed = subprocess.run(
             [str(wrapper), *args],

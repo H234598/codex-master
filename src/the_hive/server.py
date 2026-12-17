@@ -10418,7 +10418,9 @@ def _require_direct_codex_model_allowed(
     home_fd: int, config: Mapping[str, Any], args: Sequence[str]
 ) -> None:
     """Reject retired selectors before executing a directly invoked Hive wrapper."""
-    overrides: list[str | None] = []
+    if len(args) == 1 and args[0] in {"--help", "-h", "--version", "-V"}:
+        return
+    overrides: list[str] = []
     profile = config.get("profile")
     for key, value in _direct_codex_model_options(args):
         if key == "config":
@@ -10430,12 +10432,12 @@ def _require_direct_codex_model_allowed(
             profile = value
         else:
             overrides.append(value)
-    if not overrides:
-        model = config.get("model")
-        if profile is not None:
-            model = _direct_codex_profile(home_fd, config, profile).get("model", model)
-        overrides.append(model)
-    for selector in overrides:
+    default_model = config.get("model")
+    if not overrides and profile is not None:
+        default_model = _direct_codex_profile(home_fd, config, profile).get(
+            "model", default_model
+        )
+    for selector in overrides or [default_model]:
         if selector is not None and not isinstance(selector, str):
             raise AgentError("managed_codex_model_config_invalid")
         if is_disallowed_model(selector):
