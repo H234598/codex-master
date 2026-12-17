@@ -1,8 +1,12 @@
 ---
 # These assertions express pytest expectations, not production access controls.
-# Skip only B101 in this exact test module; all other Bandit checks
+# Skip only B101 in these exact test modules; all other Bandit checks
 # remain active.
 assert_used:
   skips:
     - tests/test_runtime_lifecycle_service.py
     - ./tests/test_runtime_lifecycle_service.py
+    - tests/test_fleet_root_agent_start_integration.py
+    - ./tests/test_fleet_root_agent_start_integration.py
+    - tests/test_fleet_root_system_bus.py
+    - ./tests/test_fleet_root_system_bus.py

@@ -474,16 +474,33 @@ def plugin_evidence(config: str, catalog: str, version: str) -> dict:
     if not version.startswith("qlty "):
         raise ValueError("qlty_version_missing")
     active_drivers = {entry["name"]: entry.get("drivers", ["ALL"]) for entry in entries}
-    formatters = sorted(
-        [name, driver_name]
+    enabled_drivers = [
+        (name, driver_name, driver)
         for name, definition in supported.items()
         if name in enabled
         for driver_name, driver in (definition.get("drivers") or {}).items()
+        if "ALL" in active_drivers[name] or driver_name in active_drivers[name]
+    ]
+    formatters = sorted(
+        [name, driver_name]
+        for name, driver_name, driver in enabled_drivers
         if driver.get("driver_type") == "formatter"
-        and ("ALL" in active_drivers[name] or driver_name in active_drivers[name])
+    )
+    check_formatters = sorted(
+        formatters
+        + [
+            [name, driver_name]
+            for name, driver_name, driver in enabled_drivers
+            # Qlty emits an empty base entry when only versioned drivers run.
+            if driver.get("driver_type") != "formatter"
+            and driver.get("script") == ""
+            and (variants := driver.get("version"))
+            and all(variant.get("driver_type") == "formatter" for variant in variants)
+        ]
     )
     return {
         "formatters": formatters,
+        "check_formatters": check_formatters,
         "supported": sorted(supported),
         "enabled": sorted(enabled),
         "hidden": sorted(hidden),
@@ -855,7 +872,7 @@ def precommit(
                         ):
                             if (
                                 [document.get("pluginName"), document.get("driverName")]
-                                not in before_plugins["formatters"]
+                                not in before_plugins["check_formatters"]
                                 or check_tmp_fd is None
                                 or check_tmp_identity is None
                             ):

@@ -191,15 +191,13 @@ def test_runtime_image_probe_time_contract_composes_each_bounded_phase() -> None
     """A complete image probe has a named total budget, never a 10-s wrapper."""
 
     assert hourly_probe_module.RUNTIME_IMAGE_PROBE_PHASE_TIMEOUTS == (
-        ("direct_mcp", 10.0),
+        ("direct_mcp", 30.0),
         ("direct_mcp_cleanup", 0.5),
-        ("hive_status", 45.0),
-        ("hive_status_cleanup", 0.5),
-        ("hive_doctor", 45.0),
-        ("hive_doctor_cleanup", 0.5),
-        ("startup_and_publish", 5.0),
+        ("hive_status", 90.0),
+        ("hive_status_cleanup", 4.0),
+        ("startup_and_publish", 25.0),
     )
-    assert hourly_probe_module.RUNTIME_IMAGE_PROBE_TOTAL_TIMEOUT_SECONDS == 106.5
+    assert hourly_probe_module.RUNTIME_IMAGE_PROBE_TOTAL_TIMEOUT_SECONDS == 149.5
 
 
 def green_probe(checked_at: str) -> dict[str, object]:
@@ -314,43 +312,80 @@ def service_probe(checked_at: str) -> dict[str, object]:
     value = green_probe(checked_at)
     value["schema_version"] = 4
     value["checks"] = {
-        "runtime_layout": True, "hive_runtime": False, "hive_doctor": False,
+        "runtime_layout": True,
+        "hive_runtime": False,
+        "hive_doctor": False,
     }
     value["service_checks"] = {
-        name: True for name in (
-            "runtime_surface", "configuration", "repository", "principals", "state", "usage"
+        name: True
+        for name in (
+            "runtime_surface",
+            "configuration",
+            "repository",
+            "principals",
+            "state",
+            "usage",
         )
     }
     value["service_alarm"] = dict(value["alarm"])
     value["alarm"] = {
-        **value["alarm"], "status": "active", "reason_codes": ["hive_doctor", "hive_runtime"]
+        **value["alarm"],
+        "status": "active",
+        "reason_codes": ["hive_doctor", "hive_runtime"],
     }
     return value
 
 
-@pytest.mark.parametrize("raw", ('{"value":1,"value":2}', '{"value":NaN}', '{"value":Infinity}', '{"value":-Infinity}'))
+@pytest.mark.parametrize(
+    "raw",
+    (
+        '{"value":1,"value":2}',
+        '{"value":NaN}',
+        '{"value":Infinity}',
+        '{"value":-Infinity}',
+    ),
+)
 def test_health_v4_json_decoder_rejects_duplicate_members_and_nonfinite_numbers(raw):
     with pytest.raises(ValueError):
         hourly_probe_module._strict_json_loads(raw)
-    assert hourly_probe_module._strict_json_loads('{"value":[1,2]}') == {"value": [1, 2]}
+    assert hourly_probe_module._strict_json_loads('{"value":[1,2]}') == {
+        "value": [1, 2]
+    }
 
 
-@pytest.mark.parametrize("producer,key,value", (
-    ("runtime_status", "ok", 1),
-    ("runtime_status", "unexpected", True),
-    ("hive_status", "mutation_performed", True),
-    ("hive_status", "unexpected", True),
-    ("hive_doctor", "healthy", True),
-))
+@pytest.mark.parametrize(
+    "producer,key,value",
+    (
+        ("runtime_status", "ok", 1),
+        ("runtime_status", "unexpected", True),
+        ("hive_status", "mutation_performed", True),
+        ("hive_status", "unexpected", True),
+        ("hive_doctor", "healthy", True),
+    ),
+)
 def test_health_v4_rejects_malformed_or_incoherent_producers_without_forging_usage(
     tmp_path, monkeypatch, producer, key, value
 ):
-    values = {"runtime_status": green_runtime_status(), "hive_status": service_hive_runtime(),
-        "hive_doctor": service_hive_doctor()}
+    values = {
+        "runtime_status": green_runtime_status(),
+        "hive_status": service_hive_runtime(),
+        "hive_doctor": service_hive_doctor(),
+    }
     values[producer][key] = value
-    monkeypatch.setattr(hourly_probe_module, "runtime_status", lambda **_kwargs: values["runtime_status"])
-    record = run_probe(layout=runtime_layout(tmp_path), state_directory=tmp_path / "state", now=lambda: NOW,
-        runner=lambda _command, *arguments: (values["hive_status" if arguments[-1] == "status" else "hive_doctor"], True))
+    monkeypatch.setattr(
+        hourly_probe_module,
+        "runtime_status",
+        lambda **_kwargs: values["runtime_status"],
+    )
+    record = run_probe(
+        layout=runtime_layout(tmp_path),
+        state_directory=tmp_path / "state",
+        now=lambda: NOW,
+        runner=lambda _command, *arguments: (
+            values["hive_status" if arguments[-1] == "status" else "hive_doctor"],
+            True,
+        ),
+    )
     assert valid_probe_record(record)
     assert probe_spawn_gate(record, now=NOW)["allowed"] is False
     if producer == "runtime_status":
@@ -359,7 +394,10 @@ def test_health_v4_rejects_malformed_or_incoherent_producers_without_forging_usa
             "runtime_status_red" if key == "ok" else "command_output_invalid"
         )
         assert record["service_checks"]["usage"] is True
-        assert record["service_checks"]["runtime_surface"] is record["checks"]["runtime_layout"]
+        assert (
+            record["service_checks"]["runtime_surface"]
+            is record["checks"]["runtime_layout"]
+        )
         assert record["service_checks"]["runtime_surface"] is (key != "ok")
     elif key == "mutation_performed":
         assert record["service_checks"]["state"] is False
@@ -376,20 +414,38 @@ def test_health_v4_gate_rejects_broken_service_cross_bindings(mismatch):
     elif mismatch == "surface":
         record["service_checks"]["runtime_surface"] = False
     elif mismatch == "owner":
-        record["service_alarm"]["owner"] = {**record["service_alarm"]["owner"], "principal_id": "other-queen"}
+        record["service_alarm"]["owner"] = {
+            **record["service_alarm"]["owner"],
+            "principal_id": "other-queen",
+        }
     else:
         record["schema_version"] = True
     assert not valid_probe_record(record)
     assert probe_spawn_gate(record, now=NOW)["allowed"] is False
 
 
-def test_health_v4_product_authority_is_not_a_service_readiness_grant(tmp_path, monkeypatch):
+def test_health_v4_product_authority_is_not_a_service_readiness_grant(
+    tmp_path, monkeypatch
+):
     hive = green_hive_runtime()
-    doctor = {key: value for key, value in hive.items() if key not in {"schema_version", "counts", "authority"}}
+    doctor = {
+        key: value
+        for key, value in hive.items()
+        if key not in {"schema_version", "counts", "authority"}
+    }
     doctor["healthy"] = True
-    monkeypatch.setattr(hourly_probe_module, "runtime_status", lambda **_kwargs: green_runtime_status())
-    record = run_probe(layout=runtime_layout(tmp_path), state_directory=tmp_path / "state", now=lambda: NOW,
-        runner=lambda _command, *arguments: (hive if arguments[-1] == "status" else doctor, True))
+    monkeypatch.setattr(
+        hourly_probe_module, "runtime_status", lambda **_kwargs: green_runtime_status()
+    )
+    record = run_probe(
+        layout=runtime_layout(tmp_path),
+        state_directory=tmp_path / "state",
+        now=lambda: NOW,
+        runner=lambda _command, *arguments: (
+            hive if arguments[-1] == "status" else doctor,
+            True,
+        ),
+    )
     assert valid_probe_record(record)
     assert all(record["commands"].values()) and all(record["checks"].values())
     assert record["service_checks"]["configuration"] is False
@@ -607,7 +663,9 @@ def test_spawn_gate_accepts_only_a_fresh_complete_service_green_v4_record() -> N
     fresh = service_probe(NOW.isoformat())
     assert probe_spawn_gate(fresh, now=NOW)["allowed"] is True
     assert probe_spawn_gate(green_probe(NOW.isoformat()), now=NOW) == {
-        "allowed": False, "reason_code": "probe_schema_legacy", "raw_output": "not_returned"
+        "allowed": False,
+        "reason_code": "probe_schema_legacy",
+        "raw_output": "not_returned",
     }
     assert probe_spawn_gate({"checks": {}}, now=NOW)["reason_code"] == "probe_ambiguous"
     assert (
@@ -629,18 +687,32 @@ def test_spawn_gate_accepts_only_a_fresh_complete_service_green_v4_record() -> N
         is False
     )
     stale = NOW.replace(hour=0).isoformat()
-    assert probe_spawn_gate(service_probe(stale), now=NOW)["reason_code"] == "probe_stale"
+    assert (
+        probe_spawn_gate(service_probe(stale), now=NOW)["reason_code"] == "probe_stale"
+    )
     assert MAX_PROBE_AGE_SECONDS == 4 * 60 * 60
 
 
 @pytest.mark.parametrize(
     ("readiness_reason", "freshness", "other_failure", "age", "expected"),
     (
-        ("model_capability_missing", "fresh", False, 0, "probe_model_evidence_required"),
+        (
+            "model_capability_missing",
+            "fresh",
+            False,
+            0,
+            "probe_model_evidence_required",
+        ),
         ("model_capability_stale", "stale", False, 0, "probe_model_evidence_required"),
         ("model_capability_missing", "fresh", True, 0, "probe_red"),
         ("pool_authority_missing", "fresh", False, 0, "probe_red"),
-        ("model_capability_missing", "fresh", False, MAX_PROBE_AGE_SECONDS + 1, "probe_stale"),
+        (
+            "model_capability_missing",
+            "fresh",
+            False,
+            MAX_PROBE_AGE_SECONDS + 1,
+            "probe_stale",
+        ),
     ),
 )
 def test_spawn_gate_reports_only_current_model_evidence_block(
@@ -649,7 +721,10 @@ def test_spawn_gate_reports_only_current_model_evidence_block(
     record = service_probe((NOW - timedelta(seconds=age)).isoformat())
     readiness = record["global_pilot_readiness"]
     readiness.update(
-        pilot="blocked", freshness=freshness, candidate_count=0, reason_codes=[readiness_reason]
+        pilot="blocked",
+        freshness=freshness,
+        candidate_count=0,
+        reason_codes=[readiness_reason],
     )
     checks = record["service_checks"]
     checks["usage"] = False
@@ -662,7 +737,9 @@ def test_spawn_gate_reports_only_current_model_evidence_block(
 
     assert valid_probe_record(record)
     assert probe_spawn_gate(record, now=NOW) == {
-        "allowed": False, "reason_code": expected, "raw_output": "not_returned"
+        "allowed": False,
+        "reason_code": expected,
+        "raw_output": "not_returned",
     }
 
 
@@ -780,7 +857,9 @@ def test_run_probe_persists_only_one_schema_v4_health_record(
     assert result["schema_version"] == 4
     assert valid_probe_record(result)
     assert result["checks"] == {
-        "runtime_layout": True, "hive_runtime": False, "hive_doctor": False
+        "runtime_layout": True,
+        "hive_runtime": False,
+        "hive_doctor": False,
     }
     assert all(result["service_checks"].values())
     assert calls == [("hive", "status"), ("hive", "doctor")]
@@ -890,7 +969,10 @@ def test_run_probe_keeps_the_paired_hive_diagnostic_in_the_bound_sandbox(
     assert bounded_commands == [
         (
             (
-                str(release_root), generation, layout.manifest_digest, "hive",
+                str(release_root),
+                generation,
+                layout.manifest_digest,
+                "hive",
                 "hourly-status-pair",
             ),
             "hive_status",
@@ -923,11 +1005,17 @@ def test_run_probe_pins_one_usage_generation_across_status_and_doctor(
         return {**doctor, "global_pilot_readiness": rollover}, True
 
     monkeypatch.setattr(hourly_probe_module, "_run_json", bounded)
-    monkeypatch.setattr(hourly_probe_module, "_current_release_binding",
-                        lambda active: (layout, release_root, generation))
-    monkeypatch.setattr(hourly_probe_module, "runtime_status",
-                        lambda **kwargs: green_runtime_status())
-    result = run_probe(layout=layout, state_directory=tmp_path / "state", now=lambda: NOW)
+    monkeypatch.setattr(
+        hourly_probe_module,
+        "_current_release_binding",
+        lambda active: (layout, release_root, generation),
+    )
+    monkeypatch.setattr(
+        hourly_probe_module, "runtime_status", lambda **kwargs: green_runtime_status()
+    )
+    result = run_probe(
+        layout=layout, state_directory=tmp_path / "state", now=lambda: NOW
+    )
 
     assert all(result["service_checks"].values())
     assert result["global_pilot_readiness"] == hive["global_pilot_readiness"]
@@ -951,14 +1039,18 @@ def test_bound_hourly_status_pair_keeps_the_no_network_runner_profile(tmp_path):
     argv = (str(entry), str(release), generation, digest, "hive", "hourly-status-pair")
     diagnosed = _bound_read_only_hive_diagnostic(argv, layout)
     isolated = _systemd_run_arguments(
-        argv, cwd=root, environment={"XDG_RUNTIME_DIR": "/run/user/1000"},
-        manager_runtime="10000us", unit="test.service",
+        argv,
+        cwd=root,
+        environment={"XDG_RUNTIME_DIR": "/run/user/1000"},
+        manager_runtime="10000us",
+        unit="test.service",
         read_only_hive_diagnostic=diagnosed,
     )
 
     assert "--property=NoNewPrivileges=yes" in isolated
-    assert any(arg.startswith("--property=SystemCallFilter=~@network-io")
-               for arg in isolated)
+    assert any(
+        arg.startswith("--property=SystemCallFilter=~@network-io") for arg in isolated
+    )
     assert not _bound_read_only_hive_diagnostic((*argv, "--extra"), layout)
     assert not _bound_read_only_hive_diagnostic(
         (*argv[:3], "sha256:" + "c" * 64, *argv[4:]), layout
@@ -976,15 +1068,27 @@ def test_hourly_pair_reads_the_canonical_producer_once_without_trusting_injectio
     projection = service_hive_runtime()
     expected = projection["global_pilot_readiness"]
     readiness = GlobalPilotReadinessV1(
-        pilot=expected["pilot"], generation_id=expected["generation_id"],
-        freshness=expected["freshness"], candidate_count=expected["candidate_count"],
+        pilot=expected["pilot"],
+        generation_id=expected["generation_id"],
+        freshness=expected["freshness"],
+        candidate_count=expected["candidate_count"],
         reason_codes=tuple(expected["reason_codes"]),
     )
     evidence = HiveRuntimeEvidence(
-        **{key: projection[key] for key in (
-            "schema_version", "mode", "config_digest", "catalog_digest",
-            "repository", "principal", "authority", "state", "pilot",
-        )},
+        **{
+            key: projection[key]
+            for key in (
+                "schema_version",
+                "mode",
+                "config_digest",
+                "catalog_digest",
+                "repository",
+                "principal",
+                "authority",
+                "state",
+                "pilot",
+            )
+        },
         reason_codes=tuple(projection["reason_codes"]),
         repository_count=projection["counts"]["repositories"],
         principal_count=projection["counts"]["principals"],
@@ -1045,7 +1149,7 @@ def test_run_probe_emits_the_named_direct_mcp_timeout_limit(
 
     assert result["checks"]["runtime_layout"] is False
     assert capsys.readouterr().err == (
-        "runtime_image_probe_phase_timeout phase=direct_mcp limit_seconds=10\n"
+        "runtime_image_probe_phase_timeout phase=direct_mcp limit_seconds=30\n"
     )
 
 
@@ -1060,7 +1164,7 @@ def test_bounded_hive_diagnostic_names_the_timed_out_phase(
     monkeypatch.setattr(hourly_probe_module, "run_bounded", timed_out)
 
     result = hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     )
 
     assert result == (
@@ -1078,7 +1182,7 @@ def test_bounded_hive_diagnostic_names_the_timed_out_phase(
     )
     assert hourly_probe_module._valid_diagnostic(result[2], command_ready=False) is True
     assert capsys.readouterr().err == (
-        "runtime_image_probe_phase_timeout phase=hive_doctor limit_seconds=45\n"
+        "runtime_image_probe_phase_timeout phase=hive_status limit_seconds=90\n"
     )
 
 
@@ -1106,7 +1210,7 @@ def test_bounded_hive_diagnostic_publishes_only_fixed_preexec_stage_codes(
     monkeypatch.setattr(hourly_probe_module, "run_bounded", unavailable)
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == (
         {},
         False,
@@ -1135,7 +1239,7 @@ def test_bounded_hive_diagnostic_rejects_an_unlisted_failure_detail(
     monkeypatch.setattr(hourly_probe_module, "run_bounded", unavailable)
 
     _value, ready, diagnostic = hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     )
 
     assert ready is False
@@ -1191,7 +1295,7 @@ def test_bounded_hive_diagnostic_persists_a_safe_command_cause(
     )
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == ({}, False, expected)
 
 
@@ -1212,7 +1316,7 @@ def test_successful_hive_json_with_stderr_is_redacted_and_fails_closed(
     )
 
     assert hourly_probe_module._run_json(
-        layout, layout.mcp_entrypoint, "hive", "doctor", phase="hive_doctor"
+        layout, layout.mcp_entrypoint, "hive", "hourly-status-pair", phase="hive_status"
     ) == (
         {},
         False,
@@ -1501,7 +1605,9 @@ def test_hourly_probe_direct_entrypoint_runs_without_an_argument(
     assert json.loads(capsys.readouterr().out) == {
         "checks": service_probe(NOW.isoformat())["checks"],
         "service_checks": service_probe(NOW.isoformat())["service_checks"],
-        "global_pilot_readiness": green_probe(NOW.isoformat())["global_pilot_readiness"],
+        "global_pilot_readiness": green_probe(NOW.isoformat())[
+            "global_pilot_readiness"
+        ],
     }
 
 
@@ -1540,7 +1646,9 @@ def test_hourly_probe_direct_entrypoint_explains_a_red_result(
     payload = service_probe(NOW.isoformat())
     payload["service_checks"]["configuration"] = False
     payload["service_alarm"] = {
-        **payload["service_alarm"], "status": "active", "reason_codes": ["configuration"]
+        **payload["service_alarm"],
+        "status": "active",
+        "reason_codes": ["configuration"],
     }
     monkeypatch.setattr(
         hourly_probe_module,
@@ -1556,6 +1664,31 @@ def test_hourly_probe_direct_entrypoint_explains_a_red_result(
         "global_pilot_readiness": payload["global_pilot_readiness"],
     }
     assert captured.err == "hive_hourly_probe_red failed_service_checks=configuration\n"
+
+
+def test_hourly_probe_reports_deferred_model_evidence_without_opening_the_spawn_gate(
+    monkeypatch,
+    capsys,
+) -> None:
+    record = service_probe(NOW.isoformat())
+    record["global_pilot_readiness"].update(
+        pilot="blocked",
+        candidate_count=0,
+        reason_codes=["model_capability_missing"],
+    )
+    record["service_checks"]["usage"] = False
+    record["service_alarm"].update(status="active", reason_codes=["usage"])
+    monkeypatch.setattr(hourly_probe_module, "run_probe", lambda: record)
+
+    assert hourly_probe_module.main([]) == 1
+    captured = capsys.readouterr()
+    assert captured.err == "hive_hourly_probe_waiting_for_model_evidence\n"
+    assert json.loads(captured.out)["service_checks"]["usage"] is False
+    assert probe_spawn_gate(record, now=NOW) == {
+        "allowed": False,
+        "reason_code": "probe_model_evidence_required",
+        "raw_output": "not_returned",
+    }
 
 
 def test_red_probe_publishes_a_hive_wide_alarm_for_the_repository_queen(
@@ -1690,7 +1823,9 @@ def test_a_service_green_probe_keeps_authority_alarm_and_clears_service_alarm(
     state_file = state_directory / "hive-hourly-health.json"
     assert read_probe_gate(state_file=state_file, now=NOW)["allowed"] is True
     assert (
-        json.loads(state_file.read_text(encoding="utf-8"))["service_alarm"]["reason_codes"]
+        json.loads(state_file.read_text(encoding="utf-8"))["service_alarm"][
+            "reason_codes"
+        ]
         == []
     )
 

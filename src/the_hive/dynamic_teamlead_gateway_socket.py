@@ -27,7 +27,9 @@ _MODEL_REQUEST = b"\x02\x04"
 _MODEL_READY = b"\x02\x05"
 _MODEL_UNAVAILABLE = b"\x02\x06"
 _REQUEST_BUDGET_NS = 120_000_000_000
-_REGULAR_REQUEST_BUDGET_NS = 180_000_000_000
+# A cold start waits for the bounded probe, the owner's 270-second
+# publication, the health check and the reserved PID 1 launch.
+_REGULAR_REQUEST_BUDGET_NS = 540_000_000_000
 _ROOT_START_RESERVE_NS = 60_000_000_000
 
 
@@ -133,8 +135,12 @@ def _socket_lease(channel: socket.socket, deadline_ns: int) -> Iterator[None]:
 
 
 def _receive(
-    channel: socket.socket, peer: GatewaySocketPeer, pidfd: int, deadline_ns: int,
-    *, limit: int = 2,
+    channel: socket.socket,
+    peer: GatewaySocketPeer,
+    pidfd: int,
+    deadline_ns: int,
+    *,
+    limit: int = 2,
 ) -> bytes:
     _wait(channel, pidfd, select.POLLIN, deadline_ns)
     data, messages, flags, _ = channel.recvmsg(
@@ -207,13 +213,17 @@ class _GatewayExchange:
             _wait(self._channel, self._pidfd, select.POLLOUT, self._deadline_ns)
             request_id = self._send_authorization(self._deadline_ns)
         limit = 2 if self._prepare_regular is None else 2 + _MODEL_CHALLENGE_LIMIT
-        reply = _receive(self._channel, self._peer, self._pidfd, self._deadline_ns, limit=limit)
+        reply = _receive(
+            self._channel, self._peer, self._pidfd, self._deadline_ns, limit=limit
+        )
         if self._prepare_regular is not None and reply.startswith(_MODEL_REQUEST):
             challenge = RegularModelChallenge.decode(reply[2:])
             if challenge.request_id != request_id:
                 _fail()
             try:
-                self._prepare_regular(challenge, self._deadline_ns - _ROOT_START_RESERVE_NS)
+                self._prepare_regular(
+                    challenge, self._deadline_ns - _ROOT_START_RESERVE_NS
+                )
             except (OSError, ValueError):
                 response = _MODEL_UNAVAILABLE
             else:
@@ -245,7 +255,13 @@ def lease_gateway_socket_start_control(
         _fail()
     with _socket_lease(channel, deadline_ns), _peer_lease(peer) as pidfd:
         exchange = _GatewayExchange(
-            channel, peer, pidfd, deadline_ns, prepare, send_authorization, prepare_regular,
+            channel,
+            peer,
+            pidfd,
+            deadline_ns,
+            prepare,
+            send_authorization,
+            prepare_regular,
         )
         try:
             yield SystemBusDynamicTeamleadStartControl(exchange)
