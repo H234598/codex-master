@@ -7,6 +7,7 @@ import os
 import secrets
 import signal
 import subprocess
+import time
 from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -17,14 +18,12 @@ from unittest.mock import Mock, patch
 import pytest
 
 from the_hive import server
-from the_hive.hive.state import HiveStateStore
 from the_hive.resource_cgroup import PreparedAgentScope
 from the_hive import runtime_process
 from the_hive.worktree_lifecycle import (
     G5ScopeBindingEvidence,
     RuntimeEndEvidence,
     WorktreeLifecycleError,
-    WorktreeLifecycleStore,
 )
 from the_hive.fleet_registry import (
     AgentDescriptor,
@@ -48,6 +47,7 @@ from the_hive.usage_snapshot import (
     ModelInvocabilityV1,
     UsageEvidenceV2,
 )
+from lifecycle_owner_fixture import create_owner_fixture
 
 
 @pytest.fixture(autouse=True)
@@ -3506,101 +3506,84 @@ def test_headless_write_assignment_binds_attestation_before_claim_and_passes_wor
     )
 
 
-@pytest.mark.parametrize("managed_project", [False, True])
-def test_worktree_create_registers_public_attestation_without_path_leak(
-    tmp_path: Path, monkeypatch, managed_project: bool
-) -> None:
-    repository = tmp_path / ("repo" if managed_project else "repository")
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
+@pytest.fixture
+def registered_headless_project(tmp_path: Path, monkeypatch):
+    owner = create_owner_fixture(tmp_path / "owner")
+    runtime = owner.runtime
+    lifecycle = owner.store
+    project = runtime.repositories.get(owner.config.repositories[0]["repo_id"])
+    repository = project.local_root
+    scope_store = server.HeadlessWriteScopeStore(
+        tmp_path / "scope-state", storage_registry=runtime.repositories,
     )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    scope_store = server.HeadlessWriteScopeStore(tmp_path / "state")
-    lifecycle_store = WorktreeLifecycleStore(
-        HiveStateStore(tmp_path / "lifecycle-state")
+    gate = server.ResourceGateRuntime(
+        state=runtime.state,
+        expected_boot_id=server.read_current_resource_boot_id(),
+        now_utc=lambda: datetime.now(timezone.utc),
+        monotonic_ns=time.monotonic_ns,
+        cgroup_profile=None,
+        cgroup_adapter=None,
+        hive_runtime=runtime,
     )
     monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
     monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
     monkeypatch.setattr(server, "repo_root", lambda: repository)
+    monkeypatch.setattr(server, "STATE_ROOT", tmp_path / "server-state")
     monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
     monkeypatch.setattr(
-        server, "_worktree_lifecycle_store", lambda: lifecycle_store, raising=False
+        server, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
     )
+    monkeypatch.setattr(
+        server, "_maintenance_repository_registry",
+        lambda: (runtime.repositories, (project,)),
+    )
+    monkeypatch.chdir(repository)
+    try:
+        with owner.bindings(), server._resource_gate_runtime_scope(gate):
+            yield SimpleNamespace(
+                repo_id=project.repo_id,
+                repository=repository,
+                worktrees=project.project_container / ".hive" / "worktrees",
+                lifecycle=lifecycle,
+                scope_store=scope_store,
+            )
+    finally:
+        owner.close()
 
-    if managed_project:
-        managed_root = tmp_path / ".hive" / "worktrees"
-        managed_root.mkdir(parents=True)
-        monkeypatch.setattr(
-            server, "_agent_worktree_location", lambda: (repository, managed_root)
-        )
-        result = server.worktree_create_for_agent("d1")
-    else:
-        result = server.worktree_create_for_agent(
+
+def test_worktree_create_rejects_legacy_unregistered_location(
+    registered_headless_project,
+) -> None:
+    project = registered_headless_project
+    with pytest.raises(server.AgentError, match="stay inside the registered collection"):
+        server.worktree_create_for_agent(
             "d1", path=".codex-master-worktrees/agent-d1"
         )
+    assert not (project.repository / ".codex-master-worktrees").exists()
 
+
+def test_worktree_create_registers_public_attestation_without_path_leak(
+    registered_headless_project,
+) -> None:
+    project = registered_headless_project
+    result = server.worktree_create_for_agent("d1")
     assert result["write_scope"]["state"] == "available"
     attestation_id = result["write_scope"]["attestation_id"]
-    assert result["path_kind"] == ("project_relative" if managed_project else "repo_relative")
-    assert str(repository) not in repr(result)
-    attestation = scope_store.read(attestation_id)
+    assert result["path_kind"] == "project_relative"
+    assert str(project.repository) not in repr(result)
+    attestation = project.scope_store.read(attestation_id)
     assert attestation.agent_id == "d1"
-    if managed_project:
-        assert attestation.worktree_path.parent == managed_root
-        assert server.worktree_status(result["path"])["path_state"] == "set"
-    else:
-        assert attestation.worktree_path.name == "agent-d1"
-    binding = lifecycle_store.binding_for_source(attestation.worktree_path)
+    assert attestation.worktree_path.parent == project.worktrees
+    assert server.worktree_status(result["path"], repository_id=project.repo_id)["path_state"] == "set"
+    binding = project.lifecycle.binding_for_source(attestation.worktree_path)
     assert binding is not None
 
 
 def test_worktree_create_rejects_success_without_git_metadata(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, registered_headless_project
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
     real_run_command = server.run_command
-    scope_store = Mock()
-    target = repository / ".codex-master-worktrees" / "agent-d1"
+    target = registered_headless_project.worktrees / "agent-d1"
 
     def fake_run_command(
         args: list[str], **kwargs: object
@@ -3612,26 +3595,20 @@ def test_worktree_create_rejects_success_without_git_metadata(
             return subprocess.CompletedProcess(args, 0, "", "")
         return real_run_command(args, **kwargs)
 
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
     monkeypatch.setattr(server, "run_command", fake_run_command)
-    monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
 
     with pytest.raises(server.AgentError, match="headless_attestation_invalid"):
-        server.worktree_create_for_agent("d1", path=".codex-master-worktrees/agent-d1")
+        server.worktree_create_for_agent("d1", path="agent-d1")
 
     assert not target.exists()
 
 
 def test_worktree_create_rejects_target_swap_after_git_operation(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, registered_headless_project
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
     outside = tmp_path / "outside"
     outside.mkdir()
-    target = repository / ".codex-master-worktrees" / "agent-d1"
+    target = registered_headless_project.worktrees / "agent-d1"
     calls: list[list[str]] = []
 
     def fake_run_command(
@@ -3643,9 +3620,6 @@ def test_worktree_create_rejects_target_swap_after_git_operation(
             target.symlink_to(outside, target_is_directory=True)
         return subprocess.CompletedProcess(args, 0, "", "")
 
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
     monkeypatch.setattr(server, "run_command", fake_run_command)
     recovery_root = tmp_path / "state"
     monkeypatch.setattr(server, "STATE_ROOT", recovery_root)
@@ -3653,7 +3627,7 @@ def test_worktree_create_rejects_target_swap_after_git_operation(
     with pytest.raises(
         server.AgentError, match="headless_attestation_rollback_incomplete"
     ):
-        server.worktree_create_for_agent("d1", path=".codex-master-worktrees/agent-d1")
+        server.worktree_create_for_agent("d1", path="agent-d1")
 
     assert any(call[:3] == ["git", "worktree", "add"] for call in calls)
     assert not any(
@@ -3665,43 +3639,18 @@ def test_worktree_create_rejects_target_swap_after_git_operation(
 
 
 def test_worktree_create_rolls_back_own_worktree_when_attestation_fails(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, registered_headless_project
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
+    repository = registered_headless_project.repository
+    monkeypatch.setattr(
+        registered_headless_project.scope_store, "create", Mock(side_effect=server.HeadlessWriteScopeFailure(
+            "headless_attestation_invalid", "attestation failed", "retry"
+        )),
     )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    scope_store = Mock()
-    scope_store.create.side_effect = server.HeadlessWriteScopeFailure(
-        "headless_attestation_invalid", "attestation failed", "retry"
-    )
-    target = repository / ".codex-master-worktrees" / "agent-d1"
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
-    monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
+    target = registered_headless_project.worktrees / "agent-d1"
 
     with pytest.raises(server.AgentError, match="headless_attestation_invalid"):
-        server.worktree_create_for_agent("d1", path=".codex-master-worktrees/agent-d1")
+        server.worktree_create_for_agent("d1", path="agent-d1")
 
     assert not target.exists()
     worktrees = subprocess.run(
@@ -3715,37 +3664,16 @@ def test_worktree_create_rolls_back_own_worktree_when_attestation_fails(
 
 
 def test_worktree_create_surfaces_registration_rollback_failure(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, registered_headless_project
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    scope_store = Mock()
-    scope_store.create.side_effect = server.HeadlessWriteScopeFailure(
-        "headless_attestation_invalid", "attestation failed", "retry"
+    repository = registered_headless_project.repository
+    monkeypatch.setattr(
+        registered_headless_project.scope_store, "create", Mock(side_effect=server.HeadlessWriteScopeFailure(
+            "headless_attestation_invalid", "attestation failed", "retry"
+        )),
     )
     real_run_command = server.run_command
-    target = repository / ".codex-master-worktrees" / "agent-d1"
+    target = registered_headless_project.worktrees / "agent-d1"
 
     def fail_rollback(
         args: list[str], **kwargs: object
@@ -3754,18 +3682,14 @@ def test_worktree_create_surfaces_registration_rollback_failure(
             return subprocess.CompletedProcess(args, 91, "", "rollback failed")
         return real_run_command(args, **kwargs)
 
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
     monkeypatch.setattr(server, "run_command", fail_rollback)
-    monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
     recovery_root = tmp_path / "state"
     monkeypatch.setattr(server, "STATE_ROOT", recovery_root)
 
     with pytest.raises(
         server.AgentError, match="headless_attestation_rollback_incomplete"
     ):
-        server.worktree_create_for_agent("d1", path=".codex-master-worktrees/agent-d1")
+        server.worktree_create_for_agent("d1", path="agent-d1")
 
     recovery_dir = recovery_root / "headless-write-scope-rollback"
     records = list(recovery_dir.iterdir())
@@ -3841,41 +3765,19 @@ def test_rollback_resume_maps_rmdir_failure_and_retries(
 
 @pytest.mark.parametrize("rollback_fault", ["fstat", "identity"])
 def test_worktree_create_surfaces_rollback_identity_failure(
-    tmp_path: Path, monkeypatch, rollback_fault: str
+    tmp_path: Path, monkeypatch, registered_headless_project, rollback_fault: str
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    scope_store = Mock()
-    scope_store.create.side_effect = server.HeadlessWriteScopeFailure(
-        "headless_attestation_invalid", "attestation failed", "retry"
+    monkeypatch.setattr(
+        registered_headless_project.scope_store, "create", Mock(side_effect=server.HeadlessWriteScopeFailure(
+            "headless_attestation_invalid", "attestation failed", "retry"
+        )),
     )
     real_run_command = server.run_command
     original_fstat = server.os.fstat
     unrelated_fd = server.os.open(os.devnull, os.O_RDONLY)
     unrelated_stat = original_fstat(unrelated_fd)
     registered = False
-    target_path = repository / ".codex-master-worktrees" / "agent-d1"
+    target_path = registered_headless_project.worktrees / "agent-d1"
     opened_worktree_fds: dict[int, tuple[int, int]] = {}
     faulted_fds: list[int] = []
 
@@ -3913,11 +3815,7 @@ def test_worktree_create_surfaces_rollback_identity_failure(
             return foreign
         return info
 
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
     monkeypatch.setattr(server, "run_command", mark_registered)
-    monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
     monkeypatch.setattr(server.os, "open", track_open)
     monkeypatch.setattr(server.os, "fstat", fault_fstat)
 
@@ -3926,7 +3824,7 @@ def test_worktree_create_surfaces_rollback_identity_failure(
             server.AgentError, match="headless_attestation_rollback_incomplete"
         ):
             server.worktree_create_for_agent(
-                "d1", path=".codex-master-worktrees/agent-d1"
+                "d1", path="agent-d1"
             )
         assert opened_worktree_fds
         assert faulted_fds
@@ -3981,31 +3879,8 @@ def test_rollback_recovery_never_targets_repository_root(
 
 
 def test_worktree_create_rolls_back_when_add_registers_then_returns_error(
-    tmp_path: Path, monkeypatch
+    tmp_path: Path, monkeypatch, registered_headless_project
 ) -> None:
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
     real_run_command = server.run_command
     calls: list[list[str]] = []
     add_registered = False
@@ -4023,13 +3898,10 @@ def test_worktree_create_rolls_back_when_add_registers_then_returns_error(
             )
         return real_run_command(args, **kwargs)
 
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
     monkeypatch.setattr(server, "run_command", register_then_fail)
 
-    with pytest.raises(server.AgentError):
-        server.worktree_create_for_agent("d1", path=".codex-master-worktrees/agent-d1")
+    with pytest.raises(server.AgentError, match="git worktree add failed"):
+        server.worktree_create_for_agent("d1", path="agent-d1")
 
     assert add_registered is True
     assert any(call[:4] == ["git", "worktree", "remove", "--force"] for call in calls)
@@ -4338,37 +4210,13 @@ def test_headless_write_runner_rejects_parent_path_swap_after_revalidation(
 
 @pytest.mark.parametrize("scenario", ["normal", "claim", "swapped_attestation"])
 def test_headless_write_worktree_create_assign_runner_integration(
-    monkeypatch, tmp_path: Path, scenario: str
+    monkeypatch, tmp_path: Path, scenario: str, registered_headless_project,
 ) -> None:
     maintenance_claim = scenario == "claim"
     swap_attestation = scenario == "swapped_attestation"
-    repository = tmp_path / "repository"
-    repository.mkdir()
-    for args in (
-        ("git", "init", "--quiet"),
-        ("git", "config", "user.email", "test@example.invalid"),
-        ("git", "config", "user.name", "Headless Test"),
-    ):
-        subprocess.run(args, cwd=repository, check=True, capture_output=True, text=True)
-    (repository / "README.md").write_text("baseline\n", encoding="utf-8")
-    subprocess.run(
-        ("git", "add", "README.md"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    subprocess.run(
-        ("git", "commit", "--quiet", "-m", "baseline"),
-        cwd=repository,
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    scope_store = server.HeadlessWriteScopeStore(tmp_path / "state")
-    lifecycle_store = WorktreeLifecycleStore(
-        HiveStateStore(tmp_path / "lifecycle-state")
-    )
+    repository = registered_headless_project.repository
+    scope_store = registered_headless_project.scope_store
+    lifecycle_store = registered_headless_project.lifecycle
     descriptor = SimpleNamespace(
         model="gemini-3-flash-preview",
         account_id="gemini-project",
@@ -4400,13 +4248,6 @@ def test_headless_write_worktree_create_assign_runner_integration(
         cancelled=False,
     )
     marker: dict[str, object] = {"state": "ready"}
-    monkeypatch.setattr(server, "require_fleet_recovery_ready", lambda *_args: None)
-    monkeypatch.setattr(server, "repo_root", lambda: repository)
-    monkeypatch.setattr(server, "canonical_agent_id", lambda value: value)
-    monkeypatch.setattr(server, "_headless_write_scope_store", lambda: scope_store)
-    monkeypatch.setattr(
-        server, "_worktree_lifecycle_store", lambda: lifecycle_store, raising=False
-    )
     monkeypatch.setattr(server, "_headless_descriptor", lambda _agent: descriptor)
     monkeypatch.setattr(server, "_gemini_headless_gate", lambda _agent: dict(gate))
     monkeypatch.setattr(
@@ -4457,9 +4298,7 @@ def test_headless_write_worktree_create_assign_runner_integration(
         lambda *_args: SimpleNamespace(agents={"d1": descriptor}),
     )
     monkeypatch.setattr(server, "build_runner_plan", lambda *_args: plan)
-    created = server.worktree_create_for_agent(
-        "d1", path=".codex-master-worktrees/agent-d1"
-    )
+    created = server.worktree_create_for_agent("d1", path="agent-d1")
     if maintenance_claim:
         binding = lifecycle_store.binding_for_source(
             scope_store.read(created["write_scope"]["attestation_id"]).worktree_path
@@ -4576,13 +4415,13 @@ def test_headless_write_worktree_create_assign_runner_integration(
                 prior_binding = scope_store.bind(
                     agent_id,
                     repository,
-                    ["src/file.py"],
+                    ["baseline.txt"],
                     assignment_id="intervening-assignment",
                     provider_generation=4,
                 )
                 scope_store.finalize(prior_binding)
                 second_worktree = (
-                    repository / ".codex-master-worktrees" / "agent-d1-second"
+                    registered_headless_project.worktrees / "agent-d1-second"
                 )
                 subprocess.run(
                     (
@@ -4624,8 +4463,8 @@ def test_headless_write_worktree_create_assign_runner_integration(
                 "d1",
                 role="arbeitsbiene",
                 task="fix",
-                scope=["src"],
-                write_paths=["src/file.py"],
+                scope=["baseline.txt"],
+                write_paths=["baseline.txt"],
                 timeout_seconds=5,
             )
         assert swapped
@@ -4648,8 +4487,8 @@ def test_headless_write_worktree_create_assign_runner_integration(
                 "d1",
                 role="arbeitsbiene",
                 task="fix",
-                scope=["src"],
-                write_paths=["src/file.py"],
+                scope=["baseline.txt"],
+                write_paths=["baseline.txt"],
                 timeout_seconds=5,
             )
         attestation = scope_store.read(created["write_scope"]["attestation_id"])
@@ -4661,8 +4500,8 @@ def test_headless_write_worktree_create_assign_runner_integration(
         "d1",
         role="arbeitsbiene",
         task="fix",
-        scope=["src"],
-        write_paths=["src/file.py"],
+        scope=["baseline.txt"],
+        write_paths=["baseline.txt"],
         timeout_seconds=5,
     )
 
@@ -4706,15 +4545,6 @@ def test_headless_write_worktree_create_assign_runner_integration(
                     "tool_input": {"task": "must not trust payload cwd", "model": "gpt-6-luna"},
                 }
             )
-        server.record_native_agent_event(
-            {
-                "hook_event_name": "SubagentStart",
-                "session_id": "parent-native",
-                "agent_id": "child-native",
-                "agent_type": "worker",
-            },
-            now=1002.0,
-        )
         with server.native_hook_source_context():
             resume_result = server.activate_native_agent_resume(
                 {
@@ -4726,8 +4556,8 @@ def test_headless_write_worktree_create_assign_runner_integration(
                 },
                 now=1003.0,
             )
-    assert spawn_result["allowed"] is True
-    assert resume_result["allowed"] is True
+    assert spawn_result["error_code"] == "native_reasoning_unattested"
+    assert resume_result["error_code"] == "native_reasoning_unattested"
     active_uses = lifecycle_store.snapshot().active_uses
     assert len(active_uses) == 1
     assert active_uses[0].principal_id == "d1"
