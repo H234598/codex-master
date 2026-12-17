@@ -146,6 +146,13 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
                     assert not os.get_inheritable(held_fd)
                 with pytest.raises(OSError, match="Bad file descriptor"):
                     os.fstat(held_fd)
+                wire.send_worker_project_prepared(receiver, b"prepared", deadline_ns=deadline)
+                assert wire.receive_worker_project_prepared(sender, owner_fd, deadline_ns=deadline) == b"prepared"
+                receiver.sendmsg([b"unauthorized descriptor"], [
+                    (socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", owner_fd)),
+                ])
+                with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
+                    wire.receive_worker_project_prepared(sender, owner_fd, deadline_ns=deadline)
             else:
                 with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"), handoff:
                     pytest.fail("unverified handoff reached the privileged owner")
@@ -155,6 +162,7 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
 
 @pytest.mark.parametrize("drift", (None, "lease_revision", "principal"))
 def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_root, monkeypatch, drift):
+    from the_hive import fleet_root_system_bus as root
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerProjectHandoffError
     from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, WorktreeLifecycleStore, _current_process_identity
 
@@ -187,12 +195,26 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
 
     monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
     monkeypatch.setattr(fleet_v1_boot_owner, "prepare_installed_worker_start", prepare)
+    replied = []
+
+    def encode(request, unit, project):
+        assert (request, unit, project) == (order, "unit", "project")
+        return b"prepared"
+
+    def send_reply(connection, raw, *, deadline_ns):
+        assert (connection, raw, deadline_ns) == (channel, b"prepared", 100)
+        replied.append(raw)
+
+    monkeypatch.setattr(root, "_encode_worker_project_prepared", encode)
+    monkeypatch.setattr(fleet_v1_boot_owner, "send_worker_project_prepared", send_reply)
     args = (channel, 1, 2, 3, "registry", "manager", approval, "home", "permissions", b"plan", lifecycle, b"release")
     if drift is None:
         assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
+        assert replied == [b"prepared"]
     else:
         with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
             fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
+        assert not replied
 
 
 @pytest.mark.parametrize("capacity_mode", ("verified", "stale", "replayed_fence", "missing_ledger"))
@@ -779,7 +801,7 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
 
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_installed_worker_slot_overlay", publish_overlay)
     monkeypatch.setattr(root._Pid1BootManager, "unit_state", lambda _self, *args: unit_state(*args))
-    monkeypatch.setattr(root, "_qualify_pid1_unit_view", verify_view)
+    monkeypatch.setattr(root, "_read_privileged_pid1_unit_view", verify_view)
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_worker_project_views", publish_project)
     args = (7, 8, 9, registry, manager, binding, home, lease, receipt, b"permission plan", lifecycle, b"archive")
     if drift is None:

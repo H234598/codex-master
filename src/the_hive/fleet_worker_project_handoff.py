@@ -11,7 +11,7 @@ import select
 import socket
 from struct import Struct, iter_unpack
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live, _wait
+from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live, _send, _wait
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.fleet_home_broker_seqpacket import _ConnectedSeqpacketSocketOptions, _SeqpacketEnforcementOperations
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
@@ -136,6 +136,28 @@ def _require_project_owner_peer(connection: socket.socket) -> None:
     context = connection.getsockopt(socket.SOL_SOCKET, socket.SO_PEERSEC, _PEERSEC_LIMIT)
     if context.rstrip(b"\0") != _OWNER_PEER_CONTEXT:
         raise WorkerProjectHandoffError("worker_project_owner_unverified")
+
+
+def send_worker_project_prepared(connection: socket.socket, payload: bytes, *, deadline_ns: int) -> None:
+    if not 1 <= len(payload) <= _MAX_REQUEST_BYTES:
+        raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+    with _hold_socket_peer_pidfd(connection) as broker_pidfd:
+        _send(connection, broker_pidfd, payload, deadline_ns)
+
+
+def receive_worker_project_prepared(
+    connection: socket.socket, receiver_pidfd: int, *, deadline_ns: int,
+) -> bytes:
+    _require_project_owner_peer(connection)
+    with _hold_socket_peer_pidfd(connection) as owner_pidfd:
+        if pidfs_identity(owner_pidfd) != pidfs_identity(receiver_pidfd):
+            raise WorkerProjectHandoffError("worker_project_owner_unverified")
+        _wait(connection, owner_pidfd, select.POLLIN, deadline_ns)
+        raw, controls, flags, _ = connection.recvmsg(_MAX_REQUEST_BYTES, 0, socket.MSG_DONTWAIT)
+        if not raw or controls or flags & (socket.MSG_TRUNC | socket.MSG_CTRUNC):
+            raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+        _require_live(owner_pidfd)
+        return raw
 
 
 def require_worker_project_socket_file(path: Path) -> None:

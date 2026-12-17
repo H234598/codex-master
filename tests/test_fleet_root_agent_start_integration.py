@@ -2297,17 +2297,35 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         assert harness.port.granted_worker(reserved) == selected.principal
         receiver = object()
         forwarded = []
+        binding = PendingStartBinding(
+            None, selected.registry_generation, bound_use.principal_id, None, None, "prepared", 0, 0, None, None,
+        )
+        runner_units = object()
+        prepared = object()
 
         def send(channel, lease, owner_fd, receiver_fd, *, deadline_ns):
             assert (channel, lease, owner_fd, receiver_fd, deadline_ns) == (receiver, bound_use, 41, 42, 500)
             forwarded.append(lease)
 
+        def receive(channel, receiver_fd, *, deadline_ns):
+            assert (channel, receiver_fd, deadline_ns) == (receiver, 42, 500)
+            return b"prepared for this lease"
+
+        def bind_prepared(raw, lease, pending, selected_host, selected_runner):
+            assert (raw, lease, pending, selected_host, selected_runner) == (
+                b"prepared for this lease", bound_use, binding, host, runner_units,
+            )
+            return prepared
+
         with monkeypatch.context() as scoped:
             scoped.setattr(root, "send_worker_project_handoff", send)
+            scoped.setattr(root, "receive_worker_project_prepared", receive)
+            scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)
+            options = dict(binding=binding, host=host, runner_units=runner_units, deadline_ns=500)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
-                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, deadline_ns=500)
+                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, **options)
             assert not forwarded
-            proof.handoff_project(receiver, bound_use, 41, 42, deadline_ns=500)
+            assert proof.handoff_project(receiver, bound_use, 41, 42, **options) is prepared
             assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity

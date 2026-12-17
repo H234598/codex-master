@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from concurrent.futures import Future, ThreadPoolExecutor
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
-from dataclasses import dataclass, replace, field as dataclass_field
+from dataclasses import asdict, dataclass, replace, field as dataclass_field
 from datetime import UTC, datetime, timedelta
 import ctypes
 from enum import Enum
@@ -275,7 +275,11 @@ from the_hive.worker_spawn_ledger import (
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
-from the_hive.fleet_worker_project_handoff import send_worker_project_handoff
+from the_hive.fleet_worker_project_handoff import (
+    WorkerProjectHandoff,
+    receive_worker_project_prepared,
+    send_worker_project_handoff,
+)
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
@@ -1404,6 +1408,16 @@ class _Pid1UnitViewAttestation:
 
 
 @dataclass(frozen=True, slots=True)
+class _PrivilegedPid1UnitView:
+    """PID1 file evidence that can be bound to the broker's own runner authority."""
+
+    boot_id: str
+    release_sha256: str
+    profile: _Pid1UnitFileProfile
+    file_identities: tuple[tuple[int, int], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class _Pid1VerifiedUnitFiles:
     release: ControlReleaseSpecV2
     profile: _Pid1UnitFileProfile
@@ -1673,11 +1687,9 @@ def _inspect_pid1_unit_files(
     return root_identity, tuple(files), boot_id
 
 
-def _qualify_pid1_unit_view(
+def _read_privileged_pid1_unit_view(
     *,
     pid1_root_fd: int,
-    host: FleetRootRuntimeHost,
-    runner_units: RootHostParticipantBinding,
     release: ControlReleaseSpecV2,
     release_manifest: bytes,
     expected_manifest_sha256: str,
@@ -1687,7 +1699,7 @@ def _qualify_pid1_unit_view(
     observed_fragment_path: str,
     observed_drop_in_paths: tuple[str, ...],
     deadline_ns: int,
-) -> _Pid1UnitViewAttestation:
+) -> _PrivilegedPid1UnitView:
     """Verify one unit view for the privileged install or boot owner.
 
     The caller retains its independently pinned PID1 root FD. The manifest
@@ -1696,7 +1708,6 @@ def _qualify_pid1_unit_view(
     this target unit. This helper verifies the files in the supplied view.
     """
     _pid1_now(deadline_ns)
-    generation = _pid1_runner_binding(host, runner_units)
     if (
         type(release) is not ControlReleaseSpecV2
         or type(release_manifest) is not bytes
@@ -1773,15 +1784,94 @@ def _qualify_pid1_unit_view(
         raise
     except Exception:
         _fail("pid1_unit_file_read_failed")
-    if _pid1_runner_binding(host, runner_units) != generation:
-        _fail("pid1_runner_binding_invalid")
     _pid1_now(deadline_ns)
     if boot_id is None:
         _fail("pid1_unit_view_boot_invalid")
     identities = tuple((stamp[0], stamp[1]) for stamp in files)
     if not _valid_pid1_unit_view_file_identities(identities, 1 + len(profile.drop_ins)):
         _fail("pid1_unit_view_invalid")
-    return _Pid1UnitViewAttestation(boot_id, release, runner_units, profile, identities)
+    return _PrivilegedPid1UnitView(boot_id, expected_manifest_sha256, profile, identities)
+
+
+def _qualify_pid1_unit_view(
+    *,
+    pid1_root_fd: int,
+    host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+    release: ControlReleaseSpecV2,
+    release_manifest: bytes,
+    expected_manifest_sha256: str,
+    systemd_units_payload: bytes,
+    mcs_pair: str,
+    approved_host_drop_ins: tuple[_Pid1UnitFileSpec, ...],
+    observed_fragment_path: str,
+    observed_drop_in_paths: tuple[str, ...],
+    deadline_ns: int,
+) -> _Pid1UnitViewAttestation:
+    _pid1_now(deadline_ns)
+    generation = _pid1_runner_binding(host, runner_units)
+    view = _read_privileged_pid1_unit_view(
+        pid1_root_fd=pid1_root_fd, release=release, release_manifest=release_manifest,
+        expected_manifest_sha256=expected_manifest_sha256, systemd_units_payload=systemd_units_payload,
+        mcs_pair=mcs_pair, approved_host_drop_ins=approved_host_drop_ins,
+        observed_fragment_path=observed_fragment_path, observed_drop_in_paths=observed_drop_in_paths,
+        deadline_ns=deadline_ns,
+    )
+    if _pid1_runner_binding(host, runner_units) != generation:
+        _fail("pid1_runner_binding_invalid")
+    _pid1_now(deadline_ns)
+    return _Pid1UnitViewAttestation(view.boot_id, release, runner_units, view.profile, view.file_identities)
+
+
+def _encode_worker_project_prepared(
+    request: WorkerProjectHandoff, view: _PrivilegedPid1UnitView, project: DirectoryIdentity,
+) -> bytes:
+    return json.dumps(
+        {"request": asdict(request), "view": asdict(view), "project": asdict(project)},
+        sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode("utf-8")
+
+
+def _bind_worker_project_prepared(
+    raw: bytes, lease: UseLease, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+    runner_units: RootHostParticipantBinding,
+) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
+    request = WorkerProjectHandoff.from_lease(lease)
+    try:
+        fields = json.loads(raw.decode("utf-8"))
+        raw_view = fields["view"]
+        raw_profile = raw_view["profile"]
+        profile = _Pid1UnitFileProfile(
+            raw_profile["unit_name"], raw_profile["systemd_units_archive_sha256"],
+            _Pid1UnitFileSpec(**raw_profile["fragment"]),
+            tuple(_Pid1UnitFileSpec(**item) for item in raw_profile["drop_ins"]),
+        )
+        view = _PrivilegedPid1UnitView(
+            raw_view["boot_id"], raw_view["release_sha256"], profile,
+            tuple(tuple(identity) for identity in raw_view["file_identities"]),
+        )
+        project = DirectoryIdentity(**fields["project"])
+        if (
+            _encode_worker_project_prepared(request, view, project) != raw
+            or view.boot_id != _control2_boot_id()
+            or view.release_sha256 != sha256(encode_control_release_v2(binding.release)).hexdigest()
+            or lease.principal_id != binding.logical_principal_id
+            or any(type(value) is not int for value in (project.dev, project.ino, project.mode))
+            or (project.dev, project.ino) != (lease.binding.device, lease.binding.inode)
+            or not 0 <= project.mode <= 0o177777
+            or not stat.S_ISDIR(project.mode)
+            or not _valid_pid1_unit_view_file_identities(view.file_identities, 1 + len(profile.drop_ins))
+        ):
+            raise ValueError
+    except (ValueError, KeyError, TypeError, RecursionError) as exc:
+        raise RootSystemBusError("root_worker_project_preparation_unverified") from exc
+    unit = agent_unit_name_for_mcs(binding.identity.mcs_pair)
+    _validate_pid1_unit_file_profile(binding.release, unit, profile)
+    overlay = _worker_openai_drop_in_path(unit)
+    if tuple(spec.path for spec in profile.drop_ins) not in ((overlay,), (_FEDORA_SERVICE_DROP_IN, overlay)):
+        _fail("pid1_worker_openai_overlay_unverified")
+    _pid1_runner_binding(host, runner_units)
+    return _Pid1UnitViewAttestation(view.boot_id, binding.release, runner_units, profile, view.file_identities), project
 
 
 @dataclass(frozen=True, slots=True)
@@ -3524,13 +3614,17 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
 
     def handoff_project(
         self, connection: socket.socket, lease: UseLease, owner_pidfd: int,
-        receiver_pidfd: int, *, deadline_ns: int,
-    ) -> None:
-        """Forward a pending project only while this Worker still holds its start grant."""
+        receiver_pidfd: int, *, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+        runner_units: RootHostParticipantBinding, deadline_ns: int,
+    ) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
+        """Return the privileged preparation bound to the current local start grant."""
         self.require_current()
         if (
             type(lease) is not UseLease
+            or type(binding) is not PendingStartBinding
             or lease.principal_id != self.selection.principal.principal_id
+            or binding.logical_principal_id != lease.principal_id
+            or binding.snapshot_generation != self.selection.registry_generation
             or lease.assignment_id != self._start._attempt.ticket.work_package_id
             or lease.runtime_process is not None
             or lease.runtime_scope is not None
@@ -3539,6 +3633,9 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         send_worker_project_handoff(
             connection, lease, owner_pidfd, receiver_pidfd, deadline_ns=deadline_ns,
         )
+        raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
+        self.require_current()
+        return _bind_worker_project_prepared(raw, lease, binding, host, runner_units)
 
 
 class _RootRegistryAgentStartSource(_NonTransferable):

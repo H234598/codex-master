@@ -93,7 +93,7 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.fleet_worker_project_permissions import (
     require_prepared_worker_source, require_worker_return_binding, restore_worker_project_source,
 )
-from the_hive.fleet_worker_project_handoff import lease_worker_project_handoff
+from the_hive.fleet_worker_project_handoff import lease_worker_project_handoff, send_worker_project_prepared
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator
 from the_hive.runtime_process import worker_service_unit_snapshot
@@ -809,17 +809,21 @@ def prepare_worker_project_handoff_once(
     binding: PendingStartBinding, home: _CommittedWorkerHome,
     permissions: WorkerPermissionReceipt, permission_bytes: bytes,
     lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *, deadline_ns: int,
-) -> tuple[root._Pid1UnitViewAttestation, root.DirectoryIdentity]:
+) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare a granted Worker using only the registered lease named by the broker."""
     with lease_worker_project_handoff(
         connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
     ) as (request, owner_pidfd):
         lease = request.resolve(lifecycle, binding.logical_principal_id)
-        return prepare_installed_worker_start(
+        prepared = prepare_installed_worker_start(
             pid1_root, parent_fd, runtime_fd, registry, manager, binding, home, lease,
             permissions, permission_bytes, lifecycle, systemd_archive,
             owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
         )
+        send_worker_project_prepared(
+            connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
+        )
+        return prepared
 
 
 def prepare_installed_worker_start(
@@ -829,7 +833,7 @@ def prepare_installed_worker_start(
     lease: UseLease, permissions: WorkerPermissionReceipt, permission_bytes: bytes,
     lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *,
     owner_pidfd: int, deadline_ns: int,
-) -> tuple[root._Pid1UnitViewAttestation, root.DirectoryIdentity]:
+) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare the verified PID1 unit and project views for a granted Worker."""
     if (
         type(manager) is not root._Pid1BootManager
@@ -853,10 +857,8 @@ def prepare_installed_worker_start(
         )
         if not _unit_is_quiescent(manager.unit_state(unit, deadline_ns), allow_failed=True):
             root._fail("root_worker_unit_scope_unverified")
-        view = root._qualify_pid1_unit_view(
+        view = root._read_privileged_pid1_unit_view(
             pid1_root_fd=pid1_root,
-            host=manager._observer._host,
-            runner_units=manager._observer._runner_units,
             release=binding.release,
             release_manifest=encode_control_release_v2(binding.release),
             expected_manifest_sha256=regular.release_sha256,
