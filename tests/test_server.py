@@ -15531,7 +15531,9 @@ google_accounts:
                 True,
             )
             agent.home.mkdir(mode=0o700)
-            write_codex_no_daemon_config_for_test(agent.home)
+            config = agent.home / "config.toml"
+            config.write_text('model = "local-model"\n[features]\ndaemon_auto_start = false\n')
+            config.chmod(0o600)
             wrapper = root / "wrapper"
             wrapper.write_text(
                 server_module.fleet_wrapper_text(agent, runner), encoding="utf-8"

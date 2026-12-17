@@ -376,6 +376,13 @@ def test_direct_wrapper_enforces_retired_model_policy(
         assert denied.returncode == 76
         assert denied.stdout == ""
         assert denied.stderr == f"{error}\n"
+    config.write_text("[features]\ndaemon_auto_start = false\n")
+    missing_model = subprocess.run(
+        [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert missing_model.returncode == 76
+    assert missing_model.stdout == ""
+    assert missing_model.stderr == "managed_codex_model_config_invalid\n"
     config.write_text('model = "gpt-6-terra"\n[features]\ndaemon_auto_start = false\n')
     denied = subprocess.run(
         [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
