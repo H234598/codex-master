@@ -116,6 +116,10 @@ _BASE_ROLE_MODES = {
 _REQUIRED_RUNTIME_PATHS = frozenset(
     {"bin/the-hive-home-broker", "src/the_hive/__init__.py"}
 )
+_RUNTIME_POLICY_PATHS = (
+    "src/the_hive/markdown/common.md",
+    "src/the_hive/markdown/runtime-migration-policy-v1.json",
+)
 
 
 class ControlReleaseV2Error(ValueError):
@@ -369,6 +373,8 @@ def _validate_member_mode(role: str, path: object, mode: object) -> None:
             _invalid()
         return
     if len(parts) > 2 and parts[:2] == ["src", "the_hive"]:
+        if path in _RUNTIME_POLICY_PATHS and mode == 0o644:
+            return
         if parts[-1].endswith(".py") and len(parts[-1]) > 3 and mode == 0o644:
             return
     elif len(parts) == 2 and parts[0] == "bin":

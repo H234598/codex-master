@@ -45,6 +45,7 @@ from the_hive.codex_usage_credential_authority import (
     _binding_id as _valid_worker_binding_id,
 )
 from the_hive.fleet_agent_launcher import _check_v2_program, _check_v2_staged_auth_file
+from the_hive.hive_policy import load_common_policy
 from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     WORKER_OPENAI_AGENT_OVERLAY,
@@ -1984,6 +1985,11 @@ def _publish_worker_home(
         ):
             root._fail("root_worker_home_scope_unverified")
         _check_v2_staged_auth_file(home_fd, auth.auth_sha256, mcs_pair, owner=(uid, gid))
+        with filesystem.lease_written_file_at(
+            home_fd, "AGENTS.md", load_common_policy().common_bytes, 0o600, uid, gid,
+        ) as instructions:
+            os.setxattr(instructions, "security.selinux", label + b"\0")
+            os.fsync(instructions)
         os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot, auth))
         filesystem.fsync_directory(home_fd)
         with lease_publication():

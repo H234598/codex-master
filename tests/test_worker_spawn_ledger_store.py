@@ -470,6 +470,53 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
         assert forwarded == []
 
 
+def test_native_worker_home_publishes_the_common_codex_instructions(tmp_path, monkeypatch):
+    boot = fleet_v1_boot_owner
+    ticket = replace(_build_harness().ticket, phase=SpawnPhase.PROJECTED)
+    mcs_pair = "c1,c9"
+    label = b"system_u:object_r:the_hive_agent_home_t:s0:c1,c9\0"
+    destination = tmp_path / Path(boot.root.agent_start_home_path_for_mcs(mcs_pair)).name
+    monkeypatch.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+    monkeypatch.setattr(boot, "_STATE_DIRECTORY_BACKING_ID", os.getuid())
+    monkeypatch.setattr(boot, "_check_v2_staged_auth_file", lambda *args, **kwargs: None)
+    monkeypatch.setattr(boot, "_worker_home_owner", lambda *args: b"owner")
+    set_xattr, get_xattr = os.setxattr, os.getxattr
+
+    def set_test_xattr(fd, name, value):
+        set_xattr(fd, "user.hive_context" if name == "security.selinux" else "user.hive_owner", value)
+
+    def get_test_xattr(fd, name):
+        assert name == "security.selinux"
+        return get_xattr(fd, "user.hive_context")
+
+    monkeypatch.setattr(boot.os, "setxattr", set_test_xattr)
+    monkeypatch.setattr(boot.os, "getxattr", get_test_xattr)
+
+    def stage_auth(fd, home):
+        return boot._StagedV1CanaryAuth(
+            boot.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64),
+            home, mcs_pair, "b" * 64, "c" * 64,
+        )
+
+    @contextmanager
+    def before_publication():
+        assert not destination.exists()
+        yield
+
+    parent = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        boot._publish_worker_home(
+            parent, ticket, mcs_pair, stage_auth=stage_auth,
+            lease_publication=before_publication, require_current=lambda: None,
+        )
+    finally:
+        os.close(parent)
+    instructions = destination / "AGENTS.md"
+    assert instructions.read_bytes() == boot.load_common_policy().common_bytes
+    assert instructions.stat().st_mode & 0o777 == 0o600
+    assert get_xattr(instructions, "user.hive_context") == label
+
+
 @pytest.mark.parametrize("renewed", (False, True))
 def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_binding(monkeypatch, renewed):
     from test_fleet_control_release_v2 import SPEC
