@@ -7,7 +7,7 @@ import socket
 import stat
 import subprocess
 import sys
-from contextlib import contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
@@ -256,7 +256,9 @@ def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):
 
 def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path, monkeypatch):
     from test_fleet_control_release_v2 import SPEC
-    from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery, WorkerProjectReservationQuery
+    from the_hive.fleet_worker_assignment_handoff import (
+        WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
+    )
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
 
     boot = fleet_v1_boot_owner
@@ -269,13 +271,17 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
     monkeypatch.setattr(boot.os, "fstat", lambda fd: SimpleNamespace(st_gid=42) if fd == directory else original_stat(fd))
     stage = [("", "", "not-found")]
     monkeypatch.setattr(boot, "worker_service_unit_snapshot", lambda unit: stage[0])
+    cancellation = None
+    sent = []
+    acknowledged = []
+    rollback = ExitStack()
 
     def project(ticket, carrier, lease_binding):
-        state = harness.backend.read()
+        nonlocal cancellation
         assert ticket.phase is SpawnPhase.LEASE_RESERVED
         registry = SimpleNamespace(
             _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
-            _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(state)),
+            _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(harness.backend.read())),
         )
         authority = boot._InstalledWorkerProjectAuthority(1, directory, directory, registry, b"release", None, (1000, 1000))
         monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
@@ -290,7 +296,7 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
 
         def produce(payload, projection):
             observed.append((WorkerProjectReservationQuery.decode(payload), projection))
-            return b"plan"
+            return b"plan" if projection[2] else b"OK"
 
         for invalid in (
             replace(order, revision=order.revision + 1),
@@ -326,12 +332,58 @@ def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path
             assert observed[-1] == (query, (42, ticket.fence_epoch.value, alternate))
         finally:
             os.rmdir(occupied, dir_fd=directory)
+
+        def cancel():
+            return boot.plan_worker_project_once(
+                replace(order, cancel=True).encode(), plan=produce, require_broker=lambda: None,
+                deadline_ns=monotonic_ns() + 1_000_000_000,
+            )
+
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+            cancel()
+        cancellation = cancel
+
+        # The broker can form the cancellation from the original request when no plan was received.
+        root = boot.root
+        sessions = object.__new__(root._RootManagedPoolSessions)
+        monkeypatch.setattr(type(sessions), "_worker_assignment_query", lambda *_: query.assignment)
+        monkeypatch.setattr(root, "_lease_worker_project_receiver", lambda **_: nullcontext((object(), 17)))
+        monkeypatch.setattr(root, "send_worker_owner_request", lambda _s, _p, _f, body, **_: sent.append(body))
+
+        def receive(_connection, _owner, *, deadline_ns):
+            payload = sent[-1]
+            if not boot._WorkerProjectPlanOrder.decode(payload).cancel:
+                raise TimeoutError("project plan reply lost")
+            reply = boot.plan_worker_project_once(
+                payload, plan=produce, require_broker=lambda: None, deadline_ns=deadline_ns,
+            )
+            acknowledged.append(reply)
+            return reply
+
+        monkeypatch.setattr(root, "receive_worker_authorization", receive)
+        approval = WorkerAssignmentAuthorization(
+            SimpleNamespace(workpackage_id=query.assignment.order.work_package_id, version=1),
+            query.topic_digest, harness.teamlead, query.worker_id,
+        )
+        with pytest.raises(TimeoutError, match="project plan reply lost"):
+            sessions.plan_worker_project(
+                object(), approval, ticket, lambda _: None, release=SPEC,
+                deadline_ns=monotonic_ns() + 1_000_000_000, rollback=rollback,
+            )
         return harness.projection_port.project(ticket, carrier, lease_binding)
 
     try:
         port = replace(harness.port, projection_port=replace(harness.projection_port, project=project))
-        port.coordinate(harness.ticket, harness.carrier)
+        receipt = port.coordinate(harness.ticket, harness.carrier)
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+            cancellation()
+        assert port.compensate_not_started(receipt)["status"] == "ROLLED_BACK"
+        rollback.close()
+        assert [boot._WorkerProjectPlanOrder.decode(payload).cancel for payload in sent] == [False, True]
+        assert acknowledged == [b"OK"]
+        assert cancellation() == b"OK"
     finally:
+        rollback.close()
         os.close(directory)
 
 

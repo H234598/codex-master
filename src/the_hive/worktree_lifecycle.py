@@ -3593,7 +3593,7 @@ class WorktreeLifecycleStore:
         except (NativeBindingError, OSError) as exc:
             raise WorktreeLifecycleError("worker_project_owner_unverified") from exc
 
-    def _require_pending_worker_source(self, document: dict[str, object], lease: UseLease) -> None:
+    def _require_pending_worker_source(self, document: dict[str, object], lease: UseLease) -> dict[str, object]:
         key = _binding_key(lease.binding)
         _assert_no_ram_reference(document, key)
         tree = self._get_tree(document, key, lease.binding, create=False)
@@ -3606,9 +3606,10 @@ class WorktreeLifecycleStore:
         ):
             raise WorktreeLifecycleError("worker_project_use_unbound")
         _validate_live_binding(lease.binding)
+        return tree
 
-    def abort_unpublished_worker_plan(self, lease: UseLease, *, owner_pidfd: int, now: int) -> None:
-        """Close a newly reserved Worker use whose source plan never reached the broker."""
+    def abort_unstarted_worker_plan(self, lease: UseLease, *, owner_pidfd: int, now: int) -> None:
+        """Close a pending Worker use after its owner confirms there was no start."""
         from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
 
         if (
@@ -3621,9 +3622,8 @@ class WorktreeLifecycleStore:
         _require_integer(now, code="lifecycle_time_invalid", minimum=lease.started_at)
         with self._owner_entry():
             document = self._read_locked()
-            self._require_pending_worker_source(document, lease)
+            tree = self._require_pending_worker_source(document, lease)
             self._require_worker_source_owner(lease, owner_pidfd)
-            tree = self._get_tree(document, _binding_key(lease.binding), lease.binding, create=False)
             tree["active_uses"].remove(_lease_payload(lease))
             tree["use_history"].append({
                 "lease_id": lease.lease_id, "event": "launch_aborted_before_spawn", "observed_at": now,

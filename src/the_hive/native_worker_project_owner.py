@@ -472,10 +472,45 @@ def _plan_worker_worktree(
                                 raise WorkerProjectHandoffError("worker_project_scope_changed")
                             with scope_store.producer_guard(scope_store._bound_scope(expected)):
                                 scope_store._write_unlocked(attestation)
-                    lifecycle.abort_unpublished_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
+                    lifecycle.abort_unstarted_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
                 except Exception:
                     error.add_note("Worker project preparation rollback could not be confirmed")
             raise
+
+
+def _cancel_worker_worktree_plan(
+    runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
+    *, broker_pidfd: int, generation: int, now: int,
+) -> None:
+    """Release an exact pending project after the Native owner confirms pre-start rollback."""
+    order = request.assignment.order
+    lifecycle = WorktreeLifecycleStore(runtime.state)
+    with scope_store._locked(repo_id=order.repo_id), lifecycle._owner_entry():
+        lease = lifecycle.active_use_for_assignment(
+            order.work_package_id, principal_id=request.worker_id, session_id=order.request_id,
+        )
+        if lease is None:
+            return
+        if lease.runtime_process is not None or lease.runtime_scope is not None:
+            raise WorkerProjectHandoffError("worker_project_scope_changed")
+        document = lifecycle._read_locked()
+        tree = lifecycle._require_pending_worker_source(document, lease)
+        lifecycle._require_worker_source_owner(lease, broker_pidfd)
+        scope = scope_store._read_unlocked(tree["origin"]["attestation_id"])
+        if scope.agent_id != lease.principal_id or (
+            scope.worktree_path, scope.worktree_device, scope.worktree_inode
+        ) != (lease.binding.canonical_source_path, lease.binding.device, lease.binding.inode):
+            raise WorkerProjectHandoffError("worker_project_scope_changed")
+        if scope.lifecycle == "bound":
+            if scope.assignment_id != lease.assignment_id or scope.provider_generation != generation:
+                raise WorkerProjectHandoffError("worker_project_scope_changed")
+            with scope_store.producer_guard(scope_store._bound_scope(scope)):
+                scope_store._write_unlocked(replace(
+                    scope, lifecycle="available", assignment_id=None, provider_generation=None, declared_write_paths=(),
+                ))
+        elif scope.lifecycle != "available":
+            raise WorkerProjectHandoffError("worker_project_scope_changed")
+        lifecycle.abort_unstarted_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
 
 
 def serve_project_plan_child() -> int:
@@ -499,6 +534,12 @@ def serve_project_plan_child() -> int:
             scope_store = HeadlessWriteScopeStore(
                 STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
             )
+            if not sys.argv[6]:
+                _cancel_worker_worktree_plan(
+                    runtime, scope_store, request, broker_pidfd=broker_pidfd, generation=generation, now=int(time()),
+                )
+                sys.stdout.buffer.write(b"OK")
+                return 0
             lease, plan = _plan_worker_worktree(
                 runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd,
                 broker_gid=broker_gid, mcs_pair=sys.argv[6], generation=generation, now=int(time()),
@@ -536,6 +577,8 @@ def plan_operator_worker_project(
             timeout=remaining / 1e9, check=False,
         ))
     header, _, plan = child.stdout.partition(b"\n")
+    if not projection[2] and child.returncode == 0 and child.stdout == b"OK":
+        return child.stdout
     if (
         child.returncode != 0 or not 1 <= len(header) <= _LEASE_BYTES
         or len(child.stdout) > MAX_HIVE_STATE_BYTES

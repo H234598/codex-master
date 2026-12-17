@@ -1346,14 +1346,18 @@ class _WorkerProjectPlanOrder:
     query: WorkerProjectReservationQuery
     revision: int
     fence: int
+    cancel: bool = False
 
     def encode(self) -> bytes:
-        return json.dumps({
+        document = {
             "release": encode_control_release_v2(self.release).decode("utf-8"),
             "query": self.query.encode().decode("utf-8"),
             "revision": self.revision,
             "fence": self.fence,
-        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        }
+        if self.cancel:
+            document["cancel"] = self.cancel
+        return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
     def decode(cls, raw: bytes) -> "_WorkerProjectPlanOrder":
@@ -1363,11 +1367,11 @@ class _WorkerProjectPlanOrder:
             order = cls(
                 decode_control_release_v2(release, json.loads(release)["payload_version"]),
                 WorkerProjectReservationQuery.decode(data["query"].encode("utf-8")),
-                data["revision"], data["fence"],
+                data["revision"], data["fence"], data.get("cancel", False),
             )
             if (
                 any(type(counter) is not int or not 1 <= counter < 2**63 for counter in (order.revision, order.fence))
-                or order.encode() != raw
+                or type(order.cancel) is not bool or order.encode() != raw
             ):
                 raise ValueError
             return order
@@ -1380,7 +1384,7 @@ def plan_worker_project_once(
     plan: Callable[[bytes, tuple[int, int, str]], bytes],
     require_broker: Callable[[], None], deadline_ns: int,
 ) -> bytes:
-    """Plan a worktree only for an allocated order in the installed Worker ledger."""
+    """Plan an allocated order or withdraw its project after confirmed pre-start rollback."""
     order = _WorkerProjectPlanOrder.decode(raw)
     query = order.query
     request = query.assignment.order
@@ -1393,13 +1397,32 @@ def plan_worker_project_once(
             ledger_id = teamlead_assignment_request_id(request.request_id)
             ticket = next((row for row in state.tickets if row.request_id == ledger_id), None)
             if (
-                ticket is None or ticket.phase is not SpawnPhase.LEASE_RESERVED
+                ticket is None
                 or ticket.work_package_id != request.work_package_id or ticket.topic_digest != query.topic_digest
                 or ticket.authorized_teamlead_authority_digest != query.teamlead_authority_digest
-                or ticket.ledger_revision.value != order.revision or ticket.fence_epoch.value != order.fence
+                or ticket.fence_epoch.value != order.fence
                 or ticket.lease_binding_reference is None
                 or any(row.principal_id == query.worker_id for row in snapshot.runtime_principals)
             ):
+                root._fail("root_worker_project_plan_unverified")
+            broker_group = os.fstat(authority.runtime_fd).st_gid
+            if broker_group <= 0:
+                root._fail("root_worker_project_plan_unverified")
+            if order.cancel:
+                journal = next((row for row in state.failure_journals if row.ticket_id == ticket.ticket_id), None)
+                if (
+                    ticket.phase is not SpawnPhase.ROLLED_BACK
+                    or journal is None or journal.fence_epoch != ticket.fence_epoch
+                    or journal.ledger_revision.value + 1 != ticket.ledger_revision.value
+                    or journal.ledger_revision.value <= order.revision
+                    or journal.primary_failure_origin is not WorkerFailureOriginV1.PRE_A3
+                    or journal.compensation_status is not CompensationStatusV1.COMPENSATED
+                ):
+                    root._fail("root_worker_project_plan_unverified")
+                require_broker()
+                root._pid1_now(deadline_ns)
+                return plan(query.encode(), (broker_group, order.fence, ""))
+            if ticket.phase is not SpawnPhase.LEASE_RESERVED or ticket.ledger_revision.value != order.revision:
                 root._fail("root_worker_project_plan_unverified")
             require_broker()
             filesystem = LocalFleetHomeV2Filesystem()
@@ -1422,9 +1445,6 @@ def plan_worker_project_once(
                     break
             else:
                 root._fail("root_worker_project_plan_slot_unavailable")
-            broker_group = os.fstat(authority.runtime_fd).st_gid
-            if broker_group <= 0:
-                root._fail("root_worker_project_plan_unverified")
             require_broker()
             response = plan(query.encode(), (broker_group, order.fence, pair))
             require_broker()

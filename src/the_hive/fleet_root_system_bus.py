@@ -4298,7 +4298,7 @@ class _RootManagedPoolSessions:
     def plan_worker_project(
         self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,
         ticket: WorkerSpawnTicketV2, build_identity: Callable[[str], BrokerIdentity], *,
-        release: ControlReleaseSpecV2, deadline_ns: int,
+        release: ControlReleaseSpecV2, deadline_ns: int, rollback: ExitStack,
     ) -> tuple[UseLease, WorkerStartProjection, bytes]:
         """Return the existing B5 projection and the exact inputs for Native handoff."""
         from the_hive.fleet_v1_boot_owner import _WorkerProjectPlanOrder
@@ -4322,6 +4322,7 @@ class _RootManagedPoolSessions:
         order = _WorkerProjectPlanOrder(
             release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value,
         )
+        rollback.callback(self._cancel_worker_project, replace(order, cancel=True).encode())
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
                 connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order.encode(), deadline_ns=deadline_ns,
@@ -4351,6 +4352,18 @@ class _RootManagedPoolSessions:
         _decode_worker_permission_plan(plan, lease, identity.mcs_pair)
         permissions = WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
         return lease, WorkerStartProjection(ticket, identity, permissions), plan
+
+    def _cancel_worker_project(self, order: bytes) -> None:
+        deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        try:
+            with _lease_worker_project_receiver(deadline_ns=deadline) as (connection, owner_pidfd):
+                send_worker_owner_request(
+                    connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order, deadline_ns=deadline,
+                )
+                if receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline) != b"OK":
+                    _fail("root_worker_project_rollback_unconfirmed")
+        except Exception as error:
+            _report_control2_failure(error)
 
     def adopt(
         self,
@@ -9696,7 +9709,7 @@ def _serve_installed_regular_v1(
                             ticket.policy_generation.value, ticket.resolution_decision_digest.removeprefix("sha256:"),
                             identity.executable_fingerprint, ticket.fence_epoch.value,
                         ),
-                        release=release, deadline_ns=expires,
+                        release=release, deadline_ns=expires, rollback=project_rollback,
                     )
                     return projected[1]
 
@@ -9787,13 +9800,17 @@ def _serve_installed_regular_v1(
                     session.collect_worker = collect_worker
                     return session
 
-                return provider.start_worker(
-                    accepted_order=request, deadline_ns=expires,
-                    projection=_DynamicWorkerProjectionPortV1(project),
-                    home=partial(provider.worker_home_port, release=release, require_current_slot=require_slot,
-                                 deadline_ns=expires),
-                    prepare=prepare, launch=launch,
-                )
+                with ExitStack() as project_rollback:
+                    outcome = provider.start_worker(
+                        accepted_order=request, deadline_ns=expires,
+                        projection=_DynamicWorkerProjectionPortV1(project),
+                        home=partial(provider.worker_home_port, release=release, require_current_slot=require_slot,
+                                     deadline_ns=expires),
+                        prepare=prepare, launch=launch,
+                    )
+                    if outcome["status"] == "started":
+                        project_rollback.pop_all()
+                    return outcome
 
             if _WORKER_OPENAI_RELAY_PATHS <= pins.keys():
                 ingress.enter_context(service.lease_worker_order_ingress(runtime_fd, broker_group, sessions, dispatch_worker))
