@@ -3678,8 +3678,8 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
     def handoff_project(
         self, lease: UseLease, owner_pidfd: int, permission_bytes: bytes, *,
         binding: PendingStartBinding, host: FleetRootRuntimeHost,
-        runner_units: RootHostParticipantBinding, deadline_ns: int,
-    ) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
+        runner_units: RootHostParticipantBinding, runtime_fd: int, deadline_ns: int,
+    ) -> tuple[_Pid1UnitViewAttestation, tuple[DirectoryIdentity, NativeWorkerWorkspace]]:
         """Return the privileged preparation bound to the current local start grant."""
         self.require_current()
         if (
@@ -3697,6 +3697,7 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         ):
             _fail("root_worker_project_start_unverified")
         from the_hive.fleet_v1_boot_owner import _encode_worker_project_home
+        from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
 
         home = _encode_worker_project_home(binding, self._start._attempt.home_receipt)
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, receiver_pidfd):
@@ -3706,7 +3707,13 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             )
             raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
         self.require_current()
-        return _bind_worker_project_prepared(raw, lease, binding, host, runner_units)
+        view, project = _bind_worker_project_prepared(raw, lease, binding, host, runner_units)
+        mcs_pair = binding.identity.mcs_pair
+        plan = _decode_worker_permission_plan(permission_bytes, lease, mcs_pair)
+        with lease_worker_project_mount(runtime_fd, mcs_pair, project) as descriptor:
+            workspace = NativeWorkerWorkspace.from_project_view(lease, plan, mcs_pair, descriptor)
+        self.require_current()
+        return view, (project, workspace)
 
 
 class _RootRegistryAgentStartSource(_NonTransferable):

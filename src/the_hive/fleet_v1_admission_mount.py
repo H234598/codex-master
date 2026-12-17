@@ -249,6 +249,23 @@ def remove_worker_project_mount(
         raise ValueError("root_worker_project_mount_unverified") from None
 
 
+def require_worker_project_mounts_detached(runtime_fd: int, mcs_pair: str) -> None:
+    """Confirm neither slot view is attached before undoing project permissions."""
+    agent_unit_name_for_mcs(mcs_pair)
+    _require_worker_runtime(runtime_fd)
+    parent = LocalFleetHomeV2Filesystem.mount_id(runtime_fd)
+    for kind in ("source", "view"):
+        try:
+            target = os.open(f"worker-{kind}-{mcs_pair}", _PATH_FLAGS | os.O_DIRECTORY, dir_fd=runtime_fd)
+        except FileNotFoundError:
+            continue
+        try:
+            if LocalFleetHomeV2Filesystem.mount_id(target) != parent or not _worker_placeholder(os.fstat(target)):
+                raise ValueError("root_worker_project_mount_unverified")
+        finally:
+            os.close(target)
+
+
 def publish_admission_mount(
     runtime_fd: int, source_fd: int, expected: tuple[int, int, int, int]
 ) -> None:

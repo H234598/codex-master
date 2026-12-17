@@ -67,6 +67,28 @@ def test_worker_applies_and_restores_only_planned_project_permissions(monkeypatc
         assert os.getxattr(child, permissions._ACL) == next(entry.acl for entry in plan if entry.path.name == "file")
         assert stat.S_IMODE(private.stat().st_mode) == 0o600
 
+        physical_xattr = os.getxattr
+
+        def test_xattr(path, name, *args, **kwargs):
+            return physical_xattr(path, permissions._LABEL if name == "security.selinux" else name, *args, **kwargs)
+
+        from the_hive.fleet_home_broker_protocol import WORKER_WORKSPACE_PATH
+        from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+        binding = WorktreeBinding(
+            "repo-fixture", root, root, current.st_dev, current.st_ino,
+            permissions.LocalFleetHomeV2Filesystem.mount_id(descriptor),
+        )
+        lease = UseLease(
+            "lease-fixture", binding, "dw-" + "7" * 32, "session-fixture", "assignment-fixture",
+            1, 2, _current_process_identity(), None, None, 1,
+        )
+        with monkeypatch.context() as scoped:
+            scoped.setattr(os, "getxattr", test_xattr)
+            resumed = NativeWorkerWorkspace.from_project_view(lease, plan, "c1,c9", descriptor)
+        assert resumed.write_roots == ((f"{WORKER_WORKSPACE_PATH}/editable", scope.st_dev, scope.st_ino, "directory"),)
+        assert resumed.source_fd is None
+
         permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         permissions.apply_worker_project_permissions(descriptor, plan, restore=True)
         assert os.getxattr(child, permissions._LABEL) == b"old-label\0"

@@ -1174,8 +1174,21 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
 
         def publish_mount(runtime, mcs_pair, descriptor, observed, *, writable=False):
             assert (runtime, mcs_pair, descriptor, observed) == (56, "c1,c9", 55, view)
+            assert effects[-1] is False
             mounted.append(writable)
 
+        effects = []
+        plan = object()
+
+        def verify_plan(raw, current_use, mcs_pair, expected_receipt, descriptor):
+            return verify_source(raw, current_use, mcs_pair, expected_receipt, descriptor), plan
+
+        def apply_plan(descriptor, received, *, restore=False):
+            assert (descriptor, received) == (55, plan)
+            effects.append(restore)
+
+        monkeypatch.setattr(fleet_v1_boot_owner, "_verified_worker_source", verify_plan)
+        monkeypatch.setattr(fleet_v1_boot_owner, "apply_worker_project_permissions", apply_plan)
         monkeypatch.setattr(fleet_v1_boot_owner, "require_prepared_worker_source", verify_source)
         monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
         with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
@@ -1188,7 +1201,7 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
                 56, registry, binding, replace(use, assignment_id="other-assignment"), approved, b"bytes", 55,
                 require_owner=lambda: None,
             )
-        assert not mounted
+        assert not mounted and not effects
         if direct_assignment:
             removed = []
 
@@ -1197,29 +1210,38 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
                 removed.append((writable, expected_mount_id))
 
             def mount_before_failure(_runtime, _pair, _descriptor, _observed, *, writable=False):
+                assert effects[-1] is False
                 if writable:
                     raise ValueError("root_worker_project_mount_unverified")
                 return source_mount
 
+            def require_detached(_runtime, _pair):
+                if source_mount is None:
+                    raise ValueError("root_worker_project_mount_unverified")
+
             monkeypatch.setattr(fleet_v1_boot_owner, "remove_worker_project_mount", rollback)
             monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", mount_before_failure)
+            monkeypatch.setattr(fleet_v1_boot_owner, "require_worker_project_mounts_detached", require_detached)
             for source_mount in (None, 47):
+                effects.clear()
                 with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
                     fleet_v1_boot_owner._publish_worker_project_views(
                         56, registry, binding, use, approved, b"bytes", 55,
                         require_owner=lambda: None,
                     )
                 assert removed == ([] if source_mount is None else [(False, 47)])
+                assert effects == ([False] if source_mount is None else [False, True])
 
             checks = 0
 
             def owner_exits():
                 nonlocal checks
                 checks += 1
-                if checks == 3:
+                if checks == 4:
                     raise ValueError("worker_project_owner_unverified")
 
             removed.clear()
+            effects.clear()
             monkeypatch.setattr(
                 fleet_v1_boot_owner, "publish_worker_project_mount",
                 lambda *_args, writable: 48 if writable else 47,
@@ -1229,6 +1251,7 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
                     56, registry, binding, use, approved, b"bytes", 55, require_owner=owner_exits,
                 )
             assert removed == [(True, 48), (False, 47)]
+            assert effects == [False, True]
 
             monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
         assert fleet_v1_boot_owner._publish_worker_project_views(

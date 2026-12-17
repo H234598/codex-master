@@ -2329,10 +2329,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         receiver = object()
         forwarded = []
         binding = PendingStartBinding(
-            None, selected.registry_generation, bound_use.principal_id, None, None, "prepared", 0, 0, None, None,
+            None, selected.registry_generation, bound_use.principal_id, SimpleNamespace(mcs_pair="c1,c9"),
+            None, "prepared", 0, 0, None, None,
         )
         runner_units = object()
-        prepared = object()
+        prepared, project, workspace, plan_entries = object(), object(), object(), object()
 
         def send(channel, lease, owner_fd, receiver_fd, home_pin, plan, *, deadline_ns):
             assert (channel, lease, owner_fd, receiver_fd, home_pin, plan, deadline_ns) == (
@@ -2348,9 +2349,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             assert (raw, lease, pending, selected_host, selected_runner) == (
                 b"prepared for this lease", bound_use, binding, host, runner_units,
             )
-            return prepared
+            return prepared, project
 
         with monkeypatch.context() as scoped:
+            from the_hive import fleet_worker_project_permissions
+
             @contextmanager
             def project_receiver(*, deadline_ns):
                 assert deadline_ns == 500
@@ -2361,13 +2364,28 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             scoped.setattr(root, "send_worker_project_handoff", send)
             scoped.setattr(root, "receive_worker_project_prepared", receive)
             scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)
-            options = dict(binding=binding, host=host, runner_units=runner_units, deadline_ns=500)
+            scoped.setattr(
+                fleet_worker_project_permissions, "_decode_worker_permission_plan",
+                lambda raw, lease, pair: plan_entries,
+            )
+
+            def mount_view(fd, pair, expected):
+                assert (fd, pair, expected) == (43, "c1,c9", project)
+                return nullcontext(44)
+
+            def workspace_for_view(lease, plan, pair, fd):
+                assert (lease, plan, pair, fd) == (bound_use, plan_entries, "c1,c9", 44)
+                return workspace
+
+            scoped.setattr(root, "lease_worker_project_mount", mount_view)
+            scoped.setattr(root.NativeWorkerWorkspace, "from_project_view", workspace_for_view)
+            options = dict(binding=binding, host=host, runner_units=runner_units, runtime_fd=43, deadline_ns=500)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
                 proof.handoff_project(replace(bound_use, assignment_id="other"), 41, permission_bytes, **options)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
                 proof.handoff_project(bound_use, 41, b"wrong plan", **options)
             assert not forwarded
-            assert proof.handoff_project(bound_use, 41, permission_bytes, **options) is prepared
+            assert proof.handoff_project(bound_use, 41, permission_bytes, **options) == (prepared, (project, workspace))
             assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity

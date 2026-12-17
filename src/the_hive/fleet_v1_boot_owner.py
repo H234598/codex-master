@@ -80,6 +80,7 @@ from the_hive.fleet_legacy_admission_fence import (
 )
 from the_hive.fleet_v1_admission_mount import (
     LegacyAdmissionMountError, publish_admission_mount, publish_worker_project_mount, remove_worker_project_mount,
+    require_worker_project_mounts_detached,
 )
 from the_hive.fleet_v1_boot_preparation import (
     RegularV1Preparation,
@@ -95,7 +96,8 @@ from the_hive.fleet_v1_boot_preparation import (
 from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.fleet_worker_project_permissions import (
-    _decode_worker_permission_plan, require_prepared_worker_source, require_worker_return_binding,
+    _decode_worker_permission_plan, _verified_worker_source, apply_worker_project_permissions,
+    require_prepared_worker_source, require_worker_return_binding,
     restore_worker_project_source,
 )
 from the_hive.fleet_worker_project_handoff import (
@@ -1641,9 +1643,12 @@ def _publish_worker_project_views(
         ):
             root._fail("root_worker_project_start_unverified")
         mcs_pair = binding.identity.mcs_pair
-        source = require_prepared_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
+        require_owner()
+        _, plan = _verified_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
         mounts = []
         try:
+            apply_worker_project_permissions(source_fd, plan)
+            source = require_prepared_worker_source(permission_bytes, lease, mcs_pair, receipt, source_fd)
             for writable in (False, True):
                 require_owner()
                 mount_id = publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, source, writable=writable)
@@ -1658,6 +1663,11 @@ def _publish_worker_project_views(
                     )
                 except ValueError:
                     exc.add_note("Worker project mount rollback could not be confirmed")
+            try:
+                require_worker_project_mounts_detached(runtime_fd, mcs_pair)
+                apply_worker_project_permissions(source_fd, plan, restore=True)
+            except (OSError, ValueError):
+                exc.add_note("Worker project permission rollback could not be confirmed")
             raise
         return source
 

@@ -469,6 +469,35 @@ class NativeWorkerWorkspace:
     source_identity: tuple[int, int]
     source_fd: int | None = None
 
+    @classmethod
+    def from_project_view(
+        cls, lease: UseLease, plan: tuple[WorkerProjectPermission, ...], mcs_pair: str, descriptor: int,
+    ) -> "NativeWorkerWorkspace":
+        """Recover the approved write roots from the applied plan and the mounted inodes."""
+        label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+        writable = {entry.path: entry.identity for entry in plan if entry.label == label}
+        roots = tuple(
+            path.as_posix() for path in writable if not any(parent in writable for parent in path.parents)
+        )
+        if "." in roots:
+            raise NativeBindingError("native_worker_project_assignment_unbound")
+        source = lease.binding.canonical_source_path
+        project = (lease.binding.device, lease.binding.inode)
+        opened = resolve_native_write_roots(
+            source, roots, project_fd=descriptor, project_identity=project, require_same_mount=True,
+            expected_label=label,
+        )
+        write_roots = []
+        workspace = Path(WORKER_WORKSPACE_PATH)
+        for path, device, inode, kind in opened:
+            relative = Path(path).relative_to(source)
+            if writable.get(relative) != (device, inode):
+                raise NativeBindingError("native_worker_project_assignment_unbound")
+            write_roots.append((str(workspace / relative), device, inode, kind))
+        result = cls(str(workspace), tuple(write_roots), source, project)
+        _worker_thread_permissions(result, lease.principal_id)
+        return result
+
     def permission_plan(self, broker_gid: int, mcs_pair: str) -> tuple[WorkerProjectPermission, ...]:
         """Snapshot metadata on the borrowed project before any owner mutation."""
         descriptor = self.source_fd
