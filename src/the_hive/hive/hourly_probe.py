@@ -1633,6 +1633,7 @@ def run_probe(
 
 def main(arguments: Sequence[str] | None = None) -> int:
     parsed_arguments = tuple(arguments or ())
+    managed_service = parsed_arguments == (_PROTECTED_HOME_RUNTIME_ARGUMENT, "--json")
     if parsed_arguments not in {
         (),
         ("--json",),
@@ -1647,7 +1648,7 @@ def main(arguments: Sequence[str] | None = None) -> int:
     try:
         result = (
             run_probe(protected_home_runtime=True)
-            if parsed_arguments == (_PROTECTED_HOME_RUNTIME_ARGUMENT, "--json")
+            if managed_service
             else run_probe()
         )
     except ValueError as exc:
@@ -1682,7 +1683,9 @@ def main(arguments: Sequence[str] | None = None) -> int:
         print(
             "hive_hourly_probe_waiting_for_model_evidence", file=sys.stderr, flush=True
         )
-        return 1
+        # The scheduled service completed. A requested start obtains evidence
+        # through the separate admission path using the persisted record.
+        return 0 if managed_service else 1
     elif readiness != "probe_ready":
         service_checks = result.get("service_checks")
         failed = sorted(
