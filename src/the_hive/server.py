@@ -10371,9 +10371,7 @@ def _direct_codex_profile(
     if mode not in {0o600, 0o644}:
         raise AgentError(error)
     try:
-        data, _ = _fleet_read_private_file_at(
-            home_fd, filename, mode, error, maximum_bytes=MAX_CODEX_CONFIG_BYTES,
-        )
+        data, _ = _fleet_read_private_file_at(home_fd, filename, mode, error)
         return tomllib.loads(data.decode("utf-8"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as exc:
         raise AgentError(error) from exc
@@ -33810,8 +33808,6 @@ def _fleet_read_private_file_at(
     name: str,
     mode: int,
     error: str,
-    *,
-    maximum_bytes: int = MAX_POOL_SPEC_BYTES,
 ) -> tuple[bytes, os.stat_result]:
     parent_fd, basename = _fleet_open_artifact_parent(
         home_fd, name, create=False, error=error
@@ -33841,8 +33837,8 @@ def _fleet_read_private_file_at(
             raise AgentError(error)
         with os.fdopen(fd, "rb") as handle:
             fd = -1
-            data = handle.read(maximum_bytes + 1)
-        if len(data) > maximum_bytes:
+            data = handle.read(MAX_POOL_SPEC_BYTES + 1)
+        if len(data) > MAX_POOL_SPEC_BYTES:
             raise AgentError(error)
         return data, opened
     except AgentError:

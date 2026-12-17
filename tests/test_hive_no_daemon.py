@@ -341,10 +341,13 @@ def test_direct_wrapper_enforces_retired_model_policy(
     blocked_profile.write_text('model = "gpt-6-terra"\n')
     blocked_profile.chmod(0o600)
     allowed_profile = home / "allowed.config.toml"
-    allowed_profile.write_text('model = "gpt-6.2-sol"\n#' + " " * (300 * 1024) + "\n")
+    profile_header = 'model = "gpt-6.2-sol"\n#'
+    allowed_profile.write_text(
+        profile_header.ljust(server.MAX_POOL_SPEC_BYTES)
+    )
     allowed_profile.chmod(0o644)
     oversized_profile = home / "oversized.config.toml"
-    oversized_profile.write_text("#" + " " * server.MAX_CODEX_CONFIG_BYTES)
+    oversized_profile.write_text("#".ljust(server.MAX_POOL_SPEC_BYTES + 1))
     oversized_profile.chmod(0o600)
     retired_model_cases = (
         ("--model", "gpt-6.1-terra"),
