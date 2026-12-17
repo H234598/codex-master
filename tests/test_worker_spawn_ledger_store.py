@@ -549,6 +549,9 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         )
         ledger = _encode_state(state)
         assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
+        if renewed:
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                boot._WorkerHomeCommitOrder.decode(replace(order, lease_expires_at_utc=None).encode())
         read_ticket, account_ref, profile = boot._read_worker_home_commit(snapshot, ledger, order)
         assert read_ticket.request_id == ticket.request_id
         assert account_ref == account.account_id
@@ -689,6 +692,19 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
             native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
             native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: True)
+            if renewed:
+                for failure in (FileNotFoundError(), boot.CredentialAuthorityError("credential_openai_signing_keys_unverified")):
+                    def keys_unavailable(_root_fd):
+                        raise failure
+
+                    native.setattr(boot, "_worker_openai_access_verifier", keys_unavailable)
+                    native.setattr(boot, "_publish_worker_home", lambda *_args, **_kw: pytest.fail("Home staging attempted"))
+                    assert boot.commit_worker_home_once(
+                        order.encode(), operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                        require_broker=lambda: None, deadline_ns=100,
+                    ) == boot._worker_home_credential_rejection(order.encode())
+                native.setattr(boot, "_worker_openai_access_verifier", lambda _root_fd: verifier)
+                native.setattr(boot, "_publish_worker_home", publish)
             stale = replace(order, lease_expires_at_utc=(datetime.now(UTC) - timedelta(seconds=1)).isoformat()).encode()
             assert boot.commit_worker_home_once(
                 stale, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,

@@ -820,7 +820,9 @@ class _WorkerHomeCommitOrder:
                     raise ValueError
             if (
                 not order.identity.agent_id.startswith("dw-")
-                or (order.renewed_binding_id is not None and order.profile_id != "GPT1")
+                or (order.renewed_binding_id is not None and (
+                    order.profile_id != "GPT1" or order.lease_expires_at_utc is None
+                ))
                 or type(order.request_id) is not str
                 or not 1 <= len(order.request_id) <= 256
                 or type(order.snapshot_generation) is not int
@@ -1614,13 +1616,11 @@ def commit_worker_home_once(
                 if account_id != order.usage_account_id:
                     root._fail("root_worker_home_scope_unverified")
             record = _queen_usage_account(usage, account_id, operator_uid)
-            verifier = None
             if order.renewed_binding_id is not None:
                 _require_gpt1_backend(profile, record["backend_account_id"], authority.gpt1_auth)
                 profile = ProfileCredentialBinding(profile.profile_id, order.renewed_binding_id)
-                verifier = _worker_openai_access_verifier(authority.pid1_root)
             qualification = _OpenAIProfileQualificationInput(
-                account_ref, profile.profile_id, record["backend_account_id"], False, access_verifier=verifier,
+                account_ref, profile.profile_id, record["backend_account_id"], False,
             )
 
             def stage_auth(home_fd: int, home: root.DirectoryIdentity) -> _StagedV1CanaryAuth:
@@ -1632,6 +1632,12 @@ def commit_worker_home_once(
                     raise
 
             try:
+                if order.renewed_binding_id is not None:
+                    try:
+                        verifier = _worker_openai_access_verifier(authority.pid1_root)
+                    except (CredentialAuthorityError, ImportError, OSError, _InstallStageError) as error:
+                        raise _WorkerHomeNotPublished("Worker signing keys unavailable") from error
+                    qualification = replace(qualification, access_verifier=verifier)
                 committed = _publish_worker_home(
                     parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
                     lease_publication=nullcontext, require_current=require_live_publication,
