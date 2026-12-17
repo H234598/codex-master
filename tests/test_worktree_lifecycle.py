@@ -357,6 +357,9 @@ def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
     assert completion.confirms(bound)
     assert not completion.confirms(lease)
     assert reopened.active_use_for_assignment(lease.assignment_id) is None
+    recovered = WorktreeLifecycleStore(owner._state).completed_worker_use(bound)
+    assert recovered is not None and recovered.confirms(bound)
+    assert reopened.completed_worker_use(replace(bound, revision=bound.revision + 1)) is None
 
 
 def _persist_joined_native_use(

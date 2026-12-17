@@ -128,6 +128,7 @@ class NativeMcpServiceTests(unittest.TestCase):
             (
                 wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME,
                 wire.WORKER_AUTHORIZATION_FRAME, wire.WORKER_PLAN_PROJECT_FRAME, wire.WORKER_BIND_PROJECT_FRAME,
+                wire.WORKER_RETURN_PROJECT_FRAME,
             ),
             (False, True),
         ):
@@ -145,12 +146,16 @@ class NativeMcpServiceTests(unittest.TestCase):
                              side_effect=lambda order, *, plan, **_: plan(order, (42, 3, "c1,c9"))),
                 patch.object(fleet_v1_boot_owner, "bind_worker_project_once",
                              side_effect=lambda order, *, bind, **_: bind(order, 21, 22, 23)),
+                patch.object(fleet_v1_boot_owner, "return_worker_project_once",
+                             side_effect=lambda order, *, finish, **_: finish(order, lambda *_: None)),
                 patch("the_hive.native_worker_project_owner.read_operator_worker_assignment",
                       return_value=b"authorized") as authorize,
                 patch("the_hive.native_worker_project_owner.plan_operator_worker_project",
                       return_value=b"reserved") as reserve,
                 patch("the_hive.native_worker_project_owner.bind_operator_worker_runtime",
                       return_value=b"bound") as bind,
+                patch("the_hive.native_worker_project_owner.return_operator_worker_project",
+                      return_value=b"returned") as finish,
                 patch("the_hive.native_worker_project_owner.lease_worker_operator_image",
                       return_value=nullcontext(Path("/host-image"))) as mount,
             ):
@@ -168,6 +173,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     authorize.assert_not_called()
                     reserve.assert_not_called()
                     bind.assert_not_called()
+                    finish.assert_not_called()
                     mount.assert_not_called()
                 else:
                     sender.send(frame)
@@ -200,7 +206,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                         authorize.assert_not_called()
                         commit.assert_not_called()
                         cleanup.assert_not_called()
-                    else:
+                    elif operation == wire.WORKER_BIND_PROJECT_FRAME:
                         self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(5))
                         self.assertEqual(sender.recv(32), b"bound")
                         self.assertEqual(bind.call_args.args[0], b"order")
@@ -209,6 +215,13 @@ class NativeMcpServiceTests(unittest.TestCase):
                         authorize.assert_not_called()
                         commit.assert_not_called()
                         cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(4), wire._AUTHORIZATION_SIZE.pack(8))
+                        self.assertEqual(sender.recv(32), b"returned")
+                        self.assertEqual(finish.call_args.args[0], b"order")
+                        self.assertEqual(finish.call_args.kwargs["image"], Path("/host-image"))
+                        authorize.assert_not_called()
+                        bind.assert_not_called()
                 project.assert_not_called()
 
     def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):

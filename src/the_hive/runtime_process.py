@@ -185,6 +185,8 @@ class WorkerServiceScopeIdentity:
     device: int
     inode: int
     boot_id: str
+    worker_uid: int | None = None
+    worker_gid: int | None = None
 
     def __post_init__(self) -> None:
         from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
@@ -200,6 +202,11 @@ class WorkerServiceScopeIdentity:
             or self.device < 0
             or type(self.inode) is not int
             or self.inode <= 0
+            or (
+                (self.worker_uid is not None or self.worker_gid is not None)
+                and any(type(value) is not int or not 1 <= value < 2**32 - 1
+                        for value in (self.worker_uid, self.worker_gid))
+            )
         ):
             raise BoundedProcessError("command_group_unavailable")
 

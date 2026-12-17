@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
 from functools import partial
 from hashlib import sha256
 import json
@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import socket
 import stat
+import select
 from struct import pack
 import subprocess
 import sys
@@ -21,7 +22,7 @@ if TYPE_CHECKING:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.hive.runtime import HiveRuntime
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live
+from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live, _send, _wait
 from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
 from the_hive.fleet_v1_admission_mount import (
     _attach_worker_view, _clone_worker_view, _unmount_worker_view, run_worker_host_mount_operation,
@@ -31,11 +32,13 @@ from the_hive.fleet_worker_assignment_handoff import (
 )
 from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_READY, WORKER_CAPACITY_UNAVAILABLE,
-    WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, lease_project_peer_fd,
+    WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, _read_worker_project_permissions,
+    lease_project_peer_fd, send_worker_permission_bytes,
 )
+from the_hive.native_owner_witness import _hold_socket_peer_pidfd
 from the_hive.native_mcp_child_launcher import _stop_worker
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
-from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2
+from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2, WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import (
     UseLease, WorktreeLifecycleStore, _binding_from_payload, _binding_payload, _lease_from_payload, _lease_payload,
 )
@@ -61,6 +64,11 @@ _PROJECT_BIND_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from the_hive.native_worker_project_owner import serve_project_bind_child; "
     "raise SystemExit(serve_project_bind_child())"
+)
+_PROJECT_RETURN_CHILD = (
+    "import sys; sys.path.insert(0, sys.argv.pop(1)); "
+    "from the_hive.native_worker_project_owner import serve_project_return_child; "
+    "raise SystemExit(serve_project_return_child())"
 )
 _CAPACITY_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -347,6 +355,10 @@ def _reserve_worker_worktree(
             )
 
 
+def _worker_artifact_run_id(lease: UseLease) -> str:
+    return "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
+
+
 def _plan_worker_worktree(
     runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
     *, broker_pid: int, broker_pidfd: int, broker_gid: int, mcs_pair: str, generation: int, now: int,
@@ -386,7 +398,7 @@ def _plan_worker_worktree(
                 lifecycle, lease, scope_store, scope, owner_pidfd=broker_pidfd,
             ) as (_, workspace),
         ):
-            run_id = "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
+            run_id = _worker_artifact_run_id(lease)
             location = access.location("artifacts", object_id=run_id)
             if location.relative_parts:
                 location = _producer_directory(access, "artifacts", run_id)
@@ -565,6 +577,145 @@ def _decode_lease(raw: bytes, *, bound: bool = False) -> UseLease:
         return lease
     except (ValueError, KeyError, TypeError, RecursionError) as exc:
         raise WorkerProjectHandoffError("native_worker_project_lease_unverified") from exc
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class WorkerProjectReturn:
+    prepared: UseLease
+    bound: UseLease
+    permissions: WorkerPermissionReceipt
+    mcs_pair: str
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "prepared": _encode_lease(self.prepared).decode("utf-8"),
+            "bound": _encode_lease(self.bound).decode("utf-8"),
+            "permissions": asdict(self.permissions),
+            "mcs_pair": self.mcs_pair,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "WorkerProjectReturn":
+        from the_hive.fleet_worker_project_permissions import require_worker_return_binding
+
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            request = cls(
+                _decode_lease(data["prepared"].encode("utf-8")),
+                _decode_lease(data["bound"].encode("utf-8"), bound=True),
+                WorkerPermissionReceipt(**data["permissions"]), data["mcs_pair"],
+            )
+            require_worker_return_binding(request.prepared, request.bound, request.mcs_pair)
+            if request.permissions.size > MAX_HIVE_STATE_BYTES or request.encode() != raw:
+                raise ValueError
+            return request
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+            raise WorkerProjectHandoffError("worker_project_return_unverified") from error
+
+    def completion(self) -> bytes:
+        return b"F" + WorktreeLifecycleStore._worker_return_digest(self.bound).encode("ascii")
+
+
+def serve_project_return_child() -> int:
+    from the_hive.fleet_worker_project_permissions import finish_worker_project_use
+    from the_hive.server import build_current_hive_runtime
+
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 4:
+        raise WorkerProjectHandoffError("worker_project_return_unverified")
+    channel_fd, owner_fd, deadline = map(int, sys.argv[1:])
+    os.set_inheritable(channel_fd, False)
+    os.set_inheritable(owner_fd, False)
+    request = WorkerProjectReturn.decode(sys.stdin.buffer.read(8193))
+    with socket.socket(fileno=channel_fd) as channel, _hold_socket_peer_pidfd(channel) as supervisor_pidfd:
+        credentials = _CREDENTIALS.unpack(channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size))
+        if channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET or credentials[1:] != (0, 0):
+            raise WorkerProjectHandoffError("worker_project_return_unverified")
+        channel.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        WorktreeLifecycleStore._require_worker_source_owner(request.bound, owner_fd)
+
+        def restore(source: int, raw: bytes) -> bool:
+            _wait(channel, supervisor_pidfd, select.POLLOUT, deadline)
+            if channel.sendmsg([b"R"], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", source))],
+                               socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != 1:
+                return False
+            send_worker_permission_bytes(channel, supervisor_pidfd, raw, deadline_ns=deadline)
+            return _receive_peer_packet(channel, credentials, supervisor_pidfd, deadline, limit=1) == b"A"
+
+        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+            lifecycle = WorktreeLifecycleStore(runtime.state)
+            completion = lifecycle.completed_worker_use(request.bound)
+            if completion is None:
+                repositories = [
+                    row for row in runtime.repositories._bindings.values()
+                    if row.common_git_identity is not None
+                    and row.common_git_identity.path == request.bound.binding.git_common_directory
+                ]
+                if len(repositories) != 1:
+                    raise WorkerProjectHandoffError("worker_project_return_unverified")
+                repository = repositories[0]
+                run_id = _worker_artifact_run_id(request.prepared)
+                with runtime.repositories.storage_access(
+                    repository.repo_id, common_git_identity=repository.common_git_identity.key,
+                    expected_generation=runtime.repositories.storage_generation,
+                ) as access:
+                    completion = finish_worker_project_use(
+                        lifecycle, request.prepared, request.bound, access.location("artifacts", object_id=run_id),
+                        request.permissions, mcs_pair=request.mcs_pair, restore_project=restore, now=int(time()),
+                    )
+            if not completion.confirms(request.bound):
+                raise WorkerProjectHandoffError("worker_project_return_unverified")
+        _send(channel, supervisor_pidfd, request.completion(), deadline)
+        _wait(channel, supervisor_pidfd, select.POLLIN, deadline)
+        if channel.recv(1, socket.MSG_DONTWAIT):
+            raise WorkerProjectHandoffError("worker_project_return_unverified")
+    return 0
+
+
+def return_operator_worker_project(
+    request: WorkerProjectReturn, broker_pidfd: int, deadline_ns: int,
+    restore: Callable[[int, bytes], None], *, image: Path, uid: int, gid: int, home: str, user: str,
+) -> bytes:
+    if os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute() or uid <= 0 or gid <= 0:
+        raise WorkerProjectHandoffError("worker_project_return_unverified")
+    payload = request.encode()
+    if len(payload) > 8192:
+        raise WorkerProjectHandoffError("worker_project_return_unverified")
+    with ExitStack() as held:
+        parent, child = socket.socketpair(type=socket.SOCK_SEQPACKET)
+        held.enter_context(parent)
+        held.enter_context(child)
+        parent.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+        child_fds = (child.fileno(), broker_pidfd)
+        worker = run_worker_host_mount_operation(partial(
+            subprocess.Popen,
+            [sys.executable, "-I", "-B", "-c", _PROJECT_RETURN_CHILD, str(image / "src"),
+             *(str(fd) for fd in child_fds), str(deadline_ns)],
+            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=child_fds,
+            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        ))
+        held.callback(_stop_worker, worker)
+        child.close()
+        pidfd = os.pidfd_open(worker.pid)
+        held.callback(os.close, pidfd)
+        credentials = (worker.pid, uid, gid)
+        with worker.stdin as stream:
+            stream.write(payload)
+        _wait(parent, pidfd, select.POLLIN, deadline_ns)
+        if parent.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"R":
+            with lease_project_peer_fd(parent, pidfd, credentials, limit=1, deadline_ns=deadline_ns) as (frame, source):
+                if frame != b"R":
+                    raise WorkerProjectHandoffError("worker_project_return_unverified")
+                raw = _read_worker_project_permissions(parent, pidfd, credentials, request.permissions, deadline_ns=deadline_ns)
+                restore(source, raw)
+            _send(parent, pidfd, b"A", deadline_ns)
+        result = _receive_peer_packet(parent, credentials, pidfd, deadline_ns, limit=len(request.completion()))
+        if result != request.completion():
+            raise WorkerProjectHandoffError("worker_project_return_unverified")
+        parent.shutdown(socket.SHUT_WR)
+        if worker.wait(timeout=max(0, deadline_ns - monotonic_ns()) / 1e9) != 0:
+            raise WorkerProjectHandoffError("worker_project_return_unverified")
+        return result
 
 
 def serve_child() -> int:

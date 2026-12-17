@@ -89,6 +89,146 @@ def _next(state, **changes):
     )
 
 
+@pytest.mark.parametrize("outcome", ("restore", "replay", "changed_plan"))
+def test_native_worker_return_acknowledges_only_restored_or_already_completed_use(state_root, monkeypatch, outcome):
+    from the_hive import native_worker_project_owner as owner
+    from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+    from the_hive.runtime_process import WorkerServiceScopeIdentity
+    from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
+    from the_hive.worktree_lifecycle import RuntimeProcessIdentity, UseLease, WorktreeBinding, _current_process_identity
+
+    uid, gid = os.getuid(), os.getgid()
+    if not uid or not gid:
+        pytest.skip("operator child test requires a non-root identity")
+    current = _current_process_identity()
+    prepared = UseLease(
+        "root-worker-use", WorktreeBinding("repo:1:2", state_root, state_root, *_identity(state_root), 1),
+        "dw-" + "7" * 32, "request-a", "workpackage-one", 3, 5, current, None, None, 1,
+    )
+    unit = agent_unit_name_for_mcs("c1,c9")
+    post = WorkerServiceScopeIdentity(unit, f"/system.slice/{unit}", "a" * 32, 1, 2, current.boot_id, 2000, 2000)
+    runtime = RuntimeProcessIdentity(7, 8, current.boot_id, 7, "a" * 64)
+    use = replace(prepared, revision=4, fence=6, runtime_process=runtime, runtime_scope=post)
+    plan = b"plan"
+    request = owner.WorkerProjectReturn(prepared, use, WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan)), "c1,c9")
+    assert owner.WorkerProjectReturn.decode(request.encode()) == request
+    actual_popen = subprocess.Popen
+    executable = sys.executable
+    owner_pidfd = os.pidfd_open(os.getpid())
+    touched = []
+
+    def launch(argv, **kwargs):
+        private, original = kwargs["pass_fds"]
+        assert original == owner_pidfd and str(private) in argv
+        code = (
+            "import os,socket,struct,sys; sys.stdin.buffer.read(); "
+            "s=socket.socket(fileno=int(sys.argv[1])); "
+            "fd=os.open(sys.argv[2], os.O_RDONLY | os.O_DIRECTORY); "
+            "mode=sys.argv[3]; "
+            "exec(\"if mode != 'replay':\\n s.sendmsg([b'R'], "
+            "[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack('=i',fd))]); "
+            "s.send(b'P'+(b'plan' if mode=='restore' else b'fake')); assert s.recv(1)==b'A'\"); "
+            "s.send(bytes.fromhex(sys.argv[4])); assert s.recv(1)==b''; os.close(fd)"
+        )
+        return actual_popen(
+            [executable, "-c", code, str(private), str(state_root), outcome, request.completion().hex()],
+            pass_fds=(private, original), stdin=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        )
+
+    def restore(fd, raw):
+        assert (os.fstat(fd).st_dev, os.fstat(fd).st_ino) == _identity(state_root)
+        assert raw == plan
+        touched.append(True)
+
+    monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(owner.subprocess, "Popen", launch)
+    monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())
+    try:
+        def finish():
+            return owner.return_operator_worker_project(
+                request, owner_pidfd, monotonic_ns() + 5_000_000_000, restore,
+                image=state_root, uid=uid, gid=gid, home=str(state_root), user="operator",
+            )
+        if outcome == "changed_plan":
+            with pytest.raises(WorkerProjectHandoffError, match="worker_project_permission_receipt_changed"):
+                finish()
+        else:
+            assert finish() == request.completion()
+        assert touched == ([True] if outcome == "restore" else [])
+    finally:
+        os.close(owner_pidfd)
+
+
+@pytest.mark.parametrize("drift", (None, "phase", "permissions", "assignment"))
+def test_root_worker_project_return_requires_the_current_ledger_grant(state_root, monkeypatch, drift):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive.fleet_home_broker_protocol import agent_unit_name_for_mcs
+    from the_hive.native_worker_project_owner import WorkerProjectReturn
+    from the_hive.runtime_process import WorkerServiceScopeIdentity
+    from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
+    from the_hive.worktree_lifecycle import RuntimeProcessIdentity, UseLease, WorktreeBinding, _current_process_identity
+
+    boot = fleet_v1_boot_owner
+    harness = _build_harness()
+    reserved = harness.port.coordinate(harness.ticket, harness.carrier)
+    ticket = replace(reserved._attempt.ticket, phase=SpawnPhase.RUNNING if drift != "phase" else SpawnPhase.START_GRANTED)
+    ledger = harness.backend.read()
+    (intent,) = ledger.registry_intents
+    plan = b"plan"
+    receipt = WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
+    ledger = replace(
+        ledger, tickets=(ticket,),
+        registry_intents=(replace(intent, project_permissions=receipt if drift != "permissions" else
+                                  replace(receipt, sha256="e" * 64)),),
+    )
+    registry = SimpleNamespace(
+        _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
+        _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(ledger)),
+    )
+    current = _current_process_identity()
+    prepared = UseLease(
+        "root-worker-use", WorktreeBinding("repo:1:2", state_root, state_root, *_identity(state_root), 1),
+        harness.port.principal_id, ticket.request_id, ticket.work_package_id if drift != "assignment" else "other",
+        3, 5, current, None, None, 1,
+    )
+    unit = agent_unit_name_for_mcs("c1,c9")
+    scope = WorkerServiceScopeIdentity(unit, f"/system.slice/{unit}", "a" * 32, 1, 2, current.boot_id, 2000, 2000)
+    runtime = RuntimeProcessIdentity(7, 8, current.boot_id, 7, "a" * 64)
+    bound = replace(prepared, revision=4, fence=6, runtime_process=runtime, runtime_scope=scope)
+    request = WorkerProjectReturn(prepared, bound, receipt, "c1,c9")
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority",
+                        lambda *a, **k: nullcontext(SimpleNamespace(registry=registry, runtime_fd=42)))
+    restored = []
+
+    def restore(runtime_fd, pending, ended, pin, raw, source, **options):
+        assert (runtime_fd, pending, ended, pin, raw, source) == (42, prepared, bound, receipt, plan, 11)
+        assert options["worker_owner"] == (2000, 2000) and options["mcs_pair"] == "c1,c9"
+        restored.append(True)
+        return True
+
+    def finish(current_request, restore_project):
+        assert current_request == request
+        restore_project(11, plan)
+        return request.completion()
+
+    monkeypatch.setattr(boot, "_return_worker_project_views", restore)
+
+    def execute():
+        return boot.return_worker_project_once(
+            boot.encode_worker_return_order(SPEC, request), finish=finish, require_broker=lambda: None,
+            deadline_ns=monotonic_ns() + 1_000_000_000,
+        )
+
+    if drift is None:
+        assert execute() == request.completion() and restored == [True]
+    else:
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_return_unverified"):
+            execute()
+        assert not restored
+
+
 def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):
     from concurrent.futures import ThreadPoolExecutor
     from the_hive import fleet_worker_project_handoff as wire

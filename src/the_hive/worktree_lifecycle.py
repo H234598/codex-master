@@ -408,6 +408,13 @@ class WorkerUseCompletion:
     lease: UseLease
     _seal: object
 
+    @classmethod
+    def _issue(cls, lease: UseLease) -> WorkerUseCompletion:
+        completion = object.__new__(cls)
+        object.__setattr__(completion, "lease", lease)
+        object.__setattr__(completion, "_seal", _WORKER_USE_COMPLETION_SEAL)
+        return completion
+
     def confirms(self, lease: UseLease) -> bool:
         return (
             type(self) is WorkerUseCompletion
@@ -697,14 +704,19 @@ def _runtime_process_from_payload(payload: object) -> RuntimeProcessIdentity:
 
 
 def _runtime_scope_payload(identity: G5ScopeIdentity | WorkerServiceScopeIdentity) -> dict[str, object]:
-    return asdict(identity)
+    result = asdict(identity)
+    if "worker_uid" in result and result["worker_uid"] is None:
+        del result["worker_uid"], result["worker_gid"]
+    return result
 
 
 def _runtime_scope_from_payload(payload: object) -> G5ScopeIdentity | WorkerServiceScopeIdentity:
     from the_hive.runtime_process import G5ScopeIdentity, WorkerServiceScopeIdentity
 
     fields = {"unit_name", "control_group", "invocation_id", "device", "inode"}
-    if not isinstance(payload, Mapping) or set(payload) not in (fields, fields | {"boot_id"}):
+    if not isinstance(payload, Mapping) or set(payload) not in (
+        fields, fields | {"boot_id"}, fields | {"boot_id", "worker_uid", "worker_gid"},
+    ):
         raise WorktreeLifecycleError("lifecycle_state_invalid")
     try:
         if "boot_id" in payload:
@@ -3652,7 +3664,7 @@ class WorktreeLifecycleStore:
         identity = _runtime_process_identity(pid)
         scope = WorkerServiceScopeIdentity(
             post.unit_name, f"/system.slice/{post.unit_name}", post.invocation_id,
-            post.cgroup_dev, post.cgroup_ino, identity.boot_id,
+            post.cgroup_dev, post.cgroup_ino, identity.boot_id, post.agent_uid, post.agent_gid,
         )
 
         def verify_pidfd() -> None:
@@ -3841,10 +3853,32 @@ class WorktreeLifecycleStore:
             raise WorktreeLifecycleError("worker_project_return_unverified")
         observed = RuntimeEndEvidence.observe(lease, now=now)
         self._end_use(lease, observed, now=now, restore_worker=restore)
-        completion = object.__new__(WorkerUseCompletion)
-        object.__setattr__(completion, "lease", lease)
-        object.__setattr__(completion, "_seal", _WORKER_USE_COMPLETION_SEAL)
-        return completion
+        return WorkerUseCompletion._issue(lease)
+
+    def completed_worker_use(self, lease: UseLease) -> WorkerUseCompletion | None:
+        """Recover exactly the return already committed by this lifecycle owner."""
+        from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+        if type(lease) is not UseLease or type(lease.runtime_scope) is not WorkerServiceScopeIdentity:
+            raise WorktreeLifecycleError("worker_project_return_unverified")
+        proof = self._worker_return_digest(lease)
+        with self._owner_entry(read_only=True):
+            tree = self._get_tree(self._read_locked(), _binding_key(lease.binding), lease.binding, create=False)
+            if (
+                tree is None or any(row["lease_id"] == lease.lease_id for row in tree["active_uses"])
+                or not any(
+                    row.get("lease_id") == lease.lease_id and row.get("event") == "process_exit_observed"
+                    and row.get("worker_return_digest") == proof
+                    for row in tree["use_history"]
+                )
+            ):
+                return None
+            return WorkerUseCompletion._issue(lease)
+
+    @staticmethod
+    def _worker_return_digest(lease: UseLease) -> str:
+        payload = {"binding": _binding_payload(lease.binding), "lease": _lease_payload(lease)}
+        return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
     def _end_use(
         self, lease: UseLease, evidence: RuntimeEndEvidence, *, now: int,
@@ -3922,7 +3956,10 @@ class WorktreeLifecycleStore:
                         raise WorktreeLifecycleError('native_association_stale')
                     reference.update(phase='runtime_ended_retained', runtime_end={'scope': asdict(lease.runtime_scope), 'observed_at': evidence.observed_at}, revision=cast(int, reference['revision']) + 1)
             tree['active_uses'].remove(matches[0])
-            tree['use_history'].append({'lease_id': lease.lease_id, 'event': 'process_exit_observed', 'observed_at': evidence.observed_at})
+            ended = {'lease_id': lease.lease_id, 'event': 'process_exit_observed', 'observed_at': evidence.observed_at}
+            if restore_worker is not None:
+                ended['worker_return_digest'] = self._worker_return_digest(lease)
+            tree['use_history'].append(ended)
             del tree['use_history'][:-_MAX_HISTORY_PER_WORKTREE]
             tree['revision'] += 1
             tree['fence'] += 1

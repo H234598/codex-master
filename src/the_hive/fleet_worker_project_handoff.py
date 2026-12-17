@@ -32,6 +32,7 @@ WORKER_HOME_CLEANUP_FRAME = b"D"
 WORKER_AUTHORIZATION_FRAME = b"A"
 WORKER_PLAN_PROJECT_FRAME = b"W"
 WORKER_BIND_PROJECT_FRAME = b"B"
+WORKER_RETURN_PROJECT_FRAME = b"T"
 WORKER_CAPACITY_FRAME = b"K"
 WORKER_CAPACITY_REQUEST = b"worker-capacity"
 WORKER_CAPACITY_RELEASE = b"release-capacity"
@@ -40,7 +41,7 @@ WORKER_CAPACITY_READY = b"capacity-ready"
 WORKER_CAPACITY_UNAVAILABLE = b"capacity-unavailable"
 _OWNER_REQUEST_FRAMES = (
     WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME, WORKER_AUTHORIZATION_FRAME,
-    WORKER_PLAN_PROJECT_FRAME, WORKER_BIND_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
+    WORKER_PLAN_PROJECT_FRAME, WORKER_BIND_PROJECT_FRAME, WORKER_RETURN_PROJECT_FRAME, WORKER_CAPACITY_FRAME,
 )
 _AUTHORIZATION_SIZE = Struct("!I")
 _PERMISSION_CHUNK_BYTES = 32768
@@ -215,11 +216,17 @@ def send_worker_project_handoff(
         if connection.sendmsg([request], rights, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(request):
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
         _send(connection, peer_pidfd, _HOME_FRAME + home_bytes, deadline_ns)
-        for offset in range(0, len(permission_bytes), _PERMISSION_CHUNK_BYTES):
-            _send(
-                connection, peer_pidfd,
-                _PERMISSION_FRAME + permission_bytes[offset:offset + _PERMISSION_CHUNK_BYTES], deadline_ns,
-            )
+        send_worker_permission_bytes(connection, peer_pidfd, permission_bytes, deadline_ns=deadline_ns)
+
+
+def send_worker_permission_bytes(
+    connection: socket.socket, peer_pidfd: int, permission_bytes: bytes, *, deadline_ns: int,
+) -> None:
+    for offset in range(0, len(permission_bytes), _PERMISSION_CHUNK_BYTES):
+        _send(
+            connection, peer_pidfd,
+            _PERMISSION_FRAME + permission_bytes[offset:offset + _PERMISSION_CHUNK_BYTES], deadline_ns,
+        )
 
 
 def _require_project_owner_peer(connection: socket.socket) -> None:

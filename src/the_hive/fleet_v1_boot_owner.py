@@ -64,6 +64,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     _regular_pool_base_bytes,
     _require_protected_v1_stage,
     _require_selected_v1_stage,
+    _require_worker_registry_intent,
     _v1_stage_scope,
     read_worker_project_start,
     require_worker_project_start,
@@ -114,6 +115,7 @@ from the_hive.worker_spawn_ledger import (
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
+from the_hive.native_worker_project_owner import WorkerProjectReturn
 
 
 _WORKER_HOME_PARENT = "/var/lib/private"
@@ -1263,6 +1265,73 @@ def bind_worker_project_once(
             revalidate()
             result = bind(observed, worker_fd, group_fd, workspace_fd)
             revalidate()
+            return result
+
+
+def encode_worker_return_order(release: ControlReleaseSpecV2, request: WorkerProjectReturn) -> bytes:
+    return json.dumps({
+        "release": encode_control_release_v2(release).decode("utf-8"), "return": request.encode().decode("utf-8"),
+    }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+def return_worker_project_once(
+    raw: bytes, *,
+    finish: Callable[[WorkerProjectReturn, Callable[[int, bytes], None]], bytes],
+    require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    from time import time
+    from the_hive.runtime_process import WorkerServiceScopeIdentity
+
+    try:
+        body = json.loads(raw.decode("utf-8"))
+        manifest = body["release"].encode("utf-8")
+        release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
+        request = WorkerProjectReturn.decode(body["return"].encode("utf-8"))
+        if encode_worker_return_order(release, request) != raw:
+            raise ValueError
+    except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+        raise root.RootSystemBusError("root_worker_project_return_unverified") from error
+    scope = request.bound.runtime_scope
+    if type(scope) is not WorkerServiceScopeIdentity or scope.worker_uid is None or scope.worker_gid is None:
+        root._fail("root_worker_project_return_unverified")
+    with _lease_installed_worker_project_authority(release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        with registry._lease_current_snapshot() as snapshot:
+            ledger = _decode_worker_ledger(
+                registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            )
+            worker = next((row for row in snapshot.runtime_principals if (
+                type(row) is FleetDynamicWorkerPrincipalV2 and row.principal_id == request.bound.principal_id
+            )), None)
+            if worker is None:
+                root._fail("root_worker_project_return_unverified")
+            ticket, intent = _require_worker_registry_intent(
+                worker,
+                next((row for row in ledger.tickets if row.ticket_id == worker.ticket_id), None),
+                next((row for row in ledger.registry_intents if row.ticket_id == worker.ticket_id), None),
+            )
+            if (
+                ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+                or ticket.work_package_id != request.bound.assignment_id
+                or ticket.request_id != request.bound.session_id
+                or intent.project_permissions != request.permissions
+            ):
+                root._fail("root_worker_project_return_unverified")
+
+            def restore(source: int, plan: bytes) -> None:
+                require_broker()
+                root._pid1_now(deadline_ns)
+                _return_worker_project_views(
+                    authority.runtime_fd, request.prepared, request.bound, request.permissions,
+                    plan, source, mcs_pair=request.mcs_pair, worker_owner=(scope.worker_uid, scope.worker_gid),
+                    now=int(time()),
+                )
+
+            require_broker()
+            result = finish(request, restore)
+            require_broker()
+            if result != request.completion():
+                root._fail("root_worker_project_return_unverified")
             return result
 
 

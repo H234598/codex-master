@@ -289,6 +289,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_HOME_CLEANUP_FRAME,
     WORKER_HOME_COMMIT_FRAME,
     WORKER_PLAN_PROJECT_FRAME,
+    WORKER_RETURN_PROJECT_FRAME,
     WorkerProjectHandoff,
     WorkerRuntimeUse,
     _require_project_owner_peer,
@@ -3747,11 +3748,46 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
         use = _decode_lease(raw, bound=True)
         if (
             type(use.runtime_scope) is not WorkerServiceScopeIdentity
+            or (use.runtime_scope.worker_uid, use.runtime_scope.worker_gid)
+            != (session.process.agent_uid, session.process.agent_gid)
             or use.revision <= lease.revision or use.fence <= lease.fence
             or replace(use, runtime_scope=None, runtime_process=None, revision=lease.revision, fence=lease.fence) != lease
         ):
             _fail("root_worker_runtime_unverified")
         return use
+
+    def finish_project_runtime(
+        self, prepared: UseLease, bound: UseLease, *,
+        binding: PendingStartBinding,
+    ) -> WorkerUseCompletion:
+        from the_hive.fleet_v1_boot_owner import encode_worker_return_order
+        from the_hive.native_worker_project_owner import WorkerProjectReturn
+
+        attempt = self._start._attempt
+
+        def require_running_ticket() -> None:
+            ticket = attempt.ticket
+            if (
+                ticket.phase not in (SpawnPhase.RUNNING, SpawnPhase.DRAINING, SpawnPhase.CHECKPOINTED)
+                or self._coordinator.ledger.read(ticket.request_id) is not ticket
+                or bound.principal_id != self.selection.principal.principal_id
+                or bound.assignment_id != ticket.work_package_id
+            ):
+                _fail("root_worker_completion_receipt_unverified")
+
+        require_running_ticket()
+        request = WorkerProjectReturn(prepared, bound, self.selection.permissions, binding.identity.mcs_pair)
+        deadline_ns = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+        with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+            send_worker_owner_request(
+                connection, owner_pidfd, WORKER_RETURN_PROJECT_FRAME,
+                encode_worker_return_order(binding.release, request), deadline_ns=deadline_ns,
+            )
+            result = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
+        require_running_ticket()
+        if result != request.completion():
+            _fail("root_worker_completion_receipt_unverified")
+        return WorkerUseCompletion._issue(bound)
 
 
 class _RootRegistryAgentStartSource(_NonTransferable):
@@ -4029,6 +4065,7 @@ class _RootManagedAgentSession(_NonTransferable):
     worker_project_identity: tuple[int, int] | None = None
     worker_permissions: WorkerPermissionReceipt | None = None
     worker_use: UseLease | None = None
+    finish_worker_project: Callable[[], WorkerUseCompletion] | None = None
     teamlead_identity: BrokerIdentity | None = None
     teamlead_scope: tuple[str, str] | None = None
     _adopted: bool = False
@@ -4800,13 +4837,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
             _RootManagedAgentSession | None,
         ],
         bind_use: Callable[[Pid1PostStart, int, int], UseLease] | None = None,
-        finish_use: Callable[[UseLease], WorkerUseCompletion],
+        finish_use: Callable[[UseLease], WorkerUseCompletion] | None = None,
         runtime_teamlead_id: str | None = None,
     ) -> dict[str, str]:
         """Check the order's socket before claiming or reserving any Worker resources."""
         native_assignment = teamlead is None and dispatcher is None and authority is None
         if (
-            not all(map(callable, (prepare, launch, finish_use)))
+            not all(map(callable, (prepare, launch)))
+            or (finish_use is not None and not callable(finish_use))
             or (bind_use is not None and not callable(bind_use))
             or (not callable(issue_capacity) and not (native_assignment and issue_capacity is None))
             or (not callable(resolve) and not (native_assignment and resolve is None))
@@ -4973,7 +5011,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             _RootManagedAgentSession | None,
         ],
         bind_use: Callable[[Pid1PostStart, int, int], UseLease] | None,
-        finish_use: Callable[[UseLease], WorkerUseCompletion],
+        finish_use: Callable[[UseLease], WorkerUseCompletion] | None,
     ) -> dict[str, str]:
         recorded = Event()
         running = False
@@ -4982,11 +5020,13 @@ class _RootWorkerUsageProvider(_NonTransferable):
             require_requester()
             return prepare(bound)
 
-        def finish_after_start(worker: FleetDynamicWorkerPrincipalV2, use: UseLease) -> WorkerUseCompletion:
+        def finish_after_start(
+            worker: FleetDynamicWorkerPrincipalV2, use: UseLease, finish: Callable[[], WorkerUseCompletion],
+        ) -> WorkerUseCompletion:
             recorded.wait()
             if not running:
                 _fail("root_agent_managed_cleanup_unconfirmed")
-            completion = finish_use(use)
+            completion = finish()
             if type(completion) is not WorkerUseCompletion or not completion.confirms(use):
                 _fail("root_agent_managed_cleanup_unconfirmed")
             _record_completed_worker(coordinator, reserved, completion)
@@ -5023,9 +5063,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     use = bind_use(session.process, session.pidfd, session.worker_cgroup_fd)
                 if type(use) is not UseLease or use.assignment_id != grant._attempt.ticket.work_package_id:
                     _fail("root_worker_project_start_unverified")
+                finish = session.finish_worker_project
+                if finish is None:
+                    if finish_use is None:
+                        _fail("root_worker_completion_receipt_unverified")
+                    finish = partial(finish_use, use)
                 return self.adopt_worker_session(
                     coordinator.allocator, account.lease, account.receipt, session, activity,
-                    use=use, finish=partial(finish_after_start, worker, use),
+                    use=use, finish=partial(finish_after_start, worker, use, finish),
                 )
             finally:
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
@@ -8401,6 +8446,9 @@ def _start_managed_v1_pool_attempt(
                         session.observe_worker_family_end = partial(manager._observer.worker_family_ended, session.process)
                         session.worker_use = proof.bind_project_runtime(
                             prepared_worker_use, session, binding=prepared, deadline_ns=deadline_ns,
+                        )
+                        session.finish_worker_project = partial(
+                            proof.finish_project_runtime, prepared_worker_use, session.worker_use, binding=prepared,
                         )
                     elif review_assignment is None:
                         session.teamlead_identity = prepared.identity
