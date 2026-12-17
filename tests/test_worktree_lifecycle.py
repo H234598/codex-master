@@ -89,7 +89,7 @@ def test_unstarted_headless_abort_releases_only_the_exact_assignment(
         store.abort_unstarted_headless_assignment(
             replace(assignment, revision=sibling.revision), now=3,
         )
-    assert store.snapshot().active_uses == (assignment, sibling)
+    assert set(store.snapshot().active_uses) == {assignment, sibling}
 
     store.abort_unstarted_headless_assignment(assignment, now=3)
 

@@ -4571,6 +4571,25 @@ def test_headless_write_worktree_create_assign_runner_integration(
     assert active_uses[0].principal_id == "d1"
 
 
+def test_headless_pre_spawn_release_failure_stays_visible_to_the_caller():
+    lifecycle = Mock()
+    lifecycle.abort_unstarted_headless_assignment.side_effect = WorktreeLifecycleError(
+        "runtime_reference_active"
+    )
+    failure = server.HeadlessWriteScopeFailure(
+        "headless_attestation_invalid", "attestation changed", "retry",
+    )
+
+    with pytest.raises(server.AgentError) as raised:
+        server._abort_unstarted_headless_worktree_use((lifecycle, Mock()), failure)
+
+    assert server.public_error_payload(raised.value) == {
+        "error": "headless_pre_spawn_worktree_release_unverified",
+        "worktree_release_state": "unverified",
+        "assignment_error": "headless_attestation_invalid",
+    }
+
+
 @pytest.mark.parametrize(
     ("runner_error", "readers_alive", "tracked_use"),
     [(False, False, False), (True, False, False), (False, True, False), (True, False, True)],

@@ -18501,10 +18501,13 @@ def _abort_unstarted_headless_worktree_use(
     try:
         lifecycle.abort_unstarted_headless_assignment(lease, now=int(time.time()))
     except Exception as cleanup_error:
-        error.add_note(
-            "headless_pre_spawn_worktree_release_unverified: "
-            + type(cleanup_error).__name__
-        )
+        raise AgentError(
+            "headless_pre_spawn_worktree_release_unverified",
+            {
+                "worktree_release_state": "unverified",
+                "assignment_error": safe_error_text(error),
+            },
+        ) from cleanup_error
 
 
 def _g5_runner_env_prefix(
@@ -20187,11 +20190,11 @@ def _assign_headless_agent(
         if write_scope_binding is not None and write_scope_store is not None:
             with contextlib.suppress(Exception):
                 write_scope_store.finalize(write_scope_binding)
-        _abort_unstarted_headless_worktree_use(lifecycle_use, error)
         release_headless_inflight_claim()
         if release_on_completion:
             with contextlib.suppress(Exception):
                 release_start_lease_if_safe(agent, lease, True)
+        _abort_unstarted_headless_worktree_use(lifecycle_use, error)
         raise
     try:
         result = _run_headless_process(
