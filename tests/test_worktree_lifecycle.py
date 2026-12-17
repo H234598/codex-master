@@ -8,7 +8,6 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from pathlib import PurePosixPath
 import subprocess
 import sys
 import secrets
@@ -681,7 +680,7 @@ def _begin_use_and_exit(
     )
 
 
-def _race_lifecycle_in_process(
+def _run_lifecycle_operation(
     owner_root: Path,
     checkpoint_record: dict,
     binding: WorktreeBinding,
@@ -714,13 +713,15 @@ def _race_lifecycle_in_process(
         owner.close()
 
 
-def _run_lifecycle_race(owner: OwnerFixture, binding: WorktreeBinding, operations: tuple[str, str]):
+def _run_lifecycle_processes(
+    owner: OwnerFixture, binding: WorktreeBinding, operations: tuple[str, ...],
+):
     context = multiprocessing.get_context("spawn")
-    barrier = context.Barrier(2)
+    barrier = context.Barrier(len(operations))
     output = context.Queue()
     processes = [
         context.Process(
-            target=_race_lifecycle_in_process,
+            target=_run_lifecycle_operation,
             args=(owner.root, owner.checkpoint_record, binding, operation, barrier, output),
         )
         for operation in operations
@@ -728,7 +729,7 @@ def _run_lifecycle_race(owner: OwnerFixture, binding: WorktreeBinding, operation
     try:
         for process in processes:
             process.start()
-        results = (output.get(timeout=45), output.get(timeout=45))
+        results = tuple(output.get(timeout=45) for _ in processes)
         for process in processes:
             process.join(timeout=10)
         assert all(process.exitcode == 0 for process in processes)
@@ -740,13 +741,6 @@ def _run_lifecycle_race(owner: OwnerFixture, binding: WorktreeBinding, operation
                 process.join()
         output.close()
         output.join_thread()
-
-
-def _claim_and_exit(
-    state_root: str, binding: WorktreeBinding, output: multiprocessing.Queue
-) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    output.put(store.claim_maintenance(binding, now=5))
 
 
 def _begin_use_in_process(
@@ -1562,33 +1556,21 @@ def test_claim_rejects_wrong_revision_fence_and_replay(
 
 
 def test_maintenance_phase_is_persisted_and_claim_recovers_under_new_fence(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    context = multiprocessing.get_context("spawn")
-    binding = _binding(tmp_path)
-    state_root = tmp_path / "state"
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(store, binding, tmp_path)
-    _complete_use(store, binding)
-    output = context.Queue()
-    process = context.Process(
-        target=_claim_and_exit, args=(str(state_root), binding, output)
-    )
-    process.start()
-    stale_claim = output.get()
-    process.join()
-    assert process.exitcode == 0
+    owner, binding = enrolled_worktree
+    _complete_use(owner.store, binding, owner=owner)
+    ((outcome, stale_claim),) = _run_lifecycle_processes(owner, binding, ("claim",))
+    assert outcome == "claimed"
+    owner.close()
+    store = owner.open()
 
-    with store._state.locked():
-        document = store._state.read_json_locked(
-            PurePosixPath("worktree-lifecycle-v1.json"), max_bytes=1024 * 1024
-        )
+    with store._owner_entry(read_only=True):
+        document = store._read_locked()
     tree = next(iter(document["worktrees"].values()))
     assert tree["maintenance_operation"]["phase"] == "claimed"
 
-    recovered = WorktreeLifecycleStore(
-        HiveStateStore(state_root)
-    ).recover_maintenance_claim(binding, now=6)
+    recovered = store.recover_maintenance_claim(binding, now=6)
 
     assert recovered.claim_id == stale_claim.claim_id
     assert recovered.owner_process != stale_claim.owner_process
@@ -1596,15 +1578,11 @@ def test_maintenance_phase_is_persisted_and_claim_recovers_under_new_fence(
     with pytest.raises(
         WorktreeLifecycleError, match="maintenance_operation_incomplete"
     ):
-        WorktreeLifecycleStore(HiveStateStore(state_root)).finish_maintenance(
-            recovered, outcome="incorrectly-finished"
-        )
+        store.finish_maintenance(recovered, outcome="incorrectly-finished")
     with pytest.raises(WorktreeLifecycleError, match="maintenance_recovery_hold"):
-        WorktreeLifecycleStore(HiveStateStore(state_root)).assert_claim(recovered)
-    with store._state.locked():
-        document = store._state.read_json_locked(
-            PurePosixPath("worktree-lifecycle-v1.json"), max_bytes=1024 * 1024
-        )
+        store.assert_claim(recovered)
+    with store._owner_entry(read_only=True):
+        document = store._read_locked()
     tree = next(iter(document["worktrees"].values()))
     assert tree["maintenance_claim"] is not None
     assert tree["maintenance_operation"]["phase"] == "recovery_hold"
@@ -1615,7 +1593,7 @@ def test_competing_processes_cannot_both_own_maintenance_claim(
 ) -> None:
     owner, binding = enrolled_worktree
     _complete_use(owner.store, binding, owner=owner)
-    results = _run_lifecycle_race(owner, binding, ("claim", "claim"))
+    results = _run_lifecycle_processes(owner, binding, ("claim", "claim"))
     assert sorted(result[0] for result in results) == ["blocked", "claimed"]
     claim = next(result[1] for result in results if result[0] == "claimed")
     owner.close()
@@ -1630,7 +1608,7 @@ def test_start_and_maintenance_claim_race_has_one_atomic_winner(
 ) -> None:
     owner, binding = enrolled_worktree
     _complete_use(owner.store, binding, owner=owner)
-    results = _run_lifecycle_race(owner, binding, ("begin", "claim"))
+    results = _run_lifecycle_processes(owner, binding, ("begin", "claim"))
     outcomes = {result[0]: result[1] for result in results}
     assert set(outcomes) in ({"blocked", "claimed"}, {"began", "blocked"})
     if "claimed" in outcomes:
