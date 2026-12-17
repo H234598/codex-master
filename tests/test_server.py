@@ -24265,6 +24265,13 @@ google_accounts:
             self.assertEqual(server_module.main_cli(request), 76)
             write_codex_no_daemon_config_for_test(home)
             self.assertEqual(server_module.main_cli(request), 0)
+            self.assertEqual(
+                server_module.main_cli([*request, "--", "--model", "gpt-6.2-sol"]), 0
+            )
+            self.assertEqual(
+                server_module.main_cli([*request, "--", "--model", "gpt-6.2-terra"]), 76
+            )
+            self.assertEqual(server_module.main_cli([*request, "--model"]), 64)
             (home / "skills").mkdir(mode=0o700)
             (home / "skills/.system").mkdir(mode=0o755)
             self.assertEqual(server_module.main_cli(request), 76)

@@ -315,6 +315,58 @@ def test_pool_wrapper_prepends_flag_to_start_and_resume(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))
+def test_direct_wrapper_enforces_retired_model_policy(
+    tmp_path: Path, wrapper_kind: str
+) -> None:
+    home = tmp_path / "hive"
+    home.mkdir(mode=0o700)
+    config = _write_config(home)
+    fake = tmp_path / "fake-codex"
+    fake.write_text('#!/bin/sh\nprintf "%s\\n" "$@"\n')
+    fake.chmod(0o700)
+    wrapper = tmp_path / "wrapper"
+    wrapper.write_text(
+        server.pool_wrapper_text("q1", home, str(fake))
+        if wrapper_kind == "pool"
+        else server.fleet_wrapper_text(_agent(home), fake)
+    )
+    wrapper.chmod(0o700)
+    env = dict(os.environ)
+    env.pop("CODEX_AGENT_BIN", None)
+    for args in (
+        ("--model", "gpt-6.1-terra"),
+        ("resume", "--model=gpt-6.2-terra", "--last"),
+        ("exec", "-mgpt-6-terra", "OK"),
+        ("--config", 'model="openai/gpt-6-terra"'),
+        ("-cmodel=gpt-6-terra",),
+        ("-c", 'model="gpt-5.4-mini"'),
+    ):
+        denied = subprocess.run(
+            [str(wrapper), *args], env=env, capture_output=True, text=True, timeout=5
+        )
+        assert denied.returncode == 76
+        assert denied.stdout == ""
+        assert denied.stderr == "retired_model_unavailable\n"
+    allowed_args = ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra")
+    config.write_text('model = "gpt-6-terra"\n[features]\ndaemon_auto_start = false\n')
+    denied = subprocess.run(
+        [str(wrapper)], env=env, capture_output=True, text=True, timeout=5
+    )
+    assert denied.returncode == 76
+    assert denied.stdout == ""
+    assert denied.stderr == "retired_model_unavailable\n"
+    allowed = subprocess.run(
+        [str(wrapper), *allowed_args],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    assert allowed.stdout.splitlines() == ["--no-daemon", *allowed_args]
+
+
+@pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))
 @pytest.mark.parametrize("args", ((), ("resume", "--last")))
 def test_direct_wrapper_blocks_daemon_artifact_before_child(
     tmp_path: Path,

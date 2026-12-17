@@ -10350,7 +10350,44 @@ def _managed_codex_daemon_artifact_snapshot(
     return snapshot
 
 
-def _require_managed_codex_daemon_free(home: Path) -> None:
+def _require_direct_codex_model_allowed(
+    config: Mapping[str, Any], args: Sequence[str]
+) -> None:
+    """Reject retired selectors before executing a directly invoked Hive wrapper."""
+    overrides: list[str] = []
+    arguments = iter(args)
+    for argument in arguments:
+        if argument == "--":
+            break
+        flag, equals, attached = argument.partition("=")
+        if flag in {"-m", "--model", "-c", "--config"}:
+            value = attached if equals else next(arguments, "")
+        elif argument.startswith(("-m", "-c")) and not argument.startswith("--"):
+            flag, value = argument[:2], argument[2:]
+        else:
+            continue
+        if flag in {"-c", "--config"}:
+            key, equals, raw = value.partition("=")
+            if not equals or key.strip() != "model":
+                continue
+            try:
+                value = tomllib.loads("model=" + raw)["model"]
+            except tomllib.TOMLDecodeError:
+                value = raw
+            if not isinstance(value, str):
+                raise AgentError("managed_codex_model_config_invalid")
+        overrides.append(value)
+    selectors = overrides if overrides else [config.get("model")]
+    for selector in selectors:
+        if selector is not None and not isinstance(selector, str):
+            raise AgentError("managed_codex_model_config_invalid")
+        if is_disallowed_model(selector):
+            raise AgentError("retired_model_unavailable")
+
+
+def _require_managed_codex_daemon_free(
+    home: Path, *, launch_args: Sequence[str] | None = None
+) -> None:
     """Fail closed on daemon artifacts in exactly the bound Codex home."""
 
     if (
@@ -10414,6 +10451,8 @@ def _require_managed_codex_daemon_free(home: Path) -> None:
             home.parent
         ) or not executable_directory_chain_is_trusted(home.parent):
             raise AgentError("managed_codex_daemon_home_unknown")
+        if launch_args is not None:
+            _require_direct_codex_model_allowed(config, launch_args)
     except AgentError:
         raise
     except OSError as exc:
@@ -10423,44 +10462,63 @@ def _require_managed_codex_daemon_free(home: Path) -> None:
             os.close(home_fd)
 
 
-def _managed_codex_daemon_guard_command(home: Path) -> str:
+def _managed_codex_daemon_guard_command(
+    home: Path, *, forward_launch_args: bool = True
+) -> str:
     """Use the same fail-closed FD guard in generated direct CLI wrappers."""
 
     source_root = Path(__file__).resolve().parents[1]
+    invocation = (
+        "    _require_managed_codex_daemon_free(Path(sys.argv[2]), launch_args=sys.argv[3:])\n"
+        if forward_launch_args
+        else "    _require_managed_codex_daemon_free(Path(sys.argv[2]))\n"
+    )
+    model_errors = (
+        "'managed_codex_model_config_invalid', 'retired_model_unavailable', "
+        if forward_launch_args
+        else ""
+    )
     script = (
         "import sys\n"
         "from pathlib import Path\n"
         "try:\n"
         "    sys.path.insert(0, sys.argv[1])\n"
         "    from the_hive.server import _require_managed_codex_daemon_free\n"
-        "    _require_managed_codex_daemon_free(Path(sys.argv[2]))\n"
+        f"{invocation}"
         "except Exception as exc:\n"
         "    code = str(exc)\n"
         "    if code not in {'managed_codex_daemon_home_unknown', "
         "'managed_codex_daemon_artifact_present', "
+        f"{model_errors}"
         "'managed_codex_daemon_config_invalid'}:\n"
         "        code = 'managed_codex_daemon_guard_unavailable'\n"
         "    print(code, file=sys.stderr)\n"
         "    raise SystemExit(76)\n"
     )
+    forwarded = ' "$@"' if forward_launch_args else ""
     return (
         "/usr/bin/python3 -I -B -c "
         f"{shlex.quote(script)} {shlex.quote(str(source_root))} "
-        f"{shlex.quote(str(home))} || exit 76"
+        f"{shlex.quote(str(home))}{forwarded} || exit 76"
     )
 
 
-def _fleet_codex_daemon_guard_command(home: Path, configured: Path) -> str:
+def _fleet_codex_daemon_guard_command(
+    home: Path, configured: Path, *, forward_launch_args: bool = True
+) -> str:
     root = repo_root()
     if (
         root.parent.name != "generations"
         or re.fullmatch(r"[0-9a-f]{40}", root.name) is None
     ):
-        return _managed_codex_daemon_guard_command(home)
+        return _managed_codex_daemon_guard_command(
+            home, forward_launch_args=forward_launch_args
+        )
     stable = root.parent.parent / "the-hive-mcp"
+    forwarded = ' -- "$@"' if forward_launch_args else ""
     return (
         f"{shlex.quote(str(stable))} _guard-codex-daemon-free {shlex.quote(str(home))} "
-        f"{shlex.quote(str(configured))} || exit 76"
+        f"{shlex.quote(str(configured))}{forwarded} || exit 76"
     )
 
 
@@ -10769,8 +10827,14 @@ def _managed_codex_configured_binary(
         if len(words) != 4 or words[0] != "exec" or words[2:] != ["--no-daemon", "$@"]:
             raise AgentError("managed_codex_runner_metadata_invalid")
         configured = Path(words[1])
-        if not configured.is_absolute() or wrapper_text != fleet_wrapper_text(
-            fleet_descriptor, configured
+        desired = fleet_wrapper_text(fleet_descriptor, configured)
+        current_guard = _fleet_codex_daemon_guard_command(home, configured)
+        legacy_guard = _fleet_codex_daemon_guard_command(
+            home, configured, forward_launch_args=False
+        )
+        if not configured.is_absolute() or wrapper_text not in (
+            desired,
+            desired.replace(current_guard, legacy_guard, 1),
         ):
             raise AgentError("managed_codex_runner_metadata_invalid")
         return configured
@@ -10783,9 +10847,13 @@ def _managed_codex_configured_binary(
     if len(words) != 1:
         raise AgentError("managed_codex_runner_metadata_invalid")
     configured = Path(words[0])
-    if not configured.is_absolute() or wrapper_text != pool_wrapper_text(
-        agent, home, str(configured)
-    ):
+    desired = pool_wrapper_text(agent, home, str(configured))
+    legacy = desired.replace(
+        _managed_codex_daemon_guard_command(home),
+        _managed_codex_daemon_guard_command(home, forward_launch_args=False),
+        1,
+    )
+    if not configured.is_absolute() or wrapper_text not in (desired, legacy):
         raise AgentError("managed_codex_runner_metadata_invalid")
     return configured
 
@@ -37866,6 +37934,11 @@ def _fleet_codex_common_wrapper(
     if observed == desired:
         return old
     guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
+    previous_guard = _fleet_codex_daemon_guard_command(
+        agent.home, launcher, forward_launch_args=False
+    )
+    if observed == desired.replace(guard, previous_guard, 1):
+        return desired.encode()
     if agent.provider is Provider.OLLAMA_LOCAL:
         legacy = desired.replace(guard + "\n", "", 1).replace(
             ' --no-daemon "$@"', ' "$@"'
@@ -37878,7 +37951,9 @@ def _fleet_codex_common_wrapper(
     )
     if len(candidates) == 1:
         source = shlex.quote(str(Path(__file__).resolve().parents[1]))
-        legacy_guard = _managed_codex_daemon_guard_command(agent.home).replace(
+        legacy_guard = _managed_codex_daemon_guard_command(
+            agent.home, forward_launch_args=False
+        ).replace(
             source, shlex.quote(candidates[0]), 1
         )
         if observed == desired.replace(guard, legacy_guard, 1):
@@ -46317,14 +46392,19 @@ def main_cli(argv: list[str]) -> int:
         return 0
 
     if argv[:1] == ["_guard-codex-daemon-free"]:
-        if len(argv) != 3 or not all(
-            Path(argument).is_absolute() for argument in argv[1:]
+        if (
+            len(argv) < 3
+            or not all(Path(argument).is_absolute() for argument in argv[1:3])
+            or (len(argv) > 3 and argv[3] != "--")
         ):
             return 64
-        home, configured = map(Path, argv[1:])
+        home, configured = map(Path, argv[1:3])
         try:
             _fleet_direct_q_cache_fence(home)
-            _require_managed_codex_daemon_free(home)
+            if len(argv) > 3:
+                _require_managed_codex_daemon_free(home, launch_args=argv[4:])
+            else:
+                _require_managed_codex_daemon_free(home)
             _fleet_direct_codex_cache_guard(home, configured)
             _fleet_direct_q_cache_fence(home)
         except (AgentError, OSError) as exc:
