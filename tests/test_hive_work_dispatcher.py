@@ -607,6 +607,8 @@ def test_queen_prepares_a_replayable_worker_order_for_the_bound_project(tmp_path
     monkeypatch.setattr(server, "_resource_gate_composer_scope", nullcontext)
     monkeypatch.setattr(server, "_SUPERVISED_MCP_REQUESTER", SimpleNamespace(get=lambda: (1, 2)))
     monkeypatch.setattr(server, "_RESOURCE_GATE_RUNTIME", SimpleNamespace(get=lambda: gate))
+    visible = server._masterjet_visible_tools(server.TOOLS)
+    assert any(tool["name"] == "worker_order_prepare" for tool in visible)
     args = {
         "request_id": "1" * 32, "repo_id": "codex-master", "teamlead_id": "tl-" + "2" * 32,
         "task": "Edit one file", "scope": ["src"], "write_paths": ["src/task.py"], "complexity": "simple",

@@ -42721,12 +42721,20 @@ def _masterjet_visible_tools(
             for operation, metadata in ADMIN_OPERATION_METADATA.items()
             if metadata.scope in scopes
         )
-    return [
+    visible = [
         tool
         for tool in tools
         if tool["name"] not in _MASTERJET_ADMIN_TOOL_ROUTES
         or _MASTERJET_ADMIN_TOOL_ROUTES[tool["name"]][0] in allowed_operations
     ]
+    if any(tool["name"] == "worker_order_prepare" for tool in visible):
+        requester = _SUPERVISED_MCP_REQUESTER.get()
+        if requester:
+            home = active_codex_home_path()
+            if _is_isolated_queen_home(home) and _queen_process_role_for_mcp(home, requester):
+                return visible
+        visible = [tool for tool in visible if tool["name"] != "worker_order_prepare"]
+    return visible
 
 
 def _masterjet_admin_tool_definition(
