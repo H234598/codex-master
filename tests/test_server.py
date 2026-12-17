@@ -12387,6 +12387,7 @@ google_accounts:
                             ).encode() + b"\n",
                         ),
                         patch.object(server_module, "_fleet_codex_daemon_guard_command", side_effect=direct_guard),
+                        patch.object(server_module, "_fleet_tmux_state", return_value="stopped"),
                         patch.object(server_module, "_native_codex_cli_path_from_wrapper", return_value=runner),
                         patch.object(server_module, "_attested_native_codex_payload_path", return_value=runner),
                         patch("the_hive.maintenance_reference_scan.inspect_remotely",
