@@ -1728,7 +1728,7 @@ def test_pre_intent_projection_failure_compensates_without_registry_access() -> 
     assert harness.adapter.releases == 1
 
 
-@pytest.mark.parametrize("outcome", ["timeout_after_effect", "missing_receipt"])
+@pytest.mark.parametrize("outcome", ["timeout_after_effect", "missing_receipt", "confirmed_not_published"])
 def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
     outcome: str,
 ) -> None:
@@ -1738,6 +1738,8 @@ def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
 
     def commit_then_timeout(ticket, projection_receipt, reservation):
         nonlocal persisted_effects
+        if outcome == "confirmed_not_published":
+            raise harness.module._WorkerHomeNotPublished("Worker credential changed")
         original_commit(ticket, projection_receipt, reservation)
         persisted_effects += 1
         if outcome == "timeout_after_effect":
@@ -1763,12 +1765,13 @@ def test_home_commit_unknown_quarantines_without_cleanup_or_lease_revoke(
     with pytest.raises(harness.module.DynamicWorkerCoordinatorDenied):
         port.coordinate(harness.ticket, harness.carrier)
 
-    assert persisted_effects == 1
-    assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
+    rolled_back = outcome == "confirmed_not_published"
+    assert persisted_effects == (0 if rolled_back else 1)
+    assert _current_ticket(harness).phase is (SpawnPhase.ROLLED_BACK if rolled_back else SpawnPhase.QUARANTINED)
     assert harness.registry.read_calls == 0
     assert harness.registry.cas_calls == 0
     assert harness.home_cleanup_calls == 0
-    assert harness.adapter.releases == 0
+    assert harness.adapter.releases == (1 if rolled_back else 0)
 
 
 def test_release_drift_quarantines_without_cleanup_or_revoke() -> None:

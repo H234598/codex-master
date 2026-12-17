@@ -47,6 +47,10 @@ class DynamicWorkerCoordinatorDenied(ValueError):
     """Raised when B5 coordination cannot prove its exact bindings."""
 
 
+class _WorkerHomeNotPublished(ValueError):
+    """The Home owner confirmed rejection before publishing the reserved Home."""
+
+
 @dataclass(frozen=True, slots=True, repr=False)
 class _DynamicWorkerAllocationPortV1(_RedactedNonSerializable):
     issue: Callable[
@@ -488,6 +492,8 @@ def coordinate_dynamic_worker_pre_start(
             home_receipt = port.home_port.commit(
                 current, attempt.projection_receipt, reservation
             )
+        except _WorkerHomeNotPublished:
+            raise
         except Exception as exc:
             quarantine_dynamic_worker_unknown_or_started(
                 port, receipt, recovery_unknown=True
