@@ -4,6 +4,7 @@ import multiprocessing
 from collections.abc import Iterator
 from contextlib import nullcontext
 from dataclasses import asdict, replace
+import fcntl
 import hashlib
 import json
 import os
@@ -728,7 +729,7 @@ def _run_native_operation(
     checkpoint_record: dict,
     binding: WorktreeBinding,
     operation: str,
-    attempt: multiprocessing.Event,
+    contention: multiprocessing.Event | None,
     held: multiprocessing.Event,
     release: multiprocessing.Event,
     output: multiprocessing.Queue,
@@ -736,7 +737,21 @@ def _run_native_operation(
     owner = _process_owner(owner_root, checkpoint_record, binding)
     state_root = owner_root / "state"
     locks = state_root / "locks"
-    attempt.set()
+    spawn_lock = locks / "spawn-admission.lock"
+    flock = fcntl.flock
+
+    def observe_flock(fd, operation):
+        descriptor = fd if isinstance(fd, int) else fd.fileno()
+        if (
+            contention is not None
+            and operation == fcntl.LOCK_EX
+            and os.path.samestat(os.fstat(descriptor), spawn_lock.stat())
+        ):
+            with pytest.raises(BlockingIOError):
+                flock(fd, operation | fcntl.LOCK_NB)
+            contention.set()
+        return flock(fd, operation)
+
     try:
         lifecycle = owner.open()
         pins = HookSessionPinStoreV1.open_at(owner_root / "hook-pins")
@@ -748,6 +763,7 @@ def _run_native_operation(
             patch.object(server_module, "NATIVE_AGENT_REGISTRY_LOCK_FILE", locks / "native-agents.lock"),
             patch.object(server_module, "_worktree_lifecycle_store", return_value=lifecycle),
             patch.object(server_module, "hold_retained_pin_bindings", pins.hold_bindings),
+            patch.object(fcntl, "flock", side_effect=observe_flock),
         ):
             with (
                 server_module._hold_server_lifecycle_inputs(),
@@ -1690,6 +1706,21 @@ def test_repeated_native_admissions_share_one_bounded_pending_reference(
     ]
 
 
+def _check_native_reference_at_registry_write(state_root: Path, native_file: Path):
+    replace_private_text = server_module.replace_private_text
+
+    def checked_replace(path, *args, **kwargs):
+        if path == native_file:
+            lifecycle_path = state_root / "worktree-lifecycle-v1.json"
+            committed = json.loads(lifecycle_path.read_bytes())
+            assert committed["native_references"] == [
+                {"reference_id": "native-opaque-pending", "created_at": 2_000}
+            ]
+        return replace_private_text(path, *args, **kwargs)
+
+    return patch.object(server_module, "replace_private_text", side_effect=checked_replace)
+
+
 def test_native_writer_persists_reference_before_pruning_expired_reservation(
     enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
@@ -1710,6 +1741,7 @@ def test_native_writer_persists_reference_before_pruning_expired_reservation(
         patch.object(
             server_module, "_worktree_lifecycle_store", return_value=lifecycle
         ),
+        _check_native_reference_at_registry_write(state_root, native_file) as replace_registry,
         patch(
             "the_hive.native_registry.retained_pin_session_ids",
             return_value=frozenset(),
@@ -1731,6 +1763,7 @@ def test_native_writer_persists_reference_before_pruning_expired_reservation(
             },
             now=2_000,
         )
+        replace_registry.assert_called_once()
         assert json.loads(native_file.read_text(encoding="utf-8"))["reservations"] == []
         with pytest.raises(WorktreeLifecycleError, match="native_reference_active"):
             lifecycle.claim_maintenance(binding, now=2_001)
@@ -1768,6 +1801,7 @@ def test_native_writer_persists_reference_before_pruning_unpinned_history(
         patch.object(
             server_module, "_worktree_lifecycle_store", return_value=lifecycle
         ),
+        _check_native_reference_at_registry_write(state_root, native_file) as replace_registry,
         patch(
             "the_hive.native_registry.hold_retained_pin_bindings", pins.hold_bindings
         ),
@@ -1776,6 +1810,7 @@ def test_native_writer_persists_reference_before_pruning_unpinned_history(
             {"schema_version": 2, "agents": agents, "sessions": [], "reservations": []},
             now=2_000,
         )
+        replace_registry.assert_called_once()
         recorded = json.loads(native_file.read_text(encoding="utf-8"))["agents"]
         assert [row["agent_id"] for row in recorded] == [
             row["agent_id"] for row in agents[1:]
@@ -1819,28 +1854,29 @@ def test_native_claim_fence_race_uses_real_hive_state_and_registry_locks(
     native_file.chmod(0o600)
     context = multiprocessing.get_context("spawn")
     output = context.Queue()
-    native_attempt, native_held, release_native = (context.Event() for _ in range(3))
-    claim_attempt, claim_held, release_claim = (context.Event() for _ in range(3))
+    contention = context.Event()
+    native_held, release_native = context.Event(), context.Event()
+    claim_held, release_claim = context.Event(), context.Event()
     common = (owner.root, owner.checkpoint_record, binding)
     producer = context.Process(
         target=_run_native_operation,
-        args=(*common, "native", native_attempt, native_held, release_native, output),
+        args=(*common, "native", None if native_first else contention, native_held, release_native, output),
     )
     claimant = context.Process(
         target=_run_native_operation,
-        args=(*common, "claim", claim_attempt, claim_held, release_claim, output),
+        args=(*common, "claim", contention if native_first else None, claim_held, release_claim, output),
     )
-    native_side = (producer, native_attempt, native_held, release_native)
-    claim_side = (claimant, claim_attempt, claim_held, release_claim)
+    native_side = (producer, native_held, release_native)
+    claim_side = (claimant, claim_held, release_claim)
     first, second = (native_side, claim_side) if native_first else (claim_side, native_side)
-    first_process, _, first_held, release_first = first
-    second_process, second_attempt, second_held, release_second = second
+    first_process, first_held, release_first = first
+    second_process, second_held, release_second = second
     try:
         first_process.start()
         assert first_held.wait(timeout=45)
         assert output.get(timeout=15) == expected[0]
         second_process.start()
-        assert second_attempt.wait(timeout=30)
+        assert contention.wait(timeout=30)
         release_first.set()
         assert second_held.wait(timeout=45)
         assert output.get(timeout=15) == expected[1]
