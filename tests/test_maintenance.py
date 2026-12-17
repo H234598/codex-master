@@ -2561,46 +2561,20 @@ def test_recovery_rejects_caller_selected_private_root_while_archive_child_lives
 
 def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_sources(
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
-    request: pytest.FixtureRequest,
+    registered_archive_cli,
 ) -> None:
-    root = tmp_path / "project"
-    root.mkdir()
-    canonical_checkout = Path(server_module.__file__).resolve().parents[2]
-    shutil.copy2(canonical_checkout / "codex-hive.json", root / "codex-hive.json")
-    shutil.copy2(
-        canonical_checkout / "codex-agent-classes.json",
-        root / "codex-agent-classes.json",
-    )
-    _git(root, "init", "-qb", "main")
-    _git(root, "config", "user.email", "test@example.invalid")
-    _git(root, "config", "user.name", "Fixture")
-    _git(root, "remote", "add", "origin", "https://github.com/H234598/codex-master.git")
-    (root / "tracked.txt").write_text("base\n")
-    _git(root, "add", ".")
-    _git(root, "commit", "-qm", "base")
-    source_root = root / ".codex-master-worktrees"
-    source_root.mkdir()
-    source = source_root / "worker"
-    _git(root, "worktree", "add", "-qb", "fixture", str(source))
-
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", root, source, base_ref=None
-    )
-    lifecycle = server_module._worktree_lifecycle_store()
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=1000)
+    producer, temporary, policy, lifecycle = registered_archive_cli
+    source = temporary.binding.canonical_source_path
+    archive_root = policy.archive_root
+    snapshot = lifecycle.snapshot()
 
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
             "archive",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(source),
         ]
@@ -2609,18 +2583,16 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     receipt_payload = json.loads(capsys.readouterr().out)
 
     assert Path(receipt_payload["archive"]).is_dir()
-    archive_root = root / ".hive-archive"
     archive_info = archive_root.stat(follow_symlinks=False)
     assert Path(receipt_payload["archive"]).parent == archive_root
     assert archive_info.st_uid == os.geteuid()
     assert archive_info.st_mode & 0o7777 == 0o700
-    assert not (tmp_path / "state" / "worktree-maintenance").exists()
     restore_exit = server_module.main_cli(
         [
             "worktree-maintenance",
             "restore",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--archive-id",
             Path(receipt_payload["archive"]).name,
             "--destination-name",
@@ -2630,24 +2602,17 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     assert restore_exit == 0
     restore_payload = json.loads(capsys.readouterr().out)
     restored_worktree = Path(restore_payload["restored"])
-    assert restored_worktree.is_dir()
+    assert restored_worktree == archive_root.parent / "restores" / "restored-worktree" / "worktree"
     assert (restored_worktree / ".git").is_file()
+    assert (restored_worktree / "baseline.txt").read_bytes() == (source / "baseline.txt").read_bytes()
 
-    temporary_root = _other_filesystem_tempdir(root, prefix="hive-temp-owner-")
-    request.addfinalizer(temporary_root.cleanup)
-    temp_root = Path(temporary_root.name)
-    producer = _create_ended_temp_producer(
-        lifecycle, binding, temp_root, now=int(time.time())
-    )
-    producer_identity = (producer.stat().st_dev, producer.stat().st_ino)
-    assert producer.stat().st_dev != root.stat().st_dev
     (producer / "runner-state.json").write_text('{"result":"done"}\n', encoding="utf-8")
     temp_exit = server_module.main_cli(
         [
             "worktree-maintenance",
             "archive-temp",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(producer),
         ]
@@ -2668,17 +2633,13 @@ def test_server_archive_owner_derives_policy_and_lifecycle_from_canonical_source
     assert _file_snapshot(restored) == _file_snapshot(producer)
     unknown_temp = tmp_path / "unregistered-temp"
     unknown_temp.mkdir()
-    with pytest.raises(Exception, match="maintenance_source_unattested"):
-        server_module._archive_temporary_by_id("codex-master", unknown_temp)
-    if (
-        producer.exists()
-        and (producer.stat().st_dev, producer.stat().st_ino) == producer_identity
-    ):
-        shutil.rmtree(producer)
-    with pytest.raises(Exception, match="maintenance_selection_invalid"):
+    with pytest.raises(server_module.AgentError, match="maintenance_source_unattested"):
+        server_module._archive_temporary_by_id("repo-one", unknown_temp)
+    with pytest.raises(server_module.AgentError, match="maintenance_selection_invalid"):
         server_module._archive_worktree_by_id(
-            "codex-master", ArchiveReceipt(Path("/archive"), "sha256:x", 0)
+            "repo-one", ArchiveReceipt(Path("/archive"), "sha256:x", 0)
         )
+    assert lifecycle.snapshot() == snapshot
 
 
 def test_server_cli_applies_only_attested_temp_producer_after_read_only_preflight(
