@@ -783,6 +783,7 @@ class _WorkerHomeCommitOrder:
     profile_id: str
     usage_account_id: str | None = None
     renewed_binding_id: str | None = None
+    lease_expires_at_utc: str | None = None
 
     def encode(self) -> bytes:
         document = {
@@ -797,6 +798,8 @@ class _WorkerHomeCommitOrder:
         }
         if self.renewed_binding_id is not None:
             document["renewed_binding_id"] = self.renewed_binding_id
+        if self.lease_expires_at_utc is not None:
+            document["lease_expires_at_utc"] = self.lease_expires_at_utc
         return json.dumps(document, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
 
     @classmethod
@@ -811,6 +814,10 @@ class _WorkerHomeCommitOrder:
                 _valid_profile_id(order.usage_account_id)
             if order.renewed_binding_id is not None:
                 _valid_worker_binding_id(order.renewed_binding_id)
+            if order.lease_expires_at_utc is not None:
+                expires = datetime.fromisoformat(order.lease_expires_at_utc)
+                if expires.tzinfo is None or expires.astimezone(UTC).isoformat() != order.lease_expires_at_utc:
+                    raise ValueError
             if (
                 not order.identity.agent_id.startswith("dw-")
                 or (order.renewed_binding_id is not None and order.profile_id != "GPT1")
@@ -1576,6 +1583,7 @@ def commit_worker_home_once(
 
     order = _WorkerHomeCommitOrder.decode(raw)
     mcs_pair = order.identity.mcs_pair
+    lease_expiry = datetime.fromisoformat(order.lease_expires_at_utc) if order.lease_expires_at_utc else None
     with (
         _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority,
         _lease_worker_credentials(authority, operator_home, operator_uid, operator_gid) as (usage, credentials),
@@ -1593,6 +1601,11 @@ def commit_worker_home_once(
                     root._fail("root_worker_home_scope_unverified")
                 require_broker()
                 root._pid1_now(deadline_ns)
+
+            def require_live_publication() -> None:
+                require_current()
+                if lease_expiry is not None and datetime.now(UTC) >= lease_expiry:
+                    raise _WorkerHomeNotPublished("Worker lease expired before Home publication")
 
             require_current()
             account_id = profile.profile_id
@@ -1621,7 +1634,7 @@ def commit_worker_home_once(
             try:
                 committed = _publish_worker_home(
                     parent_fd, ticket, mcs_pair, stage_auth=stage_auth,
-                    lease_publication=nullcontext, require_current=require_current,
+                    lease_publication=nullcontext, require_current=require_live_publication,
                 )
             except _WorkerHomeNotPublished:
                 require_current()
@@ -1771,11 +1784,16 @@ def remote_worker_home_port(
             order = _WorkerHomeCommitOrder(
                 release, generation, projection, ticket.request_id, ticket.ledger_revision.value,
                 _lease_binding_reference_to_document(reference), profile.profile_id, selected.profile.usage_account_id,
-                profile.binding_id if profile.binding_id != selected.registered_profile.credential_binding_id else None,
+                renewed_binding_id=(
+                    profile.binding_id if profile.binding_id != selected.registered_profile.credential_binding_id else None
+                ),
+                lease_expires_at_utc=account.lease.expires_at_utc.astimezone(UTC).isoformat(),
             )
             encoded = order.encode()
             with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
+                if datetime.now(UTC) >= account.lease.expires_at_utc:
+                    raise _WorkerHomeNotPublished("Worker Home request was not sent")
                 root.send_worker_owner_request(
                     connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
                 )

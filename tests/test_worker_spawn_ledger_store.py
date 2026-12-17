@@ -9,7 +9,7 @@ import subprocess
 import sys
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from time import monotonic_ns
@@ -544,7 +544,8 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
         order = boot._WorkerHomeCommitOrder(
             SPEC, snapshot.generation, identity, ticket.request_id, ticket.ledger_revision.value,
             boot._lease_binding_reference_to_document(ticket.lease_binding_reference), profile_id, "BH_Privat",
-            renewed_binding_id,
+            renewed_binding_id=renewed_binding_id,
+            lease_expires_at_utc=reservation._binding_input().lease.expires_at_utc.astimezone(UTC).isoformat(),
         )
         ledger = _encode_state(state)
         assert boot._WorkerHomeCommitOrder.decode(order.encode()) == order
@@ -686,6 +687,14 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
                 with pytest.raises(OSError):
                     os.fstat(fd)
 
+            native.setattr(boot, "_require_worker_home_parent", lambda fd: None)
+            native.setattr(boot.LocalFleetHomeV2Filesystem, "_lstat_absent", lambda *_args: True)
+            stale = replace(order, lease_expires_at_utc=(datetime.now(UTC) - timedelta(seconds=1)).isoformat()).encode()
+            assert boot.commit_worker_home_once(
+                stale, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+                require_broker=lambda: None, deadline_ns=100,
+            ) == boot._worker_home_credential_rejection(stale)
+
             def changed_credential(*_args, **_kwargs):
                 raise boot.CredentialAuthorityError("credential_binding_mismatch")
 
@@ -729,6 +738,17 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
         with monkeypatch.context() as expired:
             expired.setattr(provider, "lease_account_binding", expired_before_send)
+            expired.setattr(boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"))
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
+        class ExpiredClock(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return account_lease.lease.expires_at_utc + timedelta(seconds=1)
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot, "datetime", ExpiredClock)
             expired.setattr(boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"))
             with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
                 remote.commit(current, identity, reservation)
