@@ -4,10 +4,12 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, ExitStack
 from dataclasses import replace
 from functools import partial
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import socket
+import stat
 from struct import pack
 import subprocess
 import sys
@@ -44,10 +46,10 @@ _AUTHORIZATION_CHILD = (
     "from the_hive.native_worker_project_owner import serve_authorization_child; "
     "raise SystemExit(serve_authorization_child())"
 )
-_PROJECT_RESERVATION_CHILD = (
+_PROJECT_PLAN_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
-    "from the_hive.native_worker_project_owner import serve_reservation_child; "
-    "raise SystemExit(serve_reservation_child())"
+    "from the_hive.native_worker_project_owner import serve_project_plan_child; "
+    "raise SystemExit(serve_project_plan_child())"
 )
 _CAPACITY_CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
@@ -203,7 +205,9 @@ def _reserve_worker_worktree(
     if common is None:
         raise WorkerProjectHandoffError("worker_project_origin_unverified")
     with scope_store._locked(repo_id=repository.repo_id):
-        attestation = scope_store.available_worktree(approved.worker_id)
+        attestation = scope_store.available_worktree(
+            approved.worker_id, assignment_id=approved.package.workpackage_id,
+        )
         if (
             attestation is None or attestation.repository_root != repository.local_root
             or (attestation.common_git_dir, attestation.common_git_device, attestation.common_git_inode)
@@ -224,29 +228,92 @@ def _reserve_worker_worktree(
             )
 
 
-def serve_reservation_child() -> int:
+def _plan_worker_worktree(
+    runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
+    *, broker_pid: int, broker_pidfd: int, broker_gid: int, mcs_pair: str, generation: int, now: int,
+) -> tuple[UseLease, bytes]:
+    from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
+    from the_hive.fleet_worker_project_permissions import _read_receipt
+    from the_hive.runtime_process import _producer_directory
+
+    query = request.assignment
+    registered = runtime.repositories.get(query.order.repo_id)
+    if registered.common_git_identity is None:
+        raise WorkerProjectHandoffError("worker_project_origin_unverified")
+    lifecycle = WorktreeLifecycleStore(runtime.state)
+    with scope_store._locked(repo_id=registered.repo_id):
+        approval = _authorize_worker_assignment(runtime, query)
+        if not request.matches(approval):
+            raise WorkerProjectHandoffError("worker_assignment_changed")
+        # Validate the WorkPackage's write declarations before claiming the worktree.
+        scope_store._normalize_declared_paths(approval.package.write_paths)
+        lease = _reserve_worker_worktree(
+            runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
+        )
+        attestation = scope_store.available_worktree(approval.worker_id, assignment_id=lease.assignment_id)
+        if attestation is None or attestation.worktree_path != lease.binding.canonical_source_path:
+            raise WorkerProjectHandoffError("worker_project_origin_unverified")
+        scope = scope_store.bind(
+            approval.worker_id, registered.local_root, approval.package.write_paths,
+            assignment_id=lease.assignment_id, provider_generation=generation,
+            expected_attestation_id=attestation.attestation_id,
+        )
+        with (
+            runtime.repositories.storage_access(
+                registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                expected_generation=runtime.repositories.storage_generation,
+            ) as access,
+            NativeWorkerWorkspace.lease_project_view(
+                lifecycle, lease, scope_store, scope, owner_pidfd=broker_pidfd,
+            ) as (_, workspace),
+        ):
+            run_id = "worker-" + sha256(lease.lease_id.encode("ascii")).hexdigest()[:32]
+            location = access.location("artifacts", object_id=run_id)
+            if location.relative_parts:
+                location = _producer_directory(access, "artifacts", run_id)
+            info = os.fstat(location.dir_fd)
+            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                raise WorkerProjectHandoffError("worker_project_receipt_location_unverified")
+            receipt = workspace.persist_permissions(location, lease, broker_gid, mcs_pair)
+            return lease, _read_receipt(location.dir_fd, receipt)
+
+
+def serve_project_plan_child() -> int:
     from the_hive.headless_write_scope import HeadlessWriteScopeStore
     from the_hive.server import STATE_ROOT, build_current_hive_runtime
 
-    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 3:
+    if os.geteuid() == 0 or not sys.flags.isolated or len(sys.argv) != 7:
         raise WorkerProjectHandoffError("worker_project_owner_unverified")
-    broker_pid, broker_pidfd = map(int, sys.argv[1:])
+    channel_fd, broker_pid, broker_pidfd, broker_gid, generation = map(int, sys.argv[1:6])
     os.set_inheritable(broker_pidfd, False)
-    request = WorkerProjectReservationQuery.decode(sys.stdin.buffer.read(8193))
-    with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
-        scope_store = HeadlessWriteScopeStore(
-            STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
-        )
-        lease = _reserve_worker_worktree(
-            runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=int(time()),
-        )
-    sys.stdout.buffer.write(_encode_lease(lease))
+    with socket.socket(fileno=channel_fd) as channel:
+        os.set_inheritable(channel_fd, False)
+        credentials = channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, _CREDENTIALS.size)
+        if (
+            channel.family != socket.AF_UNIX or channel.type != socket.SOCK_SEQPACKET
+            or _CREDENTIALS.unpack(credentials)[1:] != (0, 0)
+        ):
+            raise WorkerProjectHandoffError("worker_project_owner_unverified")
+        request = WorkerProjectReservationQuery.decode(sys.stdin.buffer.read(8193))
+        with build_current_hive_runtime(repository_roots=None, materialize_principals=False) as runtime:
+            scope_store = HeadlessWriteScopeStore(
+                STATE_ROOT / "headless-write-scope", storage_registry=runtime.repositories,
+            )
+            lease, plan = _plan_worker_worktree(
+                runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd,
+                broker_gid=broker_gid, mcs_pair=sys.argv[6], generation=generation, now=int(time()),
+            )
+    result = _encode_lease(lease) + b"\n" + plan
+    if len(result) > MAX_HIVE_STATE_BYTES:
+        raise WorkerProjectHandoffError("worker_project_reservation_unverified")
+    sys.stdout.buffer.write(result)
     return 0
 
 
-def reserve_operator_worker_project(
+def plan_operator_worker_project(
     payload: bytes, broker_pid: int, broker_pidfd: int, deadline_ns: int, *,
     image: Path, uid: int, gid: int, home: str, user: str,
+    projection: tuple[int, int, str],
 ) -> bytes:
     if (
         os.geteuid() != 0 or not sys.flags.isolated or not image.is_absolute()
@@ -257,17 +324,24 @@ def reserve_operator_worker_project(
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
         raise WorkerProjectHandoffError("worker_project_owner_deadline")
-    child = subprocess.run(
-        [sys.executable, "-I", "-B", "-c", _PROJECT_RESERVATION_CHILD, str(image / "src"),
-         str(broker_pid), str(broker_pidfd)],
-        user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(broker_pidfd,),
-        env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
-        input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-        timeout=remaining / 1e9, check=False,
-    )
-    if child.returncode != 0 or not 1 <= len(child.stdout) <= _LEASE_BYTES:
+    native, operator = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    with native, operator:
+        child = subprocess.run(
+            [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
+             str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
+            user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(operator.fileno(), broker_pidfd),
+            env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
+            input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            timeout=remaining / 1e9, check=False,
+        )
+    header, _, plan = child.stdout.partition(b"\n")
+    if (
+        child.returncode != 0 or not 1 <= len(header) <= _LEASE_BYTES
+        or len(child.stdout) > MAX_HIVE_STATE_BYTES
+        or not plan
+    ):
         raise WorkerProjectHandoffError("worker_project_reservation_unverified")
-    lease = _decode_lease(child.stdout)
+    lease = _decode_lease(header)
     if (
         lease.owner_process.pid != broker_pid or lease.session_id != query.order.request_id
         or lease.assignment_id != query.order.work_package_id

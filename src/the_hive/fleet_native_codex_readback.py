@@ -520,7 +520,7 @@ class NativeWorkerWorkspace:
     @contextmanager
     def lease_project_view(
         cls, lifecycle: WorktreeLifecycleStore, lease: UseLease,
-        scope_store: HeadlessWriteScopeStore, scope: ScopeBinding,
+        scope_store: HeadlessWriteScopeStore, scope: ScopeBinding, *, owner_pidfd: int | None = None,
     ) -> Iterator[tuple[DirectoryIdentity, "NativeWorkerWorkspace"]]:
         """Join the two existing project owners while preparing a single Worker bind."""
         if (
@@ -538,7 +538,7 @@ class NativeWorkerWorkspace:
         project_identity = (lease.binding.device, lease.binding.inode)
         paths = tuple(name for name, _ in scope.declared_write_paths)
         workspace = Path(WORKER_WORKSPACE_PATH)
-        with scope_store.producer_guard(scope), lifecycle.lease_worker_source(lease) as descriptor:
+        with scope_store.producer_guard(scope), lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
             roots = resolve_native_write_roots(
                 source, paths, project_fd=descriptor, project_identity=project_identity, require_same_mount=True,
             )

@@ -353,15 +353,23 @@ class HeadlessWriteScopeStore:
     def has_available(self, agent_id: str) -> bool:
         return bool(self._available(agent_id))
 
-    def available_worktree(self, agent_id: str) -> ScopeAttestation | None:
-        """Read an available worktree without expiring or consuming its record."""
+    def available_worktree(
+        self, agent_id: str, *, assignment_id: str | None = None,
+    ) -> ScopeAttestation | None:
+        """Find a fresh attestation or the same assignment's previously bound one."""
         agent_id = self._require_text(agent_id, "agent_id", 200)
         with self._locked():
             records = self._load_records_unlocked()
         available = [
             attestation
             for _path, attestation in records
-            if attestation.agent_id == agent_id and attestation.lifecycle == "available"
+            if attestation.agent_id == agent_id and (
+                attestation.lifecycle == "available"
+                or (
+                    assignment_id is not None and attestation.lifecycle == "bound"
+                    and attestation.assignment_id == assignment_id
+                )
+            )
         ]
         if len(available) > 1:
             raise self._failure(
@@ -372,7 +380,7 @@ class HeadlessWriteScopeStore:
         if not available:
             return None
         attestation = available[0]
-        if self._is_expired(attestation):
+        if attestation.lifecycle == "available" and self._is_expired(attestation):
             raise self._failure(
                 "headless_attestation_expired",
                 "worktree attestation has expired",
@@ -388,6 +396,7 @@ class HeadlessWriteScopeStore:
         *,
         assignment_id: str,
         provider_generation: int | str,
+        expected_attestation_id: str | None = None,
     ) -> ScopeBinding:
         agent_id = self._require_text(agent_id, "agent_id", 200)
         assignment_id = self._require_text(
@@ -397,7 +406,14 @@ class HeadlessWriteScopeStore:
         declarations = self._normalize_declared_paths(write_paths)
         repository = self._real_directory(repository_root)
         with self._locked():
-            available = self._available_unlocked(agent_id)
+            if expected_attestation_id is None:
+                available = self._available_unlocked(agent_id)
+            else:
+                exact = self._read_unlocked(expected_attestation_id)
+                available = [exact] if (
+                    exact.lifecycle == "available" and not self._is_expired(exact)
+                    or exact.lifecycle == "bound" and exact.assignment_id == assignment_id
+                ) else []
             if not available:
                 raise self._failure(
                     "headless_write_scope_unenforced",
@@ -416,14 +432,26 @@ class HeadlessWriteScopeStore:
             declarations = self._verify_declared_paths(
                 attestation.worktree_path, declarations
             )
-            updated = self._replace(
-                attestation,
-                lifecycle="bound",
-                assignment_id=assignment_id,
-                provider_generation=provider_generation,
-                declared_write_paths=declarations,
-            )
-            self._write_unlocked(updated)
+            if attestation.lifecycle == "bound":
+                if (
+                    attestation.provider_generation != provider_generation
+                    or attestation.declared_write_paths != declarations
+                ):
+                    raise self._failure(
+                        "headless_attestation_invalid",
+                        "the bound write scope differs from the original allocation",
+                        "recover the original assignment and its scope",
+                    )
+                updated = attestation
+            else:
+                updated = self._replace(
+                    attestation,
+                    lifecycle="bound",
+                    assignment_id=assignment_id,
+                    provider_generation=provider_generation,
+                    declared_write_paths=declarations,
+                )
+                self._write_unlocked(updated)
         return ScopeBinding(
             attestation_id=updated.attestation_id,
             agent_id=updated.agent_id,

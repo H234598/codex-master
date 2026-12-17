@@ -175,6 +175,7 @@ def test_worker_source_can_be_borrowed_by_root_from_the_live_registered_owner(wo
 
 def test_native_worker_order_reserves_the_registered_worktree_once(worker_project_owner, monkeypatch):
     from the_hive import native_worker_project_owner as native
+    from the_hive import fleet_worker_project_permissions as permissions
     from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery, WorkerProjectReservationQuery
     from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
     from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
@@ -191,7 +192,7 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
     request = WorkerProjectReservationQuery(query, "sha256:" + "a" * 64, "sha256:" + "b" * 64, principal)
     assert WorkerProjectReservationQuery.decode(request.encode()) == request
     approval = SimpleNamespace(
-        worker_id=principal, package=SimpleNamespace(workpackage_id="assignment-1"),
+        worker_id=principal, package=SimpleNamespace(workpackage_id="assignment-1", write_paths=("baseline.txt",)),
         topic_digest=request.topic_digest, teamlead=SimpleNamespace(authority_digest=request.teamlead_authority_digest),
     )
     monkeypatch.setattr(native, "_authorize_worker_assignment", lambda runtime, query: approval)
@@ -199,6 +200,9 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
         fixture.root / "worker-scope", storage_registry=runtime.repositories,
     )
     source = fixture.binding.canonical_source_path
+    monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
+    for node in (source, *source.iterdir()):
+        os.setxattr(node, permissions._LABEL, b"old-label\0")
     attestation = scope_store.create(
         principal, fixture.attestation.repository_root, source,
         base_ref=None, managed_worktree_root=source.parent,
@@ -224,6 +228,13 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
             assert lease.binding == fixture.binding
             assert lease.owner_process.pid == broker.pid
             assert native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=2) == lease
+            project = {"broker_gid": 10012, "mcs_pair": "c1,c9", "generation": 4}
+            reserved, raw = native._plan_worker_worktree(runtime, scope_store, request, **owner, **project, now=2)
+            assert reserved == lease
+            plan = permissions._decode_worker_permission_plan(raw, lease, "c1,c9")
+            editable = {entry.path.as_posix() for entry in plan if b"the_hive_agent_home_t" in entry.label}
+            assert editable == {"baseline.txt"}
+            assert native._plan_worker_worktree(runtime, scope_store, request, **owner, **project, now=3) == (lease, raw)
             with pytest.raises(WorktreeLifecycleError, match="worker_project_use_busy"):
                 lifecycle.begin_use(
                     fixture.binding, principal_id="other", session_id="unrelated",

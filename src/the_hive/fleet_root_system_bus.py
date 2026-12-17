@@ -84,6 +84,7 @@ from the_hive.dynamic_worker_coordinator import (
     DynamicWorkerCoordinatorDenied,
     DynamicWorkerPreStartPortV1,
     PreStartReceiptV1,
+    WorkerStartProjection,
     _DynamicWorkerAllocationPortV1,
     _DynamicWorkerHomePortV1,
     _DynamicWorkerProjectionPortV1,
@@ -286,7 +287,7 @@ from the_hive.fleet_worker_project_handoff import (
     WORKER_CAPACITY_REQUEST,
     WORKER_HOME_CLEANUP_FRAME,
     WORKER_HOME_COMMIT_FRAME,
-    WORKER_RESERVE_PROJECT_FRAME,
+    WORKER_PLAN_PROJECT_FRAME,
     WorkerProjectHandoff,
     _require_project_owner_peer,
     receive_worker_project_prepared,
@@ -4198,10 +4199,13 @@ class _RootManagedPoolSessions:
             _fail("root_worker_requester_unverified")
         return WorkerAssignmentQuery(order, source_id, scope[1])
 
-    def reserve_worker_project(
-        self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization, *, deadline_ns: int,
-    ) -> UseLease:
-        """Reserve the project's existing worktree under this broker's process identity."""
+    def plan_worker_project(
+        self, request: _AcceptedWorkerOrder, approval: WorkerAssignmentAuthorization,
+        ticket: WorkerSpawnTicketV2, identity: BrokerIdentity, *, release: ControlReleaseSpecV2, deadline_ns: int,
+    ) -> tuple[UseLease, WorkerStartProjection, bytes]:
+        """Return the existing B5 projection and the exact inputs for Native handoff."""
+        from the_hive.fleet_v1_boot_owner import _WorkerProjectPlanOrder
+        from the_hive.fleet_worker_project_permissions import _decode_worker_permission_plan
         from the_hive.native_worker_project_owner import _decode_lease
 
         query = self._worker_assignment_query(request)
@@ -4209,17 +4213,25 @@ class _RootManagedPoolSessions:
             type(approval) is not WorkerAssignmentAuthorization
             or approval.package.workpackage_id != query.order.work_package_id
             or approval.package.version != query.order.expected_version
+            or type(ticket) is not WorkerSpawnTicketV2 or ticket.phase is not SpawnPhase.LEASE_RESERVED
+            or ticket.request_id != query.order.request_id or ticket.topic_digest != approval.topic_digest
+            or type(identity) is not BrokerIdentity or identity.agent_id != approval.worker_id
+            or identity.fencing_epoch != ticket.fence_epoch.value
         ):
             _fail("root_worker_project_start_unverified")
         reservation = WorkerProjectReservationQuery(
             query, approval.topic_digest, approval.teamlead.authority_digest, approval.worker_id,
         )
+        order = _WorkerProjectPlanOrder(
+            release, reservation, ticket.ledger_revision.value, ticket.fence_epoch.value, identity.mcs_pair,
+        )
         with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
             send_worker_owner_request(
-                connection, owner_pidfd, WORKER_RESERVE_PROJECT_FRAME, reservation.encode(), deadline_ns=deadline_ns,
+                connection, owner_pidfd, WORKER_PLAN_PROJECT_FRAME, order.encode(), deadline_ns=deadline_ns,
             )
             raw = receive_worker_authorization(connection, owner_pidfd, deadline_ns=deadline_ns)
-        lease = _decode_lease(raw)
+        header, _, plan = raw.partition(b"\n")
+        lease = _decode_lease(header)
         if (
             self._worker_assignment_query(request) != query
             or lease.principal_id != approval.worker_id
@@ -4228,7 +4240,9 @@ class _RootManagedPoolSessions:
         ):
             _fail("root_worker_project_start_unverified")
         WorktreeLifecycleStore._require_worker_source_owner(lease, None)
-        return lease
+        _decode_worker_permission_plan(plan, lease, identity.mcs_pair)
+        permissions = WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
+        return lease, WorkerStartProjection(ticket, identity, permissions), plan
 
     def adopt(
         self,

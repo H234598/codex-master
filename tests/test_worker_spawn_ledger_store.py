@@ -111,6 +111,70 @@ def test_native_worker_authorization_transfers_full_scoped_payload(monkeypatch):
         os.close(owner)
 
 
+def test_native_project_plan_requires_the_current_allocated_workpackage(tmp_path, monkeypatch):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentQuery, WorkerProjectReservationQuery
+    from the_hive.worker_spawn_ledger import TeamleadWorkerOrder
+
+    boot = fleet_v1_boot_owner
+    harness = _build_harness()
+    directory = os.open(tmp_path, os.O_RDONLY | os.O_DIRECTORY)
+    original_stat = os.fstat
+    monkeypatch.setattr(boot.os, "fstat", lambda fd: SimpleNamespace(st_gid=42) if fd == directory else original_stat(fd))
+    stage = [("", "", "not-found")]
+    monkeypatch.setattr(boot, "worker_service_unit_snapshot", lambda unit: stage[0])
+
+    def project(ticket, carrier, lease_binding):
+        state = harness.backend.read()
+        assert ticket.phase is SpawnPhase.LEASE_RESERVED
+        registry = SimpleNamespace(
+            _lease_current_snapshot=lambda: nullcontext(harness.registry.snapshot),
+            _state=SimpleNamespace(_read_private_bytes_locked=lambda *a, **k: _encode_state(state)),
+        )
+        authority = boot._InstalledWorkerProjectAuthority(1, directory, directory, registry, b"release", None, (1000, 1000))
+        monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *a, **k: nullcontext(authority))
+        query = WorkerProjectReservationQuery(
+            WorkerAssignmentQuery(
+                TeamleadWorkerOrder(ticket.request_id, "codex-master", ticket.work_package_id, 1),
+                "tl-" + "7" * 32, "queen-codex-master",
+            ), ticket.topic_digest, ticket.authorized_teamlead_authority_digest, harness.port.principal_id,
+        )
+        order = boot._WorkerProjectPlanOrder(SPEC, query, ticket.ledger_revision.value, ticket.fence_epoch.value, "c1,c9")
+        observed = []
+
+        def produce(payload, projection):
+            observed.append((WorkerProjectReservationQuery.decode(payload), projection))
+            return b"plan"
+
+        for invalid in (
+            replace(order, revision=order.revision + 1),
+            replace(order, fence=order.fence + 1),
+            replace(order, query=replace(query, topic_digest="sha256:" + "f" * 64)),
+        ):
+            with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+                boot.plan_worker_project_once(invalid.encode(), plan=produce, require_broker=lambda: None,
+                                              deadline_ns=monotonic_ns() + 1_000_000_000)
+        stage[0] = ("/system.slice/occupied", "a" * 32, "loaded")
+        with pytest.raises(boot.root.RootSystemBusError, match="root_worker_project_plan_unverified"):
+            boot.plan_worker_project_once(order.encode(), plan=produce, require_broker=lambda: None,
+                                          deadline_ns=monotonic_ns() + 1_000_000_000)
+        assert observed == []
+        stage[0] = ("", "", "not-found")
+        response = boot.plan_worker_project_once(
+            order.encode(), plan=produce, require_broker=lambda: None,
+            deadline_ns=monotonic_ns() + 1_000_000_000,
+        )
+        assert response == b"plan"
+        assert observed == [(query, (42, ticket.fence_epoch.value, "c1,c9"))]
+        return harness.projection_port.project(ticket, carrier, lease_binding)
+
+    try:
+        port = replace(harness.port, projection_port=replace(harness.projection_port, project=project))
+        port.coordinate(harness.ticket, harness.carrier)
+    finally:
+        os.close(directory)
+
+
 def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch):
     from test_fleet_control_release_v2 import SPEC
 

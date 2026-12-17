@@ -168,7 +168,7 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
         WORKER_CAPACITY_REQUEST,
         WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
-        WORKER_RESERVE_PROJECT_FRAME,
+        WORKER_PLAN_PROJECT_FRAME,
         _NativeEnforcement,
         _OWNER_REQUEST_FRAMES,
         lease_worker_owner_peer,
@@ -185,13 +185,14 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
 
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
         from the_hive.fleet_v1_boot_owner import (
-            cleanup_worker_home_once, commit_worker_home_once, prepare_worker_project_handoff_once,
+            cleanup_worker_home_once, commit_worker_home_once, plan_worker_project_once,
+            prepare_worker_project_handoff_once,
         )
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
     from the_hive.native_worker_project_owner import (
         borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
-        reserve_operator_worker_project,
+        plan_operator_worker_project,
     )
 
     operator = dict(image=image, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
@@ -223,8 +224,13 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
                 reply = read_operator_worker_assignment(order, deadline, **operator)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
-            elif operation == WORKER_RESERVE_PROJECT_FRAME:
-                reply = reserve_operator_worker_project(order, credentials[0], broker_pidfd, deadline, **operator)
+            elif operation == WORKER_PLAN_PROJECT_FRAME:
+                def plan(query: bytes, projection: tuple[int, int, str]) -> bytes:
+                    return plan_operator_worker_project(
+                        query, credentials[0], broker_pidfd, deadline, projection=projection, **operator,
+                    )
+
+                reply = plan_worker_project_once(order, plan=plan, require_broker=require_broker, deadline_ns=deadline)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
             elif operation == WORKER_HOME_COMMIT_FRAME:

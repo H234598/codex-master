@@ -101,6 +101,7 @@ from the_hive.fleet_worker_project_permissions import (
 from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, lease_worker_project_handoff, send_worker_project_prepared,
 )
+from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator, _lease_binding_reference_to_document
 from the_hive.runtime_process import worker_service_unit_snapshot
@@ -1189,6 +1190,86 @@ def prepare_worker_project_handoff_once(
             connection, root._encode_worker_project_prepared(request, *prepared), deadline_ns=deadline_ns,
         )
         return prepared
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _WorkerProjectPlanOrder:
+    release: ControlReleaseSpecV2
+    query: WorkerProjectReservationQuery
+    revision: int
+    fence: int
+    mcs_pair: str
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "release": encode_control_release_v2(self.release).decode("utf-8"),
+            "query": self.query.encode().decode("utf-8"),
+            "revision": self.revision,
+            "fence": self.fence,
+            "mcs_pair": self.mcs_pair,
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_WorkerProjectPlanOrder":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            release = data["release"].encode("utf-8")
+            order = cls(
+                decode_control_release_v2(release, json.loads(release)["payload_version"]),
+                WorkerProjectReservationQuery.decode(data["query"].encode("utf-8")),
+                data["revision"], data["fence"], data["mcs_pair"],
+            )
+            root.agent_unit_name_for_mcs(order.mcs_pair)
+            if (
+                any(type(counter) is not int or not 1 <= counter < 2**63 for counter in (order.revision, order.fence))
+                or order.encode() != raw
+            ):
+                raise ValueError
+            return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as error:
+            raise root.RootSystemBusError("root_worker_project_plan_unverified") from error
+
+
+def plan_worker_project_once(
+    raw: bytes, *,
+    plan: Callable[[bytes, tuple[int, int, str]], bytes],
+    require_broker: Callable[[], None], deadline_ns: int,
+) -> bytes:
+    """Plan a worktree only for an allocated order in the installed Worker ledger."""
+    order = _WorkerProjectPlanOrder.decode(raw)
+    query = order.query
+    request = query.assignment.order
+    unit = root.agent_unit_name_for_mcs(order.mcs_pair)
+    home_name = root.agent_start_home_path_for_mcs(order.mcs_pair).rsplit("/", 1)[-1]
+    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        with registry._lease_current_snapshot() as snapshot:
+            state = _decode_worker_ledger(
+                registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+            )
+            ticket = next((row for row in state.tickets if row.request_id == request.request_id), None)
+            if (
+                ticket is None or ticket.phase is not SpawnPhase.LEASE_RESERVED
+                or ticket.work_package_id != request.work_package_id or ticket.topic_digest != query.topic_digest
+                or ticket.authorized_teamlead_authority_digest != query.teamlead_authority_digest
+                or ticket.ledger_revision.value != order.revision or ticket.fence_epoch.value != order.fence
+                or ticket.lease_binding_reference is None
+                or any(row.principal_id == query.worker_id for row in snapshot.runtime_principals)
+            ):
+                root._fail("root_worker_project_plan_unverified")
+            require_broker()
+            if (
+                worker_service_unit_snapshot(unit) not in (("", "", "retired"), ("", "", "not-found"))
+                or not LocalFleetHomeV2Filesystem()._lstat_absent(authority.home_parent, home_name)
+            ):
+                root._fail("root_worker_project_plan_unverified")
+            broker_group = os.fstat(authority.runtime_fd).st_gid
+            if broker_group <= 0:
+                root._fail("root_worker_project_plan_unverified")
+            response = plan(query.encode(), (broker_group, order.fence, order.mcs_pair))
+            require_broker()
+            root._pid1_now(deadline_ns)
+            return response
 
 
 def commit_worker_home_once(
