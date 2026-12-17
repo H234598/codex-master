@@ -2242,20 +2242,15 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
             assert binding.profile.profile_id == ("GPT2" if scenario == "highest" else "GPT1")
             assert sessions.claim(expected.account_id) is None
         if scenario == "credential_rejected_at_expiry":
-            class ExpiredClock(datetime):
-                @classmethod
-                def now(cls, tz=None):
-                    return lease.expires_at_utc
-
+            expired_time = lease.expires_at_utc + timedelta(seconds=1)
+            with monkeypatch.context() as expired:
+                with pytest.raises(allocation.AllocationDenied):
+                    with provider.lease_account_binding(allocator, lease, receipt):
+                        expired.setattr(allocation, "_utc_now", lambda: expired_time)
             with monkeypatch.context() as expired:
                 with pytest.raises(system_bus._WorkerHomeNotPublished):
                     with provider.lease_account_binding(allocator, lease, receipt):
-                        expired.setattr(allocation, "datetime", ExpiredClock)
-                        # The runtime check still owns the original record. Only its clock advances.
-                        expired.setattr(
-                            allocation.RuntimeAccountAllocator, "_active_lease_binding_verification_invariant",
-                            lambda _allocator, active: active.lease is lease,
-                        )
+                        expired.setattr(allocation, "_utc_now", lambda: expired_time)
                         raise system_bus._WorkerHomeNotPublished("Worker credential changed")
             assert not allocator._active_lease_binding_verifications
             allocator.revoke(lease, "confirmed-pre-start-rejection")

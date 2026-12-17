@@ -25,6 +25,10 @@ class NoAccountReservation(AllocationDenied):
     """The provider confirmed there was no account reservation."""
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
 class _OpaqueText(str):
     __slots__ = ()
 
@@ -630,7 +634,7 @@ class RuntimeAccountAllocator:
                     record = active.lease_record
                     deferred = self._deferred_lease_binding_revokes.get(record.lease_id)
                     active_is_current = (
-                        self._active_lease_binding_verification_invariant(active)
+                        self._active_lease_binding_verification_invariant(active, require_fresh=require_live)
                     )
                     self._active_lease_binding_verifications.pop(verification)
                     if not active_is_current:
@@ -643,7 +647,7 @@ class RuntimeAccountAllocator:
                             record
                         )
                         close_denied = require_live
-                    elif require_live and datetime.now(UTC) >= record.lease.expires_at_utc:
+                    elif require_live and _utc_now() >= record.lease.expires_at_utc:
                         close_denied = True
         except Exception:
             raise AllocationDenied("runtime account allocation denied") from None
@@ -659,7 +663,7 @@ class RuntimeAccountAllocator:
             for active in self._active_lease_binding_verifications.values()
         )
 
-    def _active_lease_binding_verification_invariant(self, active: object) -> bool:
+    def _active_lease_binding_verification_invariant(self, active: object, *, require_fresh: bool = True) -> bool:
         if type(active) is not _LeaseBindingVerificationRecord:
             return False
         record = active.lease_record
@@ -678,6 +682,7 @@ class RuntimeAccountAllocator:
                     active.lease,
                     active.ticket,
                     active.capacity_evidence,
+                    require_fresh=require_fresh,
                 )
             )
         except Exception:
@@ -697,7 +702,7 @@ class RuntimeAccountAllocator:
 
     @staticmethod
     def _allocation_binding_invariant(
-        ticket: object, capacity_evidence: object
+        ticket: object, capacity_evidence: object, *, require_fresh: bool = True,
     ) -> bool:
         if (
             type(ticket) is not ValidatedAllocationTicket
@@ -749,14 +754,13 @@ class RuntimeAccountAllocator:
         ):
             return False
         try:
-            fresh = (
-                capacity_evidence.observed_at_utc
-                <= datetime.now(UTC)
-                <= capacity_evidence.expires_at_utc
+            observed, expires = capacity_evidence.observed_at_utc, capacity_evidence.expires_at_utc
+            valid_window = observed <= expires and (
+                not require_fresh or observed <= _utc_now() <= expires
             )
         except Exception:
             return False
-        return fresh and (
+        return valid_window and (
             capacity_evidence.ticket_id,
             capacity_evidence.resolver_offer_generation,
             capacity_evidence.policy_generation,
@@ -1026,6 +1030,7 @@ class RuntimeAccountAllocator:
         lease: CredentialLease,
         ticket: ValidatedAllocationTicket,
         capacity_evidence: CapacityEvidence,
+        *, require_fresh: bool = True,
     ) -> bool:
         if (
             type(record) is not _LeaseRecord
@@ -1035,7 +1040,7 @@ class RuntimeAccountAllocator:
             or record.ticket is not ticket
             or record.capacity_evidence is not capacity_evidence
             or not self._lease_is_well_formed(lease)
-            or not self._allocation_binding_invariant(ticket, capacity_evidence)
+            or not self._allocation_binding_invariant(ticket, capacity_evidence, require_fresh=require_fresh)
             or not self._reservation_matches_evidence(
                 record.reservation, capacity_evidence
             )
