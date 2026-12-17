@@ -311,6 +311,21 @@ def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_p
                 native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
         assert fixture.store.active_use_for_assignment(package.workpackage_id) is None
         assert store.available_worktree(worker).lifecycle == "available"
+
+        write_scope = store._write_unlocked
+
+        def fail_after_scope_write(attestation):
+            write_scope(attestation)
+            if attestation.lifecycle == "bound":
+                raise OSError("scope write failed after publication")
+
+        with monkeypatch.context() as failed:
+            failed.setattr(store, "_write_unlocked", fail_after_scope_write)
+            with pytest.raises(OSError, match="scope write failed after publication"):
+                native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
+        assert fixture.store.active_use_for_assignment(package.workpackage_id) is None
+        assert store.available_worktree(worker).lifecycle == "available"
+
         lease, plan = native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
         assert created == [lease.binding.canonical_source_path]
         assert fixture.store.binding_for_source(created[0]) == lease.binding

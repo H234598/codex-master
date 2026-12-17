@@ -406,7 +406,7 @@ def _plan_worker_worktree(
         if not request.matches(approval):
             raise WorkerProjectHandoffError("worker_assignment_changed")
         # Validate the WorkPackage's write declarations before claiming the worktree.
-        scope_store._normalize_declared_paths(approval.package.write_paths)
+        declarations = scope_store._normalize_declared_paths(approval.package.write_paths)
         if scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id) is None:
             with (
                 lifecycle.hold_owner_inputs(),
@@ -429,7 +429,6 @@ def _plan_worker_worktree(
         lease, created = _reserve_worker_worktree(
             runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
         )
-        scope = None
         try:
             scope = scope_store.bind(
                 approval.worker_id, registered.local_root, approval.package.write_paths,
@@ -458,9 +457,21 @@ def _plan_worker_worktree(
             if created:
                 try:
                     # The child has not sent a reply. This lease has never been eligible for a mount or start.
-                    if attestation.lifecycle == "available" and scope is not None:
-                        with scope_store.producer_guard(scope):
-                            scope_store._write_unlocked(attestation)
+                    if attestation.lifecycle == "available":
+                        current = scope_store._read_unlocked(attestation.attestation_id)
+                        if current != attestation:
+                            # The journal can publish the record before bind reports a write failure.
+                            expected = scope_store._replace(
+                                attestation, lifecycle="bound", assignment_id=lease.assignment_id,
+                                provider_generation=generation,
+                                declared_write_paths=scope_store._verify_declared_paths(
+                                    attestation.worktree_path, declarations,
+                                ),
+                            )
+                            if current != expected:
+                                raise WorkerProjectHandoffError("worker_project_scope_changed")
+                            with scope_store.producer_guard(scope_store._bound_scope(expected)):
+                                scope_store._write_unlocked(attestation)
                     lifecycle.abort_unpublished_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
                 except Exception:
                     error.add_note("Worker project preparation rollback could not be confirmed")
