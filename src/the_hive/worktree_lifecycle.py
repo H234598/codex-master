@@ -3468,15 +3468,15 @@ class WorktreeLifecycleStore:
             return lease
 
     @contextmanager
-    def lease_worker_source(self, lease: UseLease) -> Iterator[int]:
-        """Borrow an isolated, registered worktree from the current use owner."""
+    def lease_worker_source(self, lease: UseLease, *, owner_pidfd: int | None = None) -> Iterator[int]:
+        """Borrow the registered worktree while its use owner is still live."""
         if (
             type(lease) is not UseLease
-            or lease.owner_process != _current_process_identity()
             or lease.runtime_process is not None
             or lease.runtime_scope is not None
         ):
             raise WorktreeLifecycleError("worker_project_use_not_pending")
+        self._require_worker_source_owner(lease, owner_pidfd)
         binding = lease.binding
         source = binding.canonical_source_path
         with self._owner_entry(read_only=True):
@@ -3490,9 +3490,31 @@ class WorktreeLifecycleStore:
                     or _mount_id(source, project_fd=descriptor) != binding.mount_id
                 ):
                     raise WorktreeLifecycleError("worktree_binding_changed")
+                self._require_worker_source_owner(lease, owner_pidfd)
                 yield descriptor
             finally:
                 os.close(descriptor)
+
+    @staticmethod
+    def _require_worker_source_owner(lease: UseLease, owner_pidfd: int | None) -> None:
+        if owner_pidfd is None:
+            if lease.owner_process != _current_process_identity():
+                raise WorktreeLifecycleError("worker_project_use_not_pending")
+            return
+        from the_hive.runtime_process import BoundedProcessError, _scratch_pid_identity
+
+        owner = lease.owner_process
+        try:
+            if (
+                type(owner_pidfd) is not int
+                or owner_pidfd < 0
+                or os.get_inheritable(owner_pidfd)
+                or _scratch_pid_identity(owner.pid, owner_pidfd) != (owner.start_time_ticks, owner.boot_id)
+                or not _process_is_active(owner)
+            ):
+                raise WorktreeLifecycleError("worker_project_owner_unverified")
+        except (BoundedProcessError, OSError) as exc:
+            raise WorktreeLifecycleError("worker_project_owner_unverified") from exc
 
     def _require_pending_worker_source(self, document: dict[str, object], lease: UseLease) -> None:
         key = _binding_key(lease.binding)

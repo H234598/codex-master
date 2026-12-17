@@ -762,6 +762,8 @@ def require_worker_project_start(
     ledger_bytes: bytes,
     principal_id: str,
     project_permissions: WorkerPermissionReceipt,
+    *,
+    assignment_id: str | None = None,
 ) -> FleetDynamicWorkerPrincipalV2:
     """Resolve the current Worker row and project receipt at the Root start boundary."""
     worker = next(
@@ -777,7 +779,11 @@ def require_worker_project_start(
         next((record for record in ledger.tickets if record.ticket_id == worker.ticket_id), None),
         next((record for record in ledger.registry_intents if record.ticket_id == worker.ticket_id), None),
     )
-    if ticket.phase is not SpawnPhase.START_GRANTED or intent.project_permissions != project_permissions:
+    if (
+        ticket.phase is not SpawnPhase.START_GRANTED
+        or intent.project_permissions != project_permissions
+        or (assignment_id is not None and assignment_id != ticket.work_package_id)
+    ):
         raise _InstallStageError("root_worker_project_start_unverified")
     return worker
 

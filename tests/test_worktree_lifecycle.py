@@ -127,6 +127,49 @@ def test_worker_project_view_joins_current_registered_use_and_write_scope(tmp_pa
             )
 
 
+def test_worker_source_can_be_borrowed_by_root_from_the_live_registered_owner(worker_project_owner, monkeypatch):
+    fixture = worker_project_owner
+    binding, lifecycle = fixture.binding, fixture.store
+    lifecycle._record_created_worktree(binding, fixture.attestation)
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read()"], stdin=subprocess.PIPE,
+    ) as holder:
+        owner_pidfd = os.pidfd_open(holder.pid)
+        other_pidfd = os.pidfd_open(os.getpid())
+        try:
+            ticks, boot_id = runtime_process._scratch_pid_identity(holder.pid, owner_pidfd)
+            identity = lifecycle_module.ProcessIdentity(holder.pid, ticks, boot_id)
+            with monkeypatch.context() as scoped:
+                scoped.setattr(lifecycle_module, "_current_process_identity", lambda: identity)
+                lease = lifecycle.begin_use(
+                    binding, principal_id="dw-" + "7" * 32, session_id="worker-session",
+                    assignment_id="assignment-1", now=1,
+                )
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_use_not_pending"):
+                with lifecycle.lease_worker_source(lease):
+                    pytest.fail("the lease was borrowed without the original owner")
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
+                with lifecycle.lease_worker_source(lease, owner_pidfd=other_pidfd):
+                    pytest.fail("a different process was accepted as the owner")
+            with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd) as descriptor:
+                info = os.fstat(descriptor)
+                assert (info.st_dev, info.st_ino) == (binding.device, binding.inode)
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_use_unbound"):
+                with lifecycle.lease_worker_source(replace(lease, fence=lease.fence + 1), owner_pidfd=owner_pidfd):
+                    pytest.fail("a stale lease was accepted")
+            assert holder.stdin is not None
+            holder.stdin.close()
+            assert holder.wait(timeout=5) == 0
+            with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
+                with lifecycle.lease_worker_source(lease, owner_pidfd=owner_pidfd):
+                    pytest.fail("the exited owner was accepted")
+        finally:
+            os.close(other_pidfd)
+            os.close(owner_pidfd)
+            if holder.poll() is None:
+                holder.terminate()
+
+
 def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
     tmp_path, worker_project_owner, monkeypatch,
 ):

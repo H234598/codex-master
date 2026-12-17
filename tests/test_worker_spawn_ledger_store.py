@@ -326,7 +326,7 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
         view = root.DirectoryIdentity(27, 38, stat.S_IFDIR | 0o750)
         worktree = WorktreeBinding("repo:1:2", state_root, state_root, view.dev, view.ino, 1)
         use = UseLease(
-            "lease", worktree, worker.principal_id, "worker-session", "assignment",
+            "lease", worktree, worker.principal_id, "worker-session", harness.ticket.work_package_id,
             1, 1, _current_process_identity(), None, None, 1,
         )
 
@@ -343,14 +343,20 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
         with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
             fleet_v1_boot_owner._publish_worker_project_views(
                 56, registry, replace(binding, snapshot_generation=snapshot.generation + 1), use, approved, b"bytes", 55,
+                require_owner=lambda: None,
+            )
+        with pytest.raises(ValueError, match="root_worker_project_start_unverified"):
+            fleet_v1_boot_owner._publish_worker_project_views(
+                56, registry, binding, replace(use, assignment_id="other-assignment"), approved, b"bytes", 55,
+                require_owner=lambda: None,
             )
         assert not mounted
         if direct_assignment:
             removed = []
 
-            def rollback(runtime, mcs_pair, observed, *, expected_mount_id):
+            def rollback(runtime, mcs_pair, observed, *, writable, expected_mount_id):
                 assert (runtime, mcs_pair, observed) == (56, "c1,c9", view)
-                removed.append(expected_mount_id)
+                removed.append((writable, expected_mount_id))
 
             def mount_before_failure(_runtime, _pair, _descriptor, _observed, *, writable=False):
                 if writable:
@@ -363,12 +369,33 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
                 with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
                     fleet_v1_boot_owner._publish_worker_project_views(
                         56, registry, binding, use, approved, b"bytes", 55,
+                        require_owner=lambda: None,
                     )
-                assert removed == ([] if source_mount is None else [47])
+                assert removed == ([] if source_mount is None else [(False, 47)])
+
+            checks = 0
+
+            def owner_exits():
+                nonlocal checks
+                checks += 1
+                if checks == 3:
+                    raise ValueError("worker_project_owner_unverified")
+
+            removed.clear()
+            monkeypatch.setattr(
+                fleet_v1_boot_owner, "publish_worker_project_mount",
+                lambda *_args, writable: 48 if writable else 47,
+            )
+            with pytest.raises(ValueError, match="worker_project_owner_unverified"):
+                fleet_v1_boot_owner._publish_worker_project_views(
+                    56, registry, binding, use, approved, b"bytes", 55, require_owner=owner_exits,
+                )
+            assert removed == [(True, 48), (False, 47)]
 
             monkeypatch.setattr(fleet_v1_boot_owner, "publish_worker_project_mount", publish_mount)
         assert fleet_v1_boot_owner._publish_worker_project_views(
             56, registry, binding, use, approved, b"bytes", 55,
+            require_owner=lambda: None,
         ) == view
         assert mounted == [False, True]
         received.append((bound, worker, approved))
@@ -572,11 +599,12 @@ def test_root_owner_projects_the_signed_overlay_only_for_the_granted_slot(state_
         os.close(descriptor)
 
 
-@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit"))
+@pytest.mark.parametrize("drift", (None, "drop_in_inode", "active_unit", "owner_pidfd"))
 def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatch, drift):
     from dataclasses import asdict
     from the_hive import fleet_root_system_bus as root
     from test_fleet_control_release_v2 import SPEC
+    from the_hive.worktree_lifecycle import WorktreeLifecycleError, WorktreeLifecycleStore
 
     pair = "c1,c9"
     unit_name = root.agent_unit_name_for_mcs(pair)
@@ -591,6 +619,21 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     receipt = worker_spawn_ledger.WorkerPermissionReceipt("f" * 64, 300)
     lease, registry = object(), object()
     events = []
+    lifecycle = object.__new__(WorktreeLifecycleStore)
+
+    @contextmanager
+    def lease_source(current, *, owner_pidfd):
+        assert current is lease and owner_pidfd == 11
+        events.append("lease")
+        if drift == "owner_pidfd":
+            raise WorktreeLifecycleError("worker_project_owner_unverified")
+        yield 10
+
+    monkeypatch.setattr(lifecycle, "lease_worker_source", lease_source)
+    monkeypatch.setattr(
+        lifecycle, "_require_worker_source_owner",
+        lambda current, pidfd: events.append(("owner", current, pidfd)),
+    )
     def publish_overlay(*args, **kwargs):
         assert args == (7, 8, registry, binding, home, receipt, b"archive")
         events.append("drop-in")
@@ -618,8 +661,9 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
         events.append("view")
         return view
 
-    def publish_project(*args):
+    def publish_project(*args, require_owner):
         assert args == (9, registry, binding, lease, receipt, b"permission plan", 10)
+        require_owner()
         events.append("project")
         return project
 
@@ -627,14 +671,18 @@ def test_root_owner_publishes_worker_project_after_attesting_the_slot(monkeypatc
     monkeypatch.setattr(root._Pid1BootManager, "unit_state", lambda _self, *args: unit_state(*args))
     monkeypatch.setattr(root, "_qualify_pid1_unit_view", verify_view)
     monkeypatch.setattr(fleet_v1_boot_owner, "_publish_worker_project_views", publish_project)
-    args = (7, 8, 9, registry, manager, binding, home, lease, receipt, b"permission plan", 10, b"archive")
+    args = (7, 8, 9, registry, manager, binding, home, lease, receipt, b"permission plan", lifecycle, b"archive")
     if drift is None:
-        assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, deadline_ns=100) == (view, project)
-        assert events == ["drop-in", "manager", "view", "project"]
+        assert fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100) == (view, project)
+        assert events == ["lease", "drop-in", "manager", "view", ("owner", lease, 11), "project"]
+    elif drift == "owner_pidfd":
+        with pytest.raises(WorktreeLifecycleError, match="worker_project_owner_unverified"):
+            fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100)
+        assert events == ["lease"]
     else:
         with pytest.raises(root.RootSystemBusError, match="root_worker_unit_scope_unverified"):
-            fleet_v1_boot_owner.prepare_installed_worker_start(*args, deadline_ns=100)
-        assert events == (["drop-in", "manager"] if drift == "active_unit" else ["drop-in", "manager", "view"])
+            fleet_v1_boot_owner.prepare_installed_worker_start(*args, owner_pidfd=11, deadline_ns=100)
+        assert events == (["lease", "drop-in", "manager"] if drift == "active_unit" else ["lease", "drop-in", "manager", "view"])
 
 
 def test_durable_store_runs_b5_and_confirmed_quarantine_with_exact_tickets(state_root):
