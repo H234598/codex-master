@@ -25378,10 +25378,24 @@ def _worktree_create_for_agent_owned(
     registered: RepositoryBinding,
     access: Any,
     lifecycle: WorktreeLifecycleStore,
+    approved_worker: object | None = None,
+    scope_store: HeadlessWriteScopeStore | None = None,
 ) -> dict[str, Any]:
     _resume_headless_rollback_records()
     require_fleet_recovery_ready("worktree_create_for_agent")
-    agent = canonical_agent_id(agent)
+    if approved_worker is None:
+        agent = canonical_agent_id(agent)
+    else:
+        from the_hive.fleet_worker_assignment_handoff import WorkerAssignmentAuthorization
+
+        if (
+            type(approved_worker) is not WorkerAssignmentAuthorization
+            or agent != approved_worker.worker_id
+            or type(scope_store) is not HeadlessWriteScopeStore
+            or scope_store.storage_registry is not access._registry
+            or base_ref is not None
+        ):
+            raise AgentError("worker_project_origin_unverified")
     path = (
         bounded_text(path, field="path", max_chars=MAX_PATH_TEXT)
         if path is not None
@@ -25616,7 +25630,8 @@ def _worktree_create_for_agent_owned(
             )
         ):
             raise AgentError("headless_attestation_invalid")
-        scope_store = _headless_write_scope_store()
+        if scope_store is None:
+            scope_store = _headless_write_scope_store()
         with scope_store._locked():
             try:
                 attestation = scope_store.create(

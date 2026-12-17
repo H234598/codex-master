@@ -35,7 +35,7 @@ from the_hive.fleet_worker_project_handoff import (
     WorkerProjectHandoff, WorkerProjectHandoffError, WorkerRuntimeUse, _read_worker_project_permissions,
     lease_project_peer_fd, send_worker_permission_bytes,
 )
-from the_hive.native_owner_witness import _hold_socket_peer_pidfd
+from the_hive.native_owner_witness import _hold_socket_peer_pidfd, _live_identity
 from the_hive.native_mcp_child_launcher import _stop_worker
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.worker_spawn_ledger import PrincipalRole, VerifiedPrincipalV2, WorkerPermissionReceipt
@@ -366,6 +366,7 @@ def _plan_worker_worktree(
     from the_hive.fleet_native_codex_readback import NativeWorkerWorkspace
     from the_hive.fleet_worker_project_permissions import _read_receipt
     from the_hive.runtime_process import _producer_directory
+    from the_hive.server import _worktree_create_for_agent_owned
 
     query = request.assignment
     registered = runtime.repositories.get(query.order.repo_id)
@@ -378,6 +379,22 @@ def _plan_worker_worktree(
             raise WorkerProjectHandoffError("worker_assignment_changed")
         # Validate the WorkPackage's write declarations before claiming the worktree.
         scope_store._normalize_declared_paths(approval.package.write_paths)
+        if scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id) is None:
+            with (
+                lifecycle.hold_owner_inputs(),
+                runtime.repositories.storage_access(
+                    registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                    expected_generation=runtime.repositories.storage_generation,
+                ) as access,
+            ):
+                if _authorize_worker_assignment(runtime, query) != approval:
+                    raise WorkerProjectHandoffError("worker_assignment_changed")
+                _live_identity(broker_pidfd, broker_pid)
+                worktree = "worker-" + sha256(query.order.request_id.encode("ascii")).hexdigest()[:32]
+                _worktree_create_for_agent_owned(
+                    approval.worker_id, worktree, None, registered=registered, access=access,
+                    lifecycle=lifecycle, approved_worker=approval, scope_store=scope_store,
+                )
         lease = _reserve_worker_worktree(
             runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
         )

@@ -253,6 +253,61 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
                 broker.terminate()
 
 
+def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_project_owner, monkeypatch):
+    from the_hive import fleet_worker_project_permissions as permissions
+    from the_hive import native_worker_project_owner as native
+    from the_hive.fleet_worker_assignment_handoff import (
+        WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery,
+    )
+    from the_hive.hive.dispatch import WorkPackage
+    from the_hive.worker_spawn_ledger import PrincipalRole, TeamleadWorkerOrder, VerifiedPrincipalV2
+
+    fixture = worker_project_owner
+    runtime = fixture.runtime
+    repo_id = fixture.config.repositories[0]["repo_id"]
+    worker = "dw-" + "7" * 32
+    lead = VerifiedPrincipalV2("lead-one", PrincipalRole.TEAMLEADER, "sha256:" + "b" * 64)
+    package = WorkPackage(
+        "assignment-one", "dispatch-one", lead.principal_id, "Edit the baseline.",
+        ("edit",), ("baseline.txt",), ("Edit is present.",), (), "review", (), {},
+    )
+    approval = WorkerAssignmentAuthorization(package, "sha256:" + "a" * 64, lead, worker)
+    query = WorkerAssignmentQuery(
+        TeamleadWorkerOrder("request-one", repo_id, package.workpackage_id, 1),
+        "tl-" + "8" * 32, "queen-one",
+    )
+    request = WorkerProjectReservationQuery(query, approval.topic_digest, lead.authority_digest, worker)
+    monkeypatch.setattr(native, "_authorize_worker_assignment", lambda runtime, query: approval)
+    monkeypatch.setattr(server_module, "require_fleet_recovery_ready", lambda operation: None)
+    monkeypatch.setattr(server_module, "_resume_headless_rollback_records", lambda: None)
+    monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
+    store = HeadlessWriteScopeStore(fixture.root / "worker-scope", storage_registry=runtime.repositories)
+    create = server_module._worktree_create_for_agent_owned
+    created = []
+
+    def create_with_test_labels(*args, **kwargs):
+        result = create(*args, **kwargs)
+        path = store.available_worktree(worker).worktree_path
+        for node in (path, *path.iterdir()):
+            os.setxattr(node, permissions._LABEL, b"old-label\0")
+        created.append(path)
+        return result
+
+    monkeypatch.setattr(server_module, "_worktree_create_for_agent_owned", create_with_test_labels)
+    broker_pidfd = os.pidfd_open(os.getpid())
+    try:
+        parameters = dict(
+            broker_pid=os.getpid(), broker_pidfd=broker_pidfd, broker_gid=10012, mcs_pair="c1,c9", generation=4,
+        )
+        lease, plan = native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
+        assert created == [lease.binding.canonical_source_path]
+        assert fixture.store.binding_for_source(created[0]) == lease.binding
+        assert native._plan_worker_worktree(runtime, store, request, **parameters, now=2) == (lease, plan)
+        assert created == [lease.binding.canonical_source_path]
+    finally:
+        os.close(broker_pidfd)
+
+
 @pytest.mark.parametrize("forwarded_workspace", (False, True))
 def test_worker_runtime_end_requires_the_durable_invocation_and_empty_scope(
     tmp_path, worker_project_owner, monkeypatch, forwarded_workspace,
