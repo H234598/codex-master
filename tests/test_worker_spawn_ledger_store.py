@@ -809,6 +809,55 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
                 remote.commit(current, identity, reservation)
 
+        for check_number, reason, expected in (
+            (2, "pid1_read_deadline", boot._WorkerHomeNotPublished),
+            (3, "pid1_read_deadline", boot._WorkerHomeNotPublished),
+            (3, "control2_ingress_unavailable", boot.root.RootSystemBusError),
+        ):
+            checks = 0
+
+            def verify_unpublished_slot(ticket, projection):
+                nonlocal checks
+                verify_slot(ticket, projection)
+                checks += 1
+                if checks == check_number:
+                    raise boot.root.RootSystemBusError(reason)
+
+            unpublished_remote = boot.remote_worker_home_port(
+                harness.ledger, provider=provider, release=SPEC,
+                require_current_slot=verify_unpublished_slot, deadline_ns=100,
+            )
+            with monkeypatch.context() as unpublished:
+                if check_number == 2:
+                    unpublished.setattr(provider, "lease_account_binding", expired_before_send)
+                    unpublished.setattr(
+                        boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+                    )
+                else:
+                    unpublished.setattr(
+                        boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: refusal,
+                    )
+                with pytest.raises(expected):
+                    unpublished_remote.commit(current, identity, reservation)
+            assert checks == check_number and not held
+
+        def expired_transport(*_args, **_kwargs):
+            raise boot.root.RootSystemBusError("pid1_read_deadline")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot.root, "_lease_worker_project_receiver", expired_transport)
+            expired.setattr(
+                boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"),
+            )
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
+        with monkeypatch.context() as expired:
+            expired.setattr(boot.root, "send_worker_owner_request", expired_transport)
+            with pytest.raises(boot.root.RootSystemBusError, match="pid1_read_deadline"):
+                remote.commit(current, identity, reservation)
+        assert not held
+
         class ExpiredClock(datetime):
             @classmethod
             def now(cls, tz=None):

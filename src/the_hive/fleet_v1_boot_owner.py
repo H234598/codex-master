@@ -1768,19 +1768,24 @@ def remote_worker_home_port(
             root._fail("root_worker_home_scope_unverified")
         account = reservation._binding_input()
 
-        def verify() -> None:
+        def verify(*, known_unpublished: bool = False) -> None:
             if ledger.read(ticket.request_id) is not ticket:
                 root._fail("root_worker_home_scope_unverified")
-            require_current_slot(ticket, projection)
+            try:
+                require_current_slot(ticket, projection)
+            except root.RootSystemBusError as error:
+                if known_unpublished and error.code == "pid1_read_deadline":
+                    raise _WorkerHomeNotPublished("Worker Home publication excluded after budget expiry") from error
+                raise
 
-        verify()
+        verify(known_unpublished=True)
         with ExitStack() as held:
             try:
                 selected, reference = held.enter_context(
                     provider.lease_account_binding(ledger._allocator, account.lease, account.receipt),
                 )
             except (AllocationDenied, root.RootSystemBusError) as error:
-                verify()
+                verify(known_unpublished=True)
                 raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
             if reference != ticket.lease_binding_reference:
                 root._fail("root_worker_home_scope_unverified")
@@ -1796,16 +1801,24 @@ def remote_worker_home_port(
                 lease_expires_at_utc=account.lease.expires_at_utc.astimezone(UTC).isoformat(),
             )
             encoded = order.encode()
-            with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
-                verify()
-                if datetime.now(UTC) >= account.lease.expires_at_utc:
-                    raise _WorkerHomeNotPublished("Worker Home request was not sent")
-                root.send_worker_owner_request(
-                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
-                )
-                raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            send_attempted = False
+            try:
+                with root._lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
+                    verify(known_unpublished=True)
+                    if datetime.now(UTC) >= account.lease.expires_at_utc:
+                        raise _WorkerHomeNotPublished("Worker Home request was not sent")
+                    send_attempted = True
+                    root.send_worker_owner_request(
+                        connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, encoded, deadline_ns=deadline_ns,
+                    )
+                    raw = root.receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
+            except root.RootSystemBusError as error:
+                if send_attempted or error.code != "pid1_read_deadline":
+                    raise
+                verify(known_unpublished=True)
+                raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
             if raw == _worker_home_credential_rejection(encoded):
-                verify()
+                verify(known_unpublished=True)
                 raise _WorkerHomeNotPublished("Worker credential changed")
             committed = _CommittedWorkerHome.decode(raw)
             if (
