@@ -110,6 +110,7 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
     )
     reference = WorkerProjectHandoff.from_lease(lease)
     payload = reference.encode()
+    home_bytes = b"owner home pin"
     plan = b"x" * (wire._PERMISSION_CHUNK_BYTES + 7)
     permission = worker_spawn_ledger.WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
     sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
@@ -121,10 +122,10 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
             if mode in {"authorized", "changed_plan"}:
                 monkeypatch.setattr(wire, "_require_project_owner_peer", lambda channel: channel is sender)
                 sent_plan = b"y" + plan[1:] if mode == "changed_plan" else plan
-                send_worker_project_handoff(sender, lease, owner_fd, owner_fd, sent_plan, deadline_ns=deadline)
+                send_worker_project_handoff(sender, lease, owner_fd, owner_fd, home_bytes, sent_plan, deadline_ns=deadline)
             elif mode == "unlabelled_owner":
                 with pytest.raises((WorkerProjectHandoffError, OSError)):
-                    send_worker_project_handoff(sender, lease, owner_fd, owner_fd, plan, deadline_ns=deadline)
+                    send_worker_project_handoff(sender, lease, owner_fd, owner_fd, home_bytes, plan, deadline_ns=deadline)
                 receiver.setblocking(False)
                 with pytest.raises(BlockingIOError):
                     receiver.recv(1)
@@ -149,6 +150,10 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
                     assert received == reference
                     assert held_fd != owner_fd and pidfs_identity(held_fd) == pidfs_identity(owner_fd)
                     assert not os.get_inheritable(held_fd)
+                    frame = wire._receive_peer_packet(
+                        receiver, expected_broker, owner_fd, deadline, limit=wire._MAX_HOME_BYTES + 1,
+                    )
+                    assert frame == wire._HOME_FRAME + home_bytes
                     receipt_input = (receiver, owner_fd, expected_broker, permission)
                     if mode == "changed_plan":
                         with pytest.raises(WorkerProjectHandoffError, match="worker_project_permission_receipt_changed"):
@@ -186,7 +191,8 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
     )
     lifecycle = object.__new__(WorktreeLifecycleStore)
     monkeypatch.setattr(lifecycle, "snapshot", lambda: SimpleNamespace(active_uses=(lease,)))
-    approval = SimpleNamespace(logical_principal_id=principal, release=object())
+    approval = SimpleNamespace(logical_principal_id=principal, release=object(), identity=SimpleNamespace(mcs_pair="c1,c9"))
+    home_order = SimpleNamespace(release=approval.release, identity=SimpleNamespace(agent_id=principal))
     order = WorkerProjectHandoff.from_lease(lease)
     if drift == "lease_revision":
         order = replace(order, revision=2)
@@ -194,7 +200,7 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         order = replace(order, principal_id="dw-" + "8" * 32)
     channel = object()
     inspect_unit = object()
-    snapshot = object()
+    snapshot = SimpleNamespace(generation=7)
     registry = SimpleNamespace(
         _lease_current_snapshot=lambda: nullcontext(snapshot),
         _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: b"current worker ledger"),
@@ -211,10 +217,14 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         assert receipt is permissions
         return b"plan"
 
+    def reopen_home(parent_fd, order, worker, generation):
+        assert (parent_fd, order, worker, generation) == (2, home_order, "granted worker", 7)
+        return approval, "home"
+
     @contextmanager
     def authenticated_handoff(connection, _enforcement, *, deadline_ns):
         assert connection is channel and deadline_ns == 100
-        yield order, 11, read_permissions
+        yield order, 11, b"bound home", read_permissions
 
     def prepare(*args, owner_pidfd, deadline_ns):
         assert args == (
@@ -229,6 +239,9 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", inspect_unit)
 
     monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
+    monkeypatch.setattr(fleet_v1_boot_owner._WorkerProjectHomeOrder, "decode", lambda raw: home_order)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_reopen_worker_project_home", reopen_home)
+    monkeypatch.setattr(fleet_v1_boot_owner, "_decode_worker_permission_plan", lambda *_args: None)
     monkeypatch.setattr(fleet_v1_boot_owner, "read_worker_project_start", read_start)
     monkeypatch.setattr(fleet_v1_boot_owner, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(fleet_v1_boot_owner, "prepare_installed_worker_start", prepare)
@@ -244,7 +257,7 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
 
     monkeypatch.setattr(root, "_encode_worker_project_prepared", encode)
     monkeypatch.setattr(fleet_v1_boot_owner, "send_worker_project_prepared", send_reply)
-    args = (channel, approval, "home", lifecycle)
+    args = (channel, lifecycle)
     if drift is None:
         assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
         assert replied == [b"prepared"]
@@ -252,6 +265,68 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
             fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
         assert not replied
+
+
+@pytest.mark.parametrize("drift", (None, "profile", "ticket", "inode"))
+def test_worker_project_home_handoff_reopens_only_the_reserved_home(state_root, monkeypatch, drift):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import fleet_root_system_bus as root
+    from the_hive.dynamic_teamlead_pending_start import PendingStartBinding
+
+    principal = "dw-" + "7" * 32
+    mcs_pair = "c1,c9"
+    boot = "01234567-89ab-cdef-0123-456789abcdef"
+    profile = root.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64)
+    ticket = "ticket:worker-home"
+    identity = root.BrokerIdentity(principal, 3, mcs_pair, "slot", 7, "a" * 64, "b" * 64, 4)
+    path = state_root / root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+    path.mkdir(mode=0o700)
+    parent = os.open(state_root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            live = fleet_v1_boot_owner.LocalFleetHomeV2Filesystem.parent_identity(descriptor)
+        finally:
+            os.close(descriptor)
+        home_identity = root.DirectoryIdentity(live.device, live.inode + (drift == "inode"), live.mode)
+        auth = root._StagedV1CanaryAuth(profile, home_identity, mcs_pair, "c" * 64, "d" * 64)
+        home = fleet_v1_boot_owner._CommittedWorkerHome(ticket, FenceEpoch(4), boot, live, auth)
+        binding = PendingStartBinding(
+            SPEC, 5, principal, identity, home_identity, "granted-worker-home", live.uid, live.gid,
+            root.AgentStartExecutablePin("/usr/libexec/the-hive-native-codex", "b" * 64),
+            root.AgentStartCodexSelection("gpt-6.2-sol", "low"),
+        )
+        order = fleet_v1_boot_owner._WorkerProjectHomeOrder.decode(
+            fleet_v1_boot_owner._encode_worker_project_home(binding, home),
+        )
+        digest = root._RootWorkerUsageProvider._digest("profile", profile.profile_id, profile.binding_id)
+        worker = SimpleNamespace(
+            principal_id=principal, ticket_id="ticket:foreign" if drift == "ticket" else ticket,
+            ticket_fence_epoch=4, model="gpt-6.2-sol", reasoning="low",
+            reservation_profile_binding_digest="sha256:" + "e" * 64 if drift == "profile" else digest,
+        )
+        checks = []
+
+        def verify_auth(fd, auth_sha256, pair, *, owner):
+            assert os.fstat(fd).st_ino == live.inode
+            assert (auth_sha256, pair, owner) == (auth.auth_sha256, mcs_pair, (live.uid, live.gid))
+            checks.append(True)
+
+        monkeypatch.setattr(root, "_control2_boot_id", lambda: boot)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_STATE_DIRECTORY_BACKING_ID", live.uid)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_require_worker_home_parent", lambda fd: fd == parent)
+        monkeypatch.setattr(fleet_v1_boot_owner, "_check_v2_staged_auth_file", verify_auth)
+        monkeypatch.setattr(os, "getxattr", lambda *_args: f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode())
+        if drift is None:
+            actual_binding, actual_home = fleet_v1_boot_owner._reopen_worker_project_home(parent, order, worker, 5)
+            assert (actual_binding, actual_home) == (binding, home)
+            assert checks == [True]
+        else:
+            with pytest.raises(root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                fleet_v1_boot_owner._reopen_worker_project_home(parent, order, worker, 5)
+            assert not checks
+    finally:
+        os.close(parent)
 
 
 @pytest.mark.parametrize("drift", (None, "boot", "state_root", "release", "runtime", "selection", "admission"))

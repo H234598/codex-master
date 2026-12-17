@@ -2304,9 +2304,9 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         runner_units = object()
         prepared = object()
 
-        def send(channel, lease, owner_fd, receiver_fd, plan, *, deadline_ns):
-            assert (channel, lease, owner_fd, receiver_fd, plan, deadline_ns) == (
-                receiver, bound_use, 41, 42, permission_bytes, 500,
+        def send(channel, lease, owner_fd, receiver_fd, home_pin, plan, *, deadline_ns):
+            assert (channel, lease, owner_fd, receiver_fd, home_pin, plan, deadline_ns) == (
+                receiver, bound_use, 41, 42, b"owner home pin", permission_bytes, 500,
             )
             forwarded.append(lease)
 
@@ -2321,6 +2321,7 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             return prepared
 
         with monkeypatch.context() as scoped:
+            scoped.setattr(boot_owner, "_encode_worker_project_home", lambda _binding, _home: b"owner home pin")
             scoped.setattr(root, "send_worker_project_handoff", send)
             scoped.setattr(root, "receive_worker_project_prepared", receive)
             scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)

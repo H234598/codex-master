@@ -40,6 +40,7 @@ from the_hive.fleet_control_release_v2 import (
     ControlReleaseSpecV2,
     WORKER_OPENAI_AGENT_OVERLAY,
     ReleasePayloadSourceV2,
+    decode_control_release_v2,
     encode_control_release_v2,
     verify_systemd_units_payload,
 )
@@ -65,7 +66,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     read_worker_project_start,
     require_worker_project_start,
 )
-from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetSnapshot, FleetSnapshotV2
+from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetDynamicWorkerPrincipalV2, FleetSnapshot, FleetSnapshotV2
 from the_hive.fleet_openai_canary_boot import (
     OpenAICanaryInstalledUnit,
     _unit_is_quiescent,
@@ -93,7 +94,8 @@ from the_hive.fleet_v1_boot_preparation import (
 from the_hive.usage_snapshot import UsageEvidenceV2, _check_pool_start_directory, current_account_quota
 from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.fleet_worker_project_permissions import (
-    require_prepared_worker_source, require_worker_return_binding, restore_worker_project_source,
+    _decode_worker_permission_plan, require_prepared_worker_source, require_worker_return_binding,
+    restore_worker_project_source,
 )
 from the_hive.fleet_worker_project_handoff import lease_worker_project_handoff, send_worker_project_prepared
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
@@ -712,6 +714,112 @@ class _CommittedWorkerHome:
     auth: _StagedV1CanaryAuth
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _WorkerProjectHomeOrder:
+    release: ControlReleaseSpecV2
+    snapshot_generation: int
+    identity: root.BrokerIdentity
+    preparation_ref: str
+    executable: root.AgentStartExecutablePin
+    ticket_id: str
+    fence_epoch: FenceEpoch
+    boot_id: str
+    auth: _StagedV1CanaryAuth
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "release": encode_control_release_v2(self.release).decode("utf-8"),
+            "snapshot_generation": self.snapshot_generation,
+            "identity": asdict(self.identity),
+            "preparation_ref": self.preparation_ref,
+            "executable": asdict(self.executable),
+            "ticket_id": self.ticket_id,
+            "fence_epoch": self.fence_epoch.value,
+            "boot_id": self.boot_id,
+            "auth": asdict(self.auth),
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_WorkerProjectHomeOrder":
+        try:
+            fields = json.loads(raw.decode("utf-8"))
+            manifest = fields["release"].encode("utf-8")
+            release = decode_control_release_v2(manifest, json.loads(manifest)["payload_version"])
+            auth = fields["auth"]
+            order = cls(
+                release, fields["snapshot_generation"], root.BrokerIdentity(**fields["identity"]),
+                fields["preparation_ref"], root._validate_executable_pin(root.AgentStartExecutablePin(**fields["executable"])),
+                fields["ticket_id"], FenceEpoch(fields["fence_epoch"]), fields["boot_id"],
+                _StagedV1CanaryAuth(
+                    ProfileCredentialBinding(**auth["profile"]), root.DirectoryIdentity(**auth["home"]),
+                    auth["mcs_pair"], auth["auth_sha256"], auth["account_sha256"],
+                ),
+            )
+            if (
+                order.encode() != raw
+                or type(order.snapshot_generation) is not int
+                or not 1 <= order.snapshot_generation <= root.MAX_CHPB_GENERATION
+                or type(order.preparation_ref) is not str
+                or not order.preparation_ref
+                or type(order.ticket_id) is not str
+                or not order.ticket_id
+                or root._UNIT_BOOT_ID.fullmatch(order.boot_id) is None
+                or order.identity.executable_fingerprint != order.executable.fingerprint
+                or order.identity.mcs_pair != order.auth.mcs_pair
+                or order.auth.home.mode != (stat.S_IFDIR | 0o700)
+                or any(root._UNIT_FILE_SHA256.fullmatch(item) is None for item in (order.auth.auth_sha256, order.auth.account_sha256))
+            ):
+                raise ValueError
+            return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
+
+
+def _encode_worker_project_home(binding: PendingStartBinding, home: object) -> bytes:
+    if type(home) is not _CommittedWorkerHome or binding.home != home.auth.home:
+        root._fail("root_worker_home_scope_unverified")
+    return _WorkerProjectHomeOrder(
+        binding.release, binding.snapshot_generation, binding.identity, binding.preparation_ref,
+        binding.executable, home.ticket_id, home.fence_epoch, home.boot_id, home.auth,
+    ).encode()
+
+
+def _reopen_worker_project_home(
+    parent_fd: int, order: _WorkerProjectHomeOrder, worker: FleetDynamicWorkerPrincipalV2, generation: int,
+) -> tuple[PendingStartBinding, _CommittedWorkerHome]:
+    """Re-attest the selected Home and credentials against the current Worker row."""
+    if (
+        order.identity.agent_id != worker.principal_id
+        or order.ticket_id != worker.ticket_id
+        or order.fence_epoch.value != worker.ticket_fence_epoch
+        or order.snapshot_generation != generation
+        or order.boot_id != root._control2_boot_id()
+        or worker.reservation_profile_binding_digest != root._RootWorkerUsageProvider._digest(
+            "profile", order.auth.profile.profile_id, order.auth.profile.binding_id,
+        )
+    ):
+        root._fail("root_worker_home_scope_unverified")
+    _require_worker_home_parent(parent_fd)
+    mcs_pair = order.identity.mcs_pair
+    name = root.agent_start_home_path_for_mcs(mcs_pair).rsplit("/", 1)[-1]
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    with _open_at(parent_fd, name, flags) as home_fd:
+        inspected = LocalFleetHomeV2Filesystem.parent_identity(home_fd)
+        if (
+            root.DirectoryIdentity(inspected.device, inspected.inode, inspected.mode) != order.auth.home
+            or (inspected.uid, inspected.gid) != (_STATE_DIRECTORY_BACKING_ID, _STATE_DIRECTORY_BACKING_ID)
+            or os.getxattr(home_fd, "security.selinux").rstrip(b"\0")
+            != f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+        ):
+            root._fail("root_worker_home_scope_unverified")
+        _check_v2_staged_auth_file(home_fd, order.auth.auth_sha256, mcs_pair, owner=(inspected.uid, inspected.gid))
+    binding = PendingStartBinding(
+        order.release, generation, worker.principal_id, order.identity, order.auth.home, order.preparation_ref,
+        inspected.uid, inspected.gid, order.executable, root.AgentStartCodexSelection(worker.model, worker.reasoning),
+    )
+    return binding, _CommittedWorkerHome(order.ticket_id, order.fence_epoch, order.boot_id, inspected, order.auth)
+
+
 def _require_worker_home_parent(parent_fd: int) -> None:
     parent = os.fstat(parent_fd)
     if (
@@ -901,23 +1009,24 @@ def _lease_installed_worker_project_authority(
 
 
 def prepare_worker_project_handoff_once(
-    connection: socket.socket,
-    binding: PendingStartBinding, home: _CommittedWorkerHome,
-    lifecycle: WorktreeLifecycleStore, *, deadline_ns: int,
+    connection: socket.socket, lifecycle: WorktreeLifecycleStore, *, deadline_ns: int,
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare a granted Worker using only the registered lease named by the broker."""
     with lease_worker_project_handoff(
         connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
-    ) as (request, owner_pidfd, read_permissions):
-        lease = request.resolve(lifecycle, binding.logical_principal_id)
-        with _lease_installed_worker_project_authority(binding.release, deadline_ns=deadline_ns) as authority:
+    ) as (request, owner_pidfd, home_bytes, read_permissions):
+        order = _WorkerProjectHomeOrder.decode(home_bytes)
+        lease = request.resolve(lifecycle, order.identity.agent_id)
+        with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
             registry = authority.registry
             with registry._lease_current_snapshot() as snapshot:
-                _, permissions = read_worker_project_start(
+                worker, permissions = read_worker_project_start(
                     snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
                     lease.principal_id, assignment_id=lease.assignment_id,
                 )
+                binding, home = _reopen_worker_project_home(authority.home_parent, order, worker, snapshot.generation)
             permission_bytes = read_permissions(permissions)
+            _decode_worker_permission_plan(permission_bytes, lease, binding.identity.mcs_pair)
             prepared = prepare_installed_worker_start(
                 authority.pid1_root, authority.home_parent, authority.runtime_fd, registry,
                 authority.inspect_unit, binding, home, lease, permissions, permission_bytes, lifecycle, authority.systemd_archive,

@@ -22,6 +22,8 @@ from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore, _requi
 
 _FD = Struct("=i")
 _MAX_REQUEST_BYTES = 4096
+_MAX_HOME_BYTES = 8192
+_HOME_FRAME = b"H"
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
@@ -115,13 +117,15 @@ class WorkerProjectHandoff:
 
 def send_worker_project_handoff(
     connection: socket.socket, lease: UseLease, owner_pidfd: int, receiver_pidfd: int,
-    permission_bytes: bytes, *, deadline_ns: int,
+    home_bytes: bytes, permission_bytes: bytes, *, deadline_ns: int,
 ) -> None:
     """Send the lease reference, original owner descriptor and the approved plan bytes."""
     WorktreeLifecycleStore._require_worker_source_owner(lease, owner_pidfd)
     request = WorkerProjectHandoff.from_lease(lease).encode()
     if (
         len(request) > _MAX_REQUEST_BYTES
+        or type(home_bytes) is not bytes
+        or not 1 <= len(home_bytes) <= _MAX_HOME_BYTES
         or type(permission_bytes) is not bytes
         or not permission_bytes
         or connection.family != socket.AF_UNIX
@@ -137,6 +141,7 @@ def send_worker_project_handoff(
         rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, _FD.pack(owner_pidfd))]
         if connection.sendmsg([request], rights, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(request):
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+        _send(connection, peer_pidfd, _HOME_FRAME + home_bytes, deadline_ns)
         for offset in range(0, len(permission_bytes), _PERMISSION_CHUNK_BYTES):
             _send(
                 connection, peer_pidfd,
@@ -229,18 +234,22 @@ def _read_worker_project_permissions(
 @contextmanager
 def lease_worker_project_handoff(
     connection: socket.socket, enforcement: _SeqpacketEnforcementOperations, *, deadline_ns: int,
-) -> Iterator[tuple[WorkerProjectHandoff, int, Callable[[WorkerPermissionReceipt], bytes]]]:
+) -> Iterator[tuple[WorkerProjectHandoff, int, bytes, Callable[[WorkerPermissionReceipt], bytes]]]:
     """Accept an order from the confined Root broker over its original connection."""
     options = _ConnectedSeqpacketSocketOptions(connection, enforcement)
     credentials = _require_worker_project_broker(connection, options)
     with options.acquire_peer_pidfd() as broker_pidfd:
         with _lease_project_packet(connection, broker_pidfd, credentials, deadline_ns=deadline_ns) as (request, owner_pidfd):
+            home = _receive_peer_packet(connection, credentials, broker_pidfd, deadline_ns, limit=_MAX_HOME_BYTES + 1)
+            if not home.startswith(_HOME_FRAME):
+                raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+
             def read_permissions(receipt: WorkerPermissionReceipt) -> bytes:
                 return _read_worker_project_permissions(
                     connection, broker_pidfd, credentials, receipt, deadline_ns=deadline_ns,
                 )
 
-            yield request, owner_pidfd, read_permissions
+            yield request, owner_pidfd, home[1:], read_permissions
 
 
 class _NativeEnforcement:

@@ -3634,8 +3634,12 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             or sha256(permission_bytes).hexdigest() != self.selection.permissions.sha256
         ):
             _fail("root_worker_project_start_unverified")
+        from the_hive.fleet_v1_boot_owner import _encode_worker_project_home
+
         send_worker_project_handoff(
-            connection, lease, owner_pidfd, receiver_pidfd, permission_bytes, deadline_ns=deadline_ns,
+            connection, lease, owner_pidfd, receiver_pidfd,
+            _encode_worker_project_home(binding, self._start._attempt.home_receipt),
+            permission_bytes, deadline_ns=deadline_ns,
         )
         raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
         self.require_current()
