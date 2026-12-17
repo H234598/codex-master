@@ -146,11 +146,14 @@ def test_worker_rejects_a_project_without_return_identity_before_applying_permis
         os.close(descriptor)
 
 
-def test_worker_returns_moved_deleted_and_created_files_in_the_write_scope(tmp_path, monkeypatch):
+@pytest.mark.parametrize("inherit_group", (False, True))
+def test_worker_returns_moved_deleted_and_created_files_in_the_write_scope(tmp_path, monkeypatch, inherit_group):
     monkeypatch.setattr(permissions, "_LABEL", "user.hive_test_label")
     root = tmp_path / "source"
     editable = root / "editable"
     editable.mkdir(parents=True)
+    if inherit_group:
+        editable.chmod(0o2755)
     original, deleted, protected = editable / "old", editable / "deleted", root / "protected"
     for path in (original, deleted, protected):
         path.write_text("original")
@@ -180,7 +183,7 @@ def test_worker_returns_moved_deleted_and_created_files_in_the_write_scope(tmp_p
             with open_node(*args) as (fd, info):
                 if info.st_ino == worker_inode and not transfers:
                     fields = list(info)
-                    fields[4:6] = worker_owner
+                    fields[4:6] = (worker_owner[0], target.st_gid if inherit_group else worker_owner[1])
                     info = os.stat_result(fields)
                 yield fd, info
 
@@ -272,6 +275,7 @@ def test_worker_permission_receipt_survives_retry_and_requires_the_same_scope(tm
         with pytest.raises(permissions.WorkerProjectPermissionError, match="receipt_scope_unverified"):
             permissions.require_prepared_worker_source(raw, lease, "c1,c9", receipt, descriptor)
         assert permissions.apply_worker_permission_receipt(artifact, lease, "c1,c9", receipt, descriptor) == raw
+        assert workspace.persist_permissions(artifact, lease, 10012, "c1,c9") == receipt
         prepared = permissions.require_prepared_worker_source(raw, lease, "c1,c9", receipt, descriptor)
         assert (prepared.dev, prepared.ino, prepared.mode) == (current.st_dev, current.st_ino, current.st_mode)
         with pytest.raises(permissions.WorkerProjectPermissionError, match="receipt_scope_unverified"):

@@ -31,7 +31,7 @@ from the_hive.fleet_worker_project_permissions import (
     WorkerPermissionReceipt,
     WorkerProjectPermission,
     apply_worker_permission_receipt,
-    persist_worker_permission_plan,
+    existing_worker_permission_receipt, persist_worker_permission_plan,
     plan_worker_project_permissions,
 )
 from the_hive.hive.repositories import StorageLocation
@@ -523,6 +523,9 @@ class NativeWorkerWorkspace:
             or self.source_identity != (lease.binding.device, lease.binding.inode)
         ):
             raise NativeBindingError("native_worker_project_assignment_unbound")
+        original = existing_worker_permission_receipt(location, lease, mcs_pair, broker_gid)
+        if original is not None:
+            return original
         return persist_worker_permission_plan(location, lease, mcs_pair, self.permission_plan(broker_gid, mcs_pair))
 
     @classmethod

@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 import ctypes
+import fcntl
 import os
 import stat
 from typing import TypeVar
@@ -210,10 +211,30 @@ def _unmount_worker_view(path: str) -> None:
     _require_kernel_success(kernel.umount2(os.fsencode(path), _UMOUNT_NOFOLLOW))
 
 
+@contextmanager
+def _lock_worker_mounts(runtime_fd: int) -> Iterator[None]:
+    lock = os.open(".", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC, dir_fd=runtime_fd)
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(lock)
+
+
 def publish_worker_project_mount(
     runtime_fd: int, mcs_pair: str, source_fd: int, expected: DirectoryIdentity, *, writable: bool = False,
 ) -> int | None:
     """Publish a verified view and return the mount ID of a newly attached view."""
+    try:
+        with _lock_worker_mounts(runtime_fd):
+            return _publish_worker_project_mount(runtime_fd, mcs_pair, source_fd, expected, writable=writable)
+    except OSError as error:
+        raise ValueError("root_worker_project_mount_unverified") from error
+
+
+def _publish_worker_project_mount(
+    runtime_fd: int, mcs_pair: str, source_fd: int, expected: DirectoryIdentity, *, writable: bool,
+) -> int | None:
     agent_unit_name_for_mcs(mcs_pair)
     name = f"worker-{'view' if writable else 'source'}-{mcs_pair}"
     published_mount_id = None
@@ -249,7 +270,7 @@ def publish_worker_project_mount(
         failure = ValueError("root_worker_project_mount_unverified")
         if published_mount_id is not None:
             try:
-                remove_worker_project_mount(
+                _remove_worker_project_mount(
                     runtime_fd, mcs_pair, expected, writable=writable, expected_mount_id=published_mount_id,
                 )
             except ValueError:
@@ -263,6 +284,19 @@ def remove_worker_project_mount(
     writable: bool = False, expected_mount_id: int | None = None,
 ) -> None:
     """Remove only the mount for the settled Worker assignment."""
+    try:
+        with _lock_worker_mounts(runtime_fd):
+            _remove_worker_project_mount(
+                runtime_fd, mcs_pair, expected, writable=writable, expected_mount_id=expected_mount_id,
+            )
+    except OSError as error:
+        raise ValueError("root_worker_project_mount_unverified") from error
+
+
+def _remove_worker_project_mount(
+    runtime_fd: int, mcs_pair: str, expected: DirectoryIdentity, *,
+    writable: bool, expected_mount_id: int | None,
+) -> None:
     agent_unit_name_for_mcs(mcs_pair)
     name = f"worker-{'view' if writable else 'source'}-{mcs_pair}"
     try:
@@ -272,16 +306,20 @@ def remove_worker_project_mount(
         except FileNotFoundError:
             return
         try:
-            mounted = LocalFleetHomeV2Filesystem.mount_id(target) != LocalFleetHomeV2Filesystem.mount_id(runtime_fd)
+            mount_id = LocalFleetHomeV2Filesystem.mount_id(target)
+            mounted = mount_id != LocalFleetHomeV2Filesystem.mount_id(runtime_fd)
+            if expected_mount_id is not None:
+                if not mounted:
+                    return
+                info = os.fstat(target)
+                if mount_id != expected_mount_id or DirectoryIdentity(info.st_dev, info.st_ino, info.st_mode) != expected:
+                    raise ValueError("root_worker_project_mount_unverified")
+                _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
+            elif mounted:
+                with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable):
+                    _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
         finally:
             os.close(target)
-        if expected_mount_id is not None and not mounted:
-            return
-        if mounted:
-            with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable) as verified:
-                if expected_mount_id is not None and LocalFleetHomeV2Filesystem.mount_id(verified) != expected_mount_id:
-                    raise ValueError("root_worker_project_mount_unverified")
-            _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
         placeholder = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
         if not _worker_placeholder(placeholder):
             raise ValueError("root_worker_project_mount_unverified")

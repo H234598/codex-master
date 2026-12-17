@@ -17,6 +17,7 @@ import struct
 from the_hive.fleet_home_broker_protocol import DirectoryIdentity, agent_unit_name_for_mcs
 from the_hive.fleet_home_v2_cutover import FleetHomeV2CutoverError, LocalFleetHomeV2Filesystem
 from the_hive.hive.repositories import StorageLocation
+from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion, WorktreeLifecycleStore
@@ -139,8 +140,8 @@ def _receipt_bytes(
     ).encode() + b"\n"
 
 
-def _read_receipt(directory: int, receipt: WorkerPermissionReceipt) -> bytes:
-    if type(receipt) is not WorkerPermissionReceipt or type(receipt.size) is not int or receipt.size <= 0:
+def _read_receipt(directory: int, receipt: WorkerPermissionReceipt | None) -> bytes:
+    if receipt is not None and type(receipt) is not WorkerPermissionReceipt:
         raise WorkerProjectPermissionError("worker_project_receipt_unverified")
     flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
     with os.fdopen(os.open(_RECEIPT_NAME, flags, dir_fd=directory), "rb") as stream:
@@ -149,11 +150,12 @@ def _read_receipt(directory: int, receipt: WorkerPermissionReceipt) -> bytes:
             info.st_mode != (stat.S_IFREG | 0o600)
             or info.st_uid != os.geteuid()
             or info.st_nlink != 1
-            or info.st_size != receipt.size
+            or not 1 <= info.st_size <= MAX_HIVE_STATE_BYTES
+            or (receipt is not None and info.st_size != receipt.size)
         ):
             raise WorkerProjectPermissionError("worker_project_receipt_unverified")
-        raw = stream.read(receipt.size + 1)
-        if len(raw) != receipt.size or sha256(raw).hexdigest() != receipt.sha256:
+        raw = stream.read(info.st_size + 1)
+        if len(raw) != info.st_size or (receipt is not None and sha256(raw).hexdigest() != receipt.sha256):
             raise WorkerProjectPermissionError("worker_project_receipt_unverified")
         return raw
 
@@ -193,6 +195,29 @@ def persist_worker_permission_plan(
                 except FileNotFoundError:
                     pass
     return receipt
+
+
+def existing_worker_permission_receipt(
+    location: StorageLocation, lease: UseLease, mcs_pair: str, broker_gid: int,
+) -> WorkerPermissionReceipt | None:
+    directory = _receipt_location(location, lease)
+    try:
+        raw = _read_receipt(directory, None)
+    except FileNotFoundError:
+        return None
+    plan = _decode_worker_permission_plan(raw, lease, mcs_pair)
+    write_label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
+    for entry in plan:
+        if entry.label == write_label:
+            acl = entry.acl or b""
+            body = acl[len(_ACL_VERSION):]
+            if (
+                not acl.startswith(_ACL_VERSION) or len(body) % _ACL_ENTRY.size
+                or not any(tag == _GROUP and gid == broker_gid and rights & 6 == 6
+                           for tag, rights, gid in _ACL_ENTRY.iter_unpack(body))
+            ):
+                raise WorkerProjectPermissionError("worker_project_receipt_unverified")
+    return WorkerPermissionReceipt(sha256(raw).hexdigest(), len(raw))
 
 
 def load_worker_permission_plan(
@@ -553,7 +578,7 @@ def _return_worker_files(
     mount = LocalFleetHomeV2Filesystem.mount_id(root)
     remaining = set(paths)
     existing: dict[PurePosixPath, WorkerProjectPermission] = {}
-    created: list[tuple[PurePosixPath, os.stat_result, int, int | None, bytes]] = []
+    created: list[tuple[PurePosixPath, os.stat_result, int, int | None, bytes, tuple[int, int]]] = []
     pending = [PurePosixPath(".")]
     while pending:
         path = pending.pop()
@@ -570,24 +595,29 @@ def _return_worker_files(
                     raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
                 remaining.remove(entry.path)
                 existing[path] = replace(entry, path=path)
-            elif stat.S_ISLNK(info.st_mode) and (info.st_uid, info.st_gid) != worker_owner:
+            elif stat.S_ISLNK(info.st_mode) and info.st_uid != worker_owner[0]:
                 # The launch plan does not relabel pre-existing symlinks.
                 continue
             else:
+                node_worker_owner = worker_owner
+                if in_write_scope and info.st_uid == worker_owner[0] and info.st_gid != worker_owner[1]:
+                    with _open_node(root, path.parent, mount) as (_, parent):
+                        if parent.st_mode & stat.S_ISGID and parent.st_gid == info.st_gid:
+                            node_worker_owner = (worker_owner[0], parent.st_gid)
                 if (
                     not in_write_scope or path in roots or birth is None
                     or (generation is None and not stat.S_ISLNK(info.st_mode))
-                    or (info.st_uid, info.st_gid) not in (owner, worker_owner)
+                    or (info.st_uid, info.st_gid) not in (owner, node_worker_owner)
                 ):
                     raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
                 label = next(existing[parent].original_label for parent in path.parents if parent in existing)
-                created.append((path, info, birth, generation, label))
+                created.append((path, info, birth, generation, label, node_worker_owner))
             if stat.S_ISDIR(info.st_mode):
                 pending.extend(path / name for name in sorted(os.listdir(fd), reverse=True))
     if any(path not in writable or path in roots for path in remaining):
         raise WorkerProjectPermissionError("worker_project_return_scope_unverified")
-    for path, info, birth, generation, label in created:
-        _return_created_worker_node(root, mount, path, info, birth, generation, label, owner, worker_owner, write_label)
+    for path, info, birth, generation, label, node_worker_owner in created:
+        _return_created_worker_node(root, mount, path, info, birth, generation, label, owner, node_worker_owner, write_label)
     apply_worker_project_permissions(root, tuple(existing.values()), restore=True)
 
 

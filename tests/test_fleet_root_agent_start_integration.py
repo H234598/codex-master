@@ -1878,7 +1878,7 @@ def test_worker_mount_publish_rolls_back_its_exact_mount_when_fsync_fails(monkey
         )
         monkeypatch.setattr(mounts, "_bind_project_view", attach)
         monkeypatch.setattr(mounts, "lease_worker_project_mount", observe)
-        monkeypatch.setattr(mounts, "remove_worker_project_mount", rollback)
+        monkeypatch.setattr(mounts, "_remove_worker_project_mount", rollback)
         monkeypatch.setattr(mounts.os, "fsync", fail_fsync)
         with pytest.raises(ValueError, match="root_worker_project_mount_unverified"):
             mounts.publish_worker_project_mount(runtime, "c1,c9", source_fd, identity, writable=writable)
