@@ -1561,54 +1561,13 @@ def test_worktree_maintenance_approval_gate_requires_same_contract_and_coverage(
 
 
 def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+    capsys: pytest.CaptureFixture[str], registered_archive_cli
 ) -> None:
-    root = tmp_path / "project"
-    root.mkdir()
-    checkout = Path(server_module.__file__).resolve().parents[2]
-    shutil.copy2(checkout / "codex-hive.json", root / "codex-hive.json")
-    shutil.copy2(
-        checkout / "codex-agent-classes.json", root / "codex-agent-classes.json"
-    )
-    _git(root, "init", "-qb", "main")
-    _git(root, "config", "user.email", "test@example.invalid")
-    _git(root, "config", "user.name", "Fixture")
-    _git(root, "remote", "add", "origin", "https://github.com/H234598/codex-master.git")
-    (root / "tracked.txt").write_text("base\n", encoding="utf-8")
-    _git(root, "add", ".")
-    _git(root, "commit", "-qm", "base")
-    source_root = root / ".codex-master-worktrees"
-    source_root.mkdir()
-    source = source_root / "worker"
-    _git(root, "worktree", "add", "-qb", "fixture", str(source))
-
-    monkeypatch.setattr(server_module, "repo_root", lambda: root)
-    monkeypatch.setattr(server_module, "STATE_ROOT", tmp_path / "state")
-    monkeypatch.setattr(
-        server_module,
-        "_maintenance_caller_coverage",
-        lambda: {"complete": True, "protocol": "fixture-only"},
-    )
-    monkeypatch.setattr(
-        maintenance_module, "_assert_no_open_tree_references", lambda roots: None
-    )
-    attestation = HeadlessWriteScopeStore(tmp_path / "origin-evidence").create(
-        "fixture", root, source, base_ref=None
-    )
-    lifecycle = server_module._worktree_lifecycle_store()
-    binding = WorktreeBinding.from_creation_attestation(attestation)
-    lifecycle._record_created_worktree(binding, attestation)
-    _finish_fixture_use(lifecycle, binding, now=int(time.time()) - 31 * 86400)
-    monkeypatch.setattr(
-        server_module, "_worktree_lifecycle_store", lambda **_kwargs: lifecycle
-    )
-    monkeypatch.setattr(
-        server_module,
-        "_read_native_agent_registry_read_only",
-        lambda: ({"agents": {}, "sessions": {}, "reservations": {}}, "ready"),
-    )
-    monkeypatch.setattr(server_module, "retained_pin_session_ids", lambda _now: set())
-
+    producer, temporary, _policy, lifecycle = registered_archive_cli
+    source = temporary.binding.canonical_source_path
+    (source / "worktree-output.txt").write_bytes(b"worktree archive output\n" * 65536)
+    producer_before = _file_snapshot(producer)
+    before = lifecycle.snapshot()
     preview = server_module._worktree_maintenance_plan()
     assert any(
         candidate.get("source") == str(source) and candidate.get("eligible") is True
@@ -1617,17 +1576,14 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
         (item["source"], item["reasons"], item["host_gate"])
         for item in preview["candidates"]
     ]
-    monkeypatch.setattr(
-        server_module,
-        "_read_worktree_maintenance_approval",
-        lambda: {"contract_digest": preview["contract_digest"]},
-    )
+    assert lifecycle.snapshot() == before
+    server_module._approve_worktree_maintenance(preview["preview_digest"])
     exit_code = server_module.main_cli(
         [
             "worktree-maintenance",
             "apply",
             "--repository-id",
-            "codex-master",
+            "repo-one",
             "--source",
             str(source),
         ]
@@ -1637,6 +1593,7 @@ def test_approved_cli_apply_reaches_existing_owner_on_controlled_worktree(
     result = json.loads(capsys.readouterr().out)
     assert Path(result["archive"]).is_dir()
     assert not source.exists()
+    assert _file_snapshot(producer) == producer_before
 
 
 def test_worktree_maintenance_restore_dispatch_never_falls_through_to_apply(
