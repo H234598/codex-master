@@ -33,7 +33,8 @@ def _agent(home: Path) -> AgentDescriptor:
 
 
 def _write_config(
-    home: Path, text: str = "[features]\ndaemon_auto_start = false\n"
+    home: Path,
+    text: str = 'model = "gpt-6-luna"\n[features]\ndaemon_auto_start = false\n',
 ) -> Path:
     path = home / "config.toml"
     path.write_text(text)
@@ -311,7 +312,10 @@ def test_pool_wrapper_prepends_flag_to_start_and_resume(tmp_path: Path) -> None:
             timeout=5,
             check=True,
         )
-        assert result.stdout.splitlines() == ["--no-daemon", *args]
+        assert result.stdout.splitlines() == [
+            "--no-daemon", "-c", 'model="gpt-6-luna"',
+            "-c", 'model_reasoning_effort="low"', *args,
+        ]
 
 
 @pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))
@@ -379,12 +383,14 @@ def test_direct_wrapper_enforces_retired_model_policy(
     assert denied.returncode == 76
     assert denied.stdout == ""
     assert denied.stderr == "retired_model_unavailable\n"
-    for args in (
-        ("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"),
-        ("--profile=allowed",),
-        ("-c", 'model="gpt-6.2-sol"'),
-        ("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=xhigh"),
-        ("--version",),
+    low = ("-c", 'model_reasoning_effort="low"')
+    sol = ("-c", 'model="gpt-6.2-sol"')
+    for args, pins in (
+        (("--model", "gpt-6.2-sol", "--", "--model=gpt-6-terra"), low),
+        (("--profile=allowed",), (*sol, *low)),
+        (("-c", 'model="gpt-6.2-sol"'), low),
+        (("--model", "gpt-6.1-sol", "-c", "model_reasoning_effort=xhigh"), ()),
+        (("--version",), ()),
     ):
         allowed = subprocess.run(
             [str(wrapper), *args],
@@ -394,7 +400,7 @@ def test_direct_wrapper_enforces_retired_model_policy(
             timeout=5,
             check=True,
         )
-        assert allowed.stdout.splitlines() == ["--no-daemon", *args]
+        assert allowed.stdout.splitlines() == ["--no-daemon", *pins, *args]
 
 
 @pytest.mark.parametrize("wrapper_kind", ("pool", "fleet"))

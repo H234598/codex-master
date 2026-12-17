@@ -10423,12 +10423,12 @@ def _direct_codex_config_option(option: str) -> tuple[str, str] | None:
     return key, value
 
 
-def _require_direct_codex_model_allowed(
+def _direct_codex_policy_pins(
     home_fd: int, config: Mapping[str, Any], args: Sequence[str]
-) -> None:
+) -> tuple[str, ...]:
     """Direct wrappers lack the attested assignment required for exceptions."""
     if len(args) == 1 and args[0] in {"--help", "-h", "--version", "-V"}:
-        return
+        return ()
     overrides: dict[str, list[str]] = {}
     for key, value in _direct_codex_model_options(args):
         overrides.setdefault(key, []).append(value)
@@ -10436,20 +10436,28 @@ def _require_direct_codex_model_allowed(
     profile_config = (
         _direct_codex_profile(home_fd, config, profile) if profile is not None else {}
     )
-    models = overrides.get("model", [profile_config.get("model", config.get("model"))])
-    effort_key = "model_reasoning_effort"
-    efforts = overrides.get(
-        effort_key, [profile_config.get(effort_key, config.get(effort_key))]
+    defaults = {
+        key: profile_config.get(key, config.get(key, fallback))
+        for key, fallback in (
+            ("model", None),
+            ("model_reasoning_effort", "low"),
+        )
+    }
+    _require_direct_codex_tuple(
+        overrides.get("model", [defaults["model"]]),
+        overrides.get("model_reasoning_effort", [defaults["model_reasoning_effort"]]),
     )
-    _require_direct_codex_tuple(models, efforts)
+    return tuple(
+        f"{key}={json.dumps(value)}"
+        for key, value in defaults.items()
+        if key not in overrides
+    )
 
 
 def _direct_codex_denied_reasoning(models: Sequence[object]) -> set[str]:
     denied = {"ultra"}
     for model in models:
-        if model is None:
-            continue
-        if not isinstance(model, str):
+        if not isinstance(model, str) or not model.strip():
             raise AgentError("managed_codex_model_config_invalid")
         if is_disallowed_model(model):
             raise AgentError("retired_model_unavailable")
@@ -10475,7 +10483,7 @@ def _require_direct_codex_tuple(
 
 def _require_managed_codex_daemon_free(
     home: Path, *, launch_args: Sequence[str] | None = None
-) -> None:
+) -> tuple[str, ...]:
     """Fail closed on daemon artifacts in exactly the bound Codex home."""
 
     if (
@@ -10540,7 +10548,8 @@ def _require_managed_codex_daemon_free(
         ) or not executable_directory_chain_is_trusted(home.parent):
             raise AgentError("managed_codex_daemon_home_unknown")
         if launch_args is not None:
-            _require_direct_codex_model_allowed(home_fd, config, launch_args)
+            return _direct_codex_policy_pins(home_fd, config, launch_args)
+        return ()
     except AgentError:
         raise
     except OSError as exc:
@@ -10551,7 +10560,8 @@ def _require_managed_codex_daemon_free(
 
 
 def _managed_codex_daemon_guard_command(
-    home: Path, *, forward_launch_args: bool = True
+    home: Path, *, forward_launch_args: bool = True, emit_pins: bool = True,
+    exception_codes: bool = True,
 ) -> str:
     """Use the same fail-closed FD guard in generated direct CLI wrappers."""
 
@@ -10561,12 +10571,18 @@ def _managed_codex_daemon_guard_command(
         if forward_launch_args
         else "    _require_managed_codex_daemon_free(Path(sys.argv[2]))\n"
     )
+    if forward_launch_args and emit_pins:
+        invocation = (
+            "    pins = _require_managed_codex_daemon_free(Path(sys.argv[2]), launch_args=sys.argv[3:])\n"
+            "    sys.stdout.writelines(pin + '\\n' for pin in pins)\n"
+        )
     model_errors = (
         "'managed_codex_model_config_invalid', 'retired_model_unavailable', "
-        "'astra_exception_unattested', 'managed_codex_reasoning_policy_denied', "
         if forward_launch_args
         else ""
     )
+    if forward_launch_args and exception_codes:
+        model_errors += "'astra_exception_unattested', 'managed_codex_reasoning_policy_denied', "
     script = (
         "import sys\n"
         "from pathlib import Path\n"
@@ -10593,7 +10609,8 @@ def _managed_codex_daemon_guard_command(
 
 
 def _fleet_codex_daemon_guard_command(
-    home: Path, configured: Path, *, forward_launch_args: bool = True
+    home: Path, configured: Path, *, forward_launch_args: bool = True,
+    emit_pins: bool = True, exception_codes: bool = True,
 ) -> str:
     root = repo_root()
     if (
@@ -10601,13 +10618,51 @@ def _fleet_codex_daemon_guard_command(
         or re.fullmatch(r"[0-9a-f]{40}", root.name) is None
     ):
         return _managed_codex_daemon_guard_command(
-            home, forward_launch_args=forward_launch_args
+            home,
+            forward_launch_args=forward_launch_args,
+            emit_pins=emit_pins,
+            exception_codes=exception_codes,
         )
     stable = root.parent.parent / "the-hive-mcp"
-    forwarded = ' -- "$@"' if forward_launch_args else ""
+    forwarded = ""
+    if forward_launch_args:
+        forwarded = ' -- "$@"'
+        if emit_pins:
+            forwarded = " --model-policy-pins" + forwarded
     return (
         f"{shlex.quote(str(stable))} _guard-codex-daemon-free {shlex.quote(str(home))} "
         f"{shlex.quote(str(configured))}{forwarded} || exit 76"
+    )
+
+
+def _codex_policy_wrapper_lines(guard: str) -> tuple[str, ...]:
+    # Prefix validated CLI defaults without reinterpreting prompts or paths.
+    return (
+        f"hive_model_pins=$({guard}) || exit 76",
+        'if [[ -n "$hive_model_pins" ]]; then',
+        "  hive_model_options=()",
+        '  while IFS= read -r pin; do hive_model_options+=(-c "$pin"); done <<< "$hive_model_pins"',
+        '  set -- "${hive_model_options[@]}" "$@"',
+        "fi",
+    )
+
+
+def _previous_codex_wrapper_texts(
+    desired: str, home: Path, configured: Path | None = None
+) -> tuple[str, ...]:
+    render = (
+        functools.partial(_managed_codex_daemon_guard_command, home)
+        if configured is None
+        else functools.partial(_fleet_codex_daemon_guard_command, home, configured)
+    )
+    current = "\n".join(_codex_policy_wrapper_lines(render()))
+    return tuple(
+        desired.replace(current, previous, 1)
+        for previous in (
+            render(forward_launch_args=False),
+            render(emit_pins=False),
+            render(emit_pins=False, exception_codes=False),
+        )
     )
 
 
@@ -10917,13 +10972,9 @@ def _managed_codex_configured_binary(
             raise AgentError("managed_codex_runner_metadata_invalid")
         configured = Path(words[1])
         desired = fleet_wrapper_text(fleet_descriptor, configured)
-        current_guard = _fleet_codex_daemon_guard_command(home, configured)
-        legacy_guard = _fleet_codex_daemon_guard_command(
-            home, configured, forward_launch_args=False
-        )
         if not configured.is_absolute() or wrapper_text not in (
             desired,
-            desired.replace(current_guard, legacy_guard, 1),
+            *_previous_codex_wrapper_texts(desired, home, configured),
         ):
             raise AgentError("managed_codex_runner_metadata_invalid")
         return configured
@@ -10937,12 +10988,10 @@ def _managed_codex_configured_binary(
         raise AgentError("managed_codex_runner_metadata_invalid")
     configured = Path(words[0])
     desired = pool_wrapper_text(agent, home, str(configured))
-    legacy = desired.replace(
-        _managed_codex_daemon_guard_command(home),
-        _managed_codex_daemon_guard_command(home, forward_launch_args=False),
-        1,
-    )
-    if not configured.is_absolute() or wrapper_text not in (desired, legacy):
+    if not configured.is_absolute() or wrapper_text not in (
+        desired,
+        *_previous_codex_wrapper_texts(desired, home),
+    ):
         raise AgentError("managed_codex_runner_metadata_invalid")
     return configured
 
@@ -32322,7 +32371,9 @@ def fleet_wrapper_text(
     executable_word = shlex.quote(str(executable))
     daemon_flag = "--no-daemon " if agent.runner is RunnerKind.CODEX_CLI else ""
     daemon_guard = (
-        (_fleet_codex_daemon_guard_command(agent.home, executable),)
+        _codex_policy_wrapper_lines(
+            _fleet_codex_daemon_guard_command(agent.home, executable)
+        )
         if agent.runner is RunnerKind.CODEX_CLI
         else ()
     )
@@ -38022,11 +38073,10 @@ def _fleet_codex_common_wrapper(
     observed = old.decode("utf-8")
     if observed == desired:
         return old
-    guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
-    previous_guard = _fleet_codex_daemon_guard_command(
-        agent.home, launcher, forward_launch_args=False
+    guard = "\n".join(
+        _codex_policy_wrapper_lines(_fleet_codex_daemon_guard_command(agent.home, launcher))
     )
-    if observed == desired.replace(guard, previous_guard, 1):
+    if observed in _previous_codex_wrapper_texts(desired, agent.home, launcher):
         return desired.encode()
     if agent.provider is Provider.OLLAMA_LOCAL:
         legacy = desired.replace(guard + "\n", "", 1).replace(
@@ -38195,7 +38245,7 @@ def _fleet_codex_common_update(
             guard = _fleet_codex_daemon_guard_command(agent.home, launcher)
             if (
                 " _guard-codex-daemon-free " not in guard
-                or guard.encode() not in wrapper.splitlines()
+                or _codex_policy_wrapper_lines(guard)[0].encode() not in wrapper.splitlines()
             ):
                 raise AgentError("fleet_q_cache_direct_guard_unavailable")
         native = _attested_native_codex_payload_path(
@@ -40078,7 +40128,7 @@ def pool_wrapper_text(agent: str, home: Path, codex_bin: str) -> str:
             "fi",
             "export CODEX_AGENT_BIN",
             "unset CODEX_ACCESS_TOKEN OPENAI_API_KEY",
-            _managed_codex_daemon_guard_command(home),
+            *_codex_policy_wrapper_lines(_managed_codex_daemon_guard_command(home)),
             "if taskset --cpu-list 4-10 /usr/bin/true >/dev/null 2>&1; then",
             '  exec taskset --cpu-list 4-10 /usr/bin/env -- "${CODEX_AGENT_BIN}" --no-daemon "$@"',
             "fi",
@@ -46481,17 +46531,22 @@ def main_cli(argv: list[str]) -> int:
         return 0
 
     if argv[:1] == ["_guard-codex-daemon-free"]:
+        policy_args = argv[3:]
+        emit_pins = policy_args[:2] == ["--model-policy-pins", "--"]
         if (
             len(argv) < 3
             or not all(Path(argument).is_absolute() for argument in argv[1:3])
-            or (len(argv) > 3 and argv[3] != "--")
+            or (policy_args and not emit_pins and policy_args[0] != "--")
         ):
             return 64
         home, configured = map(Path, argv[1:3])
+        pins: tuple[str, ...] = ()
         try:
             _fleet_direct_q_cache_fence(home)
-            if len(argv) > 3:
-                _require_managed_codex_daemon_free(home, launch_args=argv[4:])
+            if policy_args:
+                pins = _require_managed_codex_daemon_free(
+                    home, launch_args=policy_args[2 if emit_pins else 1 :]
+                )
             else:
                 _require_managed_codex_daemon_free(home)
             _fleet_direct_codex_cache_guard(home, configured)
@@ -46504,6 +46559,8 @@ def main_cli(argv: list[str]) -> int:
                 file=sys.stderr,
             )
             return 76
+        if emit_pins:
+            sys.stdout.writelines(pin + "\n" for pin in pins)
         return 0
     if argv[:1] == ["worktree-maintenance"]:
         return _main_cli_impl(argv)
