@@ -1548,11 +1548,15 @@ def qualify_worker_gpt1(
             root._fail("root_worker_gpt1_backend_unverified")
         account_id = _usage_account_for_profile(usage, "GPT1", operator_uid)
         backend = _queen_usage_account(usage, account_id, operator_uid)["backend_account_id"]
-        _require_gpt1_backend(ProfileCredentialBinding("GPT1", registered_binding), backend, authority.gpt1_auth)
-        verifier = _worker_openai_access_verifier(authority.pid1_root)
-        ((_, qualified),) = credentials._qualify_openai_profile_batch((
-            _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False, access_verifier=verifier),
-        ))
+        registered = ProfileCredentialBinding("GPT1", registered_binding)
+        _require_gpt1_backend(registered, backend, authority.gpt1_auth)
+        entry = _OpenAIProfileQualificationInput(account_ref, "GPT1", backend, False)
+        ((_, qualified),) = credentials._qualify_openai_profile_batch((entry,))
+        if qualified != registered:
+            verifier = _worker_openai_access_verifier(authority.pid1_root)
+            ((_, qualified),) = credentials._qualify_openai_profile_batch((
+                replace(entry, access_verifier=verifier),
+            ))
         require_broker()
         root._pid1_now(deadline_ns)
         return qualified

@@ -470,6 +470,53 @@ def test_native_worker_binding_witnesses_the_exact_live_process(monkeypatch, dri
 
 
 @pytest.mark.parametrize("renewed", (False, True))
+def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_binding(monkeypatch, renewed):
+    from test_fleet_control_release_v2 import SPEC
+    from the_hive import queen_launch
+
+    boot = fleet_v1_boot_owner
+    backend = "fixture-backend"
+    registered = boot.ProfileCredentialBinding("GPT1", "hmac-sha256:" + "a" * 64)
+    observed = replace(registered, binding_id="hmac-sha256:" + "b" * 64) if renewed else registered
+    account = FleetAccountV2(
+        "native-c", "GPT1", Provider.OPENAI_CHATGPT, AuthKind.CHATGPT_SESSION,
+        SecretState.CONFIGURED, LimitState.READY, True, None, None, None,
+        credential_binding_id=registered.binding_id,
+    )
+    installed = SimpleNamespace(
+        profile=registered, account_sha256=sha256(backend.encode("ascii")).hexdigest(),
+    )
+    authority = SimpleNamespace(
+        pid1_root=1, gpt1_auth=installed,
+        registry=SimpleNamespace(_lease_current_snapshot=lambda: nullcontext(SimpleNamespace(accounts=(account,)))),
+    )
+    calls = []
+    verifier = object()
+
+    def qualify(entries):
+        (entry,) = entries
+        assert (entry.fleet_account_ref, entry.profile_id, entry.expected_backend_account_id) == (
+            "native-c", "GPT1", backend,
+        )
+        calls.append(entry.access_verifier)
+        return (("native-c", observed),)
+
+    credentials = SimpleNamespace(_qualify_openai_profile_batch=qualify)
+    monkeypatch.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+    monkeypatch.setattr(boot, "_lease_worker_credentials", lambda *_args: nullcontext((Path("/usage"), credentials)))
+    monkeypatch.setattr(boot, "registered_worker_account_profiles", lambda _snapshot: (("native-c", "GPT1", registered.binding_id),))
+    monkeypatch.setattr(boot, "_worker_openai_access_verifier", lambda _pid1: verifier)
+    monkeypatch.setattr(boot.root, "_pid1_now", lambda _deadline: 99)
+    monkeypatch.setattr(queen_launch, "_usage_account_for_profile", lambda *_args: "GPT1")
+    monkeypatch.setattr(queen_launch, "_queen_usage_account", lambda *_args: {"backend_account_id": backend})
+    assert boot.qualify_worker_gpt1(
+        SPEC, operator_home=Path("/home/operator"), operator_uid=1000, operator_gid=1000,
+        require_broker=lambda: None, deadline_ns=100,
+    ) == observed
+    assert calls == ([None, verifier] if renewed else [None])
+
+
+@pytest.mark.parametrize("renewed", (False, True))
 def test_native_home_commit_reads_the_current_projected_account_and_lease(monkeypatch, renewed):
     from test_fleet_control_release_v2 import SPEC
 

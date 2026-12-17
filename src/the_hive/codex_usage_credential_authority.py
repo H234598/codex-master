@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from base64 import b64decode
 from collections.abc import Iterator
 from contextlib import contextmanager
 import hashlib
@@ -13,6 +14,7 @@ import secrets
 import stat
 from dataclasses import dataclass
 from threading import RLock
+from time import time
 from typing import NoReturn
 
 from the_hive.fleet_home_broker_protocol import (
@@ -102,34 +104,72 @@ class _OpenAIAccessTokenVerifier:
     """Verify signed OpenAI account claims with the Root owner's public keys."""
 
     def __init__(self, jwks_fd: int) -> None:
-        from the_hive.admin_auth import AdminAuthError, _jwks_from_fd, _parse_jwks
+        from cryptography.hazmat.primitives.asymmetric.rsa import RSAPublicNumbers
 
         try:
             metadata = _file_metadata(os.fstat(jwks_fd), 0, 0, 65536)
-            self._keys = _parse_jwks(_jwks_from_fd(jwks_fd), frozenset({"RS256"}))
-            if _file_metadata(os.fstat(jwks_fd), 0, 0, 65536) != metadata:
-                _fail("credential_openai_signing_keys_unverified")
-        except (AdminAuthError, OSError):
+            raw = os.pread(jwks_fd, metadata[6] + 1, 0)
+            if len(raw) != metadata[6] or _file_metadata(os.fstat(jwks_fd), 0, 0, 65536) != metadata:
+                raise ValueError
+            document = json.loads(raw, object_pairs_hook=_json_object)
+            entries = document["keys"]
+            if set(document) != {"keys"} or type(entries) is not list or not 1 <= len(entries) <= 32:
+                raise ValueError
+            keys = {}
+            for entry in entries:
+                kid = entry["kid"]
+                if (
+                    not isinstance(kid, str) or not kid or kid in keys
+                    or (entry["kty"], entry["alg"], entry["use"]) != ("RSA", "RS256", "sig")
+                ):
+                    raise ValueError
+                public = RSAPublicNumbers(*(
+                    int.from_bytes(_decode_base64url(entry[name]), "big") for name in ("e", "n")
+                )).public_key()
+                if public.key_size < 2048:
+                    raise ValueError
+                keys[kid] = public
+        except (KeyError, OSError, TypeError, ValueError):
             _fail("credential_openai_signing_keys_unverified")
+        self._keys = keys
 
     def verify(self, token: str, expected_backend_account_id: str) -> None:
-        import jwt
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
 
         try:
-            header = jwt.get_unverified_header(token)
+            encoded_header, encoded_claims, encoded_signature = token.split(".")
+            header = json.loads(_decode_base64url(encoded_header), object_pairs_hook=_json_object)
             if header.get("alg") != "RS256" or header.keys() & {"crit", "jku", "jwk", "x5u", "x5c"}:
                 raise ValueError
             key = self._keys[header["kid"]]
-            claims = jwt.decode(
-                token, key=key.key, algorithms=("RS256",),
-                issuer=_OPENAI_TOKEN_ISSUER, audience=_OPENAI_TOKEN_AUDIENCE,
-                options={"require": ("iss", "aud", "sub", "iat", "exp")},
+            key.verify(
+                _decode_base64url(encoded_signature), f"{encoded_header}.{encoded_claims}".encode("ascii"),
+                padding.PKCS1v15(), hashes.SHA256(),
             )
+            claims = json.loads(_decode_base64url(encoded_claims), object_pairs_hook=_json_object)
+            issued, expires = claims["iat"], claims["exp"]
+            not_before = claims.get("nbf", issued)
+            now = time()
             account = claims[_OPENAI_TOKEN_AUTH_CLAIM]["chatgpt_account_id"]
-            if not isinstance(account, str) or not hmac.compare_digest(account, expected_backend_account_id):
+            if (
+                claims["iss"] != _OPENAI_TOKEN_ISSUER
+                or claims["aud"] not in (_OPENAI_TOKEN_AUDIENCE, [_OPENAI_TOKEN_AUDIENCE])
+                or not isinstance(claims["sub"], str) or not claims["sub"]
+                or any(type(value) is not int for value in (issued, not_before, expires))
+                or not (issued <= now < expires and not_before <= now)
+                or not isinstance(account, str) or not hmac.compare_digest(account, expected_backend_account_id)
+            ):
                 raise ValueError
-        except (jwt.PyJWTError, KeyError, TypeError, ValueError):
+        except (AttributeError, InvalidSignature, KeyError, TypeError, ValueError):
             _fail("credential_openai_token_account_unverified")
+
+
+def _decode_base64url(value: str) -> bytes:
+    if re.fullmatch(r"[A-Za-z0-9_-]+", value) is None:
+        raise ValueError
+    return b64decode(value + "=" * (-len(value) % 4), altchars=b"-_", validate=True)
 
 
 def _fail(code: str) -> NoReturn:
