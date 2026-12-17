@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ast
 import json
 import multiprocessing
 import os
@@ -532,6 +533,38 @@ def test_native_worker_capacity_requires_openai_signatures_only_for_a_renewed_bi
     credentials._managed_access_only_auth = incomplete_auth
     with pytest.raises(boot.CredentialAuthorityError, match="credential_canary_managed_auth_incomplete"):
         qualify_capacity()
+
+
+@pytest.mark.parametrize(("gateway_live", "slot_current", "reason"), (
+    (False, True, "control2_ingress_unavailable"),
+    (True, False, "root_worker_project_start_unverified"),
+    (True, True, "pid1_read_deadline"),
+))
+def test_expired_start_budget_reports_lost_home_slot_authority_first(gateway_live, slot_current, reason):
+    root = fleet_v1_boot_owner.root
+    source = Path(root.__file__)
+    (guard,) = (
+        node for node in ast.walk(ast.parse(source.read_bytes()))
+        if isinstance(node, ast.FunctionDef) and node.name == "require_slot"
+    )
+    ticket = SimpleNamespace(ticket_id=object(), fence_epoch=object())
+    projection = object()
+
+    def require_gateway_owner():
+        if not gateway_live:
+            root._fail("control2_ingress_unavailable")
+
+    namespace = {
+        "WorkerSpawnTicketV2": object,
+        "expires": 0,
+        "_pid1_now": root._pid1_now,
+        "_fail": root._fail,
+        "projected": (None, SimpleNamespace(ticket=ticket, home_projection=projection)) if slot_current else None,
+        "require_gateway_owner": require_gateway_owner,
+    }
+    exec(compile(ast.Module(body=[guard], type_ignores=[]), str(source), "exec"), namespace)
+    with pytest.raises(root.RootSystemBusError, match=reason):
+        namespace["require_slot"](ticket, projection)
 
 
 @pytest.mark.parametrize("renewed", (False, True))

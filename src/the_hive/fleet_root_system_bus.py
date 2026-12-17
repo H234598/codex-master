@@ -9649,7 +9649,6 @@ def _serve_installed_regular_v1(
                     return projected[1]
 
                 def require_slot(ticket: WorkerSpawnTicketV2, selected: object) -> None:
-                    _pid1_now(expires)
                     require_gateway_owner()
                     if (
                         projected is None or selected != projected[1].home_projection
@@ -9657,6 +9656,7 @@ def _serve_installed_regular_v1(
                         or ticket.fence_epoch != projected[1].ticket.fence_epoch
                     ):
                         _fail("root_worker_project_start_unverified")
+                    _pid1_now(expires)
 
                 def prepare(receipt: PreStartReceiptV1) -> bool:
                     attempt = receipt._attempt
