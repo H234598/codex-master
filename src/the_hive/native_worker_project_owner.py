@@ -345,7 +345,7 @@ def read_operator_worker_assignment(
 def _reserve_worker_worktree(
     runtime: "HiveRuntime", scope_store: "HeadlessWriteScopeStore", request: WorkerProjectReservationQuery,
     *, broker_pid: int, broker_pidfd: int, now: int,
-) -> UseLease:
+) -> tuple[UseLease, bool]:
     """Use the registered repository and the operator's existing write-scope attestation."""
     query = request.assignment
     approved = _authorize_worker_assignment(runtime, query)
@@ -372,11 +372,15 @@ def _reserve_worker_worktree(
         ):
             if _authorize_worker_assignment(runtime, query) != approved:
                 raise WorkerProjectHandoffError("worker_assignment_changed")
-            return lifecycle.begin_worker_use(
+            existing = lifecycle.active_use_for_assignment(
+                approved.package.workpackage_id, principal_id=attestation.agent_id, session_id=query.order.request_id,
+            )
+            lease = lifecycle.begin_worker_use(
                 attestation, session_id=query.order.request_id,
                 assignment_id=approved.package.workpackage_id,
                 owner_pid=broker_pid, owner_pidfd=broker_pidfd, now=now,
             )
+            return lease, existing is None
 
 
 def _worker_artifact_run_id(lease: UseLease) -> str:
@@ -419,35 +423,48 @@ def _plan_worker_worktree(
                     approval.worker_id, worktree, None, registered=registered, access=access,
                     lifecycle=lifecycle, approved_worker=approval, scope_store=scope_store,
                 )
-        lease = _reserve_worker_worktree(
+        attestation = scope_store.available_worktree(approval.worker_id, assignment_id=approval.package.workpackage_id)
+        if attestation is None:
+            raise WorkerProjectHandoffError("worker_project_origin_unverified")
+        lease, created = _reserve_worker_worktree(
             runtime, scope_store, request, broker_pid=broker_pid, broker_pidfd=broker_pidfd, now=now,
         )
-        attestation = scope_store.available_worktree(approval.worker_id, assignment_id=lease.assignment_id)
-        if attestation is None or attestation.worktree_path != lease.binding.canonical_source_path:
-            raise WorkerProjectHandoffError("worker_project_origin_unverified")
-        scope = scope_store.bind(
-            approval.worker_id, registered.local_root, approval.package.write_paths,
-            assignment_id=lease.assignment_id, provider_generation=generation,
-            expected_attestation_id=attestation.attestation_id,
-        )
-        with (
-            runtime.repositories.storage_access(
-                registered.repo_id, common_git_identity=registered.common_git_identity.key,
-                expected_generation=runtime.repositories.storage_generation,
-            ) as access,
-            NativeWorkerWorkspace.lease_project_view(
-                lifecycle, lease, scope_store, scope, owner_pidfd=broker_pidfd,
-            ) as (_, workspace),
-        ):
-            run_id = _worker_artifact_run_id(lease)
-            location = access.location("artifacts", object_id=run_id)
-            if location.relative_parts:
-                location = _producer_directory(access, "artifacts", run_id)
-            info = os.fstat(location.dir_fd)
-            if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
-                raise WorkerProjectHandoffError("worker_project_receipt_location_unverified")
-            receipt = workspace.persist_permissions(location, lease, broker_gid, mcs_pair)
-            return lease, _read_receipt(location.dir_fd, receipt)
+        scope = None
+        try:
+            scope = scope_store.bind(
+                approval.worker_id, registered.local_root, approval.package.write_paths,
+                assignment_id=lease.assignment_id, provider_generation=generation,
+                expected_attestation_id=attestation.attestation_id,
+            )
+            with (
+                runtime.repositories.storage_access(
+                    registered.repo_id, common_git_identity=registered.common_git_identity.key,
+                    expected_generation=runtime.repositories.storage_generation,
+                ) as access,
+                NativeWorkerWorkspace.lease_project_view(
+                    lifecycle, lease, scope_store, scope, owner_pidfd=broker_pidfd,
+                ) as (_, workspace),
+            ):
+                run_id = _worker_artifact_run_id(lease)
+                location = access.location("artifacts", object_id=run_id)
+                if location.relative_parts:
+                    location = _producer_directory(access, "artifacts", run_id)
+                info = os.fstat(location.dir_fd)
+                if info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+                    raise WorkerProjectHandoffError("worker_project_receipt_location_unverified")
+                receipt = workspace.persist_permissions(location, lease, broker_gid, mcs_pair)
+                return lease, _read_receipt(location.dir_fd, receipt)
+        except Exception as error:
+            if created:
+                try:
+                    # The child has not sent a reply. This lease has never been eligible for a mount or start.
+                    if attestation.lifecycle == "available" and scope is not None:
+                        with scope_store.producer_guard(scope):
+                            scope_store._write_unlocked(attestation)
+                    lifecycle.abort_unpublished_worker_plan(lease, owner_pidfd=broker_pidfd, now=now)
+                except Exception:
+                    error.add_note("Worker project preparation rollback could not be confirmed")
+            raise
 
 
 def serve_project_plan_child() -> int:

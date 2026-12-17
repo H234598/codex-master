@@ -224,10 +224,11 @@ def test_native_worker_order_reserves_the_registered_worktree_once(worker_projec
                 native._reserve_worker_worktree(
                     runtime, scope_store, request, broker_pid=broker.pid, broker_pidfd=helper_pidfd, now=1,
                 )
-            lease = native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=1)
+            lease, created = native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=1)
+            assert created
             assert lease.binding == fixture.binding
             assert lease.owner_process.pid == broker.pid
-            assert native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=2) == lease
+            assert native._reserve_worker_worktree(runtime, scope_store, request, **owner, now=2) == (lease, False)
             project = {"broker_gid": 10012, "mcs_pair": "c1,c9", "generation": 4}
             reserved, raw = native._plan_worker_worktree(runtime, scope_store, request, **owner, **project, now=2)
             assert reserved == lease
@@ -301,6 +302,15 @@ def test_native_worker_plan_creates_one_worktree_for_the_approved_order(worker_p
         parameters = dict(
             broker_pid=os.getpid(), broker_pidfd=broker_pidfd, broker_gid=10012, mcs_pair="c1,c9", generation=4,
         )
+        def fail_plan(*args, **kwargs):
+            raise OSError("permission receipt write failed")
+
+        with monkeypatch.context() as failed:
+            failed.setattr(NativeWorkerWorkspace, "persist_permissions", fail_plan)
+            with pytest.raises(OSError, match="permission receipt write failed"):
+                native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
+        assert fixture.store.active_use_for_assignment(package.workpackage_id) is None
+        assert store.available_worktree(worker).lifecycle == "available"
         lease, plan = native._plan_worker_worktree(runtime, store, request, **parameters, now=1)
         assert created == [lease.binding.canonical_source_path]
         assert fixture.store.binding_for_source(created[0]) == lease.binding

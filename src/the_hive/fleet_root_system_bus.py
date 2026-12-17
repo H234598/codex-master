@@ -4678,9 +4678,14 @@ class _RootWorkerUsageProvider(_NonTransferable):
                             selected = _WorkerPoolReservation(account_id, profile, claim, reservation)
                             break
             except BaseException as error:
-                if selected is not None and not self._sessions.release(selected.account_id, selected.claim):
+                released = selected is None or self._sessions.release(selected.account_id, selected.claim)
+                if not released:
                     error.add_note("worker account claim release could not be confirmed")
-                raise
+                    raise
+                if not isinstance(error, Exception):
+                    raise
+                _report_control2_failure(error)
+                return None
             self._binding = selected
             return selected.reservation if selected is not None else None
 
@@ -5104,6 +5109,17 @@ class _RootWorkerUsageProvider(_NonTransferable):
                     if finish_use is None:
                         _fail("root_worker_completion_receipt_unverified")
                     finish = partial(finish_use, use)
+                collect = session.collect_worker
+                if collect is not None:
+                    def collect_after_recording(cancelled: Event) -> None:
+                        recorded.wait()
+                        if not running:
+                            if session.stop_failed_worker is not None:
+                                session.stop_failed_worker(session.process)
+                            _fail("root_agent_managed_cleanup_unconfirmed")
+                        collect(cancelled)
+
+                    session.collect_worker = collect_after_recording
                 return self.adopt_worker_session(
                     coordinator.allocator, account.lease, account.receipt, session, activity,
                     use=use, finish=partial(finish_after_start, worker, use, finish),
@@ -5112,7 +5128,13 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 if type(session) is not _RootManagedAgentSession or not session._adopted:
                     try:
                         if type(session) is _RootManagedAgentSession:
-                            session.close()
+                            try:
+                                if session.stop_failed_worker is not None:
+                                    session.stop_failed_worker(session.process)
+                            except Exception as error:
+                                _report_control2_failure(error)
+                            finally:
+                                session.close()
                     finally:
                         self._sessions._host.end_principal_or_agent(activity)
 

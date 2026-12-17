@@ -411,8 +411,8 @@ class RuntimeAccountAllocator:
                 reservation,
             )
 
-        if pending_release_id is not None:
-            self._retry_pending_release(pending_release_id)
+        if pending_release_id is not None and self._retry_pending_release(pending_release_id):
+            raise NoAccountReservation("runtime account allocation denied")
         if lease is None:
             raise AllocationDenied("runtime account allocation denied") from None
         return lease

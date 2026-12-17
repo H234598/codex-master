@@ -928,10 +928,8 @@ def test_adapter_reply_that_becomes_stale_before_publish_is_released() -> None:
         expires_at_utc=expires_at,
     )
 
-    _assert_sparse_denial(
-        module,
-        lambda: allocator.allocate(_central_ticket(module), evidence),
-    )
+    with pytest.raises(module.NoAccountReservation, match="runtime account allocation denied"):
+        allocator.allocate(_central_ticket(module), evidence)
 
     assert adapter.released_reservation_ids == ["reservation-1"]
     assert allocator._records == {}

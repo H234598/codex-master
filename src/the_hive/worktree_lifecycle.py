@@ -3607,6 +3607,33 @@ class WorktreeLifecycleStore:
             raise WorktreeLifecycleError("worker_project_use_unbound")
         _validate_live_binding(lease.binding)
 
+    def abort_unpublished_worker_plan(self, lease: UseLease, *, owner_pidfd: int, now: int) -> None:
+        """Close a newly reserved Worker use whose source plan never reached the broker."""
+        from the_hive.fleet_home_broker_protocol import _DYNAMIC_WORKER_PRINCIPAL_ID_RE
+
+        if (
+            type(lease) is not UseLease
+            or _DYNAMIC_WORKER_PRINCIPAL_ID_RE.fullmatch(lease.principal_id) is None
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+        ):
+            raise WorktreeLifecycleError("worker_project_use_not_pending")
+        _require_integer(now, code="lifecycle_time_invalid", minimum=lease.started_at)
+        with self._owner_entry():
+            document = self._read_locked()
+            self._require_pending_worker_source(document, lease)
+            self._require_worker_source_owner(lease, owner_pidfd)
+            tree = self._get_tree(document, _binding_key(lease.binding), lease.binding, create=False)
+            tree["active_uses"].remove(_lease_payload(lease))
+            tree["use_history"].append({
+                "lease_id": lease.lease_id, "event": "launch_aborted_before_spawn", "observed_at": now,
+            })
+            del tree["use_history"][:-_MAX_HISTORY_PER_WORKTREE]
+            tree["revision"] += 1
+            tree["fence"] += 1
+            document["revision"] += 1
+            self._write_locked(document)
+
     def bind_runtime(
         self,
         lease: UseLease,
