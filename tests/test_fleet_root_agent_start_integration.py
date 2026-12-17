@@ -2251,6 +2251,13 @@ def test_worker_usage_lease_reserves_an_evidenced_account_in_the_shared_pool(sce
                 assert lease.profile_binding_digest == provider._digest("profile", "GPT1", renewed)
         if scenario == "credential_rejected_at_expiry":
             expired_time = lease.expires_at_utc + timedelta(seconds=1)
+            verification = allocator.verify_lease_binding_receipt(
+                receipt, expected_lease=lease, expected_ticket=ticket, expected_capacity_evidence=capacity,
+            )
+            with monkeypatch.context() as expired:
+                expired.setattr(allocation, "_utc_now", lambda: expired_time)
+                with pytest.raises(allocation.AllocationDenied):
+                    allocator.close_lease_binding_verification(verification)
             with monkeypatch.context() as expired:
                 with pytest.raises(allocation.AllocationDenied):
                     with provider.lease_account_binding(allocator, lease, receipt):

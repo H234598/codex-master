@@ -115,7 +115,7 @@ from the_hive.fleet_worker_project_handoff import (
 )
 from the_hive.fleet_worker_assignment_handoff import WorkerProjectReservationQuery
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
-from the_hive.runtime_account_allocator import RuntimeAccountAllocator, _lease_binding_reference_to_document
+from the_hive.runtime_account_allocator import AllocationDenied, RuntimeAccountAllocator, _lease_binding_reference_to_document
 from the_hive.runtime_process import worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
     teamlead_assignment_request_id,
@@ -1755,7 +1755,14 @@ def remote_worker_home_port(
             require_current_slot(ticket, projection)
 
         verify()
-        with provider.lease_account_binding(ledger._allocator, account.lease, account.receipt) as (selected, reference):
+        with ExitStack() as held:
+            try:
+                selected, reference = held.enter_context(
+                    provider.lease_account_binding(ledger._allocator, account.lease, account.receipt),
+                )
+            except (AllocationDenied, root.RootSystemBusError) as error:
+                verify()
+                raise _WorkerHomeNotPublished("Worker Home request was not sent") from error
             if reference != ticket.lease_binding_reference:
                 root._fail("root_worker_home_scope_unverified")
             profile = ProfileCredentialBinding(selected.profile.profile_id, selected.profile.credential_binding_id)

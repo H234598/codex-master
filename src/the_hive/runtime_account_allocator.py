@@ -617,7 +617,7 @@ class RuntimeAccountAllocator:
             raise AllocationDenied("runtime account allocation denied") from None
 
     def close_lease_binding_verification(
-        self, verification: object, *, require_live: bool = False,
+        self, verification: object, *, require_live: bool = False, allow_expired_evidence: bool = False,
     ) -> None:
         pending_release_id = None
         close_denied = False
@@ -634,7 +634,9 @@ class RuntimeAccountAllocator:
                     record = active.lease_record
                     deferred = self._deferred_lease_binding_revokes.get(record.lease_id)
                     active_is_current = (
-                        self._active_lease_binding_verification_invariant(active, require_fresh=require_live)
+                        self._active_lease_binding_verification_invariant(
+                            active, require_fresh=require_live or not allow_expired_evidence,
+                        )
                     )
                     self._active_lease_binding_verifications.pop(verification)
                     if not active_is_current:

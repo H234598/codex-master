@@ -724,6 +724,15 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
             remote.commit(current, identity, reservation)
         assert not held
 
+        def expired_before_send(*_args):
+            raise boot.AllocationDenied("runtime account allocation denied")
+
+        with monkeypatch.context() as expired:
+            expired.setattr(provider, "lease_account_binding", expired_before_send)
+            expired.setattr(boot.root, "send_worker_owner_request", lambda *_args, **_kw: pytest.fail("Home request sent"))
+            with pytest.raises(boot._WorkerHomeNotPublished, match="Worker Home request was not sent"):
+                remote.commit(current, identity, reservation)
+
         monkeypatch.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: receipt.encode())
         assert remote.commit(current, identity, reservation) == receipt
         assert not held
