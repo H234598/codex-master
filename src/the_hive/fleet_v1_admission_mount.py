@@ -169,7 +169,7 @@ def _require_kernel_success(result: int) -> int:
     return result
 
 
-def _bind_project_view(source_fd: int, target_fd: int, *, writable: bool = False) -> int:
+def _clone_worker_view(source_fd: int, *, writable: bool = False) -> int:
     kernel = ctypes.CDLL(None, use_errno=True)
     detached = _require_kernel_success(
         kernel.open_tree(source_fd, b"", _AT_EMPTY_PATH | _OPEN_TREE_CLONE | os.O_CLOEXEC)
@@ -184,13 +184,30 @@ def _bind_project_view(source_fd: int, target_fd: int, *, writable: bool = False
                 detached, b"", _AT_EMPTY_PATH, ctypes.byref(attributes), ctypes.sizeof(attributes)
             )
         )
-        mount_id = LocalFleetHomeV2Filesystem.mount_id(detached)
-        _require_kernel_success(
-            kernel.move_mount(detached, b"", target_fd, b"", _MOVE_MOUNT_BOTH_EMPTY_PATHS)
-        )
-        return mount_id
+        return detached
+    except BaseException:
+        os.close(detached)
+        raise
+
+
+def _attach_worker_view(detached: int, target_fd: int) -> int:
+    mount_id = LocalFleetHomeV2Filesystem.mount_id(detached)
+    kernel = ctypes.CDLL(None, use_errno=True)
+    _require_kernel_success(kernel.move_mount(detached, b"", target_fd, b"", _MOVE_MOUNT_BOTH_EMPTY_PATHS))
+    return mount_id
+
+
+def _bind_project_view(source_fd: int, target_fd: int, *, writable: bool = False) -> int:
+    detached = _clone_worker_view(source_fd, writable=writable)
+    try:
+        return _attach_worker_view(detached, target_fd)
     finally:
         os.close(detached)
+
+
+def _unmount_worker_view(path: str) -> None:
+    kernel = ctypes.CDLL(None, use_errno=True)
+    _require_kernel_success(kernel.umount2(os.fsencode(path), _UMOUNT_NOFOLLOW))
 
 
 def publish_worker_project_mount(
@@ -264,9 +281,7 @@ def remove_worker_project_mount(
             with lease_worker_project_mount(runtime_fd, mcs_pair, expected, writable=writable) as verified:
                 if expected_mount_id is not None and LocalFleetHomeV2Filesystem.mount_id(verified) != expected_mount_id:
                     raise ValueError("root_worker_project_mount_unverified")
-            kernel = ctypes.CDLL(None, use_errno=True)
-            path = os.fsencode(f"/proc/self/fd/{runtime_fd}/{name}")
-            _require_kernel_success(kernel.umount2(path, _UMOUNT_NOFOLLOW))
+            _unmount_worker_view(f"/proc/self/fd/{runtime_fd}/{name}")
         placeholder = os.stat(name, dir_fd=runtime_fd, follow_symlinks=False)
         if not _worker_placeholder(placeholder):
             raise ValueError("root_worker_project_mount_unverified")

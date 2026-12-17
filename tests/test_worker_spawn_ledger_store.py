@@ -559,6 +559,7 @@ def test_native_project_owner_borrows_a_descriptor_from_the_operator_child(state
 
     monkeypatch.setattr(owner.os, "geteuid", lambda: 0)
     monkeypatch.setattr(owner, "sys", SimpleNamespace(executable=executable, flags=SimpleNamespace(isolated=True)))
+    monkeypatch.setattr(owner, "run_worker_host_mount_operation", lambda operation: operation())
     monkeypatch.setattr(owner.subprocess, "Popen", launch)
     try:
         borrowed = owner.borrow_operator_worktree(

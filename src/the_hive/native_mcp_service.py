@@ -158,7 +158,9 @@ def _notify_ready(*, managed: bool = False) -> None:
         raise NativeBindingError("native_mcp_service_notify_unacknowledged")
 
 
-def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Callable[[socket.socket], None] | None:
+def _managed_worker_project_owner(
+    image: Path, account: pwd.struct_passwd, *, manifest_digest: str,
+) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
         WORKER_AUTHORIZATION_FRAME,
         WORKER_CAPACITY_FRAME,
@@ -192,11 +194,20 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _receive_peer_packet, _require_live
     from the_hive.native_worker_project_owner import (
         borrow_operator_worktree, hold_operator_worker_capacity, read_operator_worker_assignment,
-        plan_operator_worker_project,
+        lease_worker_operator_image, plan_operator_worker_project,
     )
 
-    operator = dict(image=image, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
-    borrow = partial(borrow_operator_worktree, **operator)
+    @contextmanager
+    def host_operator():
+        with lease_worker_operator_image(
+            image, uid=account.pw_uid, gid=account.pw_gid, manifest_digest=manifest_digest,
+        ) as view:
+            yield dict(image=view, uid=account.pw_uid, gid=account.pw_gid, home=account.pw_dir, user=account.pw_name)
+
+    @contextmanager
+    def borrow(request, owner_pidfd, deadline):
+        with host_operator() as operator, borrow_operator_worktree(request, owner_pidfd, deadline, **operator) as source:
+            yield source
 
     def serve(connection: socket.socket) -> None:
         deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
@@ -211,7 +222,7 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
             if operation == WORKER_CAPACITY_FRAME:
                 if order != WORKER_CAPACITY_REQUEST:
                     raise NativeBindingError("native_worker_capacity_request_invalid")
-                with hold_operator_worker_capacity(deadline, **operator) as require_operator:
+                with host_operator() as operator, hold_operator_worker_capacity(deadline, **operator) as require_operator:
                     require_operator()
                     send_worker_project_prepared(connection, WORKER_CAPACITY_READY, deadline_ns=deadline)
                     if _receive_peer_packet(
@@ -221,14 +232,16 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
                     require_operator()
                 reply = WORKER_CAPACITY_RELEASED
             elif operation == WORKER_AUTHORIZATION_FRAME:
-                reply = read_operator_worker_assignment(order, deadline, **operator)
+                with host_operator() as operator:
+                    reply = read_operator_worker_assignment(order, deadline, **operator)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
                 return
             elif operation == WORKER_PLAN_PROJECT_FRAME:
                 def plan(query: bytes, projection: tuple[int, int, str]) -> bytes:
-                    return plan_operator_worker_project(
-                        query, credentials[0], broker_pidfd, deadline, projection=projection, **operator,
-                    )
+                    with host_operator() as operator:
+                        return plan_operator_worker_project(
+                            query, credentials[0], broker_pidfd, deadline, projection=projection, **operator,
+                        )
 
                 reply = plan_worker_project_once(order, plan=plan, require_broker=require_broker, deadline_ns=deadline)
                 send_worker_authorization(connection, broker_pidfd, reply, deadline_ns=deadline)
@@ -287,7 +300,7 @@ def serve_native_mcp_supervisor(
         supervisor.add_mcp_listener(ingress, authority=DelegatedNativeG5Slice(uid, scope, descriptor),
                                     launch=launch)
         if worker_project_owner is None and hold_release is not None:
-            worker_project_owner = _managed_worker_project_owner(image, account)
+            worker_project_owner = _managed_worker_project_owner(image, account, manifest_digest=manifest_digest)
         if worker_project_owner is not None:
             from the_hive.fleet_worker_project_handoff import require_worker_project_broker
 

@@ -51,10 +51,14 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
                 patch.object(native_worker_project_owner, "hold_operator_worker_capacity", side_effect=hold),
+                patch.object(native_worker_project_owner, "lease_worker_operator_image",
+                             return_value=nullcontext(Path("/host-image"))),
                 patch.object(broker, "_lease_worker_project_receiver", return_value=nullcontext((sender, pidfd))),
             ):
                 receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-                handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
                 pending = pool.submit(handler, receiver)
                 provider = object.__new__(broker._RootWorkerUsageProvider)
                 with provider._lease_worker_capacity(monotonic_ns() + 2_000_000_000):
@@ -73,6 +77,8 @@ class NativeMcpServiceTests(unittest.TestCase):
         from the_hive import fleet_home_broker_install_stage_v2
 
         image = Path("/approved-image")
+        host_image = Path("/host-image")
+        manifest_digest = "sha256:" + "a" * 64
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
         channel = object()
         for enabled in (False, True):
@@ -81,11 +87,16 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as prepare,
-                patch.object(native_worker_project_owner, "borrow_operator_worktree", Mock()) as borrow,
+                patch.object(native_worker_project_owner, "borrow_operator_worktree",
+                             Mock(return_value=nullcontext("source"))) as borrow,
+                patch.object(native_worker_project_owner, "lease_worker_operator_image",
+                             return_value=nullcontext(host_image)) as mount,
                 patch.object(fleet_worker_project_handoff, "lease_worker_owner_peer",
                              return_value=nullcontext((18, (7, 0, 0), b"{"))),
             ):
-                owner = native_mcp_service._managed_worker_project_owner(image, account)
+                owner = native_mcp_service._managed_worker_project_owner(
+                    image, account, manifest_digest=manifest_digest,
+                )
                 if not enabled:
                     self.assertIsNone(owner)
                     prepare.assert_not_called()
@@ -93,9 +104,11 @@ class NativeMcpServiceTests(unittest.TestCase):
                 owner(channel)
                 original_channel, borrow_under_operator = prepare.call_args.args
                 self.assertIs(original_channel, channel)
-                borrow_under_operator("request", 18, 123)
+                with borrow_under_operator("request", 18, 123) as source:
+                    self.assertEqual(source, "source")
+                mount.assert_called_once_with(image, uid=1000, gid=1000, manifest_digest=manifest_digest)
                 borrow.assert_called_once_with(
-                    "request", 18, 123, image=image, uid=1000, gid=1000, home="/home/operator", user="operator",
+                    "request", 18, 123, image=host_image, uid=1000, gid=1000, home="/home/operator", user="operator",
                 )
 
     def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
@@ -134,9 +147,13 @@ class NativeMcpServiceTests(unittest.TestCase):
                       return_value=b"authorized") as authorize,
                 patch("the_hive.native_worker_project_owner.plan_operator_worker_project",
                       return_value=b"reserved") as reserve,
+                patch("the_hive.native_worker_project_owner.lease_worker_operator_image",
+                      return_value=nullcontext(Path("/host-image"))) as mount,
             ):
                 receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-                handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
+                handler = native_mcp_service._managed_worker_project_owner(
+                    Path("/approved-image"), account, manifest_digest="sha256:" + "a" * 64,
+                )
                 frame = operation + b"order"
                 if with_descriptor:
                     sender.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", sender.fileno()))])
@@ -146,6 +163,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                     cleanup.assert_not_called()
                     authorize.assert_not_called()
                     reserve.assert_not_called()
+                    mount.assert_not_called()
                 else:
                     sender.send(frame)
                     handler(receiver)
@@ -164,6 +182,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(sender.recv(32), b"authorized")
                         self.assertEqual(authorize.call_args.args[0], b"order")
                         self.assertEqual(authorize.call_args.kwargs["uid"], account.pw_uid)
+                        self.assertEqual(authorize.call_args.kwargs["image"], Path("/host-image"))
                         commit.assert_not_called()
                         cleanup.assert_not_called()
                     else:
@@ -171,6 +190,7 @@ class NativeMcpServiceTests(unittest.TestCase):
                         self.assertEqual(sender.recv(32), b"reserved")
                         self.assertEqual(reserve.call_args.args[:2], (b"order", os.getpid()))
                         self.assertEqual(reserve.call_args.kwargs["uid"], account.pw_uid)
+                        self.assertEqual(reserve.call_args.kwargs["image"], Path("/host-image"))
                         self.assertEqual(reserve.call_args.kwargs["projection"], (42, 3, "c1,c9"))
                         authorize.assert_not_called()
                         commit.assert_not_called()

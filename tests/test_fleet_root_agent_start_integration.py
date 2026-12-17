@@ -1966,6 +1966,104 @@ def test_worker_mount_changes_only_the_dedicated_threads_namespace(monkeypatch, 
     assert get_ident() == caller and caller not in joined
 
 
+@pytest.mark.parametrize("outcome", ("success", "child_failure", "replaced_mount", "wrong_manifest"))
+def test_native_worker_image_keeps_its_mount_only_for_the_operator_child(tmp_path, monkeypatch, outcome):
+    from the_hive import native_worker_project_owner as native
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoffError
+
+    image = tmp_path / "source" / "generation"
+    image.mkdir(parents=True)
+    raw = b"current manifest"
+    (image / ".the-hive-runtime-manifest.json").write_bytes(raw)
+    parent = tmp_path / "runtime"
+    parent.mkdir()
+    uid, gid = os.getuid() or 1000, os.getgid() or 1000
+    original_open, original_stat, original_fstat = os.open, Path.lstat, os.fstat
+    owner = image.stat()
+    mount = {}
+    events = []
+
+    def lstat(path):
+        found = original_stat(path)
+        if path == parent:
+            fields = list(found)
+            fields[4:6] = [0, 0]
+            return os.stat_result(fields)
+        return found
+
+    def fstat(fd):
+        found = original_fstat(fd)
+        if os.getuid() == 0 and found.st_uid == 0:
+            fields = list(found)
+            fields[4] = uid
+            return os.stat_result(fields)
+        return found
+
+    def open_path(path, *args, **kwargs):
+        return original_open(image if path == mount.get("target") else path, *args, **kwargs)
+
+    def clone(fd):
+        assert os.path.samestat(original_fstat(fd), owner)
+        events.append("clone")
+        return os.dup(fd)
+
+    def attach(detached, target):
+        assert os.path.samestat(original_fstat(detached), owner)
+        mount["target"] = Path(os.readlink(f"/proc/self/fd/{target}"))
+        mount["id"] = 43
+        events.append("attach")
+        return mount["id"]
+
+    def unmount(path):
+        assert Path(path) == mount["target"] and mount["id"] == 43
+        assert stat.S_IMODE(Path(path).parent.stat().st_mode) == 0o700
+        del mount["target"]
+        events.append("unmount")
+
+    monkeypatch.setattr(native, "_OPERATOR_IMAGE_ROOT", parent)
+    monkeypatch.setattr(native, "run_worker_host_mount_operation", lambda operation: operation())
+    monkeypatch.setattr(native, "_clone_worker_view", clone)
+    monkeypatch.setattr(native, "_attach_worker_view", attach)
+    monkeypatch.setattr(native, "_unmount_worker_view", unmount)
+    monkeypatch.setattr(native.LocalFleetHomeV2Filesystem, "mount_id", lambda fd: mount["id"])
+    monkeypatch.setattr(native.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(native.os, "getegid", lambda: 0)
+    monkeypatch.setattr(native.os, "chown", lambda *a, **k: None)
+    monkeypatch.setattr(native.os, "open", open_path)
+    monkeypatch.setattr(Path, "lstat", lstat)
+    monkeypatch.setattr(native.os, "fstat", fstat)
+    monkeypatch.setattr(native.os, "fstatvfs", lambda fd: SimpleNamespace(f_flag=os.ST_RDONLY))
+
+    digest = "sha256:" + (sha256(raw).hexdigest() if outcome != "wrong_manifest" else "0" * 64)
+    image_view = native.lease_worker_operator_image(image, uid=uid, gid=gid, manifest_digest=digest)
+
+    def child():
+        with image_view as view:
+            events.append("child")
+            assert view == mount["target"] and view.name == image.name
+            assert stat.S_IMODE(view.parent.stat().st_mode) == 0o710
+            if outcome == "replaced_mount":
+                mount["id"] = 44
+            if outcome == "child_failure":
+                raise RuntimeError("child failed")
+
+    if outcome == "success":
+        child()
+    else:
+        expected = RuntimeError if outcome == "child_failure" else WorkerProjectHandoffError
+        with pytest.raises(expected):
+            child()
+    if outcome == "wrong_manifest":
+        assert events == []
+    elif outcome == "replaced_mount":
+        assert events == ["clone", "attach", "child"]
+        assert mount["target"].is_dir()
+        assert stat.S_IMODE(mount["target"].parent.stat().st_mode) == 0o700
+    else:
+        assert events == ["clone", "attach", "child", "unmount"]
+        assert list(parent.iterdir()) == []
+
+
 @pytest.mark.parametrize("writable_available", [True, False])
 def test_root_worker_start_requires_both_views_before_launch(monkeypatch, tmp_path, writable_available):
     observed_mounts = []

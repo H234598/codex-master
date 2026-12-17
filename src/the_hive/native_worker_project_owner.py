@@ -13,6 +13,7 @@ import stat
 from struct import pack
 import subprocess
 import sys
+from tempfile import mkdtemp
 from time import monotonic_ns, time
 from typing import TYPE_CHECKING
 
@@ -21,6 +22,10 @@ if TYPE_CHECKING:
     from the_hive.hive.runtime import HiveRuntime
 
 from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live
+from the_hive.fleet_home_v2_cutover import LocalFleetHomeV2Filesystem
+from the_hive.fleet_v1_admission_mount import (
+    _attach_worker_view, _clone_worker_view, _unmount_worker_view, run_worker_host_mount_operation,
+)
 from the_hive.fleet_worker_assignment_handoff import (
     WorkerAssignmentAuthorization, WorkerAssignmentQuery, WorkerProjectReservationQuery, WorkerSelectionPolicy,
 )
@@ -37,6 +42,7 @@ from the_hive.worktree_lifecycle import (
 
 
 _LEASE_BYTES = 16_384
+_OPERATOR_IMAGE_ROOT = Path("/run/the-hive")
 _CHILD = (
     "import sys; sys.path.insert(0, sys.argv.pop(1)); "
     "from the_hive.native_worker_project_owner import serve_child; raise SystemExit(serve_child())"
@@ -56,6 +62,112 @@ _CAPACITY_CHILD = (
     "from the_hive.native_worker_project_owner import serve_capacity_child; "
     "raise SystemExit(serve_capacity_child())"
 )
+
+
+@contextmanager
+def lease_worker_operator_image(
+    image: Path, *, uid: int, gid: int, manifest_digest: str,
+) -> Iterator[Path]:
+    """Expose the held read-only release to the registered operator in PID 1's namespace."""
+    if (
+        (os.geteuid(), os.getegid()) != (0, 0) or not image.is_absolute()
+        or type(uid) is not int or not 1 <= uid < 2**32 - 1
+        or type(gid) is not int or not 1 <= gid < 2**32 - 1
+    ):
+        raise WorkerProjectHandoffError("native_worker_image_unverified")
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    source_fd = os.open(image, flags)
+    try:
+        source = os.fstat(source_fd)
+        if source.st_uid != uid or not os.fstatvfs(source_fd).f_flag & os.ST_RDONLY:
+            raise WorkerProjectHandoffError("native_worker_image_unverified")
+        manifest_flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        with os.fdopen(os.open(".the-hive-runtime-manifest.json", manifest_flags, dir_fd=source_fd), "rb") as stream:
+            manifest = os.fstat(stream.fileno())
+            if (
+                not stat.S_ISREG(manifest.st_mode) or manifest.st_uid != uid
+                or not 1 <= manifest.st_size <= MAX_HIVE_STATE_BYTES
+                or "sha256:" + sha256(stream.read(manifest.st_size + 1)).hexdigest() != manifest_digest
+            ):
+                raise WorkerProjectHandoffError("native_worker_image_unverified")
+        # Linux can clone this view only in the namespace that owns its mount.
+        detached = _clone_worker_view(source_fd)
+    finally:
+        os.close(source_fd)
+
+    def publish():
+        parent = _OPERATOR_IMAGE_ROOT.lstat()
+        if (
+            (parent.st_uid, parent.st_gid) != (0, 0) or not stat.S_ISDIR(parent.st_mode)
+            or stat.S_IMODE(parent.st_mode) & 0o022
+        ):
+            raise WorkerProjectHandoffError("native_worker_image_unverified")
+        stage = Path(mkdtemp(prefix=".worker-image-", dir=_OPERATOR_IMAGE_ROOT))
+        target = stage / image.name
+        try:
+            os.chown(stage, 0, gid, follow_symlinks=False)
+            stage_pin = stage.lstat()
+            target.mkdir(mode=0o700)
+            placeholder = target.lstat()
+            descriptor = os.open(target, flags)
+            try:
+                mount_id = _attach_worker_view(detached, descriptor)
+            finally:
+                os.close(descriptor)
+        except BaseException:
+            if target.is_dir():
+                target.rmdir()
+            stage.rmdir()
+            raise
+        return stage, target, stage_pin, placeholder, mount_id
+
+    try:
+        stage, target, stage_pin, placeholder, mount_id = run_worker_host_mount_operation(publish)
+    finally:
+        os.close(detached)
+
+    def require_stage() -> None:
+        if not os.path.samestat(stage.lstat(), stage_pin):
+            raise WorkerProjectHandoffError("native_worker_image_unverified")
+
+    def verify_view() -> None:
+        require_stage()
+        descriptor = os.open(target, flags)
+        try:
+            if (
+                not os.path.samestat(os.fstat(descriptor), source)
+                or LocalFleetHomeV2Filesystem.mount_id(descriptor) != mount_id
+                or not os.fstatvfs(descriptor).f_flag & os.ST_RDONLY
+            ):
+                raise WorkerProjectHandoffError("native_worker_image_unverified")
+        finally:
+            os.close(descriptor)
+
+    def expose() -> None:
+        verify_view()
+        os.chmod(stage, 0o710, follow_symlinks=False)
+
+    def retire() -> None:
+        require_stage()
+        os.chmod(stage, 0o700, follow_symlinks=False)
+        verify_view()
+        _unmount_worker_view(str(target))
+        if not os.path.samestat(target.lstat(), placeholder):
+            raise WorkerProjectHandoffError("native_worker_image_unverified")
+        target.rmdir()
+        stage.rmdir()
+
+    try:
+        run_worker_host_mount_operation(expose)
+        yield target
+    except BaseException as error:
+        try:
+            run_worker_host_mount_operation(retire)
+        except (OSError, ValueError):
+            error.add_note("Worker runtime image retirement could not be confirmed")
+        raise
+    else:
+        run_worker_host_mount_operation(retire)
 
 
 def _worker_capacity_ready(gate: dict) -> bool:
@@ -97,12 +209,13 @@ def hold_operator_worker_capacity(
         held.enter_context(supervisor)
         held.enter_context(child)
         supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-        worker = subprocess.Popen(
+        worker = run_worker_host_mount_operation(partial(
+            subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _CAPACITY_CHILD, str(image / "src"), str(child.fileno())],
             user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(),), cwd="/",
             env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        ))
         held.callback(_stop_worker, worker)
         child.close()
         child_pidfd = os.pidfd_open(worker.pid)
@@ -178,13 +291,14 @@ def read_operator_worker_assignment(
     remaining = deadline_ns - monotonic_ns()
     if remaining <= 0:
         raise WorkerProjectHandoffError("worker_assignment_owner_deadline")
-    child = subprocess.run(
+    child = run_worker_host_mount_operation(partial(
+        subprocess.run,
         [sys.executable, "-I", "-B", "-c", _AUTHORIZATION_CHILD, str(image / "src")],
         user=uid, group=gid, extra_groups=(), cwd="/",
         env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
         input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
         timeout=remaining / 1e9, check=False,
-    )
+    ))
     if child.returncode != 0:
         raise WorkerProjectHandoffError("worker_assignment_owner_unverified")
     WorkerAssignmentAuthorization.decode(child.stdout, query)
@@ -326,14 +440,15 @@ def plan_operator_worker_project(
         raise WorkerProjectHandoffError("worker_project_owner_deadline")
     native, operator = socket.socketpair(type=socket.SOCK_SEQPACKET)
     with native, operator:
-        child = subprocess.run(
+        child = run_worker_host_mount_operation(partial(
+            subprocess.run,
             [sys.executable, "-I", "-B", "-c", _PROJECT_PLAN_CHILD, str(image / "src"),
              str(operator.fileno()), str(broker_pid), str(broker_pidfd), *(str(value) for value in projection)],
             user=uid, group=gid, extra_groups=(), cwd="/", pass_fds=(operator.fileno(), broker_pidfd),
             env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
             input=payload, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             timeout=remaining / 1e9, check=False,
-        )
+        ))
     header, _, plan = child.stdout.partition(b"\n")
     if (
         child.returncode != 0 or not 1 <= len(header) <= _LEASE_BYTES
@@ -414,13 +529,14 @@ def borrow_operator_worktree(
         held.enter_context(child)
         supervisor.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
         held.callback(supervisor.close)
-        worker = subprocess.Popen(
+        worker = run_worker_host_mount_operation(partial(
+            subprocess.Popen,
             [sys.executable, "-I", "-B", "-c", _CHILD, str(image / "src"),
              str(child.fileno()), str(owner_pidfd), request.encode().hex(), str(deadline_ns)],
             user=uid, group=gid, extra_groups=(), pass_fds=(child.fileno(), owner_pidfd), cwd="/",
             env={"HOME": home, "USER": user, "LOGNAME": user, "PATH": "/usr/bin:/bin", "LC_ALL": "C"},
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-        )
+        ))
         held.callback(_stop_worker, worker)
         held.callback(supervisor.close)
         child.close()
