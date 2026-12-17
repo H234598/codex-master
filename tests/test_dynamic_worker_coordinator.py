@@ -1022,18 +1022,20 @@ def test_worker_project_projection_rejects_another_ticket_before_home_commit():
 @pytest.mark.parametrize(
     "collision", (
         "none", "present", "during_stage", "wrong_profile", "slot_changed", "lease_expired",
-        "rollback", "rollback_active", "rollback_replaced",
+        "rollback", "rollback_active", "rollback_replaced", "rollback_wrong_owner",
     ),
 )
 def test_worker_home_commit_preserves_existing_homes_and_publishes_only_completed_stage(
     tmp_path, monkeypatch, collision,
 ):
-    from contextlib import contextmanager
+    from contextlib import contextmanager, nullcontext
     from hashlib import sha256
     from types import SimpleNamespace
+    from test_fleet_control_release_v2 import SPEC
 
     from the_hive import fleet_v1_boot_owner as boot
     from the_hive.codex_usage_credential_authority import _v1_gpt1_auth_context
+    from the_hive.worker_spawn_ledger_store import _encode_state
 
     harness = _build_harness()
     identity = boot.root.BrokerIdentity(
@@ -1130,9 +1132,47 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
             scoped.setattr(boot.CodexUsageCredentialAuthority, "_materialize_worker_auth", materialize)
             return as_root(home_port.commit, ticket, projection, reservation)
 
+    registry_before_rollback = None
+
     def cleanup(ticket, committed):
         assert harness.adapter.releases == 0
-        return as_root(home_port.cleanup, ticket, committed)
+        registry_snapshot = harness.registry.snapshot
+        state = harness.backend.read()
+        observed_reply = None
+
+        def send(_connection, _owner_pidfd, operation, raw, *, deadline_ns):
+            nonlocal registry_snapshot, observed_reply
+            assert operation == boot.root.WORKER_HOME_CLEANUP_FRAME
+            cleanup_order = boot._WorkerHomeCleanupOrder.decode(raw)
+            assert cleanup_order.home == committed
+            assert cleanup_order.revision == ticket.ledger_revision.value
+            assert registry_before_rollback.runtime_principals
+            current = registry_snapshot
+            registry_snapshot = registry_before_rollback
+            try:
+                with pytest.raises(boot.root.RootSystemBusError, match="root_worker_home_scope_unverified"):
+                    as_root(boot.cleanup_worker_home_once, raw, require_broker=lambda: None, deadline_ns=deadline_ns)
+            finally:
+                registry_snapshot = current
+            observed_reply = as_root(
+                boot.cleanup_worker_home_once, raw, require_broker=lambda: None, deadline_ns=deadline_ns,
+            )
+
+        registry = SimpleNamespace(
+            _lease_current_snapshot=lambda: nullcontext(registry_snapshot),
+            _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: _encode_state(state)),
+        )
+        authority = boot._InstalledWorkerProjectAuthority(1, parent, 3, registry, b"release", None, (1000, 1000))
+        with monkeypatch.context() as scoped:
+            scoped.setattr(boot, "_lease_installed_worker_project_authority", lambda *_args, **_kw: nullcontext(authority))
+            scoped.setattr(boot.root, "_pid1_now", lambda _deadline: 1)
+            scoped.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
+            scoped.setattr(boot.root, "send_worker_home_request", send)
+            scoped.setattr(boot.root, "receive_worker_project_prepared", lambda *_args, **_kw: observed_reply)
+            remote = provider.worker_home_port(
+                harness.ledger, release=SPEC, require_current_slot=require_slot, deadline_ns=100,
+            )
+            remote.cleanup(ticket, committed)
 
     object.__setattr__(harness.projection_port, "project", lambda *_args: identity)
     object.__setattr__(harness.home_port, "commit", commit)
@@ -1141,8 +1181,9 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
         ("/system.slice/active", "a" * 32, "loaded") if collision == "rollback_active" else ("", "", "retired")
     ))
     try:
-        if collision in ("none", "rollback", "rollback_active", "rollback_replaced"):
+        if collision in ("none", "rollback", "rollback_active", "rollback_replaced", "rollback_wrong_owner"):
             receipt = _coordinate_success(harness)
+            registry_before_rollback = harness.registry.snapshot
             assert len(observed) == 1
             assert target.stat().st_ino == observed[0].ino
             assert (target / "auth.json").read_bytes() == auth_bytes
@@ -1151,6 +1192,9 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
                     target.rename(tmp_path / "previous")
                     target.mkdir()
                     (target / "existing").write_bytes(original)
+                elif collision == "rollback_wrong_owner":
+                    info = target.stat()
+                    labels[info.st_dev, info.st_ino, boot._WORKER_HOME_OWNER_XATTR] = b"another ticket"
                 harness.port.compensate_not_started(receipt)
                 if collision == "rollback":
                     assert not target.exists()
@@ -1159,7 +1203,7 @@ def test_worker_home_commit_preserves_existing_homes_and_publishes_only_complete
                 else:
                     assert _current_ticket(harness).phase is SpawnPhase.QUARANTINED
                     assert harness.adapter.releases == 0
-                    if collision == "rollback_active":
+                    if collision in ("rollback_active", "rollback_wrong_owner"):
                         assert (target / "auth.json").read_bytes() == auth_bytes
                     else:
                         assert (target / "existing").read_bytes() == original

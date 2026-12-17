@@ -38,9 +38,10 @@ class NativeMcpServiceTests(unittest.TestCase):
                     "request", 18, 123, image=image, uid=1000, gid=1000, home="/home/operator", user="operator",
                 )
 
-    def test_managed_worker_owner_serves_home_commit_on_its_existing_socket(self):
+    def test_managed_worker_owner_serves_home_operations_on_its_existing_socket(self):
         import socket
         from contextlib import nullcontext
+        from itertools import product
         from struct import pack
         from types import SimpleNamespace
         from unittest.mock import patch
@@ -50,7 +51,9 @@ class NativeMcpServiceTests(unittest.TestCase):
         from the_hive.dynamic_teamlead_gateway_socket import GatewaySocketError
 
         account = SimpleNamespace(pw_uid=1000, pw_gid=1000, pw_dir="/home/operator", pw_name="operator")
-        for with_descriptor in (False, True):
+        for operation, with_descriptor in product(
+            (wire.WORKER_HOME_COMMIT_FRAME, wire.WORKER_HOME_CLEANUP_FRAME), (False, True),
+        ):
             sender, receiver = socket.socketpair(socket.AF_UNIX, socket.SOCK_SEQPACKET)
             with (
                 sender, receiver,
@@ -59,24 +62,33 @@ class NativeMcpServiceTests(unittest.TestCase):
                 patch.object(fleet_home_broker_install_stage_v2, "_open_at", return_value=nullcontext(7)),
                 patch.object(fleet_home_broker_install_selinux_v2, "_lease_system_site_paths", return_value=nullcontext()),
                 patch.object(fleet_v1_boot_owner, "commit_worker_home_once", return_value=b"committed") as commit,
+                patch.object(fleet_v1_boot_owner, "cleanup_worker_home_once", return_value=b"discarded") as cleanup,
                 patch.object(fleet_v1_boot_owner, "prepare_worker_project_handoff_once") as project,
             ):
                 receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
                 handler = native_mcp_service._managed_worker_project_owner(Path("/approved-image"), account)
-                frame = wire.WORKER_HOME_COMMIT_FRAME + b"order"
+                frame = operation + b"order"
                 if with_descriptor:
                     sender.sendmsg([frame], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=i", sender.fileno()))])
                     with self.assertRaises(GatewaySocketError):
                         handler(receiver)
                     commit.assert_not_called()
+                    cleanup.assert_not_called()
                 else:
                     sender.send(frame)
                     handler(receiver)
-                    self.assertEqual(sender.recv(32), b"committed")
-                    self.assertEqual(commit.call_args.args, (b"order",))
-                    self.assertEqual(commit.call_args.kwargs["operator_home"], Path(account.pw_dir))
-                    self.assertEqual(commit.call_args.kwargs["operator_uid"], account.pw_uid)
+                    if operation == wire.WORKER_HOME_COMMIT_FRAME:
+                        self.assertEqual(sender.recv(32), b"committed")
+                        self.assertEqual(commit.call_args.args, (b"order",))
+                        self.assertEqual(commit.call_args.kwargs["operator_home"], Path(account.pw_dir))
+                        self.assertEqual(commit.call_args.kwargs["operator_uid"], account.pw_uid)
+                        cleanup.assert_not_called()
+                    else:
+                        self.assertEqual(sender.recv(32), b"discarded")
+                        self.assertEqual(cleanup.call_args.args, (b"order",))
+                        commit.assert_not_called()
                 project.assert_not_called()
+
     def test_worker_owner_socket_labels_are_restored_even_when_binding_fails(self):
         from types import SimpleNamespace
         from unittest.mock import Mock, patch

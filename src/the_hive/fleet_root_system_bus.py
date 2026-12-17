@@ -277,10 +277,12 @@ from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_P
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2, WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
 from the_hive.fleet_worker_project_handoff import (
     ROOT_WORKER_PROJECT_SOCKET,
+    WORKER_HOME_CLEANUP_FRAME,
+    WORKER_HOME_COMMIT_FRAME,
     WorkerProjectHandoff,
     _require_project_owner_peer,
     receive_worker_project_prepared,
-    send_worker_home_commit,
+    send_worker_home_request,
     send_worker_project_handoff,
 )
 from the_hive.queen_role import _NATIVE_MCP_UNIT
@@ -4285,7 +4287,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         delegable_classes: frozenset[str],
         issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
         projection: _DynamicWorkerProjectionPortV1,
-        home: _DynamicWorkerHomePortV1,
+        home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
     ) -> DynamicWorkerPreStartPortV1:
         """Bind the existing Root registry, Worker ledger and account allocator for one request."""
         if (
@@ -4294,7 +4296,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
             or teamlead.role is not PrincipalRole.TEAMLEADER
             or not callable(issue_capacity)
             or type(projection) is not _DynamicWorkerProjectionPortV1
-            or type(home) is not _DynamicWorkerHomePortV1
+            or (type(home) is not _DynamicWorkerHomePortV1 and not callable(home))
         ):
             _fail("root_worker_project_start_unverified")
         registry_port = self._registry.worker_port(self._principal_id)
@@ -4307,6 +4309,10 @@ class _RootWorkerUsageProvider(_NonTransferable):
         ledger = WorkerSpawnLedger(
             state_port=state_port, delegable_nonleadership_class_ids=delegable_classes, allocator=allocator,
         )
+        if callable(home):
+            home = home(ledger)
+        if type(home) is not _DynamicWorkerHomePortV1:
+            _fail("root_worker_home_scope_unverified")
 
         def issue(
             ticket: WorkerSpawnTicketV2, resolution: WorkerResolutionCarrierV2,
@@ -4493,7 +4499,9 @@ class _RootWorkerUsageProvider(_NonTransferable):
             )
             with _lease_worker_project_receiver(deadline_ns=deadline_ns) as (connection, owner_pidfd):
                 verify()
-                send_worker_home_commit(connection, owner_pidfd, order.encode(), deadline_ns=deadline_ns)
+                send_worker_home_request(
+                    connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME, order.encode(), deadline_ns=deadline_ns,
+                )
                 raw = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=deadline_ns)
             committed = _CommittedWorkerHome.decode(raw)
             if (
@@ -4506,6 +4514,40 @@ class _RootWorkerUsageProvider(_NonTransferable):
                 _fail("root_worker_home_scope_unverified")
             verify()
             return committed
+
+    def worker_home_port(
+        self, ledger: WorkerSpawnLedger, *, release: ControlReleaseSpecV2,
+        require_current_slot: Callable[[WorkerSpawnTicketV2, BrokerIdentity], None], deadline_ns: int,
+    ) -> _DynamicWorkerHomePortV1:
+        """Bind commit and compensation to the same installed Native owner."""
+        from the_hive.fleet_v1_boot_owner import _CommittedWorkerHome, _WorkerHomeCleanupOrder
+
+        def commit(ticket: WorkerSpawnTicketV2, projection: object, reservation: WorkerRegistryReservationV2) -> object:
+            if type(projection) is not BrokerIdentity:
+                _fail("root_worker_home_scope_unverified")
+            return self.commit_worker_home(
+                ledger, ticket, projection, reservation, release,
+                require_current_slot=partial(require_current_slot, ticket, projection), deadline_ns=deadline_ns,
+            )
+
+        def cleanup(ticket: WorkerSpawnTicketV2, committed: object) -> None:
+            if type(committed) is not _CommittedWorkerHome or not (
+                committed.ticket_id == ticket.ticket_id
+                and committed.fence_epoch == ticket.fence_epoch
+                and ledger.read(ticket.request_id) is ticket
+            ):
+                _fail("root_worker_home_scope_unverified")
+            raw = _WorkerHomeCleanupOrder(release, ticket.ledger_revision.value, committed).encode()
+            cleanup_deadline = monotonic_ns() + _REGULAR_REQUEST_BUDGET_NS
+            with _lease_worker_project_receiver(deadline_ns=cleanup_deadline) as (connection, owner_pidfd):
+                send_worker_home_request(
+                    connection, owner_pidfd, WORKER_HOME_CLEANUP_FRAME, raw, deadline_ns=cleanup_deadline,
+                )
+                reply = receive_worker_project_prepared(connection, owner_pidfd, deadline_ns=cleanup_deadline)
+            if reply != sha256(raw).hexdigest().encode("ascii") or ledger.read(ticket.request_id) is not ticket:
+                _fail("root_worker_home_scope_unverified")
+
+        return _DynamicWorkerHomePortV1(commit, cleanup)
 
     def release_reservation(self, reservation: AccountReservation) -> bool:
         with self._lock:
@@ -4524,7 +4566,7 @@ class _RootWorkerUsageProvider(_NonTransferable):
         delegable_classes: frozenset[str],
         issue_capacity: Callable[[ValidatedAllocationTicket], CapacityEvidence],
         projection: _DynamicWorkerProjectionPortV1,
-        home: _DynamicWorkerHomePortV1,
+        home: _DynamicWorkerHomePortV1 | Callable[[WorkerSpawnLedger], _DynamicWorkerHomePortV1],
         prepare: Callable[[PreStartReceiptV1], object],
         launch: Callable[
             [_PreparedRootWorkerSelection, _ManagedWorkerStartAuthorization, int, RootRuntimeActivityOwnership],

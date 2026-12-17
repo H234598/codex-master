@@ -160,10 +160,11 @@ def _notify_ready(*, managed: bool = False) -> None:
 
 def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Callable[[socket.socket], None] | None:
     from the_hive.fleet_worker_project_handoff import (
+        WORKER_HOME_CLEANUP_FRAME,
         WORKER_HOME_COMMIT_FRAME,
         _NativeEnforcement,
         lease_worker_owner_peer,
-        receive_worker_home_commit,
+        receive_worker_home_request,
         send_worker_project_prepared,
         worker_project_socket_policy_loaded,
     )
@@ -174,7 +175,9 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
     from the_hive.fleet_home_broker_install_stage_v2 import _open_at
 
     with _open_at(None, "/", os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC) as root, _lease_system_site_paths(root):
-        from the_hive.fleet_v1_boot_owner import commit_worker_home_once, prepare_worker_project_handoff_once
+        from the_hive.fleet_v1_boot_owner import (
+            cleanup_worker_home_once, commit_worker_home_once, prepare_worker_project_handoff_once,
+        )
 
     from the_hive.dynamic_teamlead_gateway_socket import _REGULAR_REQUEST_BUDGET_NS, _require_live
     from the_hive.native_worker_project_owner import borrow_operator_worktree
@@ -189,15 +192,19 @@ def _managed_worker_project_owner(image: Path, account: pwd.struct_passwd) -> Ca
         with lease_worker_owner_peer(connection, _NativeEnforcement(), deadline_ns=deadline) as (
             broker_pidfd, credentials, operation,
         ):
+            if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME):
+                prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
+                return
+            order = receive_worker_home_request(connection, broker_pidfd, credentials, operation, deadline_ns=deadline)
+            require_broker = partial(_require_live, broker_pidfd)
             if operation == WORKER_HOME_COMMIT_FRAME:
-                order = receive_worker_home_commit(connection, broker_pidfd, credentials, deadline_ns=deadline)
                 reply = commit_worker_home_once(
                     order, operator_home=Path(account.pw_dir), operator_uid=account.pw_uid, operator_gid=account.pw_gid,
-                    require_broker=partial(_require_live, broker_pidfd), deadline_ns=deadline,
+                    require_broker=require_broker, deadline_ns=deadline,
                 )
-                send_worker_project_prepared(connection, reply, deadline_ns=deadline)
             else:
-                prepare_worker_project_handoff_once(connection, borrow, deadline_ns=deadline)
+                reply = cleanup_worker_home_once(order, require_broker=require_broker, deadline_ns=deadline)
+            send_worker_project_prepared(connection, reply, deadline_ns=deadline)
 
     return serve
 

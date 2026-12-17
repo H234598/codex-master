@@ -153,11 +153,12 @@ def test_native_home_commit_reads_the_current_projected_account_and_lease(monkey
 
         monkeypatch.setattr(provider, "lease_account_binding", reserve)
         monkeypatch.setattr(boot.root, "_lease_worker_project_receiver", lambda **_: nullcontext(("channel", 7)))
-        def send(channel, owner_pidfd, payload, *, deadline_ns):
+        def send(channel, owner_pidfd, operation, payload, *, deadline_ns):
             assert held and (channel, owner_pidfd) == ("channel", 7)
+            assert operation == boot.root.WORKER_HOME_COMMIT_FRAME
             assert boot._WorkerHomeCommitOrder.decode(payload) == order
 
-        monkeypatch.setattr(boot.root, "send_worker_home_commit", send)
+        monkeypatch.setattr(boot.root, "send_worker_home_request", send)
         home = boot.root.DirectoryIdentity(2, 3, 0o40700)
         auth = boot._StagedV1CanaryAuth(profile, home, identity.mcs_pair, "c" * 64, "d" * 64)
         fid = boot._FilesystemIdentity(2, 3, 0o40700, 65534, 65534, 1, 0, 0)
@@ -777,10 +778,15 @@ def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root,
     def no_effect(*_args):
         pytest.fail("unavailable capacity reached the launcher")
 
+    def home(ledger):
+        assert ledger._allocator._provider_adapter is provider
+        assert ledger._state_port._state._root == state_root
+        return harness.home_port
+
     def start():
         return provider.start_worker(
             harness.teamlead, delegable_classes=frozenset({"worker.research"}),
-            issue_capacity=issue_capacity, projection=harness.projection_port, home=harness.home_port,
+            issue_capacity=issue_capacity, projection=harness.projection_port, home=home,
             request_socket=request_socket, deadline_ns=500, dispatcher=dispatcher, authority=authority,
             resolve=lambda _package: (resolver_evidence[0], False),
             prepare=no_effect, launch=no_effect, bind_use=no_effect, finish_use=no_effect,

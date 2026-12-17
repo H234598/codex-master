@@ -105,13 +105,15 @@ from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator, _lease_binding_reference_to_document
 from the_hive.runtime_process import worker_service_unit_snapshot
 from the_hive.worker_spawn_ledger import (
-    FenceEpoch, SpawnPhase, WorkerPermissionReceipt, WorkerSpawnLedger, WorkerSpawnTicketV2,
+    CompensationStatusV1, FenceEpoch, SpawnPhase, WorkerFailureOriginV1, WorkerPermissionReceipt,
+    WorkerSpawnLedger, WorkerSpawnTicketV2,
 )
 from the_hive.worker_spawn_ledger_store import _LEDGER_PATH, _decode_state as _decode_worker_ledger
 from the_hive.worktree_lifecycle import RuntimeEndEvidence, UseLease
 
 
 _WORKER_HOME_PARENT = "/var/lib/private"
+_WORKER_HOME_OWNER_XATTR = "trusted.the_hive_worker_owner"
 
 
 @contextmanager
@@ -797,6 +799,35 @@ class _WorkerHomeCommitOrder:
             raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
 
 
+@dataclass(frozen=True, slots=True, repr=False)
+class _WorkerHomeCleanupOrder:
+    release: ControlReleaseSpecV2
+    revision: int
+    home: _CommittedWorkerHome
+
+    def encode(self) -> bytes:
+        return json.dumps({
+            "release": encode_control_release_v2(self.release).decode("utf-8"),
+            "revision": self.revision,
+            "home": self.home.encode().decode("utf-8"),
+        }, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    @classmethod
+    def decode(cls, raw: bytes) -> "_WorkerHomeCleanupOrder":
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            manifest = data["release"].encode("utf-8")
+            order = cls(
+                decode_control_release_v2(manifest, json.loads(manifest)["payload_version"]),
+                data["revision"], _CommittedWorkerHome.decode(data["home"].encode("utf-8")),
+            )
+            if type(order.revision) is not int or order.revision <= 0 or order.encode() != raw:
+                raise ValueError
+            return order
+        except (AttributeError, KeyError, TypeError, ValueError, RecursionError) as exc:
+            raise root.RootSystemBusError("root_worker_home_scope_unverified") from exc
+
+
 def _read_worker_home_commit(
     snapshot: FleetSnapshotV2, ledger_bytes: bytes, order: _WorkerHomeCommitOrder,
 ) -> tuple[WorkerSpawnTicketV2, str, ProfileCredentialBinding]:
@@ -1214,6 +1245,40 @@ def commit_worker_home_once(
     return committed.encode()
 
 
+def cleanup_worker_home_once(raw: bytes, *, require_broker: Callable[[], None], deadline_ns: int) -> bytes:
+    order = _WorkerHomeCleanupOrder.decode(raw)
+    home = order.home
+    with _lease_installed_worker_project_authority(order.release, deadline_ns=deadline_ns) as authority:
+        registry = authority.registry
+        with registry._lease_current_snapshot() as snapshot:
+            data = registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES)
+            state = _decode_worker_ledger(data)
+            ticket = next((item for item in state.tickets if item.ticket_id == home.ticket_id), None)
+            journal = next((item for item in state.failure_journals if item.ticket_id == home.ticket_id), None)
+            if (
+                ticket is None
+                or journal is None
+                or ticket.fence_epoch != home.fence_epoch
+                or ticket.ledger_revision.value != order.revision
+                or journal.fence_epoch != ticket.fence_epoch
+                or journal.ledger_revision != ticket.ledger_revision
+                or journal.primary_failure_origin is not WorkerFailureOriginV1.PRE_A3
+                or journal.compensation_status is not CompensationStatusV1.REGISTRY_RELEASED
+                or any(
+                    type(row) is FleetDynamicWorkerPrincipalV2 and row.ticket_id == ticket.ticket_id
+                    for row in snapshot.runtime_principals
+                )
+            ):
+                root._fail("root_worker_home_scope_unverified")
+
+            def require_current() -> None:
+                root._pid1_now(deadline_ns)
+                require_broker()
+
+            _discard_worker_home(authority.home_parent, ticket, home, require_current=require_current)
+    return sha256(raw).hexdigest().encode("ascii")
+
+
 def prepare_installed_worker_start(
     pid1_root: int, parent_fd: int, runtime_fd: int,
     registry: root.RootFleetV2RegistryStore,
@@ -1375,9 +1440,11 @@ def _publish_worker_home(
     original = None
     try:
         original = filesystem.parent_identity(home_fd)
+        boot = root._control2_boot_id()
         home = root.DirectoryIdentity(original.device, original.inode, original.mode)
         label = f"system_u:object_r:the_hive_agent_home_t:s0:{mcs_pair}".encode("ascii")
         os.setxattr(home_fd, "security.selinux", label + b"\0")
+        os.setxattr(home_fd, _WORKER_HOME_OWNER_XATTR, _worker_home_owner(ticket, boot))
         auth = stage_auth(home_fd, home)
         if (
             type(auth) is not _StagedV1CanaryAuth
@@ -1396,11 +1463,17 @@ def _publish_worker_home(
             filesystem.fsync_directory(parent_fd)
             if not filesystem._same_object(filesystem.identity_at(parent_fd, target), original):
                 root._fail("root_worker_home_scope_unverified")
-        return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, root._control2_boot_id(), original, auth)
+        return _CommittedWorkerHome(ticket.ticket_id, ticket.fence_epoch, boot, original, auth)
     finally:
         os.close(home_fd)
         if not published and original is not None:
             filesystem.remove_tree_at(parent_fd, stage, original, stage + ".retire", uid, gid)
+
+
+def _worker_home_owner(ticket: WorkerSpawnTicketV2, boot_id: str) -> bytes:
+    fields = [ticket.ticket_id, ticket.fence_epoch.value, boot_id,
+              _lease_binding_reference_to_document(ticket.lease_binding_reference)]
+    return sha256(json.dumps(fields, separators=(",", ":")).encode("utf-8")).digest()
 
 
 def _discard_worker_home(
@@ -1424,6 +1497,15 @@ def _discard_worker_home(
     expected = committed.identity
     grave = f".hive-worker-home-retire-{mcs_pair}-{expected.device:x}-{expected.inode:x}"
     filesystem = LocalFleetHomeV2Filesystem()
+    owner = _worker_home_owner(ticket, committed.boot_id)
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+
+    def require_owned(home_fd: int) -> None:
+        if (
+            not filesystem._same_object(filesystem.parent_identity(home_fd), expected)
+            or os.getxattr(home_fd, _WORKER_HOME_OWNER_XATTR) != owner
+        ):
+            root._fail("root_worker_home_scope_unverified")
 
     def require_unused() -> None:
         require_current()
@@ -1438,15 +1520,16 @@ def _discard_worker_home(
             root._fail("root_worker_home_scope_unverified")
         return
     if not absent:
-        flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
         with _open_at(parent_fd, target, flags) as home_fd:
-            if (
-                not grave_absent
-                or not filesystem._same_object(filesystem.parent_identity(home_fd), expected)
-                or os.listdir(home_fd) != ["auth.json"]
-            ):
+            require_owned(home_fd)
+            if not grave_absent or os.listdir(home_fd) != ["auth.json"]:
                 root._fail("root_worker_home_scope_unverified")
             _check_v2_staged_auth_file(home_fd, committed.auth.auth_sha256, mcs_pair, owner=(expected.uid, expected.gid))
+    else:
+        with _open_at(parent_fd, grave, flags) as grave_fd:
+            if not filesystem._lstat_absent(grave_fd, "root"):
+                with _open_at(grave_fd, "root", flags) as home_fd:
+                    require_owned(home_fd)
     require_unused()
     filesystem.remove_tree_at(parent_fd, target, expected, grave, expected.uid, expected.gid)
 

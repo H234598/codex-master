@@ -25,6 +25,7 @@ _MAX_REQUEST_BYTES = 4096
 _MAX_HOME_BYTES = 8192
 _HOME_FRAME = b"H"
 WORKER_HOME_COMMIT_FRAME = b"C"
+WORKER_HOME_CLEANUP_FRAME = b"D"
 _PERMISSION_CHUNK_BYTES = 32768
 _PERMISSION_FRAME = b"P"
 ROOT_WORKER_PROJECT_SOCKET = Path("/run/the-hive/worker-project-owner.sock")
@@ -209,25 +210,26 @@ def lease_worker_owner_peer(
         yield broker_pidfd, credentials, operation
 
 
-def receive_worker_home_commit(
-    connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], *, deadline_ns: int,
+def receive_worker_home_request(
+    connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int], operation: bytes, *,
+    deadline_ns: int,
 ) -> bytes:
     raw = _receive_peer_packet(connection, credentials, broker_pidfd, deadline_ns, limit=_MAX_HOME_BYTES + 1)
-    if not raw.startswith(WORKER_HOME_COMMIT_FRAME):
+    if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME) or not raw.startswith(operation):
         raise WorkerProjectHandoffError("worker_project_handoff_invalid")
     return raw[1:]
 
 
-def send_worker_home_commit(
-    connection: socket.socket, receiver_pidfd: int, payload: bytes, *, deadline_ns: int,
+def send_worker_home_request(
+    connection: socket.socket, receiver_pidfd: int, operation: bytes, payload: bytes, *, deadline_ns: int,
 ) -> None:
-    if not 1 <= len(payload) <= _MAX_HOME_BYTES:
+    if operation not in (WORKER_HOME_COMMIT_FRAME, WORKER_HOME_CLEANUP_FRAME) or not 1 <= len(payload) <= _MAX_HOME_BYTES:
         raise WorkerProjectHandoffError("worker_project_handoff_invalid")
     _require_project_owner_peer(connection)
     with _hold_socket_peer_pidfd(connection) as owner_pidfd:
         if pidfs_identity(owner_pidfd) != pidfs_identity(receiver_pidfd):
             raise WorkerProjectHandoffError("worker_project_owner_unverified")
-        _send(connection, owner_pidfd, WORKER_HOME_COMMIT_FRAME + payload, deadline_ns)
+        _send(connection, owner_pidfd, operation + payload, deadline_ns)
 
 
 @contextmanager
