@@ -665,21 +665,6 @@ def test_native_reentry_keeps_absent_or_live_rows_protected(
     )
 
 
-def _begin_use_and_exit(
-    state_root: str, binding: WorktreeBinding, output: multiprocessing.Queue
-) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    output.put(
-        store.begin_use(
-            binding,
-            principal_id="principal.test",
-            session_id="session.test",
-            assignment_id="assignment.test",
-            now=1,
-        )
-    )
-
-
 def _run_lifecycle_operation(
     owner_root: Path,
     checkpoint_record: dict,
@@ -741,24 +726,6 @@ def _run_lifecycle_processes(
                 process.join()
         output.close()
         output.join_thread()
-
-
-def _begin_use_in_process(
-    state_root: str, binding: WorktreeBinding, output: multiprocessing.Queue
-) -> None:
-    store = WorktreeLifecycleStore(HiveStateStore(Path(state_root)))
-    try:
-        lease = store.begin_use(
-            binding,
-            principal_id="principal.alias",
-            session_id="session.alias",
-            assignment_id="assignment.alias",
-            now=2,
-        )
-    except WorktreeLifecycleError as exc:
-        output.put(("blocked", str(exc)))
-    else:
-        output.put(("began", lease))
 
 
 def _native_reference_process(
@@ -1309,10 +1276,10 @@ def test_lifecycle_exposes_only_recorded_runtime_end_time(
 
 
 def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    owner, binding = enrolled_worktree
+    store = owner.store
     lease = store.begin_use(
         binding,
         principal_id="principal.test",
@@ -1324,11 +1291,12 @@ def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
         [
             sys.executable,
             "-c",
-            "import subprocess,sys; "
+            "import subprocess,sys; sys.stdin.readline(); "
             "p=subprocess.Popen([sys.executable,'-c','import time; time.sleep(600)'], "
             "start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); "
-            "print(p.pid)",
+            "print(p.pid, flush=True); sys.stdin.readline()",
         ],
+        stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL,
         text=True,
@@ -1336,11 +1304,15 @@ def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
     )
     child_pid = -1
     try:
+        assert leader.stdin is not None
+        assert leader.stdout is not None
+        leader.stdin.write("\n")
+        leader.stdin.flush()
+        child_pid = int(leader.stdout.readline())
         evidence = RuntimeBindingEvidence.capture(lease, leader, now=2)
         lease = store.bind_runtime(lease, evidence, now=2)
-        assert leader.stdout is not None
-        child_pid = int(leader.stdout.readline())
-        leader.wait()
+        leader.stdin.close()
+        assert leader.wait(timeout=10) == 0
 
         with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
             RuntimeEndEvidence.observe(lease, now=3)
@@ -1363,45 +1335,34 @@ def test_runtime_leader_exit_does_not_release_use_with_child_in_new_session(
 
 
 def test_parent_exit_does_not_release_use_while_bound_runtime_is_active(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    context = multiprocessing.get_context("spawn")
-    state_root = tmp_path / "state"
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
-    _register_origin(store, binding, tmp_path)
+    owner, binding = enrolled_worktree
+    ((outcome, pending_lease),) = _run_lifecycle_processes(owner, binding, ("begin",))
+    assert outcome == "began"
+    assert isinstance(pending_lease, UseLease)
+
     runtime = _runtime_process()
-    output = context.Queue()
-    process = context.Process(
-        target=_begin_use_and_exit, args=(str(state_root), binding, output)
-    )
     try:
-        process.start()
-        pending_lease = output.get()
-        process.join()
-        assert process.exitcode == 0
-        assert isinstance(pending_lease, UseLease)
-        bind_evidence = RuntimeBindingEvidence.capture(pending_lease, runtime, now=2)
-        lease = store.bind_runtime(pending_lease, bind_evidence, now=3)
-        reopened = WorktreeLifecycleStore(HiveStateStore(state_root))
+        store = owner.store
+        bind_evidence = RuntimeBindingEvidence.capture(pending_lease, runtime, now=7)
+        lease = store.bind_runtime(pending_lease, bind_evidence, now=8)
+        owner.close()
+        reopened = owner.open()
         assert reopened.snapshot().active_uses == (lease,)
         with pytest.raises(WorktreeLifecycleError, match="worktree_in_use"):
-            reopened.claim_maintenance(binding, now=4)
+            reopened.claim_maintenance(binding, now=9)
         with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
-            RuntimeEndEvidence.observe(lease, now=5)
+            RuntimeEndEvidence.observe(lease, now=10)
 
         assert runtime.stdin is not None
         runtime.stdin.close()
         runtime.wait()
         with pytest.raises(WorktreeLifecycleError, match="runtime_process_active"):
-            RuntimeEndEvidence.observe(lease, now=6)
+            RuntimeEndEvidence.observe(lease, now=11)
         with pytest.raises(WorktreeLifecycleError, match="worktree_in_use"):
-            store.claim_maintenance(binding, now=8)
+            reopened.claim_maintenance(binding, now=12)
     finally:
-        if process.is_alive():
-            process.join()
-        output.close()
-        output.join_thread()
         if runtime.poll() is None:
             runtime.terminate()
             runtime.wait()
@@ -1433,10 +1394,10 @@ def test_unverified_or_incomplete_end_evidence_keeps_worktree_protected(
 
 
 def test_one_runtime_process_cannot_be_bound_to_multiple_use_leases(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
-    binding = _binding(tmp_path)
-    store = WorktreeLifecycleStore(HiveStateStore(tmp_path / "state"))
+    owner, binding = enrolled_worktree
+    store = owner.store
     first = store.begin_use(
         binding,
         principal_id="principal.first",
@@ -1621,15 +1582,13 @@ def test_start_and_maintenance_claim_race_has_one_atomic_winner(
 
 
 def test_competing_alias_binding_cannot_create_second_physical_worktree_use(
-    tmp_path: Path,
+    enrolled_worktree: tuple[OwnerFixture, WorktreeBinding],
 ) -> None:
     from dataclasses import replace
 
-    context = multiprocessing.get_context("spawn")
-    binding = _binding(tmp_path)
+    owner, binding = enrolled_worktree
     alias = replace(binding, repository_id="repo.alias")
-    state_root = tmp_path / "state"
-    store = WorktreeLifecycleStore(HiveStateStore(state_root))
+    store = owner.store
     original_lease = store.begin_use(
         binding,
         principal_id="principal.original",
@@ -1637,21 +1596,11 @@ def test_competing_alias_binding_cannot_create_second_physical_worktree_use(
         assignment_id="assignment.original",
         now=1,
     )
-    output = context.Queue()
-    process = context.Process(
-        target=_begin_use_in_process, args=(str(state_root), alias, output)
-    )
-    process.start()
-    result = output.get()
-    process.join()
-    output.close()
-    output.join_thread()
+    (result,) = _run_lifecycle_processes(owner, alias, ("begin",))
 
-    assert process.exitcode == 0
     assert result == ("blocked", "worktree_binding_alias")
-    assert WorktreeLifecycleStore(
-        HiveStateStore(state_root)
-    ).snapshot().active_uses == (original_lease,)
+    owner.close()
+    assert owner.open().snapshot().active_uses == (original_lease,)
 
 
 def test_binding_rejects_unrelated_git_common_directory(tmp_path: Path) -> None:
