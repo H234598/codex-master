@@ -531,8 +531,8 @@ def _coordinate_success(harness: _Harness):
 @pytest.mark.parametrize("scope_changed", [False, True])
 def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_changed):
     from test_hive_work_dispatcher import (
-        _real_assignment_authority,
         _task9_dispatcher,
+        _worker_assignment_authority,
         _workpackage,
     )
     from the_hive.dynamic_worker_start import start_reserved_worker
@@ -541,7 +541,7 @@ def test_teamlead_workpackage_reaches_the_existing_worker_start(tmp_path, scope_
     from the_hive.worker_spawn_ledger import SpawnDenied, TeamleadWorkerOrder
 
     control, dispatcher = _task9_dispatcher(tmp_path)
-    authority, _ = _real_assignment_authority(tmp_path)
+    authority, _ = _worker_assignment_authority(tmp_path)
     workpackage = _workpackage()
     document = control.load_task9()
     document["workpackages"] = [_workpackage_payload(workpackage)]

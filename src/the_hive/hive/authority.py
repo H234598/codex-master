@@ -26,6 +26,7 @@ _GRANT_STATES = {"active", "consumed", "revoked", "expired"}
 MAX_GRANT_TTL_SECONDS = 24 * 60 * 60
 MAX_GRANT_PATHS = 256
 SPECIALIST_EXECUTION_CAPABILITY = "hive.task.execute"
+WORKPACKAGE_ASSIGNMENT_CAPABILITY = "hive.workpackage.assign"
 
 
 class AuthorityError(ValueError):
@@ -469,7 +470,7 @@ class AuthorityEngine:
         return (
             issuer.class_id in {"teamleiterin", "teamlead"}
             and subject.class_id in {"spezialistin", "specialist"}
-            and "hive.workpackage.assign" in self._capabilities(issuer)
+            and WORKPACKAGE_ASSIGNMENT_CAPABILITY in self._capabilities(issuer)
             and SPECIALIST_EXECUTION_CAPABILITY in self._capabilities(subject)
             and subject.parent_principal_id == issuer.principal_id
             and issuer.repo_id == subject.repo_id == repo_id

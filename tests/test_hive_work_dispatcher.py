@@ -458,7 +458,7 @@ def _inventory() -> DynamicPoolInventoryV1:
 
 
 def _real_assignment_authority(
-    tmp_path: Path,
+    tmp_path: Path, *, capabilities: frozenset[str] = frozenset({"hive.specialist.assign"}),
 ) -> tuple[AuthorityEngine, RepositoryRegistry]:
     repository_root = tmp_path / "repository"
     repository_root.mkdir()
@@ -527,13 +527,70 @@ def _real_assignment_authority(
             AuthorityContext(
                 principals,
                 repositories,
-                {"profile": frozenset({"hive.specialist.assign"})},
+                {"profile": capabilities},
             ),
             state=authority_state,
             now=lambda: NOW,
         ),
         repositories,
     )
+
+
+def _worker_assignment_authority(tmp_path: Path) -> tuple[AuthorityEngine, RepositoryRegistry]:
+    from the_hive.hive.config import load_agent_class_catalog
+
+    catalog = load_agent_class_catalog(Path(__file__).resolve().parents[1] / "codex-agent-classes.json")
+    capabilities = frozenset((*catalog["teamleiterin"].capabilities, *catalog["koenigin"].capabilities))
+    return _real_assignment_authority(tmp_path, capabilities=capabilities)
+
+
+def test_worker_assignment_requires_the_catalog_workpackage_capability(tmp_path):
+    control = HiveControlPlaneStore(HiveStateStore(tmp_path / "state"))
+    dispatcher = HiveWorkDispatcher(control)
+    workpackage = replace(_workpackage(), state="ready", version=1)
+    allowed_root, legacy_root = tmp_path / "allowed", tmp_path / "legacy"
+    allowed_root.mkdir()
+    legacy_root.mkdir()
+    allowed, _ = _worker_assignment_authority(allowed_root)
+    legacy, _ = _real_assignment_authority(legacy_root)
+    publication = {"queen_id": "queen-codex-master", "repo_id": "codex-master", "now": NOW}
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="worker_workpackage_authority_denied"):
+        dispatcher.publish_worker_workpackage(authority=legacy, workpackage=workpackage, **publication)
+    with pytest.raises(HiveStateError, match="control_plane_state_unavailable"):
+        control.load_task9()
+    assert dispatcher.publish_worker_workpackage(authority=allowed, workpackage=workpackage, **publication) == workpackage
+    revision = control.load_task9()["revision"]
+    assert dispatcher.publish_worker_workpackage(authority=allowed, workpackage=workpackage, **publication) == workpackage
+    assert control.load_task9()["revision"] == revision
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="duplicate_hive_workpackage"):
+        dispatcher.publish_worker_workpackage(
+            authority=allowed, workpackage=replace(workpackage, objective="Conflicting task"), **publication,
+        )
+
+    args = {
+        "teamlead_id": workpackage.owner_teamlead_principal_id, "repo_id": "codex-master",
+        "workpackage_id": workpackage.workpackage_id, "expected_version": workpackage.version,
+    }
+    assert dispatcher.authorize_worker_workpackage(authority=allowed, **args)[0] == workpackage
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="worker_workpackage_authority_denied"):
+        dispatcher.authorize_worker_workpackage(authority=legacy, **args)
+
+
+def test_worker_package_publication_leaves_an_existing_execution_aggregate_alone(tmp_path):
+    control, dispatcher = _task9_dispatcher(tmp_path)
+    authority, _ = _worker_assignment_authority(tmp_path)
+    workpackage = _workpackage()
+    dispatcher.persist(
+        workpackage=workpackage, intent=_intent(), grant=_grant(), selection=_selection(),
+        dynamic_inventory=_inventory(), scope_digest=DIGEST, base_admission_id="admission-one", now=NOW,
+    )
+    before = control.load_task9()
+    with pytest.raises(dispatcher_module.HiveWorkDispatcherError, match="duplicate_hive_workpackage"):
+        dispatcher.publish_worker_workpackage(
+            authority=authority, queen_id="queen-codex-master", repo_id="codex-master",
+            workpackage=replace(workpackage, state="ready", version=1), now=NOW,
+        )
+    assert control.load_task9() == before
 
 
 def _real_assignment_grant(authority: AuthorityEngine) -> DelegationGrant:

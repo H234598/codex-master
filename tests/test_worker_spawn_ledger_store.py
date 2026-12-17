@@ -706,14 +706,14 @@ def test_worker_preparation_borrows_a_read_only_pid1_unit_inspector(monkeypatch)
 def test_root_worker_coordinator_binds_the_durable_offer_to_the_pool(state_root, tmp_path, monkeypatch, capacity_mode):
     from datetime import timedelta
 
-    from test_hive_work_dispatcher import _real_assignment_authority, _task9_dispatcher, _workpackage
+    from test_hive_work_dispatcher import _task9_dispatcher, _worker_assignment_authority, _workpackage
     from the_hive import fleet_root_system_bus as root
     from the_hive.hive.work_dispatcher import _workpackage_payload
     from the_hive.runtime_account_allocator import CapacityEvidence
 
     package = _workpackage()
     control, dispatcher = _task9_dispatcher(tmp_path)
-    authority, _ = _real_assignment_authority(tmp_path)
+    authority, _ = _worker_assignment_authority(tmp_path)
     document = control.load_task9()
     control.replace_task9(
         document | {"workpackages": [_workpackage_payload(package)]},
@@ -838,14 +838,14 @@ def test_durable_project_start_requires_a_launcher_and_delivers_the_pinned_recei
 
     if direct_assignment:
         from test_hive_work_dispatcher import (
-            _real_assignment_authority,
             _task9_dispatcher,
+            _worker_assignment_authority,
             _workpackage,
         )
         from the_hive.hive.work_dispatcher import _workpackage_payload
 
         control, dispatcher = _task9_dispatcher(tmp_path)
-        authority, _ = _real_assignment_authority(tmp_path)
+        authority, _ = _worker_assignment_authority(tmp_path)
         package = _workpackage()
         document = control.load_task9()
         document["workpackages"] = [_workpackage_payload(package)]
