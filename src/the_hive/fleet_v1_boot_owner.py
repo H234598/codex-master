@@ -62,6 +62,7 @@ from the_hive.fleet_home_broker_selection_v2 import (
     _require_protected_v1_stage,
     _require_selected_v1_stage,
     _v1_stage_scope,
+    read_worker_project_start,
     require_worker_project_start,
 )
 from the_hive.fleet_registry import MAX_DOCUMENT_BYTES, FleetSnapshot, FleetSnapshotV2
@@ -902,17 +903,23 @@ def _lease_installed_worker_project_authority(
 def prepare_worker_project_handoff_once(
     connection: socket.socket,
     binding: PendingStartBinding, home: _CommittedWorkerHome,
-    permissions: WorkerPermissionReceipt, permission_bytes: bytes,
     lifecycle: WorktreeLifecycleStore, *, deadline_ns: int,
 ) -> tuple[root._PrivilegedPid1UnitView, root.DirectoryIdentity]:
     """Prepare a granted Worker using only the registered lease named by the broker."""
     with lease_worker_project_handoff(
         connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
-    ) as (request, owner_pidfd):
+    ) as (request, owner_pidfd, read_permissions):
         lease = request.resolve(lifecycle, binding.logical_principal_id)
         with _lease_installed_worker_project_authority(binding.release, deadline_ns=deadline_ns) as authority:
+            registry = authority.registry
+            with registry._lease_current_snapshot() as snapshot:
+                _, permissions = read_worker_project_start(
+                    snapshot, registry._state._read_private_bytes_locked(_LEDGER_PATH, max_bytes=MAX_HIVE_STATE_BYTES),
+                    lease.principal_id, assignment_id=lease.assignment_id,
+                )
+            permission_bytes = read_permissions(permissions)
             prepared = prepare_installed_worker_start(
-                authority.pid1_root, authority.home_parent, authority.runtime_fd, authority.registry,
+                authority.pid1_root, authority.home_parent, authority.runtime_fd, registry,
                 authority.inspect_unit, binding, home, lease, permissions, permission_bytes, lifecycle, authority.systemd_archive,
                 owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
             )

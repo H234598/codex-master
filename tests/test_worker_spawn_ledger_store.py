@@ -89,7 +89,9 @@ def _next(state, **changes):
     )
 
 
-@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "missing_pidfd", "extra_pidfd", "unlabelled_owner"))
+@pytest.mark.parametrize(
+    "mode", ("authorized", "changed_plan", "foreign_sender", "missing_pidfd", "extra_pidfd", "unlabelled_owner"),
+)
 def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root, monkeypatch, mode):
     from struct import pack
 
@@ -108,18 +110,21 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
     )
     reference = WorkerProjectHandoff.from_lease(lease)
     payload = reference.encode()
+    plan = b"x" * (wire._PERMISSION_CHUNK_BYTES + 7)
+    permission = worker_spawn_ledger.WorkerPermissionReceipt(sha256(plan).hexdigest(), len(plan))
     sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
     owner_fd = os.pidfd_open(os.getpid())
     deadline = monotonic_ns() + 5_000_000_000
     try:
         with sender, receiver:
             receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
-            if mode == "authorized":
+            if mode in {"authorized", "changed_plan"}:
                 monkeypatch.setattr(wire, "_require_project_owner_peer", lambda channel: channel is sender)
-                send_worker_project_handoff(sender, lease, owner_fd, owner_fd, deadline_ns=deadline)
+                sent_plan = b"y" + plan[1:] if mode == "changed_plan" else plan
+                send_worker_project_handoff(sender, lease, owner_fd, owner_fd, sent_plan, deadline_ns=deadline)
             elif mode == "unlabelled_owner":
                 with pytest.raises((WorkerProjectHandoffError, OSError)):
-                    send_worker_project_handoff(sender, lease, owner_fd, owner_fd, deadline_ns=deadline)
+                    send_worker_project_handoff(sender, lease, owner_fd, owner_fd, plan, deadline_ns=deadline)
                 receiver.setblocking(False)
                 with pytest.raises(BlockingIOError):
                     receiver.recv(1)
@@ -139,11 +144,17 @@ def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root,
 
             expected_broker = (os.getpid(), os.getuid(), os.getgid())
             handoff = _lease_project_packet(receiver, owner_fd, expected_broker, deadline_ns=deadline)
-            if mode == "authorized":
+            if mode in {"authorized", "changed_plan"}:
                 with handoff as (received, held_fd):
                     assert received == reference
                     assert held_fd != owner_fd and pidfs_identity(held_fd) == pidfs_identity(owner_fd)
                     assert not os.get_inheritable(held_fd)
+                    receipt_input = (receiver, owner_fd, expected_broker, permission)
+                    if mode == "changed_plan":
+                        with pytest.raises(WorkerProjectHandoffError, match="worker_project_permission_receipt_changed"):
+                            wire._read_worker_project_permissions(*receipt_input, deadline_ns=deadline)
+                    else:
+                        assert wire._read_worker_project_permissions(*receipt_input, deadline_ns=deadline) == plan
                 with pytest.raises(OSError, match="Bad file descriptor"):
                     os.fstat(held_fd)
                 wire.send_worker_project_prepared(receiver, b"prepared", deadline_ns=deadline)
@@ -183,15 +194,31 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
         order = replace(order, principal_id="dw-" + "8" * 32)
     channel = object()
     inspect_unit = object()
+    snapshot = object()
+    registry = SimpleNamespace(
+        _lease_current_snapshot=lambda: nullcontext(snapshot),
+        _state=SimpleNamespace(_read_private_bytes_locked=lambda *_args, **_kw: b"current worker ledger"),
+    )
+    permissions = worker_spawn_ledger.WorkerPermissionReceipt(sha256(b"plan").hexdigest(), 4)
+
+    def read_start(current, ledger, selected_principal, *, assignment_id):
+        assert (current, ledger, selected_principal, assignment_id) == (
+            snapshot, b"current worker ledger", principal, lease.assignment_id,
+        )
+        return "granted worker", permissions
+
+    def read_permissions(receipt):
+        assert receipt is permissions
+        return b"plan"
 
     @contextmanager
     def authenticated_handoff(connection, _enforcement, *, deadline_ns):
         assert connection is channel and deadline_ns == 100
-        yield order, 11
+        yield order, 11, read_permissions
 
     def prepare(*args, owner_pidfd, deadline_ns):
         assert args == (
-            1, 2, 3, "registry", inspect_unit, approval, "home", lease, "permissions", b"plan", lifecycle, b"release",
+            1, 2, 3, registry, inspect_unit, approval, "home", lease, permissions, b"plan", lifecycle, b"release",
         )
         assert (owner_pidfd, deadline_ns) == (11, 100)
         return "unit", "project"
@@ -199,9 +226,10 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
     @contextmanager
     def installed_authority(release, *, deadline_ns):
         assert release is approval.release and deadline_ns == 100
-        yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, "registry", b"release", inspect_unit)
+        yield fleet_v1_boot_owner._InstalledWorkerProjectAuthority(1, 2, 3, registry, b"release", inspect_unit)
 
     monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
+    monkeypatch.setattr(fleet_v1_boot_owner, "read_worker_project_start", read_start)
     monkeypatch.setattr(fleet_v1_boot_owner, "_lease_installed_worker_project_authority", installed_authority)
     monkeypatch.setattr(fleet_v1_boot_owner, "prepare_installed_worker_start", prepare)
     replied = []
@@ -216,7 +244,7 @@ def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_r
 
     monkeypatch.setattr(root, "_encode_worker_project_prepared", encode)
     monkeypatch.setattr(fleet_v1_boot_owner, "send_worker_project_prepared", send_reply)
-    args = (channel, approval, "home", "permissions", b"plan", lifecycle)
+    args = (channel, approval, "home", lifecycle)
     if drift is None:
         assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
         assert replied == [b"prepared"]

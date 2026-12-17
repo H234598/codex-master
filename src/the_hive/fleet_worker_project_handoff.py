@@ -1,9 +1,10 @@
 """Transfer a registered Worker project lease to the privileged preparation owner."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 import ctypes
 from dataclasses import asdict, dataclass
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
@@ -11,15 +12,18 @@ import select
 import socket
 from struct import Struct, iter_unpack
 
-from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _require_live, _send, _wait
+from the_hive.dynamic_teamlead_gateway_socket import _CREDENTIALS, _receive_peer_packet, _require_live, _send, _wait
 from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
 from the_hive.fleet_home_broker_seqpacket import _ConnectedSeqpacketSocketOptions, _SeqpacketEnforcementOperations
 from the_hive.native_owner_witness import _hold_socket_peer_pidfd
+from the_hive.worker_spawn_ledger import WorkerPermissionReceipt
 from the_hive.worktree_lifecycle import UseLease, WorktreeLifecycleStore, _required_text
 
 
 _FD = Struct("=i")
 _MAX_REQUEST_BYTES = 4096
+_PERMISSION_CHUNK_BYTES = 32768
+_PERMISSION_FRAME = b"P"
 _BROKER_CONTEXT = b"system_u:system_r:the_hive_home_broker_t:s0"
 _OWNER_FILE_CONTEXT = b"system_u:object_r:the_hive_worker_owner_socket_t:s0"
 _OWNER_PEER_CONTEXT = b"system_u:object_r:the_hive_worker_owner_peer_t:s0"
@@ -110,13 +114,16 @@ class WorkerProjectHandoff:
 
 
 def send_worker_project_handoff(
-    connection: socket.socket, lease: UseLease, owner_pidfd: int, receiver_pidfd: int, *, deadline_ns: int,
+    connection: socket.socket, lease: UseLease, owner_pidfd: int, receiver_pidfd: int,
+    permission_bytes: bytes, *, deadline_ns: int,
 ) -> None:
-    """Send only the lease reference and the original lifecycle owner's PID descriptor."""
+    """Send the lease reference, original owner descriptor and the approved plan bytes."""
     WorktreeLifecycleStore._require_worker_source_owner(lease, owner_pidfd)
     request = WorkerProjectHandoff.from_lease(lease).encode()
     if (
         len(request) > _MAX_REQUEST_BYTES
+        or type(permission_bytes) is not bytes
+        or not permission_bytes
         or connection.family != socket.AF_UNIX
         or connection.getsockopt(socket.SOL_SOCKET, socket.SO_TYPE) != socket.SOCK_SEQPACKET
     ):
@@ -130,6 +137,11 @@ def send_worker_project_handoff(
         rights = [(socket.SOL_SOCKET, socket.SCM_RIGHTS, _FD.pack(owner_pidfd))]
         if connection.sendmsg([request], rights, socket.MSG_DONTWAIT | socket.MSG_NOSIGNAL) != len(request):
             raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+        for offset in range(0, len(permission_bytes), _PERMISSION_CHUNK_BYTES):
+            _send(
+                connection, peer_pidfd,
+                _PERMISSION_FRAME + permission_bytes[offset:offset + _PERMISSION_CHUNK_BYTES], deadline_ns,
+            )
 
 
 def _require_project_owner_peer(connection: socket.socket) -> None:
@@ -196,16 +208,39 @@ def _lease_project_packet(
         yield WorkerProjectHandoff.decode(raw), received_fds[0]
 
 
+def _read_worker_project_permissions(
+    connection: socket.socket, broker_pidfd: int, credentials: tuple[int, int, int],
+    receipt: WorkerPermissionReceipt, *, deadline_ns: int,
+) -> bytes:
+    if type(receipt) is not WorkerPermissionReceipt:
+        raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+    raw = bytearray()
+    while len(raw) < receipt.size:
+        expected = min(_PERMISSION_CHUNK_BYTES, receipt.size - len(raw))
+        frame = _receive_peer_packet(connection, credentials, broker_pidfd, deadline_ns, limit=expected + 1)
+        if len(frame) != expected + 1 or not frame.startswith(_PERMISSION_FRAME):
+            raise WorkerProjectHandoffError("worker_project_handoff_invalid")
+        raw.extend(frame[1:])
+    if sha256(raw).hexdigest() != receipt.sha256:
+        raise WorkerProjectHandoffError("worker_project_permission_receipt_changed")
+    return bytes(raw)
+
+
 @contextmanager
 def lease_worker_project_handoff(
     connection: socket.socket, enforcement: _SeqpacketEnforcementOperations, *, deadline_ns: int,
-) -> Iterator[tuple[WorkerProjectHandoff, int]]:
+) -> Iterator[tuple[WorkerProjectHandoff, int, Callable[[WorkerPermissionReceipt], bytes]]]:
     """Accept an order from the confined Root broker over its original connection."""
     options = _ConnectedSeqpacketSocketOptions(connection, enforcement)
     credentials = _require_worker_project_broker(connection, options)
     with options.acquire_peer_pidfd() as broker_pidfd:
-        with _lease_project_packet(connection, broker_pidfd, credentials, deadline_ns=deadline_ns) as packet:
-            yield packet
+        with _lease_project_packet(connection, broker_pidfd, credentials, deadline_ns=deadline_ns) as (request, owner_pidfd):
+            def read_permissions(receipt: WorkerPermissionReceipt) -> bytes:
+                return _read_worker_project_permissions(
+                    connection, broker_pidfd, credentials, receipt, deadline_ns=deadline_ns,
+                )
+
+            yield request, owner_pidfd, read_permissions
 
 
 class _NativeEnforcement:

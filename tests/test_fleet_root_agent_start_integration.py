@@ -2203,7 +2203,8 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
 
     root = system_bus
     harness = _build_harness()
-    permissions = root.WorkerPermissionReceipt("d" * 64, 413)
+    permission_bytes = b"granted worker permissions"
+    permissions = root.WorkerPermissionReceipt(sha256(permission_bytes).hexdigest(), len(permission_bytes))
     original = harness.projection_port.project
     object.__setattr__(harness.projection_port, "project", lambda ticket, resolution, credentials: (
         harness.module.WorkerStartProjection(ticket, original(ticket, resolution, credentials), permissions)
@@ -2303,8 +2304,10 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         runner_units = object()
         prepared = object()
 
-        def send(channel, lease, owner_fd, receiver_fd, *, deadline_ns):
-            assert (channel, lease, owner_fd, receiver_fd, deadline_ns) == (receiver, bound_use, 41, 42, 500)
+        def send(channel, lease, owner_fd, receiver_fd, plan, *, deadline_ns):
+            assert (channel, lease, owner_fd, receiver_fd, plan, deadline_ns) == (
+                receiver, bound_use, 41, 42, permission_bytes, 500,
+            )
             forwarded.append(lease)
 
         def receive(channel, receiver_fd, *, deadline_ns):
@@ -2323,9 +2326,11 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
             scoped.setattr(root, "_bind_worker_project_prepared", bind_prepared)
             options = dict(binding=binding, host=host, runner_units=runner_units, deadline_ns=500)
             with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
-                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, **options)
+                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, permission_bytes, **options)
+            with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+                proof.handoff_project(receiver, bound_use, 41, 42, b"wrong plan", **options)
             assert not forwarded
-            assert proof.handoff_project(receiver, bound_use, 41, 42, **options) is prepared
+            assert proof.handoff_project(receiver, bound_use, 41, 42, permission_bytes, **options) is prepared
             assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity

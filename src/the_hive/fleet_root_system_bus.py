@@ -3614,7 +3614,8 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
 
     def handoff_project(
         self, connection: socket.socket, lease: UseLease, owner_pidfd: int,
-        receiver_pidfd: int, *, binding: PendingStartBinding, host: FleetRootRuntimeHost,
+        receiver_pidfd: int, permission_bytes: bytes, *,
+        binding: PendingStartBinding, host: FleetRootRuntimeHost,
         runner_units: RootHostParticipantBinding, deadline_ns: int,
     ) -> tuple[_Pid1UnitViewAttestation, DirectoryIdentity]:
         """Return the privileged preparation bound to the current local start grant."""
@@ -3628,10 +3629,13 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             or lease.assignment_id != self._start._attempt.ticket.work_package_id
             or lease.runtime_process is not None
             or lease.runtime_scope is not None
+            or type(permission_bytes) is not bytes
+            or len(permission_bytes) != self.selection.permissions.size
+            or sha256(permission_bytes).hexdigest() != self.selection.permissions.sha256
         ):
             _fail("root_worker_project_start_unverified")
         send_worker_project_handoff(
-            connection, lease, owner_pidfd, receiver_pidfd, deadline_ns=deadline_ns,
+            connection, lease, owner_pidfd, receiver_pidfd, permission_bytes, deadline_ns=deadline_ns,
         )
         raw = receive_worker_project_prepared(connection, receiver_pidfd, deadline_ns=deadline_ns)
         self.require_current()
