@@ -3,12 +3,16 @@ from __future__ import annotations
 import json
 import multiprocessing
 import os
+import socket
 import stat
+import subprocess
+import sys
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from hashlib import sha256
 from pathlib import Path
+from time import monotonic_ns
 from types import SimpleNamespace
 
 import pytest
@@ -83,6 +87,103 @@ def _next(state, **changes):
     return replace(
         state, state_revision=LedgerRevision(state.state_revision.value + 1), **changes
     )
+
+
+@pytest.mark.parametrize("mode", ("authorized", "foreign_sender", "missing_pidfd", "extra_pidfd"))
+def test_worker_project_handoff_passes_only_the_original_owner_pidfd(state_root, mode):
+    from struct import pack
+
+    from the_hive.fleet_agent_launch_service_v2 import pidfs_identity
+    from the_hive.fleet_worker_project_handoff import (
+        WorkerProjectHandoff, WorkerProjectHandoffError, _lease_project_packet, send_worker_project_handoff,
+    )
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, _current_process_identity
+
+    info = state_root.stat()
+    binding = WorktreeBinding("repo:1:2", state_root, state_root, info.st_dev, info.st_ino, 1)
+    lease = UseLease(
+        "root-worker-use", binding, "dw-" + "7" * 32, "worker-session", "workpackage-one", 1, 2,
+        _current_process_identity(), None, None, 1,
+    )
+    reference = WorkerProjectHandoff.from_lease(lease)
+    payload = reference.encode()
+    sender, receiver = socket.socketpair(type=socket.SOCK_SEQPACKET)
+    owner_fd = os.pidfd_open(os.getpid())
+    deadline = monotonic_ns() + 5_000_000_000
+    try:
+        with sender, receiver:
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_PASSCRED, 1)
+            if mode == "authorized":
+                send_worker_project_handoff(sender, lease, owner_fd, owner_fd, deadline_ns=deadline)
+            elif mode == "foreign_sender":
+                subprocess.run([
+                    sys.executable, "-c",
+                    "import socket,struct,sys; s=socket.socket(fileno=int(sys.argv[1])); "
+                    "s.sendmsg([bytes.fromhex(sys.argv[3])], "
+                    "[(socket.SOL_SOCKET,socket.SCM_RIGHTS,struct.pack('=i',int(sys.argv[2])))])",
+                    str(sender.fileno()), str(owner_fd), payload.hex(),
+                ], pass_fds=(sender.fileno(), owner_fd), check=True)
+            elif mode == "missing_pidfd":
+                sender.send(payload)
+            else:
+                sender.sendmsg([payload], [(socket.SOL_SOCKET, socket.SCM_RIGHTS, pack("=ii", owner_fd, owner_fd))])
+
+            expected_broker = (os.getpid(), os.getuid(), os.getgid())
+            handoff = _lease_project_packet(receiver, owner_fd, expected_broker, deadline_ns=deadline)
+            if mode == "authorized":
+                with handoff as (received, held_fd):
+                    assert received == reference
+                    assert held_fd != owner_fd and pidfs_identity(held_fd) == pidfs_identity(owner_fd)
+                    assert not os.get_inheritable(held_fd)
+                with pytest.raises(OSError, match="Bad file descriptor"):
+                    os.fstat(held_fd)
+            else:
+                with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"), handoff:
+                    pytest.fail("unverified handoff reached the privileged owner")
+    finally:
+        os.close(owner_fd)
+
+
+@pytest.mark.parametrize("drift", (None, "lease_revision", "principal"))
+def test_privileged_worker_project_handoff_resolves_the_durable_worktree(state_root, monkeypatch, drift):
+    from the_hive.fleet_worker_project_handoff import WorkerProjectHandoff, WorkerProjectHandoffError
+    from the_hive.worktree_lifecycle import UseLease, WorktreeBinding, WorktreeLifecycleStore, _current_process_identity
+
+    principal = "dw-" + "7" * 32
+    info = state_root.stat()
+    binding = WorktreeBinding("repo:1:2", state_root, state_root, info.st_dev, info.st_ino, 1)
+    lease = UseLease(
+        "root-worker-use", binding, principal, "worker-session", "workpackage-one", 3, 5,
+        _current_process_identity(), None, None, 1,
+    )
+    lifecycle = object.__new__(WorktreeLifecycleStore)
+    monkeypatch.setattr(lifecycle, "snapshot", lambda: SimpleNamespace(active_uses=(lease,)))
+    approval = SimpleNamespace(logical_principal_id=principal)
+    order = WorkerProjectHandoff.from_lease(lease)
+    if drift == "lease_revision":
+        order = replace(order, revision=2)
+    elif drift == "principal":
+        order = replace(order, principal_id="dw-" + "8" * 32)
+    channel = object()
+
+    @contextmanager
+    def authenticated_handoff(connection, _enforcement, *, deadline_ns):
+        assert connection is channel and deadline_ns == 100
+        yield order, 11
+
+    def prepare(*args, owner_pidfd, deadline_ns):
+        assert args == (1, 2, 3, "registry", "manager", approval, "home", lease, "permissions", b"plan", lifecycle, b"release")
+        assert (owner_pidfd, deadline_ns) == (11, 100)
+        return "unit", "project"
+
+    monkeypatch.setattr(fleet_v1_boot_owner, "lease_worker_project_handoff", authenticated_handoff)
+    monkeypatch.setattr(fleet_v1_boot_owner, "prepare_installed_worker_start", prepare)
+    args = (channel, 1, 2, 3, "registry", "manager", approval, "home", "permissions", b"plan", lifecycle, b"release")
+    if drift is None:
+        assert fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100) == ("unit", "project")
+    else:
+        with pytest.raises(WorkerProjectHandoffError, match="worker_project_handoff_invalid"):
+            fleet_v1_boot_owner.prepare_worker_project_handoff_once(*args, deadline_ns=100)
 
 
 @pytest.mark.parametrize("capacity_mode", ("verified", "stale", "replayed_fence", "missing_ledger"))

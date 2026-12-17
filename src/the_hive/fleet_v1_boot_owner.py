@@ -10,6 +10,7 @@ from io import BytesIO
 import json
 import os
 from secrets import token_hex
+import socket
 import stat
 from zipfile import ZipFile
 
@@ -92,6 +93,7 @@ from the_hive.hive.state import MAX_HIVE_STATE_BYTES
 from the_hive.fleet_worker_project_permissions import (
     require_prepared_worker_source, require_worker_return_binding, restore_worker_project_source,
 )
+from the_hive.fleet_worker_project_handoff import lease_worker_project_handoff
 from the_hive.worker_resolution_carrier import WorkerRegistryReservationV2
 from the_hive.runtime_account_allocator import RuntimeAccountAllocator
 from the_hive.runtime_process import worker_service_unit_snapshot
@@ -799,6 +801,25 @@ def _publish_installed_worker_slot_overlay(
         ):
             root._fail("root_worker_unit_scope_unverified")
     return pin, scope
+
+
+def prepare_worker_project_handoff_once(
+    connection: socket.socket, pid1_root: int, parent_fd: int, runtime_fd: int,
+    registry: root.RootFleetV2RegistryStore, manager: root._Pid1BootManager,
+    binding: PendingStartBinding, home: _CommittedWorkerHome,
+    permissions: WorkerPermissionReceipt, permission_bytes: bytes,
+    lifecycle: WorktreeLifecycleStore, systemd_archive: bytes, *, deadline_ns: int,
+) -> tuple[root._Pid1UnitViewAttestation, root.DirectoryIdentity]:
+    """Prepare a granted Worker using only the registered lease named by the broker."""
+    with lease_worker_project_handoff(
+        connection, root._NativePid1ProcessOperations(), deadline_ns=deadline_ns,
+    ) as (request, owner_pidfd):
+        lease = request.resolve(lifecycle, binding.logical_principal_id)
+        return prepare_installed_worker_start(
+            pid1_root, parent_fd, runtime_fd, registry, manager, binding, home, lease,
+            permissions, permission_bytes, lifecycle, systemd_archive,
+            owner_pidfd=owner_pidfd, deadline_ns=deadline_ns,
+        )
 
 
 def prepare_installed_worker_start(

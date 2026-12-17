@@ -2295,6 +2295,20 @@ def test_root_worker_start_hands_the_exact_grant_to_launch_and_lifecycle(tmp_pat
         assert proof.selection is selected and proof.worker == origin
         assert origin_pidfd == 12
         assert harness.port.granted_worker(reserved) == selected.principal
+        receiver = object()
+        forwarded = []
+
+        def send(channel, lease, owner_fd, receiver_fd, *, deadline_ns):
+            assert (channel, lease, owner_fd, receiver_fd, deadline_ns) == (receiver, bound_use, 41, 42, 500)
+            forwarded.append(lease)
+
+        with monkeypatch.context() as scoped:
+            scoped.setattr(root, "send_worker_project_handoff", send)
+            with pytest.raises(root.RootSystemBusError, match="root_worker_project_start_unverified"):
+                proof.handoff_project(receiver, replace(bound_use, assignment_id="other"), 41, 42, deadline_ns=500)
+            assert not forwarded
+            proof.handoff_project(receiver, bound_use, 41, 42, deadline_ns=500)
+            assert forwarded == [bound_use]
         calls.append("launch")
         handoff["activity"] = activity
         worker = selected.principal

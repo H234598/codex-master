@@ -275,6 +275,7 @@ from the_hive.worker_spawn_ledger import (
 )
 from the_hive.worker_spawn_ledger_store import WorkerSpawnLedgerStore, _LEDGER_PATH
 from the_hive.worker_resolution_carrier import WorkerResolutionCarrierV2, WorkerResolutionEvidenceV2
+from the_hive.fleet_worker_project_handoff import send_worker_project_handoff
 from the_hive.runtime_process import WorkerServiceScopeIdentity
 from the_hive.worktree_lifecycle import UseLease, WorkerUseCompletion
 
@@ -3520,6 +3521,24 @@ class _ManagedWorkerStartAuthorization(_NonTransferable):
             raise RootSystemBusError("root_worker_project_start_unverified") from exc
         if worker != self.selection.principal or self._start._attempt.project_permissions != self.selection.permissions:
             _fail("root_worker_project_start_unverified")
+
+    def handoff_project(
+        self, connection: socket.socket, lease: UseLease, owner_pidfd: int,
+        receiver_pidfd: int, *, deadline_ns: int,
+    ) -> None:
+        """Forward a pending project only while this Worker still holds its start grant."""
+        self.require_current()
+        if (
+            type(lease) is not UseLease
+            or lease.principal_id != self.selection.principal.principal_id
+            or lease.assignment_id != self._start._attempt.ticket.work_package_id
+            or lease.runtime_process is not None
+            or lease.runtime_scope is not None
+        ):
+            _fail("root_worker_project_start_unverified")
+        send_worker_project_handoff(
+            connection, lease, owner_pidfd, receiver_pidfd, deadline_ns=deadline_ns,
+        )
 
 
 class _RootRegistryAgentStartSource(_NonTransferable):
